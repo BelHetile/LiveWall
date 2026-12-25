@@ -6,6 +6,7 @@ pub mod package;
 pub mod particles;
 pub mod project;
 pub mod puppet;
+pub mod render;
 pub mod shader;
 pub mod text;
 pub mod texture;

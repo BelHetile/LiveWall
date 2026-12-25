@@ -1,0 +1,307 @@
+use std::cell::{RefCell, RefMut};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use glam::Vec2;
+
+use crate::Error;
+use crate::document::{Content, Document};
+use crate::files::Files;
+use crate::material::{Pass, Setup, Shader};
+use crate::render::gpu::{Gpu, Picture, Sheet};
+use crate::render::open;
+use crate::render::post::Post;
+use crate::render::shade::{Compiled, Frame};
+use crate::text::{Fonts, Written};
+use crate::texture::Texture;
+
+const SHADER_VERSION: i64 = 60;
+const SYSTEM_FONT: &str = "systemfont_";
+const SYSTEM_TEXTURE: char = '$';
+const DEFAULT_FONT: &str = "fonts/NotoSans-Regular.ttf";
+
+pub trait Film {
+    fn size(&self) -> (u32, u32);
+    fn frame(&mut self, seconds: f64, show: &mut dyn FnMut(&[u8], u32));
+}
+
+pub trait Host {
+    fn film(&self, _bytes: &[u8]) -> Option<Box<dyn Film>> {
+        return None;
+    }
+
+    fn font(&self, _family: &str) -> Option<Vec<u8>> {
+        return None;
+    }
+
+    fn spare_fonts(&self) -> Vec<Vec<u8>> {
+        return Vec::new();
+    }
+
+    fn daytime(&self) -> f32 {
+        return 0.5;
+    }
+}
+
+pub struct Plain;
+
+impl Host for Plain {}
+
+struct Reel {
+    film: Box<dyn Film>,
+    sheet: Rc<Sheet>,
+}
+
+pub struct Library {
+    files: Files,
+    gpu: Rc<Gpu>,
+    host: Rc<dyn Host>,
+    format: wgpu::TextureFormat,
+    size: Vec2,
+    lights: usize,
+    sheets: RefCell<HashMap<String, Rc<Sheet>>>,
+    shaders: RefCell<HashMap<String, Rc<Compiled>>>,
+    fonts: RefCell<HashMap<String, Rc<Fonts>>>,
+    reels: RefCell<Vec<Reel>>,
+    post: RefCell<Post>,
+    blank: Rc<Sheet>,
+    zeros: wgpu::Buffer,
+    problems: RefCell<Vec<String>>,
+}
+
+pub struct Stage<'a> {
+    pub library: &'a Library,
+    pub frame: &'a Frame,
+    pub scene: &'a Picture,
+    pub backdrop: &'a Picture,
+    pub format: wgpu::TextureFormat,
+    pub limit: u32,
+}
+
+impl Stage<'_> {
+    pub fn scene_pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        return open(encoder, self.scene, None);
+    }
+}
+
+impl Library {
+    pub fn new(gpu: Rc<Gpu>, files: Files, document: &Document, host: Rc<dyn Host>) -> Self {
+        let general = &document.general;
+        let format = if general.hdr { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+        let blank = Rc::new(Sheet::single(gpu.pixels(1, 1, &[255; 4], false)));
+        let zeros = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zeros"),
+            size: 64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let lights = document.objects.iter().filter(|object| matches!(object.content, Content::Light(_))).count();
+        let post = RefCell::new(Post::new(&gpu));
+        return Self {
+            files,
+            gpu,
+            host,
+            format,
+            size: general.size,
+            lights,
+            sheets: RefCell::new(HashMap::new()),
+            shaders: RefCell::new(HashMap::new()),
+            fonts: RefCell::new(HashMap::new()),
+            reels: RefCell::new(Vec::new()),
+            post,
+            blank,
+            zeros,
+            problems: RefCell::new(Vec::new()),
+        };
+    }
+
+    pub fn files(&self) -> &Files {
+        return &self.files;
+    }
+
+    pub fn gpu(&self) -> &Gpu {
+        return &self.gpu;
+    }
+
+    pub fn gpu_handle(&self) -> Rc<Gpu> {
+        return Rc::clone(&self.gpu);
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        return self.format;
+    }
+
+    pub fn scene_size(&self) -> Vec2 {
+        return self.size;
+    }
+
+    pub fn daytime(&self) -> f32 {
+        return self.host.daytime();
+    }
+
+    pub fn post(&self) -> RefMut<'_, Post> {
+        return self.post.borrow_mut();
+    }
+
+    pub fn blank(&self) -> Rc<Sheet> {
+        return Rc::clone(&self.blank);
+    }
+
+    pub fn zeros(&self) -> &wgpu::Buffer {
+        return &self.zeros;
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        return self.problems.borrow().clone();
+    }
+
+    pub fn report(&self, problem: &str) {
+        let mut problems = self.problems.borrow_mut();
+        if !problems.iter().any(|known| known == problem) {
+            problems.push(problem.to_string());
+        }
+    }
+
+    pub fn vertices(&self, data: &[f32]) -> wgpu::Buffer {
+        return self.fill(None, data);
+    }
+
+    pub fn fill(&self, buffer: Option<wgpu::Buffer>, data: &[f32]) -> wgpu::Buffer {
+        let bytes: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let size = bytes.len().max(4) as u64;
+        let buffer = buffer.filter(|buffer| buffer.size() >= size).unwrap_or_else(|| {
+            return self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vertices"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        });
+        self.gpu.queue.write_buffer(&buffer, 0, &bytes);
+        return buffer;
+    }
+
+    pub fn indices(&self, data: &[u32]) -> wgpu::Buffer {
+        let bytes: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indices"),
+            size: bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.gpu.queue.write_buffer(&buffer, 0, &bytes);
+        return buffer;
+    }
+
+    pub fn sheet(&self, name: &str) -> Rc<Sheet> {
+        if let Some(sheet) = self.sheets.borrow().get(name) {
+            return Rc::clone(sheet);
+        }
+        let loaded = if name.starts_with(SYSTEM_TEXTURE) { Ok(self.clear()) } else { self.load(name) };
+        let sheet = loaded.unwrap_or_else(|error| {
+            if !name.starts_with("_alias_") {
+                self.report(&format!("the texture “{name}” is left out: {error}"));
+            }
+            return self.blank();
+        });
+        self.sheets.borrow_mut().insert(name.to_string(), Rc::clone(&sheet));
+        return sheet;
+    }
+
+    fn clear(&self) -> Rc<Sheet> {
+        return Rc::new(Sheet::single(self.gpu.pixels(1, 1, &[0; 4], true)));
+    }
+
+    fn shrink(&self, picture: &Picture) {
+        self.post.borrow_mut().shrink(&self.gpu, picture);
+    }
+
+    fn load(&self, name: &str) -> Result<Rc<Sheet>, Error> {
+        let file = format!("materials/{name}.tex");
+        let bytes = self.files.bytes(&file).ok_or(Error::Missing(file))?;
+        let texture = Texture::parse(&bytes)?;
+        return match &texture.video {
+            Some(video) => Ok(self.film(video)),
+            None => self.gpu.sheet(&texture, &mut |picture| self.shrink(picture)).map(Rc::new),
+        };
+    }
+
+    pub fn letters(&self, written: &Written) -> Rc<Sheet> {
+        let finish = &mut |picture: &Picture| self.shrink(picture);
+        return Rc::new(self.gpu.letters(written.width, written.height, &written.coverage, finish));
+    }
+
+    fn film(&self, video: &[u8]) -> Rc<Sheet> {
+        let film = self.host.film(video).filter(|film| film.size().0 > 0 && film.size().1 > 0);
+        let Some(film) = film else {
+            self.report("a film inside the scene cannot be played");
+            return self.clear();
+        };
+        let (width, height) = film.size();
+        let sheet = Rc::new(Sheet::single(self.gpu.film(width, height)));
+        self.reels.borrow_mut().push(Reel { film, sheet: Rc::clone(&sheet) });
+        return sheet;
+    }
+
+    pub fn play(&self, seconds: f64) {
+        for reel in self.reels.borrow_mut().iter_mut() {
+            reel.film.frame(seconds, &mut |pixels, row| self.gpu.refill(&reel.sheet.pictures[0], pixels, row));
+        }
+    }
+
+    pub fn fonts(&self, name: &str) -> Result<Rc<Fonts>, Error> {
+        if let Some(fonts) = self.fonts.borrow().get(name) {
+            return Ok(Rc::clone(fonts));
+        }
+        let own = match name.strip_prefix(SYSTEM_FONT) {
+            Some(family) => self.host.font(family),
+            None => self.files.bytes(name).map(std::borrow::Cow::into_owned),
+        };
+        let spare = || {
+            let host = Rc::clone(&self.host);
+            return Box::new(move || host.spare_fonts());
+        };
+        let fonts = if let Some(fonts) = own.and_then(|bytes| Fonts::new(bytes, spare()).ok()) {
+            fonts
+        } else {
+            self.report(&format!("the font “{name}” is replaced"));
+            let bytes = self.files.bytes(DEFAULT_FONT).ok_or_else(|| Error::Missing(name.to_string()))?;
+            Fonts::new(bytes.into_owned(), spare())?
+        };
+        let fonts = Rc::new(fonts);
+        self.fonts.borrow_mut().insert(name.to_string(), Rc::clone(&fonts));
+        return Ok(fonts);
+    }
+
+    pub fn compile(&self, pass: &Pass, setup: &Setup<'_>) -> Result<Rc<Compiled>, Error> {
+        let mut defines = setup.defines.to_vec();
+        defines.extend([
+            ("HLSL", 1),
+            ("SHADERVERSION", SHADER_VERSION),
+            ("SCENE_ORTHO", 1),
+            ("HDR", i64::from(self.format == wgpu::TextureFormat::Rgba16Float)),
+            ("LIGHT_COUNT", i64::try_from(self.lights.max(1)).unwrap_or(1)),
+        ]);
+        let given: Vec<bool> = pass.textures.iter().map(Option::is_some).collect();
+        let key = format!("{} {:?} {given:?} {defines:?} {:?}", pass.shader, pass.combos, setup.formats);
+        if let Some(compiled) =
+            self.shaders.borrow().get(&key).filter(|found| found.shader.textures[..] == names(pass, found))
+        {
+            return Ok(Rc::clone(compiled));
+        }
+        let shader = Shader::load(&self.files, pass, &Setup { defines: &defines, formats: setup.formats })?;
+        let compiled = Rc::new(Compiled::new(&self.gpu, shader)?);
+        self.shaders.borrow_mut().insert(key, Rc::clone(&compiled));
+        return Ok(compiled);
+    }
+}
+
+fn names(pass: &Pass, compiled: &Compiled) -> Vec<Option<String>> {
+    return compiled
+        .shader
+        .textures
+        .iter()
+        .enumerate()
+        .map(|(slot, known)| pass.texture(slot).map(str::to_string).or_else(|| known.clone()))
+        .collect();
+}
