@@ -19,6 +19,8 @@ mod chance;
 mod reader;
 mod script;
 
+pub use wgpu;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]

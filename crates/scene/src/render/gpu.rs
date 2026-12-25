@@ -31,6 +31,16 @@ pub struct Sheet {
 }
 
 impl Gpu {
+    pub fn open() -> Result<Self, Error> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        return pollster::block_on(Self::new(&instance, None));
+    }
+
+    pub fn wait(&self) -> Result<(), Error> {
+        let done = self.device.poll(wgpu::PollType::wait_indefinitely());
+        return done.map(|_| ()).map_err(|error| Error::Gpu(error.to_string()));
+    }
+
     pub async fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, Error> {
         let options = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,

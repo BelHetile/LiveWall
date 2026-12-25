@@ -1,0 +1,57 @@
+use crate::Error;
+use crate::render::Renderer;
+use crate::render::gpu::Gpu;
+
+const STEP: f32 = 1.0 / 30.0;
+const PIXEL: u32 = 4;
+
+pub struct Still {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>, Error> {
+    let (width, height) = (texture.width(), texture.height());
+    let line = width * PIXEL;
+    let row = line.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("still"),
+        size: u64::from(row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("still") });
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.wait()?;
+    let mapped = buffer.slice(..).get_mapped_range().map_err(|error| Error::Gpu(error.to_string()))?;
+    let mut pixels = Vec::with_capacity(mapped.len());
+    for bytes in mapped.chunks(row as usize) {
+        pixels.extend_from_slice(&bytes[..line as usize]);
+    }
+    return Ok(pixels);
+}
+
+impl Renderer {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    pub fn still(&mut self, gpu: &Gpu, seconds: f32, longest: u32) -> Result<Still, Error> {
+        let [width, height] = self.size();
+        let scale = longest.min(gpu.max_side) as f32 / width.max(height);
+        let fitted = |side: f32| ((side * scale).round() as u32).max(1);
+        let (width, height) = (fitted(width), fitted(height));
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.target(width, height, format);
+        for _ in 0..(seconds / STEP).ceil() as u32 {
+            self.advance(STEP);
+        }
+        self.draw(&target.view, format, width, height);
+        return Ok(Still { width, height, pixels: read(gpu, &target.texture)? });
+    }
+}

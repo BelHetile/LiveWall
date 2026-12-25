@@ -5,6 +5,7 @@ mod layer;
 mod library;
 mod post;
 mod shade;
+mod still;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -22,6 +23,7 @@ pub use crate::render::library::{Film, Host, Plain};
 use crate::render::library::{Library, Stage};
 use crate::render::post::Bloom;
 use crate::render::shade::Frame;
+pub use crate::render::still::Still;
 use crate::script::Scripts;
 use crate::value::Data;
 
@@ -177,17 +179,17 @@ impl Renderer {
         return problems;
     }
 
-    pub fn size(&self) -> Vec2 {
-        return self.library.scene_size();
+    pub fn size(&self) -> [f32; 2] {
+        return self.library.scene_size().to_array();
     }
 
     pub fn set_property(&mut self, name: &str, data: &Data) {
         self.board.borrow_mut().set_property(name, data);
     }
 
-    pub fn point(&mut self, pointer: Vec2, pressed: bool) {
+    pub fn point(&mut self, pointer: [f32; 2], pressed: bool) {
         let mut board = self.board.borrow_mut();
-        board.pointer = pointer.clamp(Vec2::ZERO, Vec2::ONE);
+        board.pointer = Vec2::from_array(pointer).clamp(Vec2::ZERO, Vec2::ONE);
         board.pressed = pressed;
     }
 

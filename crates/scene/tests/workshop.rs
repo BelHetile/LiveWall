@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -27,7 +26,7 @@ fn is_texture(name: &str) -> bool {
 #[test]
 fn every_installed_wallpaper_is_recognised() {
     let mut problems = Vec::new();
-    let (mut scenes, mut films, mut presets, mut refused, mut textures) = (0, 0, 0, 0, 0);
+    let (mut scenes, mut films, mut refused, mut textures) = (0, 0, 0, 0);
     for folder in folders() {
         let mut problem = |text: String| problems.push(format!("{}: {text}", folder.display()));
         let packed = match bundle::open(&folder) {
@@ -36,11 +35,7 @@ fn every_installed_wallpaper_is_recognised() {
                 films += 1;
                 continue;
             }
-            Ok(Bundle::Preset(_)) => {
-                presets += 1;
-                continue;
-            }
-            Err(Error::Unsupported(_)) => {
+            Ok(Bundle::Preset(_)) | Err(Error::Unsupported(_)) => {
                 refused += 1;
                 continue;
             }
@@ -61,7 +56,7 @@ fn every_installed_wallpaper_is_recognised() {
             }
         }
     }
-    println!("{scenes} scenes with {textures} textures, {films} films, {presets} presets, {refused} refused");
+    println!("{scenes} scenes with {textures} textures, {films} films, {refused} refused");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -70,8 +65,7 @@ fn every_installed_scene_draws() {
     let Some(engine) = std::env::var_os("LW_WE_ASSETS").map(PathBuf::from) else {
         return;
     };
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(gpu) = pollster::block_on(Gpu::new(&instance, None)).map(Rc::new) else {
+    let Ok(gpu) = Gpu::open().map(Rc::new) else {
         return;
     };
     let failures = Arc::new(Mutex::new(Vec::new()));
@@ -79,7 +73,7 @@ fn every_installed_scene_draws() {
     gpu.device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         seen.lock().expect("failures").push(error.to_string());
     }));
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
     let target = gpu.target(480, 270, format);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("scene.pkg");
@@ -88,16 +82,19 @@ fn every_installed_scene_draws() {
         let Ok(Bundle::Scene(packed)) = bundle::open(&folder) else { continue };
         std::fs::write(&path, &packed.bytes).expect("write");
         let cover = bundle::cover(&path).expect("cover");
-        if cover.preview.is_none() || cover.project != packed.project {
+        if cover.preview.is_none() || cover.project.properties != packed.project.properties {
             problems.push(format!("{}: the preview or the project is lost", folder.display()));
         }
         let opened = bundle::load(&path, Some(engine.clone())).expect("load");
-        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &BTreeMap::new());
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &packed.chosen);
         for _ in 0..5 {
             renderer.advance(0.1);
             renderer.draw(&target.view, format, 480, 270);
         }
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let still = renderer.still(&gpu, 0.1, 256).expect("still");
+        if still.width.max(still.height) != 256 || still.pixels.len() != (still.width * still.height * 4) as usize {
+            problems.push(format!("{}: the still is {}×{}", folder.display(), still.width, still.height));
+        }
         let lost = std::mem::take(&mut *failures.lock().expect("failures"));
         problems.extend(lost.iter().map(|error| format!("{}: {error}", folder.display())));
         let left_out =

@@ -29,6 +29,7 @@ pub enum Bundle {
 pub struct Packed {
     pub bytes: Vec<u8>,
     pub project: Project,
+    pub chosen: BTreeMap<String, Value>,
     pub size: (u32, u32),
     pub sound: Option<String>,
 }
@@ -56,8 +57,9 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
     let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
     let note = std::fs::read(folder.join(PROJECT)).map_err(|_| Error::Missing(PROJECT.to_string()))?;
     let project = Project::parse(&note).ok_or(Error::Format("project.json is damaged"))?;
-    if project.base.is_some() {
-        return Ok(Bundle::Preset(project));
+    if let Some(base) = &project.base {
+        let near = folder.parent().and_then(|parent| inside(parent, base)).filter(|base| is_project(base));
+        return near.map_or_else(|| Ok(Bundle::Preset(project.clone())), |base| preset(&project, folder, &base));
     }
     return match project.kind {
         Kind::Web => Err(Error::Unsupported("a web wallpaper".to_string())),
@@ -74,6 +76,24 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
             packed(package, folder).map(Bundle::Scene)
         }
     };
+}
+
+fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error> {
+    let note = std::fs::read(base.join(PROJECT))?;
+    if Project::parse(&note).is_some_and(|base| base.base.is_some()) {
+        return Err(Error::Format("a preset of another preset"));
+    }
+    let Bundle::Scene(mut packed) = open(base)? else {
+        return Err(Error::Unsupported("a preset without a scene".to_string()));
+    };
+    packed.chosen = packed.project.chosen(&project.preset);
+    let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside(folder, name)?).ok());
+    if let (Some(name), Some(preview)) = (&packed.project.preview, preview) {
+        packed.bytes = Package::parse(packed.bytes)?.extended(&[(name, &preview)])?;
+    }
+    packed.project.title.clone_from(&project.title);
+    packed.project.workshop.clone_from(&project.workshop);
+    return Ok(Bundle::Scene(packed));
 }
 
 pub fn cover(path: &Path) -> Result<Cover, Error> {
@@ -141,7 +161,7 @@ fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
         extra.extend(preview.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
     }
     let bytes = if extra.is_empty() { package.into_bytes() } else { package.extended(&extra)? };
-    return Ok(Packed { bytes, project, size, sound });
+    return Ok(Packed { bytes, project, chosen: BTreeMap::new(), size, sound });
 }
 
 fn gather(folder: &Path) -> Result<Package, Error> {
@@ -244,6 +264,38 @@ mod tests {
         let packed = opened(&dir.path().join("a.pkg"));
         assert_eq!((packed.project, packed.bytes), (Project::default(), bytes));
         assert!(cover(&dir.path().join("a.pkg")).expect("cover").preview.is_none());
+    }
+
+    #[test]
+    fn a_preset_brings_its_scene_when_both_are_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = json!({ "title": "Lake", "type": "scene", "file": "scene.json", "preview": "a.gif", "general": {
+            "properties": { "speed": { "type": "slider", "value": 1 }, "night": { "type": "bool", "value": false } },
+        } });
+        write(dir.path(), "111/scene.json", scene());
+        write(dir.path(), "111/a.gif", "day");
+        write(dir.path(), "111/project.json", base.to_string());
+        let note = json!({ "title": "Lake at night", "dependency": "111", "preview": "b.jpg", "preset": {
+            "speed": 1, "night": true, "alignment": 2,
+        } });
+        write(dir.path(), "222/project.json", note.to_string());
+        write(dir.path(), "222/b.jpg", "night");
+        let packed = opened(&dir.path().join("222"));
+        assert_eq!(packed.project.title, "Lake at night");
+        assert_eq!(packed.chosen, BTreeMap::from([("night".to_string(), json!(true))]));
+        write(dir.path(), "kept.pkg", &packed.bytes);
+        assert_eq!(cover(&dir.path().join("kept.pkg")).expect("cover").preview.as_deref(), Some(&b"night"[..]));
+        std::fs::remove_file(dir.path().join("111/project.json")).expect("remove");
+        assert!(
+            matches!(open(&dir.path().join("222")), Ok(Bundle::Preset(preset)) if preset.base.as_deref() == Some("111"))
+        );
+        let note = json!({ "dependency": "../111", "preset": {} });
+        write(dir.path(), "111/project.json", base.to_string());
+        write(dir.path(), "222/project.json", note.to_string());
+        assert!(matches!(open(&dir.path().join("222")), Ok(Bundle::Preset(_))), "names never leave the folder");
+        let note = json!({ "dependency": "222", "preset": {} });
+        write(dir.path(), "222/project.json", note.to_string());
+        assert!(open(&dir.path().join("222")).is_err(), "a preset cannot be its own scene");
     }
 
     #[test]
