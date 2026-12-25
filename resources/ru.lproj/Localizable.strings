@@ -1024,8 +1024,8 @@
 	<string>Настройки</string>
 	<key>Settings…</key>
 	<string>Настройки…</string>
-	<key>Shaders and textures scenes share</key>
-	<string>Общие для всех сцен шейдеры и текстуры</string>
+	<key>Shared shaders and textures</key>
+	<string>Общие шейдеры и текстуры</string>
 	<key>Shortcut</key>
 	<string>Сочетание</string>
 	<key>Shortcuts</key>

@@ -919,7 +919,7 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Steam
         "Wallpaper Engine Scenes",
         &[
             line(mtm, "Frame Rate", Some("Higher is smoother and uses more energy"), &rate),
-            line(mtm, "Scene Files", Some("Shaders and textures scenes share"), &files_row),
+            line(mtm, "Scene Files", Some("Shared shaders and textures"), &files_row),
             line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
         ],
     );
