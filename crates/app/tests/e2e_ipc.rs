@@ -24,6 +24,8 @@ fn ipc_end_to_end() {
     settle(&guard);
     wallpaper_transitions();
     settle(&guard);
+    a_scene_plays();
+    settle(&guard);
     second_instance_exits();
     stale_socket_recovers();
     settle(&guard);
@@ -144,6 +146,55 @@ fn wallpaper_transitions() {
     sandbox.reap();
 }
 
+fn a_scene_plays() {
+    println!("e2e_ipc: a scene plays and takes its settings");
+    let sandbox = Sandbox::new("scene");
+    let folder = sandbox.path().join("Plain");
+    let engine = sandbox.path().join("engine/assets");
+    let scene = r#"{"general":{"clearcolor":{"user":"tint","value":"1 0.5 0"},
+        "orthogonalprojection":{"width":1280,"height":720}},"objects":[]}"#;
+    let project = r#"{"type":"scene","file":"scene.json","title":"Plain","general":{"properties":{
+        "tint":{"type":"color","text":"Tint","value":"1 0.5 0"}}}}"#;
+    for (path, content) in [
+        (folder.join("scene.json"), scene),
+        (folder.join("project.json"), project),
+        (engine.join("shaders/common.h"), ""),
+        (engine.join("materials/util/white.tex"), ""),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, content).expect("write");
+    }
+    sandbox.launch();
+    let socket = sandbox.socket();
+    err(&socket, &["workshop", "files", "--folder", &folder.to_string_lossy()]);
+    ok_json(&socket, &["workshop", "files", "--folder", &sandbox.path().join("engine").to_string_lossy()]);
+    let added = ok_json(&socket, &["library", "add", &folder.to_string_lossy()]);
+    let id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
+    let list = ok_json(&socket, &["library", "list"]);
+    assert_eq!(list["data"]["items"][0]["kind"], serde_json::json!("scene"), "kind: {list}");
+    ok_json(&socket, &["apply", "--item", &id, "--target", "default"]);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let windows = ok_json(&socket, &["windows"]);
+        let shown = windows["data"]["windows"].as_array().cloned().unwrap_or_default();
+        if !shown.is_empty() && shown.iter().all(|window| window["ready"] == serde_json::json!(true)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the scene drew nothing: {windows}");
+        std::thread::sleep(POLL);
+    }
+    let settings = ok_json(&socket, &["properties", &id]);
+    assert_eq!(settings["data"][0]["name"], serde_json::json!("tint"), "settings of the scene: {settings}");
+    ok_json(&socket, &["set-property", &id, "tint", "0 0 1"]);
+    let settings = ok_json(&socket, &["properties", &id]);
+    assert_eq!(settings["data"][0]["value"], serde_json::json!("0 0 1"), "changed setting: {settings}");
+    ok_json(&socket, &["set-property", &id, "tint"]);
+    err(&socket, &["set-property", &id, "missing", "1"]);
+    ok_json(&socket, &["quit"]);
+    sandbox.reap();
+}
+
 fn await_single_node(socket: &Path, item: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -207,6 +258,7 @@ fn every_verb() {
     ok_json(&socket, &["probe", "/nonexistent.png"]);
     ok_json(&socket, &["optimize-cancel", MISSING]);
     ok_json(&socket, &["download-cancel", MISSING]);
+    ok_json(&socket, &["workshop", "sign-out"]);
 
     err(&socket, &["library", "rename", MISSING, "--title", "x"]);
     err(&socket, &["set-item", MISSING, "--volume", "0.5"]);
@@ -217,6 +269,9 @@ fn every_verb() {
     err(&socket, &["tools-install", "ffmpeg"]);
     err(&socket, &["download", "ftp://example.invalid/x", "--no-wait"]);
     err(&socket, &["settings", "set", r#"{"volume":"loud"}"#]);
+    err(&socket, &["properties", &id]);
+    err(&socket, &["set-property", MISSING, "speed", "2"]);
+    err(&socket, &["workshop", "download", "not a link", "--no-wait"]);
 
     let folder = ok_json(&socket, &["folder", "create", "F"]);
     let folder_id = folder["data"]["id"].as_str().expect("folder id").to_string();
