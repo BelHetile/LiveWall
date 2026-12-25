@@ -1,6 +1,8 @@
 pub mod files;
+pub mod material;
 pub mod package;
 pub mod project;
+pub mod shader;
 pub mod texture;
 pub mod value;
 
