@@ -1,0 +1,19 @@
+[package]
+name = "livewall-workshop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wallpaper Engine Workshop search and downloads for LiveWall"
+
+[lib]
+name = "workshop"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+flate2.workspace = true
