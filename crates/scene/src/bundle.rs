@@ -50,8 +50,17 @@ pub fn is_project(folder: &Path) -> bool {
     return folder.join(PROJECT).is_file();
 }
 
+pub fn accepts(path: &Path) -> bool {
+    let project = path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(PROJECT));
+    return project || is_package(path) || (path.is_dir() && is_project(path));
+}
+
+fn is_package(path: &Path) -> bool {
+    return path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PACKAGE)) && !path.is_dir();
+}
+
 pub fn open(path: &Path) -> Result<Bundle, Error> {
-    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PACKAGE)) {
+    if is_package(path) {
         return packed(Package::open(path)?, path.parent().unwrap_or(Path::new(""))).map(Bundle::Scene);
     }
     let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
@@ -223,7 +232,9 @@ mod tests {
         write(folder, "scene.pkg", pack(&[("scene.json", scene().as_bytes())]).expect("pack"));
         write(folder, "project.json", note("scene.json"));
         write(folder, "preview.gif", "picture");
+        assert!(!accepts(&folder.join("preview.gif")) && !accepts(&folder.join("gone")));
         for start in [folder.to_path_buf(), folder.join("project.json"), folder.join("scene.pkg")] {
+            assert!(accepts(&start), "{}", start.display());
             let packed = opened(&start);
             assert_eq!((packed.project.title.as_str(), packed.size), ("Lake", (2560, 1440)));
             assert_eq!(packed.sound.as_deref(), Some("mp3"));

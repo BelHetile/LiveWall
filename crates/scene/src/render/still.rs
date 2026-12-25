@@ -55,3 +55,29 @@ impl Renderer {
         return Ok(Still { width, height, pixels: read(gpu, &target.texture)? });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::bundle;
+    use crate::package::pack;
+    use crate::render::Plain;
+
+    #[test]
+    fn a_still_has_the_shape_and_the_colors_of_the_scene() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else { return };
+        let scene = br#"{"general":{"clearcolor":"1 0.5 0","orthogonalprojection":{"width":320,"height":180}}}"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("plain.pkg");
+        std::fs::write(&path, pack(&[("scene.json", scene)]).expect("pack")).expect("write");
+        let opened = bundle::load(&path, None).expect("load");
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &BTreeMap::new());
+        let still = renderer.still(&gpu, 0.5, 100).expect("still");
+        assert_eq!((still.width, still.height, still.pixels.len()), (100, 56, 100 * 56 * 4));
+        let near = |pixel: &[u8]| pixel.iter().zip([255_u8, 128, 0, 255]).all(|(have, want)| have.abs_diff(want) <= 1);
+        assert!(still.pixels.chunks(4).all(near), "{:?}", &still.pixels[..4]);
+    }
+}
