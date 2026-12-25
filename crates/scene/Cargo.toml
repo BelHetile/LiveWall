@@ -1,0 +1,28 @@
+[package]
+name = "livewall-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wallpaper Engine scenes for LiveWall"
+
+[lib]
+name = "scene"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+glam.workspace = true
+pollster.workspace = true
+rquickjs.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
+tempfile.workspace = true
