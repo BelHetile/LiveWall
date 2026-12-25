@@ -294,8 +294,6 @@
 	<string>Сменить режим заполнения</string>
 	<key>Cycles through the current folder</key>
 	<string>По кругу в текущей папке</string>
-	<key>DepotDownloader is not installed</key>
-	<string>DepotDownloader не установлен</string>
 	<key>DESKTOP</key>
 	<string>РАБОЧИЙ СТОЛ</string>
 	<key>Daily</key>
@@ -544,6 +542,8 @@
 	<string>Установить DepotDownloader?</string>
 	<key>Install download tools?</key>
 	<string>Установить инструменты для загрузки?</string>
+	<key>Installing DepotDownloader…</key>
+	<string>Установка DepotDownloader…</string>
 	<key>it is a preset; add it together with the wallpaper it changes</key>
 	<string>это набор настроек — добавьте его вместе с обоями, к которым он относится</string>
 	<key>Keys</key>

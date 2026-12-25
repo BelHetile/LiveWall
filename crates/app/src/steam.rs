@@ -43,6 +43,7 @@ pub enum Work {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
     Queued,
+    Installing,
     Connecting,
     SignIn(Code),
     Downloading(f64),
@@ -56,6 +57,7 @@ pub enum JobState {
 #[serde(rename_all = "kebab-case")]
 pub enum Phase {
     Queued,
+    Installing,
     Connecting,
     SignIn,
     Downloading,
@@ -120,6 +122,7 @@ impl JobState {
     fn phase(&self) -> Phase {
         return match self {
             Self::Queued => Phase::Queued,
+            Self::Installing => Phase::Installing,
             Self::Connecting => Phase::Connecting,
             Self::SignIn(_) => Phase::SignIn,
             Self::Downloading(_) => Phase::Downloading,
@@ -163,7 +166,9 @@ impl Record {
             JobState::Importing => (1.0, None, None, None),
             JobState::Done { item } => (1.0, None, item.clone(), None),
             JobState::Failed { reason } => (0.0, None, None, Some(reason.clone())),
-            JobState::Queued | JobState::Connecting | JobState::Cancelled => (0.0, None, None, None),
+            JobState::Queued | JobState::Installing | JobState::Connecting | JobState::Cancelled => {
+                (0.0, None, None, None)
+            }
         };
         let workshop = if let Work::Item(id) = self.work { Some(id) } else { None };
         let (id, title, state) = (id.to_string(), self.title.clone(), self.state.phase());
@@ -315,7 +320,12 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Vec<Item>, Strin
     let _turn = shared.turn.lock().await;
     let folder = spec.incoming.join(id);
     std::fs::create_dir_all(&folder).map_err(|error| format!("cannot create download dir: {error}"))?;
-    let tool = tools::locate(ToolKind::DepotDownloader, &spec.tools).ok_or("DepotDownloader is not installed")?;
+    let tool = if let Some(tool) = tools::locate(ToolKind::DepotDownloader, &spec.tools) {
+        tool
+    } else {
+        shared.set(id, JobState::Installing);
+        tools::install(ToolKind::DepotDownloader, &spec.tools).await?
+    };
     let run = Run { id, tool: &tool, shared };
     let Work::Item(item) = spec.work else {
         let (list, target) = (folder.join(LIST), folder.join(ENGINE));

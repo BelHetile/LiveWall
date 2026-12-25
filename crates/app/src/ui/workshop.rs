@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -122,6 +122,7 @@ pub struct Workshop {
     query: Query,
     page: Page,
     images: HashMap<u64, Retained<NSImage>>,
+    asked: HashSet<u64>,
 }
 
 fn size_text(bytes: u64) -> String {
@@ -154,6 +155,7 @@ fn about(entry: &Entry) -> String {
 fn stage(job: &JobReport) -> String {
     return match job.state {
         Phase::Queued => tr("Waiting for other downloads…"),
+        Phase::Installing => tr("Installing DepotDownloader…"),
         Phase::SignIn => tr("Waiting for you to sign in to Steam…"),
         Phase::Downloading => trf("Downloading %@", &[text(format!("{:.0}%", job.progress * 100.0))]),
         Phase::Importing => tr("Adding to library…"),
@@ -236,18 +238,22 @@ impl CardView {
         unsafe { self.ivars().image.setContents(Some(image)) };
     }
 
-    fn sync(&self, entry: &Entry, steam: &Steam) {
+    fn sync(&self, entry: &Entry, steam: &Steam, asked: bool) {
         let ivars = self.ivars();
         let job = steam.job(entry.id);
-        let owned = steam.owned.contains(&entry.id);
-        let (title, enabled) = match (job, owned) {
-            (Some(job), _) => ("Cancel", job.state != Phase::Importing),
-            (None, true) => ("In Library", false),
-            (None, false) => ("Download", true),
+        let (title, enabled) = match job {
+            Some(job) => ("Cancel", job.state != Phase::Importing),
+            None if steam.owned.contains(&entry.id) => ("In Library", false),
+            None => ("Download", !asked),
+        };
+        let line = match job {
+            Some(job) => stage(job),
+            None if asked => tr("Connecting to Steam…"),
+            None => about(entry),
         };
         ivars.button.setTitle(&widgets::ns(title));
         ivars.button.setEnabled(enabled);
-        ivars.meta.setStringValue(&widgets::raw(&job.map_or_else(|| about(entry), stage)));
+        ivars.meta.setStringValue(&widgets::raw(&line));
         ivars.progress.set(job.map(|job| job.progress));
         self.paint();
     }
@@ -451,6 +457,7 @@ impl Workshop {
             query: Query { page: 1, ..Query::default() },
             page: Page::default(),
             images: HashMap::new(),
+            asked: HashSet::new(),
         };
     }
 
@@ -567,7 +574,7 @@ impl Workshop {
 
     pub fn sync(&self, steam: &Steam) {
         for (entry, card) in self.page.entries.iter().zip(self.browser.ivars().cards.borrow().iter()) {
-            card.sync(entry, steam);
+            card.sync(entry, steam, self.asked.contains(&entry.id));
         }
         let fetching = steam.fetches_files();
         self.banner.setHidden(steam.files);
@@ -579,8 +586,25 @@ impl Workshop {
         self.banner_buttons.iter().for_each(|button| button.setHidden(fetching.is_some()));
     }
 
-    pub fn entry(&self, index: isize) -> Option<&Entry> {
-        return self.page.entries.get(usize::try_from(index).ok()?);
+    pub fn get(&mut self, index: isize, steam: &Steam) {
+        let Some(id) = usize::try_from(index).ok().and_then(|index| self.page.entries.get(index)).map(|entry| entry.id)
+        else {
+            return;
+        };
+        let request = if let Some(job) = steam.job(id) {
+            Request::DownloadCancel { id: job.id.clone() }
+        } else {
+            self.asked.insert(id);
+            Request::WorkshopDownload { item: id.to_string(), consent: false }
+        };
+        self.sync(steam);
+        app::with(|app| app.submit(request));
+    }
+
+    pub fn settle(&mut self, item: &str, steam: &Steam) {
+        if link::identifier(item).is_some_and(|id| self.asked.remove(&id)) {
+            self.sync(steam);
+        }
     }
 }
 
@@ -595,14 +619,6 @@ fn fetch(id: u64, url: String) {
         });
         return None;
     });
-}
-
-pub fn get(entry: &Entry, steam: &Steam) {
-    let request = match steam.job(entry.id) {
-        Some(job) => Request::DownloadCancel { id: job.id.clone() },
-        None => Request::WorkshopDownload { item: entry.id.to_string(), consent: false },
-    };
-    app::with(|app| app.submit(request));
 }
 
 #[cfg(test)]

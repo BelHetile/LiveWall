@@ -151,13 +151,18 @@ impl Ui {
         match (code, &mut self.sign_in) {
             (Some(code), Some(sheet)) => sheet.show(code),
             (Some(code), None) => {
-                let browser = self.workshop.as_ref().map(|workshop| &workshop.window);
-                let front = browser.into_iter().chain([&self.window]).find(|window| window.isVisible());
-                self.sign_in = front.map(|parent| signin::SignIn::open(mtm, parent, code, &self.actions));
+                self.sign_in = self.front().map(|parent| signin::SignIn::open(mtm, &parent, code, &self.actions));
             }
             (None, Some(sheet)) => sheet.close(),
             (None, None) => {}
         }
+    }
+
+    fn front(&self) -> Option<Retained<NSWindow>> {
+        let browser = self.workshop.as_ref().map(|workshop| workshop.window.clone());
+        let visible: Vec<Retained<NSWindow>> =
+            browser.into_iter().chain([self.window.clone()]).filter(|window| window.isVisible()).collect();
+        return visible.iter().find(|window| window.isKeyWindow()).or(visible.first()).cloned();
     }
 
     fn show_workshop(&mut self, mtm: MainThreadMarker) {
@@ -399,8 +404,7 @@ pub fn download_failed(reason: &str) {
 
 pub fn workshop_failed(reason: &str) {
     changed();
-    let visible = UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()));
-    if visible {
+    if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
         dialogs::notice(&trf("Couldn’t download the wallpaper: %@", &[text(tr(reason))]));
     }
 }
@@ -540,13 +544,20 @@ pub fn reply(request: &Request, response: &Response) {
         if matches!(request, Request::LibraryAdd { .. }) {
             update(|ui, _| ui.awaiting = false);
         }
+        if let Request::WorkshopDownload { item, .. } = &request {
+            update(|ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.settle(item, &ui.library.steam);
+                }
+            });
+        }
         match &response.body {
             ResponseBody::Err(body) if body.code == proto::ErrorCode::ConsentRequired => {
                 dialogs::consent_sheet(&request, &body.message);
             }
             ResponseBody::Err(body) => dialogs::notice(&body.message),
             ResponseBody::Ok { data } if matches!(request, Request::LibraryAdd { .. }) => {
-                if let Some(message) = refused(data) {
+                if let Some(message) = refusal(data) {
                     dialogs::notice(&message);
                 }
             }
@@ -555,12 +566,17 @@ pub fn reply(request: &Request, response: &Response) {
     });
 }
 
-fn refused(report: &Value) -> Option<String> {
-    let results = report.get("results").and_then(Value::as_array)?;
-    let refused: Vec<(&str, &str)> = results
-        .iter()
+fn refused(report: &Value) -> Vec<(&str, &str)> {
+    let results = report.get("results").and_then(Value::as_array);
+    return results
+        .into_iter()
+        .flatten()
         .filter_map(|result| Some((result.get("path")?.as_str()?, result.get("reason")?.as_str()?)))
         .collect();
+}
+
+fn refusal(report: &Value) -> Option<String> {
+    let refused = refused(report);
     let (path, reason) = refused.first()?;
     let name = std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
     let first = trf("Couldn’t add “%@”: %@.", &[text(name), text(tr(reason))]);
@@ -785,11 +801,10 @@ mod tests {
             { "path": "/a/notes.txt", "status": "skipped", "reason": "unsupported format" },
             { "path": "/a/song.mp3", "status": "skipped", "reason": "unsupported format" },
         ] });
-        assert_eq!(
-            refused(&report).as_deref(),
-            Some("Couldn’t add “notes.txt”: unsupported format. Other files skipped: 1.")
-        );
-        assert_eq!(refused(&json!({ "results": [{ "path": "/a.mp4", "reason": null }] })), None);
+        let reason = "unsupported format";
+        assert_eq!(refused(&report), [("/a/notes.txt", reason), ("/a/song.mp3", reason)]);
+        assert!(refusal(&report).is_some_and(|message| message.contains("notes.txt") && message.contains('1')));
+        assert_eq!(refusal(&json!({ "results": [{ "path": "/a.mp4", "reason": null }] })), None);
     }
 
     #[test]

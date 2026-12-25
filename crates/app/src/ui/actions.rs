@@ -19,7 +19,7 @@ use crate::ui::state::{
 use crate::ui::widgets::{NumberField, ns};
 use crate::ui::{
     UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, selected_index, send, submit,
-    sync_inspector, toolbar, update, view, workshop,
+    sync_inspector, toolbar, update, view,
 };
 
 const VOLUME_ON: f64 = 0.6;
@@ -219,8 +219,8 @@ define_class!(
         fn workshop_get(&self, sender: &NSButton) {
             let index = sender.tag();
             later(move |ui, _| {
-                if let Some(entry) = ui.workshop.as_ref().and_then(|workshop| workshop.entry(index)) {
-                    workshop::get(entry, &ui.library.steam);
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.get(index, &ui.library.steam);
                 }
             });
         }

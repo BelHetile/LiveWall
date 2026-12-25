@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app;
 use crate::i18n::{Arg, text, tr, trf};
 use crate::ui::widgets::{self, ns, raw};
-use crate::ui::{UI, later, submit};
+use crate::ui::{UI, Ui, later, submit};
 
 const NAME_WIDTH: f64 = 260.0;
 pub const PRIVATE_HIDE_TAG: isize = 1;
@@ -28,8 +28,7 @@ const STEAM_CONSENT: &str = "LiveWall downloads from Steam with DepotDownloader,
 
 fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
     alert.window().setPreventsApplicationTerminationWhenModal(false);
-    let Some(window) = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone())).filter(|window| window.isVisible())
-    else {
+    let Some(window) = UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)) else {
         done(alert.runModal());
         return;
     };

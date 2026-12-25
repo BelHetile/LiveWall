@@ -506,7 +506,6 @@ impl App {
                 });
             }
             Request::WorkshopDownload { item, consent } => self.start_workshop_download(&item, consent, reply),
-            Request::WorkshopFiles { folder: None, consent } => self.start_scene_files(consent, reply),
             other => {
                 let response = self.dispatch(&other);
                 let _ = reply.send(response);
@@ -653,8 +652,8 @@ impl App {
             let Some(entry) = entry else {
                 return Response::err(ErrorCode::NotFound, NOT_SHOWABLE);
             };
-            if let Err((code, message)) = require_tool(tools::ToolKind::DepotDownloader, &spec.tools, consent).await {
-                return Response::err(code, message);
+            if let Err(response) = may_download(&spec, consent) {
+                return response;
             }
             spec.title = entry.title;
             let job = queue.enqueue(spec);
@@ -666,18 +665,14 @@ impl App {
         });
     }
 
-    fn start_scene_files(&mut self, consent: bool, reply: oneshot::Sender<Response>) {
-        let consent = consent || self.settings.tools.install_consent;
+    fn start_scene_files(&mut self, consent: bool) -> Response {
         let spec = self.workshop_spec(Work::Files, SCENE_FILES.to_string());
-        let queue = Arc::clone(&self.workshop);
-        self.reply_with(reply, async move {
-            if let Err((code, message)) = require_tool(tools::ToolKind::DepotDownloader, &spec.tools, consent).await {
-                return Response::err(code, message);
-            }
-            let job = queue.enqueue(spec);
-            crate::ui::changed();
-            return ok(&serde_json::json!({ "id": job, "state": "queued" }));
-        });
+        if let Err(response) = may_download(&spec, consent || self.settings.tools.install_consent) {
+            return response;
+        }
+        let job = self.workshop.enqueue(spec);
+        crate::ui::changed();
+        return ok(&serde_json::json!({ "id": job, "state": "queued" }));
     }
 
     pub fn choose_scene_files(&mut self, folder: &str) -> Response {
@@ -1729,9 +1724,9 @@ impl App {
             | Request::Download { .. }
             | Request::WorkshopSearch { .. }
             | Request::WorkshopDownload { .. }
-            | Request::WorkshopFiles { folder: None, .. }
             | Request::Rotate { .. } => Response::err(ErrorCode::Internal, "request is handled asynchronously"),
             Request::WorkshopFiles { folder: Some(folder), .. } => self.choose_scene_files(folder),
+            Request::WorkshopFiles { folder: None, consent } => self.start_scene_files(*consent),
             Request::WorkshopSignOut => self.workshop_sign_out(),
             Request::FolderIcon { id, icon } => self.set_folder_icon(parse_folder(id)?, icon.as_deref()),
             Request::Properties { item } => self.properties_report(parse_item(item)?)?,
@@ -2456,6 +2451,14 @@ async fn resolve_download(
         av1_hw,
     };
     return Ok(queue.enqueue(spec));
+}
+
+fn may_download(spec: &steam::Spec, consent: bool) -> Result<(), Response> {
+    let kind = tools::ToolKind::DepotDownloader;
+    if consent || tools::locate(kind, &spec.tools).is_some() {
+        return Ok(());
+    }
+    return Err(Response::err(ErrorCode::ConsentRequired, format!("{kind} is not installed; consent required")));
 }
 
 async fn require_tool(
