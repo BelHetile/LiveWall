@@ -1,25 +1,21 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use scene::document::Document;
-use scene::files::Files;
+use scene::Error;
+use scene::bundle::{self, Bundle};
 use scene::package::Package;
-use scene::project::Project;
+use scene::render::Plain;
 use scene::render::gpu::Gpu;
-use scene::render::{Plain, Renderer};
 use scene::texture::Texture;
 
-fn packages() -> Vec<PathBuf> {
+fn folders() -> Vec<PathBuf> {
     let Some(root) = std::env::var_os("LW_WE_WORKSHOP") else {
         return Vec::new();
     };
-    let mut found: Vec<PathBuf> = std::fs::read_dir(root)
-        .expect("workshop folder")
-        .flatten()
-        .map(|entry| entry.path().join("scene.pkg"))
-        .filter(|path| path.is_file())
-        .collect();
+    let entries = std::fs::read_dir(root).expect("workshop folder").flatten().map(|entry| entry.path());
+    let mut found: Vec<PathBuf> = entries.filter(|folder| bundle::is_project(folder)).collect();
     found.sort();
     return found;
 }
@@ -29,29 +25,43 @@ fn is_texture(name: &str) -> bool {
 }
 
 #[test]
-fn every_installed_scene_unpacks() {
+fn every_installed_wallpaper_is_recognised() {
     let mut problems = Vec::new();
-    let (mut scenes, mut textures) = (0, 0);
-    for path in packages() {
-        let package = match Package::open(&path) {
-            Ok(package) => package,
+    let (mut scenes, mut films, mut presets, mut refused, mut textures) = (0, 0, 0, 0, 0);
+    for folder in folders() {
+        let mut problem = |text: String| problems.push(format!("{}: {text}", folder.display()));
+        let packed = match bundle::open(&folder) {
+            Ok(Bundle::Scene(packed)) => packed,
+            Ok(Bundle::Film { .. }) => {
+                films += 1;
+                continue;
+            }
+            Ok(Bundle::Preset(_)) => {
+                presets += 1;
+                continue;
+            }
+            Err(Error::Unsupported(_)) => {
+                refused += 1;
+                continue;
+            }
             Err(error) => {
-                problems.push(format!("{}: {error}", path.display()));
+                problem(error.to_string());
                 continue;
             }
         };
         scenes += 1;
-        if package.get("scene.json").is_none() {
-            problems.push(format!("{}: no scene.json", path.display()));
+        if packed.project.title.is_empty() || packed.size.0 < 64 || packed.size.1 < 64 {
+            problem(format!("“{}” is {:?}", packed.project.title, packed.size));
         }
+        let package = Package::parse(packed.bytes).expect("package");
         for name in package.names().filter(|name| is_texture(name)) {
             textures += 1;
             if let Err(error) = Texture::parse(package.get(name).unwrap_or_default()) {
-                problems.push(format!("{}: {name}: {error}", path.display()));
+                problem(format!("{name}: {error}"));
             }
         }
     }
-    println!("{scenes} scenes, {textures} textures");
+    println!("{scenes} scenes with {textures} textures, {films} films, {presets} presets, {refused} refused");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -71,25 +81,28 @@ fn every_installed_scene_draws() {
     }));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.target(480, 270, format);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scene.pkg");
     let mut problems = Vec::new();
-    for path in packages() {
-        let files = Files::new(Package::open(&path).expect("package"), Some(engine.clone()));
-        let document = Document::parse(&files.json("scene.json").expect("scene.json"));
-        let mut renderer = Renderer::new(Rc::clone(&gpu), files, document, Rc::new(Plain));
-        let project = std::fs::read(path.with_file_name("project.json")).ok();
-        for property in project.and_then(|bytes| Project::parse(&bytes)).unwrap_or_default().properties {
-            renderer.set_property(&property.name, &property.data(&property.value));
+    for folder in folders() {
+        let Ok(Bundle::Scene(packed)) = bundle::open(&folder) else { continue };
+        std::fs::write(&path, &packed.bytes).expect("write");
+        let cover = bundle::cover(&path).expect("cover");
+        if cover.preview.is_none() || cover.project != packed.project {
+            problems.push(format!("{}: the preview or the project is lost", folder.display()));
         }
+        let opened = bundle::load(&path, Some(engine.clone())).expect("load");
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &BTreeMap::new());
         for _ in 0..5 {
             renderer.advance(0.1);
             renderer.draw(&target.view, format, 480, 270);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
         let lost = std::mem::take(&mut *failures.lock().expect("failures"));
-        problems.extend(lost.iter().map(|error| format!("{}: {error}", path.display())));
+        problems.extend(lost.iter().map(|error| format!("{}: {error}", folder.display())));
         let left_out =
             renderer.problems().into_iter().filter(|problem| !problem.contains("film") && !problem.contains("font"));
-        problems.extend(left_out.map(|problem| format!("{}: {problem}", path.display())));
+        problems.extend(left_out.map(|problem| format!("{}: {problem}", folder.display())));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

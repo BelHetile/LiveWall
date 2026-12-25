@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use glam::Vec3;
 use serde_json::Value;
 
+use crate::condition;
 use crate::value::{self, Data};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +31,7 @@ pub struct Property {
     pub control: Control,
     pub value: Value,
     pub order: i64,
+    pub condition: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -37,6 +41,8 @@ pub struct Project {
     pub file: String,
     pub preview: Option<String>,
     pub workshop: Option<String>,
+    pub base: Option<String>,
+    pub preset: BTreeMap<String, Value>,
     pub properties: Vec<Property>,
 }
 
@@ -64,6 +70,7 @@ impl Project {
             "scene" => Kind::Scene,
             _ => guess(&file),
         };
+        let preset = root.get("preset").and_then(Value::as_object);
         let listed = root.pointer("/general/properties").and_then(Value::as_object);
         let mut properties: Vec<Property> =
             listed.into_iter().flatten().filter_map(|(name, note)| property(name, note)).collect();
@@ -74,8 +81,29 @@ impl Project {
             file,
             preview: text("preview"),
             workshop: text("workshopid"),
+            base: text("dependency"),
+            preset: preset.into_iter().flatten().map(|(name, value)| (name.clone(), value.clone())).collect(),
             properties,
         });
+    }
+
+    pub fn chosen(&self, values: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+        let known = |name: &str| self.properties.iter().find(|property| property.name == name);
+        let changed = |(name, value): &(&String, &Value)| {
+            return known(name).is_some_and(|property| !value.is_null() && property.value != **value);
+        };
+        return values.iter().filter(changed).map(|(name, value)| (name.clone(), value.clone())).collect();
+    }
+
+    pub fn shown(&self, changed: &BTreeMap<String, Value>) -> Vec<&Property> {
+        let value = |name: &str| {
+            let default = || self.properties.iter().find(|property| property.name == name).map(|found| &found.value);
+            return changed.get(name).or_else(default).cloned();
+        };
+        let visible = |property: &&Property| {
+            return property.condition.as_deref().is_none_or(|condition| condition::holds(condition, &value));
+        };
+        return self.properties.iter().filter(visible).collect();
     }
 }
 
@@ -116,6 +144,7 @@ fn property(name: &str, note: &Value) -> Option<Property> {
         control,
         value: note.get("value").cloned().unwrap_or(Value::Null),
         order: note.get("order").and_then(Value::as_i64).unwrap_or(0),
+        condition: note.get("condition").and_then(Value::as_str).map(str::to_string),
     });
 }
 
@@ -171,6 +200,30 @@ mod tests {
         assert_eq!(project.properties[2].control, Control::Choice(vec![("One".into(), "1".into())]));
         let Control::Slider { step, .. } = project.properties[1].control else { panic!("slider") };
         assert!((step - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn presets_name_their_scene_and_change_its_properties() {
+        let preset = project(&json!({ "dependency": "312", "title": "Night", "preset": {
+            "mode": "dark", "speed": 2, "volume": null, "alignment": 1,
+        } }));
+        assert_eq!(preset.base.as_deref(), Some("312"));
+        let scene = project(&json!({ "general": { "properties": {
+            "mode": { "type": "textinput", "value": "light", "order": 1 },
+            "speed": { "type": "slider", "value": 2, "order": 2 },
+            "volume": { "type": "slider", "value": 1, "order": 3 },
+            "stars": { "type": "bool", "value": true, "order": 4, "condition": "mode.value == \"dark\"" },
+        } } }));
+        let chosen = scene.chosen(&preset.preset);
+        assert_eq!(
+            chosen.iter().map(|(name, value)| (name.as_str(), value)).collect::<Vec<_>>(),
+            [("mode", &json!("dark"))]
+        );
+        let names = |changed: &BTreeMap<String, Value>| {
+            return scene.shown(changed).iter().map(|property| property.name.clone()).collect::<Vec<_>>();
+        };
+        assert_eq!(names(&BTreeMap::new()), ["mode", "speed", "volume"]);
+        assert_eq!(names(&chosen), ["mode", "speed", "volume", "stars"]);
     }
 
     #[test]

@@ -1,0 +1,272 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use serde_json::Value;
+
+use crate::Error;
+use crate::document::{Content, Document};
+use crate::files::{Files, inside};
+use crate::package::{self, Package};
+use crate::project::{Kind, Project};
+use crate::render::gpu::Gpu;
+use crate::render::{Host, Renderer};
+
+pub const PROJECT: &str = "project.json";
+pub const PACKAGE: &str = "pkg";
+const SCENE: &str = "scene.json";
+const MAX_FILES: usize = 20_000;
+const MAX_DEPTH: usize = 12;
+
+#[derive(Debug)]
+pub enum Bundle {
+    Scene(Packed),
+    Film { file: PathBuf, project: Project },
+    Preset(Project),
+}
+
+#[derive(Debug)]
+pub struct Packed {
+    pub bytes: Vec<u8>,
+    pub project: Project,
+    pub size: (u32, u32),
+    pub sound: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Cover {
+    pub project: Project,
+    pub preview: Option<Vec<u8>>,
+}
+
+pub struct Opened {
+    pub files: Files,
+    pub document: Document,
+    pub project: Project,
+}
+
+pub fn is_project(folder: &Path) -> bool {
+    return folder.join(PROJECT).is_file();
+}
+
+pub fn open(path: &Path) -> Result<Bundle, Error> {
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PACKAGE)) {
+        return packed(Package::open(path)?, path.parent().unwrap_or(Path::new(""))).map(Bundle::Scene);
+    }
+    let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
+    let note = std::fs::read(folder.join(PROJECT)).map_err(|_| Error::Missing(PROJECT.to_string()))?;
+    let project = Project::parse(&note).ok_or(Error::Format("project.json is damaged"))?;
+    if project.base.is_some() {
+        return Ok(Bundle::Preset(project));
+    }
+    return match project.kind {
+        Kind::Web => Err(Error::Unsupported("a web wallpaper".to_string())),
+        Kind::Application => Err(Error::Unsupported("an application wallpaper".to_string())),
+        Kind::Video => {
+            let file = inside(folder, &project.file).filter(|file| file.is_file());
+            let file = file.ok_or_else(|| Error::Missing(project.file.clone()))?;
+            Ok(Bundle::Film { file, project })
+        }
+        Kind::Scene => {
+            let file = inside(folder, &project.file).ok_or_else(|| Error::Missing(project.file.clone()))?;
+            let ready = file.with_extension(PACKAGE);
+            let package = if ready.is_file() { Package::open(&ready)? } else { gather(folder)? };
+            packed(package, folder).map(Bundle::Scene)
+        }
+    };
+}
+
+pub fn cover(path: &Path) -> Result<Cover, Error> {
+    let project = match package::read_one(path, PROJECT) {
+        Ok(note) => Project::parse(&note).unwrap_or_default(),
+        Err(Error::Missing(_)) => Project::default(),
+        Err(error) => return Err(error),
+    };
+    let preview = project.preview.as_deref().and_then(|name| package::read_one(path, name).ok());
+    return Ok(Cover { project, preview });
+}
+
+pub fn load(path: &Path, engine: Option<PathBuf>) -> Result<Opened, Error> {
+    let package = Package::open(path)?;
+    let project = package.get(PROJECT).and_then(Project::parse).unwrap_or_default();
+    let (_, document) = read(&package, &project)?;
+    return Ok(Opened { files: Files::new(package, engine), document, project });
+}
+
+impl Opened {
+    pub fn renderer(self, gpu: Rc<Gpu>, host: Rc<dyn Host>, changed: &BTreeMap<String, Value>) -> Renderer {
+        let mut renderer = Renderer::new(gpu, self.files, self.document, host);
+        for property in &self.project.properties {
+            let value = changed.get(&property.name).unwrap_or(&property.value);
+            renderer.set_property(&property.name, &property.data(value));
+        }
+        return renderer;
+    }
+}
+
+fn read(package: &Package, project: &Project) -> Result<(String, Document), Error> {
+    let named = [project.file.as_str(), SCENE].into_iter().find(|name| package.get(name).is_some());
+    let alone = || {
+        let mut top = package.names().filter(|name| !name.contains('/') && *name != PROJECT);
+        return top.find(|name| Path::new(name).extension().is_some_and(|extension| extension == "json"));
+    };
+    let name = named.or_else(alone).ok_or_else(|| Error::Missing(SCENE.to_string()))?.to_string();
+    let json = Files::json_of(package.get(&name).unwrap_or_default(), &name)?;
+    return Ok((name, Document::parse(&json)));
+}
+
+fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
+    let own = package.get(PROJECT).map(<[u8]>::to_vec);
+    let note = own.clone().or_else(|| std::fs::read(folder.join(PROJECT)).ok()).unwrap_or_default();
+    let mut project = Project::parse(&note).unwrap_or_default();
+    let (file, document) = read(&package, &project)?;
+    if own.is_none() && !project.file.is_empty() && !project.file.eq_ignore_ascii_case(&file) {
+        project = Project::default();
+    }
+    let sound = document.objects.iter().find_map(|object| match &object.content {
+        Content::Sound(sound) => sound.files.first().cloned(),
+        _ => None,
+    });
+    let sound = sound.map(|file| file.rsplit('.').next().unwrap_or_default().to_ascii_lowercase());
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pixels = |length: f32| length.clamp(1.0, 65_536.0).round() as u32;
+    let size = document.general.size.to_array().map(pixels).into();
+    let preview = project.preview.clone().and_then(|name| {
+        let bytes = std::fs::read(inside(folder, &name)?).ok()?;
+        return Some((name, bytes));
+    });
+    let mut extra: Vec<(&str, &[u8])> = Vec::new();
+    if own.is_none() && !project.file.is_empty() {
+        extra.push((PROJECT, &note));
+        extra.extend(preview.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
+    }
+    let bytes = if extra.is_empty() { package.into_bytes() } else { package.extended(&extra)? };
+    return Ok(Packed { bytes, project, size, sound });
+}
+
+fn gather(folder: &Path) -> Result<Package, Error> {
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut waiting = vec![(folder.to_path_buf(), String::new(), 0)];
+    while let Some((place, prefix, depth)) = waiting.pop() {
+        for entry in std::fs::read_dir(place)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = entry.file_type()?;
+            if name.starts_with('.') || depth > MAX_DEPTH || found.len() > MAX_FILES {
+                continue;
+            }
+            if kind.is_dir() {
+                waiting.push((entry.path(), format!("{prefix}{name}/"), depth + 1));
+            } else if kind.is_file() && !(prefix.is_empty() && name.eq_ignore_ascii_case(PROJECT)) {
+                found.push((format!("{prefix}{name}"), std::fs::read(entry.path())?));
+            }
+        }
+    }
+    let files: Vec<(&str, &[u8])> = found.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    return Package::parse(package::pack(&files)?);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::package::pack;
+
+    fn write(folder: &Path, name: &str, content: impl AsRef<[u8]>) {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, content).expect("write");
+    }
+
+    fn scene() -> String {
+        return json!({
+            "general": { "orthogonalprojection": { "width": 2560, "height": 1440 } },
+            "objects": [{ "id": 1, "sound": ["sounds/rain.MP3"], "playbackmode": "loop" }],
+        })
+        .to_string();
+    }
+
+    fn note(file: &str) -> String {
+        return json!({ "title": "Lake", "type": "scene", "file": file, "preview": "preview.gif", "workshopid": "7" })
+            .to_string();
+    }
+
+    fn opened(path: &Path) -> Packed {
+        let Bundle::Scene(packed) = open(path).expect("bundle") else { panic!("a scene") };
+        return packed;
+    }
+
+    #[test]
+    fn a_workshop_folder_becomes_one_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path();
+        write(folder, "scene.pkg", pack(&[("scene.json", scene().as_bytes())]).expect("pack"));
+        write(folder, "project.json", note("scene.json"));
+        write(folder, "preview.gif", "picture");
+        for start in [folder.to_path_buf(), folder.join("project.json"), folder.join("scene.pkg")] {
+            let packed = opened(&start);
+            assert_eq!((packed.project.title.as_str(), packed.size), ("Lake", (2560, 1440)));
+            assert_eq!(packed.sound.as_deref(), Some("mp3"));
+            write(folder, "kept/one.pkg", &packed.bytes);
+            let cover = cover(&folder.join("kept/one.pkg")).expect("cover");
+            assert_eq!((cover.project, cover.preview.as_deref()), (packed.project, Some(&b"picture"[..])));
+        }
+        let again = opened(&folder.join("kept/one.pkg"));
+        assert_eq!(again.project.workshop.as_deref(), Some("7"), "a kept file needs nothing around it");
+        assert_eq!(again.bytes, std::fs::read(folder.join("kept/one.pkg")).expect("read"));
+        assert_eq!(
+            load(&folder.join("kept/one.pkg"), None).map(|opened| opened.project.title).ok(),
+            Some("Lake".into())
+        );
+    }
+
+    #[test]
+    fn a_scene_from_the_editor_is_packed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "techno.json", scene());
+        write(dir.path(), "materials/a/sky.tex", "pixels");
+        write(dir.path(), ".DS_Store", "noise");
+        write(dir.path(), "project.json", note("techno.json"));
+        let packed = opened(dir.path());
+        let package = Package::parse(packed.bytes).expect("package");
+        assert_eq!(package.get("materials/a/sky.tex"), Some(&b"pixels"[..]));
+        assert!(package.get("techno.json").is_some() && package.get(".DS_Store").is_none());
+        assert_eq!(package.get(PROJECT), Some(note("techno.json").as_bytes()));
+    }
+
+    #[test]
+    fn a_lone_package_keeps_foreign_notes_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = pack(&[("gifscene.json", scene().as_bytes())]).expect("pack");
+        write(dir.path(), "a.pkg", &bytes);
+        assert_eq!(opened(&dir.path().join("a.pkg")).bytes, bytes);
+        write(dir.path(), "project.json", note("movie.mp4"));
+        let packed = opened(&dir.path().join("a.pkg"));
+        assert_eq!((packed.project, packed.bytes), (Project::default(), bytes));
+        assert!(cover(&dir.path().join("a.pkg")).expect("cover").preview.is_none());
+    }
+
+    #[test]
+    fn other_projects_are_told_apart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let try_note = |note: Value| {
+            write(dir.path(), "project.json", note.to_string());
+            return open(dir.path());
+        };
+        write(dir.path(), "a.mp4", "film");
+        write(dir.path().parent().expect("parent"), "livewall-outside.mp4", "film");
+        let film = try_note(json!({ "type": "video", "file": "a.mp4", "title": "Sea" }));
+        assert!(
+            matches!(film, Ok(Bundle::Film { file, project }) if file.ends_with("a.mp4") && project.title == "Sea")
+        );
+        assert!(matches!(
+            try_note(json!({ "type": "video", "file": "../livewall-outside.mp4" })),
+            Err(Error::Missing(_))
+        ));
+        assert!(matches!(try_note(json!({ "dependency": "5", "preset": {} })), Ok(Bundle::Preset(_))));
+        assert!(matches!(try_note(json!({ "type": "web", "file": "a.html" })), Err(Error::Unsupported(_))));
+        assert!(matches!(try_note(json!({ "type": "application", "file": "a.exe" })), Err(Error::Unsupported(_))));
+        assert!(open(&dir.path().join("nowhere")).is_err());
+        std::fs::remove_file(dir.path().parent().expect("parent").join("livewall-outside.mp4")).expect("clean");
+    }
+}

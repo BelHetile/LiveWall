@@ -45,13 +45,16 @@ impl Files {
     }
 
     pub fn text(&self, name: &str) -> Option<String> {
-        let bytes = self.bytes(name)?;
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        return Some(String::from_utf8_lossy(bytes).into_owned());
+        return self.bytes(name).map(|bytes| plain(&bytes));
     }
 
     pub fn json(&self, name: &str) -> Result<Value, Error> {
-        let text = self.text(name).ok_or_else(|| Error::Missing(name.to_string()))?;
+        let bytes = self.bytes(name).ok_or_else(|| Error::Missing(name.to_string()))?;
+        return Self::json_of(&bytes, name);
+    }
+
+    pub fn json_of(bytes: &[u8], name: &str) -> Result<Value, Error> {
+        let text = plain(bytes);
         return serde_json::from_str(&text)
             .or_else(|error| serde_json::from_str(&strict(&text)).map_err(|_| error))
             .map_err(|error| Error::Json(name.to_string(), error));
@@ -67,6 +70,11 @@ impl Files {
 
 pub fn is_engine(folder: &Path) -> bool {
     return folder.join("shaders/common.h").is_file() && folder.join("materials/util/white.tex").is_file();
+}
+
+fn plain(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    return String::from_utf8_lossy(bytes).into_owned();
 }
 
 fn strict(text: &str) -> String {
@@ -100,7 +108,7 @@ fn strict(text: &str) -> String {
     return out;
 }
 
-fn inside(root: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn inside(root: &Path, name: &str) -> Option<PathBuf> {
     let name = PathBuf::from(name.replace('\\', "/"));
     let plain = name.components().all(|part| matches!(part, Component::Normal(_)));
     return (plain && !name.to_string_lossy().contains(':')).then(|| root.join(name));

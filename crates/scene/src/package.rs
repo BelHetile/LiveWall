@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::Error;
@@ -7,6 +9,7 @@ use crate::reader::Reader;
 const MAGIC: &str = "PKGV";
 const WRITTEN_VERSION: &str = "PKGV0001";
 const MAX_ENTRIES: usize = 65_536;
+const HEAD: u64 = 64 * 1024;
 
 #[derive(Debug)]
 struct Entry {
@@ -22,31 +25,59 @@ pub struct Package {
     bytes: Vec<u8>,
 }
 
+fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+    let mut reader = Reader::new(bytes);
+    if !reader.string()?.starts_with(MAGIC) {
+        return Err(Error::Format("not a Wallpaper Engine package"));
+    }
+    let mut listed = Vec::new();
+    for _ in 0..reader.count(MAX_ENTRIES)? {
+        listed.push((reader.string()?, reader.size()?, reader.size()?));
+    }
+    let base = reader.position();
+    let entry = |(name, offset, length): (String, usize, usize)| {
+        let start = base.checked_add(offset).ok_or(Error::Truncated)?;
+        return Ok(Entry { name, start, end: start.checked_add(length).ok_or(Error::Truncated)? });
+    };
+    return listed.into_iter().map(entry).collect();
+}
+
+pub fn read_one(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
+    let mut file = File::open(path)?;
+    let mut head = Vec::new();
+    let entries = loop {
+        let more = file.by_ref().take(HEAD).read_to_end(&mut head)?;
+        match entries(&head) {
+            Err(Error::Truncated) if more > 0 => {}
+            found => break found?,
+        }
+    };
+    let wanted = key(name);
+    let entry = entries.iter().rfind(|entry| key(&entry.name) == wanted);
+    let entry = entry.ok_or_else(|| Error::Missing(name.to_string()))?;
+    let length = entry.end - entry.start;
+    file.seek(SeekFrom::Start(entry.start as u64))?;
+    let mut bytes = Vec::new();
+    file.take(length as u64).read_to_end(&mut bytes)?;
+    return if bytes.len() == length { Ok(bytes) } else { Err(Error::Truncated) };
+}
+
 impl Package {
     pub fn open(path: &Path) -> Result<Self, Error> {
         return Self::parse(std::fs::read(path)?);
     }
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self, Error> {
-        let mut reader = Reader::new(&bytes);
-        if !reader.string()?.starts_with(MAGIC) {
-            return Err(Error::Format("not a Wallpaper Engine package"));
+        let entries = entries(&bytes)?;
+        if entries.iter().any(|entry| entry.end > bytes.len()) {
+            return Err(Error::Truncated);
         }
-        let count = reader.count(MAX_ENTRIES)?;
-        let mut listed = Vec::new();
-        for _ in 0..count {
-            listed.push((reader.string()?, reader.size()?, reader.size()?));
-        }
-        let base = reader.position();
-        let mut entries = Vec::with_capacity(count);
-        let mut index = HashMap::with_capacity(count);
-        for (name, offset, length) in listed {
-            let start = base.checked_add(offset).ok_or(Error::Truncated)?;
-            let end = start.checked_add(length).filter(|end| *end <= bytes.len()).ok_or(Error::Truncated)?;
-            index.insert(key(&name), entries.len());
-            entries.push(Entry { name, start, end });
-        }
+        let index = entries.iter().enumerate().map(|(index, entry)| (key(&entry.name), index)).collect();
         return Ok(Self { entries, index, bytes });
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        return self.bytes;
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -133,6 +164,22 @@ mod tests {
         assert_eq!(extended.get("scene.json"), Some(&b"[1]"[..]));
         assert_eq!(extended.get("project.json"), Some(&b"{\"a\":1}"[..]));
         assert_eq!(extended.get("materials/sky.tex"), Some(&b"pixels"[..]));
+    }
+
+    #[test]
+    fn one_file_is_read_without_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("scene.pkg");
+        std::fs::write(&path, sample()).expect("write");
+        assert_eq!(read_one(&path, "materials/sky.tex").expect("read"), b"pixels");
+        assert_eq!(read_one(&path, "empty.txt").expect("read"), b"");
+        assert!(matches!(read_one(&path, "gone"), Err(Error::Missing(_))));
+        let names: Vec<String> = (0..4000).map(|index| format!("materials/{index:040}.tex")).collect();
+        let many: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b"x"[..])).collect();
+        std::fs::write(&path, pack(&many).expect("pack")).expect("write");
+        assert_eq!(read_one(&path, &names[3999]).expect("a long list"), b"x");
+        std::fs::write(&path, &sample()[..60]).expect("write");
+        assert!(read_one(&path, "materials/sky.tex").is_err());
     }
 
     #[test]
