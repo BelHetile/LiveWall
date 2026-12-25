@@ -4,6 +4,23 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Wallpaper Engine scenes play natively: layers and effects, particles, puppet animation, text and clocks, parallax,
+  scripts, sounds and videos inside scenes. The settings of a scene are in the inspector. Scenes pause and unload
+  like videos and give the lock screen a still.
+- *File → Browse Wallpaper Engine Workshop…* (⌘B): search the Workshop, look through what is popular, and download
+  scenes and videos with your Steam account. You sign in by scanning a QR code with the Steam app; LiveWall never
+  sees your password.
+- Drop files, folders and links on the library window, or files on the Dock icon, to add them. A folder from a
+  Wallpaper Engine library, its `project.json` or a `scene.pkg` works too.
+- Settings → Playback → *Wallpaper Engine Scenes*: frame rate, scene files and the Steam account.
+- `lwctl workshop`, `lwctl properties` and `lwctl set-property`.
+
+### Changed
+- Files that can't be added are named together with the reason; before, nothing happened.
+
 ## [2.1.0] - 2026-10-16
 
 ### Added

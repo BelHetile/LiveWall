@@ -22,11 +22,14 @@ You need an Apple Silicon Mac with macOS 15 or newer, the Command Line Tools (`x
 ./scripts/build.sh --install   # also copy to /Applications and launch
 ```
 
-The workspace has three crates:
+The workspace has five crates:
 
 - `crates/app` — the app (`LiveWall`): wallpaper engine, library window, menu bar item, IPC server.
+- `crates/scene` — Wallpaper Engine scenes: packages, textures, the shader translator (GLSL to WGSL), particles,
+  puppets, scripts and the `wgpu` renderer. It runs on any system `wgpu` supports.
+- `crates/workshop` — Workshop search and what LiveWall reads from DepotDownloader. No network code of its own.
 - `crates/ctl` — `lwctl`, the command-line client.
-- `crates/proto` — the IPC types shared by both.
+- `crates/proto` — the IPC types shared by the app and `lwctl`.
 
 ## Tests
 
@@ -46,6 +49,15 @@ the real desktop picture (restored when they finish). Before running them:
 - `e2e_media` expects `ffmpeg`, `yt-dlp` and `deno` from Homebrew (`brew install ffmpeg yt-dlp deno`);
 - `e2e_hotkeys` needs the default shortcuts free, so quit your own LiveWall first.
 
+The scene crate can check itself against the wallpapers you have subscribed to. The test unpacks and draws every one
+of them; it does nothing without these paths:
+
+```bash
+LW_WE_WORKSHOP=…/steamapps/workshop/content/431960 \
+LW_WE_ASSETS=…/steamapps/common/wallpaper_engine/assets \
+cargo test --release -p livewall-scene --test workshop
+```
+
 To run a development build without touching your own library:
 
 ```bash
@@ -58,6 +70,8 @@ LIVEWALL_DATA_DIR=/tmp/lw LIVEWALL_SOCKET=/tmp/lw.sock cargo run -p livewall --b
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --lib`
   must pass; GitHub Actions runs them on every pull request.
 - Rust 2024 edition, `objc2` bindings for Apple frameworks; no Swift or Objective-C sources.
+- No files from Wallpaper Engine or from Workshop wallpapers: shaders, textures, fonts and scripts are read from the
+  user's own copy while the app runs.
 - Interface text shown by the menu bar item and in messages goes through `resources/*.lproj`; add the Russian
   translation to `resources/ru.lproj/Localizable.strings`, and plural forms to `Localizable.stringsdict`.
 - Mention user-visible changes in `CHANGELOG.md` under an *Unreleased* heading.

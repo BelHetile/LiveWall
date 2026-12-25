@@ -3,8 +3,8 @@
 <h1 align="center">LiveWall</h1>
 
 <p align="center">
-  Videos, GIFs and images as your macOS desktop wallpaper, below the desktop icons, on every Space.
-  A native app written in Rust, with hardware video decoding and no permission prompts.
+  Videos, GIFs, images and Wallpaper Engine scenes as your macOS desktop wallpaper, below the desktop icons, on
+  every Space. A native app written in Rust, with hardware video decoding and no permission prompts.
 </p>
 
 <p align="center">
@@ -22,6 +22,8 @@
 - Optional: [Homebrew](https://brew.sh). LiveWall uses it to install `ffmpeg` (for WebM, MKV, VP8 and AV1 on Macs
   without AV1 decoding) and `yt-dlp` + `deno` (for links). It asks before installing anything. MP4, MOV, GIF and
   images need nothing extra.
+- Optional: a Steam account that owns [Wallpaper Engine](https://store.steampowered.com/app/431960), to download
+  from its Workshop and to show scenes.
 
 ## Install
 
@@ -59,7 +61,10 @@ cd LiveWall
 - **Wallpapers:** videos (mp4, mov, m4v, webm, mkv), animated GIFs and images (png, jpg, heic, webp, tiff, bmp),
   below the desktop icons on every Space, including full-screen app Spaces. One wallpaper for all desktops, or a
   different one per desktop (keys 1–9 in the library, ` for all).
-- **Library:** add files and folders with a button or by drag & drop (files are copied into the library), or
+- **Wallpaper Engine:** search the Workshop in the app, download scenes and videos, and play scenes natively on the
+  GPU, without Windows or a virtual machine ([details](#wallpaper-engine)).
+- **Library:** add files and folders with a button or by dropping them on the library or the Dock icon (files are
+  copied into the library), or
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
   New files land in the folder you are viewing. Folders (created private right away if you like, renamed,
   deleted and given an SF Symbol or your own image as icon from the folder menu), search, grid and list views;
@@ -92,6 +97,31 @@ cd LiveWall
   or export them as `.livewall-style` files.
 - **Languages:** English and Russian everywhere; a new language in Settings applies at once.
 - **Command line:** `lwctl` controls the running app (see below).
+
+## Wallpaper Engine
+
+Open **File → Browse Wallpaper Engine Workshop…** (⌘B), type a few words or paste a Workshop link, and press
+**Download**. The first time LiveWall
+
+1. asks to fetch [DepotDownloader](https://github.com/SteamRE/DepotDownloader), a free open-source tool (32 MB,
+   checked against a fixed checksum),
+2. shows a QR code: scan it with the Steam app on your phone (the shield, *Steam Guard*). LiveWall never sees your
+   password; the tool keeps the sign-in on your Mac until you use **Settings → Playback → Sign Out**,
+3. downloads the shaders and textures scenes share from your own copy of Wallpaper Engine (about 70 MB). If you have
+   that copy at hand, choose its `wallpaper_engine` folder instead.
+
+You can also drop a wallpaper folder, its `project.json` or a `scene.pkg` on the library: the folders in
+`steamapps/workshop/content/431960` of a Steam library work as they are.
+
+| | |
+| --- | --- |
+| Works | layers and effects, particles, puppet animation, text and clocks, parallax and clicks, scripts, sounds, videos inside scenes, presets, and the settings of a scene (in the inspector) |
+| Stays still | visualizers that react to sound: capturing audio would need a permission; widgets that show the track being played |
+| Left out | puppet physics, images you would pick yourself in a scene's settings |
+| Not supported | web page and application wallpapers |
+
+Scenes run at 30 frames per second (**Settings → Playback** has 15 to 120), pause and unload like videos, and the
+lock screen gets a still of them.
 
 ## Hotkeys
 
@@ -134,6 +164,10 @@ item-hotkey ID [COMBO] [--scope desktop|lock|both]
 apply [--item ID] [--target default|space] [--target-id ID]
 set-geometry ID --mode fill|fit|stretch|center|custom [--x N --y N --zoom N]
 set-item ID [--volume N --speed N --muted BOOL --still-time N]
+properties ID  set-property ID NAME [VALUE]
+workshop search [TEXT] [--kind any|scene|video] [--sort relevance|trending|popular|newest] [--mature] [--page N]
+workshop download ID|LINK [--consent] [--no-wait]
+workshop files [--folder DIR] [--consent] [--no-wait]  workshop sign-out
 settings {get,set JSON}
 hotkeys {get,set ACTION [COMBO]}
 login-item {get,set BOOL}
@@ -172,7 +206,8 @@ Everything lives in `~/Library/Application Support/LiveWall/`:
 | `Wallpapers/`, `Thumbs/`, `Stills/` | media, thumbnails, still frames |
 | `private/` | the same for locked folders (hidden, owner-only) |
 | `Icons/` | folder icons made from your images |
-| `Tools/` | your own ffmpeg, yt-dlp or deno, used before Homebrew's |
+| `Wallpaper Engine/` | shaders and textures scenes share, from your copy of Wallpaper Engine |
+| `Tools/` | DepotDownloader, and your own ffmpeg, yt-dlp or deno, used before Homebrew's |
 | `Incoming/` | downloads in progress |
 
 ## Uninstall
@@ -184,3 +219,5 @@ Quit LiveWall from the menu bar (this puts your desktop picture back), then dele
 ## License
 
 [MIT](LICENSE) © 2026 BelHetile
+
+LiveWall is not affiliated with Wallpaper Engine or Valve. It contains none of Wallpaper Engine's files.
