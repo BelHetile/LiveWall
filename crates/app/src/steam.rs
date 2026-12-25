@@ -232,8 +232,13 @@ impl Queue {
 
 impl Shared {
     fn set(&self, id: &str, state: JobState) {
-        self.jobs.update(&id.to_string(), |record| record.state = state);
-        crate::ui::changed();
+        let (key, phase) = (id.to_string(), state.phase());
+        let before = self.jobs.status(&key).map(|record| record.state.phase());
+        self.jobs.update(&key, |record| record.state = state);
+        // The window follows progress by itself twice a second; a new phase or a new code is shown at once.
+        if before != Some(phase) || phase == Phase::SignIn {
+            crate::ui::changed();
+        }
     }
 
     fn account(&self) -> Option<String> {

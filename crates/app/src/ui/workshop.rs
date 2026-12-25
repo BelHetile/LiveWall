@@ -5,15 +5,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSImage, NSLayoutAttribute,
+    NSBackingStoreType, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSEvent, NSImage, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle,
     NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 use proto::{Request, Response, ResponseBody};
+use workshop::link;
 use workshop::search::{Entry, Kind, Page, Query, Sort, small_preview};
 
 use crate::app;
@@ -45,6 +46,7 @@ const SORTS: [(Sort, &str); 4] = [
 ];
 
 pub struct CardIvars {
+    id: u64,
     clip: Retained<CALayer>,
     image: Retained<CALayer>,
     bar: Retained<CALayer>,
@@ -65,8 +67,21 @@ define_class!(
         fn is_flipped(&self) -> bool {
             true
         }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if event.clickCount() == 2 {
+                open_page(self.ivars().id);
+            }
+        }
     }
 );
+
+fn open_page(id: u64) {
+    if let Some(url) = NSURL::URLWithString(&widgets::raw(&link::page(id))) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
 
 pub struct BrowserIvars {
     scroll: Retained<NSScrollView>,
@@ -165,6 +180,7 @@ impl CardView {
         button.setTag(isize::try_from(index).unwrap_or(-1));
         let name = widgets::raw_label(mtm, &entry.title, 13.0, &Weight::Medium, &NSColor::labelColor());
         let ivars = CardIvars {
+            id: entry.id,
             clip: CALayer::new(),
             image: CALayer::new(),
             bar: CALayer::new(),
@@ -176,7 +192,8 @@ impl CardView {
         let this = Self::alloc(mtm).set_ivars(ivars);
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
-        this.setToolTip(Some(&widgets::raw(&entry.title)));
+        let tip = format!("{}\n{}", entry.title, tr("Double-click to open its page in Steam"));
+        this.setToolTip(Some(&widgets::raw(&tip)));
         let ivars = this.ivars();
         layers(ivars, theme, mtm);
         if let Some(layer) = this.layer() {

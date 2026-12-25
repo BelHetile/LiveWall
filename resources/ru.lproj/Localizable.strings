@@ -346,6 +346,8 @@
 	<string>Дисплей спит</string>
 	<key>Done</key>
 	<string>Готово</string>
+	<key>Double-click to open its page in Steam</key>
+	<string>Двойной щелчок открывает страницу в Steam</string>
 	<key>Double-click to rename</key>
 	<string>Двойной клик — переименовать</string>
 	<key>Download</key>
