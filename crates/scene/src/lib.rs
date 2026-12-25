@@ -1,11 +1,18 @@
+pub mod curve;
+pub mod document;
 pub mod files;
 pub mod material;
 pub mod package;
+pub mod particles;
 pub mod project;
+pub mod puppet;
 pub mod shader;
+pub mod text;
 pub mod texture;
 pub mod value;
 
+mod board;
+mod chance;
 mod reader;
 
 #[derive(Debug, thiserror::Error)]
