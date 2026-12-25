@@ -14,6 +14,7 @@ pub mod value;
 mod board;
 mod chance;
 mod reader;
+mod script;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
