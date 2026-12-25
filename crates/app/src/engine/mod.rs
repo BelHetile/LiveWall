@@ -163,6 +163,10 @@ impl Engine {
         return self.nodes.get(&item).and_then(Node::scene).and_then(SceneNode::problem);
     }
 
+    pub fn shows_cover(&self, item: ItemId) -> bool {
+        return self.nodes.get(&item).and_then(Node::scene).is_some_and(SceneNode::covered);
+    }
+
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
         self.stills.set_scene_files(folder.clone());
         for scene in self.nodes.values_mut().filter_map(Node::scene_mut) {

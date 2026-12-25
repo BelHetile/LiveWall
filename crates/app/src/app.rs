@@ -2083,7 +2083,7 @@ impl App {
         let id = self.showing_item()?;
         let item = self.library.items.iter().find(|item| item.id == id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
-        if item.kind == ItemKind::Image {
+        if item.kind == ItemKind::Image || self.engine.shows_cover(id) {
             return Some(WallpaperStatus { state: PlayState::Still, reason: None, sound: preview });
         }
         let reason = self.pause_reason();

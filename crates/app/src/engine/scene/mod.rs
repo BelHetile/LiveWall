@@ -200,6 +200,10 @@ impl SceneNode {
         return self.problem.as_deref();
     }
 
+    pub fn covered(&self) -> bool {
+        return self.problem.is_some() || self.setup.engine.is_none();
+    }
+
     pub fn is_playing(&self) -> bool {
         return self.pace.playing && self.worker.is_some();
     }
