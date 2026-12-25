@@ -69,11 +69,12 @@ impl Sort {
     ];
 }
 
-pub const KINDS: [(Option<ItemKind>, &str); 4] = [
+pub const KINDS: [(Option<ItemKind>, &str); 5] = [
     (None, "All Kinds"),
     (Some(ItemKind::Video), "Videos"),
     (Some(ItemKind::Gif), "GIFs"),
     (Some(ItemKind::Image), "Images"),
+    (Some(ItemKind::Scene), "Scenes"),
 ];
 
 pub struct Filter {

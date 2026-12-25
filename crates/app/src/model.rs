@@ -25,6 +25,7 @@ pub enum ItemKind {
     Video,
     Gif,
     Image,
+    Scene,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +74,10 @@ pub struct Item {
     pub optimize_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<ItemHotkey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +192,10 @@ impl Library {
         return id;
     }
 
+    pub fn has_workshop(&self, id: u64) -> bool {
+        return self.items.iter().any(|item| item.workshop == Some(id));
+    }
+
     pub fn rename_item(&mut self, id: ItemId, title: String) -> bool {
         let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
             return false;
@@ -285,6 +294,22 @@ pub struct Tools {
 impl Default for Tools {
     fn default() -> Self {
         return Self { install_consent: false };
+    }
+}
+
+pub const SCENE_FPS: [u32; 4] = [15, 30, 60, 120];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scenes {
+    pub fps_limit: u32,
+    pub engine_folder: Option<String>,
+    pub steam_account: Option<String>,
+}
+
+impl Default for Scenes {
+    fn default() -> Self {
+        return Self { fps_limit: 30, engine_folder: None, steam_account: None };
     }
 }
 
@@ -455,6 +480,7 @@ pub struct Settings {
     pub transition: Transition,
     pub appearance: Appearance,
     pub privacy: Privacy,
+    pub scenes: Scenes,
 }
 
 impl Default for Settings {
@@ -483,6 +509,7 @@ impl Default for Settings {
             transition: Transition::default(),
             appearance: Appearance::default(),
             privacy: Privacy::default(),
+            scenes: Scenes::default(),
         };
     }
 }
@@ -492,6 +519,7 @@ impl Settings {
         self.optimize_fps_limit = self.optimize_fps_limit.clamp(15, 120);
         self.rotate_minutes = self.rotate_minutes.clamp(1, 1440);
         self.privacy.idle_minutes = self.privacy.idle_minutes.clamp(1, 1440);
+        self.scenes.fps_limit = self.scenes.fps_limit.clamp(SCENE_FPS[0], SCENE_FPS[SCENE_FPS.len() - 1]);
         self.transition.normalize();
     }
 }
@@ -623,6 +651,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            workshop: None,
+            properties: BTreeMap::new(),
         };
         let text = serde_json::to_string(&item).expect("serialize");
         let back: Item = serde_json::from_str(&text).expect("deserialize");
@@ -655,6 +685,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            workshop: None,
+            properties: BTreeMap::new(),
         };
     }
 
@@ -709,6 +741,31 @@ mod tests {
         assert!(settings.privacy.lock_on_display);
         apply_patch(&mut settings, &serde_json::json!({ "privacy": { "idle_minutes": null } })).expect("reset");
         assert_eq!(settings.privacy.idle_minutes, 15);
+    }
+
+    #[test]
+    fn scene_details_are_kept_and_absent_elsewhere() {
+        let mut library = Library::default();
+        let plain = serde_json::to_string(&sample_item()).expect("serialize");
+        assert!(!plain.contains("workshop") && !plain.contains("properties"), "{plain}");
+        let mut item = Item { kind: ItemKind::Scene, workshop: Some(3_263_183_365), ..sample_item() };
+        item.properties.insert("speed".into(), serde_json::json!(2));
+        let text = serde_json::to_string(&item).expect("serialize");
+        assert!(text.contains(r#""kind":"scene""#), "{text}");
+        assert_eq!(serde_json::from_str::<Item>(&text).expect("deserialize"), item);
+        library.items.push(item);
+        assert!(library.has_workshop(3_263_183_365) && !library.has_workshop(1));
+    }
+
+    #[test]
+    fn scene_settings_have_safe_defaults() {
+        let mut settings: Settings = serde_json::from_str("{}").expect("older settings");
+        assert_eq!(settings.scenes, Scenes { fps_limit: 30, engine_folder: None, steam_account: None });
+        apply_patch(&mut settings, &serde_json::json!({ "scenes": { "fps_limit": 5, "engine_folder": "/we" } }))
+            .expect("patch");
+        assert_eq!((settings.scenes.fps_limit, settings.scenes.engine_folder.as_deref()), (15, Some("/we")));
+        apply_patch(&mut settings, &serde_json::json!({ "scenes": { "engine_folder": null } })).expect("patch");
+        assert_eq!(settings.scenes.engine_folder, None);
     }
 
     #[test]

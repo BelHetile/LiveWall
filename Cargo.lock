@@ -710,9 +710,12 @@ dependencies = [
  "libc",
  "livewall",
  "livewall-proto",
+ "livewall-scene",
+ "livewall-workshop",
  "objc2",
  "objc2-app-kit",
  "objc2-av-foundation",
+ "objc2-avf-audio",
  "objc2-color-sync",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -720,7 +723,9 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-image-io",
+ "objc2-io-surface",
  "objc2-local-authentication",
+ "objc2-metal",
  "objc2-quartz-core",
  "objc2-service-management",
  "objc2-video-toolbox",
@@ -770,6 +775,7 @@ name = "livewall-workshop"
 version = "2.1.0"
 dependencies = [
  "flate2",
+ "livewall-proto",
  "serde",
  "serde_json",
  "thiserror",
@@ -974,6 +980,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-avf-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-color-sync"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1091,6 +1107,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
 dependencies = [
  "bitflags 2.13.2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
 ]
@@ -1116,6 +1133,7 @@ dependencies = [
  "block2",
  "objc2",
  "objc2-foundation",
+ "objc2-io-surface",
 ]
 
 [[package]]

@@ -1,13 +1,14 @@
 pub mod desktop;
 pub mod gif;
 pub mod image;
+pub mod layer;
+pub mod scene;
 pub mod still;
 pub mod transition;
 pub mod video;
 pub mod window;
 
 mod display;
-mod layer;
 mod node;
 mod occlusion;
 mod report;
@@ -17,6 +18,7 @@ mod unload;
 mod wake;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
@@ -28,8 +30,9 @@ use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
+use crate::engine::scene::{Change, Pace, SceneNode};
 use crate::engine::stills::Stills;
-use crate::engine::transitions::ActiveTransition;
+use crate::engine::transitions::{ActiveTransition, Waiting};
 use crate::engine::unload::Unload;
 use crate::engine::video::VideoNode;
 use crate::engine::wake::Wake;
@@ -60,10 +63,12 @@ pub struct Engine {
     unload: Unload,
     pending_starts: Vec<(SurfaceKey, ItemId)>,
     transitions: HashMap<SurfaceKey, ActiveTransition>,
+    waiting: Vec<Waiting>,
     playing: usize,
     occlusion: Occlusion,
     wake: Wake,
     reveal: bool,
+    scene_files: Option<PathBuf>,
 }
 
 pub struct Playback {
@@ -73,6 +78,7 @@ pub struct Playback {
     pub verdict: rules::Verdict,
     pub reveal: bool,
     pub silenced: Option<ItemId>,
+    pub scene_fps: u32,
 }
 
 impl Engine {
@@ -100,10 +106,12 @@ impl Engine {
             unload: Unload::default(),
             pending_starts: Vec::new(),
             transitions: HashMap::new(),
+            waiting: Vec::new(),
             playing: 0,
             occlusion: Occlusion::default(),
             wake: Wake::default(),
             reveal: true,
+            scene_files: None,
         };
     }
 
@@ -133,7 +141,7 @@ impl Engine {
 
     pub fn hide_private(&mut self, library: &Library, playback: &Playback) {
         if !playback.reveal {
-            self.finish_transitions_matching(|active| library.is_private_id(active.old));
+            self.finish_transitions_over(|old| library.is_private_id(old));
         }
         self.reapply(library, playback, None);
     }
@@ -147,7 +155,39 @@ impl Engine {
     }
 
     pub fn unloaded(&self, item: ItemId) -> bool {
-        return self.unload.unloaded.contains_key(&item);
+        let scene = self.nodes.get(&item).and_then(Node::scene);
+        return self.unload.unloaded.contains_key(&item) || scene.is_some_and(SceneNode::unloaded);
+    }
+
+    pub fn scene_problem(&self, item: ItemId) -> Option<&str> {
+        return self.nodes.get(&item).and_then(Node::scene).and_then(SceneNode::problem);
+    }
+
+    pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
+        self.stills.set_scene_files(folder.clone());
+        for scene in self.nodes.values_mut().filter_map(Node::scene_mut) {
+            scene.set_engine(folder.as_deref());
+        }
+        self.scene_files = folder;
+    }
+
+    pub fn stop_scenes(&mut self) {
+        self.nodes.values_mut().filter_map(Node::scene_mut).for_each(SceneNode::release);
+    }
+
+    pub fn set_property(&mut self, item: ItemId, name: &str, value: &serde_json::Value) {
+        if let Some(scene) = self.nodes.get_mut(&item).and_then(Node::scene_mut) {
+            scene.set_property(name, value);
+        }
+    }
+
+    pub fn on_scene_changed(&mut self, item: ItemId) -> Change {
+        let scene = self.nodes.get_mut(&item).and_then(Node::scene_mut);
+        let change = scene.map_or(Change::Nothing, SceneNode::update);
+        if matches!(change, Change::First | Change::Failed) {
+            self.begin_waiting(item);
+        }
+        return change;
     }
 
     pub fn playing_count(&self) -> usize {
@@ -155,7 +195,7 @@ impl Engine {
     }
 
     pub fn forget(&mut self, item: ItemId) {
-        self.finish_transitions_matching(|active| active.old == item);
+        self.finish_transitions_over(|old| old == item);
         for surface in self.surfaces.values_mut() {
             if surface.item == Some(item) {
                 surface.item = None;
@@ -268,6 +308,7 @@ impl Engine {
     }
 
     fn remove_surface(&mut self, key: &SurfaceKey) {
+        self.stop_waiting(key);
         self.finish_transition(key);
         let Some(surface) = self.surfaces.remove(key) else { return };
         if let Some(item) = surface.item {
@@ -304,10 +345,15 @@ impl Engine {
             if current == item {
                 continue;
             }
+            let covered = self.take_waiting(&key);
             self.finish_transition(&key);
-            let keep_old = animate && current.is_some() && item.is_some();
+            if let Some(unseen) = current.filter(|_| covered.is_some()) {
+                self.detach(unseen, &key);
+            }
+            let old = covered.or(current).filter(|old| Some(*old) != item);
+            let keep_old = animate && old.is_some() && item.is_some();
             if !keep_old {
-                if let Some(old) = current {
+                if let Some(old) = old {
                     self.detach(old, &key);
                 }
                 if let Some(surface) = self.surfaces.get_mut(&key) {
@@ -316,11 +362,13 @@ impl Engine {
             }
             if let Some(item) = item {
                 self.ensure_node(item, library);
-                self.attach(item, &key);
+                if self.nodes.get(&item).is_some_and(|node| node.layers().layer(&key).is_none()) {
+                    self.attach(item, &key);
+                }
                 if let Some(surface) = self.surfaces.get_mut(&key) {
                     surface.item = Some(item);
                 }
-                if let Some(old) = current
+                if let Some(old) = old
                     && keep_old
                 {
                     self.pending_starts.push((key.clone(), old));
@@ -354,6 +402,9 @@ impl Engine {
             let rect = placement.rect;
             let frame = CGRect::new(CGPoint::new(rect.x, rect.y), CGSize::new(rect.w, rect.h));
             node.layers().set_frame(key, frame);
+            if let Node::Scene(scene) = node {
+                scene.look(frame, surface.frame.size, self.display.scale);
+            }
         }
     }
 
@@ -374,12 +425,7 @@ impl Engine {
             }
             match node {
                 Node::Video(video) => {
-                    let entry = library.items.iter().find(|entry| entry.id == video.item);
-                    let volume = entry.map_or(1.0_f32, |entry| entry.volume);
-                    let speed = entry.map_or(1.0_f32, |entry| entry.speed);
-                    let muted = playback.muted
-                        || playback.silenced == Some(video.item)
-                        || entry.is_none_or(|entry| entry.muted);
+                    let (volume, speed, muted) = levels(library, playback, *item);
                     let was = video.is_playing();
                     if video.loaded {
                         video.apply_playback(playing, muted, volume, speed);
@@ -404,6 +450,19 @@ impl Engine {
                             resumed.push(*item);
                         }
                     } else if gif.cached_bytes() > 0 {
+                        idle.push(*item);
+                    }
+                }
+                Node::Scene(scene) => {
+                    let (volume, speed, muted) = levels(library, playback, *item);
+                    let was = scene.is_playing();
+                    let volume = if muted { 0.0 } else { volume };
+                    scene.apply(Pace { playing, speed, volume, fps: playback.scene_fps });
+                    if scene.is_playing() {
+                        if !was {
+                            resumed.push(*item);
+                        }
+                    } else if scene.loaded() {
                         idle.push(*item);
                     }
                 }
@@ -446,6 +505,7 @@ impl Engine {
             ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
             ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
             ItemKind::Image => ImageNode::new(&entry.path).map(Node::Image),
+            ItemKind::Scene => Some(Node::Scene(Box::new(SceneNode::new(entry, self.scene_files.as_deref())))),
         };
     }
 
@@ -462,6 +522,12 @@ impl Engine {
             self.reload_video(item, time, library);
             return;
         }
+        if let Some(scene) = node.scene_mut() {
+            if let Some(entry) = library.items.iter().find(|entry| entry.id == item) {
+                scene.set_path(&entry.path);
+            }
+            return;
+        }
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
         let Some(fresh) = self.build_node(item, library) else { return };
         layer::without_actions(|| {
@@ -473,6 +539,12 @@ impl Engine {
             old.layers_mut().clear();
         });
     }
+}
+
+fn levels(library: &Library, playback: &Playback, item: ItemId) -> (f32, f32, bool) {
+    let entry = library.items.iter().find(|entry| entry.id == item);
+    let muted = playback.muted || playback.silenced == Some(item) || entry.is_none_or(|entry| entry.muted);
+    return (entry.map_or(1.0, |entry| entry.volume), entry.map_or(1.0, |entry| entry.speed), muted);
 }
 
 pub fn should_play(user_paused: bool, action: rules::Action, on_active_space: bool) -> bool {
@@ -521,6 +593,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            workshop: None,
+            properties: std::collections::BTreeMap::new(),
         };
         assert_eq!(item.geometry(), proto::Geometry::default());
         item.modes.insert(proto::FillMode::Custom, proto::Geometry { x: 0.5, y: 0.0, zoom: 2.0 });

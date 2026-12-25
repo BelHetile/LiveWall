@@ -550,6 +550,57 @@ pub enum Request {
         #[serde(default)]
         scope: HotkeyScope,
     },
+    Properties {
+        item: String,
+    },
+    SetProperty {
+        item: String,
+        name: String,
+        #[serde(default)]
+        value: Option<Value>,
+    },
+    WorkshopSearch {
+        text: String,
+        #[serde(default)]
+        kind: WorkshopKind,
+        #[serde(default)]
+        sort: WorkshopSort,
+        #[serde(default)]
+        mature: bool,
+        #[serde(default)]
+        page: u32,
+    },
+    WorkshopDownload {
+        item: String,
+        consent: bool,
+    },
+    WorkshopFiles {
+        #[serde(default)]
+        folder: Option<String>,
+        consent: bool,
+    },
+    WorkshopSignOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum WorkshopKind {
+    #[default]
+    Any,
+    Scene,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum WorkshopSort {
+    #[default]
+    Relevance,
+    Trending,
+    Popular,
+    Newest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -715,6 +766,20 @@ mod tests {
             Request::FolderIcon { id: "f".into(), icon: None },
             Request::ItemHotkey { item: "a".into(), combo: Some("ctrl+opt+1".into()), scope: HotkeyScope::Both },
             Request::ItemHotkey { item: "a".into(), combo: None, scope: HotkeyScope::Desktop },
+            Request::Properties { item: "a".into() },
+            Request::SetProperty { item: "a".into(), name: "speed".into(), value: Some(json!(2)) },
+            Request::SetProperty { item: "a".into(), name: "speed".into(), value: None },
+            Request::WorkshopSearch {
+                text: "lake".into(),
+                kind: WorkshopKind::Scene,
+                sort: WorkshopSort::Popular,
+                mature: false,
+                page: 2,
+            },
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true },
+            Request::WorkshopFiles { folder: Some("/we".into()), consent: false },
+            Request::WorkshopFiles { folder: None, consent: true },
+            Request::WorkshopSignOut,
         ];
     }
 

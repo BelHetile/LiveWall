@@ -28,9 +28,10 @@ pub struct NodeReport {
 
 impl Engine {
     pub fn rate_ready(&self, item: ItemId) -> (f64, bool) {
-        return match self.nodes.get(&item).and_then(Node::video) {
-            Some(video) => (f64::from(video.rate()), video.is_ready()),
-            None => (0.0, false),
+        return match self.nodes.get(&item) {
+            Some(Node::Video(video)) => (f64::from(video.rate()), video.is_ready()),
+            Some(Node::Scene(scene)) => (f64::from(scene.speed()), scene.loaded()),
+            _ => (0.0, false),
         };
     }
 

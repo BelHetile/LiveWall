@@ -28,6 +28,15 @@ impl Rgb {
         return format!("#{:02X}{:02X}{:02X}", byte(self.r), byte(self.g), byte(self.b));
     }
 
+    pub fn from_channels([r, g, b]: [f64; 3]) -> Self {
+        let unit = |channel: f64| if channel.is_finite() { channel.clamp(0.0, 1.0) } else { 0.0 };
+        return Self { r: unit(r), g: unit(g), b: unit(b) };
+    }
+
+    pub fn channels(self) -> [f64; 3] {
+        return [self.r, self.g, self.b];
+    }
+
     const WHITE: Self = Self::hex(0x00FF_FFFF);
     const INK: Self = Self::hex(0x001A_181E);
     const PAPER: Self = Self::hex(0x00F4_F2F6);

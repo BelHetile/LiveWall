@@ -3,16 +3,25 @@ use objc2_foundation::NSTimer;
 use objc2_quartz_core::CALayer;
 
 use crate::app::Event;
+use crate::engine::Engine;
 use crate::engine::layer::without_actions;
-use crate::engine::{Engine, transition};
+use crate::engine::node::Node;
+use crate::engine::transition::{self, ResolvedTransition};
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 pub struct ActiveTransition {
-    pub old: ItemId,
+    old: ItemId,
     layer: Retained<CALayer>,
     timer: Retained<NSTimer>,
+}
+
+// The old wallpaper stays until a scene has loaded and drawn its first frame.
+pub struct Waiting {
+    key: SurfaceKey,
+    old: ItemId,
+    spec: ResolvedTransition,
 }
 
 impl Engine {
@@ -20,32 +29,71 @@ impl Engine {
         self.finish_transition(key);
     }
 
-    pub(super) fn begin_transitions(&mut self, spec: Option<&transition::ResolvedTransition>) {
-        let pending = std::mem::take(&mut self.pending_starts);
-        if pending.is_empty() {
-            return;
-        }
-        let Some(spec) = spec.filter(|spec| !spec.instant()) else {
-            for (key, old) in &pending {
-                self.detach(*old, key);
+    pub(super) fn begin_transitions(&mut self, spec: Option<&ResolvedTransition>) {
+        for (key, old) in std::mem::take(&mut self.pending_starts) {
+            let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
+            match spec {
+                Some(spec) if node.is_some_and(|node| !node.ready()) => {
+                    self.waiting.push(Waiting { key, old, spec: spec.clone() });
+                }
+                Some(spec) => self.start_transition(key, old, spec),
+                None => self.detach(old, &key),
             }
-            self.prune_orphans();
-            return;
+        }
+        self.cover_scenes();
+        self.prune_orphans();
+    }
+
+    pub(super) fn begin_waiting(&mut self, item: ItemId) {
+        let shows = |waiting: &mut Waiting| {
+            return self.surfaces.get(&waiting.key).and_then(|surface| surface.item) == Some(item);
         };
-        for (key, old) in pending {
-            let Some(new) = self.surfaces.get(&key).and_then(|surface| surface.item) else { continue };
-            let Some(layer) = self.nodes.get(&new).and_then(|node| node.layers().layer(&key)) else {
-                self.detach(old, &key);
-                continue;
-            };
-            transition::apply(&layer, spec);
-            let timer = schedule_timer(spec.timer_seconds(), false, {
-                let key = key.clone();
-                move || Event::TransitionDone { key: key.clone() }
-            });
-            self.transitions.insert(key, ActiveTransition { old, layer, timer });
+        let ready: Vec<Waiting> = self.waiting.extract_if(.., shows).collect();
+        self.cover_scenes();
+        for Waiting { key, old, spec } in ready {
+            self.start_transition(key, old, &spec);
         }
         self.prune_orphans();
+    }
+
+    pub(super) fn take_waiting(&mut self, key: &SurfaceKey) -> Option<ItemId> {
+        let index = self.waiting.iter().position(|waiting| waiting.key == *key)?;
+        return Some(self.waiting.remove(index).old);
+    }
+
+    fn start_transition(&mut self, key: SurfaceKey, old: ItemId, spec: &ResolvedTransition) {
+        let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
+        let layer = node.filter(|_| !spec.instant()).and_then(|node| node.layers().layer(&key));
+        let Some(layer) = layer else {
+            self.detach(old, &key);
+            return;
+        };
+        transition::apply(&layer, spec);
+        let timer = schedule_timer(spec.timer_seconds(), false, {
+            let key = key.clone();
+            move || Event::TransitionDone { key: key.clone() }
+        });
+        self.transitions.insert(key, ActiveTransition { old, layer, timer });
+    }
+
+    fn cover_scenes(&mut self) {
+        let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
+        for (key, surface) in &self.surfaces {
+            if self.waiting.iter().any(|waiting| waiting.key == *key) {
+                continue;
+            }
+            let node = surface.item.and_then(|item| self.nodes.get_mut(&item));
+            if let Some(scene) = node.and_then(Node::scene_mut) {
+                scene.show_cover(key, max_px);
+            }
+        }
+    }
+
+    pub(super) fn stop_waiting(&mut self, key: &SurfaceKey) {
+        if let Some(old) = self.take_waiting(key) {
+            self.detach(old, key);
+            self.prune_orphans();
+        }
     }
 
     pub(super) fn finish_transition(&mut self, key: &SurfaceKey) {
@@ -56,10 +104,11 @@ impl Engine {
         self.prune_orphans();
     }
 
-    pub(super) fn finish_transitions_matching(&mut self, matches: impl Fn(&ActiveTransition) -> bool) {
-        let fading: Vec<SurfaceKey> =
-            self.transitions.iter().filter(|(_, active)| matches(active)).map(|(key, _)| key.clone()).collect();
-        for key in fading {
+    pub(super) fn finish_transitions_over(&mut self, gone: impl Fn(ItemId) -> bool) {
+        let fading = self.transitions.iter().filter(|(_, active)| gone(active.old)).map(|(key, _)| key.clone());
+        let waiting = self.waiting.iter().filter(|waiting| gone(waiting.old)).map(|waiting| waiting.key.clone());
+        for key in fading.chain(waiting).collect::<Vec<_>>() {
+            self.stop_waiting(&key);
             self.finish_transition(&key);
         }
     }

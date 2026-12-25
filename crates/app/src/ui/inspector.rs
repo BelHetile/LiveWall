@@ -17,18 +17,22 @@ use objc2_foundation::{NSArray, NSString, NSTimer};
 use objc2_quartz_core::{CAAutoresizingMask, CALayer, kCAGravityResizeAspectFill};
 
 use proto::{FillMode, Geometry};
+use scene::project::Project;
+use serde_json::Value;
 
 use crate::cf::file_url;
 use crate::geometry::{self, Size};
-use crate::i18n::{text, trf};
+use crate::i18n::{text, tr, trf};
 use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
+use crate::ui::drop::DropView;
+use crate::ui::knobs::Knobs;
 use crate::ui::palette::Theme;
 use crate::ui::settings::{Bind, RecorderView};
 use crate::ui::state::{Filter, Scope, TAG_ALL, TAG_RESET, folder_glyph, markers};
 use crate::ui::toolbar::scope_menu;
-use crate::ui::view::{Item, Library};
+use crate::ui::view::{Item, Library, Problem, Steam};
 use crate::ui::wall::{TILE_ASPECT, duration, kind_name, resolution};
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
@@ -53,11 +57,13 @@ pub const FRAME_TO_LOCK: &str = "Set This Frame as Lock Screen";
 const MODES: [&str; 5] = ["Fill", "Fit", "Stretch", "Center", "Custom"];
 pub const FILLS: [FillMode; 5] = [FillMode::Fill, FillMode::Fit, FillMode::Stretch, FillMode::Center, FillMode::Custom];
 
-type Shown = (ItemId, PathBuf, Option<std::time::SystemTime>, bool, bool);
+type Shown = (ItemId, PathBuf, Option<std::time::SystemTime>, bool, bool, Option<Problem>, bool);
 
 fn shown_key(library: &Library, selected: Option<usize>) -> Option<Shown> {
     let item = library.items.get(selected?)?;
-    return Some((item.id, item.path.clone(), item.modified, item.progress.is_some(), item.playable));
+    let fetching = item.problem.is_some() && library.steam.fetches_files().is_some();
+    let (progress, problem) = (item.progress.is_some(), item.problem.clone());
+    return Some((item.id, item.path.clone(), item.modified, progress, item.playable, problem, fetching));
 }
 
 type Offset = (Retained<NSSlider>, Retained<NumberField>);
@@ -107,6 +113,8 @@ pub struct Inspector {
     playing: bool,
     listening: Option<ItemId>,
     controls: Option<Controls>,
+    project: Option<(ItemId, Project)>,
+    knobs: Option<Knobs>,
 }
 
 impl Inspector {
@@ -129,7 +137,7 @@ impl Inspector {
         document.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
         document.trailingAnchor().constraintEqualToAnchor(&clip.trailingAnchor()).setActive(true);
         document.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
-        let view = NSView::new(mtm);
+        let view: Retained<NSView> = Retained::into_super(DropView::new(mtm));
         let canvas = widgets::card(mtm, &theme.canvas, 0.0);
         view.addSubview(&canvas);
         widgets::pin(&canvas, &view, 0.0);
@@ -149,6 +157,8 @@ impl Inspector {
             playing: true,
             listening: None,
             controls: None,
+            project: None,
+            knobs: None,
         };
     }
 
@@ -173,7 +183,8 @@ impl Inspector {
     ) {
         let mtm = self.scroll.mtm();
         let key = shown_key(library, selected);
-        let rebuilt = key != self.shown || (selected.is_some() && self.controls.is_none());
+        let outdated = selected.is_some_and(|index| !self.knobs_fit(&library.items[index]));
+        let rebuilt = key != self.shown || outdated || (selected.is_some() && self.controls.is_none());
         if rebuilt {
             self.show(library, theme, selected, target);
         }
@@ -202,6 +213,25 @@ impl Inspector {
         self.sync(&library.items[index]);
     }
 
+    fn knobs_fit(&self, item: &Item) -> bool {
+        let project = self.project.as_ref().filter(|(id, _)| *id == item.id);
+        let Some(((_, project), knobs)) = project.zip(self.knobs.as_ref()) else { return true };
+        return knobs.fits(project, &item.properties);
+    }
+
+    fn project(&mut self, item: &Item) -> &Project {
+        if self.project.as_ref().is_none_or(|(id, _)| *id != item.id) {
+            let cover = scene::bundle::cover(&item.path).unwrap_or_default();
+            self.project = Some((item.id, cover.project));
+        }
+        return self.project.as_ref().map(|(_, project)| project).expect("loaded above");
+    }
+
+    pub fn property(&self, tag: isize) -> Option<(ItemId, String, Value)> {
+        let (name, value) = self.knobs.as_ref()?.read(tag)?;
+        return Some((self.project.as_ref()?.0, name, value));
+    }
+
     fn clear(&mut self) {
         let views = self.content.arrangedSubviews();
         for view in (0..views.count()).map(|position| views.objectAtIndex(position)) {
@@ -213,6 +243,7 @@ impl Inspector {
             unsafe { player.pause() };
         }
         self.controls = None;
+        self.knobs = None;
         self.playing = true;
         self.set_listening(None);
     }
@@ -253,6 +284,7 @@ impl Inspector {
         };
         let item = &library.items[index];
         let video = item.kind == ItemKind::Video;
+        let scene = item.kind == ItemKind::Scene;
 
         let preview = self.preview(mtm, item);
         if video {
@@ -294,13 +326,14 @@ impl Inspector {
         }
 
         let (actions, destination) = actions(mtm, theme, video, item, target);
-        let (playback, mute, volume, volume_value, speed, speed_value) = playback(mtm, theme, target);
+        let (playback, mute, volume, volume_value, speed, speed_value) =
+            playback(mtm, theme, video || item.sound, target);
         let (placement, modes, offsets) = placement(mtm, theme, target);
         let (shortcut, recorder, hotkey_scope) = shortcut(mtm, item.id, target);
         let (library_row, folder) = library_row(mtm, target);
         for tag in [ROTATE_LEFT, ROTATE_RIGHT] {
             if let Some(button) = library_row.viewWithTag(tag) {
-                button.setHidden(item.kind == ItemKind::Gif);
+                button.setHidden(scene || item.kind == ItemKind::Gif);
             }
         }
         let reset = reset_button(mtm, target);
@@ -309,8 +342,18 @@ impl Inspector {
         if video {
             sections.push(widgets::view(&transport));
         }
-        sections.extend([widgets::view(&header), widgets::view(&actions)]);
-        if video {
+        sections.push(widgets::view(&header));
+        sections.extend(item.problem.as_ref().map(|problem| notice(mtm, problem, &library.steam, target)));
+        sections.push(widgets::view(&actions));
+        if scene {
+            let (knobs, section) = Knobs::new(mtm, self.project(item), &item.properties, theme, target);
+            self.knobs = Some(knobs);
+            if let Some(section) = section {
+                sections.push(widgets::divider(mtm, theme));
+                sections.push(widgets::view(&section));
+            }
+        }
+        if video || scene {
             sections.push(widgets::divider(mtm, theme));
             sections.push(widgets::view(&playback));
         }
@@ -386,6 +429,9 @@ impl Inspector {
         let Some(controls) = &self.controls else {
             return;
         };
+        if let Some(knobs) = &self.knobs {
+            knobs.sync(&item.properties);
+        }
         let settings = &item.settings;
         let silent = settings.muted || settings.volume <= 0.0;
         widgets::set_icon(&controls.mute, if silent { "speaker.slash.fill" } else { "speaker.wave.2.fill" });
@@ -627,7 +673,29 @@ type Playback = (
     Retained<NumberField>,
 );
 
-fn playback(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Playback {
+fn notice(mtm: MainThreadMarker, problem: &Problem, steam: &Steam, target: &AnyObject) -> Retained<NSView> {
+    let message = match problem {
+        Problem::NoFiles if steam.fetches_files().is_some() => {
+            tr("Downloading the Wallpaper Engine files this scene needs…")
+        }
+        Problem::NoFiles => tr("This scene needs files from Wallpaper Engine. Until then its preview is shown."),
+        Problem::Failed(reason) => trf("The scene can’t be shown: %@", &[text(reason.clone())]),
+    };
+    let label = widgets::raw_label(mtm, &message, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    label.setMaximumNumberOfLines(4);
+    label.setPreferredMaxLayoutWidth(WIDTH - INSET * 2.0);
+    let stack = widgets::stack(mtm, &[&label], true, 8.0);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    if *problem == Problem::NoFiles && steam.fetches_files().is_none() {
+        let get = widgets::compact(mtm, "Download Files", Some(sel!(sceneFiles:)), Some(target));
+        let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
+        stack.addArrangedSubview(&widgets::stack(mtm, &[&get, &choose], false, 8.0));
+    }
+    return widgets::view(&stack);
+}
+
+fn playback(mtm: MainThreadMarker, theme: &Theme, sound: bool, target: &AnyObject) -> Playback {
     let mute = widgets::icon_button(mtm, "speaker.wave.2.fill", sel!(mute:), target);
     let volume = slider(mtm, 0.0, 0.0, 100.0, VOLUME, theme, target);
     volume.widthAnchor().constraintEqualToConstant(VOLUME_WIDTH).setActive(true);
@@ -640,6 +708,7 @@ fn playback(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Playbac
     let volume_row = widgets::row(mtm, "Volume", &volume_box);
     let speed_row = widgets::row(mtm, "Speed", &speed_box);
     let section = widgets::section(mtm, "Playback", &[&volume_row, &speed_row]);
+    volume_row.setHidden(!sound);
     return (section, mute, volume, volume_value, speed, speed_value);
 }
 

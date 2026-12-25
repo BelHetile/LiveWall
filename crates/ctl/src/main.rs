@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
     ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, MAX_LINE, Request, RequestEnvelope, Response,
-    ResponseBody, TransitionKind,
+    ResponseBody, TransitionKind, WorkshopKind, WorkshopSort,
 };
 use serde_json::Value;
 
@@ -139,6 +139,53 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop)]
         scope: HotkeyScope,
     },
+    #[command(about = "List the settings of a scene")]
+    Properties {
+        item: String,
+    },
+    #[command(about = "Change a setting of a scene")]
+    SetProperty {
+        item: String,
+        name: String,
+        #[arg(help = "New value, JSON or plain text; omit to restore the default", allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    #[command(subcommand, about = "Search the Wallpaper Engine Workshop and download from it")]
+    Workshop(WorkshopCommand),
+}
+
+#[derive(Subcommand)]
+enum WorkshopCommand {
+    Search {
+        #[arg(help = "Words, a Workshop link or an item number", num_args = 0..)]
+        text: Vec<String>,
+        #[arg(long, value_enum, default_value_t = WorkshopKind::Any)]
+        kind: WorkshopKind,
+        #[arg(long, value_enum, default_value_t = WorkshopSort::Relevance)]
+        sort: WorkshopSort,
+        #[arg(long, help = "Include questionable and mature wallpapers")]
+        mature: bool,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+    },
+    Download {
+        #[arg(help = "Workshop link or item number")]
+        item: String,
+        #[arg(long)]
+        consent: bool,
+        #[arg(long, help = "Submit and exit without streaming progress")]
+        no_wait: bool,
+    },
+    #[command(about = "Get the Wallpaper Engine files scenes need")]
+    Files {
+        #[arg(long, help = "Use an existing wallpaper_engine folder instead of downloading")]
+        folder: Option<std::path::PathBuf>,
+        #[arg(long)]
+        consent: bool,
+        #[arg(long, help = "Submit and exit without streaming progress")]
+        no_wait: bool,
+    },
+    SignOut,
 }
 
 #[derive(Subcommand)]
@@ -312,7 +359,13 @@ fn main() -> ExitCode {
         Err(code) => return ExitCode::from(code),
     };
 
-    let streams = matches!(cli.command, Command::Download { no_wait: false, .. });
+    let streams = matches!(
+        cli.command,
+        Command::Download { no_wait: false, .. }
+            | Command::Workshop(
+                WorkshopCommand::Download { no_wait: false, .. } | WorkshopCommand::Files { no_wait: false, .. }
+            )
+    );
     let request = match build_request(cli.command) {
         Ok(request) => request,
         Err(message) => {
@@ -428,6 +481,22 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::Downloads => Request::Downloads,
         Command::Rotate { id, turns } => Request::Rotate { id, turns },
         Command::ItemHotkey { item, combo, scope } => Request::ItemHotkey { item, combo, scope },
+        Command::Properties { item } => Request::Properties { item },
+        Command::SetProperty { item, name, value } => {
+            let value = value.map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text)));
+            Request::SetProperty { item, name, value }
+        }
+        Command::Workshop(command) => match command {
+            WorkshopCommand::Search { text, kind, sort, mature, page } => {
+                Request::WorkshopSearch { text: text.join(" "), kind, sort, mature, page }
+            }
+            WorkshopCommand::Download { item, consent, .. } => Request::WorkshopDownload { item, consent },
+            WorkshopCommand::Files { folder, consent, .. } => {
+                let folder = folder.map(|folder| std::path::absolute(&folder).unwrap_or(folder));
+                Request::WorkshopFiles { folder: folder.map(|folder| folder.to_string_lossy().into_owned()), consent }
+            }
+            WorkshopCommand::SignOut => Request::WorkshopSignOut,
+        },
     };
     return Ok(request);
 }
@@ -497,6 +566,7 @@ fn run_download(stream: &mut UnixStream, request: Request, json: bool) -> u8 {
     if is_terminal(data) {
         return finish_download(data);
     }
+    let mut shown = None;
     loop {
         std::thread::sleep(POLL_INTERVAL);
         let (status, _raw) = match exchange(stream, Request::DownloadStatus { id: id.clone() }) {
@@ -513,6 +583,14 @@ fn run_download(stream: &mut UnixStream, request: Request, json: bool) -> u8 {
                 return EXIT_ERROR;
             }
         };
+        if let Some(code) = data.get("code") {
+            if shown.as_ref() != Some(code) {
+                eprintln!("{}", draw_code(code));
+                eprintln!("Scan the code with the Steam app on your phone to sign in.");
+                shown = Some(code.clone());
+            }
+            continue;
+        }
         if let Some(progress) = data.get("progress").and_then(Value::as_f64) {
             eprintln!("{:.1}%", progress * 100.0);
         }
@@ -520,6 +598,26 @@ fn run_download(stream: &mut UnixStream, request: Request, json: bool) -> u8 {
             return finish_download(data);
         }
     }
+}
+
+// Two rows of the code share a line of text, so it stays square; light parts are drawn, as terminals are mostly dark.
+fn draw_code(code: &Value) -> String {
+    let rows = code.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+    let rows: Vec<&[u8]> = rows.iter().filter_map(Value::as_str).map(str::as_bytes).collect();
+    let mut out = String::new();
+    for pair in rows.chunks(2) {
+        for (column, upper) in pair[0].iter().enumerate() {
+            let lower = pair.get(1).and_then(|row| row.get(column)).copied().unwrap_or(b'1');
+            out.push(match (*upper == b'0', lower == b'0') {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        out.push('\n');
+    }
+    return out;
 }
 
 fn is_terminal(data: &Value) -> bool {
@@ -532,7 +630,10 @@ fn is_terminal(data: &Value) -> bool {
 fn finish_download(data: &Value) -> u8 {
     match data.get("state").and_then(Value::as_str) {
         Some("error" | "failed") => {
-            eprintln!("lwctl: download failed");
+            eprintln!(
+                "lwctl: download failed: {}",
+                data.get("reason").and_then(Value::as_str).unwrap_or("unknown reason")
+            );
             return EXIT_ERROR;
         }
         Some("cancelled" | "canceled") => {
@@ -546,5 +647,53 @@ fn finish_download(data: &Value) -> u8 {
             }
             return EXIT_OK;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn request(words: &[&str]) -> Request {
+        let words = std::iter::once("lwctl").chain(words.iter().copied());
+        return build_request(Cli::try_parse_from(words).expect("parse").command).expect("request");
+    }
+
+    #[test]
+    fn workshop_commands_become_requests() {
+        let search = request(&["workshop", "search", "night", "lake", "--kind", "scene", "--page", "2"]);
+        let expected = Request::WorkshopSearch {
+            text: "night lake".into(),
+            kind: WorkshopKind::Scene,
+            sort: WorkshopSort::Relevance,
+            mature: false,
+            page: 2,
+        };
+        assert_eq!(search, expected);
+        let download = Request::WorkshopDownload { item: "3263183365".into(), consent: true };
+        assert_eq!(request(&["workshop", "download", "3263183365", "--consent"]), download);
+        assert_eq!(request(&["workshop", "sign-out"]), Request::WorkshopSignOut);
+    }
+
+    #[test]
+    fn setting_values_are_json_or_text() {
+        let value = |words: &[&str]| match request(&[&["set-property", "a", "speed"], words].concat()) {
+            Request::SetProperty { value, .. } => value,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(value(&["2.5"]), Some(json!(2.5)));
+        assert_eq!(value(&["-1"]), Some(json!(-1)));
+        assert_eq!(value(&["true"]), Some(json!(true)));
+        assert_eq!(value(&["0.5 0.1 1"]), Some(json!("0.5 0.1 1")));
+        assert_eq!(value(&[]), None);
+    }
+
+    #[test]
+    fn a_code_is_drawn_two_rows_per_line() {
+        let code = json!({ "size": 3, "rows": ["010", "110", "001"] });
+        assert_eq!(draw_code(&code), "▀ █\n▀▀ \n");
+        assert_eq!(draw_code(&json!({})), "");
     }
 }

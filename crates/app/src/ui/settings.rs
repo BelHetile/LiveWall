@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::hotkey;
 use crate::i18n::{Arg, trf};
+use crate::model::SCENE_FPS;
 use crate::ui::palette::{Look, Rgb, Theme};
+use crate::ui::view::Steam;
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
 const WIDTH: CGFloat = 540.0;
@@ -56,6 +58,7 @@ pub const CANVAS: isize = 2;
 
 const LANGUAGES: [(&str, Option<&str>); 3] = [("System", None), ("English", Some("en")), ("Русский", Some("ru"))];
 const FRAME_RATES: [u32; 6] = [24, 30, 48, 60, 90, 120];
+const SCENE_RATE: isize = 26;
 const RELEASES: [(&str, u32); 5] = [
     ("Never", 0),
     ("After 15 Seconds", 15),
@@ -115,6 +118,9 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         }),
         (FRAME_RATE, Input::Index(index)) => {
             FRAME_RATES.get(*index).and_then(|rate| patch(json!({ "optimize_fps_limit": rate })))
+        }
+        (SCENE_RATE, Input::Index(index)) => {
+            SCENE_FPS.get(*index).and_then(|rate| patch(json!({ "scenes": { "fps_limit": rate } })))
         }
         (RELEASE, Input::Index(index)) => {
             RELEASES.get(*index).and_then(|(_, seconds)| patch(json!({ "stop_after_seconds": seconds })))
@@ -344,9 +350,17 @@ pub struct Settings {
     pause: Vec<Retained<NSView>>,
     idle: Vec<Retained<NSView>>,
     recorders: Vec<Retained<RecorderView>>,
+    steam: SteamRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
     placed: Cell<bool>,
+}
+
+struct SteamRows {
+    files: Retained<NSTextField>,
+    get: Retained<objc2_app_kit::NSButton>,
+    account: Retained<NSTextField>,
+    sign_out: Retained<objc2_app_kit::NSButton>,
 }
 
 struct General {
@@ -366,7 +380,9 @@ struct Locking {
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
         let General { page: general, pause, mut switches, mut popups } = general(mtm, location, target);
-        let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, target);
+        let (scenes, steam, scene_rate) = scenes(mtm, target);
+        popups.push(scene_rate);
+        let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, &scenes, target);
         switches.extend(more_switches);
         popups.extend(more_popups);
         let (appearance, mode, swatches, accent, canvas, delete_style) = appearance(mtm, look, target);
@@ -424,6 +440,7 @@ impl Settings {
             pause,
             idle,
             recorders,
+            steam,
             tabs,
             height,
             placed: Cell::new(false),
@@ -485,6 +502,7 @@ impl Settings {
         self.delete_style.setEnabled(look.is_saved(look.theme));
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn sync(&self, values: &Value) {
         let flag = |key: &str| values.get(key).and_then(Value::as_bool).unwrap_or(false);
         let number = |key: &str| values.get(key).and_then(Value::as_f64).unwrap_or(0.0);
@@ -522,6 +540,11 @@ impl Settings {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (rate, release, interval) =
             (number("optimize_fps_limit") as u32, number("stop_after_seconds") as u32, number("rotate_minutes") as u32);
+        let scene_rate = values
+            .pointer("/scenes/fps_limit")
+            .and_then(Value::as_u64)
+            .and_then(|rate| u32::try_from(rate).ok())
+            .unwrap_or(0);
         let idle_minutes = privacy
             .and_then(|map| map.get("idle_minutes"))
             .and_then(Value::as_u64)
@@ -543,6 +566,12 @@ impl Settings {
                     FRAME_RATES.len(),
                     FRAME_RATES.iter().position(|value| *value == rate),
                     &format!("{rate} fps"),
+                ),
+                SCENE_RATE => show_choice(
+                    popup,
+                    SCENE_FPS.len(),
+                    SCENE_FPS.iter().position(|value| *value == scene_rate),
+                    &format!("{scene_rate} fps"),
                 ),
                 RELEASE => show_choice(
                     popup,
@@ -579,6 +608,19 @@ impl Settings {
         self.toggled(TRANSITION, animate);
         self.toggled(ROTATE, rotate);
         self.toggled(LOCK_IDLE, locks("lock_on_idle"));
+    }
+
+    pub fn sync_steam(&self, steam: &Steam) {
+        let files = match (steam.files, steam.fetches_files()) {
+            (_, Some(_)) => "Downloading…",
+            (true, None) => "Ready",
+            (false, None) => "Missing",
+        };
+        self.steam.files.setStringValue(&widgets::ns(files));
+        self.steam.get.setHidden(steam.files || steam.fetches_files().is_some());
+        let account = steam.account.as_deref().map_or_else(|| widgets::ns("Not signed in"), widgets::raw);
+        self.steam.account.setStringValue(&account);
+        self.steam.sign_out.setHidden(steam.account.is_none());
     }
 
     pub fn toggled(&self, tag: isize, on: bool) {
@@ -858,7 +900,33 @@ type PlaybackPage = (
     Vec<Retained<NSPopUpButton>>,
 );
 
-fn playback(mtm: MainThreadMarker, target: &AnyObject) -> PlaybackPage {
+fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, SteamRows, Retained<NSPopUpButton>) {
+    let status = || {
+        let label = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        label.widthAnchor().constraintLessThanOrEqualToConstant(160.0).setActive(true);
+        return label;
+    };
+    let rate =
+        choice(mtm, &SCENE_FPS.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), SCENE_RATE, target);
+    let (files, account) = (status(), status());
+    let get = widgets::compact(mtm, "Download", Some(sel!(sceneFiles:)), Some(target));
+    let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
+    let sign_out = widgets::compact(mtm, "Sign Out", Some(sel!(steamSignOut:)), Some(target));
+    let files_row = widgets::stack(mtm, &[&files, &get, &choose], false, 8.0);
+    let account_row = widgets::stack(mtm, &[&account, &sign_out], false, 8.0);
+    let form = form(
+        mtm,
+        "Wallpaper Engine Scenes",
+        &[
+            line(mtm, "Frame Rate", Some("Higher is smoother and uses more energy"), &rate),
+            line(mtm, "Scene Files", Some("Shaders and textures scenes share"), &files_row),
+            line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
+        ],
+    );
+    return (form, SteamRows { files, get, account, sign_out }, rate);
+}
+
+fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> PlaybackPage {
     let volume = knob(mtm, 100.0, 0.0, 100.0, VOLUME, target);
     let sound = switch(mtm, SOUND, target);
     let sound_card = form(
@@ -896,7 +964,7 @@ fn playback(mtm: MainThreadMarker, target: &AnyObject) -> PlaybackPage {
         ],
     );
     return (
-        page(mtm, &[&sound_card, &transitions, &rotation]),
+        page(mtm, &[&sound_card, &transitions, &rotation, scenes]),
         rotate_group,
         transition_group,
         vec![volume, length],

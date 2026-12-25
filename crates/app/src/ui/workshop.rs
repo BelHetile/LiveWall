@@ -1,0 +1,603 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSBackingStoreType, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSImage, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSWindowStyleMask,
+};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
+use proto::{Request, Response, ResponseBody};
+use workshop::search::{Entry, Kind, Page, Query, Sort, small_preview};
+
+use crate::app;
+use crate::i18n::{Arg, text, tr, trf};
+use crate::steam::{JobReport, Phase};
+use crate::ui::palette::Theme;
+use crate::ui::view::Steam;
+use crate::ui::wall::TILE_ASPECT;
+use crate::ui::widgets::{self, Weight};
+use crate::ui::{later, submit};
+
+const SIZE: CGSize = CGSize::new(1040.0, 760.0);
+const MIN_SIZE: CGSize = CGSize::new(720.0, 480.0);
+const PADDING: CGFloat = 18.0;
+const GAP: CGFloat = 16.0;
+const MIN_CARD: CGFloat = 220.0;
+const CAPTION: CGFloat = 54.0;
+const BUTTON: CGFloat = 104.0;
+const RADIUS: CGFloat = 12.0;
+const SEARCH_WIDTH: CGFloat = 300.0;
+const MIN_BROWSER: CGFloat = 240.0;
+const HUG: f32 = 999.0;
+const KINDS: [(Kind, &str); 3] = [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos")];
+const SORTS: [(Sort, &str); 4] = [
+    (Sort::Relevance, "Best Match"),
+    (Sort::Trending, "Trending This Week"),
+    (Sort::Popular, "Most Popular"),
+    (Sort::Newest, "Newest"),
+];
+
+pub struct CardIvars {
+    clip: Retained<CALayer>,
+    image: Retained<CALayer>,
+    bar: Retained<CALayer>,
+    name: Retained<NSTextField>,
+    meta: Retained<NSTextField>,
+    button: Retained<NSButton>,
+    progress: Cell<Option<f64>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CardIvars]
+    struct CardView;
+
+    impl CardView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+pub struct BrowserIvars {
+    scroll: Retained<NSScrollView>,
+    document: Retained<widgets::Flipped>,
+    cards: RefCell<Vec<Retained<CardView>>>,
+    width: Cell<CGFloat>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = BrowserIvars]
+    struct BrowserView;
+
+    impl BrowserView {
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            let () = unsafe { msg_send![super(self), layout] };
+            self.arrange(false);
+        }
+    }
+);
+
+pub struct Workshop {
+    pub window: Retained<NSWindow>,
+    search: Retained<NSSearchField>,
+    kind: Retained<NSPopUpButton>,
+    sort: Retained<NSPopUpButton>,
+    mature: Retained<NSButton>,
+    spinner: Retained<NSProgressIndicator>,
+    banner: Retained<NSView>,
+    banner_text: Retained<NSTextField>,
+    banner_buttons: Vec<Retained<NSButton>>,
+    note: Retained<NSTextField>,
+    pages: Retained<NSTextField>,
+    turns: [Retained<NSButton>; 2],
+    browser: Retained<BrowserView>,
+    query: Query,
+    page: Page,
+    images: HashMap<u64, Retained<NSImage>>,
+}
+
+fn size_text(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let megabytes = bytes as f64 / 1_048_576.0;
+    return if megabytes < 10.0 { format!("{megabytes:.1} MB") } else { format!("{megabytes:.0} MB") };
+}
+
+fn count_text(count: u64) -> String {
+    return match count {
+        1_000_000.. => format!("{}.{}M", count / 1_000_000, count / 100_000 % 10),
+        10_000.. => format!("{}K", count / 1000),
+        _ => count.to_string(),
+    };
+}
+
+fn about(entry: &Entry) -> String {
+    let kind = match entry.kind {
+        Kind::Scene => "Scene",
+        Kind::Video => "Video",
+        Kind::Any => "Wallpaper",
+    };
+    let mut parts = vec![tr(kind), size_text(entry.bytes)];
+    if entry.subscriptions > 0 {
+        parts.push(trf("%@ subscribers", &[text(count_text(entry.subscriptions))]));
+    }
+    return parts.join(" · ");
+}
+
+fn stage(job: &JobReport) -> String {
+    return match job.state {
+        Phase::Queued => tr("Waiting for other downloads…"),
+        Phase::SignIn => tr("Waiting for you to sign in to Steam…"),
+        Phase::Downloading => trf("Downloading %@", &[text(format!("{:.0}%", job.progress * 100.0))]),
+        Phase::Importing => tr("Adding to library…"),
+        _ => tr("Connecting to Steam…"),
+    };
+}
+
+fn layers(card: &CardIvars, theme: &Theme, mtm: MainThreadMarker) {
+    card.clip.setMasksToBounds(true);
+    card.clip.setCornerRadius(RADIUS);
+    card.clip.setBorderWidth(0.5);
+    card.clip.setBorderColor(Some(&widgets::cg(mtm, &theme.hairline)));
+    card.clip.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+    card.image.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
+    card.bar.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent)));
+    card.bar.setHidden(true);
+    card.clip.addSublayer(&card.image);
+    card.clip.addSublayer(&card.bar);
+}
+
+impl CardView {
+    fn new(mtm: MainThreadMarker, index: usize, entry: &Entry, theme: &Theme, target: &AnyObject) -> Retained<Self> {
+        let button = widgets::compact(mtm, "Download", Some(sel!(workshopGet:)), Some(target));
+        button.setTag(isize::try_from(index).unwrap_or(-1));
+        let name = widgets::raw_label(mtm, &entry.title, 13.0, &Weight::Medium, &NSColor::labelColor());
+        let ivars = CardIvars {
+            clip: CALayer::new(),
+            image: CALayer::new(),
+            bar: CALayer::new(),
+            name,
+            meta: widgets::raw_label(mtm, &about(entry), 11.0, &Weight::Regular, &NSColor::secondaryLabelColor()),
+            button,
+            progress: Cell::new(None),
+        };
+        let this = Self::alloc(mtm).set_ivars(ivars);
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.setWantsLayer(true);
+        this.setToolTip(Some(&widgets::raw(&entry.title)));
+        let ivars = this.ivars();
+        layers(ivars, theme, mtm);
+        if let Some(layer) = this.layer() {
+            layer.addSublayer(&ivars.clip);
+        }
+        this.addSubview(&ivars.name);
+        this.addSubview(&ivars.meta);
+        this.addSubview(&ivars.button);
+        return this;
+    }
+
+    fn place(&self, frame: CGRect) {
+        let ivars = self.ivars();
+        self.setFrame(frame);
+        let width = frame.size.width;
+        let art = CGRect::new(CGPoint::ZERO, CGSize::new(width, width * TILE_ASPECT));
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        ivars.clip.setFrame(art);
+        ivars.image.setFrame(art);
+        CATransaction::commit();
+        let (top, room) = (art.size.height + 8.0, width - BUTTON - 8.0);
+        ivars.name.setFrame(CGRect::new(CGPoint::new(2.0, top), CGSize::new(width - 4.0, 18.0)));
+        ivars.meta.setFrame(CGRect::new(CGPoint::new(2.0, top + 22.0), CGSize::new(room, 15.0)));
+        ivars.button.setFrame(CGRect::new(CGPoint::new(width - BUTTON, top + 18.0), CGSize::new(BUTTON, 24.0)));
+        self.paint();
+    }
+
+    fn paint(&self) {
+        let ivars = self.ivars();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        ivars.bar.setHidden(ivars.progress.get().is_none());
+        let width = ivars.clip.bounds().size.width * ivars.progress.get().unwrap_or(0.0).clamp(0.0, 1.0);
+        ivars.bar.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(width, 4.0)));
+        CATransaction::commit();
+    }
+
+    fn show_image(&self, image: &NSImage) {
+        unsafe { self.ivars().image.setContents(Some(image)) };
+    }
+
+    fn sync(&self, entry: &Entry, steam: &Steam) {
+        let ivars = self.ivars();
+        let job = steam.job(entry.id);
+        let owned = steam.owned.contains(&entry.id);
+        let (title, enabled) = match (job, owned) {
+            (Some(job), _) => ("Cancel", job.state != Phase::Importing),
+            (None, true) => ("In Library", false),
+            (None, false) => ("Download", true),
+        };
+        ivars.button.setTitle(&widgets::ns(title));
+        ivars.button.setEnabled(enabled);
+        ivars.meta.setStringValue(&widgets::raw(&job.map_or_else(|| about(entry), stage)));
+        ivars.progress.set(job.map(|job| job.progress));
+        self.paint();
+    }
+}
+
+impl BrowserView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let scroll = NSScrollView::new(mtm);
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        let document = widgets::Flipped::new(mtm);
+        scroll.setDocumentView(Some(&document));
+        let ivars = BrowserIvars { scroll, document, cards: RefCell::new(Vec::new()), width: Cell::new(0.0) };
+        let this = Self::alloc(mtm).set_ivars(ivars);
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.addSubview(&this.ivars().scroll);
+        widgets::pin(&this.ivars().scroll, &this, 0.0);
+        return this;
+    }
+
+    fn fill(&self, cards: Vec<Retained<CardView>>) {
+        let ivars = self.ivars();
+        for card in ivars.cards.borrow_mut().drain(..) {
+            card.removeFromSuperview();
+        }
+        for card in &cards {
+            ivars.document.addSubview(card);
+        }
+        *ivars.cards.borrow_mut() = cards;
+        self.arrange(true);
+        ivars.document.scrollPoint(CGPoint::ZERO);
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn arrange(&self, force: bool) {
+        let ivars = self.ivars();
+        let room = ivars.scroll.contentSize();
+        if !force && (room.width - ivars.width.get()).abs() < 0.5 {
+            return;
+        }
+        ivars.width.set(room.width);
+        let cards = ivars.cards.borrow();
+        let usable = (room.width - PADDING * 2.0).max(MIN_CARD);
+        let columns = ((usable + GAP) / (MIN_CARD + GAP)).floor().max(1.0);
+        let width = (usable - GAP * (columns - 1.0)) / columns;
+        let height = width * TILE_ASPECT + CAPTION;
+        let columns = columns as usize;
+        for (position, card) in cards.iter().enumerate() {
+            let (column, row) = ((position % columns) as CGFloat, (position / columns) as CGFloat);
+            let origin = CGPoint::new(PADDING + column * (width + GAP), PADDING + row * (height + GAP));
+            card.place(CGRect::new(origin, CGSize::new(width, height)));
+        }
+        let rows = cards.len().div_ceil(columns) as CGFloat;
+        let total = PADDING * 2.0 + rows * (height + GAP);
+        ivars.document.setFrameSize(CGSize::new(room.width, total.max(room.height)));
+    }
+}
+
+fn popup(mtm: MainThreadMarker, titles: &[&str], target: &AnyObject) -> Retained<NSPopUpButton> {
+    let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+    let titles: Vec<Retained<NSString>> = titles.iter().map(|title| widgets::ns(title)).collect();
+    popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+    unsafe {
+        popup.setTarget(Some(target));
+        popup.setAction(Some(sel!(workshopSearch:)));
+    }
+    return popup;
+}
+
+fn window(mtm: MainThreadMarker, content: &NSView) -> Retained<NSWindow> {
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, SIZE),
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&widgets::ns("Wallpaper Engine Workshop"));
+    window.setContentMinSize(MIN_SIZE);
+    window.setContentView(Some(content));
+    window.setContentSize(SIZE);
+    window.center();
+    return window;
+}
+
+fn choice<T: Copy>(list: &[(T, &str)], popup: &NSPopUpButton) -> Option<T> {
+    let index = usize::try_from(popup.indexOfSelectedItem()).ok()?;
+    return list.get(index).map(|(value, _)| *value);
+}
+
+fn banner(
+    mtm: MainThreadMarker,
+    target: &AnyObject,
+) -> (Retained<NSView>, Retained<NSTextField>, Vec<Retained<NSButton>>) {
+    let icon = widgets::symbol_view(mtm, "shippingbox", 15.0, &NSColor::secondaryLabelColor());
+    let label = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::labelColor());
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    label.setMaximumNumberOfLines(2);
+    let get = widgets::compact(mtm, "Download Files", Some(sel!(sceneFiles:)), Some(target));
+    let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
+    let gap = widgets::spacer(mtm);
+    let row = widgets::stack(mtm, &[&icon, &label, &gap, &get, &choose], false, 10.0);
+    row.setEdgeInsets(widgets::insets(10.0, 14.0, 10.0, 14.0));
+    row.setHuggingPriority_forOrientation(HUG, NSLayoutConstraintOrientation::Vertical);
+    let card = widgets::surface(mtm, &row, RADIUS, &NSColor::quaternarySystemFillColor(), None);
+    let holder = side_padded(widgets::stack(mtm, &[&card], false, 0.0));
+    holder.setDistribution(NSStackViewDistribution::Fill);
+    return (widgets::view(&holder), label, vec![get, choose]);
+}
+
+// Rows keep their own margins and height, so all the room left goes to the wallpapers.
+fn side_padded(row: Retained<NSStackView>) -> Retained<NSStackView> {
+    row.setEdgeInsets(widgets::insets(0.0, PADDING, 0.0, PADDING));
+    row.setHuggingPriority_forOrientation(HUG, NSLayoutConstraintOrientation::Vertical);
+    return row;
+}
+
+impl Workshop {
+    pub fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
+        let search = NSSearchField::new(mtm);
+        search.setPlaceholderString(Some(&widgets::ns("Search or paste a Workshop link")));
+        search.setSendsWholeSearchString(true);
+        search.widthAnchor().constraintEqualToConstant(SEARCH_WIDTH).setActive(true);
+        unsafe {
+            search.setTarget(Some(target));
+            search.setAction(Some(sel!(workshopSearch:)));
+        }
+        let kind = popup(mtm, &KINDS.map(|(_, title)| title), target);
+        let sort = popup(mtm, &SORTS.map(|(_, title)| title), target);
+        sort.selectItemAtIndex(1);
+        let mature = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &widgets::ns("Mature Content"),
+                Some(target),
+                Some(sel!(workshopSearch:)),
+                mtm,
+            )
+        };
+        mature.setToolTip(Some(&widgets::ns("Also show wallpapers Steam marks as questionable or mature")));
+        let spinner = NSProgressIndicator::new(mtm);
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        let gap = widgets::spacer(mtm);
+        let bar = side_padded(widgets::stack(mtm, &[&search, &kind, &sort, &mature, &gap, &spinner], false, 10.0));
+
+        let (banner, banner_text, banner_buttons) = banner(mtm, target);
+        let browser = BrowserView::new(mtm);
+        let note = widgets::label(mtm, "", 13.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        note.setAlignment(NSTextAlignment::Center);
+        note.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        note.setMaximumNumberOfLines(3);
+
+        let pages = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        let turns = [("Previous", -1), ("Next", 1)].map(|(title, tag)| {
+            let button = widgets::compact(mtm, title, Some(sel!(workshopTurn:)), Some(target));
+            button.setTag(tag);
+            button.setEnabled(false);
+            return button;
+        });
+        let gap = widgets::spacer(mtm);
+        let footer = side_padded(widgets::stack(mtm, &[&pages, &gap, &turns[0], &turns[1]], false, 8.0));
+
+        let rows: [&NSView; 4] = [&bar, &banner, &browser, &footer];
+        let content = widgets::stack(mtm, &rows, true, 12.0);
+        content.setAlignment(NSLayoutAttribute::Leading);
+        content.setDistribution(NSStackViewDistribution::Fill);
+        content.setEdgeInsets(widgets::insets(14.0, 0.0, 12.0, 0.0));
+        for row in rows {
+            row.leadingAnchor().constraintEqualToAnchor(&content.leadingAnchor()).setActive(true);
+            row.trailingAnchor().constraintEqualToAnchor(&content.trailingAnchor()).setActive(true);
+        }
+        browser.heightAnchor().constraintGreaterThanOrEqualToConstant(MIN_BROWSER).setActive(true);
+        browser.addSubview(&note);
+        note.setTranslatesAutoresizingMaskIntoConstraints(false);
+        note.centerXAnchor().constraintEqualToAnchor(&browser.centerXAnchor()).setActive(true);
+        note.centerYAnchor().constraintEqualToAnchor(&browser.centerYAnchor()).setActive(true);
+        note.widthAnchor().constraintLessThanOrEqualToConstant(460.0).setActive(true);
+        return Self {
+            window: window(mtm, &content),
+            search,
+            kind,
+            sort,
+            mature,
+            spinner,
+            banner,
+            banner_text,
+            banner_buttons,
+            note,
+            pages,
+            turns,
+            browser,
+            query: Query { page: 1, ..Query::default() },
+            page: Page::default(),
+            images: HashMap::new(),
+        };
+    }
+
+    pub fn open(&mut self) {
+        let fresh = !self.window.isVisible();
+        self.window.makeKeyAndOrderFront(None);
+        if fresh && self.page.entries.is_empty() {
+            self.window.makeFirstResponder(Some(&self.search));
+            self.find();
+        }
+    }
+
+    pub fn find(&mut self) {
+        let words = self.search.stringValue().to_string().trim().to_string();
+        let retyped = words != self.query.text;
+        // Matching needs words, so typing them switches to the best match and clearing them back to what is popular.
+        if retyped && (words.is_empty() || self.query.text.is_empty()) {
+            self.sort.selectItemAtIndex(isize::from(words.is_empty()));
+        }
+        self.query = Query {
+            text: words,
+            kind: choice(&KINDS, &self.kind).unwrap_or_default(),
+            sort: choice(&SORTS, &self.sort).unwrap_or_default(),
+            mature: self.mature.state() == NSControlStateValueOn,
+            page: 1,
+        };
+        self.request();
+    }
+
+    pub fn turn(&mut self, step: isize) {
+        let page = self.query.page.saturating_add_signed(i32::try_from(step).unwrap_or(0)).max(1);
+        if page <= self.page.pages {
+            self.query.page = page;
+            self.request();
+        }
+    }
+
+    fn request(&self) {
+        unsafe { self.spinner.startAnimation(None) };
+        let Query { text, kind, sort, mature, page } = self.query.clone();
+        submit(move |app| {
+            app.submit(Request::WorkshopSearch { text, kind, sort, mature, page });
+            return None;
+        });
+    }
+
+    fn asked(&self, request: &Request) -> bool {
+        let Request::WorkshopSearch { text, kind, sort, mature, page } = request else { return false };
+        return self.query == Query { text: text.clone(), kind: *kind, sort: *sort, mature: *mature, page: *page };
+    }
+
+    pub fn answer(
+        &mut self,
+        mtm: MainThreadMarker,
+        request: &Request,
+        response: &Response,
+        steam: &Steam,
+        theme: &Theme,
+        target: &AnyObject,
+    ) {
+        if !self.asked(request) {
+            return;
+        }
+        unsafe { self.spinner.stopAnimation(None) };
+        let answer = match &response.body {
+            ResponseBody::Ok { data } => {
+                serde_json::from_value::<Page>(data.clone()).map_err(|error| error.to_string())
+            }
+            ResponseBody::Err(body) => Err(body.message.clone()),
+        };
+        let message = match &answer {
+            Ok(page) if page.entries.is_empty() => tr("Nothing found. Try other words or another kind."),
+            Ok(_) => String::new(),
+            Err(error) => trf("Couldn’t load the Workshop: %@", &[text(tr(error))]),
+        };
+        self.note.setStringValue(&widgets::raw(&message));
+        self.page = answer.unwrap_or_default();
+        let cards = self.page.entries.iter().enumerate();
+        let cards: Vec<_> = cards.map(|(index, entry)| CardView::new(mtm, index, entry, theme, target)).collect();
+        self.images.retain(|id, _| self.page.entries.iter().any(|entry| entry.id == *id));
+        for (entry, card) in self.page.entries.iter().zip(&cards) {
+            match (self.images.get(&entry.id), &entry.preview) {
+                (Some(image), _) => card.show_image(image),
+                (None, Some(url)) => fetch(entry.id, small_preview(url)),
+                (None, None) => {}
+            }
+        }
+        self.browser.fill(cards);
+        self.show_pages();
+        self.sync(steam);
+    }
+
+    fn show_pages(&self) {
+        let number = |value: u64| Arg::Int(i64::try_from(value).unwrap_or(i64::MAX));
+        let (page, pages, total) = (u64::from(self.page.page), u64::from(self.page.pages), self.page.total);
+        let label = if self.page.entries.is_empty() {
+            String::new()
+        } else {
+            trf("Page %ld of %ld · %ld wallpapers", &[number(page), number(pages.max(1)), number(total)])
+        };
+        self.pages.setStringValue(&widgets::raw(&label));
+        self.turns[0].setEnabled(self.page.page > 1);
+        self.turns[1].setEnabled(self.page.page < self.page.pages);
+    }
+
+    pub fn picture(&mut self, id: u64, bytes: &[u8]) {
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)) else { return };
+        let position = self.page.entries.iter().position(|entry| entry.id == id);
+        if let Some(card) = position.and_then(|position| self.browser.ivars().cards.borrow().get(position).cloned()) {
+            card.show_image(&image);
+            self.images.insert(id, image);
+        }
+    }
+
+    pub fn sync(&self, steam: &Steam) {
+        for (entry, card) in self.page.entries.iter().zip(self.browser.ivars().cards.borrow().iter()) {
+            card.sync(entry, steam);
+        }
+        let fetching = steam.fetches_files();
+        self.banner.setHidden(steam.files);
+        let line = fetching.map_or_else(
+            || tr("Scenes need files from Wallpaper Engine (about 70 MB). They are downloaded once, with your Steam account."),
+            |job| trf("Wallpaper Engine files: %@", &[text(stage(job))]),
+        );
+        self.banner_text.setStringValue(&widgets::raw(&line));
+        self.banner_buttons.iter().for_each(|button| button.setHidden(fetching.is_some()));
+    }
+
+    pub fn entry(&self, index: isize) -> Option<&Entry> {
+        return self.page.entries.get(usize::try_from(index).ok()?);
+    }
+}
+
+fn fetch(id: u64, url: String) {
+    submit(move |app| {
+        app.fetch(url, move |bytes| {
+            later(move |ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.picture(id, &bytes);
+                }
+            });
+        });
+        return None;
+    });
+}
+
+pub fn get(entry: &Entry, steam: &Steam) {
+    let request = match steam.job(entry.id) {
+        Some(job) => Request::DownloadCancel { id: job.id.clone() },
+        None => Request::WorkshopDownload { item: entry.id.to_string(), consent: false },
+    };
+    app::with(|app| app.submit(request));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_counts_are_short() {
+        assert_eq!(size_text(14_892_923), "14 MB");
+        assert_eq!(size_text(1_600_000), "1.5 MB");
+        assert_eq!(count_text(158_872), "158K");
+        assert_eq!(count_text(2_340_000), "2.3M");
+        assert_eq!(count_text(912), "912");
+    }
+}

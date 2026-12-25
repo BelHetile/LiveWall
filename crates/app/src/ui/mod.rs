@@ -1,15 +1,19 @@
 mod actions;
 mod dialogs;
+mod drop;
 mod inspector;
+mod knobs;
 mod menus;
 mod palette;
 mod settings;
+mod signin;
 mod state;
 mod toolbar;
 mod view;
 mod wall;
 mod widgets;
 mod windows;
+mod workshop;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -22,12 +26,12 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow};
-use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSTimer};
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSTimer, NSURL};
 use proto::{Request, Response, ResponseBody};
 use serde_json::{Value, json};
 
 use crate::app::{self, App};
-use crate::i18n::{text, tr, trf};
+use crate::i18n::{Arg, text, tr, trf};
 use crate::model::ItemId;
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::actions::Actions;
@@ -53,6 +57,8 @@ struct Ui {
     inspector_item: Retained<NSSplitViewItem>,
     toolbar: Toolbar,
     settings: Option<settings::Settings>,
+    workshop: Option<workshop::Workshop>,
+    sign_in: Option<signin::SignIn>,
     values: Value,
     hotkeys: proto::Hotkeys,
     location: String,
@@ -128,9 +134,37 @@ impl Ui {
         if let Some(settings) = &self.settings {
             settings.sync_look(&self.look);
             settings.sync(&self.values);
+            settings.sync_steam(&self.library.steam);
             settings.sync_shortcuts(&self.hotkeys);
         }
+        self.sync_steam(mtm);
         self.tick();
+    }
+
+    fn sync_steam(&mut self, mtm: MainThreadMarker) {
+        let steam = &self.library.steam;
+        if let Some(workshop) = &self.workshop {
+            workshop.sync(steam);
+        }
+        let code = steam.jobs.iter().find_map(|job| job.code.as_ref());
+        self.sign_in = self.sign_in.take().filter(signin::SignIn::is_open);
+        match (code, &mut self.sign_in) {
+            (Some(code), Some(sheet)) => sheet.show(code),
+            (Some(code), None) => {
+                let browser = self.workshop.as_ref().map(|workshop| &workshop.window);
+                let front = browser.into_iter().chain([&self.window]).find(|window| window.isVisible());
+                self.sign_in = front.map(|parent| signin::SignIn::open(mtm, parent, code, &self.actions));
+            }
+            (None, Some(sheet)) => sheet.close(),
+            (None, None) => {}
+        }
+    }
+
+    fn show_workshop(&mut self, mtm: MainThreadMarker) {
+        self.open(mtm);
+        let workshop = self.workshop.get_or_insert_with(|| workshop::Workshop::new(mtm, &self.actions));
+        workshop.sync(&self.library.steam);
+        workshop.open();
     }
 
     fn sync_dock(&self, mtm: MainThreadMarker) {
@@ -218,6 +252,7 @@ impl Ui {
             settings.window.setDelegate(Some(ProtocolObject::from_ref(&*self.actions)));
             settings.sync_look(&self.look);
             settings.sync(&self.values);
+            settings.sync_steam(&self.library.steam);
             settings.sync_shortcuts(&self.hotkeys);
             return settings;
         });
@@ -225,8 +260,18 @@ impl Ui {
 
     fn hide(&self, mtm: MainThreadMarker) {
         self.end_sheets();
+        self.close_workshop();
         self.window.close();
         show_in_dock(mtm, false);
+    }
+
+    fn close_workshop(&self) {
+        if let Some(sheet) = &self.sign_in {
+            sheet.close();
+        }
+        if let Some(workshop) = &self.workshop {
+            workshop.window.orderOut(None);
+        }
     }
 
     fn end_sheets(&self) {
@@ -349,6 +394,14 @@ pub fn download_failed(reason: &str) {
     let visible = UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()));
     if visible {
         dialogs::notice(&trf("Couldn’t download the video: %@", &[text(reason)]));
+    }
+}
+
+pub fn workshop_failed(reason: &str) {
+    changed();
+    let visible = UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()));
+    if visible {
+        dialogs::notice(&trf("Couldn’t download the wallpaper: %@", &[text(tr(reason))]));
     }
 }
 
@@ -476,19 +529,52 @@ pub fn recording(on: bool) {
 pub fn reply(request: &Request, response: &Response) {
     let (request, response) = (request.clone(), response.clone());
     DispatchQueue::main().exec_async(move || {
+        if matches!(request, Request::WorkshopSearch { .. }) {
+            update(|ui, mtm| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.answer(mtm, &request, &response, &ui.library.steam, &ui.look.colors, &ui.actions);
+                }
+            });
+            return;
+        }
         if matches!(request, Request::LibraryAdd { .. }) {
             update(|ui, _| ui.awaiting = false);
         }
-        let ResponseBody::Err(body) = &response.body else {
-            return;
-        };
-        match &request {
-            Request::Download { url, .. } if body.code == proto::ErrorCode::ConsentRequired => {
-                dialogs::consent_sheet(url.clone(), &body.message);
+        match &response.body {
+            ResponseBody::Err(body) if body.code == proto::ErrorCode::ConsentRequired => {
+                dialogs::consent_sheet(&request, &body.message);
             }
-            _ => dialogs::notice(&body.message),
+            ResponseBody::Err(body) => dialogs::notice(&body.message),
+            ResponseBody::Ok { data } if matches!(request, Request::LibraryAdd { .. }) => {
+                if let Some(message) = refused(data) {
+                    dialogs::notice(&message);
+                }
+            }
+            ResponseBody::Ok { .. } => {}
         }
     });
+}
+
+fn refused(report: &Value) -> Option<String> {
+    let results = report.get("results").and_then(Value::as_array)?;
+    let refused: Vec<(&str, &str)> = results
+        .iter()
+        .filter_map(|result| Some((result.get("path")?.as_str()?, result.get("reason")?.as_str()?)))
+        .collect();
+    let (path, reason) = refused.first()?;
+    let name = std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
+    let first = trf("Couldn’t add “%@”: %@.", &[text(name), text(tr(reason))]);
+    let others = i64::try_from(refused.len()).unwrap_or(0) - 1;
+    return Some(if others > 0 {
+        format!("{first} {}", trf("Other files skipped: %ld.", &[Arg::Int(others)]))
+    } else {
+        first
+    });
+}
+
+pub fn open_urls(urls: &[Retained<NSURL>]) {
+    drop::open(urls);
+    reopen();
 }
 
 fn env(name: &str) -> Option<String> {
@@ -587,6 +673,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         inspector_item,
         toolbar,
         settings: None,
+        workshop: None,
+        sign_in: None,
         values,
         hotkeys,
         location,
@@ -638,6 +726,8 @@ pub fn relocalize() {
         let folder = old.filter.folder.and_then(|index| old.library.folder_ids.get(index)).copied();
         let (scope, sort, kind, query) = (old.filter.scope, old.filter.sort, old.filter.kind, old.filter.query.clone());
         old.end_sheets();
+        let browsing = old.workshop.as_ref().is_some_and(|workshop| workshop.window.isVisible());
+        old.close_workshop();
         if let Some(settings) = &old.settings {
             settings.window.orderOut(None);
         }
@@ -662,6 +752,9 @@ pub fn relocalize() {
             if visible {
                 ui.open(mtm);
             }
+            if browsing {
+                ui.show_workshop(mtm);
+            }
             if let Some(tab) = tab {
                 ui.show_settings(mtm, Some(tab));
             }
@@ -683,6 +776,20 @@ mod tests {
         assert!(!wants_dock(true, false), "menu bar only, even with the library open");
         assert!(!wants_dock(false, true));
         assert!(!wants_dock(false, false));
+    }
+
+    #[test]
+    fn refused_files_are_named_with_a_reason() {
+        let report = json!({ "added": 1, "skipped": 2, "results": [
+            { "path": "/a/good.mp4", "status": "imported", "reason": null },
+            { "path": "/a/notes.txt", "status": "skipped", "reason": "unsupported format" },
+            { "path": "/a/song.mp3", "status": "skipped", "reason": "unsupported format" },
+        ] });
+        assert_eq!(
+            refused(&report).as_deref(),
+            Some("Couldn’t add “notes.txt”: unsupported format. Other files skipped: 1.")
+        );
+        assert_eq!(refused(&json!({ "results": [{ "path": "/a.mp4", "reason": null }] })), None);
     }
 
     #[test]

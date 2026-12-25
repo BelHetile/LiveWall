@@ -7,6 +7,7 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::NSImage;
 use proto::{FillMode, Geometry};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::app::{self, App};
@@ -14,6 +15,7 @@ use crate::engine::still;
 use crate::media::thumb;
 use crate::model::{self, ItemId, ItemKind};
 use crate::paths::DirKind;
+use crate::steam::{JobReport, Phase};
 use crate::ui::state::Scope;
 use crate::ui::widgets;
 
@@ -28,6 +30,7 @@ pub struct Settings {
     pub zoom: f64,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct Item {
     pub id: ItemId,
     pub title: String,
@@ -52,6 +55,32 @@ pub struct Item {
     pub hotkey: Option<proto::KeyCombo>,
     pub hotkey_scope: proto::HotkeyScope,
     pub hotkey_problem: Option<String>,
+    pub sound: bool,
+    pub properties: BTreeMap<String, Value>,
+    pub problem: Option<Problem>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Problem {
+    NoFiles,
+    Failed(String),
+}
+
+pub struct Steam {
+    pub jobs: Vec<JobReport>,
+    pub owned: HashSet<u64>,
+    pub files: bool,
+    pub account: Option<String>,
+}
+
+impl Steam {
+    pub fn job(&self, id: u64) -> Option<&JobReport> {
+        return self.jobs.iter().find(|job| job.workshop == Some(id));
+    }
+
+    pub fn fetches_files(&self) -> Option<&JobReport> {
+        return self.jobs.iter().find(|job| job.workshop.is_none());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +98,8 @@ pub struct Lock {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Preparing,
+    Connecting,
+    SignIn,
     Downloading,
     Merging,
     Importing,
@@ -97,6 +128,16 @@ impl Download {
     fn preparing() -> Self {
         return Self { stage: Stage::Preparing, percent: 0.0, speed: None, eta: None };
     }
+
+    fn from_job(job: &JobReport) -> Self {
+        let stage = match job.state {
+            Phase::SignIn => Stage::SignIn,
+            Phase::Downloading => Stage::Downloading,
+            Phase::Importing => Stage::Importing,
+            _ => Stage::Connecting,
+        };
+        return Self { stage, percent: job.progress, speed: None, eta: None };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +161,7 @@ pub struct Library {
     pub assignments: Vec<(Target, usize)>,
     pub downloads: Vec<Download>,
     pub status: Option<Status>,
+    pub steam: Steam,
 }
 
 pub struct Status {
@@ -207,7 +249,7 @@ impl Thumbs {
     }
 
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
-        let key = still::cache_key(&item.path, still::mtime_secs(&item.path), f64::from(time));
+        let key = still::item_key(item, still::mtime_secs(&item.path), f64::from(time));
         let file = still::cache_file(&app.paths().dir_for(DirKind::Stills, app.library().visibility(item)), &key);
         if let Some(image) = self.stills.get(&file) {
             return Some(image.clone());
@@ -243,6 +285,13 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
     let unlocked = app.is_unlocked();
     let folders = app::visible_folders(model, unlocked);
     let folder_ids: Vec<Uuid> = folders.iter().map(|folder| folder.id).collect();
+    let files = app.scene_files().is_some();
+    let steam = Steam {
+        jobs: app.workshop_jobs().into_iter().filter(|job| job.state.is_active()).collect(),
+        owned: app::visible_items(model, unlocked).iter().filter_map(|item| item.workshop).collect(),
+        files,
+        account: defaults.scenes.steam_account.clone(),
+    };
     let items: Vec<Item> = app::visible_items(model, unlocked)
         .into_iter()
         .map(|item| {
@@ -251,7 +300,11 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 || item.speed.to_bits() != defaults.speed.to_bits()
                 || !item.muted
                 || item.mode != FillMode::Fill
-                || item.modes.values().any(|stored| *stored != Geometry::default());
+                || item.modes.values().any(|stored| *stored != Geometry::default())
+                || !item.properties.is_empty();
+            let scene = item.kind == ItemKind::Scene;
+            let problem =
+                if scene && !files { Some(Problem::NoFiles) } else { app.scene_problem(item.id).map(Problem::Failed) };
             return Item {
                 id: item.id,
                 title: item.title.clone(),
@@ -284,6 +337,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 hotkey: item.hotkey.as_ref().map(|bound| bound.combo.clone()),
                 hotkey_scope: item.hotkey.as_ref().map_or_else(proto::HotkeyScope::default, |bound| bound.scope),
                 hotkey_problem: app.item_hotkey_failure(item.id).map(ToString::to_string),
+                sound: item.audio_codec.is_some(),
+                properties: item.properties.clone(),
+                problem,
             };
         })
         .collect();
@@ -323,6 +379,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         .iter()
         .map(Download::from_report)
         .chain(std::iter::repeat_with(Download::preparing).take(app.preparing_downloads()))
+        .chain(steam.jobs.iter().map(Download::from_job))
         .collect();
     let status = app.wallpaper_status().map(|status| Status {
         state: status.state,
@@ -345,5 +402,6 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         assignments,
         downloads,
         status,
+        steam,
     };
 }

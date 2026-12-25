@@ -180,7 +180,7 @@ impl Toolbar {
         search_box.widthAnchor().constraintEqualToConstant(SEARCH_WIDTH).setActive(true);
         search_box.heightAnchor().constraintEqualToConstant(PILL_HEIGHT).setActive(true);
         let add = widgets::button(mtm, "", Some("plus"), sel!(showAdd:), target);
-        add.setToolTip(Some(&widgets::ns("Add wallpapers from files, a folder or a video link")));
+        add.setToolTip(Some(&widgets::ns("Add wallpapers from files, a folder, a video link or the Workshop")));
         add.widthAnchor().constraintEqualToConstant(ADD_WIDTH).setActive(true);
         let settings = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), &widgets::ns("settings"));
         if let Some(image) = widgets::symbol("gearshape", 13.0) {
@@ -737,14 +737,24 @@ fn add_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
         entry(mtm, "From Files…", sel!(addFiles:), 0, false, target),
         entry(mtm, "From Folder…", sel!(addFiles:), 1, false, target),
         entry(mtm, "From Video Link…", sel!(download:), 0, false, target),
+        entry(mtm, "From Wallpaper Engine Workshop…", sel!(showWorkshop:), 0, false, target),
     ];
-    for (item, icon) in items.iter().zip(["doc.badge.plus", "folder.badge.plus", "link.badge.plus"]) {
+    for (item, icon) in
+        items.iter().zip(["doc.badge.plus", "folder.badge.plus", "link.badge.plus", "square.grid.3x3.topleft.filled"])
+    {
         if let Some(image) = widgets::symbol(icon, 13.0) {
             item.setImage(Some(&image));
         }
     }
     return menu(
         mtm,
-        &[header(mtm, "Add Wallpapers"), items[0].clone(), items[1].clone(), separator(mtm), items[2].clone()],
+        &[
+            header(mtm, "Add Wallpapers"),
+            items[0].clone(),
+            items[1].clone(),
+            separator(mtm),
+            items[2].clone(),
+            items[3].clone(),
+        ],
     );
 }

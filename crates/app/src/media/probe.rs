@@ -15,6 +15,7 @@ use objc2_core_media::{
 };
 use objc2_image_io::CGImageSource;
 use objc2_video_toolbox::VTIsHardwareDecodeSupported;
+use scene::bundle::{self, Bundle};
 use serde::{Deserialize, Serialize};
 
 use crate::cf::{cf_file_url, cf_i64, cf_string, file_url};
@@ -98,6 +99,49 @@ pub fn inspect(path: &Path, kind: ItemKind) -> Probe {
     return match kind {
         ItemKind::Video => video_probe(path),
         ItemKind::Gif | ItemKind::Image => image_probe(path, kind),
+        ItemKind::Scene => scene_probe(path),
+    };
+}
+
+pub fn scene(size: (u32, u32), sound: Option<String>) -> Probe {
+    return Probe {
+        width: size.0,
+        height: size.1,
+        audio: sound.is_some(),
+        audio_codec: sound,
+        decodable: true,
+        ..empty(ItemKind::Scene, Some(bundle::PACKAGE.to_string()))
+    };
+}
+
+fn scene_probe(path: &Path) -> Probe {
+    return match bundle::open(path) {
+        Ok(Bundle::Scene(packed)) => scene(packed.size, packed.sound),
+        Ok(_) => Probe { decode_error: Some("not a scene".to_string()), ..empty(ItemKind::Scene, container_of(path)) },
+        Err(error) => Probe { decode_error: Some(error.to_string()), ..empty(ItemKind::Scene, container_of(path)) },
+    };
+}
+
+fn empty(kind: ItemKind, container: Option<String>) -> Probe {
+    return Probe {
+        kind,
+        container,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+        codec: None,
+        bit_depth: None,
+        color_primaries: None,
+        transfer: None,
+        hdr: false,
+        audio: false,
+        audio_codec: None,
+        duration: 0.0,
+        frames: None,
+        decodable: false,
+        decode_error: None,
+        av1_hw: false,
+        bit_rate: None,
     };
 }
 
@@ -289,26 +333,7 @@ fn reader_error(reader: &AVAssetReader) -> Option<String> {
 }
 
 fn image_probe(path: &Path, kind: ItemKind) -> Probe {
-    let mut probe = Probe {
-        kind,
-        container: container_of(path),
-        width: 0,
-        height: 0,
-        fps: 0.0,
-        codec: None,
-        bit_depth: None,
-        color_primaries: None,
-        transfer: None,
-        hdr: false,
-        audio: false,
-        audio_codec: None,
-        duration: 0.0,
-        frames: None,
-        decodable: false,
-        decode_error: None,
-        av1_hw: false,
-        bit_rate: None,
-    };
+    let mut probe = empty(kind, container_of(path));
     let Some(url) = cf_file_url(path) else {
         probe.decode_error = Some("invalid path".to_string());
         return probe;

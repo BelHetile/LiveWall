@@ -107,6 +107,10 @@ impl Paths {
         return self.join("Icons");
     }
 
+    pub fn engine_dir(&self) -> PathBuf {
+        return self.join("Wallpaper Engine");
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         for dir in [
             self.base.clone(),

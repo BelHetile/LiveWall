@@ -62,6 +62,9 @@ objc2-color-sync = { version = "0.3.2", default-features = false }
 objc2-service-management = { version = "0.3.2", default-features = false }
 objc2-video-toolbox = { version = "0.3.2", default-features = false }
 objc2-local-authentication = { version = "0.3.2", default-features = false }
+objc2-avf-audio = { version = "0.3.2", default-features = false }
+objc2-io-surface = { version = "0.3.2", default-features = false }
+objc2-metal = { version = "0.3.2", default-features = false }
 semver = "1"
 plist = "1"
 block2 = "0.6"

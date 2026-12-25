@@ -24,6 +24,7 @@ pub const PRIVATE_HIDE_TAG: isize = 1;
 const LINK_WIDTH: f64 = 340.0;
 const QUALITIES: [&str; 5] = ["Best Available", "4K", "1440p", "1080p", "720p"];
 const DEFAULT_QUALITY: isize = 3;
+const STEAM_CONSENT: &str = "LiveWall downloads from Steam with DepotDownloader, a free open-source tool (32 MB, from its GitHub page). You sign in with the Steam app on your phone; LiveWall never sees your password. Your account needs to own Wallpaper Engine.";
 
 fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
     alert.window().setPreventsApplicationTerminationWhenModal(false);
@@ -47,21 +48,32 @@ pub fn notice(message: &str) {
     sheet(&alert, |_| {});
 }
 
-pub fn consent_sheet(url: String, message: &str) {
+pub fn consent_sheet(request: &Request, message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&ns("Install download tools?"));
-    alert.setInformativeText(&raw(&trf(
-        "%@. LiveWall can download yt-dlp, ffmpeg and deno into its own folder.",
-        &[text(message)],
-    )));
+    let agreed = match request.clone() {
+        Request::WorkshopDownload { item, .. } => Request::WorkshopDownload { item, consent: true },
+        Request::WorkshopFiles { folder, .. } => Request::WorkshopFiles { folder, consent: true },
+        Request::Download { url, .. } => Request::Download { url, consent: true },
+        _ => return,
+    };
+    if matches!(agreed, Request::Download { .. }) {
+        alert.setMessageText(&ns("Install download tools?"));
+        alert.setInformativeText(&raw(&trf(
+            "%@. LiveWall can download yt-dlp, ffmpeg and deno into its own folder.",
+            &[text(message)],
+        )));
+    } else {
+        alert.setMessageText(&ns("Install DepotDownloader?"));
+        alert.setInformativeText(&ns(STEAM_CONSENT));
+    }
     alert.addButtonWithTitle(&ns("Install and Download"));
     alert.addButtonWithTitle(&ns("Cancel"));
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
-            let request = Request::Download { url: url.clone(), consent: true };
+            let request = agreed.clone();
             submit(move |app| {
                 app.submit(request);
                 return None;
@@ -500,22 +512,6 @@ pub fn delete_style() {
     });
 }
 
-fn media_in(path: &Path) -> Vec<String> {
-    if !path.is_dir() {
-        return vec![path.to_string_lossy().into_owned()];
-    }
-    let mut files: Vec<String> = std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|file| file.extension().and_then(|value| value.to_str()).and_then(crate::import::kind_for).is_some())
-        .map(|file| file.to_string_lossy().into_owned())
-        .collect();
-    files.sort();
-    return files;
-}
-
 pub fn add_files(mtm: MainThreadMarker, directories: bool) {
     let Some(window) = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone())) else {
         return;
@@ -533,18 +529,32 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
         let urls = chosen.URLs();
         let paths: Vec<String> = (0..urls.count())
             .filter_map(|position| urls.objectAtIndex(position).path())
-            .flat_map(|path| media_in(Path::new(&path.to_string())))
+            .flat_map(|path| crate::import::collect(Path::new(&path.to_string())))
             .collect();
         if paths.is_empty() {
             return;
         }
-        later(move |ui, _| {
-            ui.awaiting = true;
-            let folder = ui.filter.folder.and_then(|index| ui.library.folder_ids.get(index)).map(ToString::to_string);
-            app::with(|app| app.submit(Request::LibraryAdd { paths, folder }));
-        });
+        later(move |ui, _| ui.add(paths));
     });
     panel.beginSheetModalForWindow_completionHandler(&window, &block);
+}
+
+pub fn choose_scene_files(mtm: MainThreadMarker) {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setPrompt(Some(&ns("Choose")));
+    panel.setMessage(Some(&ns(
+        "Choose the “wallpaper_engine” folder of a Steam library, or a copy of its “assets” folder.",
+    )));
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    let Some(folder) = panel.URL().and_then(|url| url.path()).map(|path| path.to_string()) else {
+        return;
+    };
+    submit(move |app| Some(app.choose_scene_files(&folder)));
 }
 
 pub fn download_sheet(mtm: MainThreadMarker) {

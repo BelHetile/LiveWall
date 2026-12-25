@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::time::UNIX_EPOCH;
+use std::sync::Mutex;
+use std::time::{Duration, UNIX_EPOCH};
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
 use objc2_core_foundation::{CFMutableData, CFRetained, CFString};
@@ -16,10 +18,18 @@ use tempfile::NamedTempFile;
 
 use crate::app::{Event, post};
 use crate::cf::{cf_file_url, file_url};
+use crate::engine::scene::{self, Setup};
 use crate::media::av::CM_TIMESCALE;
-use crate::model::{ItemId, ItemKind};
+use crate::media::orient;
+use crate::model::{Item, ItemId, ItemKind};
 
 const PNG_TYPE: &str = "public.png";
+const SETTLE: Duration = Duration::from_millis(1500);
+const STACK: usize = 8 << 20;
+
+static WANTED: Mutex<BTreeMap<(ItemId, u64), PathBuf>> = Mutex::new(BTreeMap::new());
+static TURN: Mutex<()> = Mutex::new(());
+
 const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "tif", "tiff"];
 
 pub fn accepts(path: &str) -> bool {
@@ -45,6 +55,14 @@ pub fn cache_key(path: &str, mtime: i64, still_time: f64) -> String {
     return out;
 }
 
+pub fn item_key(item: &Item, mtime: i64, still_time: f64) -> String {
+    if item.properties.is_empty() {
+        return cache_key(&item.path, mtime, still_time);
+    }
+    let changed = serde_json::to_string(&item.properties).unwrap_or_default();
+    return cache_key(&format!("{}\n{changed}", item.path), mtime, still_time);
+}
+
 pub fn cache_file(stills_dir: &Path, key: &str) -> PathBuf {
     return stills_dir.join(format!("{key}.png"));
 }
@@ -61,6 +79,7 @@ pub fn generate(item: ItemId, kind: ItemKind, path: &str, still_time: f64, dest:
     match kind {
         ItemKind::Video => generate_video(item, path, still_time, dest),
         ItemKind::Gif | ItemKind::Image => spawn_frame(item, path, dest),
+        ItemKind::Scene => failed(&dest),
     }
 }
 
@@ -107,6 +126,44 @@ fn spawn_frame(item: ItemId, path: &str, dest: PathBuf) {
         };
         finish(item, &image, &dest);
     });
+}
+
+// A slider in the inspector asks for many stills in a row: only the last one is drawn, one scene at a time.
+pub fn generate_scene(item: ItemId, setup: Setup, still_time: f64, longest: u32, dest: PathBuf) {
+    let slot = (item, still_time.to_bits());
+    if let Ok(mut wanted) = WANTED.lock() {
+        wanted.insert(slot, dest.clone());
+    }
+    let current =
+        move |dest: &Path| WANTED.lock().is_ok_and(|wanted| wanted.get(&slot).is_some_and(|last| last == dest));
+    let target = dest.clone();
+    let body = move || {
+        std::thread::sleep(SETTLE);
+        let turn = if current(&dest) { TURN.lock().ok() } else { None };
+        if turn.is_none() || !current(&dest) {
+            failed(&dest);
+            return;
+        }
+        match scene_image(&setup, still_time, longest) {
+            Some(image) => finish(item, &image, &dest),
+            None => failed(&dest),
+        }
+    };
+    if std::thread::Builder::new().name("scene still".to_string()).stack_size(STACK).spawn(body).is_err() {
+        failed(&target);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn scene_image(setup: &Setup, still_time: f64, longest: u32) -> Option<CFRetained<CGImage>> {
+    let drawn = std::panic::catch_unwind(|| scene::still(setup, still_time as f32, longest));
+    return match drawn.unwrap_or_else(|_| Err("the scene crashed".to_string())) {
+        Ok(still) => orient::image_from_pixels(still.width, still.height, &still.pixels),
+        Err(error) => {
+            tracing::warn!(%error, "cannot draw a still of the scene, its preview is used");
+            scene::cover(&setup.path, usize::try_from(longest).unwrap_or(0))
+        }
+    };
 }
 
 fn finish(item: ItemId, image: &CFRetained<CGImage>, dest: &Path) {

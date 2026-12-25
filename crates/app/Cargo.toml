@@ -72,6 +72,9 @@ objc2-foundation = { workspace = true, features = [
   "NSLocale",
   "NSDistributedNotificationCenter",
   "NSProcessInfo",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSURLSession",
   "block2",
 ] }
 objc2-app-kit = { workspace = true, features = [
@@ -102,9 +105,12 @@ objc2-app-kit = { workspace = true, features = [
   "NSBox",
   "NSColorList",
   "NSColorWell",
+  "NSDragging",
   "NSOpenPanel",
   "NSPanel",
   "NSParagraphStyle",
+  "NSPasteboard",
+  "NSProgressIndicator",
   "NSSavePanel",
   "objc2-core-graphics",
   "NSButtonCell",
@@ -170,6 +176,8 @@ objc2-core-graphics = { workspace = true, features = [
   "CGGeometry",
   "CGDirectDisplay",
   "CGError",
+  "CGDataProvider",
+  "CGEvent",
   "CGEventSource",
   "CGEventTypes",
   "CGImage",
@@ -184,7 +192,9 @@ objc2-core-media = { workspace = true, features = [
   "CMFormatDescription",
   "CMSampleBuffer",
   "CMBlockBuffer",
+  "CMTimeRange",
   "objc2",
+  "objc2-core-video",
 ] }
 objc2-core-video = { workspace = true, features = [
   "std",
@@ -258,11 +268,31 @@ objc2-local-authentication = { workspace = true, features = [
   "LAContext",
   "block2",
 ] }
+objc2-avf-audio = { workspace = true, features = ["std", "AVAudioPlayer"] }
+objc2-io-surface = { workspace = true, features = [
+  "std",
+  "IOSurfaceRef",
+  "IOSurfaceTypes",
+  "libc",
+  "objc2",
+  "objc2-core-foundation",
+] }
+objc2-metal = { workspace = true, features = [
+  "std",
+  "MTLAllocation",
+  "MTLDevice",
+  "MTLPixelFormat",
+  "MTLResource",
+  "MTLTexture",
+  "objc2-io-surface",
+] }
 plist.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
 proto.workspace = true
+scene.workspace = true
+workshop.workspace = true
 
 [dev-dependencies]
 livewall = { path = ".", features = ["test-support"] }

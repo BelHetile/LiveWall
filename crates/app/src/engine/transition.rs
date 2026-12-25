@@ -16,6 +16,7 @@ const WAVE_SAMPLES_PER_PERIOD: f64 = 16.0;
 const WAVE_SAMPLES_MAX: usize = 8192;
 const TIMER_MARGIN: f64 = 0.08;
 
+#[derive(Clone)]
 pub struct ResolvedTransition {
     pub kind: TransitionKind,
     pub duration: f64,

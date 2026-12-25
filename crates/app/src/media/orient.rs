@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
-use objc2_core_graphics::CGImage;
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
+};
 use objc2_image_io::{CGImageDestination, CGImageSource, kCGImagePropertyOrientation};
 
 use crate::cf::{cf_file_url, cf_i64};
@@ -10,6 +12,7 @@ use crate::model::ItemKind;
 
 const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
+const MIN_PX: usize = 64;
 
 pub fn turn_exif(orientation: u32, turns: u8) -> u32 {
     let step = usize::from(turns % 4);
@@ -62,6 +65,25 @@ pub fn upright_image(path: &Path) -> Option<CFRetained<CGImage>> {
     return unsafe { source.thumbnail_at_index(0, Some(options)) };
 }
 
+pub fn image_from_bytes(bytes: &[u8], max_px: usize) -> Option<CFRetained<CGImage>> {
+    let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }?;
+    let options = thumbnail_options(max_px.max(MIN_PX));
+    let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
+    return unsafe { source.thumbnail_at_index(0, Some(options)) };
+}
+
+pub fn image_from_pixels(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetained<CGImage>> {
+    let (width, height) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(rgba)))?;
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    let info = CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0);
+    let intent = CGColorRenderingIntent::RenderingIntentDefault;
+    let row = width * 4;
+    return unsafe {
+        CGImage::new(width, height, 8, 32, row, Some(&space), info, Some(&provider), std::ptr::null(), false, intent)
+    };
+}
+
 pub fn write_png(input: &Path, output: &Path, max_px: usize) -> Result<(), String> {
     let source_url = cf_file_url(input).ok_or("invalid image path")?;
     let source = unsafe { CGImageSource::with_url(&source_url, None) }.ok_or("cannot open the image")?;
@@ -106,7 +128,7 @@ pub fn rotate_file(input: &Path, kind: ItemKind, turns: u8) -> Result<PathBuf, S
     let (temp, target) = match kind {
         ItemKind::Video => (dir.join(format!("{stem}.rotating.mov")), dir.join(format!("{stem}.mov"))),
         ItemKind::Image => (dir.join(format!("{stem}.rotating.{extension}")), input.to_path_buf()),
-        ItemKind::Gif => return Err("GIFs can’t be rotated".to_string()),
+        ItemKind::Gif | ItemKind::Scene => return Err("GIFs and scenes can’t be rotated".to_string()),
     };
     let written = match kind {
         ItemKind::Video => crate::media::apple::reorient_video(input, &temp, turns).map_err(|error| error.to_string()),

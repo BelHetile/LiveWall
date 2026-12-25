@@ -2,11 +2,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use proto::FillMode;
+use scene::bundle::{self, Bundle};
+use scene::project::Project;
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::media::{probe, thumb};
 use crate::model::{Item, ItemKind};
+
+const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -49,6 +54,9 @@ pub struct Report {
 struct Prepared {
     id: Uuid,
     path: PathBuf,
+    title: String,
+    workshop: Option<u64>,
+    properties: BTreeMap<String, Value>,
     probe: probe::Probe,
     verdict: probe::Verdict,
     needs_optimize: bool,
@@ -59,8 +67,24 @@ pub fn kind_for(extension: &str) -> Option<ItemKind> {
         "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(ItemKind::Video),
         "gif" => Some(ItemKind::Gif),
         "png" | "jpg" | "jpeg" | "heic" | "webp" | "tiff" | "bmp" => Some(ItemKind::Image),
+        bundle::PACKAGE => Some(ItemKind::Scene),
         _ => None,
     };
+}
+
+pub fn accepts(path: &Path) -> bool {
+    return bundle::accepts(path) || extension_of(path).is_some_and(|extension| kind_for(&extension).is_some());
+}
+
+pub fn collect(path: &Path) -> Vec<String> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    if !path.is_dir() || accepts(path) {
+        return vec![text(path)];
+    }
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path());
+    let mut found: Vec<String> = entries.filter(|entry| accepts(entry)).map(|entry| text(&entry)).collect();
+    found.sort();
+    return found;
 }
 
 pub async fn run(
@@ -111,14 +135,13 @@ async fn import_one(
     policy: probe::Policy,
     transfer: Transfer,
 ) -> Result<ImportedItem, Box<PathResult>> {
-    let Some(extension) = extension_of(Path::new(&input)) else {
-        return Err(skipped(&input, "unsupported format"));
-    };
-    let Some(kind) = kind_for(&extension) else {
-        return Err(skipped(&input, "unsupported format"));
-    };
     let task_input = PathBuf::from(&input);
-    let task = tokio::task::spawn_blocking(move || prepare(&task_input, &extension, kind, &dest_dir, policy, transfer));
+    let task = tokio::task::spawn_blocking(move || {
+        if bundle::accepts(&task_input) {
+            return prepare_project(&task_input, &dest_dir, policy, transfer);
+        }
+        return prepare(&task_input, &dest_dir, policy, transfer);
+    });
     let prepared = match task.await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(rejected)) => return Err(rejected),
@@ -132,7 +155,7 @@ async fn import_one(
         path: input.clone(),
         status: PathStatus::Imported,
         id: Some(prepared.id.to_string()),
-        title: Some(title_of(Path::new(&input))),
+        title: Some(prepared.title.clone()),
         thumbnail: thumbnail.clone(),
         verdict: Some(prepared.verdict.clone()),
         reason: None,
@@ -141,7 +164,7 @@ async fn import_one(
         id: prepared.id,
         kind: prepared.probe.kind,
         path: prepared.path.to_string_lossy().into_owned(),
-        title: title_of(Path::new(&input)),
+        title: prepared.title,
         added_at: jiff::Timestamp::now(),
         folder: None,
         mode: FillMode::Fill,
@@ -162,6 +185,8 @@ async fn import_one(
         needs_optimize: prepared.needs_optimize,
         optimize_reason: reason_text(&prepared.verdict),
         hotkey: None,
+        workshop: prepared.workshop,
+        properties: prepared.properties,
     };
     return Ok(ImportedItem { item, result });
 }
@@ -174,14 +199,52 @@ fn reason_text(verdict: &probe::Verdict) -> Option<String> {
     return Some(labels.join(","));
 }
 
-fn prepare(
+fn prepare_project(
     input: &Path,
-    extension: &str,
-    kind: ItemKind,
     dest_dir: &Path,
     policy: probe::Policy,
     transfer: Transfer,
 ) -> Result<Prepared, Box<PathResult>> {
+    let refuse = |reason: &str| skipped(&input.to_string_lossy(), reason);
+    let packed = match bundle::open(input) {
+        Ok(Bundle::Scene(packed)) => packed,
+        Ok(Bundle::Film { file, project }) => {
+            let mut prepared = prepare(&file, dest_dir, policy, transfer)?;
+            prepared.title = project_title(input, &project);
+            prepared.workshop = workshop_id(input, &project);
+            return Ok(prepared);
+        }
+        Ok(Bundle::Preset(_)) => return Err(refuse("it is a preset; add it together with the wallpaper it changes")),
+        Err(error) => return Err(refuse(&error.to_string())),
+    };
+    let id = Uuid::new_v4();
+    let target = dest_dir.join(format!("{id}.{}", bundle::PACKAGE));
+    if let Err(error) = std::fs::write(&target, &packed.bytes) {
+        let _ = std::fs::remove_file(&target);
+        return Err(refuse(&format!("cannot import file: {error}")));
+    }
+    return Ok(Prepared {
+        id,
+        path: target,
+        title: project_title(input, &packed.project),
+        workshop: workshop_id(input, &packed.project),
+        properties: packed.chosen,
+        probe: probe::scene(packed.size, packed.sound),
+        verdict: probe::Verdict::Playable,
+        needs_optimize: false,
+    });
+}
+
+fn prepare(
+    input: &Path,
+    dest_dir: &Path,
+    policy: probe::Policy,
+    transfer: Transfer,
+) -> Result<Prepared, Box<PathResult>> {
+    let known = extension_of(input).and_then(|extension| Some((kind_for(&extension)?, extension)));
+    let Some((kind, extension)) = known else {
+        return Err(skipped(&input.to_string_lossy(), "unsupported format"));
+    };
     let id = Uuid::new_v4();
     let target = dest_dir.join(format!("{id}.{extension}"));
     if let Err(error) = place(input, &target, transfer) {
@@ -203,7 +266,35 @@ fn prepare(
         }));
     }
     let needs_optimize = matches!(verdict, probe::Verdict::NeedsOptimize { .. });
-    return Ok(Prepared { id, path: target, probe: found, verdict, needs_optimize });
+    return Ok(Prepared {
+        id,
+        path: target,
+        title: title_of(input),
+        workshop: None,
+        properties: BTreeMap::new(),
+        probe: found,
+        verdict,
+        needs_optimize,
+    });
+}
+
+fn project_folder(input: &Path) -> &Path {
+    return if input.is_dir() { input } else { input.parent().unwrap_or(input) };
+}
+
+fn project_title(input: &Path, project: &Project) -> String {
+    if !project.title.is_empty() {
+        return project.title.clone();
+    }
+    let own = input.file_stem().and_then(|stem| stem.to_str()).filter(|stem| !GENERIC_NAMES.contains(stem));
+    return own.map_or_else(|| title_of(project_folder(input)), str::to_string);
+}
+
+fn workshop_id(input: &Path, project: &Project) -> Option<u64> {
+    let folder = project_folder(input).file_name().and_then(|name| name.to_str());
+    return folder
+        .and_then(workshop::link::identifier)
+        .or_else(|| project.workshop.as_deref().and_then(workshop::link::identifier));
 }
 
 fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()> {
@@ -274,9 +365,71 @@ mod tests {
         assert_eq!(kind_for("GIF"), Some(ItemKind::Gif));
         assert_eq!(kind_for("png"), Some(ItemKind::Image));
         assert_eq!(kind_for("jpeg"), Some(ItemKind::Image));
+        assert_eq!(kind_for("PKG"), Some(ItemKind::Scene));
         assert_eq!(kind_for("avi"), None);
         assert_eq!(kind_for("txt"), None);
         assert_eq!(kind_for("mp3"), None);
+    }
+
+    fn folders(dir: &Path) -> (PathBuf, PathBuf) {
+        let (dest, thumbs) = (dir.join("Wallpapers"), dir.join("Thumbs"));
+        std::fs::create_dir_all(&dest).expect("dest");
+        std::fs::create_dir_all(&thumbs).expect("thumbs");
+        return (dest, thumbs);
+    }
+
+    #[tokio::test]
+    async fn a_workshop_folder_becomes_a_scene() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (dest, thumbs) = folders(dir.path());
+        let folder = dir.path().join("3263183365");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let scene = r#"{"general":{"orthogonalprojection":{"width":2560,"height":1440}},"objects":[]}"#;
+        std::fs::write(folder.join("scene.json"), scene).expect("scene");
+        std::fs::write(folder.join("project.json"), r#"{"type":"scene","file":"scene.json","title":"Lake"}"#)
+            .expect("project");
+        assert!(accepts(&folder) && !accepts(dir.path()));
+        let inputs = [folder.to_string_lossy().into_owned()];
+        let report = run(&inputs, &dest, &thumbs, policy(), Transfer::Copy).await;
+        let item = &report.imported.first().expect("imported").item;
+        assert_eq!((item.kind, item.title.as_str(), item.workshop), (ItemKind::Scene, "Lake", Some(3_263_183_365)));
+        assert_eq!((item.width, item.height, item.playable, item.needs_optimize), (2560, 1440, true, false));
+        assert_eq!(extension_of(Path::new(&item.path)).as_deref(), Some("pkg"));
+
+        std::fs::write(folder.join("project.json"), r#"{"type":"web","file":"index.html"}"#).expect("project");
+        let report = run(&inputs, &dest, &thumbs, policy(), Transfer::Copy).await;
+        assert_eq!(report.results[0].reason.as_deref(), Some("a web wallpaper is not supported"));
+    }
+
+    #[test]
+    fn folders_give_their_media_and_projects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, content) in
+            [("b.mp4", ""), ("a.png", ""), ("notes.txt", ""), ("walls/c.mp4", ""), ("we/project.json", "{}")]
+        {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+            std::fs::write(path, content).expect("write");
+        }
+        let names = |path: &Path| {
+            let own = |path: String| path.trim_start_matches(&*dir.path().to_string_lossy()).to_string();
+            return collect(path).into_iter().map(own).collect::<Vec<_>>();
+        };
+        assert_eq!(names(dir.path()), ["/a.png", "/b.mp4", "/we"]);
+        assert_eq!(names(&dir.path().join("we")), ["/we"], "a project is one wallpaper");
+        assert_eq!(names(&dir.path().join("notes.txt")), ["/notes.txt"], "refused later, with a reason");
+        assert_eq!(names(&dir.path().join("walls")), ["/walls/c.mp4"]);
+    }
+
+    #[test]
+    fn nameless_projects_are_named_after_their_place() {
+        let title = |path: &str| project_title(Path::new(path), &Project::default());
+        assert_eq!(title("/walls/Night Sky/scene.pkg"), "Night Sky");
+        assert_eq!(title("/walls/Night Sky/project.json"), "Night Sky");
+        assert_eq!(title("/walls/Rain.pkg"), "Rain");
+        let project = Project { workshop: Some("3263183365".into()), ..Project::default() };
+        assert_eq!(workshop_id(Path::new("/walls/Rain.pkg"), &project), Some(3_263_183_365));
+        assert_eq!(workshop_id(Path::new("/431960/1234567/scene.pkg"), &project), Some(1_234_567));
     }
 
     #[tokio::test]

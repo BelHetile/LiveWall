@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,11 +10,16 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::NSTimer;
 use objc2_local_authentication::LAContext;
 use proto::{ApplyTarget, ErrorCode, FillMode, HotkeyAction, KeyCombo, Request, Response};
+use scene::bundle;
+use scene::project::{Control, Project, Property};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use workshop::search::Query;
 
 use crate::download;
+use crate::engine::scene::Change;
 use crate::engine::{Engine, Playback};
 use crate::hotkey;
 use crate::i18n::{self, Strings};
@@ -30,6 +36,7 @@ use crate::platform::system::{self, LoginItemStatus};
 use crate::platform::{auth, cancel_timer, detect, schedule_timer};
 use crate::process;
 use crate::rules;
+use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
@@ -41,6 +48,7 @@ const GEOMETRY_POLL_SECONDS: f64 = 2.0;
 const ICON_PX: usize = 128;
 const VOLUME_STEP: f32 = 0.1;
 const IDLE_POLL_SECONDS: f64 = 10.0;
+const SAVE_DELAY: f64 = 0.5;
 const UNLOCK_REASON: &str = "Unlock private wallpaper folders";
 const LOCKED: &str = "locked";
 const INVALID_ITEM_ID: &str = "invalid item id";
@@ -49,6 +57,9 @@ const NO_SUCH_ITEM: &str = "no such item";
 const NO_SUCH_FOLDER: &str = "no such folder";
 const NO_OPTIMIZE_JOB: &str = "no optimize job for this item";
 const SERIALIZATION_FAILED: &str = "serialization failed";
+const SCENE_FILES: &str = "Wallpaper Engine files";
+const NO_SCENE_FILES: &str = "This folder has no Wallpaper Engine files. Choose the “wallpaper_engine” folder.";
+const NOT_SHOWABLE: &str = "LiveWall can’t show this wallpaper: it was removed, or it is a web page or an app.";
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
@@ -70,6 +81,7 @@ pub enum Event {
     UnlockResult { success: bool, epoch: u64 },
     VideoLoaded { item: ItemId },
     GifTick { item: ItemId },
+    SceneChanged { item: ItemId },
     StillReady { item: ItemId, path: PathBuf },
     StillFailed { path: String },
     DesktopVerify,
@@ -87,6 +99,11 @@ pub enum Event {
     DownloadImported { job: String, items: Vec<Item> },
     DownloadResolved,
     DownloadFailed { reason: String },
+    WorkshopImported { job: String, items: Vec<Item> },
+    WorkshopFailed { reason: String },
+    SceneFilesReady,
+    SaveLibrary,
+    SteamAccount { name: Option<String> },
     Reply(Request, Response),
 }
 
@@ -110,6 +127,7 @@ pub struct App {
     unlock_epoch: u64,
     idle_timer: Option<Retained<NSTimer>>,
     rotate_timer: Option<Retained<NSTimer>>,
+    save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
     _observers: Observers,
@@ -120,6 +138,7 @@ pub struct App {
     handle: tokio::runtime::Handle,
     optimize: Arc<optimize::Queue>,
     downloads: Arc<download::Queue>,
+    workshop: Arc<steam::Queue>,
     preparing_downloads: usize,
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
@@ -258,6 +277,7 @@ impl App {
         let handle = tokio::runtime::Handle::current();
         let optimize = Arc::new(optimize::Queue::new(&handle));
         let downloads = Arc::new(download::Queue::new(handle.clone()));
+        let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
         let mut app = Self {
             mtm,
             paused: false,
@@ -274,6 +294,7 @@ impl App {
             unlock_epoch: 0,
             idle_timer: None,
             rotate_timer: None,
+            save_timer: None,
             library,
             settings,
             engine: Engine::new(mtm, paths),
@@ -286,6 +307,7 @@ impl App {
             handle,
             optimize,
             downloads,
+            workshop,
             preparing_downloads: 0,
             shown_status: None,
             previewing: None,
@@ -294,6 +316,7 @@ impl App {
             paths: paths.clone(),
         };
         app.register_item_hotkeys();
+        app.refresh_scene_files();
         app.sync(false);
         app.refresh_rules();
         app.sync_idle_timer();
@@ -301,6 +324,7 @@ impl App {
         return (app, warnings);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle(&mut self, event: Event) {
         match event {
             Event::Quit => self.shutdown(),
@@ -327,6 +351,26 @@ impl App {
                 crate::ui::changed();
             }
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
+            Event::WorkshopImported { job, items } => {
+                let first = items.first().map(|item| item.id.to_string());
+                self.add_items(items);
+                self.workshop.complete(&job, first);
+            }
+            Event::WorkshopFailed { reason } => crate::ui::workshop_failed(&reason),
+            Event::SceneFilesReady => {
+                self.refresh_scene_files();
+                self.reapply();
+                crate::ui::changed();
+            }
+            Event::SaveLibrary => {
+                cancel_timer(self.save_timer.take());
+                self.persist_library();
+                self.engine.refresh_desktop(&self.library, false);
+            }
+            Event::SteamAccount { name } => {
+                self.settings.scenes.steam_account = name;
+                self.persist_settings();
+            }
             Event::Reply(request, response) => crate::ui::reply(&request, &response),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
@@ -337,6 +381,14 @@ impl App {
                 self.refresh_power();
             }
             Event::GifTick { item } => self.engine.on_gif_tick(item),
+            Event::SceneChanged { item } => {
+                if !matches!(self.engine.on_scene_changed(item), Change::First | Change::Failed) {
+                    return;
+                }
+                self.refresh_power();
+                self.publish_status();
+                crate::ui::changed();
+            }
             Event::StillReady { item, path } => {
                 self.engine.on_still_ready(item, &path.to_string_lossy(), &self.library);
                 self.publish_status();
@@ -444,6 +496,17 @@ impl App {
             Request::ToolsInstall { tool, consent } => self.start_tools_install(&tool, consent, reply),
             Request::Download { url, consent } => self.start_download(url, consent, reply),
             Request::Rotate { id, turns } => self.start_rotate(&id, turns, reply),
+            Request::WorkshopSearch { text, kind, sort, mature, page } => {
+                let query = Query { text, kind, sort, mature, page };
+                self.reply_with(reply, async move {
+                    return match steam::find(&query).await {
+                        Ok(page) => ok(&page),
+                        Err(message) => Response::err(ErrorCode::Internal, message),
+                    };
+                });
+            }
+            Request::WorkshopDownload { item, consent } => self.start_workshop_download(&item, consent, reply),
+            Request::WorkshopFiles { folder: None, consent } => self.start_scene_files(consent, reply),
             other => {
                 let response = self.dispatch(&other);
                 let _ = reply.send(response);
@@ -560,6 +623,91 @@ impl App {
         });
     }
 
+    fn workshop_spec(&self, work: Work, title: String) -> steam::Spec {
+        return steam::Spec {
+            work,
+            title,
+            tools: self.paths.tools_dir(),
+            incoming: self.paths.incoming_dir(),
+            wallpapers: self.paths.wallpapers_dir(),
+            thumbs: self.paths.thumbs_dir(),
+            files: self.paths.engine_dir(),
+            policy: self.probe_policy(),
+        };
+    }
+
+    fn start_workshop_download(&mut self, item: &str, consent: bool, reply: oneshot::Sender<Response>) {
+        let Some(id) = workshop::link::identifier(item) else {
+            let _ = reply.send(Response::err(ErrorCode::Invalid, "not a Workshop link or number"));
+            return;
+        };
+        let consent = consent || self.settings.tools.install_consent;
+        let files = self.scene_files().is_none().then(|| self.workshop_spec(Work::Files, SCENE_FILES.to_string()));
+        let mut spec = self.workshop_spec(Work::Item(id), String::new());
+        let queue = Arc::clone(&self.workshop);
+        self.reply_with(reply, async move {
+            let entry = match steam::details(&[id]).await {
+                Ok(entries) => entries.into_iter().next(),
+                Err(message) => return Response::err(ErrorCode::Internal, message),
+            };
+            let Some(entry) = entry else {
+                return Response::err(ErrorCode::NotFound, NOT_SHOWABLE);
+            };
+            if let Err((code, message)) = require_tool(tools::ToolKind::DepotDownloader, &spec.tools, consent).await {
+                return Response::err(code, message);
+            }
+            spec.title = entry.title;
+            let job = queue.enqueue(spec);
+            if let Some(files) = files.filter(|_| entry.kind != proto::WorkshopKind::Video) {
+                queue.enqueue(files);
+            }
+            crate::ui::changed();
+            return ok(&serde_json::json!({ "id": job, "state": "queued" }));
+        });
+    }
+
+    fn start_scene_files(&mut self, consent: bool, reply: oneshot::Sender<Response>) {
+        let consent = consent || self.settings.tools.install_consent;
+        let spec = self.workshop_spec(Work::Files, SCENE_FILES.to_string());
+        let queue = Arc::clone(&self.workshop);
+        self.reply_with(reply, async move {
+            if let Err((code, message)) = require_tool(tools::ToolKind::DepotDownloader, &spec.tools, consent).await {
+                return Response::err(code, message);
+            }
+            let job = queue.enqueue(spec);
+            crate::ui::changed();
+            return ok(&serde_json::json!({ "id": job, "state": "queued" }));
+        });
+    }
+
+    pub fn choose_scene_files(&mut self, folder: &str) -> Response {
+        if engine_root(std::path::Path::new(folder)).is_none() {
+            return Response::err(ErrorCode::NotFound, NO_SCENE_FILES);
+        }
+        return self
+            .dispatch(&Request::SettingsSet { patch: serde_json::json!({ "scenes": { "engine_folder": folder } }) });
+    }
+
+    pub fn fetch(&self, url: String, done: impl FnOnce(Vec<u8>) + Send + 'static) {
+        self.handle.spawn(async move {
+            match crate::http::get(&url).await {
+                Ok(bytes) => done(bytes),
+                Err(error) => tracing::info!(%error, "cannot load a preview"),
+            }
+        });
+    }
+
+    fn workshop_sign_out(&mut self) -> Response {
+        let name = self.workshop.sign_out();
+        self.settings.scenes.steam_account = None;
+        self.persist_settings();
+        return ok(&serde_json::json!({ "account": name }));
+    }
+
+    pub fn workshop_jobs(&self) -> Vec<steam::JobReport> {
+        return self.workshop.reports();
+    }
+
     fn finish_optimize(&mut self, item: ItemId, result: Result<optimize::Optimized, String>) {
         match result {
             Ok(optimized) => {
@@ -616,8 +764,8 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "turns must be 1, 2 or 3"));
             return;
         }
-        if entry.kind == ItemKind::Gif {
-            let _ = reply.send(Response::err(ErrorCode::Media, "GIFs can’t be rotated"));
+        if matches!(entry.kind, ItemKind::Gif | ItemKind::Scene) {
+            let _ = reply.send(Response::err(ErrorCode::Media, "GIFs and scenes can’t be rotated"));
             return;
         }
         if self.optimizing_item(item) || !self.rotating.insert(item) {
@@ -791,10 +939,19 @@ impl App {
     }
 
     fn download_status(&self, id: &str) -> Response {
+        if let Some(report) = self.workshop.status(id) {
+            return ok(&report);
+        }
         return match self.downloads.status(id) {
             Some(state) => ok(&state.report(id)),
             None => Response::err(ErrorCode::NotFound, "no such download job"),
         };
+    }
+
+    fn download_reports(&self) -> Response {
+        let jobs = self.downloads.reports().into_iter().map(serde_json::to_value);
+        let jobs = jobs.chain(self.workshop.reports().into_iter().map(serde_json::to_value));
+        return ok(&jobs.flatten().collect::<Vec<Value>>());
     }
 
     fn probe_policy(&self) -> probe::Policy {
@@ -873,6 +1030,10 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        if self.save_timer.take().is_some() {
+            self.persist_library();
+        }
+        self.engine.stop_scenes();
         self.engine.restore_desktop();
         process::kill_all();
         crate::ui::dismiss_sheets();
@@ -900,6 +1061,7 @@ impl App {
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
             silenced: self.previewing,
+            scene_fps: self.settings.scenes.fps_limit,
         };
     }
 
@@ -1321,9 +1483,91 @@ impl App {
         entry.muted = true;
         entry.mode = FillMode::Fill;
         entry.modes.clear();
+        let (path, changed) = (PathBuf::from(&entry.path), std::mem::take(&mut entry.properties));
+        if !changed.is_empty() {
+            let project = bundle::cover(&path).unwrap_or_default().project;
+            for property in project.properties.iter().filter(|property| changed.contains_key(&property.name)) {
+                self.engine.set_property(id, &property.name, &property.value);
+            }
+        }
         self.persist_library();
         self.reapply();
         return ok(&serde_json::json!({ "item": id.to_string() }));
+    }
+
+    fn project(&self, id: ItemId) -> Result<(Project, BTreeMap<String, Value>), Response> {
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
+        };
+        if entry.kind != ItemKind::Scene {
+            return Err(Response::err(ErrorCode::Media, "only scenes have settings of their own"));
+        }
+        let cover = bundle::cover(std::path::Path::new(&entry.path));
+        let cover = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?;
+        return Ok((cover.project, entry.properties.clone()));
+    }
+
+    fn properties_report(&self, id: ItemId) -> Result<Response, Response> {
+        let (project, changed) = self.project(id)?;
+        let report = |property: &&Property| {
+            return serde_json::json!({
+                "name": property.name,
+                "title": property.title,
+                "value": changed.get(&property.name).unwrap_or(&property.value),
+                "default": property.value,
+                "control": match &property.control {
+                    Control::Switch => serde_json::json!({ "type": "switch" }),
+                    Control::Color => serde_json::json!({ "type": "color" }),
+                    Control::Text => serde_json::json!({ "type": "text" }),
+                    Control::Slider { min, max, step } => {
+                        serde_json::json!({ "type": "slider", "min": min, "max": max, "step": step })
+                    }
+                    Control::Choice(options) => serde_json::json!({
+                        "type": "choice",
+                        "options": options.iter().map(|(_, value)| value).collect::<Vec<_>>(),
+                    }),
+                },
+            });
+        };
+        return Ok(ok(&project.shown(&changed).iter().map(report).collect::<Vec<_>>()));
+    }
+
+    pub fn set_property(&mut self, id: ItemId, name: &str, value: Option<Value>) -> Result<Response, Response> {
+        let (project, _) = self.project(id)?;
+        let Some(property) = project.properties.iter().find(|property| property.name == name) else {
+            return Err(Response::err(ErrorCode::NotFound, "no such setting"));
+        };
+        let value = value.unwrap_or_else(|| property.value.clone());
+        if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
+            if property.data(&value) == property.data(&property.value) {
+                entry.properties.remove(name);
+            } else {
+                entry.properties.insert(name.to_string(), value.clone());
+            }
+        }
+        self.engine.set_property(id, name, &value);
+        // A dragged slider sends many values; the library file and the still follow once it rests.
+        if self.save_timer.is_none() {
+            self.save_timer = Some(schedule_timer(SAVE_DELAY, false, || Event::SaveLibrary));
+        }
+        if !matches!(property.control, Control::Slider { .. } | Control::Color) {
+            crate::ui::changed();
+        }
+        return Ok(ok(&serde_json::json!({ "item": id.to_string(), "name": name, "value": value })));
+    }
+
+    pub fn scene_files(&self) -> Option<PathBuf> {
+        let chosen = self.settings.scenes.engine_folder.as_ref().map(PathBuf::from);
+        return chosen.into_iter().chain([self.paths.engine_dir()]).find_map(|folder| engine_root(&folder));
+    }
+
+    fn refresh_scene_files(&mut self) {
+        let folder = self.scene_files();
+        self.engine.set_scene_files(folder);
+    }
+
+    pub fn scene_problem(&self, item: ItemId) -> Option<String> {
+        return self.engine.scene_problem(item).map(str::to_string);
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
@@ -1436,6 +1680,7 @@ impl App {
             Request::SettingsSet { patch } => {
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
                 let rotation = self.rotation_settings();
+                let engine_folder = self.settings.scenes.engine_folder.clone();
                 if let Err(message) = apply_patch(&mut self.settings, patch) {
                     return Err(Response::err(ErrorCode::Invalid, message));
                 }
@@ -1449,6 +1694,10 @@ impl App {
                 }
                 if self.rotation_settings() != rotation {
                     self.restart_rotation();
+                }
+                if self.settings.scenes.engine_folder != engine_folder {
+                    self.refresh_scene_files();
+                    self.reapply();
                 }
                 self.refresh_rules();
                 self.sync_idle_timer();
@@ -1468,17 +1717,25 @@ impl App {
             Request::DownloadStatus { id } => self.download_status(id),
             Request::DownloadCancel { id } => {
                 self.downloads.cancel(id);
+                self.workshop.cancel(id);
                 ok(&serde_json::json!({ "id": id, "state": "cancelled" }))
             }
-            Request::Downloads => ok(&self.downloads.reports()),
+            Request::Downloads => self.download_reports(),
             Request::Quit => ok(&serde_json::json!({})),
             Request::LibraryAdd { .. }
             | Request::Tools
             | Request::ToolsInstall { .. }
             | Request::Probe { .. }
             | Request::Download { .. }
+            | Request::WorkshopSearch { .. }
+            | Request::WorkshopDownload { .. }
+            | Request::WorkshopFiles { folder: None, .. }
             | Request::Rotate { .. } => Response::err(ErrorCode::Internal, "request is handled asynchronously"),
+            Request::WorkshopFiles { folder: Some(folder), .. } => self.choose_scene_files(folder),
+            Request::WorkshopSignOut => self.workshop_sign_out(),
             Request::FolderIcon { id, icon } => self.set_folder_icon(parse_folder(id)?, icon.as_deref()),
+            Request::Properties { item } => self.properties_report(parse_item(item)?)?,
+            Request::SetProperty { item, name, value } => self.set_property(parse_item(item)?, name, value.clone())?,
             Request::ItemHotkey { item, combo, scope } => {
                 self.set_item_hotkey(parse_item(item)?, combo.as_deref(), *scope)
             }
@@ -1849,7 +2106,7 @@ impl App {
         } else {
             Sound::On
         };
-        let sound = preview.or((item.kind == ItemKind::Video && item.audio_codec.is_some()).then_some(sound));
+        let sound = preview.or(item.audio_codec.is_some().then_some(sound));
         return Some(WallpaperStatus { state, reason, sound });
     }
 
@@ -2012,6 +2269,10 @@ enum Selection {
     Next,
     Previous,
     Random,
+}
+
+pub fn engine_root(folder: &std::path::Path) -> Option<PathBuf> {
+    return [folder.to_path_buf(), folder.join("assets")].into_iter().find(|folder| scene::files::is_engine(folder));
 }
 
 fn clear_if_removed(item: Option<ItemId>, removed: &[Uuid]) -> Option<ItemId> {

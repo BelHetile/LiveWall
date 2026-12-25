@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::engine::desktop::{self, Target};
-use crate::engine::{Engine, still};
+use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
@@ -19,6 +19,7 @@ pub struct Stills {
     public_dir: PathBuf,
     private_dir: PathBuf,
     pending: HashSet<String>,
+    scene_files: Option<PathBuf>,
 }
 
 impl Stills {
@@ -27,14 +28,19 @@ impl Stills {
             public_dir: paths.dir_for(DirKind::Stills, Visibility::Public),
             private_dir: paths.dir_for(DirKind::Stills, Visibility::Private),
             pending: HashSet::new(),
+            scene_files: None,
         };
     }
 
-    pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility) -> Still {
+    pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
+        self.scene_files = folder;
+    }
+
+    pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility, longest: u32) -> Still {
         if item.kind == ItemKind::Image && still::accepts(&item.path) {
             return Still::Ready(item.path.clone());
         }
-        let key = still::cache_key(&item.path, still::mtime_secs(&item.path), time);
+        let key = still::item_key(item, still::mtime_secs(&item.path), time);
         let dir = match visibility {
             Visibility::Public => &self.public_dir,
             Visibility::Private => &self.private_dir,
@@ -43,6 +49,12 @@ impl Stills {
         let path = dest.to_string_lossy().into_owned();
         if dest.exists() {
             return Still::Ready(path);
+        }
+        if item.kind == ItemKind::Scene {
+            if self.scene_files.is_some() && self.pending.insert(path.clone()) {
+                still::generate_scene(item.id, scene::setup(item, self.scene_files.as_deref()), time, longest, dest);
+            }
+            return Still::Pending(path);
         }
         if self.pending.insert(path.clone()) {
             still::generate(item.id, item.kind, &item.path, time, dest);
@@ -153,7 +165,8 @@ impl Engine {
                 continue;
             };
             let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else { continue };
-            if let Still::Ready(path) = self.stills.ensure(item, f64::from(time), library.visibility(item)) {
+            let longest = self.display.max_px();
+            if let Still::Ready(path) = self.stills.ensure(item, f64::from(time), library.visibility(item), longest) {
                 stills.insert(target.space.clone(), path);
             }
         }
@@ -210,6 +223,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            workshop: None,
+            properties: BTreeMap::new(),
         };
     }
 

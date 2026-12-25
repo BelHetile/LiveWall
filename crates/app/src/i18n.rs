@@ -344,24 +344,29 @@ mod tests {
         assert_eq!(select_language(None, &[]), Language::En);
     }
 
-    const UI_SOURCES: [(&str, &str); 14] = [
+    const UI_SOURCES: [(&str, &str); 19] = [
         ("app.rs", include_str!("app.rs")),
+        ("steam.rs", include_str!("steam.rs")),
         ("ui/actions.rs", include_str!("ui/actions.rs")),
         ("ui/dialogs.rs", include_str!("ui/dialogs.rs")),
+        ("ui/drop.rs", include_str!("ui/drop.rs")),
         ("ui/inspector.rs", include_str!("ui/inspector.rs")),
+        ("ui/knobs.rs", include_str!("ui/knobs.rs")),
         ("ui/menus.rs", include_str!("ui/menus.rs")),
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/palette.rs", include_str!("ui/palette.rs")),
         ("ui/settings.rs", include_str!("ui/settings.rs")),
+        ("ui/signin.rs", include_str!("ui/signin.rs")),
         ("ui/state.rs", include_str!("ui/state.rs")),
         ("ui/toolbar.rs", include_str!("ui/toolbar.rs")),
         ("ui/view.rs", include_str!("ui/view.rs")),
         ("ui/wall.rs", include_str!("ui/wall.rs")),
         ("ui/widgets.rs", include_str!("ui/widgets.rs")),
         ("ui/windows.rs", include_str!("ui/windows.rs")),
+        ("ui/workshop.rs", include_str!("ui/workshop.rs")),
     ];
 
-    const UNTRANSLATED: [&str; 1] = ["%-d.%m.%Y"];
+    const UNTRANSLATED: [&str; 3] = ["%-d.%m.%Y", "Library/Application Support/IsolatedStorage", "Option::is_none"];
 
     fn literals(source: &str) -> Vec<String> {
         let code = source.split("#[cfg(test)]").next().unwrap_or_default();

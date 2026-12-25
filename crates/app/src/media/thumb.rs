@@ -48,6 +48,8 @@ fn generate(kind: ItemKind, path: &Path, duration: f64, dest: &Path) -> io::Resu
     let image = match kind {
         ItemKind::Video => video_frame(path, duration)?,
         ItemKind::Gif | ItemKind::Image => image_frame(path)?,
+        ItemKind::Scene => crate::engine::scene::cover(path, usize::from(MAX_PX))
+            .ok_or_else(|| io::Error::other("the scene has no preview"))?,
     };
     return write_jpeg(&image, dest);
 }

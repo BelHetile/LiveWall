@@ -71,6 +71,14 @@ pub fn main_menu(mtm: MainThreadMarker, actions: &Actions) -> Retained<NSMenu> {
             menu_item(mtm, "Add Files…", sel!(addFiles:), Some(target), 0, Some(("n", command))),
             menu_item(mtm, "Add Folder…", sel!(addFiles:), Some(target), 1, Some(("n", option))),
             menu_item(mtm, "Download from URL…", sel!(download:), Some(target), 0, Some(("l", command))),
+            menu_item(
+                mtm,
+                "Browse Wallpaper Engine Workshop…",
+                sel!(showWorkshop:),
+                Some(target),
+                0,
+                Some(("b", command)),
+            ),
             NSMenuItem::separatorItem(mtm),
             menu_item(mtm, "New Folder…", sel!(folder:), Some(target), TAG_NEW_FOLDER, Some(("n", shift))),
             menu_item(mtm, "Change Folder Icon…", sel!(folderLock:), Some(target), TAG_ICON_FOLDER, None),
@@ -196,7 +204,10 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
         menu.addItem(&item("Set as Lock Screen", sel!(setLock:), 0));
-        let turnable = ui.library.items.get(index).is_some_and(|entry| entry.kind != crate::model::ItemKind::Gif);
+        let turnable =
+            ui.library.items.get(index).is_some_and(|entry| {
+                !matches!(entry.kind, crate::model::ItemKind::Gif | crate::model::ItemKind::Scene)
+            });
         for (title, tag) in [("Rotate 90° Clockwise", 0), ("Rotate 90° Counterclockwise", inspector::ROTATE_LEFT)] {
             let rotate = item(title, sel!(rotate:), tag);
             rotate.setEnabled(turnable);

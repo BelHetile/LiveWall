@@ -2,7 +2,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBeep, NSButton, NSControlStateValueOn, NSEventType, NSMenuItem, NSMenuItemValidation,
+    NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenuItem, NSMenuItemValidation,
     NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
@@ -19,7 +19,7 @@ use crate::ui::state::{
 use crate::ui::widgets::{NumberField, ns};
 use crate::ui::{
     UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, selected_index, send, submit,
-    sync_inspector, toolbar, update, view,
+    sync_inspector, toolbar, update, view, workshop,
 };
 
 const VOLUME_ON: f64 = 0.6;
@@ -187,6 +187,86 @@ define_class!(
         #[unsafe(method(delete:))]
         fn delete(&self, _sender: Option<&AnyObject>) {
             dialogs::confirm_delete(self.mtm(), None);
+        }
+    }
+
+    impl Actions {
+        #[unsafe(method(showWorkshop:))]
+        fn show_workshop(&self, _sender: Option<&AnyObject>) {
+            later(Ui::show_workshop);
+        }
+
+        #[unsafe(method(workshopSearch:))]
+        fn workshop_search(&self, _sender: Option<&AnyObject>) {
+            later(|ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.find();
+                }
+            });
+        }
+
+        #[unsafe(method(workshopTurn:))]
+        fn workshop_turn(&self, sender: &NSButton) {
+            let step = sender.tag();
+            later(move |ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.turn(step);
+                }
+            });
+        }
+
+        #[unsafe(method(workshopGet:))]
+        fn workshop_get(&self, sender: &NSButton) {
+            let index = sender.tag();
+            later(move |ui, _| {
+                if let Some(entry) = ui.workshop.as_ref().and_then(|workshop| workshop.entry(index)) {
+                    workshop::get(entry, &ui.library.steam);
+                }
+            });
+        }
+
+        #[unsafe(method(cancelSignIn:))]
+        fn cancel_sign_in(&self, _sender: Option<&AnyObject>) {
+            submit(|app| {
+                for job in app.workshop_jobs().into_iter().filter(|job| job.state.is_active()) {
+                    app.dispatch(&Request::DownloadCancel { id: job.id });
+                }
+                return None;
+            });
+        }
+
+        #[unsafe(method(sceneFiles:))]
+        fn scene_files(&self, _sender: Option<&AnyObject>) {
+            submit(|app| {
+                app.submit(Request::WorkshopFiles { folder: None, consent: false });
+                return None;
+            });
+        }
+
+        #[unsafe(method(chooseSceneFiles:))]
+        fn choose_scene_files(&self, _sender: Option<&AnyObject>) {
+            dialogs::choose_scene_files(self.mtm());
+        }
+
+        #[unsafe(method(steamSignOut:))]
+        fn steam_sign_out(&self, _sender: Option<&AnyObject>) {
+            submit(|app| Some(app.dispatch(&Request::WorkshopSignOut)));
+        }
+
+        #[unsafe(method(property:))]
+        fn property(&self, sender: &NSControl) {
+            let tag = sender.tag();
+            if busy() {
+                return;
+            }
+            later(move |ui, _| {
+                if let Some((item, name, value)) = ui.inspector.property(tag) {
+                    let answer = app::with(|app| app.set_property(item, &name, Some(value)));
+                    if let Some(Err(response)) = answer {
+                        report(&response);
+                    }
+                }
+            });
         }
     }
 

@@ -4,11 +4,12 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSEvent, NSEventModifierFlags, NSMenu, NSScrollView,
-    NSStackView, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSDragOperation, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags, NSMenu, NSScrollView, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -25,7 +26,7 @@ use crate::ui::palette::{Theme, is_dark};
 use crate::ui::state::{Marker, Scope, markers};
 use crate::ui::view::{Download, Item, Library, Stage};
 use crate::ui::widgets::{self, Weight};
-use crate::ui::{actions, menus};
+use crate::ui::{actions, drop, menus};
 
 pub const TILE_ASPECT: CGFloat = 10.0 / 16.0;
 const PADDING: CGFloat = 16.0;
@@ -46,6 +47,8 @@ const SELECT: f64 = 0.22;
 const CHIPS: f64 = 0.22;
 const SCROLL_MIN: f64 = 0.16;
 const SCROLL_MAX: f64 = 0.35;
+const TARGET_INSET: CGFloat = 10.0;
+const TARGET_BORDER: CGFloat = 3.0;
 
 fn ease_out() -> Retained<CAMediaTimingFunction> {
     return CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
@@ -74,6 +77,8 @@ fn overall(downloads: &[Download]) -> f64 {
 fn download_line(download: &Download) -> String {
     return match download.stage {
         Stage::Preparing => tr("Getting video info…"),
+        Stage::Connecting => tr("Connecting to Steam…"),
+        Stage::SignIn => tr("Waiting for you to sign in to Steam…"),
         Stage::Merging => tr("Merging video and audio…"),
         Stage::Importing => tr("Adding to library…"),
         Stage::Downloading => {
@@ -510,6 +515,7 @@ pub fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Video => "Video",
         ItemKind::Gif => "GIF",
         ItemKind::Image => "Image",
+        ItemKind::Scene => "Scene",
     };
 }
 
@@ -570,6 +576,7 @@ pub struct WallIvars {
     status: Retained<NSView>,
     status_text: Retained<NSTextField>,
     status_fill: Retained<CALayer>,
+    target: Retained<ShadeView>,
     tiles: RefCell<Vec<Retained<TileView>>>,
     shown: RefCell<(Vec<ItemId>, bool)>,
     unlocked: Cell<bool>,
@@ -610,6 +617,31 @@ define_class!(
             if self.ivars().keyboard.replace(false) {
                 self.rehover();
             }
+        }
+    }
+
+    impl WallView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let operation = drop::operation(info);
+            widgets::reveal(&self.ivars().target, operation != NSDragOperation::None);
+            operation
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            widgets::reveal(&self.ivars().target, false);
+        }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_drag(&self, _info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            true
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            widgets::reveal(&self.ivars().target, false);
+            drop::accept(info)
         }
     }
 );
@@ -655,6 +687,28 @@ fn download_pill(mtm: MainThreadMarker, theme: &Theme) -> (Retained<NSView>, Ret
     return (status, status_text, status_fill);
 }
 
+fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<ShadeView> {
+    let target: Retained<ShadeView> = unsafe { msg_send![ShadeView::alloc(mtm), init] };
+    target.setWantsLayer(true);
+    if let Some(layer) = target.layer() {
+        layer.setCornerRadius(RADIUS);
+        layer.setBorderWidth(TARGET_BORDER);
+        layer.setBorderColor(Some(&widgets::cg(mtm, &theme.accent)));
+    }
+    let icon = widgets::symbol_view(mtm, "plus.rectangle.on.rectangle", 18.0, &NSColor::labelColor());
+    let text = widgets::label(mtm, "Drop to add to the library", 14.0, &Weight::Semibold, &NSColor::labelColor());
+    let row = widgets::stack(mtm, &[&icon, &text], false, 10.0);
+    row.setEdgeInsets(widgets::insets(14.0, 20.0, 14.0, 20.0));
+    let pill = widgets::glass(mtm, &row, 20.0, None);
+    target.addSubview(&pill);
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.centerXAnchor().constraintEqualToAnchor(&target.centerXAnchor()).setActive(true);
+    pill.centerYAnchor().constraintEqualToAnchor(&target.centerYAnchor()).setActive(true);
+    target.setHidden(true);
+    target.setAlphaValue(0.0);
+    return target;
+}
+
 impl WallView {
     pub fn new(mtm: MainThreadMarker, theme: &Theme) -> Retained<Self> {
         let canvas = widgets::card(mtm, &theme.canvas, 0.0);
@@ -670,7 +724,7 @@ impl WallView {
         let title = widgets::label(mtm, "No Wallpapers", 17.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
         let hint = widgets::label(
             mtm,
-            "Add wallpapers, or try a different search, filter or folder.",
+            "Drop files here, add wallpapers, or try a different search, filter or folder.",
             12.0,
             &Weight::Regular,
             &NSColor::tertiaryLabelColor(),
@@ -696,6 +750,7 @@ impl WallView {
             status,
             status_text,
             status_fill,
+            target: drop_target(mtm, theme),
             tiles: RefCell::new(Vec::new()),
             shown: RefCell::new((Vec::new(), false)),
             unlocked: Cell::new(false),
@@ -711,6 +766,9 @@ impl WallView {
         this.addSubview(&ivars.empty);
         this.addSubview(&ivars.shade);
         this.addSubview(&ivars.status);
+        this.addSubview(&ivars.target);
+        widgets::pin(&ivars.target, &this, TARGET_INSET);
+        drop::register(&this);
         this.paint(theme);
         ivars.status.setTranslatesAutoresizingMaskIntoConstraints(false);
         ivars.status.centerXAnchor().constraintEqualToAnchor(&this.centerXAnchor()).setActive(true);
@@ -798,6 +856,9 @@ impl WallView {
         let ivars = self.ivars();
         ivars.canvas.setFillColor(&theme.canvas);
         ivars.status_fill.setBackgroundColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
+        if let Some(layer) = ivars.target.layer() {
+            layer.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
+        }
         let dark = is_dark(&objc2_app_kit::NSApplication::sharedApplication(self.mtm()).effectiveAppearance());
         let (base, alpha) = if dark { (NSColor::blackColor(), 0.4) } else { (theme.canvas.clone(), 0.4) };
         let colors: Vec<Retained<CGColor>> = [alpha, alpha * 0.85, 0.0]
@@ -890,7 +951,7 @@ impl WallView {
             [] => None,
             [only] => Some(download_line(only)),
             many => Some(trf(
-                "Downloading %ld videos · %@",
+                "Downloading %ld wallpapers · %@",
                 &[Arg::Int(i64::try_from(many.len()).unwrap_or(0)), text(format!("{:.0}%", overall(many) * 100.0))],
             )),
         };

@@ -153,6 +153,8 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::ItemHotkey { item: id, .. }
         | Request::SetGeometry { item: id, .. }
         | Request::SetItem { item: id, .. }
+        | Request::Properties { item: id }
+        | Request::SetProperty { item: id, .. }
         | Request::Apply { item: Some(id), .. } => item(id),
         Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderIcon { id, .. } => folder(id),
         _ => false,
@@ -218,7 +220,7 @@ fn move_thumb(paths: &Paths, id: ItemId, to: Visibility) {
 fn drop_stills(paths: &Paths, item: &Item, mtime: i64, lock_time: Option<f32>, from: Visibility) {
     let dir = paths.dir_for(DirKind::Stills, from);
     for time in std::iter::once(item.still_time).chain(lock_time) {
-        let key = still::cache_key(&item.path, mtime, f64::from(time));
+        let key = still::item_key(item, mtime, f64::from(time));
         let _ = fs::remove_file(still::cache_file(&dir, &key));
     }
 }
@@ -361,6 +363,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            workshop: None,
+            properties: BTreeMap::new(),
         };
     }
 

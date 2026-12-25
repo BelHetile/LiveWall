@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+pub use proto::{WorkshopKind as Kind, WorkshopSort as Sort};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -12,25 +13,6 @@ const DATA_MARK: &str = "id=\"valve-ssr-data\"";
 const BROWSE_KEY: &str = "workshop_browse";
 const EVERYONE: &str = "Everyone";
 const PREVIEW_WIDTH: u32 = 480;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Kind {
-    #[default]
-    Any,
-    Scene,
-    Video,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Sort {
-    #[default]
-    Relevance,
-    Trending,
-    Popular,
-    Newest,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,18 +43,16 @@ pub struct Page {
     pub total: u64,
 }
 
-impl Kind {
-    fn from_tags(tags: &[String]) -> Option<Self> {
-        let has = |name: &str| tags.iter().any(|tag| tag == name);
-        if has("Web") || has("Application") {
-            return None;
-        }
-        return Some(match (has("Scene"), has("Video")) {
-            (true, _) => Self::Scene,
-            (false, true) => Self::Video,
-            (false, false) => Self::Any,
-        });
+fn kind_of(tags: &[String]) -> Option<Kind> {
+    let has = |name: &str| tags.iter().any(|tag| tag == name);
+    if has("Web") || has("Application") {
+        return None;
     }
+    return Some(match (has("Scene"), has("Video")) {
+        (true, _) => Kind::Scene,
+        (false, true) => Kind::Video,
+        (false, false) => Kind::Any,
+    });
 }
 
 fn encoded(text: &str) -> String {
@@ -149,7 +129,7 @@ impl Listed {
         let title = self.title.trim();
         return Some(Entry {
             id: Some(self.publishedfileid).filter(|id| *id > 0)?,
-            kind: Kind::from_tags(&tags)?,
+            kind: kind_of(&tags)?,
             title: if title.is_empty() { self.publishedfileid.to_string() } else { title.to_string() },
             preview: Some(self.preview_url).filter(|url| url.starts_with("https://")),
             bytes: self.file_size,
