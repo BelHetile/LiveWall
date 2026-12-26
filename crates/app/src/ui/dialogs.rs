@@ -12,10 +12,12 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSString};
 use proto::Request;
+use scene::project::{Control, Property};
 use uuid::Uuid;
 
 use crate::app;
 use crate::i18n::{Arg, text, tr, trf};
+use crate::model::ItemId;
 use crate::ui::widgets::{self, ns, raw};
 use crate::ui::{UI, Ui, later, submit};
 
@@ -536,6 +538,23 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
         later(move |ui, _| ui.add(paths));
     });
     panel.beginSheetModalForWindow_completionHandler(&window, &block);
+}
+
+pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
+    let folder = property.control == Control::Folder;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(!folder);
+    panel.setCanChooseDirectories(folder);
+    panel.setAllowsMultipleSelection(false);
+    panel.setPrompt(Some(&ns("Choose")));
+    panel.setMessage(Some(&raw(&property.title)));
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    if let Some(path) = panel.URL().and_then(|url| url.path()).map(|path| path.to_string()) {
+        let name = property.name.clone();
+        submit(move |app| app.set_property(item, &name, Some(path.into())).err());
+    }
 }
 
 pub fn choose_scene_files(mtm: MainThreadMarker) {

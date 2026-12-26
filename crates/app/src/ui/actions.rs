@@ -271,6 +271,27 @@ define_class!(
     }
 
     impl Actions {
+        #[unsafe(method(chooseFile:))]
+        fn choose_file(&self, sender: &NSButton) {
+            let wanted = UI.with_borrow(|ui| {
+                let (item, property) = ui.as_ref()?.inspector.wanted(sender.tag())?;
+                return Some((item, property.clone()));
+            });
+            if let Some((item, property)) = wanted {
+                dialogs::choose_file(self.mtm(), item, &property);
+            }
+        }
+
+        #[unsafe(method(clearFile:))]
+        fn clear_file(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            later(move |ui, _| {
+                if let Some((item, property)) = ui.inspector.wanted(tag) {
+                    let _ = app::with(|app| app.set_property(item, &property.name, None));
+                }
+            });
+        }
+
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: Option<&AnyObject>) {
             update(|ui, mtm| ui.show_settings(mtm, None));

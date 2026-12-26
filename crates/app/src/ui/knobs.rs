@@ -4,9 +4,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSColor, NSColorWell, NSColorWellStyle, NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSLayoutConstraintOrientation, NSPopUpButton, NSSlider, NSStackView, NSSwitch, NSTextAlignment, NSTextField,
-    NSView,
+    NSButton, NSColor, NSColorWell, NSColorWellStyle, NSControl, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSSlider, NSStackView,
+    NSSwitch, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGRect};
 use objc2_foundation::{NSArray, NSString};
@@ -22,6 +22,7 @@ const SLIDER_WIDTH: CGFloat = 104.0;
 const NUMBER_WIDTH: CGFloat = 44.0;
 const WIDE: CGFloat = 154.0;
 const SCHEME: &str = "schemecolor";
+const CHOOSE: &str = "Choose…";
 
 enum Field {
     Switch(Retained<NSSwitch>),
@@ -29,9 +30,10 @@ enum Field {
     Color(Retained<NSColorWell>),
     Choice(Retained<NSPopUpButton>),
     Text(Retained<NSTextField>),
+    Files { choose: Retained<NSButton>, clear: Retained<NSButton> },
 }
 
-// The settings a scene brings along, as rows of the inspector.
+// The settings a scene or a page brings along, as rows of the inspector.
 pub struct Knobs {
     rows: Vec<(Property, Field)>,
 }
@@ -148,7 +150,23 @@ fn build(
             let view = widgets::view(&field);
             return (Field::Text(field), view);
         }
+        Control::File { .. } | Control::Folder => {
+            let choose = widgets::compact(mtm, CHOOSE, Some(sel!(chooseFile:)), Some(target));
+            choose.setTag(tag);
+            choose.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            choose.widthAnchor().constraintLessThanOrEqualToConstant(SLIDER_WIDTH).setActive(true);
+            let clear = widgets::icon_button(mtm, "xmark.circle.fill", sel!(clearFile:), target);
+            clear.setTag(tag);
+            clear.setToolTip(Some(&widgets::ns("Remove")));
+            let view = widgets::view(&widgets::stack(mtm, &[&choose, &clear], false, 4.0));
+            return (Field::Files { choose, clear }, view);
+        }
     }
+}
+
+// The name a chosen file or folder has, without the place its copy lives in.
+fn chosen_name(value: &str) -> &str {
+    return value.rsplit('/').next().unwrap_or_default();
 }
 
 impl Knobs {
@@ -163,19 +181,22 @@ impl Knobs {
         let mut views = Vec::new();
         for (index, property) in project.shown(changed).into_iter().enumerate() {
             let tag = isize::try_from(index).unwrap_or(-1);
-            let (field, view) = build(mtm, property, tag, theme, target);
-            views.push(row(mtm, property, &view));
-            rows.push((property.clone(), field));
+            let (field, view) = build(mtm, &property, tag, theme, target);
+            views.push(row(mtm, &property, &view));
+            rows.push((property, field));
         }
         let refs: Vec<&NSView> = views.iter().map(|view| &***view).collect();
-        let section = (!refs.is_empty()).then(|| widgets::section(mtm, "Scene Settings", &refs));
+        let section = (!refs.is_empty()).then(|| widgets::section(mtm, "Wallpaper Settings", &refs));
         return (Self { rows }, section);
     }
 
     pub fn fits(&self, project: &Project, changed: &BTreeMap<String, Value>) -> bool {
         let shown = project.shown(changed);
         return shown.len() == self.rows.len()
-            && shown.iter().zip(&self.rows).all(|(property, (row, _))| property.name == row.name);
+            && shown
+                .iter()
+                .zip(&self.rows)
+                .all(|(property, (row, _))| (&property.name, &property.title) == (&row.name, &row.title));
     }
 
     pub fn sync(&self, changed: &BTreeMap<String, Value>) {
@@ -205,11 +226,23 @@ impl Knobs {
                     field.setStringValue(&widgets::raw(&data.text()));
                 }
                 Field::Text(_) => {}
+                Field::Files { choose, clear } => {
+                    let text = data.text();
+                    let name = chosen_name(&text);
+                    let title = if name.is_empty() { widgets::ns(CHOOSE) } else { widgets::raw(name) };
+                    choose.setTitle(&title);
+                    choose.setToolTip(Some(&title));
+                    clear.setHidden(name.is_empty());
+                }
             }
         }
     }
 
-    // What the control with this tag stands at now, as the scene keeps it.
+    pub fn property(&self, tag: isize) -> Option<&Property> {
+        return self.rows.get(usize::try_from(tag).ok()?).map(|(property, _)| property);
+    }
+
+    // What the control with this tag stands at now, as the wallpaper keeps it.
     pub fn read(&self, tag: isize) -> Option<(String, Value)> {
         let (property, field) = self.rows.get(usize::try_from(tag).ok()?)?;
         let value = match field {
@@ -229,6 +262,7 @@ impl Knobs {
                 Value::from(options.get(usize::try_from(popup.indexOfSelectedItem()).ok()?)?.1.clone())
             }
             Field::Text(field) => Value::from(field.stringValue().to_string()),
+            Field::Files { .. } => return None,
         };
         return Some((property.name.clone(), value));
     }
@@ -252,5 +286,11 @@ mod tests {
         assert!((stepped(0.337, 0.0, 1.0, 0.0) - 0.337).abs() < 1e-9);
         assert_eq!((number(2.0), number(0.35), number(-3.0)), (json!(2), json!(0.35), json!(-3)));
         assert_eq!((decimals(1.0), decimals(0.1), decimals(0.01)), (0, 1, 2));
+    }
+
+    #[test]
+    fn chosen_files_go_by_their_own_name() {
+        assert_eq!(chosen_name("livewall-files/18c2/My Photo.jpg"), "My Photo.jpg");
+        assert_eq!((chosen_name("default.png"), chosen_name("")), ("default.png", ""));
     }
 }

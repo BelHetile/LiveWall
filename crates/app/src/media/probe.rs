@@ -99,7 +99,7 @@ pub fn inspect(path: &Path, kind: ItemKind) -> Probe {
     return match kind {
         ItemKind::Video => video_probe(path),
         ItemKind::Gif | ItemKind::Image => image_probe(path, kind),
-        ItemKind::Scene => scene_probe(path),
+        ItemKind::Scene | ItemKind::Web => project_probe(path, kind),
     };
 }
 
@@ -114,11 +114,18 @@ pub fn scene(size: (u32, u32), sound: Option<String>) -> Probe {
     };
 }
 
-fn scene_probe(path: &Path) -> Probe {
-    return match bundle::open(path) {
-        Ok(Bundle::Scene(packed)) => scene(packed.size, packed.sound),
-        Ok(_) => Probe { decode_error: Some("not a scene".to_string()), ..empty(ItemKind::Scene, container_of(path)) },
-        Err(error) => Probe { decode_error: Some(error.to_string()), ..empty(ItemKind::Scene, container_of(path)) },
+// A page fills any screen, so it has no size of its own.
+pub fn page() -> Probe {
+    return Probe { decodable: true, ..empty(ItemKind::Web, Some(bundle::PAGE.to_string())) };
+}
+
+fn project_probe(path: &Path, kind: ItemKind) -> Probe {
+    let refused = |reason: String| Probe { decode_error: Some(reason), ..empty(kind, container_of(path)) };
+    return match (bundle::open(path), kind) {
+        (Ok(Bundle::Scene(packed)), ItemKind::Scene) => scene(packed.size, packed.sound),
+        (Ok(Bundle::Page(_)), ItemKind::Web) => page(),
+        (Ok(_), _) => refused("another kind of wallpaper".to_string()),
+        (Err(error), _) => refused(error.to_string()),
     };
 }
 

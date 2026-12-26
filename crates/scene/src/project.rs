@@ -3,8 +3,12 @@ use std::collections::BTreeMap;
 use glam::Vec3;
 use serde_json::Value;
 
+use crate::bundle::PROJECT;
 use crate::condition;
+use crate::files::Files;
 use crate::value::{self, Data};
+
+const KEY: &str = "ui_";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
@@ -22,6 +26,8 @@ pub enum Control {
     Color,
     Choice(Vec<(String, String)>),
     Text,
+    File { film: bool },
+    Folder,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,7 +36,7 @@ pub struct Property {
     pub title: String,
     pub control: Control,
     pub value: Value,
-    pub order: i64,
+    pub order: f64,
     pub condition: Option<String>,
 }
 
@@ -44,6 +50,8 @@ pub struct Project {
     pub base: Option<String>,
     pub preset: BTreeMap<String, Value>,
     pub properties: Vec<Property>,
+    // Titles by language: authors may name a setting with a key instead of words.
+    pub words: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Property {
@@ -52,15 +60,16 @@ impl Property {
             Control::Switch => Data::Flag(value::flag(value, false)),
             Control::Slider { .. } => Data::Number(value::number(value, 0.0)),
             Control::Color => Data::Vector(value::vec3(value, Vec3::ZERO).extend(0.0), 3),
-            Control::Choice(_) | Control::Text => Data::Text(value::text(value).unwrap_or_default()),
+            Control::Choice(_) | Control::Text | Control::File { .. } | Control::Folder => {
+                Data::Text(value::text(value).unwrap_or_default())
+            }
         };
     }
 }
 
 impl Project {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        let root: Value = serde_json::from_slice(bytes).ok()?;
+        let root = Files::json_of(bytes, PROJECT).ok()?;
         let text = |key: &str| root.get(key).and_then(value::text).filter(|text| !text.is_empty());
         let file = text("file").unwrap_or_else(|| "scene.json".to_string());
         let kind = match text("type").unwrap_or_default().to_ascii_lowercase().as_str() {
@@ -72,9 +81,14 @@ impl Project {
         };
         let preset = root.get("preset").and_then(Value::as_object);
         let listed = root.pointer("/general/properties").and_then(Value::as_object);
+        // Only pages can be given files.
+        let usable = |property: &Property| {
+            return kind == Kind::Web || !matches!(property.control, Control::File { .. } | Control::Folder);
+        };
         let mut properties: Vec<Property> =
-            listed.into_iter().flatten().filter_map(|(name, note)| property(name, note)).collect();
-        properties.sort_by(|left, right| (left.order, &left.name).cmp(&(right.order, &right.name)));
+            listed.into_iter().flatten().filter_map(|(name, note)| property(name, note)).filter(usable).collect();
+        properties.sort_by(|left, right| left.order.total_cmp(&right.order).then_with(|| left.name.cmp(&right.name)));
+        let words = root.pointer("/general/localization").and_then(Value::as_object);
         return Some(Self {
             title: text("title").unwrap_or_default().trim().to_string(),
             kind,
@@ -84,7 +98,33 @@ impl Project {
             base: text("dependency"),
             preset: preset.into_iter().flatten().map(|(name, value)| (name.clone(), value.clone())).collect(),
             properties,
+            words: words
+                .into_iter()
+                .flatten()
+                .map(|(language, list)| (language.to_ascii_lowercase(), texts(list)))
+                .collect(),
         });
+    }
+
+    // Puts words in the place of keys, in the wanted language ("ru") or else in English.
+    pub fn translate(&mut self, language: &str) {
+        let spoken = |wanted: &str| {
+            let same = |known: &&String| known.split('-').next() == Some(wanted);
+            return self.words.keys().find(same).map(|known| &self.words[known]);
+        };
+        let lists: Vec<&BTreeMap<String, String>> = [language, "en"].into_iter().filter_map(spoken).collect();
+        let word = |text: &str| lists.iter().find_map(|list| list.get(text)).map(|word| readable(word));
+        for property in &mut self.properties {
+            property.title = word(&property.title).unwrap_or_else(|| property.title.clone());
+            if let Control::Choice(options) = &mut property.control {
+                for (label, _) in options {
+                    *label = word(label).unwrap_or_else(|| label.clone());
+                }
+            }
+        }
+        for property in self.properties.iter_mut().filter(|property| property.title.starts_with(KEY)) {
+            property.title.clone_from(&property.name);
+        }
     }
 
     pub fn chosen(&self, values: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
@@ -95,15 +135,8 @@ impl Project {
         return values.iter().filter(changed).map(|(name, value)| (name.clone(), value.clone())).collect();
     }
 
-    pub fn shown(&self, changed: &BTreeMap<String, Value>) -> Vec<&Property> {
-        let value = |name: &str| {
-            let default = || self.properties.iter().find(|property| property.name == name).map(|found| &found.value);
-            return changed.get(name).or_else(default).cloned();
-        };
-        let visible = |property: &&Property| {
-            return property.condition.as_deref().is_none_or(|condition| condition::holds(condition, &value));
-        };
-        return self.properties.iter().filter(visible).collect();
+    pub fn shown(&self, changed: &BTreeMap<String, Value>) -> Vec<Property> {
+        return condition::shown(&self.properties, changed);
     }
 }
 
@@ -135,17 +168,27 @@ fn property(name: &str, note: &Value) -> Option<Property> {
             Control::Choice(options.iter().filter_map(option).collect())
         }
         "textinput" => Control::Text,
+        "file" => {
+            let kind = note.get("fileType").and_then(Value::as_str).unwrap_or_default();
+            Control::File { film: kind.eq_ignore_ascii_case("video") }
+        }
+        "directory" => Control::Folder,
         _ => return None,
     };
-    let title = note.get("text").and_then(Value::as_str).filter(|title| !title.starts_with("ui_")).unwrap_or(name);
+    let title = note.get("text").and_then(Value::as_str).unwrap_or(name);
     return Some(Property {
         name: name.to_string(),
         title: readable(title),
         control,
         value: note.get("value").cloned().unwrap_or(Value::Null),
-        order: note.get("order").and_then(Value::as_i64).unwrap_or(0),
+        order: note.get("order").and_then(Value::as_f64).unwrap_or(0.0),
         condition: note.get("condition").and_then(Value::as_str).map(str::to_string),
     });
+}
+
+fn texts(list: &Value) -> BTreeMap<String, String> {
+    let list = list.as_object().into_iter().flatten();
+    return list.filter_map(|(key, word)| Some((key.clone(), word.as_str()?.to_string()))).collect();
 }
 
 fn readable(title: &str) -> String {
@@ -188,16 +231,21 @@ mod tests {
 
     #[test]
     fn properties_are_listed_in_order_with_plain_titles() {
-        let project = project(&json!({ "title": " Lake ", "workshopid": 123, "general": { "properties": {
-            "b": { "type": "slider", "text": "Speed", "min": 1, "max": 3, "value": 2, "order": 2 },
+        let mut project = project(
+            &json!({ "title": " Lake ", "file": "a.html", "workshopid": 123, "general": { "properties": {
+            "b": { "type": "slider", "text": "Speed", "min": 1, "max": 3, "value": 2, "order": 2.5 },
             "a": { "type": "bool", "text": "<b>Rain</b><br/>on", "value": true, "order": 1 },
             "c": { "type": "combo", "text": "ui_browse", "options": [{ "label": "One", "value": "1" }], "value": "1", "order": 3 },
+            "d": { "type": "file", "text": "ui_picture", "fileType": "Video", "order": 2.75 },
             "note": { "type": "text", "text": "Hello" },
-        } } }));
+        }, "localization": { "en-us": { "ui_picture": "Film", "One": "First" }, "ru-RU": { "ui_picture": "<b>Фильм</b>" } } } }),
+        );
         assert_eq!((project.title.as_str(), project.workshop.as_deref()), ("Lake", Some("123")));
+        project.translate("ru");
         let titles: Vec<&str> = project.properties.iter().map(|property| property.title.as_str()).collect();
-        assert_eq!(titles, ["Rain on", "Speed", "c"]);
-        assert_eq!(project.properties[2].control, Control::Choice(vec![("One".into(), "1".into())]));
+        assert_eq!(titles, ["Rain on", "Speed", "Фильм", "c"], "a key without words gives way to the name");
+        assert_eq!(project.properties[2].control, Control::File { film: true });
+        assert_eq!(project.properties[3].control, Control::Choice(vec![("First".into(), "1".into())]));
         let Control::Slider { step, .. } = project.properties[1].control else { panic!("slider") };
         assert!((step - 0.02).abs() < 1e-9);
     }

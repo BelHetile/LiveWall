@@ -93,6 +93,13 @@ pub fn active() -> Language {
     return if ACTIVE.load(Ordering::SeqCst) == 1 { Language::Ru } else { Language::En };
 }
 
+pub fn code() -> &'static str {
+    return match active() {
+        Language::En => "en",
+        Language::Ru => "ru",
+    };
+}
+
 pub fn tr(key: &str) -> String {
     return table(active()).get(key);
 }

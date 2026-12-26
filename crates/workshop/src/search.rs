@@ -45,14 +45,12 @@ pub struct Page {
 
 fn kind_of(tags: &[String]) -> Option<Kind> {
     let has = |name: &str| tags.iter().any(|tag| tag == name);
-    if has("Web") || has("Application") {
+    // Apps are made for Windows.
+    if has("Application") {
         return None;
     }
-    return Some(match (has("Scene"), has("Video")) {
-        (true, _) => Kind::Scene,
-        (false, true) => Kind::Video,
-        (false, false) => Kind::Any,
-    });
+    let known = [("Scene", Kind::Scene), ("Video", Kind::Video), ("Web", Kind::Web)];
+    return Some(known.into_iter().find(|(name, _)| has(name)).map_or(Kind::Any, |(_, kind)| kind));
 }
 
 fn encoded(text: &str) -> String {
@@ -78,9 +76,10 @@ impl Query {
         };
         let mut tags = String::new();
         match self.kind {
-            Kind::Any => tags.push_str("&excludedtags%5B%5D=Web&excludedtags%5B%5D=Application"),
+            Kind::Any => tags.push_str("&excludedtags%5B%5D=Application"),
             Kind::Scene => tags.push_str("&requiredtags%5B%5D=Scene"),
             Kind::Video => tags.push_str("&requiredtags%5B%5D=Video"),
+            Kind::Web => tags.push_str("&requiredtags%5B%5D=Web"),
         }
         if !self.mature {
             let _ = write!(tags, "&requiredtags%5B%5D={EVERYONE}");
@@ -223,8 +222,8 @@ mod tests {
         let data = json!({ "total_count": 382, "total_pages": 13, "results": [
             item("3263183365", " Rain ", &["Scene", "Everyone"]),
             item("2", "Clip", &["Video", "Mature"]),
-            item("3", "Site", &["Web"]),
-            item("4", "", &["Scene"]),
+            item("3", "Game", &["Application"]),
+            item("4", "", &["Web"]),
         ] });
         let page = parse(&html(&data), 2).expect("page");
         assert_eq!((page.page, page.pages, page.total, page.entries.len()), (2, 13, 382, 3));
@@ -232,7 +231,11 @@ mod tests {
         assert_eq!((rain.id, rain.title.as_str(), rain.kind), (3_263_183_365, "Rain", Kind::Scene));
         assert_eq!((rain.bytes, rain.subscriptions, rain.mature), (14_892_923, 7, false));
         assert_eq!((page.entries[1].kind, page.entries[1].mature), (Kind::Video, true));
-        assert_eq!(page.entries[2].title, "4", "an unnamed item shows its number");
+        assert_eq!(
+            (page.entries[2].title.as_str(), page.entries[2].kind),
+            ("4", Kind::Web),
+            "an unnamed item shows its number"
+        );
         assert_eq!(parse(&html(&json!({ "total_count": 0 })), 1), Ok(Page { page: 1, ..Page::default() }));
     }
 
@@ -253,7 +256,7 @@ mod tests {
         assert!(url.contains("browsesort=textsearch") && url.contains("requiredtags%5B%5D=Scene"), "{url}");
         assert!(url.contains("requiredtags%5B%5D=Everyone"), "{url}");
         let all = Query { mature: true, sort: Sort::Popular, ..Query::default() }.url();
-        assert!(all.contains("excludedtags%5B%5D=Web") && !all.contains("Everyone"), "{all}");
+        assert!(all.contains("excludedtags%5B%5D=Application") && !all.contains("Everyone"), "{all}");
         assert!(all.contains("browsesort=totaluniquesubscribers") && all.contains("&p=1&"), "{all}");
         assert!(Query::default().url().contains("browsesort=trend"), "nothing to match without words");
     }

@@ -204,10 +204,7 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
         menu.addItem(&item("Set as Lock Screen", sel!(setLock:), 0));
-        let turnable =
-            ui.library.items.get(index).is_some_and(|entry| {
-                !matches!(entry.kind, crate::model::ItemKind::Gif | crate::model::ItemKind::Scene)
-            });
+        let turnable = ui.library.items.get(index).is_some_and(|entry| entry.kind.turns());
         for (title, tag) in [("Rotate 90° Clockwise", 0), ("Rotate 90° Counterclockwise", inspector::ROTATE_LEFT)] {
             let rotate = item(title, sel!(rotate:), tag);
             rotate.setEnabled(turnable);

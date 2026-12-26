@@ -5,6 +5,7 @@ pub mod document;
 pub mod files;
 pub mod material;
 pub mod package;
+pub mod page;
 pub mod particles;
 pub mod project;
 pub mod puppet;

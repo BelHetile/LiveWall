@@ -590,6 +590,7 @@ pub enum WorkshopKind {
     Any,
     Scene,
     Video,
+    Web,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

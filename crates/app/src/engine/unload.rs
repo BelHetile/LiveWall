@@ -102,7 +102,7 @@ impl Engine {
         match self.nodes.get(&item) {
             Some(Node::Video(_)) => self.unload_video_tick(item, library, playback.stop_after),
             Some(Node::Gif(_)) => self.unload_gif_tick(item, playback.stop_after),
-            Some(Node::Scene(_)) => self.unload_scene_tick(item, playback.stop_after),
+            Some(Node::Scene(_) | Node::Page(_)) => self.unload_drawn_tick(item, playback.stop_after),
             _ => {}
         }
     }
@@ -171,18 +171,25 @@ impl Engine {
         tracing::info!(%item, bytes, "released paused GIF frames");
     }
 
-    fn unload_scene_tick(&mut self, item: ItemId, stop_after: u32) {
-        let Some(scene) = self.nodes.get_mut(&item).and_then(Node::scene_mut) else { return };
-        if scene.is_playing() || !scene.loaded() {
+    fn unload_drawn_tick(&mut self, item: ItemId, stop_after: u32) {
+        let (busy, paused) = match self.nodes.get(&item) {
+            Some(Node::Scene(scene)) => (scene.is_playing() || !scene.loaded(), scene.paused_seconds()),
+            Some(Node::Page(page)) => (page.is_playing() || !page.loaded(), page.paused_seconds()),
+            _ => return,
+        };
+        if busy {
             return;
         }
-        let paused = scene.paused_seconds();
         if !should_unload(paused, stop_after) {
             self.unload.reschedule(item, paused, stop_after);
             return;
         }
-        scene.release();
-        tracing::info!(%item, "unloaded a paused scene, its last frame stays");
+        match self.nodes.get_mut(&item) {
+            Some(Node::Scene(scene)) => scene.release(),
+            Some(Node::Page(page)) => page.close(),
+            _ => {}
+        }
+        tracing::info!(%item, "unloaded a paused wallpaper, its last frame stays");
     }
 
     fn perform_unload(&mut self, item: ItemId, still_path: &str, time: f64, library: &Library) {

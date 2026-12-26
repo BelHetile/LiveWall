@@ -22,6 +22,7 @@ pub fn desktop_icon_level() -> i64 {
 
 pub struct WallpaperWindow {
     window: Retained<NSWindow>,
+    view: Retained<NSView>,
     root: Retained<CALayer>,
     occlusion: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -72,7 +73,11 @@ impl WallpaperWindow {
             )
         };
 
-        return Self { window, root, occlusion };
+        return Self { window, view, root, occlusion };
+    }
+
+    pub fn view(&self) -> &NSView {
+        return &self.view;
     }
 
     pub fn root(&self) -> &CALayer {

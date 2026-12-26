@@ -97,6 +97,8 @@ objc2-app-kit = { workspace = true, features = [
   "NSButton",
   "NSControl",
   "NSImage",
+  "NSImageRep",
+  "NSGraphicsContext",
   "NSCell",
   "NSAppearance",
   "NSAlert",
@@ -294,6 +296,25 @@ objc2-metal = { workspace = true, features = [
   "MTLResource",
   "MTLTexture",
   "objc2-io-surface",
+] }
+objc2-web-kit = { workspace = true, features = [
+  "std",
+  "WKFrameInfo",
+  "WKNavigation",
+  "WKNavigationAction",
+  "WKNavigationDelegate",
+  "WKPreferences",
+  "WKScriptMessage",
+  "WKScriptMessageHandler",
+  "WKSnapshotConfiguration",
+  "WKUserContentController",
+  "WKUserScript",
+  "WKWebView",
+  "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
+  "block2",
+  "objc2-app-kit",
+  "objc2-core-foundation",
 ] }
 plist.workspace = true
 block2.workspace = true

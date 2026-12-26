@@ -79,8 +79,28 @@ pub fn generate(item: ItemId, kind: ItemKind, path: &str, still_time: f64, dest:
     match kind {
         ItemKind::Video => generate_video(item, path, still_time, dest),
         ItemKind::Gif | ItemKind::Image => spawn_frame(item, path, dest),
-        ItemKind::Scene => failed(&dest),
+        ItemKind::Scene | ItemKind::Web => failed(&dest),
     }
+}
+
+struct Carried(CFRetained<CGImage>);
+
+// Images never change once they are made, so any thread may read them.
+unsafe impl Send for Carried {}
+
+pub fn save(item: ItemId, picture: CFRetained<CGImage>, dest: PathBuf) {
+    let carried = Carried(picture);
+    tokio::task::spawn_blocking(move || {
+        let Carried(picture) = { carried };
+        finish(item, &picture, &dest);
+    });
+}
+
+pub fn generate_cover(item: ItemId, path: PathBuf, longest: u32, dest: PathBuf) {
+    tokio::task::spawn_blocking(move || match scene::cover(&path, usize::try_from(longest).unwrap_or(0)) {
+        Some(image) => finish(item, &image, &dest),
+        None => failed(&dest),
+    });
 }
 
 fn generate_video(item: ItemId, path: &str, still_time: f64, dest: PathBuf) {

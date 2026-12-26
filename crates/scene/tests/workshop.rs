@@ -26,13 +26,17 @@ fn is_texture(name: &str) -> bool {
 #[test]
 fn every_installed_wallpaper_is_recognised() {
     let mut problems = Vec::new();
-    let (mut scenes, mut films, mut refused, mut textures) = (0, 0, 0, 0);
+    let (mut scenes, mut films, mut pages, mut refused, mut textures) = (0, 0, 0, 0, 0);
     for folder in folders() {
         let mut problem = |text: String| problems.push(format!("{}: {text}", folder.display()));
         let packed = match bundle::open(&folder) {
             Ok(Bundle::Scene(packed)) => packed,
             Ok(Bundle::Film { .. }) => {
                 films += 1;
+                continue;
+            }
+            Ok(Bundle::Page(_)) => {
+                pages += 1;
                 continue;
             }
             Ok(Bundle::Preset(_)) | Err(Error::Unsupported(_)) => {
@@ -56,7 +60,7 @@ fn every_installed_wallpaper_is_recognised() {
             }
         }
     }
-    println!("{scenes} scenes with {textures} textures, {films} films, {refused} refused");
+    println!("{scenes} scenes with {textures} textures, {films} films, {pages} pages, {refused} refused");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

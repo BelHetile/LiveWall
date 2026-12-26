@@ -409,6 +409,13 @@ pub fn workshop_failed(reason: &str) {
     }
 }
 
+pub fn file_failed(reason: &str) {
+    tracing::warn!(%reason, "cannot copy a file for a wallpaper");
+    if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
+        dialogs::notice(&trf("Couldn’t copy the file: %@", &[text(reason)]));
+    }
+}
+
 pub fn changed() {
     if PENDING.swap(true, Ordering::SeqCst) {
         return;

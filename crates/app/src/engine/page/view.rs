@@ -1,0 +1,315 @@
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSImage, NSView, NSWorkspace};
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{NSError, NSNumber, NSString, NSUUID};
+use objc2_web_kit::{
+    WKAudiovisualMediaTypes, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+};
+use scene::page::SHIM;
+use serde_json::Value;
+
+use crate::app::{Event, post};
+use crate::cf::file_url;
+use crate::model::ItemId;
+use crate::platform::schedule_block;
+
+const CHANNEL: &str = "livewall";
+const MAX_SIDE: f64 = 4096.0;
+// A page may open a link only right after somebody has clicked in it.
+const CLICK: Duration = Duration::from_secs(1);
+// A newer load replaced this one, or the page was not let go where it wanted to.
+const INTERRUPTED: [isize; 2] = [-999, 102];
+const FORGET_SECONDS: f64 = 3.0;
+const MAX_UNANSWERED: u32 = 4;
+
+pub enum News {
+    Drawn,
+    Shot(Option<CFRetained<CGImage>>),
+    Listens(bool),
+    Grip(Option<[f32; 4]>),
+    Died,
+    Failed(String),
+}
+
+// What a page has told since it was last asked.
+struct Mail {
+    item: ItemId,
+    news: RefCell<Vec<News>>,
+    clicked: Cell<Option<Instant>>,
+    unanswered: Cell<u32>,
+}
+
+impl Mail {
+    fn tell(&self, news: News) {
+        self.news.borrow_mut().push(news);
+        post(Event::WallpaperChanged { item: self.item });
+    }
+}
+
+fn read(text: &str) -> Option<News> {
+    let note: Value = serde_json::from_str(text).ok()?;
+    if let Some(on) = note.get("listens").and_then(Value::as_bool) {
+        return Some(News::Listens(on));
+    }
+    if let Some(grip) = note.get("grip") {
+        return Some(News::Grip(serde_json::from_value(grip.clone()).ok()));
+    }
+    return note.get("drawn").map(|_| News::Drawn);
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Rc<Mail>]
+    struct Listener;
+
+    unsafe impl NSObjectProtocol for Listener {}
+
+    unsafe impl WKNavigationDelegate for Listener {
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn failed_early(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
+            self.failed(error);
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn failed_late(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
+            self.failed(error);
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn died(&self, _web: &WKWebView) {
+            self.ivars().tell(News::Died);
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide(
+            &self,
+            _web: &WKWebView,
+            action: &WKNavigationAction,
+            decision: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let away = self.leads_away(action);
+            decision.call((if away { WKNavigationActionPolicy::Cancel } else { WKNavigationActionPolicy::Allow },));
+        }
+    }
+
+    unsafe impl WKScriptMessageHandler for Listener {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn told(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            let body = unsafe { message.body() };
+            if let Some(news) = body.downcast_ref::<NSString>().and_then(|text| read(&text.to_string())) {
+                self.ivars().tell(news);
+            }
+        }
+    }
+);
+
+impl Listener {
+    fn new(mtm: MainThreadMarker, mail: Rc<Mail>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(mail);
+        return unsafe { msg_send![super(this), init] };
+    }
+
+    fn failed(&self, error: &NSError) {
+        if !INTERRUPTED.contains(&error.code()) {
+            self.ivars().tell(News::Failed(error.localizedDescription().to_string()));
+        }
+    }
+
+    // Links open in the browser of the user, anything else happens in the wallpaper.
+    fn leads_away(&self, action: &WKNavigationAction) -> bool {
+        let (frame, kind) = unsafe { (action.targetFrame(), action.navigationType()) };
+        let Some(address) = unsafe { action.request() }.URL() else { return false };
+        let site = address.scheme().is_some_and(|scheme| ["http", "https"].contains(&&*scheme.to_string()));
+        if !site || (frame.is_some() && kind != WKNavigationType::LinkActivated) {
+            return false;
+        }
+        if self.ivars().clicked.take().is_some_and(|clicked| clicked.elapsed() < CLICK) {
+            NSWorkspace::sharedWorkspace().openURL(&address);
+        }
+        return true;
+    }
+}
+
+pub struct PageView {
+    web: Retained<WKWebView>,
+    mail: Rc<Mail>,
+    _listener: Retained<Listener>,
+}
+
+// Modules and pictures drawn on a canvas work only when the files of a page count as one site, as they do in the
+// original. WebKit has a switch for that, but no public name for it.
+fn unite_files(configuration: &WKWebViewConfiguration) {
+    let preferences = unsafe { configuration.preferences() };
+    if preferences.respondsToSelector(sel!(_setAllowFileAccessFromFileURLs:)) {
+        let () = unsafe { msg_send![&*preferences, _setAllowFileAccessFromFileURLs: true] };
+    }
+    if configuration.respondsToSelector(sel!(_setAllowUniversalAccessFromFileURLs:)) {
+        let () = unsafe { msg_send![configuration, _setAllowUniversalAccessFromFileURLs: true] };
+    }
+}
+
+// What a page remembers is kept apart from other pages and goes with its wallpaper.
+fn store_id(item: ItemId) -> Option<Retained<NSUUID>> {
+    return NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&item.to_string()));
+}
+
+pub fn forget(item: ItemId) {
+    // The page has to be gone before its memory can go.
+    schedule_block(FORGET_SECONDS, false, move || {
+        let (Some(mtm), Some(id)) = (MainThreadMarker::new(), store_id(item)) else { return };
+        let done = RcBlock::new(move |error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                tracing::info!(%item, error = %error.localizedDescription(), "the data of a removed page stays");
+            }
+        });
+        unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &done, mtm) };
+    });
+}
+
+fn picture(image: *mut NSImage) -> Option<CFRetained<CGImage>> {
+    let image = unsafe { image.as_ref() }?;
+    let image = unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }?;
+    return Some(image.into());
+}
+
+impl PageView {
+    // The page is there but clear until it is worth looking at.
+    pub fn open(
+        mtm: MainThreadMarker,
+        item: ItemId,
+        host: &NSView,
+        (file, folder): (&Path, &Path),
+        start: &str,
+    ) -> Self {
+        let (news, clicked, unanswered) = (RefCell::default(), Cell::default(), Cell::default());
+        let mail = Rc::new(Mail { item, news, clicked, unanswered });
+        let listener = Listener::new(mtm, Rc::clone(&mail));
+        let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+        unite_files(&configuration);
+        let web = unsafe {
+            configuration.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
+            configuration.setAllowsAirPlayForMediaPlayback(false);
+            if let Some(id) = store_id(item) {
+                configuration.setWebsiteDataStore(&WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm));
+            }
+            let controller = configuration.userContentController();
+            controller.addUserScript(&WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(&format!("{SHIM}\n{start}")),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            ));
+            controller.addScriptMessageHandler_name(ProtocolObject::from_ref(&*listener), &NSString::from_str(CHANNEL));
+            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), host.bounds(), &configuration)
+        };
+        web.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        web.setAlphaValue(0.0);
+        host.addSubview(&web);
+        unsafe {
+            web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*listener)));
+            web.loadFileURL_allowingReadAccessToURL(&file_url(file), &file_url(folder));
+        }
+        return Self { web, mail, _listener: listener };
+    }
+
+    pub fn news(&self) -> Vec<News> {
+        return self.mail.news.take();
+    }
+
+    pub fn show_in(&self, host: &NSView) {
+        self.web.setFrame(host.bounds());
+        host.addSubview(&self.web);
+    }
+
+    pub fn reveal(&self) {
+        self.web.setAlphaValue(1.0);
+    }
+
+    // A hidden page draws nothing, and WebKit slows its timers down.
+    pub fn hide(&self, hidden: bool) {
+        self.web.setHidden(hidden);
+    }
+
+    pub fn hush(&self, on: bool) {
+        unsafe { self.web.setAllMediaPlaybackSuspended_completionHandler(on, None) };
+    }
+
+    pub fn clicked(&self) {
+        self.mail.clicked.set(Some(Instant::now()));
+    }
+
+    pub fn run(&self, script: &str) {
+        let mail = Rc::clone(&self.mail);
+        mail.unanswered.update(|count| count + 1);
+        let done = RcBlock::new(move |_: *mut AnyObject, _: *mut NSError| {
+            mail.unanswered.update(|count| count.saturating_sub(1));
+        });
+        unsafe { self.web.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done)) };
+    }
+
+    // A slow page would only fall further behind with every sound and move of the mouse it has to catch up on.
+    pub fn keeps_up(&self) -> bool {
+        return self.mail.unanswered.get() < MAX_UNANSWERED;
+    }
+
+    pub fn shoot(&self) {
+        let size = self.web.bounds().size;
+        let scale = self.web.window().map_or(1.0, |window| window.backingScaleFactor());
+        let reduce = (MAX_SIDE / (size.width.max(size.height).max(1.0) * scale)).min(1.0);
+        let settings = unsafe { WKSnapshotConfiguration::new(self.web.mtm()) };
+        let mail = Rc::clone(&self.mail);
+        let done = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                tracing::warn!(item = %mail.item, error = %error.localizedDescription(), "a page gives no picture");
+            }
+            mail.tell(News::Shot(picture(image)));
+        });
+        unsafe {
+            settings.setAfterScreenUpdates(false);
+            settings.setSnapshotWidth(Some(&NSNumber::new_f64(size.width * reduce)));
+            self.web.takeSnapshotWithConfiguration_completionHandler(Some(&settings), &done);
+        }
+    }
+}
+
+impl Drop for PageView {
+    fn drop(&mut self) {
+        unsafe {
+            self.web.setNavigationDelegate(None);
+            self.web.stopLoading();
+            self.web.configuration().userContentController().removeAllScriptMessageHandlers();
+        }
+        self.web.removeFromSuperview();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_are_understood() {
+        assert!(matches!(read(r#"{"drawn":true}"#), Some(News::Drawn)));
+        assert!(matches!(read(r#"{"listens":true}"#), Some(News::Listens(true))));
+        assert!(
+            matches!(read(r#"{"grip":[0.1,0.2,0.3,0.4]}"#), Some(News::Grip(Some([_, _, _, bottom]))) if bottom > 0.3)
+        );
+        assert!(matches!(read(r#"{"grip":null}"#), Some(News::Grip(None))));
+        assert!(matches!(read(r#"{"grip":[1]}"#), Some(News::Grip(None))));
+        assert!(read("[]").is_none() && read("nonsense").is_none() && read(r#"{"other":1}"#).is_none());
+    }
+}

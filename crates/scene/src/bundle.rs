@@ -14,6 +14,7 @@ use crate::render::{Host, Renderer};
 
 pub const PROJECT: &str = "project.json";
 pub const PACKAGE: &str = "pkg";
+pub const PAGE: &str = "web";
 const SCENE: &str = "scene.json";
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 12;
@@ -22,7 +23,17 @@ const MAX_DEPTH: usize = 12;
 pub enum Bundle {
     Scene(Packed),
     Film { file: PathBuf, project: Project },
+    Page(Page),
     Preset(Project),
+}
+
+// A web page and everything beside it. A preset brings a picture of its own.
+#[derive(Debug)]
+pub struct Page {
+    pub folder: PathBuf,
+    pub project: Project,
+    pub chosen: BTreeMap<String, Value>,
+    pub preview: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -71,7 +82,12 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
         return near.map_or_else(|| Ok(Bundle::Preset(project.clone())), |base| preset(&project, folder, &base));
     }
     return match project.kind {
-        Kind::Web => Err(Error::Unsupported("a web wallpaper".to_string())),
+        Kind::Web => {
+            let page = inside(folder, &project.file).filter(|file| file.is_file());
+            page.ok_or_else(|| Error::Missing(project.file.clone()))?;
+            let (folder, chosen) = (folder.to_path_buf(), BTreeMap::new());
+            Ok(Bundle::Page(Page { folder, project, chosen, preview: None }))
+        }
         Kind::Application => Err(Error::Unsupported("an application wallpaper".to_string())),
         Kind::Video => {
             let file = inside(folder, &project.file).filter(|file| file.is_file());
@@ -92,8 +108,16 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
     if Project::parse(&note).is_some_and(|base| base.base.is_some()) {
         return Err(Error::Format("a preset of another preset"));
     }
-    let Bundle::Scene(mut packed) = open(base)? else {
-        return Err(Error::Unsupported("a preset without a scene".to_string()));
+    let mut packed = match open(base)? {
+        Bundle::Scene(packed) => packed,
+        Bundle::Page(mut page) => {
+            page.chosen = page.project.chosen(&project.preset);
+            page.preview = project.preview.as_deref().and_then(|name| inside(folder, name));
+            page.project.title.clone_from(&project.title);
+            page.project.workshop.clone_from(&project.workshop);
+            return Ok(Bundle::Page(page));
+        }
+        _ => return Err(Error::Unsupported("a preset without a scene".to_string())),
     };
     packed.chosen = packed.project.chosen(&project.preset);
     let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside(folder, name)?).ok());
@@ -105,7 +129,53 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
     return Ok(Bundle::Scene(packed));
 }
 
+// Every file of a project by its name inside. Notes of tools and other hidden files stay out.
+fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
+    let mut found = Vec::new();
+    let mut waiting = vec![(folder.to_path_buf(), String::new(), 0)];
+    while let Some((place, prefix, depth)) = waiting.pop() {
+        for entry in std::fs::read_dir(place)?.flatten() {
+            let (name, kind) = (entry.file_name().to_string_lossy().into_owned(), entry.file_type()?);
+            if name.starts_with('.') || depth > MAX_DEPTH {
+                continue;
+            }
+            if kind.is_dir() {
+                waiting.push((entry.path(), format!("{prefix}{name}/"), depth + 1));
+            } else if kind.is_file() {
+                found.push((format!("{prefix}{name}"), entry.path()));
+            }
+        }
+        if found.len() > MAX_FILES {
+            return Err(Error::Format("the folder has too many files"));
+        }
+    }
+    return Ok(found);
+}
+
+pub fn weight(folder: &Path) -> u64 {
+    let sizes = walk(folder).unwrap_or_default();
+    return sizes.iter().filter_map(|(_, path)| path.metadata().ok()).map(|note| note.len()).sum();
+}
+
+pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
+    for (name, source) in walk(&page.folder)? {
+        let copy = target.join(name);
+        std::fs::create_dir_all(copy.parent().unwrap_or(target))?;
+        std::fs::copy(source, copy)?;
+    }
+    let shown = page.project.preview.as_deref().and_then(|name| inside(target, name));
+    if let (Some(preview), Some(shown)) = (&page.preview, shown) {
+        std::fs::copy(preview, shown)?;
+    }
+    return Ok(());
+}
+
 pub fn cover(path: &Path) -> Result<Cover, Error> {
+    if path.is_dir() {
+        let project = Project::parse(&std::fs::read(path.join(PROJECT))?).unwrap_or_default();
+        let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside(path, name)?).ok());
+        return Ok(Cover { project, preview });
+    }
     let project = match package::read_one(path, PROJECT) {
         Ok(note) => Project::parse(&note).unwrap_or_default(),
         Err(Error::Missing(_)) => Project::default(),
@@ -174,21 +244,9 @@ fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
 }
 
 fn gather(folder: &Path) -> Result<Package, Error> {
-    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut waiting = vec![(folder.to_path_buf(), String::new(), 0)];
-    while let Some((place, prefix, depth)) = waiting.pop() {
-        for entry in std::fs::read_dir(place)?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = entry.file_type()?;
-            if name.starts_with('.') || depth > MAX_DEPTH || found.len() > MAX_FILES {
-                continue;
-            }
-            if kind.is_dir() {
-                waiting.push((entry.path(), format!("{prefix}{name}/"), depth + 1));
-            } else if kind.is_file() && !(prefix.is_empty() && name.eq_ignore_ascii_case(PROJECT)) {
-                found.push((format!("{prefix}{name}"), std::fs::read(entry.path())?));
-            }
-        }
+    let mut found = Vec::new();
+    for (name, path) in walk(folder)?.into_iter().filter(|(name, _)| !name.eq_ignore_ascii_case(PROJECT)) {
+        found.push((name, std::fs::read(path)?));
     }
     let files: Vec<(&str, &[u8])> = found.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
     return Package::parse(package::pack(&files)?);
@@ -310,6 +368,30 @@ mod tests {
     }
 
     #[test]
+    fn a_page_is_kept_with_its_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = json!({ "title": "Clock", "type": "web", "file": "index.html", "preview": "p.jpg", "general": {
+            "properties": { "size": { "type": "slider", "value": 1 } },
+        } });
+        for (name, content) in [("index.html", "<p>"), ("p.jpg", "day"), ("js/a/b.js", "1"), (".git/config", "no")] {
+            write(dir.path(), &format!("1/{name}"), content);
+        }
+        write(dir.path(), "1/project.json", base.to_string());
+        write(dir.path(), "2/q.jpg", "night");
+        let note = json!({ "title": "Big clock", "dependency": "1", "preview": "q.jpg", "preset": { "size": 3 } });
+        write(dir.path(), "2/project.json", note.to_string());
+        for (start, title, picture, chosen) in [("1", "Clock", "day", 0), ("2", "Big clock", "night", 1)] {
+            let Ok(Bundle::Page(page)) = open(&dir.path().join(start)) else { panic!("a page") };
+            assert_eq!((page.project.title.as_str(), page.chosen.len()), (title, chosen));
+            let kept = dir.path().join(format!("kept-{start}"));
+            keep(&page, &kept).expect("keep");
+            assert!(kept.join("js/a/b.js").is_file() && !kept.join(".git").exists());
+            assert!(weight(&kept) > 7, "every file counts");
+            assert_eq!(cover(&kept).expect("cover").preview.as_deref(), Some(picture.as_bytes()));
+        }
+    }
+
+    #[test]
     fn other_projects_are_told_apart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let try_note = |note: Value| {
@@ -327,7 +409,7 @@ mod tests {
             Err(Error::Missing(_))
         ));
         assert!(matches!(try_note(json!({ "dependency": "5", "preset": {} })), Ok(Bundle::Preset(_))));
-        assert!(matches!(try_note(json!({ "type": "web", "file": "a.html" })), Err(Error::Unsupported(_))));
+        assert!(matches!(try_note(json!({ "type": "web", "file": "gone.html" })), Err(Error::Missing(_))));
         assert!(matches!(try_note(json!({ "type": "application", "file": "a.exe" })), Err(Error::Unsupported(_))));
         assert!(open(&dir.path().join("nowhere")).is_err());
         std::fs::remove_file(dir.path().parent().expect("parent").join("livewall-outside.mp4")).expect("clean");

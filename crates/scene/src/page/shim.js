@@ -3,7 +3,7 @@
   "use strict";
   if (window.__livewall) return;
 
-  const tell = note => window.webkit?.messageHandlers?.livewall?.postMessage(note);
+  const tell = note => window.webkit?.messageHandlers?.livewall?.postMessage(JSON.stringify(note));
   const guarded = (work, ...values) => {
     try {
       return work(...values);
@@ -16,7 +16,7 @@
 
   // Settings
 
-  const settings = { users: {}, folders: {}, fps: 30, paused: false, known: false, loaded: document.readyState === "complete" };
+  const settings = { users: {}, folders: {}, fps: 30, paused: false, known: false, loaded: false };
   let listener;
   let greeted = null;
 
@@ -30,7 +30,9 @@
     greeted = listener;
     say("applyGeneralProperties", { fps: settings.fps });
     say("applyUserProperties", structuredClone(settings.users));
-    for (const [name, files] of Object.entries(settings.folders)) say("userDirectoryFilesAddedOrChanged", name, [...files]);
+    for (const [name, files] of Object.entries(settings.folders)) {
+      if (files.length > 0) say("userDirectoryFilesAddedOrChanged", name, [...files]);
+    }
     if (settings.paused) say("setPaused", true);
   }
 
@@ -45,15 +47,21 @@
   });
 
   function loaded() {
+    if (settings.loaded) return;
     settings.loaded = true;
     greet();
+    announce();
   }
 
-  if (!settings.loaded) {
-    window.addEventListener("load", () => setTimeout(loaded, 0), { once: true });
-    // A font or a counter that never answers must not leave the wallpaper without its settings.
-    document.addEventListener("DOMContentLoaded", () => setTimeout(loaded, 3000), { once: true });
+  // Frames come only while somebody can see the page, so a covered one is not drawn yet.
+  function announce() {
+    nextFrame?.(() => nextFrame(() => tell({ drawn: true })));
   }
+
+  const nextFrame = window.requestAnimationFrame?.bind(window);
+  window.addEventListener("load", () => setTimeout(loaded, 0), { once: true });
+  // A font or a counter that never answers must not leave the wallpaper without its settings.
+  document.addEventListener("DOMContentLoaded", () => setTimeout(loaded, 3000), { once: true });
 
   window.wallpaperRequestRandomFileForProperty = (name, answer) => {
     const files = settings.folders[name] ?? [];
@@ -132,7 +140,6 @@
 
   // Frames: no more of them than asked for, and none while the wallpaper is paused.
 
-  const nextFrame = window.requestAnimationFrame?.bind(window);
   let waiting = new Map();
   let serial = 0;
   let armed = false;
@@ -168,21 +175,9 @@
     window.cancelAnimationFrame = id => { waiting.delete(id); };
   }
 
-  let halted = { media: [], animations: [] };
-
   function pause(on) {
     if (settings.paused === on) return;
     settings.paused = on;
-    if (on) {
-      halted.media = [...media].filter(element => !element.paused);
-      halted.media.forEach(element => element.pause());
-      halted.animations = (document.getAnimations?.() ?? []).filter(animation => animation.playState === "running");
-      halted.animations.forEach(animation => animation.pause());
-    } else {
-      halted.media.forEach(element => element.play()?.catch?.(() => {}));
-      halted.animations.forEach(animation => guarded(() => animation.play()));
-      halted = { media: [], animations: [] };
-    }
     if (greeted) say("setPaused", on);
     arm();
   }
@@ -216,6 +211,48 @@
     return list;
   }
 
+  // Where a click is meant for the page. Anywhere else it belongs to the desktop as well, and a screen full of
+  // clicks would leave the icons there out of reach.
+
+  const PRESSES = new Set(["click", "mousedown", "mouseup", "pointerdown", "pointerup"]);
+  const TAKERS = "a[href], button, input, select, textarea, label, summary, video[controls], audio[controls], [role=button], [draggable=true]";
+  const CURSORS = /pointer|grab|move|resize|text/;
+  const LARGEST = 0.4;
+  const wanting = new WeakSet();
+  let grip = "null";
+  let moves = 0;
+
+  if (window.EventTarget) {
+    const { addEventListener } = EventTarget.prototype;
+    define(EventTarget.prototype, "addEventListener", function (name, ...rest) {
+      const target = this ?? window;
+      if (PRESSES.has(name)) wanting.add(target);
+      return addEventListener.call(target, name, ...rest);
+    });
+  }
+
+  function takes(node) {
+    return wanting.has(node) || node.onclick || node.onmousedown || node.onpointerdown || node.matches(TAKERS)
+      || CURSORS.test(getComputedStyle(node).cursor);
+  }
+
+  function hold(target) {
+    let found = null;
+    for (const node of above(target)) {
+      const { left, top, right, bottom } = node.getBoundingClientRect();
+      if ((right - left) * (bottom - top) > innerWidth * innerHeight * LARGEST) break;
+      if (takes(node)) {
+        found = [left / innerWidth, top / innerHeight, right / innerWidth, bottom / innerHeight];
+        break;
+      }
+    }
+    const said = JSON.stringify(found);
+    if (said !== grip) {
+      grip = said;
+      tell({ grip: found });
+    }
+  }
+
   function point(kind, x, y) {
     const target = document.elementFromPoint(x, y) ?? document.documentElement;
     if (!target) return;
@@ -231,6 +268,8 @@
       const type = name === "click" ? name : `mouse${name}`;
       (name === "click" || !captured ? where : target).dispatchEvent(new MouseEvent(type, mouse));
     };
+    // An element may move by itself, so the place is looked up again now and then.
+    if (target !== over || kind !== "move" || ++moves % 8 === 0) hold(target);
     if (target !== over) {
       const [left, entered] = [above(over), above(target)];
       if (over?.isConnected) send(over, "out", { relatedTarget: target });
@@ -258,6 +297,7 @@
       Object.assign(settings, { users, folders, fps, known: true });
       this.volume(wanted);
       if (paused) pause(true);
+      greeted = null;
       greet();
     },
     change(name, note) {

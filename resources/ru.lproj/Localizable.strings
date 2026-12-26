@@ -214,6 +214,8 @@
 	<string>Выберите папку «wallpaper_engine» из библиотеки Steam или копию её папки «assets».</string>
 	<key>Choose videos (mp4/mov/m4v/webm/mkv), images or GIFs. Folders are scanned recursively.</key>
 	<string>Выберите видео (mp4/mov/m4v/webm/mkv), картинки или GIF. Папки просматриваются целиком.</string>
+	<key>Choose…</key>
+	<string>Выбрать…</string>
 	<key>Clear</key>
 	<string>Очистить</string>
 	<key>Click a wallpaper to adjust it</key>
@@ -274,6 +276,8 @@
 	<string>Не удалось добавить «%1$@»: %2$@.</string>
 	<key>Couldn’t connect to Steam. Check the internet connection.</key>
 	<string>Не удалось подключиться к Steam. Проверьте интернет.</string>
+	<key>Couldn’t copy the file: %@</key>
+	<string>Не удалось скопировать файл: %@</string>
 	<key>Couldn’t download the video: %@</key>
 	<string>Не удалось скачать видео: %@</string>
 	<key>Couldn’t download the wallpaper: %@</key>
@@ -464,8 +468,6 @@
 	<string>GIF</string>
 	<key>GIFs</key>
 	<string>GIF</string>
-	<key>GIFs and scenes can’t be rotated</key>
-	<string>GIF и сцены повернуть нельзя</string>
 	<key>General</key>
 	<string>Основные</string>
 	<key>Getting video info…</key>
@@ -546,10 +548,12 @@
 	<string>Установка DepotDownloader…</string>
 	<key>it is a preset; add it together with the wallpaper it changes</key>
 	<string>это набор настроек — добавьте его вместе с обоями, к которым он относится</string>
+	<key>its page is missing</key>
+	<string>в них нет самой страницы</string>
 	<key>Keys</key>
 	<string>Клавиши</string>
-	<key>LiveWall can’t show this wallpaper: it was removed, or it is a web page or an app.</key>
-	<string>LiveWall не может показать эти обои: их удалили, либо это веб-страница или приложение.</string>
+	<key>LiveWall can’t show this wallpaper: it was removed, or it is a Windows app.</key>
+	<string>LiveWall не может показать эти обои: они удалены или это программа для Windows.</string>
 	<key>LiveWall downloads from Steam with DepotDownloader, a free open-source tool (32 MB, from its GitHub page). You sign in with the Steam app on your phone; LiveWall never sees your password. Your account needs to own Wallpaper Engine.</key>
 	<string>LiveWall скачивает из Steam через DepotDownloader — бесплатную программу с открытым кодом (32 МБ, с её страницы на GitHub). Войти нужно через приложение Steam на телефоне, пароля LiveWall не видит. На аккаунте должен быть Wallpaper Engine.</string>
 	<key>LiveWall never sees your password. The sign-in stays on this Mac, so you do this once.</key>
@@ -766,6 +770,8 @@
 	<string>От батареи</string>
 	<key>On your phone, open the Steam app, tap the shield (Steam Guard) and scan this code.</key>
 	<string>Откройте на телефоне приложение Steam, нажмите на щит (Steam Guard) и отсканируйте этот код.</string>
+	<key>Only videos and images can be rotated.</key>
+	<string>Повернуть можно только видео и изображения.</string>
 	<key>Open Library at Launch</key>
 	<string>Открывать библиотеку при запуске</string>
 	<key>Open LiveWall…</key>
@@ -976,8 +982,6 @@
 	<string>Сцена</string>
 	<key>Scene Files</key>
 	<string>Файлы сцен</string>
-	<key>Scene Settings</key>
-	<string>Настройки сцены</string>
 	<key>Scenes</key>
 	<string>Сцены</string>
 	<key>Scenes need files from Wallpaper Engine (about 70 MB). They are downloaded once, with your Steam account.</key>
@@ -1130,8 +1134,10 @@
 	<string>Не удалось прочитать файл библиотеки. Изменения не будут сохраняться, пока LiveWall не сможет его прочитать.</string>
 	<key>The library file was damaged. A copy was saved as “%@”.</key>
 	<string>Файл библиотеки был повреждён. Его копия сохранена как «%@».</string>
-	<key>The scene can’t be shown: %@</key>
-	<string>Сцену не удалось показать: %@</string>
+	<key>the page keeps crashing</key>
+	<string>страница раз за разом аварийно завершается</string>
+	<key>the scene crashed</key>
+	<string>сцена аварийно завершилась</string>
 	<key>The server answered %ld.</key>
 	<string>Сервер ответил %ld.</string>
 	<key>The site returned a file LiveWall can't use.</key>
@@ -1162,6 +1168,8 @@
 	<string>На этом аккаунте Steam нет Wallpaper Engine, поэтому Steam не даёт скачивать обои.</string>
 	<key>This video can't be read.</key>
 	<string>Это видео не читается.</string>
+	<key>This wallpaper can’t be shown: %@</key>
+	<string>Эти обои не удаётся показать: %@</string>
 	<key>This wallpaper is muted in the inspector</key>
 	<string>Звук этих обоев выключен в инспекторе</string>
 	<key>Tint behind the wallpaper wall</key>
@@ -1272,10 +1280,16 @@
 	<string>Сцены Wallpaper Engine</string>
 	<key>Wallpaper Engine Workshop</key>
 	<string>Мастерская Wallpaper Engine</string>
+	<key>Wallpaper Settings</key>
+	<string>Настройки обоев</string>
 	<key>Wallpapers in this folder will be hidden until you enter the password. Their hotkeys keep working. There is no way to recover a forgotten password.</key>
 	<string>Обои в папке будут скрыты, пока вы не введёте пароль. Их хоткеи продолжат работать. Забытый пароль восстановить нельзя.</string>
 	<key>Wave</key>
 	<string>Волна</string>
+	<key>Web Page</key>
+	<string>Веб-страница</string>
+	<key>Web Pages</key>
+	<string>Веб-страницы</string>
 	<key>When an App Is Full Screen</key>
 	<string>Когда приложение на весь экран</string>
 	<key>When started at login, LiveWall stays in the background either way.</key>
