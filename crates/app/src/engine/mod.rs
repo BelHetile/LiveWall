@@ -144,9 +144,12 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
     ) {
         self.reveal = playback.reveal;
-        self.apply_assignments(library, transition.is_some(), playback.reveal);
-        self.apply_frames(library);
-        self.begin_transitions(transition);
+        // In one piece: a new wallpaper that reached the screen before its transition would flash.
+        layer::without_actions(|| {
+            self.apply_assignments(library, transition.is_some(), playback.reveal);
+            self.apply_frames(library);
+            self.begin_transitions(transition);
+        });
         self.update_playback(library, playback);
     }
 
@@ -205,10 +208,14 @@ impl Engine {
     }
 
     pub fn on_changed(&mut self, item: ItemId) -> Change {
-        let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
-        if matches!(change, Change::First | Change::Failed) {
-            self.begin_waiting(item);
-        }
+        // The first frame and the start of the transition that brings it reach the screen together.
+        let change = layer::without_actions(|| {
+            let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
+            if matches!(change, Change::First | Change::Failed) {
+                self.begin_waiting(item);
+            }
+            return change;
+        });
         self.catch_clicks();
         return change;
     }
