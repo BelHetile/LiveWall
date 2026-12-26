@@ -10,6 +10,7 @@ pub mod project;
 pub mod puppet;
 pub mod render;
 pub mod shader;
+pub mod spectrum;
 pub mod text;
 pub mod texture;
 pub mod value;

@@ -16,6 +16,7 @@ use crate::board::{Board, Hit};
 use crate::chance::noise;
 use crate::document::{Content, Document, General, Object, Playlist};
 use crate::files::Files;
+use crate::particles::Outside;
 use crate::render::dust::Dust;
 use crate::render::gpu::{Gpu, Picture};
 use crate::render::layer::Layer;
@@ -25,6 +26,7 @@ use crate::render::post::Bloom;
 use crate::render::shade::Frame;
 pub use crate::render::still::Still;
 use crate::script::Scripts;
+use crate::spectrum::Levels;
 use crate::value::Data;
 
 const DEPTH: f32 = 20_000.0;
@@ -193,6 +195,16 @@ impl Renderer {
         board.pressed = pressed;
     }
 
+    // Whether anything in the scene moves to the sound of the computer.
+    pub fn listens(&self) -> bool {
+        let dust = |node: &Option<Node>| matches!(node, Some(Node::Dust(dust)) if dust.listens());
+        return self.library.listens() || self.board.borrow().listens || self.nodes.iter().any(dust);
+    }
+
+    pub fn hear(&mut self, levels: &Levels) {
+        self.board.borrow_mut().levels = *levels;
+    }
+
     pub fn sounds(&self) -> Vec<Sound> {
         let board = self.board.borrow();
         let sound = |index: usize| {
@@ -307,7 +319,7 @@ impl Renderer {
         self.run_scripts();
         self.grow();
         let mut board = self.board.borrow_mut();
-        let pointer = board.pointer_place().extend(0.0);
+        let (pointer, levels) = (board.pointer_place().extend(0.0), board.levels);
         for index in 0..self.nodes.len() {
             let (world, visible) = self.world(&board.document, index);
             let object = &mut board.document.objects[index];
@@ -319,7 +331,8 @@ impl Renderer {
                 }
                 (Some(Node::Dust(dust)), Content::Particles(particles)) if visible => {
                     let place = world.inverse().transform_point3(pointer);
-                    dust.advance(seconds, particles, if place.is_finite() { place } else { Vec3::ZERO });
+                    let pointer = if place.is_finite() { place } else { Vec3::ZERO };
+                    dust.advance(seconds, particles, &Outside { pointer, levels });
                 }
                 _ => {}
             }
@@ -359,7 +372,7 @@ impl Renderer {
             ambient: general.ambient,
             skylight: general.skylight,
             lights: self.lights(&board.document),
-            spectrum: Vec::new(),
+            spectrum: board.levels,
         };
     }
 

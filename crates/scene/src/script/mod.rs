@@ -374,6 +374,18 @@ mod tests {
     }
 
     #[test]
+    fn scripts_hear_the_sound() {
+        let code = "const heard = engine.registerAudioBuffers(16);
+            export function update() { return [heard.left[1], heard.right[1], heard.average[1], heard.left.length].join(' '); }";
+        let board = board(&json!({ "objects": [{ "text": scripted(code, json!("")) }] }));
+        let mut scripts = Scripts::start(&board).expect("start").expect("scripts");
+        assert!(board.borrow().listens);
+        board.borrow_mut().levels.0[6] = 0.5;
+        scripts.frame(0.0);
+        assert_eq!(text(&board, 0), "0.5 0 0.25 16");
+    }
+
+    #[test]
     fn media_events_report_silence() {
         let code = "let heard = [];
             export function mediaPlaybackChanged(event) { heard.push(event.state === MediaPlaybackEvent.PLAYBACK_STOPPED); }
