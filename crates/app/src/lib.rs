@@ -29,5 +29,6 @@ pub use model::Language;
 pub use paths::Paths;
 #[cfg(feature = "test-support")]
 pub use platform::hotkeys::synthesize_press;
+pub use platform::sound;
 pub use proto;
 pub use store::{Warning, load, save};

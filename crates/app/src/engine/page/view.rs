@@ -30,7 +30,8 @@ const MAX_SIDE: f64 = 4096.0;
 const CLICK: Duration = Duration::from_secs(1);
 // A newer load replaced this one, or the page was not let go where it wanted to.
 const INTERRUPTED: [isize; 2] = [-999, 102];
-const FORGET_SECONDS: f64 = 3.0;
+// WebKit lets go of the memory of a page some time after the page is gone.
+const FORGET_AFTER: [f64; 4] = [3.0, 10.0, 30.0, 120.0];
 const MAX_UNANSWERED: u32 = 4;
 
 pub enum News {
@@ -166,12 +167,17 @@ fn store_id(item: ItemId) -> Option<Retained<NSUUID>> {
 }
 
 pub fn forget(item: ItemId) {
-    // The page has to be gone before its memory can go.
-    schedule_block(FORGET_SECONDS, false, move || {
+    try_to_forget(item, 0);
+}
+
+fn try_to_forget(item: ItemId, turn: usize) {
+    let Some(seconds) = FORGET_AFTER.get(turn) else { return };
+    schedule_block(*seconds, false, move || {
         let (Some(mtm), Some(id)) = (MainThreadMarker::new(), store_id(item)) else { return };
         let done = RcBlock::new(move |error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
-                tracing::info!(%item, error = %error.localizedDescription(), "the data of a removed page stays");
+                tracing::info!(%item, turn, error = %error.localizedDescription(), "the data of a removed page stays");
+                try_to_forget(item, turn + 1);
             }
         });
         unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &done, mtm) };
