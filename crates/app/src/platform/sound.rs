@@ -1,7 +1,8 @@
 use std::ffi::{CStr, c_void};
+use std::process::{Command, ExitCode, Stdio};
 use std::ptr::NonNull;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use objc2::AnyThread;
@@ -24,6 +25,11 @@ use scene::spectrum::{Analyzer, Levels};
 const NAME: &str = "LiveWall";
 const PERMISSIONS: &CStr = c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC";
 const RECORDING: &str = "kTCCServiceAudioCapture";
+const UNANSWERED: i32 = 2;
+// The question may stay on the screen for long.
+const QUICK_LOOKS: u32 = 30;
+const SLOWER: u32 = 10;
+pub const QUESTION: &str = "--may-record-sound";
 const SYSTEM: AudioObjectID = 1;
 const KEPT: usize = 32_768;
 const CHECK: Duration = Duration::from_secs(2);
@@ -130,21 +136,33 @@ type Preflight = unsafe extern "C" fn(&CFString, Option<&CFDictionary>) -> isize
 
 // Whether the user lets LiveWall record sound. macOS has no public question for it, and none is needed to record.
 fn permission() -> Option<isize> {
-    static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
-    let ask = PREFLIGHT.get_or_init(|| unsafe {
+    unsafe {
         let handle = libc::dlopen(PERMISSIONS.as_ptr(), libc::RTLD_LAZY);
         let ask = if handle.is_null() { handle } else { libc::dlsym(handle, c"TCCAccessPreflight".as_ptr()) };
-        return (!ask.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(ask));
-    });
-    return ask.map(|ask| unsafe { ask(&CFString::from_static_str(RECORDING), None) });
+        let ask = (!ask.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(ask));
+        return ask.map(|ask| ask(&CFString::from_static_str(RECORDING), None));
+    }
+}
+
+// A process keeps the first answer it gets, so a new one has to look whether the user has answered meanwhile.
+pub fn answer() -> ExitCode {
+    return ExitCode::from(permission().and_then(|answer| u8::try_from(answer).ok()).unwrap_or(u8::MAX));
+}
+
+fn is_unanswered() -> bool {
+    let Ok(program) = std::env::current_exe() else { return false };
+    let mut look = Command::new(program);
+    look.arg(QUESTION).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    return look.status().is_ok_and(|status| status.code() == Some(UNANSWERED));
 }
 
 // The recording belongs to the output it was made for, and one begun before the user allowed it may stay silent.
 fn run(tape: &Shared, stopped: &Receiver<()>) {
-    let mut told = false;
+    let (mut told, mut looks) = (false, 0u32);
+    let mut unanswered = permission() == Some(UNANSWERED as isize);
     loop {
-        let begun = (default_output(), permission());
-        tracing::info!(output = ?begun.0, permission = ?begun.1, "listening to the sound of the computer");
+        let output = default_output();
+        tracing::info!(?output, unanswered, "listening to the sound of the computer");
         let session = Session::open(tape);
         if let Err(problem) = &session
             && !std::mem::replace(&mut told, true)
@@ -154,13 +172,22 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
         loop {
             match stopped.recv_timeout(CHECK) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if (default_output(), permission()) != begun => break,
+                Err(RecvTimeoutError::Timeout) if default_output() != output => break,
+                Err(RecvTimeoutError::Timeout) if unanswered => {
+                    looks += 1;
+                    if looks > QUICK_LOOKS && !looks.is_multiple_of(SLOWER) {
+                        continue;
+                    }
+                    unanswered = is_unanswered();
+                    if !unanswered {
+                        break;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
 }
-
 fn read<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, mut value: T) -> Option<T> {
     let mut address = AudioObjectPropertyAddress {
         mSelector: selector,

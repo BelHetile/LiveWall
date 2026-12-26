@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use livewall::{App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, ui, with};
+use livewall::{App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, sound, ui, with};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -63,6 +63,9 @@ impl Delegate {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(sound::QUESTION) {
+        return sound::answer();
+    }
     init_logging();
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::error!("must run on the main thread");
