@@ -139,15 +139,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop)]
         scope: HotkeyScope,
     },
-    #[command(about = "List the settings of a scene")]
+    #[command(about = "List the settings of a scene or a web wallpaper")]
     Properties {
         item: String,
     },
-    #[command(about = "Change a setting of a scene")]
+    #[command(about = "Change a setting of a scene or a web wallpaper")]
     SetProperty {
         item: String,
         name: String,
-        #[arg(help = "New value, JSON or plain text; omit to restore the default", allow_hyphen_values = true)]
+        #[arg(
+            help = "New value, JSON or plain text, or the full path of a file; omit to restore the default",
+            allow_hyphen_values = true
+        )]
         value: Option<String>,
     },
     #[command(subcommand, about = "Search the Wallpaper Engine Workshop and download from it")]
