@@ -58,7 +58,7 @@ lint:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 test:
-	cargo test --workspace --lib --locked
+	cargo test --workspace --lib --bins --locked
 
 e2e: target/fixtures/clip-h264-720p60.mp4
 	for suite in desktop hotkeys ipc media; do \

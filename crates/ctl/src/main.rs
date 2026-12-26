@@ -8,7 +8,7 @@ use proto::{
     ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response,
     ResponseBody, TransitionKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const EXIT_OK: u8 = 0;
 const EXIT_ERROR: u8 = 1;
@@ -365,12 +365,17 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
 
-    let code = match exchange(&mut stream, request) {
-        Ok((response, raw)) => print_response(&response, &raw, cli.json),
-        Err(error) => {
-            eprintln!("lwctl: {error}");
-            EXIT_ERROR
+    let code = match request {
+        Request::LibraryAdd { paths, folder } => {
+            run_library_add(&mut stream, paths, folder, cli.json)
         }
+        request => match exchange(&mut stream, request) {
+            Ok((response, raw)) => print_response(&response, &raw, cli.json),
+            Err(error) => {
+                eprintln!("lwctl: {error}");
+                EXIT_ERROR
+            }
+        },
     };
     return ExitCode::from(code);
 }
@@ -537,6 +542,161 @@ fn build_request(command: Command) -> Result<Request, String> {
     return Ok(request);
 }
 
+fn library_add_requests(
+    paths: Vec<String>,
+    folder: Option<String>,
+) -> Result<Vec<Request>, String> {
+    let base = proto::encode(&RequestEnvelope::new(Request::LibraryAdd {
+        paths: Vec::new(),
+        folder: folder.clone(),
+    }))
+    .len();
+    if base > proto::MAX_LINE {
+        return Err(format!(
+            "library add request exceeds the {}-byte limit",
+            proto::MAX_LINE
+        ));
+    }
+    let mut requests = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = base;
+    for path in paths {
+        let token = serde_json::to_string(&path)
+            .map_err(|error| error.to_string())?
+            .len();
+        if base + token > proto::MAX_LINE {
+            return Err(format!(
+                "path does not fit in a {}-byte request: {path}",
+                proto::MAX_LINE
+            ));
+        }
+        let contribution = token + usize::from(!batch.is_empty());
+        if size + contribution > proto::MAX_LINE {
+            requests.push(Request::LibraryAdd {
+                paths: std::mem::take(&mut batch),
+                folder: folder.clone(),
+            });
+            size = base + token;
+        } else {
+            size += contribution;
+        }
+        batch.push(path);
+    }
+    if !batch.is_empty() || requests.is_empty() {
+        requests.push(Request::LibraryAdd {
+            paths: batch,
+            folder,
+        });
+    }
+    return Ok(requests);
+}
+
+#[derive(Default)]
+struct AddMerge {
+    added: u64,
+    skipped: u64,
+    results: Vec<Value>,
+}
+
+impl AddMerge {
+    fn absorb(&mut self, data: Value) -> Result<(), String> {
+        let Value::Object(mut fields) = data else {
+            return Err("malformed library add response".into());
+        };
+        let added = fields
+            .remove("added")
+            .and_then(|value| value.as_u64())
+            .ok_or("malformed library add response: missing added")?;
+        let skipped = fields
+            .remove("skipped")
+            .and_then(|value| value.as_u64())
+            .ok_or("malformed library add response: missing skipped")?;
+        let Some(Value::Array(results)) = fields.remove("results") else {
+            return Err("malformed library add response: missing results".into());
+        };
+        self.added += added;
+        self.skipped += skipped;
+        self.results.extend(results);
+        return Ok(());
+    }
+
+    fn into_value(self) -> Value {
+        return json!({
+            "added": self.added,
+            "skipped": self.skipped,
+            "results": self.results,
+        });
+    }
+}
+
+fn encode_response(response: &Response) -> String {
+    return String::from_utf8_lossy(&proto::encode(response))
+        .trim_end()
+        .to_string();
+}
+
+fn run_library_add(
+    stream: &mut UnixStream,
+    paths: Vec<String>,
+    folder: Option<String>,
+    json: bool,
+) -> u8 {
+    let mut requests = match library_add_requests(paths, folder) {
+        Ok(requests) => requests,
+        Err(message) => {
+            eprintln!("lwctl: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    if requests.len() == 1
+        && let Some(request) = requests.pop()
+    {
+        return match exchange(stream, request) {
+            Ok((response, raw)) => print_response(&response, &raw, json),
+            Err(error) => {
+                eprintln!("lwctl: {error}");
+                EXIT_ERROR
+            }
+        };
+    }
+    let mut totals = AddMerge::default();
+    let mut completed = false;
+    let mut failure = None;
+    for request in requests {
+        match exchange(stream, request) {
+            Ok((response, _raw)) => match response.body {
+                ResponseBody::Ok { data } => match totals.absorb(data) {
+                    Ok(()) => completed = true,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                },
+                ResponseBody::Err(body) => {
+                    failure = Some(format!("{:?}: {}", body.code, body.message));
+                    break;
+                }
+            },
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        if completed {
+            let response = Response::ok(totals.into_value());
+            let raw = encode_response(&response);
+            let _ = print_response(&response, &raw, json);
+        }
+        eprintln!("lwctl: {error}");
+        return EXIT_ERROR;
+    }
+    let response = Response::ok(totals.into_value());
+    let raw = encode_response(&response);
+    return print_response(&response, &raw, json);
+}
+
 fn exchange(stream: &mut UnixStream, request: Request) -> Result<(Response, String), String> {
     let frame = proto::encode(&RequestEnvelope::new(request));
     stream
@@ -652,5 +812,121 @@ fn finish_download(data: &Value) -> u8 {
             }
             return EXIT_OK;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_add_splits_requests_under_the_line_limit() {
+        let paths: Vec<String> = (0..900)
+            .map(|index| {
+                format!(
+                    "/Users/kirill/Movies/Wallpapers Collection/Nature Documentaries/clip-{index:04}.mp4"
+                )
+            })
+            .collect();
+        let batch = paths.clone();
+        let requests = library_add_requests(paths.clone(), Some("Favorites".into()))
+            .expect("split library add");
+        assert!(requests.len() > 1);
+        let mut joined = Vec::new();
+        for request in &requests {
+            let Request::LibraryAdd {
+                paths: chunk,
+                folder,
+            } = request
+            else {
+                panic!("expected library add");
+            };
+            assert_eq!(folder.as_deref(), Some("Favorites"));
+            let frame = proto::encode(&RequestEnvelope::new(request.clone()));
+            assert!(frame.len() <= proto::MAX_LINE, "{}", frame.len());
+            joined.extend(chunk.iter().cloned());
+        }
+        assert_eq!(joined, batch);
+    }
+
+    #[test]
+    fn library_add_measures_escaped_paths_and_preserves_single_request() {
+        let paths = vec![
+            "/Users/kirill/Movies/\"quoted\" \\ slash.mp4".to_string(),
+            "/Users/kirill/Movies/caf\u{00e9} \u{4e16}\u{754c}.mp4".to_string(),
+        ];
+        let requests = library_add_requests(paths.clone(), None).expect("single");
+        assert_eq!(requests.len(), 1);
+        let expected = Request::LibraryAdd {
+            paths,
+            folder: None,
+        };
+        assert_eq!(requests[0], expected);
+        assert_eq!(
+            proto::encode(&RequestEnvelope::new(requests[0].clone())),
+            proto::encode(&RequestEnvelope::new(expected))
+        );
+
+        let escaped: Vec<String> = (0..900)
+            .map(|index| format!("/Users/kirill/{}\"{index:04}.mp4", "\"".repeat(60)))
+            .collect();
+        let requests = library_add_requests(escaped.clone(), None).expect("split escaped");
+        let mut joined = Vec::new();
+        for request in &requests {
+            let Request::LibraryAdd { paths, .. } = request else {
+                panic!("expected library add");
+            };
+            let frame = proto::encode(&RequestEnvelope::new(request.clone()));
+            assert!(frame.len() <= proto::MAX_LINE, "{}", frame.len());
+            joined.extend(paths.iter().cloned());
+        }
+        assert!(requests.len() > 1);
+        assert_eq!(joined, escaped);
+    }
+
+    #[test]
+    fn library_add_rejects_a_single_oversized_path() {
+        let path = "/".to_string() + &"a".repeat(proto::MAX_LINE);
+        let error = library_add_requests(vec![path.clone()], None).expect_err("too long");
+        assert!(error.contains("does not fit"), "{error}");
+        assert!(error.contains(&path), "{error}");
+    }
+
+    #[test]
+    fn add_merge_sums_counts_and_concatenates_results() {
+        let mut totals = AddMerge::default();
+        totals
+            .absorb(json!({
+                "added": 2,
+                "skipped": 1,
+                "results": [{"path": "a", "status": "imported"}, {"path": "b", "status": "rejected"}],
+            }))
+            .expect("first");
+        totals
+            .absorb(json!({
+                "added": 3,
+                "skipped": 2,
+                "results": [{"path": "c", "status": "imported"}],
+            }))
+            .expect("second");
+        assert_eq!(
+            totals.into_value(),
+            json!({
+                "added": 5,
+                "skipped": 3,
+                "results": [
+                    {"path": "a", "status": "imported"},
+                    {"path": "b", "status": "rejected"},
+                    {"path": "c", "status": "imported"},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn add_merge_rejects_malformed_reports() {
+        let mut totals = AddMerge::default();
+        assert!(totals.absorb(json!({"added": 1, "skipped": 0})).is_err());
+        assert!(totals.absorb(json!([])).is_err());
     }
 }
