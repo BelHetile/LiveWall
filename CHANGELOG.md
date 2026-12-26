@@ -9,7 +9,8 @@ All notable changes to LiveWall are listed here. The format is based on
 ### Added
 - Wallpaper Engine scenes play natively: layers and effects, particles, puppet animation and physics, text and clocks,
   parallax, scripts, sounds and videos inside scenes. The settings of a scene are in the inspector. Scenes pause and
-  unload like videos and give the lock screen a still.
+  unload like videos and give the lock screen a still. Only what changes is drawn again, so a scene where nothing moves
+  costs next to nothing.
 - Web wallpapers from Wallpaper Engine, with their settings, including pictures and folders of your own. A page sees
   only its own folder, and what it remembers goes with it.
 - Visualizers in scenes and web wallpapers move to the sound of your Mac. macOS asks for a permission the first time;
@@ -26,8 +27,8 @@ All notable changes to LiveWall are listed here. The format is based on
 ### Changed
 - Files that can't be added are named together with the reason; before, nothing happened.
 - LiveWall needs less energy and memory: switching desktops no longer makes macOS load the desktop pictures again,
-  the preview in the inspector rests while the library is closed or covered, the library draws only what has changed
-  and nothing while it is hidden, and very large pictures are loaded no bigger than the screen can use.
+  the preview in the inspector rests while the library is closed or covered, and very large pictures are loaded no
+  bigger than the screen can use.
 
 ### Fixed
 - LiveWall starts on macOS 15 again.
