@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body{margin:0;background:#1a4d66;overflow:hidden;color:white;font:16px Menlo,monospace}
+canvas{position:absolute;left:20px;top:60px;width:200px;height:200px}
+#button{position:absolute;left:20px;top:300px;width:160px;height:50px;background:teal;cursor:pointer}
+#drag{position:absolute;left:200px;top:420px;width:80px;height:80px;background:orange}
+#facts{position:absolute;left:20px;top:530px;white-space:pre-wrap;width:900px}
+#photo{position:absolute;left:260px;top:60px;width:120px;height:120px;object-fit:cover}
+#deep{left:420px;width:120px;height:120px}
+#link{position:absolute;left:20px;top:380px;color:yellow}
+</style></head><body>
+<div id="word">word</div><canvas id="flat" width="200" height="200"></canvas><canvas id="deep" width="120" height="120"></canvas><img id="photo">
+<div id="button">button</div><div id="drag"></div><a id="link" href="https://example.com/">a link</a><div id="facts"></div>
+<script type="module">import { word } from "./part.js"; window.modules = word;</script>
+<script>
+let frames=0,clicks=0,heard=0,loud=0,mouse="",paused=0,resumed=0,held=null,users=0,files="",greeted="";
+button.addEventListener("click",()=>{clicks++});
+drag.addEventListener("pointerdown",e=>{held=[e.clientX-drag.offsetLeft,e.clientY-drag.offsetTop];drag.setPointerCapture(e.pointerId)});
+drag.addEventListener("pointermove",e=>{if(held){drag.style.left=e.clientX-held[0]+"px";drag.style.top=e.clientY-held[1]+"px"}});
+drag.addEventListener("pointerup",()=>{held=null});
+document.addEventListener("mousemove",e=>{mouse=e.clientX.toFixed(0)+","+e.clientY.toFixed(0)});
+window.wallpaperPropertyListener={
+ applyUserProperties(p){users++;greeted=Object.keys(p).join();if(p.word)word.textContent=p.word.value;if(p.size)word.style.fontSize=p.size.value+"px";
+  if(p.tint)document.body.style.background="rgb("+p.tint.value.split(" ").map(v=>Math.ceil(v*255)).join()+")";
+  if(p.photo&&p.photo.value)photo.src="file:///"+p.photo.value;},
+ applyGeneralProperties(p){files+=" fps"+p.fps},
+ userDirectoryFilesAddedOrChanged(n,f){files+=" "+n+":"+f.length},
+ setPaused(on){on?paused++:resumed++}
+};
+wallpaperRegisterAudioListener(l=>{heard++;loud=Math.max(loud,...l)});
+const paper=flat.getContext("2d"),gl=deep.getContext("webgl"),stored=Number(localStorage.getItem("n")||0)+1;localStorage.setItem("n",stored);
+(function draw(){requestAnimationFrame(draw);frames++;const t=performance.now()/1000;
+paper.fillStyle="#400";paper.fillRect(0,0,200,200);paper.fillStyle="red";paper.fillRect(70+60*Math.sin(t*3),70,60,60);
+gl.clearColor(0,0.6+0.3*Math.sin(t*3),0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+if(frames%10===0)facts.textContent=`${innerWidth}x${innerHeight} frames ${frames} time ${t.toFixed(1)} opened ${stored} module ${window.modules}\nclicks ${clicks} mouse ${mouse} drag ${drag.offsetLeft},${drag.offsetTop} heard ${heard} loud ${loud.toFixed(2)}\nusers ${users} ${greeted}${files} paused ${paused} resumed ${resumed} photo ${photo.naturalWidth}`;
+})();
+</script></body></html>

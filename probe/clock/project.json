@@ -1,0 +1,9 @@
+{"title":"Probe Page","type":"web","file":"index.html","preview":"preview.png","tags":["Abstract"],"general":{"supportsaudioprocessing":true,"properties":{
+"word":{"order":0,"text":"ui_word","type":"textinput","value":"plain"},
+"size":{"order":1,"text":"Size","type":"slider","min":10,"max":60,"value":24},
+"tint":{"order":2,"text":"Tint","type":"color","value":"0.1 0.3 0.4"},
+"photo":{"order":3,"text":"Photo","type":"file","value":""},
+"slides":{"order":4,"text":"Slides","type":"directory","mode":"fetchall"},
+"more":{"order":5,"text":"More : Disabled","type":"bool","value":false,"condition":"more.value ? more.text = more.text.replace('Disabled','Enabled') : more.text"},
+"extra":{"order":6,"text":"Extra","type":"combo","options":[{"label":"ui_one","value":"1"},{"label":"Two","value":"2"}],"value":"1","condition":"more.value"}
+},"localization":{"en-us":{"ui_word":"Word","ui_one":"One"},"ru-ru":{"ui_word":"Слово","ui_one":"Один"}}}}
