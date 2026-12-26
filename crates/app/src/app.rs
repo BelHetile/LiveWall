@@ -105,7 +105,7 @@ pub enum Event {
     WorkshopFailed { reason: String },
     SceneFilesReady,
     SaveLibrary,
-    FileTaken { item: ItemId, name: String, result: Result<String, String> },
+    FileTaken { item: ItemId, name: String, folder: PathBuf, result: Result<String, String> },
     SteamAccount { name: Option<String> },
     Reply(Request, Response),
 }
@@ -375,12 +375,17 @@ impl App {
                 self.persist_library();
                 self.engine.refresh_desktop(&self.library, false);
             }
-            Event::FileTaken { item, name, result } => match result {
-                Ok(value) => {
-                    let _ = self.set_property(item, &name, Some(value.into()));
+            Event::FileTaken { item, name, folder, result } => {
+                let home = |entry: &Item| entry.id == item && std::path::Path::new(&entry.path) == folder;
+                match result {
+                    Ok(value) if self.library.items.iter().any(home) => {
+                        let _ = self.set_property(item, &name, Some(value.into()));
+                    }
+                    // The wallpaper was moved or removed meanwhile, and nobody will look for the copy.
+                    Ok(value) => page::discard(&folder, &value.into()),
+                    Err(reason) => crate::ui::file_failed(&reason),
                 }
-                Err(reason) => crate::ui::file_failed(&reason),
-            },
+            }
             Event::SteamAccount { name } => {
                 self.settings.scenes.steam_account = name;
                 self.persist_settings();
@@ -1572,7 +1577,7 @@ impl App {
                 let name = name.to_string();
                 self.handle.spawn_blocking(move || {
                     let result = page::take(&folder, &source).map_err(|error| error.to_string());
-                    post(Event::FileTaken { item: id, name, result });
+                    post(Event::FileTaken { item: id, name, folder, result });
                 });
                 return Ok(ok(&serde_json::json!({ "item": id.to_string(), "copying": true })));
             }
@@ -1720,6 +1725,7 @@ impl App {
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
                 let rotation = self.rotation_settings();
                 let engine_folder = self.settings.scenes.engine_folder.clone();
+                let revealed = self.reveals_desktop();
                 if let Err(message) = apply_patch(&mut self.settings, patch) {
                     return Err(Response::err(ErrorCode::Invalid, message));
                 }
@@ -1737,6 +1743,9 @@ impl App {
                 if self.settings.scenes.engine_folder != engine_folder {
                     self.refresh_scene_files();
                     self.reapply();
+                }
+                if self.reveals_desktop() != revealed {
+                    self.refresh_visibility();
                 }
                 self.refresh_rules();
                 self.sync_idle_timer();

@@ -77,9 +77,6 @@ fn main() -> ExitCode {
         tracing::error!(%error, "cannot create data directory");
         return ExitCode::FAILURE;
     }
-    if let Err(error) = paths.reset_incoming() {
-        tracing::warn!(%error, "cannot reset the incoming directory");
-    }
 
     let socket_path = proto::socket_path();
     let _ = SOCKET_PATH.set(socket_path.clone());
@@ -95,6 +92,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Not before it is certain that no other LiveWall is downloading there.
+    if let Err(error) = paths.reset_incoming() {
+        tracing::warn!(%error, "cannot reset the incoming directory");
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,

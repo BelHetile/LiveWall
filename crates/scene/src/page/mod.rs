@@ -93,6 +93,9 @@ pub fn discard(folder: &Path, value: &Value) {
     let place = own.filter(|own| !own.is_empty()).and_then(|own| inside(&folder.join(CHOSEN), own));
     if let Some(place) = place {
         let _ = std::fs::remove_dir_all(place);
+        // These go only if nothing else is in them.
+        let _ = std::fs::remove_dir(folder.join(CHOSEN));
+        let _ = std::fs::remove_dir(folder);
     }
 }
 
@@ -289,6 +292,8 @@ mod tests {
         assert!(photos.join("one.JPG").is_file() && page.join(&one).is_file());
         discard(&page, &json!(one));
         assert!(!page.join(&one).exists() && page.join(&all).is_dir());
+        discard(&page, &json!(all));
+        assert!(!page.exists(), "nothing is left where there is no wallpaper any more");
     }
 
     #[test]

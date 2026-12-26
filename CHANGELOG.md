@@ -30,6 +30,9 @@ All notable changes to LiveWall are listed here. The format is based on
 - LiveWall starts on macOS 15 again.
 - A new wallpaper could show for a moment before its transition began.
 - On macOS 26 the first rows of the pages in Settings were hidden below the toolbar.
+- *Take Private Wallpapers off the Desktop* works at once, also while the folders are locked.
+- Starting LiveWall a second time no longer deletes what the running one is downloading.
+- A library file that can't be read is put aside instead of being written over.
 
 ## [2.1.0] - 2026-10-16
 
