@@ -134,6 +134,13 @@ echo "==> styling folders"
 "$CTL" --json folder style "$rabota" --icon symbol:briefcase --color blue >/dev/null
 
 echo "==> locking Private"
-"$CTL" --json folder lock "$private" --locked true >/dev/null
+deadline=$((SECONDS + 60))
+until "$CTL" --json folder lock "$private" --locked true >/dev/null 2>&1; do
+  if (( SECONDS >= deadline )); then
+    echo "could not lock Private within 60s" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
 
 echo "seeded: 4 folders, $(printf '%s\n' "$nature_ids" "$rabota_ids" "$longname_ids" "$private_ids" "$unfiled_ids" | grep -c .) items"
