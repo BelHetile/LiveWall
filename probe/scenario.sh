@@ -60,7 +60,7 @@ ctl library move "$page"; sleep 6; where; shot private-3; ctl windows
 ctl set-property "$page" photo >/dev/null; sleep 1; echo "files left after a reset: $(find "$data" -path '*livewall-files*' -type f | wc -l)"
 out/mouse 0.045 0.508 0.045 0.508; sleep 5; echo "front after a click on a link: $(front)"
 osascript -e 'tell application "Safari" to quit' >/dev/null 2>&1; sleep 1
-ctl library remove "$page"; sleep 6; echo "left after removal: $(find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null)"
+ctl library remove "$page"; sleep 20; echo "left after removal: $(find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null)"
 stop
 source probe/spaces.sh
 kept="$data"; source probe/sound.sh; data="$kept"
