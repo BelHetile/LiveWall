@@ -1,8 +1,9 @@
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::Error;
-use crate::document::AnimationLayer;
+use crate::document::{AnimationLayer, BoneNote, BoneOrder};
 use crate::reader::Reader;
+use crate::sway::{Air, Rules, Sway};
 
 const POSITION: u32 = 1;
 const NORMAL: u32 = 1 << 1;
@@ -35,9 +36,12 @@ struct Pose {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Bone {
+    name: String,
     parent: Option<usize>,
     rest: Pose,
     unbind: Mat4,
+    drawn: Vec3,
+    rules: Option<Rules>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,18 +184,19 @@ fn skeleton(reader: &mut Reader<'_>) -> Result<Vec<Bone>, Error> {
     let mut bones: Vec<Bone> = Vec::with_capacity(count);
     let mut placed: Vec<Mat4> = Vec::with_capacity(count);
     for index in 0..count {
-        reader.word()?;
+        let name = reader.word()?.to_string();
         reader.u32()?;
         let parent = usize::try_from(reader.i32()?).ok();
         if parent.is_some_and(|parent| parent >= index) || reader.size()? != MATRIX_SIZE {
             return Err(Error::Format("unknown puppet bones"));
         }
         let rest = matrix(reader)?;
-        reader.word()?;
+        let rules = Rules::read(reader.word()?);
         placed.push(parent.map_or(Mat4::IDENTITY, |parent| placed[parent]) * rest);
         let unbind = placed[index].inverse();
         let unbind = if unbind.is_finite() { unbind } else { Mat4::IDENTITY };
-        bones.push(Bone { parent, rest: Pose::new(&rest), unbind });
+        let drawn = placed[index].w_axis.truncate();
+        bones.push(Bone { name, parent, rest: Pose::new(&rest), unbind, drawn, rules });
     }
     if end > reader.position() {
         reader.seek(end);
@@ -329,13 +334,97 @@ impl Puppet {
         return self.clips.iter().find(|clip| clip.id == layer.animation || named(clip));
     }
 
+    pub fn notes(&self) -> Vec<BoneNote> {
+        let note = |bone: &Bone| {
+            let (local, placed) = (bone.rest.matrix(), Mat4::from_translation(bone.drawn));
+            return BoneNote { name: bone.name.clone(), parent: bone.parent, local, placed };
+        };
+        return self.bones.iter().map(note).collect();
+    }
+
     pub fn placed(&self, layers: &[AnimationLayer]) -> Vec<Mat4> {
+        return self.chained(&self.locals(layers));
+    }
+
+    fn chained(&self, locals: &[Mat4]) -> Vec<Mat4> {
+        let mut placed: Vec<Mat4> = Vec::with_capacity(locals.len());
+        for (bone, local) in self.bones.iter().zip(locals) {
+            placed.push(bone.parent.map_or(Mat4::IDENTITY, |parent| placed[parent]) * *local);
+        }
+        return placed;
+    }
+
+    // The animated pose, changed by scripts and physics: every bone relative to its parent and to the puppet.
+    pub fn settled(
+        &self,
+        layers: &[AnimationLayer],
+        orders: &[(usize, BoneOrder)],
+        sway: &mut Sway,
+        air: &Air,
+    ) -> (Vec<Mat4>, Vec<Mat4>) {
+        let mut locals = self.locals(layers);
+        for (bone, order) in orders.iter().filter(|(bone, _)| *bone < self.bones.len()) {
+            match order {
+                BoneOrder::Local(matrix) => locals[*bone] = *matrix,
+                BoneOrder::Push { along, spin } => {
+                    sway.push(*bone, air.to_local.transform_vector3(*along), spin.to_radians());
+                }
+                BoneOrder::Reset => sway.reset(*bone),
+                BoneOrder::Placed(_) => {}
+            }
+        }
+        self.reach(&mut locals, sway, air);
+        let mut placed: Vec<Mat4> = Vec::with_capacity(locals.len());
+        for (index, bone) in self.bones.iter().enumerate() {
+            let above = bone.parent.map_or(Mat4::IDENTITY, |parent| placed[parent]);
+            let forced = orders.iter().rev().find_map(|(place, order)| match order {
+                BoneOrder::Placed(matrix) if *place == index => Some(air.to_local * *matrix),
+                _ => None,
+            });
+            let matrix = forced.unwrap_or_else(|| {
+                let matrix = above * locals[index];
+                return bone.rules.as_ref().map_or(matrix, |rules| sway.swing(index, rules, matrix, air));
+            });
+            if forced.is_some() || bone.rules.is_some() {
+                locals[index] = above.inverse() * matrix;
+            }
+            placed.push(matrix);
+        }
+        return (locals, placed);
+    }
+
+    fn reach(&self, locals: &mut [Mat4], sway: &mut Sway, air: &Air) {
+        for (index, bone) in self.bones.iter().enumerate() {
+            let Some((rules, depth)) = bone.rules.as_ref().and_then(|rules| Some((rules, rules.depth()?))) else {
+                continue;
+            };
+            let mut chain = vec![index];
+            while let Some(parent) = self.bones[chain[chain.len() - 1]].parent.filter(|_| chain.len() <= depth) {
+                chain.push(parent);
+            }
+            chain.reverse();
+            if chain.len() < 2 {
+                continue;
+            }
+            let placed = self.chained(locals);
+            let drawn = |bone: usize| self.bones[bone].drawn;
+            let lengths: Vec<f32> = chain.windows(2).map(|pair| drawn(pair[0]).distance(drawn(pair[1]))).collect();
+            let now: Vec<Mat4> = chain.iter().map(|bone| placed[*bone]).collect();
+            let mut above = self.bones[chain[0]].parent.map_or(Mat4::IDENTITY, |parent| placed[parent]);
+            for (bone, matrix) in chain.iter().zip(sway.reach(index, rules, &now, &lengths, air)) {
+                locals[*bone] = above.inverse() * matrix;
+                above = matrix;
+            }
+        }
+    }
+
+    fn locals(&self, layers: &[AnimationLayer]) -> Vec<Mat4> {
         let active: Vec<(&AnimationLayer, &Clip, f32)> = layers
             .iter()
             .filter(|layer| layer.visible)
             .filter_map(|layer| self.clip(layer).map(|clip| (layer, clip, clip.frame(layer.clock.seconds))))
             .collect();
-        let mut placed: Vec<Mat4> = Vec::with_capacity(self.bones.len());
+        let mut locals: Vec<Mat4> = Vec::with_capacity(self.bones.len());
         for (index, bone) in self.bones.iter().enumerate() {
             let mut pose = bone.rest;
             for (layer, clip, frame) in &active {
@@ -346,9 +435,9 @@ impl Puppet {
                     pose.toward(&wanted, layer.blend.clamp(0.0, 1.0))
                 };
             }
-            placed.push(bone.parent.map_or(Mat4::IDENTITY, |parent| placed[parent]) * pose.matrix());
+            locals.push(pose.matrix());
         }
-        return placed;
+        return locals;
     }
 
     pub fn skin(&self, placed: &[Mat4]) -> Vec<Mat4> {

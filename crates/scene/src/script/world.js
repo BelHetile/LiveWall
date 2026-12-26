@@ -212,8 +212,40 @@ function world(host) {
     stop() { host.set(this.index, "playing", false); }
     isPlaying() { return host.get(this.index, "playing") ?? false; }
     emitParticles() {}
-    getBoneCount() { return 0; }
-    getBoneIndex() { return -1; }
+    getBoneCount() { return host.bones(this.index); }
+    getBoneIndex(name) { return host.findBone(this.index, name ?? -1); }
+    getBoneParentIndex(name) { return host.boneParent(this.index, this.getBoneIndex(name)); }
+    getBoneTransform(name) { return new Mat4(host.bone(this.index, this.getBoneIndex(name), false)); }
+    setBoneTransform(name, matrix) { host.setBone(this.index, this.getBoneIndex(name), false, matrix.m); }
+    getLocalBoneTransform(name) { return new Mat4(host.bone(this.index, this.getBoneIndex(name), true)); }
+    setLocalBoneTransform(name, matrix) { host.setBone(this.index, this.getBoneIndex(name), true, matrix.m); }
+    getLocalBoneOrigin(name) { return this.getLocalBoneTransform(name).translation(); }
+    getLocalBoneAngles(name) { return this.getLocalBoneTransform(name).extractEuler().multiply(RADIANS); }
+
+    setLocalBoneOrigin(name, place) {
+      const matrix = this.getLocalBoneTransform(name);
+      [matrix.m[12], matrix.m[13], matrix.m[14]] = [place.x, place.y, place.z ?? 0];
+      this.setLocalBoneTransform(name, matrix);
+    }
+
+    setLocalBoneAngles(name, angles) {
+      const matrix = this.getLocalBoneTransform(name);
+      const length = side => Math.hypot(matrix.m[side], matrix.m[side + 1], matrix.m[side + 2]);
+      const size = new Vec3(length(0), length(4), length(8));
+      this.setLocalBoneTransform(name, Mat4.compose(matrix.translation(), new Vec3(angles).multiply(DEGREES), size));
+    }
+
+    applyBonePhysicsImpulse(name, along, spin) {
+      const only = this.getBoneIndex(name);
+      const list = name === undefined ? Array.from({ length: this.getBoneCount() }, (_, bone) => bone) : [only];
+      for (const bone of list) host.pushBone(this.index, bone, raw(new Vec3(along ?? 0)), raw(new Vec3(spin ?? 0)));
+    }
+
+    resetBonePhysicsSimulation(name) {
+      const only = this.getBoneIndex(name);
+      const list = name === undefined ? Array.from({ length: this.getBoneCount() }, (_, bone) => bone) : [only];
+      for (const bone of list) host.resetBone(this.index, bone);
+    }
     toJSON() { return { name: this.name, origin: this.origin, angles: this.angles, scale: this.scale }; }
   }
 

@@ -325,7 +325,7 @@ impl Renderer {
             let object = &mut board.document.objects[index];
             match (&mut self.nodes[index], &object.content) {
                 (Some(Node::Layer(layer)), _) => {
-                    layer.sync(&self.library, object);
+                    layer.sync(&self.library, object, world, seconds);
                     object.size = layer.inner;
                     object.effects.iter_mut().for_each(|effect| effect.changed = false);
                 }
