@@ -8,6 +8,7 @@ use crate::shader::{self, Program, Source, annotation};
 use crate::value::{self, Data};
 
 pub const SLOTS: usize = 9;
+const LARGEST_FIT: u32 = 4096;
 const FORMATS: [(&str, i64); 6] = [
     ("FORMAT_RGBA8888", 0),
     ("FORMAT_DXT5", 4),
@@ -141,11 +142,13 @@ impl Effect {
         let mut effect = Self::default();
         for buffer in root.get("fbos").and_then(Value::as_array).into_iter().flatten() {
             let Some(name) = buffer.get("name").and_then(Value::as_str) else { continue };
+            let fit = value::identifier(&buffer["fit"]).and_then(|fit| u32::try_from(fit).ok());
             effect.buffers.push(Buffer {
                 name: name.to_string(),
-                scale: value::number(&buffer["scale"], 1.0).max(0.01),
+                // More detail than the layer has would only cost time and memory.
+                scale: value::number(&buffer["scale"], 1.0).max(1.0),
                 format: buffer.get("format").and_then(Value::as_str).unwrap_or("rgba8888").to_ascii_lowercase(),
-                fit: value::identifier(&buffer["fit"]).and_then(|fit| u32::try_from(fit).ok()).filter(|fit| *fit > 0),
+                fit: fit.filter(|fit| (1..=LARGEST_FIT).contains(fit)),
             });
         }
         for step in root.get("passes").and_then(Value::as_array).into_iter().flatten() {
@@ -272,7 +275,8 @@ mod tests {
                 "e.json",
                 r#"{"passes":[{"material":"m.json","target":"half","bind":[{"name":"previous","index":0}]},
                 {"command":"copy","source":"half","target":"kept"},{"material":"m.json"}],
-                "fbos":[{"name":"half","scale":2,"format":"RGBA8888"},{"name":"kept"}]}"#,
+                "fbos":[{"name":"half","scale":2,"format":"RGBA8888"},{"name":"kept","fit":512},
+                {"name":"huge","scale":0.001,"fit":100000},{"name":"odd","scale":"a lot"}]}"#,
             ),
         ]);
         let effect = Effect::load(&files, "e.json").expect("effect");
@@ -280,7 +284,8 @@ mod tests {
         assert!(matches!(&effect.steps[0], Step::Draw { target: Some(target), binds, .. }
             if target == "half" && binds[..] == [(0, "previous".to_string())]));
         assert!(matches!(&effect.steps[1], Step::Copy { source, target } if source == "half" && target == "kept"));
-        assert_eq!((effect.buffers[0].scale, effect.buffers[1].scale), (2.0, 1.0));
+        let sizes: Vec<(f32, Option<u32>)> = effect.buffers.iter().map(|buffer| (buffer.scale, buffer.fit)).collect();
+        assert_eq!(sizes, [(2.0, None), (1.0, Some(512)), (1.0, None), (1.0, None)]);
         assert!(matches!(Effect::load(&files, "gone.json"), Err(Error::Missing(_))));
     }
 }
