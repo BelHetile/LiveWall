@@ -46,7 +46,8 @@ pub fn read_one(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
     let mut file = File::open(path)?;
     let mut head = Vec::new();
     let entries = loop {
-        let more = file.by_ref().take(HEAD).read_to_end(&mut head)?;
+        // Twice as much every time: a damaged list may go on to the end of a large file.
+        let more = file.by_ref().take(HEAD.max(head.len() as u64)).read_to_end(&mut head)?;
         match entries(&head) {
             Err(Error::Truncated) if more > 0 => {}
             found => break found?,

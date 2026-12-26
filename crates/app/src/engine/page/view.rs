@@ -300,11 +300,6 @@ impl Drop for PageView {
             self.web.configuration().userContentController().removeAllScriptMessageHandlers();
         }
         self.web.removeFromSuperview();
-        // A page asked for a picture lives on until it has given one, and a hidden page may never do. WebKit can end it
-        // at once, but has no public name for that.
-        if std::env::var_os("LW_PROBE_KEEP").is_none() && self.web.respondsToSelector(sel!(_close)) {
-            let () = unsafe { msg_send![&*self.web, _close] };
-        }
     }
 }
 

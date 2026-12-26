@@ -171,6 +171,7 @@ impl Shade<'_> {
     fn build(&self, look: &Look, particles: &[Particle], out: &mut Vec<f32>) {
         match look {
             Look::Sprite | Look::Trail { .. } => {
+                out.reserve(particles.len() * CORNERS.len() * FLOATS);
                 for particle in particles.iter().filter(|particle| particle.alpha > 0.0 && particle.size > 0.0) {
                     self.sprite(particle, out);
                 }
@@ -209,16 +210,18 @@ impl Shade<'_> {
     fn sprite(&self, particle: &Particle, out: &mut Vec<f32>) {
         let color = self.color(particle);
         let cell = self.cell(particle);
-        for (u, v) in CORNERS {
-            out.extend(particle.place.to_array());
-            out.extend([u, v, particle.rotation.z, particle.size]);
-            out.extend(color.to_array());
-            out.extend(particle.velocity.to_array());
-            out.extend([cell, particle.rotation.x, particle.rotation.y]);
+        let mut vertex = [0.0; FLOATS];
+        vertex[..3].copy_from_slice(&particle.place.to_array());
+        vertex[5..7].copy_from_slice(&[particle.rotation.z, particle.size]);
+        vertex[7..11].copy_from_slice(&color.to_array());
+        vertex[11..14].copy_from_slice(&particle.velocity.to_array());
+        vertex[14..].copy_from_slice(&[cell, particle.rotation.x, particle.rotation.y]);
+        for corner in CORNERS {
+            (vertex[3], vertex[4]) = corner;
+            out.extend_from_slice(&vertex);
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Knot {
     place: Vec3,
