@@ -20,7 +20,4 @@ boot() {
   [ -n "$left" ] && holders 14
   stop
 }
-boot now --env LW_PROBE_OPEN=now
-boot turn
-boot turn-kept --env LW_PROBE_KEEP=1
-boot later --env LW_PROBE_OPEN=later
+boot final

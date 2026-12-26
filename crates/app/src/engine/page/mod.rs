@@ -123,16 +123,10 @@ impl PageNode {
 
     // AppKit never lets go of a view made before the app runs, and a page is too large to stay for good.
     fn open(&mut self, mtm: MainThreadMarker) {
-        let how = std::env::var("LW_PROBE_OPEN").unwrap_or_default();
-        if how == "now" || NSApplication::sharedApplication(mtm).isRunning() {
+        if NSApplication::sharedApplication(mtm).isRunning() {
             self.start(mtm);
         } else if !std::mem::replace(&mut self.waiting, true) {
-            let item = self.item;
-            if how == "later" {
-                schedule_timer(1.5, false, move || Event::WallpaperChanged { item });
-            } else {
-                post(Event::WallpaperChanged { item });
-            }
+            post(Event::WallpaperChanged { item: self.item });
         }
     }
 
