@@ -29,6 +29,7 @@ All notable changes to LiveWall are listed here. The format is based on
 ### Fixed
 - LiveWall starts on macOS 15 again.
 - A new wallpaper could show for a moment before its transition began.
+- On macOS 26 the first rows of the pages in Settings were hidden below the toolbar.
 
 ## [2.1.0] - 2026-10-16
 

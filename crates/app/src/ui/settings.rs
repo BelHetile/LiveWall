@@ -709,8 +709,26 @@ fn page(mtm: MainThreadMarker, sections: &[&NSView]) -> Retained<NSView> {
     return Retained::into_super(container);
 }
 
+define_class!(
+    // macOS 26 fades what scrolls away under a toolbar. A page starts below it, and still the fade covered its top.
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    struct PageScroll;
+
+    impl PageScroll {
+        #[unsafe(method(didAddSubview:))]
+        fn did_add_subview(&self, view: &NSView) {
+            let () = unsafe { msg_send![super(self), didAddSubview: view] };
+            if view.class().name().to_string_lossy().contains("ScrollPocket") {
+                view.setHidden(true);
+            }
+        }
+    }
+);
+
 fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
-    let scroll = NSScrollView::new(mtm);
+    let scroll = PageScroll::alloc(mtm).set_ivars(());
+    let scroll: Retained<PageScroll> = unsafe { msg_send![super(scroll), init] };
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -727,7 +745,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
     fill.setPriority(1.0);
     fill.setActive(true);
-    return Retained::into_super(scroll);
+    return Retained::into_super(Retained::into_super(scroll));
 }
 
 fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retained<NSView> {
