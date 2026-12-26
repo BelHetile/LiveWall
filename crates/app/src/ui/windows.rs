@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use objc2::rc::Retained;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::NSObjectProtocol;
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSApplication, NSBackingStoreType, NSImage, NSSplitViewController,
     NSSplitViewItem, NSTitlebarSeparatorStyle, NSViewController, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
@@ -50,7 +51,9 @@ pub fn panes(mtm: MainThreadMarker, wall: &WallView, inspector: &Inspector) -> P
     inspector_controller.setView(&inspector.view);
     let split = NSSplitViewController::new(mtm);
     let wall_item = NSSplitViewItem::splitViewItemWithViewController(&wall_controller);
-    wall_item.setAutomaticallyAdjustsSafeAreaInsets(false);
+    if wall_item.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
+        wall_item.setAutomaticallyAdjustsSafeAreaInsets(false);
+    }
     let inspector_item = NSSplitViewItem::inspectorWithViewController(&inspector_controller);
     inspector_item.setMinimumThickness(Inspector::width());
     inspector_item.setMaximumThickness(Inspector::width());
