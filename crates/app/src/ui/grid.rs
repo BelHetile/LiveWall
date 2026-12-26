@@ -1,18 +1,17 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::runtime::ProtocolObject;
-use objc2::runtime::{AnyObject, Bool};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::NSIndexPathNSCollectionViewAdditions;
 use objc2_app_kit::{
-    NSAnimationContext, NSBeep, NSBezierPath, NSCompositingOperation, NSControlSize,
-    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSEventModifierFlags,
-    NSFontTextStyleHeadline, NSImage, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSAnimationContext, NSBeep, NSControlSize, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSEventModifierFlags, NSFontTextStyleHeadline, NSImage,
+    NSProgressIndicator, NSProgressIndicatorStyle,
 };
 use objc2_app_kit::{
     NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
@@ -28,8 +27,8 @@ use objc2_app_kit::{
 use objc2_app_kit::{
     NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSMenu, NSPasteboardWriting,
 };
+use objc2_core_foundation::CGRect;
 use objc2_core_foundation::{CGFloat, CGSize};
-use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{
     NSArray, NSCopying, NSDictionary, NSEdgeInsets, NSIndexPath, NSIndexSet, NSMutableIndexSet,
     NSNotification, NSObject, NSObjectProtocol, NSRange, NSSet,
@@ -42,9 +41,13 @@ use crate::app::Parts;
 use crate::i18n::{self, tr};
 use crate::model::{ItemId, ItemKind};
 use crate::platform::schedule_block;
+use crate::ui::controls::{
+    self, KEY_COMMA, KEY_DELETE, KEY_DIGITS, KEY_ENTER, KEY_ESCAPE, KEY_FORWARD_DELETE, KEY_GRAVE,
+    KEY_PERIOD, KEY_RETURN, KEY_SPACE,
+};
 use crate::ui::state::{Filter, Layout, Scope, duration, markers};
 use crate::ui::view::{Item, Library};
-use crate::ui::{context, folders, frame, inspector, motion, ns, toggle_play, update};
+use crate::ui::{context, frame, inspector, layout, motion, ns, toggle_play, update};
 
 const TILE: &str = "tile";
 const LARGE: CGFloat = 240.0;
@@ -67,16 +70,6 @@ const BAR_WIDTH: CGFloat = 80.0;
 const BAR: usize = 4;
 const MOVES: usize = 300;
 const EMPTY_GAP: CGFloat = 4.0;
-const KEY_RETURN: u16 = 36;
-const KEY_ENTER: u16 = 76;
-const KEY_SPACE: u16 = 49;
-const KEY_COMMA: u16 = 43;
-const KEY_PERIOD: u16 = 47;
-const KEY_GRAVE: u16 = 50;
-const KEY_DELETE: u16 = 51;
-const KEY_FORWARD_DELETE: u16 = 117;
-const KEY_ESCAPE: u16 = 53;
-const KEY_DIGITS: [u16; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25];
 const COLUMNS: [(&str, &str, CGFloat); 5] = [
     ("kind", i18n::key("Kind"), 100.0),
     ("length", i18n::key("Duration"), 100.0),
@@ -191,35 +184,11 @@ fn with_thumbnail(
     let component = NSDraggingImageComponent::draggingImageComponentWithKey(unsafe {
         NSDraggingImageComponentIconKey
     });
-    unsafe { component.setContents(Some(&filled(image, frame.size, radius))) };
+    unsafe { component.setContents(Some(&controls::filled(image, frame.size, radius))) };
     component.setFrame(frame);
     let mut all: Vec<Retained<NSDraggingImageComponent>> = vec![component];
     all.extend(base.iter());
     return NSArray::from_retained_slice(&all);
-}
-
-pub fn filled(image: Retained<NSImage>, size: CGSize, radius: CGFloat) -> Retained<NSImage> {
-    let draw = RcBlock::new(move |bounds: CGRect| -> Bool {
-        let source = image.size();
-        let scale = (bounds.size.width / source.width).max(bounds.size.height / source.height);
-        let crop = CGSize::new(bounds.size.width / scale, bounds.size.height / scale);
-        let from = CGRect::new(
-            CGPoint::new(
-                (source.width - crop.width) / 2.0,
-                (source.height - crop.height) / 2.0,
-            ),
-            crop,
-        );
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).addClip();
-        image.drawInRect_fromRect_operation_fraction(
-            bounds,
-            from,
-            NSCompositingOperation::SourceOver,
-            1.0,
-        );
-        return Bool::YES;
-    });
-    return NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
 }
 
 define_class!(
@@ -248,11 +217,10 @@ define_class!(
 );
 
 fn label(mtm: MainThreadMarker, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
-    let label = NSTextField::labelWithString(&ns(""), mtm);
+    let label = controls::label(mtm, "");
     label.setFont(Some(font));
     label.setTextColor(Some(color));
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-    label.setAllowsExpansionToolTips(true);
     label.setContentCompressionResistancePriority_forOrientation(
         1.0,
         NSLayoutConstraintOrientation::Horizontal,
@@ -281,7 +249,7 @@ fn meta_font() -> Retained<NSFont> {
 }
 
 fn mark_view(mtm: MainThreadMarker, mark: &Mark) -> Option<Retained<NSView>> {
-    let image = folders::symbol(mark.icon)?;
+    let image = controls::symbol(mark.icon)?;
     let tint = if mark.active {
         NSColor::controlAccentColor()
     } else {
@@ -338,22 +306,12 @@ impl Tile {
         for view in [&*thumb as &NSView, &title, &meta, &marks, &bar] {
             root.addSubview(view);
         }
+        layout::pin_horizontal(&thumb, &root, 0.0);
         thumb
             .topAnchor()
             .constraintEqualToAnchor(&root.topAnchor())
             .setActive(true);
-        thumb
-            .leadingAnchor()
-            .constraintEqualToAnchor(&root.leadingAnchor())
-            .setActive(true);
-        thumb
-            .trailingAnchor()
-            .constraintEqualToAnchor(&root.trailingAnchor())
-            .setActive(true);
-        thumb
-            .heightAnchor()
-            .constraintEqualToAnchor_multiplier(&thumb.widthAnchor(), ASPECT)
-            .setActive(true);
+        layout::aspect_ratio(&thumb, ASPECT);
         title
             .topAnchor()
             .constraintEqualToAnchor_constant(&thumb.bottomAnchor(), TEXT_GAP)
@@ -383,12 +341,7 @@ impl Tile {
             .centerYAnchor()
             .constraintEqualToAnchor(&meta.centerYAnchor())
             .setActive(true);
-        bar.leadingAnchor()
-            .constraintEqualToAnchor_constant(&thumb.leadingAnchor(), BAR_INSET)
-            .setActive(true);
-        bar.trailingAnchor()
-            .constraintEqualToAnchor_constant(&thumb.trailingAnchor(), -BAR_INSET)
-            .setActive(true);
+        layout::pin_horizontal(&bar, &thumb, BAR_INSET);
         bar.bottomAnchor()
             .constraintEqualToAnchor_constant(&thumb.bottomAnchor(), -BAR_INSET)
             .setActive(true);
@@ -907,18 +860,7 @@ impl Grid {
         for pane in [&scroll, &list] {
             pane.setTranslatesAutoresizingMaskIntoConstraints(false);
             root.addSubview(pane);
-            pane.leadingAnchor()
-                .constraintEqualToAnchor(&root.leadingAnchor())
-                .setActive(true);
-            pane.trailingAnchor()
-                .constraintEqualToAnchor(&root.trailingAnchor())
-                .setActive(true);
-            pane.topAnchor()
-                .constraintEqualToAnchor(&root.topAnchor())
-                .setActive(true);
-            pane.bottomAnchor()
-                .constraintEqualToAnchor(&root.bottomAnchor())
-                .setActive(true);
+            layout::pin(pane, &root, 0.0);
         }
         let headline = unsafe {
             NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new())
@@ -942,14 +884,7 @@ impl Grid {
         empty.setHidden(true);
         empty.setTranslatesAutoresizingMaskIntoConstraints(false);
         root.addSubview(&empty);
-        empty
-            .centerXAnchor()
-            .constraintEqualToAnchor(&root.centerXAnchor())
-            .setActive(true);
-        empty
-            .centerYAnchor()
-            .constraintEqualToAnchor(&root.centerYAnchor())
-            .setActive(true);
+        layout::center(&empty, &root);
         let object: &AnyObject = &source;
         unsafe {
             table.setTarget(Some(object));
@@ -1565,9 +1500,7 @@ fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<N
         bar.centerYAnchor()
             .constraintEqualToAnchor(&view.centerYAnchor())
             .setActive(true);
-        bar.widthAnchor()
-            .constraintEqualToConstant(BAR_WIDTH)
-            .setActive(true);
+        layout::fixed_width(&bar, BAR_WIDTH);
         return bar;
     });
     thumb
@@ -1578,10 +1511,7 @@ fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<N
         .centerYAnchor()
         .constraintEqualToAnchor(&view.centerYAnchor())
         .setActive(true);
-    thumb
-        .widthAnchor()
-        .constraintEqualToConstant(ROW_THUMB.width)
-        .setActive(true);
+    layout::fixed_width(&thumb, ROW_THUMB.width);
     thumb
         .heightAnchor()
         .constraintEqualToConstant(ROW_THUMB.height)

@@ -7,8 +7,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBezelStyle, NSButton, NSButtonType, NSColor, NSColorPanel, NSColorPanelMode, NSColorWell,
-    NSColorWellStyle, NSLayoutAttribute, NSLayoutConstraintOrientation, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSStackView,
+    NSColorWellStyle, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSModalResponseOK,
+    NSOpenPanel, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSStackView,
     NSStackViewDistribution, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
     NSViewController,
 };
@@ -25,7 +25,7 @@ use crate::i18n::tr;
 use crate::model::{Icon, SYMBOL_PREFIX};
 use crate::style::{Rgba, Tag};
 use crate::ui::view::icon_file;
-use crate::ui::{UI, dialogs, folders, notice, ns, submit};
+use crate::ui::{UI, controls, dialogs, folders, layout, notice, ns, submit};
 
 const COLUMNS: usize = 8;
 const PADDING: f64 = 16.0;
@@ -171,25 +171,6 @@ thread_local! {
     static PICKER: RefCell<Option<Retained<FolderPicker>>> = const { RefCell::new(None) };
 }
 
-fn stack(
-    mtm: MainThreadMarker,
-    views: &[Retained<NSView>],
-    vertical: bool,
-) -> Retained<NSStackView> {
-    let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(views), mtm);
-    stack.setOrientation(if vertical {
-        NSUserInterfaceLayoutOrientation::Vertical
-    } else {
-        NSUserInterfaceLayoutOrientation::Horizontal
-    });
-    stack.setAlignment(if vertical {
-        NSLayoutAttribute::Leading
-    } else {
-        NSLayoutAttribute::CenterY
-    });
-    return stack;
-}
-
 fn equal(mtm: MainThreadMarker, cells: &[Retained<NSView>]) -> Vec<Retained<NSStackView>> {
     return cells
         .chunks(COLUMNS)
@@ -198,7 +179,8 @@ fn equal(mtm: MainThreadMarker, cells: &[Retained<NSView>]) -> Vec<Retained<NSSt
             while views.len() < COLUMNS {
                 views.push(NSView::new(mtm));
             }
-            let row = stack(mtm, &views, false);
+            let refs: Vec<&NSView> = views.iter().map(|view| &**view).collect();
+            let row = controls::stack(mtm, &refs, NSUserInterfaceLayoutOrientation::Horizontal);
             row.setDistribution(NSStackViewDistribution::FillEqually);
             return row;
         })
@@ -231,10 +213,6 @@ fn choice(
     return button;
 }
 
-fn up(button: Retained<NSButton>) -> Retained<NSView> {
-    return Retained::into_super(Retained::into_super(button));
-}
-
 fn rgba_of(value: &str) -> Option<Rgba> {
     return Tag::parse(value)
         .map(Tag::reference)
@@ -258,7 +236,7 @@ impl FolderPicker {
         let icon = ivars.icon.borrow().clone();
         for (value, button) in ivars.choices.borrow().iter() {
             let on = icon.as_deref() == Some(value.as_str());
-            button.setState(isize::from(on));
+            button.setState(controls::state(on));
             button.setBordered(on);
         }
         let color = ivars.color.borrow().clone();
@@ -269,7 +247,7 @@ impl FolderPicker {
             } else {
                 "circle.fill"
             };
-            button.setImage(folders::symbol(name).as_deref());
+            button.setImage(controls::symbol(name).as_deref());
         }
         let rgba = color.as_deref().and_then(rgba_of);
         ivars
@@ -391,7 +369,7 @@ impl FolderPicker {
         let mtm = self.mtm();
         let target: &AnyObject = self;
         let customs = app::with(|app| app.custom_icons()).unwrap_or_default();
-        let side = folders::symbol("folder.fill").map(|image| image.size());
+        let side = controls::symbol("folder.fill").map(|image| image.size());
         let mut choices = ivars.choices.borrow_mut();
         choices.retain(|(value, _)| value.starts_with(SYMBOL_PREFIX));
         for view in &ivars.images.arrangedSubviews() {
@@ -419,8 +397,7 @@ impl FolderPicker {
             button.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyDown);
             unsafe { button.setTarget(Some(target)) };
             let menu = NSMenu::new(mtm);
-            let remove = NSMenuItem::new(mtm);
-            remove.setTitle(&ns(&tr("Remove Image")));
+            let remove = controls::menu_item(mtm, &tr("Remove Image"), None, None);
             remove.setTag(isize::try_from(index).unwrap_or(0));
             unsafe {
                 remove.setTarget(Some(target));
@@ -429,7 +406,7 @@ impl FolderPicker {
             }
             menu.addItem(&remove);
             choices.push((value, button.clone()));
-            cells.push(up(button));
+            cells.push(controls::view(&button));
         }
         drop(choices);
         fill_rows(&ivars.images, &equal(mtm, &cells));
@@ -489,21 +466,21 @@ pub fn show(mtm: MainThreadMarker, index: usize, anchor: &NSView, rect: CGRect) 
     let mut choices: Vec<(String, Retained<NSButton>)> = Vec::new();
     let mut cells: Vec<Retained<NSView>> = Vec::new();
     for name in SYMBOLS {
-        let Some(image) = folders::symbol(name) else {
+        let Some(image) = controls::symbol(name) else {
             continue;
         };
         let title = name.trim_end_matches(".fill").replace('.', " ");
         let button = choice(mtm, &image, &title, choices.len());
         choices.push((format!("{SYMBOL_PREFIX}{name}"), button.clone()));
-        cells.push(up(button));
+        cells.push(controls::view(&button));
     }
-    let symbols = stack(mtm, &[], true);
+    let symbols = controls::stack(mtm, &[], NSUserInterfaceLayoutOrientation::Vertical);
     fill_rows(&symbols, &equal(mtm, &cells));
 
     let mut tags: Vec<(Tag, Retained<NSButton>)> = Vec::new();
     let mut swatches: Vec<Retained<NSView>> = Vec::new();
     for tag in Tag::ALL {
-        let image = folders::symbol("circle.fill").unwrap_or_default();
+        let image = controls::symbol("circle.fill").unwrap_or_default();
         let button = unsafe {
             NSButton::buttonWithImage_target_action(&image, None, Some(sel!(pickTag:)), mtm)
         };
@@ -512,9 +489,14 @@ pub fn show(mtm: MainThreadMarker, index: usize, anchor: &NSView, rect: CGRect) 
         button.setToolTip(Some(&ns(&tr(tag.title()))));
         button.setContentTintColor(folders::color(tag.id()).as_deref());
         tags.push((tag, button.clone()));
-        swatches.push(up(button));
+        swatches.push(controls::view(&button));
     }
-    let tag_row = stack(mtm, &swatches, false);
+    let swatch_refs: Vec<&NSView> = swatches.iter().map(|view| &**view).collect();
+    let tag_row = controls::stack(
+        mtm,
+        &swatch_refs,
+        NSUserInterfaceLayoutOrientation::Horizontal,
+    );
     tag_row.setDistribution(NSStackViewDistribution::FillEqually);
 
     let well: Retained<OpaqueWell> =
@@ -526,18 +508,13 @@ pub fn show(mtm: MainThreadMarker, index: usize, anchor: &NSView, rect: CGRect) 
     let reset = unsafe {
         NSButton::buttonWithTitle_target_action(&ns(&tr("Reset")), None, Some(sel!(reset:)), mtm)
     };
-    let colors = stack(
+    let colors = controls::stack(
         mtm,
-        &[
-            Retained::into_super(Retained::into_super(Retained::into_super(well.clone()))),
-            Retained::into_super(Retained::into_super(hex.clone())),
-            up(reset.clone()),
-        ],
-        false,
+        &[&well, &hex, &reset],
+        NSUserInterfaceLayoutOrientation::Horizontal,
     );
     colors.setDistribution(NSStackViewDistribution::Fill);
-
-    let images = stack(mtm, &[], true);
+    let images = controls::stack(mtm, &[], NSUserInterfaceLayoutOrientation::Vertical);
     let add = unsafe {
         NSButton::buttonWithTitle_target_action(
             &ns(&tr("Choose Image…")),
@@ -547,14 +524,11 @@ pub fn show(mtm: MainThreadMarker, index: usize, anchor: &NSView, rect: CGRect) 
         )
     };
 
-    let arranged: [Retained<NSView>; 5] = [
-        Retained::into_super(tag_row.clone()),
-        Retained::into_super(colors.clone()),
-        Retained::into_super(symbols.clone()),
-        Retained::into_super(images.clone()),
-        up(add.clone()),
-    ];
-    let body = stack(mtm, &arranged, true);
+    let body = controls::stack(
+        mtm,
+        &[&tag_row, &colors, &symbols, &images, &add],
+        NSUserInterfaceLayoutOrientation::Vertical,
+    );
     body.widthAnchor()
         .constraintGreaterThanOrEqualToConstant(PANEL_WIDTH)
         .setActive(true);
@@ -566,14 +540,7 @@ pub fn show(mtm: MainThreadMarker, index: usize, anchor: &NSView, rect: CGRect) 
     });
     let sections: [&NSView; 4] = [&tag_row, &colors, &symbols, &images];
     for section in sections {
-        section
-            .leadingAnchor()
-            .constraintEqualToAnchor_constant(&body.leadingAnchor(), PADDING)
-            .setActive(true);
-        section
-            .trailingAnchor()
-            .constraintEqualToAnchor_constant(&body.trailingAnchor(), -PADDING)
-            .setActive(true);
+        layout::pin_horizontal(section, &body, PADDING);
     }
 
     let controller = NSViewController::new(mtm);

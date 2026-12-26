@@ -3,12 +3,8 @@ use objc2_app_kit::{NSColor, NSColorSpace, NSImage};
 
 use crate::model::Icon;
 use crate::style::{Rgba, Tag};
-use crate::ui::ns;
+use crate::ui::controls::symbol;
 use crate::ui::view::{Library, icon_file};
-
-pub fn symbol(name: &str) -> Option<Retained<NSImage>> {
-    return NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None);
-}
 
 pub fn color(value: &str) -> Option<Retained<NSColor>> {
     if let Some(tag) = Tag::parse(value) {

@@ -12,7 +12,9 @@ use crate::app::{self, Parts};
 use crate::i18n::{key, tr};
 use crate::model::ItemKind;
 use crate::ui::state::{Layout, privacy_title, wallpaper_title};
-use crate::ui::{UI, Ui, context, dialogs, inspector, later, ns, settings, submit, update};
+use crate::ui::{
+    UI, Ui, context, controls, dialogs, inspector, later, ns, settings, submit, update,
+};
 
 const PRIVACY_KEY: &str = "x";
 
@@ -23,12 +25,7 @@ fn item(
     target: Option<&AnyObject>,
     key: Option<(&str, NSEventModifierFlags)>,
 ) -> Retained<NSMenuItem> {
-    let item = NSMenuItem::new(mtm);
-    item.setTitle(&ns(title));
-    unsafe {
-        item.setTarget(target);
-        item.setAction(action);
-    }
+    let item = controls::menu_item(mtm, title, action, target);
     if let Some((key, modifiers)) = key {
         item.setKeyEquivalent(&ns(key));
         item.setKeyEquivalentModifierMask(modifiers);
@@ -50,15 +47,10 @@ fn submenu(
     for item in items {
         menu.addItem(item);
     }
-    let holder = NSMenuItem::new(mtm);
+    let holder = controls::menu_item(mtm, title, None, None);
     holder.setSubmenu(Some(&menu));
     bar.addItem(&holder);
     return menu;
-}
-
-fn tagged(item: Retained<NSMenuItem>, tag: isize) -> Retained<NSMenuItem> {
-    item.setTag(tag);
-    return item;
 }
 
 fn command_item(
@@ -74,16 +66,15 @@ fn command_item(
         .and_then(|index| isize::try_from(index).ok())
         .unwrap_or(0);
     let title = tr(crate::hotkey::title(action));
-    return tagged(
-        item(
-            mtm,
-            &title,
-            Some(sel!(run:)),
-            Some(target),
-            Some((key, modifiers)),
-        ),
-        tag,
+    let item = item(
+        mtm,
+        &title,
+        Some(sel!(run:)),
+        Some(target),
+        Some((key, modifiers)),
     );
+    item.setTag(tag);
+    return item;
 }
 
 fn with_ui<R>(read: impl FnOnce(&Ui) -> R) -> Option<R> {
@@ -122,11 +113,11 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
         return selected.is_some() && !editing(mtm);
     }
     if action == sel!(setLayout:) {
-        menu_item.setState(isize::from(ui.filter.layout.index() == menu_item.tag()));
+        menu_item.setState(controls::state(ui.filter.layout.index() == menu_item.tag()));
         return true;
     }
     if action == sel!(toggleLink:) {
-        menu_item.setState(isize::from(ui.library.linked));
+        menu_item.setState(controls::state(ui.library.linked));
         return true;
     }
     if action == sel!(setWallpaper:) {
@@ -511,41 +502,38 @@ impl Menus {
                 ),
             ],
         );
+        let large = item(
+            mtm,
+            &tr("as Large Grid"),
+            Some(sel!(setLayout:)),
+            Some(object),
+            Some(("1", command)),
+        );
+        large.setTag(0);
+        let small = item(
+            mtm,
+            &tr("as Small Grid"),
+            Some(sel!(setLayout:)),
+            Some(object),
+            Some(("2", command)),
+        );
+        small.setTag(1);
+        let list = item(
+            mtm,
+            &tr("as List"),
+            Some(sel!(setLayout:)),
+            Some(object),
+            Some(("3", command)),
+        );
+        list.setTag(2);
         submenu(
             mtm,
             &bar,
             &tr("View"),
             &[
-                tagged(
-                    item(
-                        mtm,
-                        &tr("as Large Grid"),
-                        Some(sel!(setLayout:)),
-                        Some(object),
-                        Some(("1", command)),
-                    ),
-                    0,
-                ),
-                tagged(
-                    item(
-                        mtm,
-                        &tr("as Small Grid"),
-                        Some(sel!(setLayout:)),
-                        Some(object),
-                        Some(("2", command)),
-                    ),
-                    1,
-                ),
-                tagged(
-                    item(
-                        mtm,
-                        &tr("as List"),
-                        Some(sel!(setLayout:)),
-                        Some(object),
-                        Some(("3", command)),
-                    ),
-                    2,
-                ),
+                large,
+                small,
+                list,
                 separator(mtm),
                 item(
                     mtm,

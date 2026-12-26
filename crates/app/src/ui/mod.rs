@@ -1,8 +1,10 @@
 mod context;
+mod controls;
 mod dialogs;
 mod folders;
 mod grid;
 mod inspector;
+mod layout;
 mod menus;
 mod motion;
 mod picker;

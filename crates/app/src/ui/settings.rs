@@ -4,16 +4,15 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
-    msg_send, sel,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSBezelStyle, NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSFont, NSForegroundColorAttributeName, NSGridCell,
-    NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSLineBreakMode, NSPopUpButton,
-    NSResponder, NSSlider, NSStackView, NSTabViewController, NSTabViewControllerTabStyle,
-    NSTabViewItem, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
-    NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSBezelStyle, NSButton, NSColor, NSControl, NSEvent, NSEventModifierFlags, NSFont,
+    NSForegroundColorAttributeName, NSGridCell, NSGridCellPlacement, NSGridRowAlignment,
+    NSGridView, NSLineBreakMode, NSPopUpButton, NSResponder, NSSlider, NSStackView,
+    NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowStyleMask,
+    NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGRect, CGSize};
 use objc2_foundation::{
@@ -27,18 +26,15 @@ use crate::app;
 use crate::hotkey;
 use crate::i18n::{self, Arg, tr, trf};
 use crate::model::{AppearanceMode, ItemId};
+use crate::ui::controls::{self, control, view};
 use crate::ui::inspector::{dragging, value_field};
-use crate::ui::{changed, dialogs, ns, submit, windows};
+use crate::ui::{changed, dialogs, layout, ns, submit, windows};
 
 const INSET: CGFloat = 20.0;
 const SECTION_GAP: CGFloat = 14.0;
 const NOTE_WIDTH: CGFloat = 300.0;
 const CHECKBOX_INDENT: CGFloat = 20.0;
 const SLIDER_WIDTH: CGFloat = 160.0;
-const ESCAPE: u16 = 53;
-const DELETE: u16 = 51;
-const FORWARD_DELETE: u16 = 117;
-
 const LOGIN: isize = 1;
 const OPEN_LIBRARY: isize = 2;
 const PAUSE: isize = 3;
@@ -111,7 +107,7 @@ define_class!(
     impl SettingsTarget {
         #[unsafe(method(toggle:))]
         fn toggle(&self, sender: &NSButton) {
-            flag(sender.tag(), sender.state() == NSControlStateValueOn);
+            flag(sender.tag(), controls::is_on(sender));
         }
 
         #[unsafe(method(choose:))]
@@ -280,8 +276,8 @@ impl Recorder {
         let scope = self.ivars().scope.get();
         let code = event.keyCode();
         match code {
-            ESCAPE => return self.finish(),
-            DELETE | FORWARD_DELETE => {
+            controls::KEY_ESCAPE => return self.finish(),
+            controls::KEY_DELETE | controls::KEY_FORWARD_DELETE => {
                 let _ = rebind(bind, scope, None);
                 return self.finish();
             }
@@ -539,11 +535,7 @@ impl Panel {
                 HIDE_DESKTOP => on(&["privacy", "hide_desktop"]),
                 _ => continue,
             };
-            check.setState(if state {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
+            check.setState(controls::state(state));
         }
         let mode = get(&["appearance", "mode"])
             .and_then(Value::as_str)
@@ -668,16 +660,6 @@ struct Builder {
     recorders: Vec<Retained<Recorder>>,
 }
 
-fn control<T: AsRef<NSControl>>(view: &Retained<T>) -> Retained<NSControl> {
-    let control: &NSControl = (**view).as_ref();
-    return control.retain();
-}
-
-fn view<T: AsRef<NSView>>(view: &Retained<T>) -> Retained<NSView> {
-    let view: &NSView = (**view).as_ref();
-    return view.retain();
-}
-
 impl Builder {
     fn check(&mut self, title: &str, tag: isize) -> Retained<NSButton> {
         let button = unsafe {
@@ -728,10 +710,7 @@ impl Builder {
             )
         };
         slider.setTag(tag);
-        slider
-            .widthAnchor()
-            .constraintEqualToConstant(SLIDER_WIDTH)
-            .setActive(true);
+        layout::fixed_width(&slider, SLIDER_WIDTH);
         let field = value_field(self.mtm, "", suffix, 0);
         field.setTag(tag);
         unsafe {
@@ -824,31 +803,13 @@ impl Form {
         self.grid
             .setTranslatesAutoresizingMaskIntoConstraints(false);
         root.addSubview(&self.grid);
-        self.grid
-            .topAnchor()
-            .constraintEqualToAnchor_constant(&root.topAnchor(), INSET)
-            .setActive(true);
-        self.grid
-            .bottomAnchor()
-            .constraintEqualToAnchor_constant(&root.bottomAnchor(), -INSET)
-            .setActive(true);
-        self.grid
-            .leadingAnchor()
-            .constraintEqualToAnchor_constant(&root.leadingAnchor(), INSET)
-            .setActive(true);
-        self.grid
-            .trailingAnchor()
-            .constraintEqualToAnchor_constant(&root.trailingAnchor(), -INSET)
-            .setActive(true);
+        layout::pin(&self.grid, &root, INSET);
         let controller = NSViewController::new(mtm);
         controller.setView(&root);
         controller.setTitle(Some(&ns(title)));
         let item = NSTabViewItem::tabViewItemWithViewController(&controller);
         item.setLabel(&ns(title));
-        item.setImage(
-            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None)
-                .as_deref(),
-        );
+        item.setImage(controls::symbol(symbol).as_deref());
         return item;
     }
 }
@@ -925,7 +886,7 @@ fn general(build: &mut Builder, location: &str) -> Retained<NSTabViewItem> {
             mtm,
         )
     };
-    copy.setState(NSControlStateValueOn);
+    copy.setState(controls::state(true));
     copy.setEnabled(false);
     form.line(&tr("Library"), &copy);
     form.row(&build.check(&tr("Optimize on Import"), OPTIMIZE));

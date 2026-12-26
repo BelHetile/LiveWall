@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSDraggingInfo, NSMenu, NSMenuItem,
@@ -15,7 +15,7 @@ use crate::i18n::{Arg, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Scope, TAG_ALL, desktop_name};
 use crate::ui::view::Item;
-use crate::ui::{UI, Ui, dialogs, ns, submit, update};
+use crate::ui::{UI, Ui, controls, dialogs, ns, submit, update};
 
 const ITEM_TYPE: &str = "app.livewall.item";
 
@@ -98,33 +98,6 @@ pub fn reset() {
     selected(|_, id| submit(move |app| Some(app.reset_item(id))));
 }
 
-fn entry(
-    mtm: MainThreadMarker,
-    title: &str,
-    action: Sel,
-    tag: isize,
-    target: &AnyObject,
-) -> Retained<NSMenuItem> {
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &ns(title),
-            Some(action),
-            &ns(""),
-        )
-    };
-    item.setTag(tag);
-    unsafe { item.setTarget(Some(target)) };
-    return item;
-}
-
-fn submenu(mtm: MainThreadMarker, title: &str, menu: &NSMenu) -> Retained<NSMenuItem> {
-    let item = NSMenuItem::new(mtm);
-    item.setTitle(&ns(title));
-    item.setSubmenu(Some(menu));
-    return item;
-}
-
 pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
     return UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
@@ -134,49 +107,48 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let destinations = NSMenu::new(mtm);
-        destinations.addItem(&entry(
-            mtm,
-            &tr("All Desktops"),
-            sel!(applyTo:),
-            TAG_ALL,
-            target,
-        ));
+        let all = controls::menu_item(mtm, &tr("All Desktops"), Some(sel!(applyTo:)), Some(target));
+        all.setTag(TAG_ALL);
+        destinations.addItem(&all);
         if ui.library.desktops > 0 {
             destinations.addItem(&NSMenuItem::separatorItem(mtm));
         }
         for space in 0..ui.library.desktops {
             let tag = isize::try_from(space).unwrap_or(TAG_ALL);
-            destinations.addItem(&entry(
+            let entry = controls::menu_item(
                 mtm,
                 &desktop_name(space),
-                sel!(applyTo:),
-                tag,
-                target,
-            ));
+                Some(sel!(applyTo:)),
+                Some(target),
+            );
+            entry.setTag(tag);
+            destinations.addItem(&entry);
         }
         menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(&tr("Set as")), mtm));
-        let both = entry(
+        let both = controls::menu_item(
             mtm,
             &tr("Wallpaper and Lock Screen"),
-            sel!(applyBoth:),
-            ui.filter.scope.tag(),
-            target,
+            Some(sel!(applyBoth:)),
+            Some(target),
         );
+        both.setTag(ui.filter.scope.tag());
         both.setEnabled(item.playable);
         menu.addItem(&both);
-        let wallpaper = submenu(mtm, &tr("Wallpaper Only"), &destinations);
+        let wallpaper = controls::menu_item(mtm, &tr("Wallpaper Only"), None, None);
+        wallpaper.setSubmenu(Some(&destinations));
         wallpaper.setEnabled(item.playable);
         menu.addItem(&wallpaper);
-        menu.addItem(&entry(
+        let lock = controls::menu_item(
             mtm,
             &tr("Lock Screen Only"),
-            sel!(setLock:),
-            0,
-            target,
-        ));
+            Some(sel!(setLock:)),
+            Some(target),
+        );
+        menu.addItem(&lock);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         if item.optimizable {
-            let optimize = entry(mtm, &tr("Optimize…"), sel!(optimize:), 0, target);
+            let optimize =
+                controls::menu_item(mtm, &tr("Optimize…"), Some(sel!(optimize:)), Some(target));
             optimize.setEnabled(item.progress.is_none());
             menu.addItem(&optimize);
         }
@@ -184,15 +156,17 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         let folders = NSMenu::new(mtm);
         folders.setAutoenablesItems(false);
         fill_folders(mtm, &folders, ui, item, target);
-        menu.addItem(&submenu(mtm, &tr("Move to"), &folders));
+        let move_to = controls::menu_item(mtm, &tr("Move to"), None, None);
+        move_to.setSubmenu(Some(&folders));
+        menu.addItem(&move_to);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&entry(
+        let remove = controls::menu_item(
             mtm,
             &tr("Remove from Library…"),
-            sel!(delete:),
-            0,
-            target,
-        ));
+            Some(sel!(delete:)),
+            Some(target),
+        );
+        menu.addItem(&remove);
         return Some(menu);
     });
 }
@@ -204,21 +178,17 @@ pub fn fill_folders(
     item: &Item,
     target: &AnyObject,
 ) {
-    let unfiled = entry(mtm, &tr("Unfiled"), sel!(moveTo:), TAG_ALL, target);
-    unfiled.setState(isize::from(item.folder.is_none()));
+    let unfiled = controls::menu_item(mtm, &tr("Unfiled"), Some(sel!(moveTo:)), Some(target));
+    unfiled.setTag(TAG_ALL);
+    unfiled.setState(controls::state(item.folder.is_none()));
     menu.addItem(&unfiled);
     if !ui.library.folders.is_empty() {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
     for (position, name) in ui.library.folders.iter().enumerate() {
-        let folder = entry(
-            mtm,
-            name,
-            sel!(moveTo:),
-            isize::try_from(position).unwrap_or(TAG_ALL),
-            target,
-        );
-        folder.setState(isize::from(item.folder == Some(position)));
+        let folder = controls::menu_item(mtm, name, Some(sel!(moveTo:)), Some(target));
+        folder.setTag(isize::try_from(position).unwrap_or(TAG_ALL));
+        folder.setState(controls::state(item.folder == Some(position)));
         folder.setEnabled(!ui.library.sealed(position));
         menu.addItem(&folder);
     }

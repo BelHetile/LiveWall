@@ -28,7 +28,7 @@ use crate::i18n::{self, Arg, key, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
-use crate::ui::{dialogs, grid, motion, ns};
+use crate::ui::{controls, dialogs, motion, ns};
 
 pub struct DelegateIvars {
     items: Vec<(Retained<NSString>, Retained<NSToolbarItem>)>,
@@ -188,7 +188,7 @@ impl Toolbar {
         let sort =
             NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), &ns("sort"));
         sort.setShowsIndicator(false);
-        sort.setImage(symbol("arrow.up.arrow.down").as_deref());
+        sort.setImage(controls::symbol("arrow.up.arrow.down").as_deref());
         sort.setLabel(&ns(&tr("Sort & Filter")));
         sort.setPaletteLabel(&ns(&tr("Sort & Filter")));
         sort.setToolTip(Some(&ns(&tr("Sort & Filter"))));
@@ -210,7 +210,7 @@ impl Toolbar {
         let add =
             NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), &ns("add"));
         add.setShowsIndicator(false);
-        add.setImage(symbol("plus").as_deref());
+        add.setImage(controls::symbol("plus").as_deref());
         add.setLabel(&ns(&tr("Add")));
         add.setPaletteLabel(&ns(&tr("Add")));
         add.setToolTip(Some(&ns(&tr(
@@ -221,7 +221,7 @@ impl Toolbar {
             (tr("Download from URL…"), sel!(downloadURL:)),
         ]
         .map(|(title, action)| {
-            let item = menu_item(mtm, &title);
+            let item = controls::menu_item(mtm, &title, None, None);
             unsafe { item.setAction(Some(action)) };
             return item;
         });
@@ -338,7 +338,7 @@ impl Toolbar {
         let mtm = self.scope.mtm();
         let menu = NSMenu::new(mtm);
         let entry = |scope: Scope| {
-            let item = menu_item(mtm, &scope.title());
+            let item = controls::menu_item(mtm, &scope.title(), None, None);
             item.setTag(scope.tag());
             menu.addItem(&item);
         };
@@ -355,10 +355,10 @@ impl Toolbar {
         self.scope.selectItemWithTag(filter.scope.tag());
         self.scope.sizeToFit();
         for (item, (sort, _)) in self.sorts.iter().zip(Sort::ALL) {
-            item.setState(isize::from(filter.sort == sort));
+            item.setState(controls::state(filter.sort == sort));
         }
         for (item, (kind, _)) in self.kinds.iter().zip(KINDS) {
-            item.setState(isize::from(filter.kind == kind));
+            item.setState(controls::state(filter.kind == kind));
         }
         let desktop = desktop_item(library, filter.scope);
         show_wallpaper(
@@ -410,7 +410,7 @@ impl Toolbar {
         }
         self.chain.setImage(chain_image(link).as_deref());
         self.chain.setToolTip(Some(&ns(&tip)));
-        self.link.setState(isize::from(library.linked));
+        self.link.setState(controls::state(library.linked));
         self.status.update(library);
     }
 }
@@ -430,10 +430,6 @@ fn open_item(library: &Library, index: Option<usize>) -> Option<usize> {
             .get(*index)
             .is_some_and(|item| item.folder.is_none_or(|folder| !library.sealed(folder)))
     });
-}
-
-fn symbol(name: &str) -> Option<Retained<NSImage>> {
-    return NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None);
 }
 
 fn scope_item(mtm: MainThreadMarker) -> (Retained<NSToolbarItem>, Retained<NSPopUpButton>) {
@@ -464,10 +460,12 @@ fn glyph_and_thumbnail(
 ) -> Option<Retained<NSImage>> {
     let tint =
         |color: &NSColor| NSImageSymbolConfiguration::configurationWithHierarchicalColor(color);
-    let glyph = symbol(symbol_name)?.imageWithSymbolConfiguration(&tint(&NSColor::labelColor()))?;
-    let placeholder =
-        symbol("photo")?.imageWithSymbolConfiguration(&tint(&NSColor::secondaryLabelColor()))?;
-    let thumbnail = thumbnail.map(|image| grid::filled(image, PREVIEW_THUMBNAIL, PREVIEW_RADIUS));
+    let glyph = controls::symbol(symbol_name)?
+        .imageWithSymbolConfiguration(&tint(&NSColor::labelColor()))?;
+    let placeholder = controls::symbol("photo")?
+        .imageWithSymbolConfiguration(&tint(&NSColor::secondaryLabelColor()))?;
+    let thumbnail =
+        thumbnail.map(|image| controls::filled(image, PREVIEW_THUMBNAIL, PREVIEW_RADIUS));
     let size = CGSize::new(
         PREVIEW_GLYPH + PREVIEW_GAP + PREVIEW_THUMBNAIL.width,
         PREVIEW_THUMBNAIL.height,
@@ -514,7 +512,7 @@ fn chain_image(link: Link) -> Option<Retained<NSImage>> {
         Link::Split => NSColor::secondaryLabelColor(),
     };
     let tint = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&color);
-    let glyph = symbol("link")?.imageWithSymbolConfiguration(&tint)?;
+    let glyph = controls::symbol("link")?.imageWithSymbolConfiguration(&tint)?;
     let glyph_size = glyph.size();
     let size = CGSize::new(glyph_size.width + CHAIN_DOT, glyph_size.height);
     let draw = RcBlock::new(move |_bounds: CGRect| -> Bool {
@@ -565,7 +563,7 @@ fn pair_item(
         bottom: 0.0,
         right: PAIR_END,
     });
-    let link = menu_item(mtm, &tr("Link Wallpaper and Lock Screen"));
+    let link = controls::menu_item(mtm, &tr("Link Wallpaper and Lock Screen"), None, None);
     unsafe { link.setAction(Some(sel!(toggleLink:))) };
     let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), &ns("pair"));
     item.setLabel(&ns(&tr("Desktop and Lock Screen")));
@@ -638,7 +636,7 @@ impl StatusBadge {
         let small = NSImageSymbolConfiguration::configurationWithScale(NSImageSymbolScale::Small);
         let light = NSImageView::new(mtm);
         light.setSymbolConfiguration(Some(&small));
-        light.setImage(symbol("circle.fill").as_deref());
+        light.setImage(controls::symbol("circle.fill").as_deref());
         let state = NSTextField::labelWithString(&ns(""), mtm);
         state.setFont(Some(&NSFont::systemFontOfSize(
             NSFont::smallSystemFontSize(),
@@ -727,7 +725,7 @@ impl StatusBadge {
                     tr("Listening to a preview of another wallpaper in the inspector"),
                 ),
             };
-            self.sound.setImage(symbol(name).as_deref());
+            self.sound.setImage(controls::symbol(name).as_deref());
             self.sound.setContentTintColor(Some(&light.color()));
             self.sound.setToolTip(Some(&ns(&tip)));
         }
@@ -852,7 +850,7 @@ fn clock(seconds: f64) -> String {
 fn layout_group(mtm: MainThreadMarker) -> Retained<NSToolbarItemGroup> {
     let images: Vec<Retained<NSImage>> = Layout::ALL
         .iter()
-        .filter_map(|(_, icon, _)| symbol(icon))
+        .filter_map(|(_, icon, _)| controls::symbol(icon))
         .collect();
     let labels: Vec<Retained<NSString>> = Layout::ALL
         .iter()
@@ -874,12 +872,6 @@ fn layout_group(mtm: MainThreadMarker) -> Retained<NSToolbarItemGroup> {
     return group;
 }
 
-fn menu_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
-    let item = NSMenuItem::new(mtm);
-    item.setTitle(&ns(title));
-    return item;
-}
-
 fn choices<'a>(
     mtm: MainThreadMarker,
     titles: impl Iterator<Item = &'a str>,
@@ -888,7 +880,7 @@ fn choices<'a>(
     return titles
         .enumerate()
         .map(|(index, title)| {
-            let item = menu_item(mtm, &tr(title));
+            let item = controls::menu_item(mtm, &tr(title), None, None);
             item.setTag(isize::try_from(index).unwrap_or(0));
             unsafe { item.setAction(Some(action)) };
             return item;

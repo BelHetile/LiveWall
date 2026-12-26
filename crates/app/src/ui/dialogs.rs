@@ -5,9 +5,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButton, NSControlStateValueOff,
-    NSControlStateValueOn, NSLayoutAttribute, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSPopUpButton, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButton, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSPopUpButton, NSTextField, NSUserInterfaceLayoutOrientation, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
@@ -17,7 +16,7 @@ use uuid::Uuid;
 
 use crate::app;
 use crate::i18n::{self, Arg, tr, trf, trp};
-use crate::ui::{UI, context, later, ns, submit};
+use crate::ui::{UI, context, controls, later, layout, ns, submit};
 
 const NAME_WIDTH: f64 = 260.0;
 const LINK_WIDTH: f64 = 340.0;
@@ -56,30 +55,12 @@ pub fn notice(message: &str) {
 fn input(mtm: MainThreadMarker, placeholder: &str, width: f64) -> Retained<NSTextField> {
     let field = NSTextField::textFieldWithString(&ns(""), mtm);
     field.setPlaceholderString(Some(&ns(placeholder)));
-    field
-        .widthAnchor()
-        .constraintEqualToConstant(width)
-        .setActive(true);
+    layout::fixed_width(&field, width);
     return field;
 }
 
 fn name_field(mtm: MainThreadMarker) -> Retained<NSTextField> {
     return input(mtm, &tr("Folder name"), NAME_WIDTH);
-}
-
-fn stack(mtm: MainThreadMarker, views: &[&NSView], vertical: bool) -> Retained<NSStackView> {
-    let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(views), mtm);
-    stack.setOrientation(if vertical {
-        NSUserInterfaceLayoutOrientation::Vertical
-    } else {
-        NSUserInterfaceLayoutOrientation::Horizontal
-    });
-    stack.setAlignment(if vertical {
-        NSLayoutAttribute::Leading
-    } else {
-        NSLayoutAttribute::CenterY
-    });
-    return stack;
 }
 
 struct FlagsIvars {
@@ -97,11 +78,11 @@ define_class!(
     impl FolderFlags {
         #[unsafe(method(privateToggled:))]
         fn private_toggled(&self, sender: &NSButton) {
-            let on = sender.state() == NSControlStateValueOn;
+            let on = controls::is_on(sender);
             let hidden = &self.ivars().hidden;
             hidden.setEnabled(on);
             if !on {
-                hidden.setState(NSControlStateValueOff);
+                hidden.setState(controls::state(false));
             }
         }
     }
@@ -134,8 +115,16 @@ pub fn new_folder(mtm: MainThreadMarker) {
             mtm,
         )
     };
-    let options = stack(mtm, &[&private, &hidden], false);
-    let accessory = stack(mtm, &[&field, &options], true);
+    let options = controls::stack(
+        mtm,
+        &[&private, &hidden],
+        NSUserInterfaceLayoutOrientation::Horizontal,
+    );
+    let accessory = controls::stack(
+        mtm,
+        &[&field, &options],
+        NSUserInterfaceLayoutOrientation::Vertical,
+    );
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns(&tr("Create")));
@@ -147,8 +136,7 @@ pub fn new_folder(mtm: MainThreadMarker) {
         if response != NSAlertFirstButtonReturn || name.is_empty() {
             return;
         }
-        let private = (private.state() == NSControlStateValueOn)
-            .then(|| hidden.state() == NSControlStateValueOn);
+        let private = controls::is_on(&private).then(|| controls::is_on(&hidden));
         later(move |ui, mtm| {
             let Some(folder) = app::with(|app| app.create_folder(name, None, private)) else {
                 return;
@@ -256,8 +244,16 @@ pub fn download_sheet(mtm: MainThreadMarker) {
     quality.selectItemAtIndex(DEFAULT_QUALITY);
     quality.setEnabled(false);
     let label = NSTextField::labelWithString(&ns(&tr("Quality")), mtm);
-    let options = stack(mtm, &[&label, &quality], false);
-    let accessory = stack(mtm, &[&field, &options], true);
+    let options = controls::stack(
+        mtm,
+        &[&label, &quality],
+        NSUserInterfaceLayoutOrientation::Horizontal,
+    );
+    let accessory = controls::stack(
+        mtm,
+        &[&field, &options],
+        NSUserInterfaceLayoutOrientation::Vertical,
+    );
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns(&tr("Download")));

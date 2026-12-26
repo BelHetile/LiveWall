@@ -17,13 +17,12 @@ use proto::Request;
 use uuid::Uuid;
 
 use crate::i18n::tr;
+use crate::ui::controls::{self, KEY_ENTER, KEY_RETURN};
 use crate::ui::state::privacy_title;
 use crate::ui::view::{FolderLock, Library};
-use crate::ui::{UI, commit, context, dialogs, folders, ns, picker, submit, update};
+use crate::ui::{UI, commit, context, dialogs, folders, layout, ns, picker, submit, update};
 
 const NEW_TAG: isize = -1;
-const RETURN: u16 = 36;
-const ENTER: u16 = 76;
 
 #[derive(Clone)]
 struct FolderRow {
@@ -112,7 +111,7 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let source = self.ivars().source.borrow().as_ref().and_then(Weak::load);
-            let handled = matches!(event.keyCode(), RETURN | ENTER)
+            let handled = matches!(event.keyCode(), KEY_RETURN | KEY_ENTER)
                 && source.is_some_and(|source| source.rename_selected());
             if !handled {
                 let () = unsafe { msg_send![super(self), keyDown: event] };
@@ -395,22 +394,16 @@ impl SidebarSource {
         submit(move |app| Some(app.dispatch(&request)));
     }
 
-    fn entry(&self, title: &str, action: Sel, tag: isize, checked: bool) -> Retained<NSMenuItem> {
-        let item = NSMenuItem::new(self.mtm());
-        item.setTitle(&ns(&tr(title)));
-        unsafe {
-            item.setTarget(Some(self));
-            item.setAction(Some(action));
-        }
-        item.setTag(tag);
-        item.setState(isize::from(checked));
-        return item;
-    }
-
     fn fill(&self, menu: &NSMenu, index: Option<usize>) {
         menu.removeAllItems();
         let ivars = self.ivars();
-        menu.addItem(&self.entry("New Folder…", sel!(newFolder:), NEW_TAG, false));
+        let entry = |title: &str, action: Sel, tag: isize, checked: bool| {
+            let item = controls::menu_item(self.mtm(), &tr(title), Some(action), Some(self));
+            item.setTag(tag);
+            item.setState(controls::state(checked));
+            return item;
+        };
+        menu.addItem(&entry("New Folder…", sel!(newFolder:), NEW_TAG, false));
         let row = index.and_then(|index| {
             return ivars.rows.borrow().iter().find_map(|row| match row {
                 Row::Folder(folder) if folder.index == index => Some(folder.clone()),
@@ -420,20 +413,35 @@ impl SidebarSource {
         if let Some(row) = row.filter(|row| !row.sealed) {
             let tag = isize::try_from(row.index).unwrap_or(NEW_TAG);
             menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-            menu.addItem(&self.entry(crate::i18n::key("Rename"), sel!(renameFolder:), tag, false));
-            menu.addItem(&self.entry("Folder Icon & Color…", sel!(styleFolder:), tag, false));
-            menu.addItem(&self.entry("Delete Folder…", sel!(deleteFolder:), tag, false));
+            menu.addItem(&entry(
+                crate::i18n::key("Rename"),
+                sel!(renameFolder:),
+                tag,
+                false,
+            ));
+            menu.addItem(&entry(
+                "Folder Icon & Color…",
+                sel!(styleFolder:),
+                tag,
+                false,
+            ));
+            menu.addItem(&entry("Delete Folder…", sel!(deleteFolder:), tag, false));
             menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
             if row.locked {
-                menu.addItem(&self.entry("Remove Lock", sel!(unlockFolder:), tag, false));
-                menu.addItem(&self.entry("Hide When Locked", sel!(hideFolder:), tag, row.hidden));
+                menu.addItem(&entry("Remove Lock", sel!(unlockFolder:), tag, false));
+                menu.addItem(&entry(
+                    "Hide When Locked",
+                    sel!(hideFolder:),
+                    tag,
+                    row.hidden,
+                ));
             } else {
-                menu.addItem(&self.entry("Lock Folder", sel!(lockFolder:), tag, false));
+                menu.addItem(&entry("Lock Folder", sel!(lockFolder:), tag, false));
             }
         }
         if ivars.has_locked.get() {
             menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-            menu.addItem(&self.entry(
+            menu.addItem(&entry(
                 privacy_title(ivars.unlocked.get()),
                 sel!(togglePrivacy:),
                 0,
@@ -444,10 +452,9 @@ impl SidebarSource {
 }
 
 fn label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
-    let field = NSTextField::labelWithString(&ns(text), mtm);
+    let field = controls::label(mtm, text);
     field.setTranslatesAutoresizingMaskIntoConstraints(false);
     field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    field.setAllowsExpansionToolTips(true);
     return field;
 }
 
@@ -458,18 +465,13 @@ fn cell(mtm: MainThreadMarker, row: &Row) -> Retained<NSView> {
             let text = label(mtm, title);
             cell.addSubview(&text);
             unsafe { cell.setTextField(Some(&text)) };
-            text.leadingAnchor()
-                .constraintEqualToAnchor(&cell.leadingAnchor())
-                .setActive(true);
-            text.trailingAnchor()
-                .constraintEqualToAnchor(&cell.trailingAnchor())
-                .setActive(true);
+            layout::pin_horizontal(&text, &cell, 0.0);
             text.centerYAnchor()
                 .constraintEqualToAnchor(&cell.centerYAnchor())
                 .setActive(true);
         }
         Row::All(count) => {
-            let image = folders::symbol("photo.on.rectangle.angled");
+            let image = controls::symbol("photo.on.rectangle.angled");
             item_cell(
                 mtm,
                 &cell,
@@ -574,7 +576,7 @@ fn bar_button(
     target: &AnyObject,
     action: Sel,
 ) -> Retained<NSButton> {
-    let image = folders::symbol(symbol).unwrap_or_default();
+    let image = controls::symbol(symbol).unwrap_or_default();
     let button =
         unsafe { NSButton::buttonWithImage_target_action(&image, Some(target), Some(action), mtm) };
     button.setBezelStyle(NSBezelStyle::Push);
@@ -643,17 +645,10 @@ impl Sidebar {
         let view = NSView::new(mtm);
         view.addSubview(&scroll);
         view.addSubview(&bar);
+        layout::pin_horizontal(&scroll, &view, 0.0);
         scroll
             .topAnchor()
             .constraintEqualToAnchor(&view.topAnchor())
-            .setActive(true);
-        scroll
-            .leadingAnchor()
-            .constraintEqualToAnchor(&view.leadingAnchor())
-            .setActive(true);
-        scroll
-            .trailingAnchor()
-            .constraintEqualToAnchor(&view.trailingAnchor())
             .setActive(true);
         bar.topAnchor()
             .constraintEqualToSystemSpacingBelowAnchor_multiplier(&scroll.bottomAnchor(), 1.0)
@@ -725,7 +720,7 @@ impl Sidebar {
         } else {
             "lock"
         };
-        self.privacy.setImage(folders::symbol(glyph).as_deref());
+        self.privacy.setImage(controls::symbol(glyph).as_deref());
         self.privacy
             .setToolTip(Some(&ns(&tr(privacy_title(library.unlocked)))));
     }
