@@ -85,13 +85,21 @@ impl Unload {
 
 impl Engine {
     pub fn check_cover(&mut self, item: ItemId) {
-        let Some((_, since)) = self.unload.covers.get(&item) else { return };
-        let drawn = self.nodes.get(&item).and_then(Node::video).is_none_or(VideoNode::shows_frame);
-        if drawn || since.elapsed() >= COVER_LIMIT {
+        let covered = self.unload.covers.get(&item).map(|(_, since)| *since);
+        let Some(since) = covered.or_else(|| self.waits_since(item)) else { return };
+        if self.is_drawn(item) || since.elapsed() >= COVER_LIMIT {
             self.unload.uncover(item);
+            without_actions(|| self.begin_waiting(item));
             return;
         }
-        schedule_timer(COVER_POLL, false, move || Event::CoverTick { item });
+        poll_cover(item);
+    }
+
+    // Other desktops draw once they are looked at.
+    fn is_drawn(&self, item: ItemId) -> bool {
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return true };
+        let mut shown = self.surfaces.iter().filter(|(_, surface)| surface.active && surface.item == Some(item));
+        return shown.all(|(key, _)| video.shows_frame(key));
     }
 
     pub fn on_unload_tick(&mut self, item: ItemId, library: &Library, playback: &Playback) {
@@ -207,6 +215,10 @@ impl Engine {
         self.unload.unloaded.insert(item, Unloaded { time, still: still_path.to_string() });
         tracing::info!(%item, "unloaded paused video to a still frame");
     }
+}
+
+pub(super) fn poll_cover(item: ItemId) {
+    schedule_timer(COVER_POLL, false, move || Event::CoverTick { item });
 }
 
 fn should_unload(paused_seconds: f64, stop_after: u32) -> bool {

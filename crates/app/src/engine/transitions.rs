@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
 use objc2_quartz_core::CALayer;
@@ -5,7 +7,9 @@ use objc2_quartz_core::CALayer;
 use crate::app::Event;
 use crate::engine::Engine;
 use crate::engine::layer::without_actions;
+use crate::engine::node::Node;
 use crate::engine::transition::{self, ResolvedTransition};
+use crate::engine::unload::poll_cover;
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -18,11 +22,12 @@ pub struct ActiveTransition {
     timer: Retained<NSTimer>,
 }
 
-// The old wallpaper stays until a scene or a page has loaded and drawn itself.
+// The old wallpaper stays until the new one has something to show.
 pub struct Waiting {
     key: SurfaceKey,
     old: ItemId,
     spec: ResolvedTransition,
+    since: Instant,
 }
 
 impl Engine {
@@ -34,8 +39,12 @@ impl Engine {
         for (key, old) in std::mem::take(&mut self.pending_starts) {
             let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
             match spec {
-                Some(spec) if node.is_some_and(|node| !node.ready()) => {
-                    self.waiting.push(Waiting { key, old, spec: spec.clone() });
+                Some(spec) if node.is_some_and(|node| !node.ready(&key)) => {
+                    if let Some(video) = node.and_then(Node::video) {
+                        self.veil(&key, true);
+                        poll_cover(video.item);
+                    }
+                    self.waiting.push(Waiting { key, old, spec: spec.clone(), since: Instant::now() });
                 }
                 Some(spec) => self.start_transition(key, old, spec),
                 None => self.detach(old, &key),
@@ -45,13 +54,27 @@ impl Engine {
         self.prune_orphans();
     }
 
+    // A video draws its first frame when it likes, and it must not be seen before its transition.
+    fn veil(&self, key: &SurfaceKey, on: bool) {
+        let node = self.surfaces.get(key).and_then(|surface| self.nodes.get(&surface.item?));
+        if let Some(layer) = node.and_then(|node| node.layers().layer(key)) {
+            without_actions(|| layer.setOpacity(if on { 0.0 } else { 1.0 }));
+        }
+    }
+
+    pub(super) fn waits_since(&self, item: ItemId) -> Option<Instant> {
+        let shows = |waiting: &&Waiting| self.surfaces.get(&waiting.key).and_then(|surface| surface.item) == Some(item);
+        return self.waiting.iter().filter(shows).map(|waiting| waiting.since).min();
+    }
+
     pub(super) fn begin_waiting(&mut self, item: ItemId) {
         let shows = |waiting: &mut Waiting| {
             return self.surfaces.get(&waiting.key).and_then(|surface| surface.item) == Some(item);
         };
         let ready: Vec<Waiting> = self.waiting.extract_if(.., shows).collect();
         self.show_covers();
-        for Waiting { key, old, spec } in ready {
+        for Waiting { key, old, spec, .. } in ready {
+            self.veil(&key, false);
             self.start_transition(key, old, &spec);
         }
         self.prune_orphans();
@@ -93,6 +116,7 @@ impl Engine {
 
     pub(super) fn stop_waiting(&mut self, key: &SurfaceKey) {
         if let Some(old) = self.take_waiting(key) {
+            self.veil(key, false);
             self.detach(old, key);
             self.prune_orphans();
         }

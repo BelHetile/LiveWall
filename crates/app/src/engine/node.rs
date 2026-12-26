@@ -115,8 +115,9 @@ impl Node {
         };
     }
 
-    pub fn ready(&self) -> bool {
+    pub fn ready(&self, key: &SurfaceKey) -> bool {
         return match self {
+            Self::Video(node) => node.shows_frame(key),
             Self::Scene(node) => node.ready(),
             Self::Page(node) => node.ready(),
             _ => true,

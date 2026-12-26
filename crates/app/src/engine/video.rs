@@ -187,10 +187,10 @@ impl VideoNode {
         return self.loaded && self.looper.is_some();
     }
 
-    pub fn shows_frame(&self) -> bool {
-        return self.layers.iter().all(|layer| {
-            layer.downcast_ref::<AVPlayerLayer>().is_some_and(|layer| unsafe { layer.isReadyForDisplay() })
-        });
+    pub fn shows_frame(&self, key: &SurfaceKey) -> bool {
+        let layer = self.layers.layer(key);
+        let layer = layer.as_ref().and_then(|layer| layer.downcast_ref::<AVPlayerLayer>());
+        return layer.is_some_and(|layer| unsafe { layer.isReadyForDisplay() });
     }
 }
 
