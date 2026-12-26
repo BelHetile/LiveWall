@@ -176,8 +176,9 @@ fn run(fixtures: &Fixtures) {
 
     let tools = sandbox.ok(Request::Tools);
     let entries = tools["tools"].as_array().expect("tools").clone();
-    assert_eq!(entries.len(), 3, "three tools reported: {tools}");
-    for entry in &entries {
+    assert_eq!(entries.len(), 4, "every tool reported: {tools}");
+    // DepotDownloader comes with the first download from the Workshop.
+    for entry in entries.iter().filter(|entry| entry["tool"] != "depot-downloader") {
         assert!(!entry["missing"].as_bool().unwrap_or(true), "tool missing: {entry}");
         assert!(entry["version"].as_str().is_some(), "tool version: {entry}");
     }
