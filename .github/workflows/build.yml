@@ -19,7 +19,7 @@ jobs:
       - name: System
         run: sw_vers; mkdir -p out
       - name: Build
-        run: cargo build --locked --bin LiveWall --bin lwctl
+        run: cargo build --locked --features livewall/test-support --bin LiveWall --bin lwctl
       - name: Scenario
         run: bash probe/scenario.sh || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

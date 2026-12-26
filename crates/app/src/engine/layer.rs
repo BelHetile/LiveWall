@@ -7,6 +7,13 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use crate::cf::object;
 use crate::platform::spaces::SurfaceKey;
 
+pub fn together<T>(body: impl FnOnce() -> T) -> T {
+    if std::env::var_os("LW_PROBE_SPLIT").is_some() {
+        return body();
+    }
+    return without_actions(body);
+}
+
 pub fn without_actions<T>(body: impl FnOnce() -> T) -> T {
     CATransaction::begin();
     CATransaction::setDisableActions(true);

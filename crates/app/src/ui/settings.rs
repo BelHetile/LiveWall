@@ -422,7 +422,7 @@ impl Settings {
         }
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let window = NSWindow::windowWithContentViewController(&tabs);
-        window.setStyleMask(style);
+        window.setStyleMask(if way() == "5" { style | NSWindowStyleMask::FullSizeContentView } else { style });
         window.setToolbarStyle(NSWindowToolbarStyle::Preference);
         unsafe { window.setReleasedWhenClosed(false) };
         window.setPreventsApplicationTerminationWhenModal(false);
@@ -451,12 +451,9 @@ impl Settings {
     }
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
-        let way = std::env::var("LW_PROBE_FIX").unwrap_or_default();
-        if way == "2" {
-            self.window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
-        }
-        let early = way != "3" && way != "0";
-        if let Some(tab) = tab.filter(|_| early) {
+        let later = tab;
+        let tab = tab.filter(|_| way().is_empty());
+        if let Some(tab) = tab {
             self.tabs.setSelectedTabViewItemIndex(tab);
         }
         if !self.window.isVisible() {
@@ -467,35 +464,26 @@ impl Settings {
         }
         self.window.makeKeyAndOrderFront(None);
         self.window.makeFirstResponder(None);
-        let chosen = |tabs: &NSTabViewController| {
-            let index = usize::try_from(tabs.selectedTabViewItemIndex()).unwrap_or(0);
-            return tabs.childViewControllers().objectAtIndex(index).view();
-        };
-        if way == "1" {
-            self.window.layoutIfNeeded();
-            if let Some(scroll) = chosen(&self.tabs).downcast_ref::<NSScrollView>() {
-                scroll.tile();
-            }
-        }
-        if let Some(tab) = tab.filter(|_| way == "3") {
-            self.window.layoutIfNeeded();
-            self.tabs.setSelectedTabViewItemIndex(tab);
-        }
-        if std::env::var_os("LW_UI_SETTINGS").is_some() {
-            if let Some(tab) = tab.filter(|_| way == "0") {
-                let tabs = self.tabs.clone();
-                std::mem::forget(crate::platform::schedule_block(1.0, false, move || tabs.setSelectedTabViewItemIndex(tab)));
-            }
+        if let Some(tab) = later.filter(|_| std::env::var_os("LW_UI_SETTINGS").is_some()) {
+            let tabs = self.tabs.clone();
+            std::mem::forget(crate::platform::schedule_block(1.0, false, move || tabs.setSelectedTabViewItemIndex(tab)));
             let (window, tabs) = (self.window.clone(), self.tabs.clone());
-            std::mem::forget(crate::platform::schedule_block(2.5, false, move || {
-                let view = chosen(&tabs);
-                let parts = view.subviews();
-                let mut text = format!("way {way} window {:?}", window.frame().size);
-                for index in 0..parts.count() {
-                    let part = parts.objectAtIndex(index);
-                    let name = part.class().name().to_string_lossy().into_owned();
-                    if name.contains("ScrollPocket") {
-                        text += &format!(" | {} {:?}", &name[name.len().saturating_sub(24)..], part.frame().size);
+            std::mem::forget(crate::platform::schedule_block(2.0, false, move || {
+                let view = tabs.childViewControllers().objectAtIndex(usize::try_from(tab).unwrap_or(0)).view();
+                let mut text = format!("way {} tab {tab} window {:?} layout {:?}", way(), window.frame().size, window.contentLayoutRect().size);
+                if let Some(scroll) = view.downcast_ref::<NSScrollView>() {
+                    if std::env::var_os("LW_PROBE_SCROLL").is_some() {
+                        let page = scroll.documentView().map_or(0.0, |page| page.frame().size.height);
+                        scroll.contentView().scrollToPoint(objc2_core_foundation::CGPoint::new(0.0, page - scroll.contentView().bounds().size.height));
+                        scroll.reflectScrolledClipView(&scroll.contentView());
+                    }
+                    text += &format!(" insets {} clip {:?} page {:?}", scroll.contentInsets().top, scroll.contentView().bounds(), scroll.documentView().map(|page| page.frame().size));
+                    let parts = scroll.subviews();
+                    for index in 0..parts.count() {
+                        let part = parts.objectAtIndex(index);
+                        if part.class().name().to_string_lossy().contains("ScrollPocket") {
+                            text += &format!(" | pocket {:?} hidden {}", part.frame().size, part.isHidden());
+                        }
                     }
                 }
                 eprintln!("{text}");
@@ -509,9 +497,12 @@ impl Settings {
             return;
         };
         let content = self.window.contentView().map_or(0.0, |view| view.frame().size.height);
+        let full = way() == "5";
+        let content = if full { self.window.contentLayoutRect().size.height } else { content };
         let chrome = (self.window.frame().size.height - content).max(0.0);
         let room = screen.visibleFrame().size.height - chrome - SCREEN_MARGIN;
-        let size = objc2_foundation::NSSize::new(WIDTH, self.height.min(room).max(MIN_HEIGHT));
+        let extra = if full { chrome } else { 0.0 };
+        let size = objc2_foundation::NSSize::new(WIDTH, self.height.min(room).max(MIN_HEIGHT) + extra);
         let controllers = self.tabs.childViewControllers();
         for index in 0..controllers.count() {
             controllers.objectAtIndex(index).setPreferredContentSize(size);
@@ -748,8 +739,34 @@ fn page(mtm: MainThreadMarker, sections: &[&NSView]) -> Retained<NSView> {
     return Retained::into_super(container);
 }
 
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    struct PageScroll;
+
+    impl PageScroll {
+        #[unsafe(method(didAddSubview:))]
+        fn did_add_subview(&self, view: &NSView) {
+            let () = unsafe { msg_send![super(self), didAddSubview: view] };
+            if view.class().name().to_string_lossy().contains("ScrollPocket") {
+                view.setHidden(true);
+            }
+        }
+    }
+);
+
+fn way() -> String {
+    return std::env::var("LW_PROBE_FIX").unwrap_or_default();
+}
+
 fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
-    let scroll = NSScrollView::new(mtm);
+    let scroll: Retained<NSScrollView> = if way() == "4" {
+        let this = PageScroll::alloc(mtm).set_ivars(());
+        let this: Retained<PageScroll> = unsafe { msg_send![super(this), init] };
+        Retained::into_super(this)
+    } else {
+        NSScrollView::new(mtm)
+    };
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -761,9 +778,10 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     page.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
     page.trailingAnchor().constraintEqualToAnchor(&clip.trailingAnchor()).setActive(true);
     page.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
-    page.heightAnchor().constraintGreaterThanOrEqualToAnchor(&clip.heightAnchor()).setActive(true);
+    let room = if way() == "5" { scroll.safeAreaLayoutGuide().heightAnchor() } else { clip.heightAnchor() };
+    page.heightAnchor().constraintGreaterThanOrEqualToAnchor(&room).setActive(true);
     // Lowest priority: anything higher squeezes the padding of the page's stack views on pages that scroll.
-    let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
+    let fill = page.heightAnchor().constraintEqualToAnchor(&room);
     fill.setPriority(1.0);
     fill.setActive(true);
     return Retained::into_super(scroll);
