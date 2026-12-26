@@ -43,6 +43,13 @@ switches() {
 }
 turns="$(for n in 1 2 3 4 5 6 7 8; do echo "turn-$n"; done)"; for n in $turns; do sips -Z 500 "$out/$n.png" >/dev/null 2>&1; done
 ctl library add "$root/run/gold.mp4" >/dev/null; ctl apply --item "$(titled gold)" --target default >/dev/null; sleep 6
+ctl library add "$root"/run/pics/1.png "$root"/run/pics/2.png >/dev/null
+shown() { ctl windows | python3 -c 'import json, sys; print(" ".join(("[" + (w["space"] or "first")[:5] + (" active" if w["active"] else "") + "] " + str(w["item"])[:8]) for w in json.load(sys.stdin)["data"]["windows"]))'; }
+turn 124 2; second=$(ctl windows | python3 -c 'import json, sys; print(next(w["space"] for w in json.load(sys.stdin)["data"]["windows"] if w["active"]))')
+echo "shared:            $(shown)"; ctl apply --item "$(titled 1)" --target space --target-id "$second" >/dev/null; sleep 1
+echo "one of its own:    $(shown)"; ctl next >/dev/null; sleep 1; echo "next on it:        $(shown), menu: $(ctl menu | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["items"][0]["title"])')"
+turn 123 2; ctl next >/dev/null; sleep 1; echo "next on the first: $(shown), menu: $(ctl menu | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["items"][0]["title"])')"
+ctl apply --target space --target-id "$second" >/dev/null; ctl apply --item "$(titled gold)" --target default >/dev/null; sleep 3
 switches "with a video"
 pkill -9 -x LiveWall; sleep 2; shot space-4-system-first; turn 124 2; shot space-5-system-second; turn 123 2
 switches "without LiveWall"
