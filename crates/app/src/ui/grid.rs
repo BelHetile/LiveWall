@@ -388,6 +388,7 @@ impl Grid {
         let before = self.visible_tiles();
         let old_cells = ivars.cells.replace(cells);
         let old_ids = ivars.ids.replace(ids);
+        self.empty.setHidden(!visible.is_empty());
         if *ivars.ids.borrow() == old_ids {
             self.refill(&old_cells);
             self.update_progress();
@@ -410,7 +411,6 @@ impl Grid {
         if plan.is_none() {
             motion::crossfade(&self.controller.view());
         }
-        self.empty.setHidden(!visible.is_empty());
         ivars.view.reloadData();
         ivars.syncing.set(true);
         match &plan {
