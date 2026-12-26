@@ -12,7 +12,8 @@ use crate::render::layer::{Input, Painter, finder};
 use crate::render::library::{Library, Stage};
 use crate::render::shade::{Draw, Mesh};
 
-const CORNERS: [(f32, f32); 6] = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+const CORNERS: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)];
+const TRIANGLES: u32 = 6;
 const SMOOTHNESS: usize = 4;
 const FLOATS: usize = 17;
 
@@ -128,12 +129,13 @@ impl Dust {
                     draw.render_vars[0] = Vec4::new(length, longest, shortest, 0.0);
                 }
                 draw.render_vars[1] = brush.grid;
-                let count = u32::try_from(self.vertices.len() / FLOATS).unwrap_or(0);
+                let count = u32::try_from(self.vertices.len() / FLOATS / CORNERS.len()).unwrap_or(0);
+                let squares = stage.library.squares(count);
                 let find = finder(|input: &Input| -> Option<&Picture> {
                     return if matches!(input, Input::FrameBuffer) { Some(stage.backdrop) } else { None };
                 });
                 let mut pass = stage.scene_pass(encoder);
-                let mesh = (Mesh::Sprite, &buffer, &(0..count), None);
+                let mesh = (Mesh::Sprite, &buffer, &(0..count * TRIANGLES), Some(&squares));
                 stroke.painter.paint(stage, &mut pass, stage.format, &draw, mesh, &find, (None, false, false));
                 drop(pass);
                 stroke.buffer = Some(buffer);
@@ -285,14 +287,14 @@ mod tests {
     fn a_ribbon_is_as_wide_as_its_knots() {
         let mut out = Vec::new();
         ribbon(&[knot(0.0, 0.0), knot(0.0, 10.0), knot(0.0, 20.0)], &mut out);
-        assert_eq!(out.len(), 2 * 6 * FLOATS);
+        assert_eq!(out.len(), 2 * 4 * FLOATS);
         let corners: Vec<(f32, f32, f32)> =
             out.chunks(FLOATS).map(|vertex| (vertex[0], vertex[1], vertex[4])).collect();
         assert_eq!(corners[0], (-1.0, 0.0, 0.0));
         assert_eq!(corners[2], (1.0, 0.0, 0.0));
-        assert_eq!(corners[11], (1.0, 20.0, 1.0));
+        assert_eq!(corners[7], (1.0, 20.0, 1.0));
         ribbon(&[knot(0.0, 0.0)], &mut out);
-        assert_eq!(out.len(), 2 * 6 * FLOATS, "a single knot draws nothing");
+        assert_eq!(out.len(), 2 * 4 * FLOATS, "a single knot draws nothing");
     }
 
     #[test]
