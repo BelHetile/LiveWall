@@ -31,6 +31,7 @@ impl Engine {
         return match self.nodes.get(&item) {
             Some(Node::Video(video)) => (f64::from(video.rate()), video.is_ready()),
             Some(Node::Scene(scene)) => (f64::from(scene.speed()), scene.loaded()),
+            Some(Node::Page(page)) => (f64::from(u8::from(page.is_playing())), page.loaded()),
             _ => (0.0, false),
         };
     }

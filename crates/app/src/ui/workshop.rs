@@ -37,7 +37,8 @@ const RADIUS: CGFloat = 12.0;
 const SEARCH_WIDTH: CGFloat = 300.0;
 const MIN_BROWSER: CGFloat = 240.0;
 const HUG: f32 = 999.0;
-const KINDS: [(Kind, &str); 3] = [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos")];
+const KINDS: [(Kind, &str); 4] =
+    [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos"), (Kind::Web, "Web Pages")];
 const SORTS: [(Sort, &str); 4] = [
     (Sort::Relevance, "Best Match"),
     (Sort::Trending, "Trending This Week"),
@@ -143,6 +144,7 @@ fn about(entry: &Entry) -> String {
     let kind = match entry.kind {
         Kind::Scene => "Scene",
         Kind::Video => "Video",
+        Kind::Web => "Web Page",
         Kind::Any => "Wallpaper",
     };
     let mut parts = vec![tr(kind), size_text(entry.bytes)];

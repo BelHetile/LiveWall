@@ -214,6 +214,7 @@ fn prepare_project(
             prepared.workshop = workshop_id(input, &project);
             return Ok(prepared);
         }
+        Ok(Bundle::Page(page)) => return prepare_page(input, page, dest_dir).map_err(|error| refuse(&error)),
         Ok(Bundle::Preset(_)) => return Err(refuse("it is a preset; add it together with the wallpaper it changes")),
         Err(error) => return Err(refuse(&error.to_string())),
     };
@@ -230,6 +231,25 @@ fn prepare_project(
         workshop: workshop_id(input, &packed.project),
         properties: packed.chosen,
         probe: probe::scene(packed.size, packed.sound),
+        verdict: probe::Verdict::Playable,
+        needs_optimize: false,
+    });
+}
+
+fn prepare_page(input: &Path, page: bundle::Page, dest_dir: &Path) -> Result<Prepared, String> {
+    let id = Uuid::new_v4();
+    let target = dest_dir.join(format!("{id}.{}", bundle::PAGE));
+    if let Err(error) = bundle::keep(&page, &target) {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(format!("cannot import file: {error}"));
+    }
+    return Ok(Prepared {
+        id,
+        path: target,
+        title: project_title(input, &page.project),
+        workshop: workshop_id(input, &page.project),
+        properties: page.chosen,
+        probe: probe::page(),
         verdict: probe::Verdict::Playable,
         needs_optimize: false,
     });
@@ -396,9 +416,30 @@ mod tests {
         assert_eq!((item.width, item.height, item.playable, item.needs_optimize), (2560, 1440, true, false));
         assert_eq!(extension_of(Path::new(&item.path)).as_deref(), Some("pkg"));
 
-        std::fs::write(folder.join("project.json"), r#"{"type":"web","file":"index.html"}"#).expect("project");
+        std::fs::write(folder.join("project.json"), r#"{"type":"application","file":"a.exe"}"#).expect("project");
         let report = run(&inputs, &dest, &thumbs, policy(), Transfer::Copy).await;
-        assert_eq!(report.results[0].reason.as_deref(), Some("a web wallpaper is not supported"));
+        assert_eq!(report.results[0].reason.as_deref(), Some("an application wallpaper is not supported"));
+    }
+
+    #[tokio::test]
+    async fn a_page_keeps_its_whole_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (dest, thumbs) = folders(dir.path());
+        let folder = dir.path().join("1730777486");
+        std::fs::create_dir_all(folder.join("js")).expect("folder");
+        std::fs::write(folder.join("index.html"), "<script src=js/a.js></script>").expect("page");
+        std::fs::write(folder.join("js/a.js"), "1").expect("script");
+        std::fs::write(folder.join("project.json"), r#"{"type":"web","file":"index.html","title":"Clock"}"#)
+            .expect("project");
+        let inputs = [folder.to_string_lossy().into_owned()];
+        let report = run(&inputs, &dest, &thumbs, policy(), Transfer::Copy).await;
+        let item = &report.imported.first().expect("imported").item;
+        assert_eq!((item.kind, item.title.as_str(), item.workshop), (ItemKind::Web, "Clock", Some(1_730_777_486)));
+        assert!(item.playable && item.has_sound() && Path::new(&item.path).join("js/a.js").is_file());
+        assert!(probe::inspect(Path::new(&item.path), ItemKind::Web).decodable);
+        std::fs::remove_file(folder.join("index.html")).expect("remove");
+        assert!(run(&inputs, &dest, &thumbs, policy(), Transfer::Copy).await.imported.is_empty());
+        assert_eq!(std::fs::read_dir(&dest).expect("read").count(), 1, "nothing is left of a broken page");
     }
 
     #[test]

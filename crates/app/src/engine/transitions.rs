@@ -5,11 +5,12 @@ use objc2_quartz_core::CALayer;
 use crate::app::Event;
 use crate::engine::Engine;
 use crate::engine::layer::without_actions;
-use crate::engine::node::Node;
 use crate::engine::transition::{self, ResolvedTransition};
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
+
+const ABOVE: f64 = 1.0;
 
 pub struct ActiveTransition {
     old: ItemId,
@@ -17,7 +18,7 @@ pub struct ActiveTransition {
     timer: Retained<NSTimer>,
 }
 
-// The old wallpaper stays until a scene has loaded and drawn its first frame.
+// The old wallpaper stays until a scene or a page has loaded and drawn itself.
 pub struct Waiting {
     key: SurfaceKey,
     old: ItemId,
@@ -40,7 +41,7 @@ impl Engine {
                 None => self.detach(old, &key),
             }
         }
-        self.cover_scenes();
+        self.show_covers();
         self.prune_orphans();
     }
 
@@ -49,7 +50,7 @@ impl Engine {
             return self.surfaces.get(&waiting.key).and_then(|surface| surface.item) == Some(item);
         };
         let ready: Vec<Waiting> = self.waiting.extract_if(.., shows).collect();
-        self.cover_scenes();
+        self.show_covers();
         for Waiting { key, old, spec } in ready {
             self.start_transition(key, old, &spec);
         }
@@ -68,6 +69,8 @@ impl Engine {
             self.detach(old, &key);
             return;
         };
+        // AppKit puts the layers of views where it likes, and the new wallpaper has to be above the old one.
+        layer.setZPosition(ABOVE);
         transition::apply(&layer, spec);
         let timer = schedule_timer(spec.timer_seconds(), false, {
             let key = key.clone();
@@ -76,15 +79,14 @@ impl Engine {
         self.transitions.insert(key, ActiveTransition { old, layer, timer });
     }
 
-    fn cover_scenes(&mut self) {
+    fn show_covers(&self) {
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         for (key, surface) in &self.surfaces {
             if self.waiting.iter().any(|waiting| waiting.key == *key) {
                 continue;
             }
-            let node = surface.item.and_then(|item| self.nodes.get_mut(&item));
-            if let Some(scene) = node.and_then(Node::scene_mut) {
-                scene.show_cover(key, max_px);
+            if let Some(node) = surface.item.and_then(|item| self.nodes.get(&item)) {
+                node.show_cover(key, max_px);
             }
         }
     }
@@ -100,7 +102,10 @@ impl Engine {
         let Some(active) = self.transitions.remove(key) else { return };
         cancel_timer(Some(active.timer));
         self.detach(active.old, key);
-        without_actions(|| unsafe { active.layer.setMask(None) });
+        without_actions(|| {
+            unsafe { active.layer.setMask(None) };
+            active.layer.setZPosition(0.0);
+        });
         self.prune_orphans();
     }
 

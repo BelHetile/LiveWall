@@ -10,8 +10,8 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::NSTimer;
 use objc2_local_authentication::LAContext;
 use proto::{ApplyTarget, ErrorCode, FillMode, HotkeyAction, KeyCombo, Request, Response};
-use scene::bundle;
 use scene::project::{Control, Project, Property};
+use scene::{bundle, page};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -59,7 +59,7 @@ const NO_OPTIMIZE_JOB: &str = "no optimize job for this item";
 const SERIALIZATION_FAILED: &str = "serialization failed";
 const SCENE_FILES: &str = "Wallpaper Engine files";
 const NO_SCENE_FILES: &str = "This folder has no Wallpaper Engine files. Choose the “wallpaper_engine” folder.";
-const NOT_SHOWABLE: &str = "LiveWall can’t show this wallpaper: it was removed, or it is a web page or an app.";
+const NOT_SHOWABLE: &str = "LiveWall can’t show this wallpaper: it was removed, or it is a Windows app.";
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
@@ -81,7 +81,8 @@ pub enum Event {
     UnlockResult { success: bool, epoch: u64 },
     VideoLoaded { item: ItemId },
     GifTick { item: ItemId },
-    SceneChanged { item: ItemId },
+    WallpaperChanged { item: ItemId },
+    PageTick { item: ItemId },
     Pressed(bool),
     StillReady { item: ItemId, path: PathBuf },
     StillFailed { path: String },
@@ -104,6 +105,7 @@ pub enum Event {
     WorkshopFailed { reason: String },
     SceneFilesReady,
     SaveLibrary,
+    FileTaken { item: ItemId, name: String, result: Result<String, String> },
     SteamAccount { name: Option<String> },
     Reply(Request, Response),
 }
@@ -224,7 +226,12 @@ fn discard_media(paths: &Paths, item: &Item) {
     let managed = [Visibility::Public, Visibility::Private]
         .into_iter()
         .any(|visibility| file.parent() == Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path()));
-    if managed {
+    if managed && item.kind == ItemKind::Web {
+        if let Err(error) = std::fs::remove_dir_all(file) {
+            tracing::warn!(%error, path = %file.display(), "cannot delete the folder of a removed page");
+        }
+        crate::engine::page::forget(item.id);
+    } else if managed {
         remove_quietly(file);
     }
     for visibility in [Visibility::Public, Visibility::Private] {
@@ -368,6 +375,12 @@ impl App {
                 self.persist_library();
                 self.engine.refresh_desktop(&self.library, false);
             }
+            Event::FileTaken { item, name, result } => match result {
+                Ok(value) => {
+                    let _ = self.set_property(item, &name, Some(value.into()));
+                }
+                Err(reason) => crate::ui::file_failed(&reason),
+            },
             Event::SteamAccount { name } => {
                 self.settings.scenes.steam_account = name;
                 self.persist_settings();
@@ -383,8 +396,16 @@ impl App {
             }
             Event::GifTick { item } => self.engine.on_gif_tick(item),
             Event::Pressed(down) => self.engine.press(down),
-            Event::SceneChanged { item } => {
-                if !matches!(self.engine.on_scene_changed(item), Change::First | Change::Failed) {
+            Event::PageTick { item } => {
+                self.engine.on_page_tick(item);
+                return;
+            }
+            Event::WallpaperChanged { item } => {
+                let change = self.engine.on_changed(item);
+                if matches!(change, Change::First | Change::Pictured) {
+                    self.engine.refresh_desktop(&self.library, false);
+                }
+                if !matches!(change, Change::First | Change::Failed) {
                     return;
                 }
                 self.refresh_power();
@@ -659,7 +680,8 @@ impl App {
             }
             spec.title = entry.title;
             let job = queue.enqueue(spec);
-            if let Some(files) = files.filter(|_| entry.kind != proto::WorkshopKind::Video) {
+            let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
+            if let Some(files) = files.filter(|_| drawn) {
                 queue.enqueue(files);
             }
             crate::ui::changed();
@@ -761,8 +783,8 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "turns must be 1, 2 or 3"));
             return;
         }
-        if matches!(entry.kind, ItemKind::Gif | ItemKind::Scene) {
-            let _ = reply.send(Response::err(ErrorCode::Media, "GIFs and scenes can’t be rotated"));
+        if !entry.kind.turns() {
+            let _ = reply.send(Response::err(ErrorCode::Media, crate::media::orient::NOT_TURNED));
             return;
         }
         if self.optimizing_item(item) || !self.rotating.insert(item) {
@@ -1030,7 +1052,7 @@ impl App {
         if self.save_timer.take().is_some() {
             self.persist_library();
         }
-        self.engine.stop_scenes();
+        self.engine.stop();
         self.engine.restore_desktop();
         process::kill_all();
         crate::ui::dismiss_sheets();
@@ -1496,23 +1518,26 @@ impl App {
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
             return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         };
-        if entry.kind != ItemKind::Scene {
-            return Err(Response::err(ErrorCode::Media, "only scenes have settings of their own"));
+        if !entry.kind.has_settings() {
+            return Err(Response::err(ErrorCode::Media, "only scenes and web pages have settings of their own"));
         }
         let cover = bundle::cover(std::path::Path::new(&entry.path));
-        let cover = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?;
-        return Ok((cover.project, entry.properties.clone()));
+        let mut project = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?.project;
+        project.translate(i18n::code());
+        return Ok((project, entry.properties.clone()));
     }
 
     fn properties_report(&self, id: ItemId) -> Result<Response, Response> {
         let (project, changed) = self.project(id)?;
-        let report = |property: &&Property| {
+        let report = |property: &Property| {
             return serde_json::json!({
                 "name": property.name,
                 "title": property.title,
                 "value": changed.get(&property.name).unwrap_or(&property.value),
                 "default": property.value,
                 "control": match &property.control {
+                    Control::File { .. } => serde_json::json!({ "type": "file" }),
+                    Control::Folder => serde_json::json!({ "type": "folder" }),
                     Control::Switch => serde_json::json!({ "type": "switch" }),
                     Control::Color => serde_json::json!({ "type": "color" }),
                     Control::Text => serde_json::json!({ "type": "text" }),
@@ -1535,18 +1560,31 @@ impl App {
             return Err(Response::err(ErrorCode::NotFound, "no such setting"));
         };
         let value = value.unwrap_or_else(|| property.value.clone());
+        let given = matches!(property.control, Control::File { .. } | Control::Folder);
         if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
-            if property.data(&value) == property.data(&property.value) {
-                entry.properties.remove(name);
+            let folder = PathBuf::from(&entry.path);
+            let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
+            if let Some(source) = source {
+                let name = name.to_string();
+                self.handle.spawn_blocking(move || {
+                    let result = page::take(&folder, &source).map_err(|error| error.to_string());
+                    post(Event::FileTaken { item: id, name, result });
+                });
+                return Ok(ok(&serde_json::json!({ "item": id.to_string(), "copying": true })));
+            }
+            let old = if property.data(&value) == property.data(&property.value) {
+                entry.properties.remove(name)
             } else {
-                entry.properties.insert(name.to_string(), value.clone());
+                entry.properties.insert(name.to_string(), value.clone())
+            };
+            if let Some(old) = old.filter(|old| given && *old != value) {
+                page::discard(&folder, &old);
             }
         }
         self.engine.set_property(id, name, &value);
         // A dragged slider sends many values; the library file and the still follow once it rests.
-        if self.save_timer.is_none() {
-            self.save_timer = Some(schedule_timer(SAVE_DELAY, false, || Event::SaveLibrary));
-        }
+        cancel_timer(self.save_timer.take());
+        self.save_timer = Some(schedule_timer(SAVE_DELAY, false, || Event::SaveLibrary));
         if !matches!(property.control, Control::Slider { .. } | Control::Color) {
             crate::ui::changed();
         }
@@ -1563,8 +1601,8 @@ impl App {
         self.engine.set_scene_files(folder);
     }
 
-    pub fn scene_problem(&self, item: ItemId) -> Option<String> {
-        return self.engine.scene_problem(item).map(str::to_string);
+    pub fn problem(&self, item: ItemId) -> Option<String> {
+        return self.engine.problem(item).map(str::to_string);
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
@@ -2103,7 +2141,7 @@ impl App {
         } else {
             Sound::On
         };
-        let sound = preview.or(item.audio_codec.is_some().then_some(sound));
+        let sound = preview.or(item.has_sound().then_some(sound));
         return Some(WallpaperStatus { state, reason, sound });
     }
 

@@ -17,7 +17,7 @@ use objc2_foundation::{NSArray, NSString, NSTimer};
 use objc2_quartz_core::{CAAutoresizingMask, CALayer, kCAGravityResizeAspectFill};
 
 use proto::{FillMode, Geometry};
-use scene::project::Project;
+use scene::project::{Project, Property};
 use serde_json::Value;
 
 use crate::cf::file_url;
@@ -221,8 +221,9 @@ impl Inspector {
 
     fn project(&mut self, item: &Item) -> &Project {
         if self.project.as_ref().is_none_or(|(id, _)| *id != item.id) {
-            let cover = scene::bundle::cover(&item.path).unwrap_or_default();
-            self.project = Some((item.id, cover.project));
+            let mut project = scene::bundle::cover(&item.path).unwrap_or_default().project;
+            project.translate(crate::i18n::code());
+            self.project = Some((item.id, project));
         }
         return self.project.as_ref().map(|(_, project)| project).expect("loaded above");
     }
@@ -230,6 +231,10 @@ impl Inspector {
     pub fn property(&self, tag: isize) -> Option<(ItemId, String, Value)> {
         let (name, value) = self.knobs.as_ref()?.read(tag)?;
         return Some((self.project.as_ref()?.0, name, value));
+    }
+
+    pub fn wanted(&self, tag: isize) -> Option<(ItemId, &Property)> {
+        return Some((self.project.as_ref()?.0, self.knobs.as_ref()?.property(tag)?));
     }
 
     fn clear(&mut self) {
@@ -284,7 +289,7 @@ impl Inspector {
         };
         let item = &library.items[index];
         let video = item.kind == ItemKind::Video;
-        let scene = item.kind == ItemKind::Scene;
+        let (own, page) = (item.kind.has_settings(), item.kind == ItemKind::Web);
 
         let preview = self.preview(mtm, item);
         if video {
@@ -327,13 +332,13 @@ impl Inspector {
 
         let (actions, destination) = actions(mtm, theme, video, item, target);
         let (playback, mute, volume, volume_value, speed, speed_value) =
-            playback(mtm, theme, video || item.sound, target);
+            playback(mtm, theme, (video || item.sound, !page), target);
         let (placement, modes, offsets) = placement(mtm, theme, target);
         let (shortcut, recorder, hotkey_scope) = shortcut(mtm, item.id, target);
         let (library_row, folder) = library_row(mtm, target);
         for tag in [ROTATE_LEFT, ROTATE_RIGHT] {
             if let Some(button) = library_row.viewWithTag(tag) {
-                button.setHidden(scene || item.kind == ItemKind::Gif);
+                button.setHidden(!item.kind.turns());
             }
         }
         let reset = reset_button(mtm, target);
@@ -345,7 +350,7 @@ impl Inspector {
         sections.push(widgets::view(&header));
         sections.extend(item.problem.as_ref().map(|problem| notice(mtm, problem, &library.steam, target)));
         sections.push(widgets::view(&actions));
-        if scene {
+        if own {
             let (knobs, section) = Knobs::new(mtm, self.project(item), &item.properties, theme, target);
             self.knobs = Some(knobs);
             if let Some(section) = section {
@@ -353,13 +358,16 @@ impl Inspector {
                 sections.push(widgets::view(&section));
             }
         }
-        if video || scene {
+        if video || own {
             sections.push(widgets::divider(mtm, theme));
             sections.push(widgets::view(&playback));
         }
+        // A page always fills the screen and keeps its own time.
+        if !page {
+            sections.push(widgets::divider(mtm, theme));
+            sections.push(widgets::view(&placement));
+        }
         sections.extend([
-            widgets::divider(mtm, theme),
-            widgets::view(&placement),
             widgets::divider(mtm, theme),
             widgets::view(&shortcut),
             widgets::divider(mtm, theme),
@@ -679,7 +687,7 @@ fn notice(mtm: MainThreadMarker, problem: &Problem, steam: &Steam, target: &AnyO
             tr("Downloading the Wallpaper Engine files this scene needs…")
         }
         Problem::NoFiles => tr("This scene needs files from Wallpaper Engine. Until then its preview is shown."),
-        Problem::Failed(reason) => trf("The scene can’t be shown: %@", &[text(reason.clone())]),
+        Problem::Failed(reason) => trf("This wallpaper can’t be shown: %@", &[text(tr(reason))]),
     };
     let label = widgets::raw_label(mtm, &message, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
     label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
@@ -695,7 +703,7 @@ fn notice(mtm: MainThreadMarker, problem: &Problem, steam: &Steam, target: &AnyO
     return widgets::view(&stack);
 }
 
-fn playback(mtm: MainThreadMarker, theme: &Theme, sound: bool, target: &AnyObject) -> Playback {
+fn playback(mtm: MainThreadMarker, theme: &Theme, (sound, pace): (bool, bool), target: &AnyObject) -> Playback {
     let mute = widgets::icon_button(mtm, "speaker.wave.2.fill", sel!(mute:), target);
     let volume = slider(mtm, 0.0, 0.0, 100.0, VOLUME, theme, target);
     volume.widthAnchor().constraintEqualToConstant(VOLUME_WIDTH).setActive(true);
@@ -709,6 +717,7 @@ fn playback(mtm: MainThreadMarker, theme: &Theme, sound: bool, target: &AnyObjec
     let speed_row = widgets::row(mtm, "Speed", &speed_box);
     let section = widgets::section(mtm, "Playback", &[&volume_row, &speed_row]);
     volume_row.setHidden(!sound);
+    speed_row.setHidden(!pace);
     return (section, mute, volume, volume_value, speed, speed_value);
 }
 

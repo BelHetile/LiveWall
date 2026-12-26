@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use objc2::AnyThread;
@@ -227,6 +227,7 @@ pub struct Thumbs {
     images: HashMap<ItemId, (SystemTime, Retained<NSImage>)>,
     stills: HashMap<PathBuf, Retained<NSImage>>,
     requested: HashSet<ItemId>,
+    weights: HashMap<ItemId, (Option<SystemTime>, u64)>,
 }
 
 impl Thumbs {
@@ -246,6 +247,21 @@ impl Thumbs {
         let image = load(&file)?;
         self.images.insert(item.id, (stamp, image.clone()));
         return Some(image);
+    }
+
+    // Counting the files of a folder takes a while, so it is done once per change.
+    fn weight(&mut self, item: &model::Item) -> (Option<SystemTime>, u64) {
+        let Ok(note) = fs::metadata(&item.path) else { return (None, 0) };
+        let modified = note.modified().ok();
+        if !note.is_dir() {
+            return (modified, note.len());
+        }
+        let known = self.weights.get(&item.id).copied().filter(|(seen, _)| *seen == modified);
+        return known.unwrap_or_else(|| {
+            let counted = (modified, scene::bundle::weight(Path::new(&item.path)));
+            self.weights.insert(item.id, counted);
+            return counted;
+        });
     }
 
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
@@ -303,8 +319,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 || item.modes.values().any(|stored| *stored != Geometry::default())
                 || !item.properties.is_empty();
             let scene = item.kind == ItemKind::Scene;
+            let (modified, bytes) = thumbs.weight(item);
             let problem =
-                if scene && !files { Some(Problem::NoFiles) } else { app.scene_problem(item.id).map(Problem::Failed) };
+                if scene && !files { Some(Problem::NoFiles) } else { app.problem(item.id).map(Problem::Failed) };
             return Item {
                 id: item.id,
                 title: item.title.clone(),
@@ -332,12 +349,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 fps: item.fps,
                 codec: item.codec.clone(),
                 duration: item.duration,
-                bytes: fs::metadata(&item.path).map_or(0, |meta| meta.len()),
-                modified: fs::metadata(&item.path).and_then(|meta| meta.modified()).ok(),
+                bytes,
+                modified,
                 hotkey: item.hotkey.as_ref().map(|bound| bound.combo.clone()),
                 hotkey_scope: item.hotkey.as_ref().map_or_else(proto::HotkeyScope::default, |bound| bound.scope),
                 hotkey_problem: app.item_hotkey_failure(item.id).map(ToString::to_string),
-                sound: item.audio_codec.is_some(),
+                sound: item.has_sound(),
                 properties: item.properties.clone(),
                 problem,
             };

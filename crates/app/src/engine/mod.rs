@@ -3,6 +3,7 @@ pub mod desktop;
 pub mod gif;
 pub mod image;
 pub mod layer;
+pub mod page;
 pub mod scene;
 pub mod still;
 pub mod transition;
@@ -32,6 +33,7 @@ use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
+use crate::engine::page::PageNode;
 use crate::engine::scene::{Change, Manner, Pace, SceneNode};
 use crate::engine::stills::Stills;
 use crate::engine::transitions::{ActiveTransition, Waiting};
@@ -164,16 +166,16 @@ impl Engine {
     }
 
     pub fn unloaded(&self, item: ItemId) -> bool {
-        let scene = self.nodes.get(&item).and_then(Node::scene);
-        return self.unload.unloaded.contains_key(&item) || scene.is_some_and(SceneNode::unloaded);
+        return self.unload.unloaded.contains_key(&item) || self.nodes.get(&item).is_some_and(Node::unloaded);
     }
 
-    pub fn scene_problem(&self, item: ItemId) -> Option<&str> {
-        return self.nodes.get(&item).and_then(Node::scene).and_then(SceneNode::problem);
+    pub fn problem(&self, item: ItemId) -> Option<&str> {
+        return self.nodes.get(&item).and_then(Node::problem);
     }
 
     pub fn shows_cover(&self, item: ItemId) -> bool {
-        return self.nodes.get(&item).and_then(Node::scene).is_some_and(SceneNode::covered);
+        let waits = |scene: &SceneNode| scene.covered();
+        return self.problem(item).is_some() || self.nodes.get(&item).and_then(Node::scene).is_some_and(waits);
     }
 
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
@@ -184,19 +186,26 @@ impl Engine {
         self.scene_files = folder;
     }
 
-    pub fn stop_scenes(&mut self) {
-        self.nodes.values_mut().filter_map(Node::scene_mut).for_each(SceneNode::release);
-    }
-
-    pub fn set_property(&mut self, item: ItemId, name: &str, value: &serde_json::Value) {
-        if let Some(scene) = self.nodes.get_mut(&item).and_then(Node::scene_mut) {
-            scene.set_property(name, value);
+    pub fn stop(&mut self) {
+        for node in self.nodes.values_mut() {
+            match node {
+                Node::Scene(scene) => scene.release(),
+                Node::Page(page) => page.close(),
+                _ => {}
+            }
         }
     }
 
-    pub fn on_scene_changed(&mut self, item: ItemId) -> Change {
-        let scene = self.nodes.get_mut(&item).and_then(Node::scene_mut);
-        let change = scene.map_or(Change::Nothing, SceneNode::update);
+    pub fn set_property(&mut self, item: ItemId, name: &str, value: &serde_json::Value) {
+        match self.nodes.get_mut(&item) {
+            Some(Node::Scene(scene)) => scene.set_property(name, value),
+            Some(Node::Page(page)) => page.set_property(name, value),
+            _ => {}
+        }
+    }
+
+    pub fn on_changed(&mut self, item: ItemId) -> Change {
+        let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
         if matches!(change, Change::First | Change::Failed) {
             self.begin_waiting(item);
         }
@@ -204,12 +213,16 @@ impl Engine {
         return change;
     }
 
-    fn shown_scenes(&self) -> impl Iterator<Item = &SceneNode> {
+    pub fn on_page_tick(&mut self, item: ItemId) {
+        if let Some(page) = self.nodes.get_mut(&item).and_then(Node::page_mut) {
+            page.tick();
+        }
+    }
+
+    // What is on the screen now and answers to the mouse.
+    fn answering(&self) -> impl Iterator<Item = &Node> {
         let shown = self.surfaces.values().filter(|surface| surface.active).filter_map(|surface| surface.item);
-        return shown
-            .filter_map(|item| self.nodes.get(&item))
-            .filter_map(Node::scene)
-            .filter(|scene| scene.is_playing());
+        return shown.filter_map(|item| self.nodes.get(&item)).filter(|node| node.answers());
     }
 
     fn catch_clicks(&mut self) {
@@ -220,7 +233,7 @@ impl Engine {
             }
             return;
         }
-        let grip = self.shown_scenes().find_map(|scene| scene.grip(self.display.frame));
+        let grip = self.answering().find_map(|node| node.grip(self.display.frame));
         if grip.is_some() && self.catcher.is_none() {
             self.catcher = Some(Catcher::new(self.mtm));
         }
@@ -231,7 +244,7 @@ impl Engine {
 
     pub fn press(&mut self, down: bool) {
         self.held = down;
-        self.shown_scenes().for_each(|scene| scene.press(down));
+        self.answering().for_each(|node| node.press(down));
         if !down {
             self.catch_clicks();
         }
@@ -371,7 +384,7 @@ impl Engine {
         if let Some(node) = self.nodes.get_mut(&item)
             && let Some(surface) = self.surfaces.get(key)
         {
-            node.attach(key, surface.window.root());
+            node.attach(key, &surface.window);
         }
     }
 
@@ -513,6 +526,20 @@ impl Engine {
                         idle.push(*item);
                     }
                 }
+                Node::Page(page) => {
+                    let (volume, _, muted) = levels(library, playback, *item);
+                    let was = page.is_playing();
+                    let volume = if muted { 0.0 } else { volume };
+                    let here = page.layers.keys().find(|key| states.get(*key) == Some(&true)).cloned();
+                    page.apply(self.mtm, Pace { playing, speed: 1.0, volume, manner: playback.scenes }, here);
+                    if page.is_playing() {
+                        if !was {
+                            resumed.push(*item);
+                        }
+                    } else if page.loaded() {
+                        idle.push(*item);
+                    }
+                }
                 Node::Image(_) => {}
             }
         }
@@ -534,7 +561,7 @@ impl Engine {
             self.reload_video(item, time, library);
         }
         self.playing = playing_count;
-        let answers = self.shown_scenes().next().is_some();
+        let answers = self.answering().next().is_some();
         if answers != self.watch.is_some() {
             self.watch = answers.then(Watch::start);
         }
@@ -558,6 +585,7 @@ impl Engine {
             ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
             ItemKind::Image => ImageNode::new(&entry.path).map(Node::Image),
             ItemKind::Scene => Some(Node::Scene(Box::new(SceneNode::new(entry, self.scene_files.as_deref())))),
+            ItemKind::Web => Some(Node::Page(Box::new(PageNode::new(entry)))),
         };
     }
 
@@ -574,9 +602,12 @@ impl Engine {
             self.reload_video(item, time, library);
             return;
         }
-        if let Some(scene) = node.scene_mut() {
-            if let Some(entry) = library.items.iter().find(|entry| entry.id == item) {
-                scene.set_path(&entry.path);
+        if matches!(node, Node::Scene(_) | Node::Page(_)) {
+            let entry = library.items.iter().find(|entry| entry.id == item);
+            match (node, entry) {
+                (Node::Scene(scene), Some(entry)) => scene.set_path(&entry.path),
+                (Node::Page(page), Some(entry)) => page.set_path(&entry.path),
+                _ => {}
             }
             return;
         }

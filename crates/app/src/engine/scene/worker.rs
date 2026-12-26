@@ -131,12 +131,12 @@ impl Worker {
             let result = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("the scene crashed".to_string()));
             if let Err(problem) = result {
                 shared.fail(problem);
-                post(Event::SceneChanged { item });
+                post(Event::WallpaperChanged { item });
             }
         };
         if let Err(error) = std::thread::Builder::new().name("scene".to_string()).stack_size(STACK).spawn(body) {
             exchange.fail(error.to_string());
-            post(Event::SceneChanged { item });
+            post(Event::WallpaperChanged { item });
         }
         return Self { commands, exchange };
     }
@@ -166,7 +166,7 @@ fn run(item: ItemId, setup: &Setup, inbox: &Receiver<Command>, exchange: &Exchan
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {
                 if autoreleasepool(|_| stage.draw(item, exchange))? {
-                    post(Event::SceneChanged { item });
+                    post(Event::WallpaperChanged { item });
                 }
             }
         }

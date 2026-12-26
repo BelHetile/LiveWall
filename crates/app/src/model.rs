@@ -26,6 +26,18 @@ pub enum ItemKind {
     Gif,
     Image,
     Scene,
+    Web,
+}
+
+impl ItemKind {
+    // Scenes and pages bring settings of their own.
+    pub fn has_settings(self) -> bool {
+        return matches!(self, Self::Scene | Self::Web);
+    }
+
+    pub fn turns(self) -> bool {
+        return matches!(self, Self::Video | Self::Image);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +146,11 @@ impl<'a> Icon<'a> {
 impl Item {
     pub fn geometry(&self) -> Geometry {
         return self.modes.get(&self.mode).copied().unwrap_or_default();
+    }
+
+    // Only a page itself knows whether it will play something.
+    pub fn has_sound(&self) -> bool {
+        return self.audio_codec.is_some() || self.kind == ItemKind::Web;
     }
 }
 

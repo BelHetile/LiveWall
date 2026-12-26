@@ -3,16 +3,29 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
+
 use crate::engine::desktop::{self, Target};
+use crate::engine::node::Node;
+use crate::engine::page::PageNode;
 use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
 const STILL_EXTENSION: &str = "png";
+const COVER_TIME: f64 = -1.0;
 
 pub enum Still {
     Ready(String),
     Pending(String),
+}
+
+// Pages are not drawn again for a still: the one on the desktop shows how it looks.
+pub enum Portrait {
+    Drawn(CFRetained<CGImage>),
+    Awaited,
+    Cover,
 }
 
 pub struct Stills {
@@ -36,10 +49,7 @@ impl Stills {
         self.scene_files = folder;
     }
 
-    pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility, longest: u32) -> Still {
-        if item.kind == ItemKind::Image && still::accepts(&item.path) {
-            return Still::Ready(item.path.clone());
-        }
+    fn place(&self, item: &Item, time: f64, visibility: Visibility) -> (PathBuf, String) {
         let key = still::item_key(item, still::mtime_secs(&item.path), time);
         let dir = match visibility {
             Visibility::Public => &self.public_dir,
@@ -47,6 +57,31 @@ impl Stills {
         };
         let dest = still::cache_file(dir, &key);
         let path = dest.to_string_lossy().into_owned();
+        return (dest, path);
+    }
+
+    pub fn ensure_page(&mut self, item: &Item, visibility: Visibility, longest: u32, portrait: Portrait) -> Still {
+        // The preview of the author is small, so it stands in only until there is a real picture, under a name of its own.
+        let drawn = self.place(item, 0.0, visibility);
+        let covered = matches!(portrait, Portrait::Cover) && !drawn.0.exists();
+        let (dest, path) = if covered { self.place(item, COVER_TIME, visibility) } else { drawn };
+        if dest.exists() {
+            return Still::Ready(path);
+        }
+        if !matches!(portrait, Portrait::Awaited) && self.pending.insert(path.clone()) {
+            match portrait {
+                Portrait::Drawn(picture) => still::save(item.id, picture, dest),
+                _ => still::generate_cover(item.id, PathBuf::from(&item.path), longest, dest),
+            }
+        }
+        return Still::Pending(path);
+    }
+
+    pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility, longest: u32) -> Still {
+        if item.kind == ItemKind::Image && still::accepts(&item.path) {
+            return Still::Ready(item.path.clone());
+        }
+        let (dest, path) = self.place(item, time, visibility);
         if dest.exists() {
             return Still::Ready(path);
         }
@@ -154,6 +189,15 @@ impl Engine {
         return (targets, stills);
     }
 
+    fn portrait(&mut self, item: ItemId) -> Portrait {
+        let page = self.nodes.get_mut(&item).and_then(Node::page_mut).filter(|page| page.problem().is_none());
+        return match page.map(PageNode::portrait) {
+            Some(Some(picture)) => Portrait::Drawn(picture),
+            Some(None) => Portrait::Awaited,
+            None => Portrait::Cover,
+        };
+    }
+
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
@@ -165,8 +209,14 @@ impl Engine {
                 continue;
             };
             let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else { continue };
-            let longest = self.display.max_px();
-            if let Still::Ready(path) = self.stills.ensure(item, f64::from(time), library.visibility(item), longest) {
+            let (longest, visibility) = (self.display.max_px(), library.visibility(item));
+            let still = if item.kind == ItemKind::Web {
+                let portrait = self.portrait(item_id);
+                self.stills.ensure_page(item, visibility, longest, portrait)
+            } else {
+                self.stills.ensure(item, f64::from(time), visibility, longest)
+            };
+            if let Still::Ready(path) = still {
                 stills.insert(target.space.clone(), path);
             }
         }

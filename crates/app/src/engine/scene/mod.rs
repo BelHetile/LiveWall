@@ -31,6 +31,8 @@ pub enum Change {
     Nothing,
     First,
     Next,
+    // A page has a new picture of itself.
+    Pictured,
     Failed,
 }
 
@@ -185,7 +187,6 @@ impl SceneNode {
         }
     }
 
-    // Where on the screen the scene takes clicks right now.
     pub fn grip(&self, screen: CGRect) -> Option<CGRect> {
         let grip = self.worker.as_ref().filter(|_| self.pace.playing)?.grip()?;
         return Some(self.view.get()?.show(grip, screen));

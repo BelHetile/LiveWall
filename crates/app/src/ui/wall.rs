@@ -516,6 +516,7 @@ pub fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Gif => "GIF",
         ItemKind::Image => "Image",
         ItemKind::Scene => "Scene",
+        ItemKind::Web => "Web Page",
     };
 }
 

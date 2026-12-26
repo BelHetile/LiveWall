@@ -14,6 +14,8 @@ const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
 const MIN_PX: usize = 64;
 
+pub const NOT_TURNED: &str = "Only videos and images can be rotated.";
+
 pub fn turn_exif(orientation: u32, turns: u8) -> u32 {
     let step = usize::from(turns % 4);
     for table in [TURNS, MIRRORED_TURNS] {
@@ -128,7 +130,7 @@ pub fn rotate_file(input: &Path, kind: ItemKind, turns: u8) -> Result<PathBuf, S
     let (temp, target) = match kind {
         ItemKind::Video => (dir.join(format!("{stem}.rotating.mov")), dir.join(format!("{stem}.mov"))),
         ItemKind::Image => (dir.join(format!("{stem}.rotating.{extension}")), input.to_path_buf()),
-        ItemKind::Gif | ItemKind::Scene => return Err("GIFs and scenes can’t be rotated".to_string()),
+        ItemKind::Gif | ItemKind::Scene | ItemKind::Web => return Err(NOT_TURNED.to_string()),
     };
     let written = match kind {
         ItemKind::Video => crate::media::apple::reorient_video(input, &temp, turns).map_err(|error| error.to_string()),
