@@ -83,6 +83,7 @@ stop
 start inspector --env LW_UI_SELECT="Probe Page"; sleep 3
 osascript -e 'tell application "System Events" to tell process "LiveWall" to set position of window 1 to {-330, 30}'; sleep 1; shot inspector
 stop
+source probe/spaces.sh
 echo "=== log"
 log show --last 20m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -30
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true
