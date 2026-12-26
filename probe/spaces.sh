@@ -36,8 +36,15 @@ turn 124 0.05; for n in 1 2 3 4; do quick "turn-$n"; done; sleep 2
 ctl spaces; ctl windows; shot space-2-second; webs
 turn 123 0.05; for n in 5 6 7 8; do quick "turn-$n"; done; sleep 2
 shot space-3-back; ctl windows
-agents() { pgrep -x WallpaperAgent; pgrep -x Dock; }
-a=$(seconds "$(agents)"); b=$(seconds "$(pid)"); for _ in 1 2 3 4 5; do turn 124 1; turn 123 1; done
-echo "10 switches: the system's wallpaper $(less "$(seconds "$(agents)")" "$a") s, LiveWall $(less "$(seconds "$(pid)")" "$b") s"
-for n in 1 2 3 4 5 6 7 8; do sips -Z 500 "$out/turn-$n.png" >/dev/null 2>&1; done
-stop
+agents() { pgrep -x WallpaperAgent; pgrep -x Dock; pgrep -f WallpaperImageExtension; }
+switches() {
+  local a b; a=$(seconds "$(agents)"); b=$(seconds "$(pid)"); for _ in 1 2 3 4 5; do turn 124 1; turn 123 1; done
+  echo "10 switches $1: the system $(less "$(seconds "$(agents)")" "$a") s, LiveWall $(less "$(seconds "$(pid)")" "$b") s"
+}
+turns="$(for n in 1 2 3 4 5 6 7 8; do echo "turn-$n"; done)"; for n in $turns; do sips -Z 500 "$out/$n.png" >/dev/null 2>&1; done
+ctl library add "$root/run/gold.mp4" >/dev/null; ctl apply --item "$(titled gold)" --target default >/dev/null; sleep 6
+switches "with a video"
+pkill -9 -x LiveWall; sleep 2; shot space-4-system-first; turn 124 2; shot space-5-system-second; turn 123 2
+switches "without LiveWall"
+start spaces-again; sleep 4; ctl desktop | head -c 900; echo; stop; sleep 2; shot space-6-restored
+app="$root/run/before/LiveWall.app"; start spaces-old; sleep 4; conceal; switches "with a video, old version"; stop; app="$new"

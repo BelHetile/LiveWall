@@ -63,6 +63,7 @@ osascript -e 'tell application "Safari" to quit' >/dev/null 2>&1; sleep 1
 ctl library remove "$page"; sleep 6; echo "left after removal: $(find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null)"
 stop
 source probe/spaces.sh
+kept="$data"; source probe/sound.sh; data="$kept"
 echo "=== log"
 log show --last 20m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -30
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true

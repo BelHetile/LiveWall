@@ -12,6 +12,12 @@ kinds() { ctl library list | tr '{' '\n' | grep "\"kind\":\"$1\"" | of; }
 press() { osascript -e "tell application \"System Events\" to $1" >/dev/null 2>&1; }
 raise() { press 'set frontmost of process "LiveWall" to true'; sleep 1; }
 
+titled() { ctl library list | python3 -c 'import json, sys; print(next((str(item[sys.argv[2]]) for item in json.load(sys.stdin)["data"]["items"] if item["title"] == sys.argv[1]), ""))' "$1" "${2:-id}"; }
+seam() {
+  run/flash 2.5 > run/flash.txt & local eye=$!; sleep 0.5; ctl apply --item "$2" --target default "${@:3}" >/dev/null; wait $eye
+  echo "$1: $(cat run/flash.txt)"; sleep 1
+}
+
 compare() {
   local name="$1"; app="$2"; data="$root/run/data-$1"; rm -rf "$data"
   echo "=== $name version"
@@ -27,22 +33,35 @@ compare() {
   echo "speed 2 asked for, the video plays at $(ctl current | sed -E 's/.*"rate":([0-9.]+).*/\1/')"
   ctl settings set '{"optimize_on_import":true}' >/dev/null
   ctl library add "$root/run/fast.gif" >/dev/null; sleep 8
-  echo "20 frames of a GIF, 2 s in a browser: $(ctl library list | tr '{' '\n' | grep '"title":"fast"' | grep -o '"duration":[0-9.]*\|"kind":"[a-z]*"\|"optimized":[a-z]*' | tr '\n' ' ')"
-  ctl library add "$root/run/huge.png" >/dev/null; huge=$(ctl library list | tr '{' '\n' | grep '"title":"huge"' | of)
+  echo "20 frames of a GIF, 2 s in a browser: $(titled fast duration) s as a $(titled fast kind)"
+  ctl library add "$root/run/huge.png" >/dev/null; huge=$(titled huge)
   ctl apply --item "$huge" --target default >/dev/null; sleep 4; conceal; shot "$name-huge"; echo "memory with a 20000 pixels wide picture: $(ps -o rss= -p "$(pid)") KB"
   ctl apply --item "$picture" --target default >/dev/null; sleep 1
   echo "the system asks to quit: $(osascript -e "tell application \"$app\" to quit" 2>&1)"; sleep 4
   echo "still running: $(pid)"; stop
 
+  start "$name-seams"
+  ctl settings set '{"optimize_on_import":false,"scenes":{"listen":false}}' >/dev/null
+  ctl library add "$root/run/blue.mp4" "$root/run/gold.mp4" "$root/run/green.png" >/dev/null
+  local blue gold green; blue=$(titled blue); gold=$(titled gold); green=$(titled green)
+  ctl apply --item "$green" --target default -t none >/dev/null; sleep 3; conceal
+  for _ in 1 2 3; do
+    seam "picture to video, at once" "$blue" -t none
+    seam "video to video, at once" "$gold" -t none
+    seam "video to video, sweep of 0.3 s" "$blue" -t left --duration 0.3
+    seam "video to picture, at once" "$green" -t none
+  done
+  ctl pause >/dev/null; seam "paused, picture to video" "$gold" -t none; ctl resume >/dev/null
+  stop
   start "$name-preview" --env LW_UI_SELECT=clip-h264-720p60; sleep 4
   shot "$name-library"; busy "preview in an open library"
   raise; press 'keystroke "w" using command down'; sleep 2; shot "$name-closed"; busy "preview in a closed library"
   stop
 
   start "$name-style" --env LW_UI_SETTINGS=1; sleep 3; raise
-  osascript probe/press.applescript "Save as Style…" > "$out/$name-press.txt" 2>&1 &
-  sleep 10; shot "$name-style"; press 'keystroke "a" using command down'; press 'key code 51'; press 'key code 36'; sleep 4
-  shot "$name-nameless"; echo "after saving a style without a name LiveWall runs: $([ -n "$(pid)" ] && echo yes || echo no)"; kill %1 2>/dev/null
+  case $(sw_vers -productVersion) in 15*) out/mouse 0.317 0.670 0.317 0.670;; *) out/mouse 0.319 0.692 0.319 0.692;; esac >/dev/null
+  sleep 2; shot "$name-style"; press 'keystroke "a" using command down'; press 'key code 51'; press 'key code 36'; sleep 4
+  shot "$name-nameless"; echo "after saving a style without a name LiveWall runs: $([ -n "$(pid)" ] && echo yes || echo no)"
   stop
 
   start "$name-many"
@@ -61,6 +80,9 @@ for n in 1 2 3 4 5 6 7 8; do cp probe/clock/preview.png "run/pics/$n.png"; done
 for n in $(seq 140); do cp probe/clock/preview.png "run/many/m$n.png"; done
 ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=320x240:rate=100 -frames:v 20 -loop 0 run/fast.gif
 ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=20000x2400:rate=1 -frames:v 1 run/huge.png
+swiftc -O probe/flash.swift -o run/flash
+solid() { ffmpeg -y -loglevel error -f lavfi -i "color=c=$1:size=1280x720:rate=30" "${@:2}"; }
+solid 0x2060e0 -t 4 -c:v libx264 -pix_fmt yuv420p run/blue.mp4; solid 0xe0a020 -t 4 -c:v libx264 -pix_fmt yuv420p run/gold.mp4; solid 0x20c040 -frames:v 1 run/green.png
 new="$app"; kept="$data"
 git fetch -q --depth 1 origin 4195c2769401072ccc664ac092aca21f5d85f87d && git worktree add -q --detach run/old 4195c2769401072ccc664ac092aca21f5d85f87d
 (cd run/old && CARGO_TARGET_DIR="$root/target/old" cargo build --locked --features livewall/test-support --bin LiveWall --bin lwctl 2>&1 | tail -1)
