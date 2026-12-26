@@ -8,6 +8,7 @@ mod layout;
 mod menus;
 mod motion;
 mod picker;
+mod recorder;
 mod settings;
 mod sidebar;
 mod state;

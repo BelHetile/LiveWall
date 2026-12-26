@@ -1,40 +1,32 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
-};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezelStyle, NSButton, NSColor, NSControl, NSEvent, NSEventModifierFlags, NSFont,
-    NSForegroundColorAttributeName, NSGridCell, NSGridCellPlacement, NSGridRowAlignment,
-    NSGridView, NSLineBreakMode, NSPopUpButton, NSResponder, NSSlider, NSStackView,
-    NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowStyleMask,
-    NSWindowToolbarStyle,
+    NSButton, NSColor, NSControl, NSFont, NSGridCell, NSGridCellPlacement, NSGridRowAlignment,
+    NSGridView, NSLineBreakMode, NSPopUpButton, NSSlider, NSStackView, NSTabViewController,
+    NSTabViewControllerTabStyle, NSTabViewItem, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSView, NSViewController, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGRect, CGSize};
-use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSObject,
-    NSObjectProtocol, NSString,
-};
-use proto::{HotkeyAction, HotkeyScope, Request, ResponseBody};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSObjectProtocol, NSString};
+use proto::{HotkeyAction, Request};
 use serde_json::{Value, json};
 
 use crate::app;
 use crate::hotkey;
 use crate::i18n::{self, Arg, tr, trf};
-use crate::model::{AppearanceMode, ItemId};
-use crate::ui::controls::{self, control, view};
-use crate::ui::inspector::{dragging, value_field};
-use crate::ui::{changed, dialogs, layout, ns, submit, windows};
+use crate::model::AppearanceMode;
+use crate::ui::controls::{self, control, dragging, value_field, view};
+use crate::ui::recorder::{Bind, Recorder};
+use crate::ui::{layout, ns, submit, windows};
 
 const INSET: CGFloat = 20.0;
 const SECTION_GAP: CGFloat = 14.0;
 const NOTE_WIDTH: CGFloat = 300.0;
 const CHECKBOX_INDENT: CGFloat = 20.0;
-const SLIDER_WIDTH: CGFloat = 160.0;
 const LOGIN: isize = 1;
 const OPEN_LIBRARY: isize = 2;
 const PAUSE: isize = 3;
@@ -140,228 +132,6 @@ define_class!(
         }
     }
 );
-
-#[derive(Clone, Copy)]
-pub(crate) enum Bind {
-    Action(HotkeyAction),
-    Item(ItemId),
-}
-
-pub(crate) struct RecorderIvars {
-    bind: Bind,
-    scope: Cell<HotkeyScope>,
-    recording: Cell<bool>,
-}
-
-define_class!(
-    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = RecorderIvars]
-    pub(crate) struct Recorder;
-
-    unsafe impl NSObjectProtocol for Recorder {}
-
-    impl Recorder {
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(canBecomeKeyView))]
-        fn can_become_key_view(&self) -> bool {
-            false
-        }
-
-        #[unsafe(method(becomeFirstResponder))]
-        fn become_first_responder(&self) -> bool {
-            self.begin();
-            true
-        }
-
-        #[unsafe(method(resignFirstResponder))]
-        fn resign_first_responder(&self) -> bool {
-            self.end();
-            true
-        }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {
-            if let Some(window) = self.window() {
-                window.makeFirstResponder(Some(self));
-            }
-        }
-
-        #[unsafe(method(keyDown:))]
-        fn key_down(&self, event: &NSEvent) {
-            self.key(event);
-        }
-
-        #[unsafe(method(performKeyEquivalent:))]
-        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            if self.ivars().recording.get() {
-                self.key(event);
-                true
-            } else {
-                false
-            }
-        }
-    }
-);
-
-impl Recorder {
-    pub(crate) fn new(mtm: MainThreadMarker, bind: Bind) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(RecorderIvars {
-            bind,
-            scope: Cell::new(HotkeyScope::Desktop),
-            recording: Cell::new(false),
-        });
-        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-        this.setBezelStyle(NSBezelStyle::Push);
-        this.widthAnchor()
-            .constraintGreaterThanOrEqualToConstant(SLIDER_WIDTH)
-            .setActive(true);
-        return this;
-    }
-
-    fn show(&self, combo: Option<&proto::KeyCombo>) {
-        self.show_text(combo.map(hotkey::display).as_deref());
-    }
-
-    pub(crate) fn show_text(&self, text: Option<&str>) {
-        if self.ivars().recording.get() {
-            return;
-        }
-        self.setHighlighted(false);
-        self.setTitle(&ns(&text.map_or_else(|| tr("None"), str::to_owned)));
-    }
-
-    pub(crate) fn set_scope(&self, scope: HotkeyScope) {
-        self.ivars().scope.set(scope);
-    }
-
-    fn warn(&self, message: &str) {
-        let key: &NSAttributedStringKey = unsafe { NSForegroundColorAttributeName };
-        let color = NSColor::systemRedColor();
-        let attributes = NSDictionary::from_slices(&[key], &[&*color as &AnyObject]);
-        let title = unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &ns(message),
-                Some(&attributes),
-            )
-        };
-        self.setAttributedTitle(&title);
-    }
-
-    fn begin(&self) {
-        self.ivars().recording.set(true);
-        self.setHighlighted(true);
-        self.setTitle(&ns(&tr("Type Shortcut…")));
-        recording(true);
-    }
-
-    fn end(&self) {
-        self.ivars().recording.set(false);
-        recording(false);
-    }
-
-    fn finish(&self) {
-        if let Some(window) = self.window() {
-            window.makeFirstResponder(None);
-        }
-    }
-
-    fn key(&self, event: &NSEvent) {
-        let bind = self.ivars().bind;
-        let scope = self.ivars().scope.get();
-        let code = event.keyCode();
-        match code {
-            controls::KEY_ESCAPE => return self.finish(),
-            controls::KEY_DELETE | controls::KEY_FORWARD_DELETE => {
-                let _ = rebind(bind, scope, None);
-                return self.finish();
-            }
-            _ => {}
-        }
-        let Some(name) = hotkey::key_name(u32::from(code)) else {
-            return self.warn(&tr("Unsupported Key"));
-        };
-        let flags = event.modifierFlags();
-        let mut parts: Vec<&str> = [
-            (NSEventModifierFlags::Control, "ctrl"),
-            (NSEventModifierFlags::Option, "opt"),
-            (NSEventModifierFlags::Shift, "shift"),
-            (NSEventModifierFlags::Command, "cmd"),
-        ]
-        .into_iter()
-        .filter(|(flag, _)| flags.contains(*flag))
-        .map(|(_, part)| part)
-        .collect();
-        parts.push(name);
-        match rebind(bind, scope, Some(parts.join("+"))) {
-            Ok(()) => self.finish(),
-            Err(message) => self.warn(&message),
-        }
-    }
-}
-
-fn rebind(bind: Bind, scope: HotkeyScope, combo: Option<String>) -> Result<(), String> {
-    let response = match bind {
-        Bind::Action(action) => app::with(|app| app.set_hotkey(action, combo)),
-        Bind::Item(item) => app::with(|app| app.set_item_hotkey(item, combo.as_deref(), scope)),
-    }
-    .ok_or_else(|| tr("LiveWall is busy"))?;
-    return match response.body {
-        ResponseBody::Ok { data } => {
-            if let Bind::Item(_) = bind {
-                if let Some(moved) = data.get("moved").and_then(Value::as_str) {
-                    let moved = moved.to_owned();
-                    DispatchQueue::main().exec_async(move || dialogs::notice(&moved));
-                }
-                DispatchQueue::main().exec_async(changed);
-            }
-            Ok(())
-        }
-        ResponseBody::Err(body) => Err(body.message),
-    };
-}
-
-pub(crate) fn rescope(item: ItemId, scope: HotkeyScope) {
-    DispatchQueue::main().exec_async(move || {
-        let combo = app::with(|app| {
-            app.library()
-                .items
-                .iter()
-                .find(|entry| entry.id == item)
-                .and_then(|entry| entry.hotkey.as_ref())
-                .map(|bound| hotkey::format(&bound.combo))
-        })
-        .flatten();
-        let Some(combo) = combo else {
-            return;
-        };
-        if let Err(message) = rebind(Bind::Item(item), scope, Some(combo)) {
-            dialogs::notice(&message);
-        }
-    });
-}
-
-pub(crate) fn unbind(item: ItemId) {
-    DispatchQueue::main().exec_async(move || {
-        if let Err(message) = rebind(Bind::Item(item), HotkeyScope::Desktop, None) {
-            dialogs::notice(&message);
-        }
-    });
-}
-
-fn recording(on: bool) {
-    DispatchQueue::main().exec_async(move || {
-        app::with(|app| app.record_hotkey(on));
-        if !on {
-            sync();
-        }
-    });
-}
 
 struct Panel {
     window: Retained<NSWindow>,
@@ -618,7 +388,7 @@ impl Panel {
             }
         }
         for recorder in &self.recorders {
-            if let Bind::Action(action) = recorder.ivars().bind {
+            if let Bind::Action(action) = recorder.bind() {
                 recorder.show(hotkeys.get(action));
             }
         }
@@ -710,7 +480,7 @@ impl Builder {
             )
         };
         slider.setTag(tag);
-        layout::fixed_width(&slider, SLIDER_WIDTH);
+        layout::fixed_width(&slider, controls::SLIDER_WIDTH);
         let field = value_field(self.mtm, "", suffix, 0);
         field.setTag(tag);
         unsafe {

@@ -6,13 +6,13 @@ use objc2::{
     AllocAnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
-    NSControlSize, NSEvent, NSEventType, NSFont, NSFontTextStyleHeadline, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSGridCellPlacement, NSGridView, NSImageView,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSScreen,
-    NSScrollView, NSSegmentDistribution, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
-    NSStackView, NSStackViewDistribution, NSStackViewGravity, NSTextAlignment, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewController,
+    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlSize, NSEvent,
+    NSFont, NSFontTextStyleHeadline, NSFontWeightRegular, NSForegroundColorAttributeName,
+    NSGridCellPlacement, NSGridView, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSPopUpButton, NSScreen, NSScrollView, NSSegmentDistribution,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
+    NSStackViewGravity, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewController,
 };
 use objc2_av_foundation::{
     AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
@@ -21,8 +21,8 @@ use objc2_av_foundation::{
 use objc2_core_foundation::{CGFloat, CGRect};
 use objc2_core_media::CMTime;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNumberFormatter,
-    NSNumberFormatterStyle, NSObject, NSObjectProtocol, NSString, NSTimer,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject, NSObjectProtocol,
+    NSString, NSTimer,
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 use proto::{FillMode, Geometry, HotkeyScope, Request};
@@ -34,7 +34,7 @@ use crate::i18n::{self, Arg, tr, trf};
 use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
-use crate::ui::settings::{Bind, Recorder, rescope, unbind};
+use crate::ui::recorder::{Bind, Recorder, rescope, unbind};
 use crate::ui::state::{Marker, Scope, TAG_ALL, desktop_name, duration, markers, wallpaper_title};
 use crate::ui::view::{Item, Library};
 use crate::ui::{Ui, context, controls, folders, layout, ns, submit, update};
@@ -42,7 +42,6 @@ use crate::ui::{Ui, context, controls, folders, layout, ns, submit, update};
 const PREVIEW_ASPECT: CGFloat = 10.0 / 16.0;
 const PREVIEW_RADIUS: CGFloat = 8.0;
 const INSET: CGFloat = 16.0;
-const VALUE_WIDTH: CGFloat = 56.0;
 const VOLUME_ON: f64 = 0.6;
 const VOLUME: isize = 1;
 const SPEED: isize = 2;
@@ -133,7 +132,7 @@ define_class!(
         fn slide(&self, sender: &NSSlider) {
             let tag = sender.tag();
             let value = if tag == SPEED { speed_from_slider(sender.doubleValue()) } else { sender.doubleValue() };
-            adjust(tag, value, dragging(self.mtm()));
+            adjust(tag, value, controls::dragging(self.mtm()));
         }
 
         #[unsafe(method(typed:))]
@@ -379,16 +378,6 @@ fn tagged(slider: &NSSlider, field: &NSTextField, tag: isize, target: &AnyObject
     wire(field, target, sel!(typed:));
 }
 
-pub fn dragging(mtm: MainThreadMarker) -> bool {
-    let event = NSApplication::sharedApplication(mtm).currentEvent();
-    return event.is_some_and(|event| {
-        matches!(
-            event.r#type(),
-            NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
-        )
-    });
-}
-
 #[allow(clippy::cast_possible_truncation)]
 fn commit(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Option<bool>) {
     let request = Request::SetItem {
@@ -486,39 +475,6 @@ fn separator(mtm: MainThreadMarker) -> Retained<NSBox> {
     let line = NSBox::new(mtm);
     line.setBoxType(NSBoxType::Separator);
     return line;
-}
-
-pub fn value_field(
-    mtm: MainThreadMarker,
-    prefix: &str,
-    suffix: &str,
-    digits: usize,
-) -> Retained<NSTextField> {
-    let formatter = NSNumberFormatter::new();
-    formatter.setNumberStyle(NSNumberFormatterStyle::DecimalStyle);
-    formatter.setUsesGroupingSeparator(false);
-    formatter.setLenient(true);
-    formatter.setMinimumFractionDigits(digits);
-    formatter.setMaximumFractionDigits(digits);
-    if !prefix.is_empty() {
-        formatter.setPositivePrefix(Some(&ns(prefix)));
-    }
-    formatter.setPositiveSuffix(Some(&ns(suffix)));
-    formatter.setNegativeSuffix(Some(&ns(suffix)));
-    let field = NSTextField::textFieldWithString(&ns(""), mtm);
-    field.setFormatter(Some(&formatter));
-    field.setControlSize(NSControlSize::Small);
-    let digits_font =
-        NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe {
-            NSFontWeightRegular
-        });
-    field.setFont(Some(&digits_font));
-    field.setAlignment(NSTextAlignment::Right);
-    field
-        .widthAnchor()
-        .constraintEqualToConstant(VALUE_WIDTH)
-        .setActive(true);
-    return field;
 }
 
 fn slider(mtm: MainThreadMarker, min: f64, max: f64) -> Retained<NSSlider> {
@@ -796,7 +752,7 @@ impl Inspector {
             (scrub.retain(), time.retain());
         self.timer = Some(schedule_block(0.25, true, move || {
             let seconds = unsafe { player.currentTime().seconds() };
-            if seconds.is_finite() && length > 0.0 && !dragging(scrub.mtm()) {
+            if seconds.is_finite() && length > 0.0 && !controls::dragging(scrub.mtm()) {
                 let seconds = seconds % length;
                 scrub.setDoubleValue(seconds);
                 if time.currentEditor().is_none() {
@@ -830,7 +786,7 @@ impl Inspector {
         time.setControlSize(NSControlSize::Small);
         time.setFont(Some(&digits));
         time.setAlignment(NSTextAlignment::Right);
-        layout::fixed_width(&time, VALUE_WIDTH);
+        layout::fixed_width(&time, controls::VALUE_WIDTH);
         wire(&time, target, sel!(seekTo:));
         let length = label(
             mtm,
@@ -963,10 +919,10 @@ impl Inspector {
         layout::fixed_width(&mute, widest);
         wire(&mute, target, sel!(mute:));
         let volume = slider(mtm, 0.0, 100.0);
-        let volume_value = value_field(mtm, "", "%", 0);
+        let volume_value = controls::value_field(mtm, "", "%", 0);
         tagged(&volume, &volume_value, VOLUME, target);
         let speed = slider(mtm, 0.0, 1.0);
-        let speed_value = value_field(mtm, "", "×", 2);
+        let speed_value = controls::value_field(mtm, "", "×", 2);
         tagged(&speed, &speed_value, SPEED, target);
         let blank = NSView::new(mtm);
         let playback = form(
@@ -992,11 +948,17 @@ impl Inspector {
         mode.setControlSize(NSControlSize::Small);
         wire(&mode, target, sel!(fill:));
         let offsets = [
-            (slider(mtm, -100.0, 100.0), value_field(mtm, "+", " px", 0)),
-            (slider(mtm, -100.0, 100.0), value_field(mtm, "+", " px", 0)),
+            (
+                slider(mtm, -100.0, 100.0),
+                controls::value_field(mtm, "+", " px", 0),
+            ),
+            (
+                slider(mtm, -100.0, 100.0),
+                controls::value_field(mtm, "+", " px", 0),
+            ),
             (
                 slider(mtm, ZOOM_MIN, ZOOM_MAX),
-                value_field(mtm, "", "×", 2),
+                controls::value_field(mtm, "", "×", 2),
             ),
         ];
         for ((control, field), tag) in offsets.iter().zip([HORIZONTAL, VERTICAL, ZOOM]) {

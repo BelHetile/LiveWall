@@ -3,14 +3,15 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{
-    NSBezierPath, NSButton, NSCompositingOperation, NSControl, NSControlStateValue,
-    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSLayoutAttribute, NSMenuItem,
-    NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSApplication, NSBezierPath, NSButton, NSCompositingOperation, NSControl, NSControlSize,
+    NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSEventType, NSFont,
+    NSFontWeightRegular, NSImage, NSLayoutAttribute, NSMenuItem, NSStackView, NSTextAlignment,
+    NSTextField, NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::NSArray;
+use objc2_foundation::{NSArray, NSNumberFormatter, NSNumberFormatterStyle};
 
-use crate::ui::ns;
+use crate::ui::{layout, ns};
 
 pub const KEY_RETURN: u16 = 36;
 pub const KEY_ENTER: u16 = 76;
@@ -22,6 +23,8 @@ pub const KEY_DELETE: u16 = 51;
 pub const KEY_FORWARD_DELETE: u16 = 117;
 pub const KEY_ESCAPE: u16 = 53;
 pub const KEY_DIGITS: [u16; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25];
+pub const VALUE_WIDTH: CGFloat = 56.0;
+pub const SLIDER_WIDTH: CGFloat = 160.0;
 
 pub fn view<T: AsRef<NSView>>(view: &Retained<T>) -> Retained<NSView> {
     let view: &NSView = (**view).as_ref();
@@ -109,4 +112,44 @@ pub fn state(on: bool) -> NSControlStateValue {
 
 pub fn is_on(button: &NSButton) -> bool {
     return button.state() == NSControlStateValueOn;
+}
+
+pub fn dragging(mtm: MainThreadMarker) -> bool {
+    let event = NSApplication::sharedApplication(mtm).currentEvent();
+    return event.is_some_and(|event| {
+        matches!(
+            event.r#type(),
+            NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+        )
+    });
+}
+
+pub fn value_field(
+    mtm: MainThreadMarker,
+    prefix: &str,
+    suffix: &str,
+    digits: usize,
+) -> Retained<NSTextField> {
+    let formatter = NSNumberFormatter::new();
+    formatter.setNumberStyle(NSNumberFormatterStyle::DecimalStyle);
+    formatter.setUsesGroupingSeparator(false);
+    formatter.setLenient(true);
+    formatter.setMinimumFractionDigits(digits);
+    formatter.setMaximumFractionDigits(digits);
+    if !prefix.is_empty() {
+        formatter.setPositivePrefix(Some(&ns(prefix)));
+    }
+    formatter.setPositiveSuffix(Some(&ns(suffix)));
+    formatter.setNegativeSuffix(Some(&ns(suffix)));
+    let field = NSTextField::textFieldWithString(&ns(""), mtm);
+    field.setFormatter(Some(&formatter));
+    field.setControlSize(NSControlSize::Small);
+    let digits_font =
+        NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe {
+            NSFontWeightRegular
+        });
+    field.setFont(Some(&digits_font));
+    field.setAlignment(NSTextAlignment::Right);
+    layout::fixed_width(&field, VALUE_WIDTH);
+    return field;
 }
