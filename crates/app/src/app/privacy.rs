@@ -122,9 +122,9 @@ pub enum Title {
     Private,
 }
 
-pub fn menu_title(library: &Library, unlocked: bool, privacy: &Privacy) -> Option<Title> {
+pub fn menu_title(library: &Library, space: Option<&str>, unlocked: bool, privacy: &Privacy) -> Option<Title> {
     let reveal = reveals_desktop(unlocked, privacy);
-    let id = library.resolve(None, reveal)?;
+    let id = library.resolve(space, reveal)?;
     if !unlocked && library.is_private_id(id) {
         return Some(Title::Private);
     }
@@ -642,13 +642,16 @@ mod tests {
         library.items.iter_mut().for_each(|item| item.title = item.path.clone());
         library.placement.default.item = Some(hidden);
         library.placement.safe_default = Some(open);
-        assert_eq!(menu_title(&library, false, &Privacy::default()), Some(Title::Private));
-        assert_eq!(menu_title(&library, false, &hiding(true)), Some(Title::Name("/open.png".into())));
-        assert_eq!(menu_title(&library, true, &Privacy::default()), Some(Title::Name("/hidden.png".into())));
+        assert_eq!(menu_title(&library, None, false, &Privacy::default()), Some(Title::Private));
+        assert_eq!(menu_title(&library, None, false, &hiding(true)), Some(Title::Name("/open.png".into())));
+        assert_eq!(menu_title(&library, None, true, &Privacy::default()), Some(Title::Name("/hidden.png".into())));
         library.placement.default.item = Some(open);
-        assert_eq!(menu_title(&library, false, &Privacy::default()), Some(Title::Name("/open.png".into())));
+        assert_eq!(menu_title(&library, None, false, &Privacy::default()), Some(Title::Name("/open.png".into())));
+        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), geometry_override: None });
+        assert_eq!(menu_title(&library, Some("S"), false, &Privacy::default()), Some(Title::Private));
+        assert_eq!(menu_title(&library, Some("T"), false, &Privacy::default()), Some(Title::Name("/open.png".into())));
         library.placement.default.item = None;
-        assert_eq!(menu_title(&library, false, &Privacy::default()), None);
+        assert_eq!(menu_title(&library, None, false, &Privacy::default()), None);
     }
 
     #[test]

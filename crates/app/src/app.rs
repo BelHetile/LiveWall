@@ -280,7 +280,7 @@ impl App {
         let menu = Menu::install(
             mtm,
             &MenuState {
-                title: current_title(&library, unlocked, &settings.privacy),
+                title: current_title(&library, None, unlocked, &settings.privacy),
                 paused: false,
                 status: None,
                 muted: settings.muted,
@@ -1046,9 +1046,7 @@ impl App {
     }
 
     fn showing_item(&self) -> Option<ItemId> {
-        let (spaces, current) = self.desktops();
-        let space = spaces.into_iter().nth(current)?;
-        return self.library.resolve(Some(&space), self.reveals_desktop());
+        return self.library.resolve(self.current_space().as_deref(), self.reveals_desktop());
     }
 
     fn run_menu(&mut self, action: MenuAction) {
@@ -1098,9 +1096,10 @@ impl App {
     }
 
     fn sync_menu(&self) {
+        let space = self.current_space();
         self.menu.update(
             &MenuState {
-                title: current_title(&self.library, self.unlocked, &self.settings.privacy),
+                title: current_title(&self.library, space.as_deref(), self.unlocked, &self.settings.privacy),
                 paused: self.paused,
                 status: self.pause_reason().map(|reason| reason.text(&self.strings)),
                 muted: self.settings.muted,
@@ -1238,6 +1237,11 @@ impl App {
         return (spaces, current);
     }
 
+    fn current_space(&self) -> Option<String> {
+        let (spaces, current) = self.desktops();
+        return spaces.into_iter().nth(current);
+    }
+
     pub fn optimize_progress(&self, item: ItemId) -> Option<f64> {
         return match self.optimize.status(item)? {
             optimize::JobState::Queued => Some(0.0),
@@ -1278,7 +1282,7 @@ impl App {
     }
 
     fn current_item(&self) -> Option<ItemId> {
-        return self.library.resolve(None, self.unlocked);
+        return self.library.resolve(self.current_space().as_deref(), self.unlocked);
     }
 
     fn state(&self) -> StateReport {
@@ -1407,7 +1411,7 @@ impl App {
             return;
         }
         let selection = if self.settings.shuffle { Selection::Random } else { Selection::Next };
-        let _ = self.select(selection, None);
+        let _ = self.select_on(&ApplyTarget::Default, selection, None);
     }
 
     fn deny(&self, request: &Request) -> Option<Response> {
@@ -2008,7 +2012,7 @@ impl App {
             self.library.placement.shortcut_lock_back,
         );
         if let Some(desktop) = plan.desktop {
-            let target = self.hotkey_target();
+            let target = self.current_target();
             if !back {
                 self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
             }
@@ -2045,16 +2049,13 @@ impl App {
     }
 
     fn showing_raw(&self) -> Option<ItemId> {
-        let (spaces, current) = self.desktops();
-        let space = spaces.into_iter().nth(current);
-        return self.library.resolve(space.as_deref(), true);
+        return self.library.resolve(self.current_space().as_deref(), true);
     }
 
-    fn hotkey_target(&self) -> ApplyTarget {
-        let (spaces, current) = self.desktops();
-        return spaces
-            .into_iter()
-            .nth(current)
+    // The desktop in view when it has a wallpaper of its own, otherwise what all the others share.
+    fn current_target(&self) -> ApplyTarget {
+        return self
+            .current_space()
             .filter(|space| {
                 self.library.placement.spaces.get(space).is_some_and(|assignment| assignment.item.is_some())
             })
@@ -2275,18 +2276,28 @@ impl App {
     }
 
     fn select(&mut self, selection: Selection, transition: Option<&proto::Transition>) -> Response {
+        return self.select_on(&self.current_target(), selection, transition);
+    }
+
+    fn select_on(
+        &mut self,
+        target: &ApplyTarget,
+        selection: Selection,
+        transition: Option<&proto::Transition>,
+    ) -> Response {
         let ids = self.selectable_ids();
         if ids.is_empty() {
             return Response::err(ErrorCode::NotFound, "library is empty");
         }
-        let current = self.current_item().and_then(|id| ids.iter().position(|existing| *existing == id));
+        let space = if let ApplyTarget::Space { space } = target { Some(space.as_str()) } else { None };
+        let current = self.library.resolve(space, self.unlocked);
+        let current = current.and_then(|id| ids.iter().position(|existing| *existing == id));
         let index = match selection {
             Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
             Selection::Previous => current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len()),
             Selection::Random => random::index_but(ids.len(), current),
         };
-        self.library.placement.default.item = Some(ids[index]);
-        self.library.remember(None, Some(ids[index]));
+        self.apply_target(Some(ids[index]), target);
         self.persist_library();
         self.reapply_with(transition);
         self.restart_rotation();
@@ -2398,8 +2409,13 @@ fn validation_message(strings: &Strings, error: &hotkey::ValidationError, combo:
     };
 }
 
-fn current_title(library: &Library, unlocked: bool, privacy: &crate::model::Privacy) -> Option<String> {
-    return privacy::menu_title(library, unlocked, privacy).map(|title| match title {
+fn current_title(
+    library: &Library,
+    space: Option<&str>,
+    unlocked: bool,
+    privacy: &crate::model::Privacy,
+) -> Option<String> {
+    return privacy::menu_title(library, space, unlocked, privacy).map(|title| match title {
         privacy::Title::Name(name) => name,
         privacy::Title::Private => i18n::tr("Private wallpaper"),
     });
