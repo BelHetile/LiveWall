@@ -79,11 +79,11 @@ impl View {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn new(layer: CGRect, screen: CGSize, scale: f64) -> Option<Self> {
         let (width, height) = (layer.size.width * scale, layer.size.height * scale);
-        let longest = width.max(height);
-        if !longest.is_finite() || width < 1.0 || height < 1.0 {
+        let visible = |length: f64| length.is_finite() && length >= 1.0;
+        if !visible(width) || !visible(height) {
             return None;
         }
-        let reduce = (MAX_SIDE / longest).min(1.0);
+        let reduce = (MAX_SIDE / width.max(height)).min(1.0);
         let side = |length: f64| ((length * reduce).round() as u32).max(1);
         // Core Animation counts from the bottom of the screen, the pointer from its top.
         let corner = CGPoint::new(layer.origin.x, screen.height - layer.origin.y - layer.size.height);
