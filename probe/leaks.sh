@@ -9,24 +9,18 @@ holders() {
   echo "  held at ${where:-nowhere}"; [ -z "$where" ] && { sudo heap --addresses=WKWebView "$(pid)" 2>/dev/null | grep 0x | head -5; return; }
   sudo leaks --trace="$where" "$(pid)" 2>/dev/null | grep -v -E '^(Process|Path|Load|Identifier|Version|Code|Platform|Parent|Date|Launch|OS|Report|Analysis|Physical|Idle)' | cut -c1-230 | head -${1:-70}
 }
-views_now() { echo "  $1: views $(views), web processes $(pgrep -f WebKit.WebContent | wc -l | tr -d ' ')"; }
-way() {
-  local without="$1"
-  echo "=== without $without"
-  data="$root/run/data-way-$1"; rm -rf "$data"; start "way-$1-first" --env LIVEWALL_TEST_UNLOCKED=1
+boot() {
+  echo "=== a page that is there from the start: $1"
+  data="$root/run/data-boot"; rm -rf "$data"; start "boot-$1-first"
   ctl settings set '{"scenes":{"listen":false},"muted":true}' >/dev/null
-  ctl library add "$root/probe/clock" >/dev/null; local page folder; page=$(kinds web)
-  ctl apply --item "$page" --target default >/dev/null; sleep 5; conceal
-  [ "$without" = photo ] || { ctl set-property "$page" photo "$root/run/photos/photo 2.png" >/dev/null; sleep 1; }
-  folder=$(ctl folder create Vault | of); ctl library move "$page" --folder "$folder" >/dev/null; ctl folder lock "$folder" --locked true >/dev/null; sleep 6
-  views_now "in the folder"
-  [ "$without" = restart ] || { stop; start "way-$1" --env LIVEWALL_TEST_UNLOCKED=1; sleep 5; conceal; views_now "after a restart"; }
-  [ "$without" = move ] || { ctl library move "$page" >/dev/null; sleep 6; views_now "moved back"; }
-  [ "$without" = photo ] || { ctl set-property "$page" photo >/dev/null; sleep 1; views_now "without its photo"; }
-  [ "$without" = link ] || { out/mouse 0.045 0.508 0.045 0.508 >/dev/null; sleep 5; safari_gone; sleep 1; views_now "after a link"; }
-  ctl library remove "$page" >/dev/null; sleep 7; views_now removed; echo "  data left $(stored "$page")"
-  local left; left=$(views); [ -n "$left" ] && holders "${2:-25}"
+  ctl library add "$root/probe/clock" >/dev/null; local page; page=$(kinds web); ctl apply --item "$page" --target default >/dev/null; sleep 4; stop
+  start "boot-$1" "${@:2}"; sleep 6; conceal; shot "boot-$1"; echo "  after the start: views $(views)"
+  ctl library remove "$page" >/dev/null; sleep 7; local left; left=$(views)
+  echo "  removed: views ${left:-0}, web processes $(pgrep -f WebKit.WebContent | wc -l | tr -d ' '), data left $(stored "$page")"
+  [ -n "$left" ] && holders 14
   stop
 }
-way nothing 110
-for one in photo restart move link; do way $one; done
+boot now --env LW_PROBE_OPEN=now
+boot turn
+boot turn-kept --env LW_PROBE_KEEP=1
+boot later --env LW_PROBE_OPEN=later
