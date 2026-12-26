@@ -18,9 +18,22 @@ seam() {
   echo "$1: $(cat run/flash.txt)"; sleep 1
 }
 
+many() {
+  start "$name-many"
+  ctl settings set '{"optimize_on_import":false}' >/dev/null
+  ctl library add "$root"/run/many/*.png >/dev/null; sleep 6
+  for state in open closed; do
+    [ $state = closed ] && { raise; press 'keystroke "w" using command down'; sleep 2; }
+    local a; a=$(seconds "$(pid)"); for _ in $(seq 100); do ctl toggle-pause >/dev/null; done; sleep 2
+    echo "100 pauses, library of $(kinds image | wc -l | tr -d ' ') $state: $(less "$(seconds "$(pid)")" "$a") s"
+  done
+  stop
+}
+
 compare() {
-  local name="$1"; app="$2"; data="$root/run/data-$1"; rm -rf "$data"
+  name="$1"; app="$2"; data="$root/run/data-$1"; rm -rf "$data"
   echo "=== $name version"
+  if [ "$name" = old ]; then many; return; fi
   start "$name-first"
   ctl settings set '{"optimize_on_import":false,"transition":{"kind":"none"},"scenes":{"listen":false}}' >/dev/null
   ctl library add "$root"/run/pics/*.png >/dev/null
@@ -64,14 +77,13 @@ compare() {
   shot "$name-nameless"; echo "after saving a style without a name LiveWall runs: $([ -n "$(pid)" ] && echo yes || echo no)"
   stop
 
-  start "$name-many"
-  ctl settings set '{"optimize_on_import":false}' >/dev/null
-  ctl library add "$root"/run/many/*.png >/dev/null; sleep 6
-  for state in open closed; do
-    [ $state = closed ] && { raise; press 'keystroke "w" using command down'; sleep 2; }
-    local a; a=$(seconds "$(pid)"); for _ in $(seq 100); do ctl toggle-pause >/dev/null; done; sleep 2
-    echo "100 pauses, library of $(kinds image | wc -l | tr -d ' ') $state: $(less "$(seconds "$(pid)")" "$a") s"
-  done
+  many
+
+  start "$name-reopened"; sleep 3; shot "$name-reopened-1"
+  raise; press 'keystroke "w" using command down'; sleep 2
+  ctl library rename "$(titled 1)" --title "Renamed while hidden" >/dev/null; ctl library remove "$(titled 2)" >/dev/null; ctl apply --item "$(titled 3)" --target default >/dev/null; sleep 2
+  open "$app"; sleep 3; shot "$name-reopened-2"
+  ctl library rename "$(titled 3)" --title "Renamed in view" >/dev/null; ctl apply --item "$(titled 4)" --target default >/dev/null; sleep 2; shot "$name-reopened-3"
   stop
 }
 
