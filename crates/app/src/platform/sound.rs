@@ -188,6 +188,7 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
         }
     }
 }
+
 fn read<T: Copy>(object: AudioObjectID, selector: AudioObjectPropertySelector, mut value: T) -> Option<T> {
     let mut address = AudioObjectPropertyAddress {
         mSelector: selector,
