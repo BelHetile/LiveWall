@@ -33,15 +33,14 @@ The workspace has three crates:
 
 ```bash
 make test   # unit tests
-make e2e    # end-to-end suites; the first run generates test media (needs ffmpeg)
-LW_E2E=1 cargo test -p livewall --test e2e_ipc   # one suite
+make e2e    # end-to-end tests; the first run generates test media (needs ffmpeg)
 ```
 
-The end-to-end suites need a logged-in desktop session, run the app with a temporary data directory and change
-the real desktop picture (restored when they finish). Before running them:
+The end-to-end tests cover only what needs the real system: putting your desktop picture back after quitting
+and after a crash, and converting imported videos. Everything else belongs in unit tests.
 
-- `e2e_media` expects `ffmpeg`, `yt-dlp` and `deno` from Homebrew (`brew install ffmpeg yt-dlp deno`);
-- `e2e_hotkeys` needs the default shortcuts free, so quit your own LiveWall first.
+They need a logged-in desktop session and `ffmpeg` from Homebrew, run the app with a temporary data directory and
+change the real desktop picture (restored when they finish). Quit your own LiveWall first.
 
 To run a development build without touching your own library:
 

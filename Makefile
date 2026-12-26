@@ -55,12 +55,10 @@ lint:
 test:
 	cargo test --workspace --lib --bins --locked
 
-e2e: target/fixtures/clip-h264-720p60.mp4
-	for suite in desktop hotkeys ipc media; do \
-		LW_E2E=1 cargo test -p livewall --locked --test e2e_$$suite || exit 1; \
-	done
+e2e: target/fixtures/clip-vp9.webm
+	cargo test -p livewall --locked --test e2e -- --ignored
 
-fixtures target/fixtures/clip-h264-720p60.mp4:
+fixtures target/fixtures/clip-vp9.webm:
 	scripts/fixtures.sh
 
 dev:

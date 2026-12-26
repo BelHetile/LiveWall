@@ -130,6 +130,19 @@ mod tests {
     use super::*;
     use proto::{Request, ResponseBody, encode};
 
+    #[test]
+    fn prepare_replaces_a_stale_socket_but_not_a_live_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let Ok(BindOutcome::Bound(listener)) = prepare(&path) else {
+            panic!("a free path was not bound");
+        };
+        assert!(matches!(prepare(&path), Ok(BindOutcome::AlreadyRunning)));
+        drop(listener);
+        assert!(path.exists());
+        assert!(matches!(prepare(&path), Ok(BindOutcome::Bound(_))));
+    }
+
     #[tokio::test]
     async fn rejects_malformed_frame() {
         let (response, _) = handle_frame(b"garbage\n").await;

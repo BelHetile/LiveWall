@@ -445,7 +445,6 @@ dependencies = [
  "dispatch2",
  "jiff",
  "libc",
- "livewall",
  "livewall-proto",
  "objc2",
  "objc2-app-kit",

@@ -463,13 +463,13 @@ pub struct Optimized {
 mod tests {
     use super::*;
     use crate::media::plan::Audio;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use uuid::Uuid;
 
-    fn enqueue_fixture(queue: &Queue, fixture: &Path, dir: &Path) -> ItemId {
-        let id = Uuid::new_v4();
-        let input = dir.join(format!("{id}.mp4"));
-        std::fs::copy(fixture, &input).expect("copy fixture");
+    const STUB_FFMPEG: &str = "#!/bin/sh\ncase \"$*\" in *-encoders*) exit 0;; esac\nfor last; do :; done\n: > \"$last\"\nexec sleep 30\n";
+
+    fn job(id: ItemId, input: PathBuf, dir: &Path, ffmpeg: Option<PathBuf>) -> Job {
         let fallback = Source {
             width: 1920,
             height: 1080,
@@ -479,18 +479,24 @@ mod tests {
             transfer: None,
             audio: Audio::Drop,
         };
-        let job = Job {
+        return Job {
             item: id,
             kind: ItemKind::Video,
             input,
             thumbs_dir: dir.to_path_buf(),
-            ffmpeg: None,
+            ffmpeg,
             fps_limit: 30,
             max_pixels: 2560,
             duration: 3.0,
             fallback,
         };
-        assert!(queue.enqueue(job));
+    }
+
+    fn enqueue_fixture(queue: &Queue, fixture: &Path, dir: &Path) -> ItemId {
+        let id = Uuid::new_v4();
+        let input = dir.join(format!("{id}.mp4"));
+        std::fs::copy(fixture, &input).expect("copy fixture");
+        assert!(queue.enqueue(job(id, input, dir, None)));
         return id;
     }
 
@@ -516,6 +522,34 @@ mod tests {
             }
             return None;
         });
+    }
+
+    #[test]
+    fn cancelling_keeps_the_original() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ffmpeg = dir.path().join("ffmpeg");
+        std::fs::write(&ffmpeg, STUB_FFMPEG).expect("write stub");
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let queue = Queue::new(runtime.handle());
+        let id = Uuid::new_v4();
+        let input = dir.path().join(format!("{id}.webm"));
+        std::fs::write(&input, b"original").expect("write input");
+        let temp = temp_path(&input, id);
+        assert!(queue.enqueue(job(id, input.clone(), dir.path(), Some(ffmpeg))));
+        for _ in 0..400 {
+            if temp.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(temp.exists(), "conversion did not start");
+
+        queue.cancel(id);
+        let state = wait_state(&runtime, &queue, id);
+        assert!(matches!(state, Some(JobState::Cancelled)), "{state:?}");
+        assert!(!temp.exists(), "a partial file was left behind");
+        assert_eq!(std::fs::read(&input).expect("original"), b"original");
     }
 
     #[test]

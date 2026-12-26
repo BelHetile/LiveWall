@@ -33,8 +33,6 @@ const EVENT_HOT_KEY_EXISTS_ERR: i32 = -9878;
 const EVENT_NOT_HANDLED_ERR: i32 = -9874;
 const PARAM_ERR: i32 = -50;
 const SIGNATURE: u32 = u32::from_be_bytes(*b"LWr1");
-#[cfg(feature = "test-support")]
-const ATTRIBUTE_NONE: u32 = 0;
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -66,28 +64,6 @@ unsafe extern "C" {
         actual_size: *mut usize,
         data: *mut c_void,
     ) -> i32;
-}
-
-#[cfg(feature = "test-support")]
-#[link(name = "Carbon", kind = "framework")]
-unsafe extern "C" {
-    fn CreateEvent(
-        allocator: *mut c_void,
-        class_id: u32,
-        kind: u32,
-        when: f64,
-        attributes: u32,
-        out_event: *mut *mut c_void,
-    ) -> i32;
-    fn SetEventParameter(
-        event: *mut c_void,
-        name: u32,
-        kind: u32,
-        size: usize,
-        data: *const c_void,
-    ) -> i32;
-    fn SendEventToEventTarget(event: *mut c_void, target: *mut c_void) -> i32;
-    fn ReleaseEvent(event: *mut c_void) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,45 +292,4 @@ impl Drop for Hotkeys {
             unsafe { RemoveEventHandler(self.handler) };
         }
     }
-}
-
-#[cfg(feature = "test-support")]
-pub fn synthesize_press(action: HotkeyAction) -> bool {
-    return unsafe {
-        let target = GetApplicationEventTarget();
-        if target.is_null() {
-            return false;
-        }
-        let mut event: *mut c_void = ptr::null_mut();
-        if CreateEvent(
-            ptr::null_mut(),
-            KEYBOARD_CLASS,
-            HOTKEY_PRESSED,
-            0.0,
-            ATTRIBUTE_NONE,
-            ptr::from_mut(&mut event),
-        ) != 0
-            || event.is_null()
-        {
-            return false;
-        }
-        let id = EventHotKeyId {
-            signature: SIGNATURE,
-            id: hotkey::registration_id(action),
-        };
-        let parameter = SetEventParameter(
-            event,
-            PARAM_DIRECT_OBJECT,
-            TYPE_HOTKEY_ID,
-            size_of::<EventHotKeyId>(),
-            ptr::from_ref(&id).cast(),
-        );
-        let status = if parameter == 0 {
-            SendEventToEventTarget(event, target)
-        } else {
-            parameter
-        };
-        ReleaseEvent(event);
-        status == 0
-    };
 }

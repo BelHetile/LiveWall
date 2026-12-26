@@ -298,16 +298,6 @@ pub(super) fn current_title(
     });
 }
 
-#[cfg(feature = "test-support")]
-pub(super) fn test_unlocked() -> bool {
-    return std::env::var_os("LIVEWALL_TEST_UNLOCKED").is_some();
-}
-
-#[cfg(not(feature = "test-support"))]
-pub(super) fn test_unlocked() -> bool {
-    return false;
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

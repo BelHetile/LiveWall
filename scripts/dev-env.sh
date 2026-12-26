@@ -22,7 +22,6 @@ dev_env() {
     export LIVEWALL_SOCKET="$SOCKET"
     export LW_UI_NO_DESKTOP=1
     export LW_UI_WINDOW_FILE="$WINDOW_FILE"
-    export LIVEWALL_TEST_UNLOCKED=1
 }
 
 dev_running() {

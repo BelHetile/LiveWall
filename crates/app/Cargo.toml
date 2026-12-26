@@ -9,21 +9,6 @@ description = "LiveWall menu-bar wallpaper engine"
 name = "LiveWall"
 path = "src/main.rs"
 
-[[test]]
-name = "e2e_desktop"
-harness = false
-
-[[test]]
-name = "e2e_hotkeys"
-harness = false
-
-[[test]]
-name = "e2e_media"
-harness = false
-
-[features]
-test-support = []
-
 [lints]
 workspace = true
 
@@ -287,5 +272,4 @@ libc.workspace = true
 proto.workspace = true
 
 [dev-dependencies]
-livewall = { path = ".", features = ["test-support"] }
 plist.workspace = true

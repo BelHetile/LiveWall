@@ -28,7 +28,7 @@ use crate::process;
 use crate::rules;
 use crate::store;
 
-use self::privacy::{current_title, test_unlocked};
+use self::privacy::current_title;
 use self::route::ok;
 use self::shortcuts::register_all;
 
@@ -169,21 +169,20 @@ impl App {
             .collect();
 
         let (hotkeys, hotkey_failures) = register_all(&settings.hotkeys);
-        let unlocked = test_unlocked();
         let menu = Menu::install(
             mtm,
             &MenuState {
-                title: current_title(&library, unlocked, &settings.privacy),
+                title: current_title(&library, false, &settings.privacy),
                 paused: false,
                 status: None,
                 muted: settings.muted,
                 launch_at_login: settings.launch_at_login,
-                unlocked,
+                unlocked: false,
                 has_private: library.folders.iter().any(|folder| folder.locked),
                 rotatable: library
                     .items
                     .iter()
-                    .filter(|item| item.playable && (unlocked || !library.is_private(item)))
+                    .filter(|item| item.playable && !library.is_private(item))
                     .count()
                     > 1,
             },
@@ -203,7 +202,7 @@ impl App {
             snapshot: rules::Snapshot::default(),
             verdict: rules::Verdict::default(),
             geometry_timer: None,
-            unlocked,
+            unlocked: false,
             unlock_pending: None,
             unlock_epoch: 0,
             idle_timer: None,

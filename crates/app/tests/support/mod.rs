@@ -1,23 +1,33 @@
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use livewall::proto::{self, Request, RequestEnvelope, Response, ResponseBody};
+use livewall::proto::{self, ApplyTarget, Request, RequestEnvelope, Response, ResponseBody};
 use serde_json::Value;
 
-pub const POLL: Duration = Duration::from_millis(200);
-pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
-pub const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
-pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(200);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
+const OPTIMIZE_TIMEOUT: Duration = Duration::from_mins(2);
 const SETTLE: Duration = Duration::from_secs(4);
 
-pub fn send(socket: &Path, request: Request, timeout: Duration) -> Option<Response> {
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+pub fn fixture(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fixtures")
+        .join(name);
+    assert!(path.exists(), "{name} is missing; run `make fixtures`");
+    return path;
+}
+
+fn send(socket: &Path, request: Request, timeout: Duration) -> Option<Response> {
     let mut stream = UnixStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream
@@ -33,7 +43,7 @@ pub fn send(socket: &Path, request: Request, timeout: Duration) -> Option<Respon
     return proto::decode_response(&line).ok();
 }
 
-pub fn wait_for_socket(socket: &Path, timeout: Duration) {
+fn wait_for_socket(socket: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if UnixStream::connect(socket).is_ok() {
@@ -71,23 +81,13 @@ impl Sandbox {
         };
     }
 
-    pub fn path(&self) -> &Path {
-        return self.dir.path();
-    }
-
-    pub fn data_dir(&self) -> PathBuf {
-        return self.data.clone();
-    }
-
-    pub fn socket(&self) -> PathBuf {
+    fn socket(&self) -> PathBuf {
         return self.dir.path().join("control.sock");
     }
 
     pub fn launch(&self) {
-        let data = self.data_dir();
-        std::fs::create_dir_all(&data).expect("data dir");
         let child = Command::new(env!("CARGO_BIN_EXE_LiveWall"))
-            .env("LIVEWALL_DATA_DIR", &data)
+            .env("LIVEWALL_DATA_DIR", &self.data)
             .env("LIVEWALL_SOCKET", self.socket())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -98,12 +98,6 @@ impl Sandbox {
         wait_for_socket(&self.socket(), LAUNCH_TIMEOUT);
     }
 
-    pub fn reap(&self) {
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            let _ = child.wait();
-        }
-    }
-
     pub fn kill9(&self) {
         if let Some(mut child) = self.child.borrow_mut().take() {
             unsafe { libc::kill(child.id().cast_signed(), libc::SIGKILL) };
@@ -112,24 +106,86 @@ impl Sandbox {
     }
 
     pub fn quit(&self) {
-        let _ = self.request(Request::Quit);
-        self.reap();
+        self.ok(Request::Quit);
+        if let Some(mut child) = self.child.borrow_mut().take() {
+            let _ = child.wait();
+        }
     }
 
     pub fn ok(&self, request: Request) -> Value {
-        let response = self.request(request);
+        let response = send(&self.socket(), request, REQUEST_TIMEOUT).expect("ipc request");
         return match response.body {
             ResponseBody::Ok { data } => data,
             ResponseBody::Err(body) => panic!("unexpected error {body:?}"),
         };
     }
 
-    pub fn request(&self, request: Request) -> Response {
-        return self.request_opt(request).expect("ipc request");
+    pub fn add(&self, path: &Path) -> String {
+        let added = self.ok(Request::LibraryAdd {
+            paths: vec![path.to_string_lossy().into_owned()],
+            folder: None,
+        });
+        return added["results"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{} was not added: {added}", path.display()))
+            .to_string();
     }
 
-    pub fn request_opt(&self, request: Request) -> Option<Response> {
-        return send(&self.socket(), request, REQUEST_TIMEOUT);
+    pub fn show(&self, path: &Path) {
+        let id = self.add(path);
+        self.ok(Request::Apply {
+            item: Some(id),
+            target: ApplyTarget::Default,
+            transition: None,
+        });
+    }
+
+    pub fn item(&self, id: &str) -> Value {
+        let library = self.ok(Request::LibraryList);
+        return library["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is not in the library: {library}"));
+    }
+
+    pub fn await_takeover(&self) {
+        let deadline = Instant::now() + TAKEOVER_TIMEOUT;
+        loop {
+            let report = self.ok(Request::Desktop);
+            let taken = report["surfaces"].as_array().is_some_and(|surfaces| {
+                !surfaces.is_empty()
+                    && surfaces.iter().all(|surface| {
+                        surface["state"] == "owned"
+                            && surface["current"]
+                                .as_str()
+                                .is_some_and(|current| current.contains("Stills"))
+                    })
+            });
+            if taken {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the desktop was not taken over: {report}"
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
+    pub fn await_optimized(&self, id: &str) {
+        let deadline = Instant::now() + OPTIMIZE_TIMEOUT;
+        loop {
+            let status = self.ok(Request::OptimizeStatus { id: id.to_string() });
+            if status["state"] == "done" && self.item(id)["optimized"] == true {
+                return;
+            }
+            assert!(
+                status["state"] != "failed" && Instant::now() < deadline,
+                "conversion did not finish: {status}"
+            );
+            std::thread::sleep(POLL);
+        }
     }
 }
 
@@ -142,20 +198,34 @@ impl Drop for Sandbox {
     }
 }
 
-pub struct Guard {
-    pub pictures: Vec<String>,
+pub struct Desktop {
+    pictures: Vec<String>,
+    _lock: MutexGuard<'static, ()>,
 }
 
-impl Guard {
+impl Desktop {
     pub fn capture() -> Self {
+        let lock = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
         forget_choices();
+        let pictures = current_pictures();
+        assert!(!pictures.is_empty(), "cannot read the desktop picture");
         return Self {
-            pictures: current_pictures(),
+            pictures,
+            _lock: lock,
         };
     }
 
+    pub fn assert_restored(&self) {
+        await_pictures(&self.pictures);
+        assert_eq!(
+            current_pictures(),
+            self.pictures,
+            "the desktop picture was not restored"
+        );
+    }
+
     fn restore(&self) {
-        if self.pictures.is_empty() {
+        if current_pictures() == self.pictures {
             return;
         }
         let count = osascript(&[
@@ -177,7 +247,7 @@ impl Guard {
     }
 }
 
-impl Drop for Guard {
+impl Drop for Desktop {
     fn drop(&mut self) {
         self.restore();
         forget_choices();
@@ -189,7 +259,7 @@ const CHOICE_COPIES: &str =
     "Library/Containers/com.apple.wallpaper.extension.image/Data/Library/Caches";
 const IMAGE_FILES: &str = "ChoiceRequests.ImageFiles";
 
-pub fn forget_choices() {
+fn forget_choices() {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
     };
@@ -281,7 +351,7 @@ fn percent_decode(text: &str) -> String {
     return String::from_utf8_lossy(&out).into_owned();
 }
 
-pub fn current_pictures() -> Vec<String> {
+fn current_pictures() -> Vec<String> {
     let output = osascript(&[
         "-e",
         "tell application \"System Events\" to get picture of every desktop",
@@ -297,8 +367,8 @@ pub fn current_pictures() -> Vec<String> {
         .collect();
 }
 
-pub fn await_pictures(expected: &[String], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+fn await_pictures(expected: &[String]) {
+    let deadline = Instant::now() + RESTORE_TIMEOUT;
     let mut stable_since: Option<Instant> = None;
     while Instant::now() < deadline {
         if current_pictures() == expected {
@@ -324,14 +394,3 @@ fn osascript(args: &[&str]) -> String {
         .expect("osascript");
     return String::from_utf8_lossy(&output.stdout).into_owned();
 }
-
-pub const PNG: [u8; 116] = [
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xe1, 0x64, 0xe1,
-    0x57, 0x00, 0x00, 0x00, 0x3b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x50, 0x70, 0x48,
-    0x68, 0x58, 0x70, 0xe0, 0x01, 0x03, 0x87, 0x86, 0x47, 0x46, 0xc7, 0x8a, 0x13, 0x2f, 0x18, 0x04,
-    0x0c, 0x02, 0x0a, 0x26, 0x6c, 0xb8, 0xf0, 0x81, 0x41, 0xc2, 0x22, 0xa2, 0x62, 0xc6, 0x8e, 0x1b,
-    0x3f, 0xe0, 0x4a, 0x18, 0xa0, 0x4a, 0x38, 0x18, 0xa0, 0x4a, 0x04, 0x18, 0xa0, 0x4a, 0x24, 0x00,
-    0x2a, 0x04, 0x1f, 0x01, 0xf3, 0x86, 0xe3, 0xff, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
-    0xae, 0x42, 0x60, 0x82,
-];
