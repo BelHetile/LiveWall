@@ -22,7 +22,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use scene::spectrum::{Analyzer, Levels};
 
 const NAME: &str = "LiveWall";
-const PERMISSIONS: &CStr = c"/System/Library/PrivateFrameworks/TCC.framework/TCC";
+const PERMISSIONS: &CStr = c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC";
 const RECORDING: &str = "kTCCServiceAudioCapture";
 const SYSTEM: AudioObjectID = 1;
 const KEPT: usize = 32_768;
@@ -144,6 +144,7 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
     let mut told = false;
     loop {
         let begun = (default_output(), permission());
+        tracing::info!(output = ?begun.0, permission = ?begun.1, "listening to the sound of the computer");
         let session = Session::open(tape);
         if let Err(problem) = &session
             && !std::mem::replace(&mut told, true)
@@ -157,7 +158,6 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        tracing::info!("the output or the permission has changed, listening to the sound starts over");
     }
 }
 

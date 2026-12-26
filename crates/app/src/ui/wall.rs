@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSDragOperation, NSDraggingInfo, NSEvent,
-    NSEventModifierFlags, NSMenu, NSScrollView, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSEventModifierFlags, NSImage, NSMenu, NSScrollView, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
@@ -117,6 +117,8 @@ pub struct TileIvars {
     chip_views: RefCell<Vec<Retained<NSView>>>,
     name: Retained<NSTextField>,
     meta: Retained<NSTextField>,
+    texts: RefCell<(String, String)>,
+    thumb: RefCell<Option<Retained<NSImage>>>,
     accent: RefCell<Retained<NSColor>>,
     chips_key: RefCell<Vec<(&'static str, String, bool)>>,
     selected: Cell<bool>,
@@ -228,6 +230,8 @@ impl TileView {
             chip_views: RefCell::new(chip_views),
             name,
             meta,
+            texts: RefCell::new((item.title.clone(), meta_line(item))),
+            thumb: RefCell::new(item.image.clone()),
             accent: RefCell::new(theme.accent.clone()),
             chips_key: RefCell::new(chip_key(&marker_list)),
             selected: Cell::new(false),
@@ -387,25 +391,34 @@ impl TileView {
     }
 
     fn set_selected(&self, selected: bool) {
-        self.ivars().selected.set(selected);
-        self.paint_selection();
+        if self.ivars().selected.replace(selected) != selected {
+            self.paint_selection();
+        }
     }
 
     fn invalidate(&self) {
         self.ivars().stale.set(true);
     }
 
+    // Every change of anything comes here for every tile, so only what differs is drawn again.
     fn content(&self, library: &Library, index: usize, scope: Scope, theme: &Theme) {
         let ivars = self.ivars();
         ivars.index.set(index);
         let item = &library.items[index];
-        if let Some(thumb) = &item.image {
+        let known = ivars.thumb.borrow().as_ref().map(Retained::as_ptr);
+        if let Some(thumb) = item.image.as_ref().filter(|thumb| known != Some(Retained::as_ptr(thumb))) {
             unsafe { ivars.image.setContents(Some(thumb)) };
+            *ivars.thumb.borrow_mut() = Some(thumb.clone());
         }
-        ivars.name.setStringValue(&widgets::raw(&item.title));
-        ivars.meta.setStringValue(&widgets::raw(&meta_line(item)));
-        ivars.progress.set(item.progress);
-        self.paint_progress();
+        let texts = (item.title.clone(), meta_line(item));
+        if *ivars.texts.borrow() != texts {
+            ivars.name.setStringValue(&widgets::raw(&texts.0));
+            ivars.meta.setStringValue(&widgets::raw(&texts.1));
+            *ivars.texts.borrow_mut() = texts;
+        }
+        if ivars.progress.replace(item.progress) != item.progress {
+            self.paint_progress();
+        }
         let marker_list = markers(library, index, scope);
         let key = chip_key(&marker_list);
         if !ivars.stale.replace(false) && *ivars.chips_key.borrow() == key {
