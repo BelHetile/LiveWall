@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -27,7 +26,7 @@ use crate::import;
 use crate::media::probe;
 use crate::media::{optimize, plan, thumb};
 use crate::menu::{Menu, MenuAction, MenuState};
-use crate::model::{FolderId, Item, ItemId, ItemKind, Library, LockAssignment, Settings, apply_patch};
+use crate::model::{FolderId, Item, ItemId, ItemKind, Library, LockAssignment, SPEEDS, Settings, apply_patch};
 use crate::paths::{DirKind, Paths, Visibility};
 use crate::platform::hotkeys::{Hotkeys, RegisterError};
 use crate::platform::observe::Observers;
@@ -35,6 +34,7 @@ use crate::platform::spaces::{self, SurfaceKey};
 use crate::platform::system::{self, LoginItemStatus};
 use crate::platform::{auth, cancel_timer, detect, schedule_timer};
 use crate::process;
+use crate::random;
 use crate::rules;
 use crate::steam::{self, Work};
 use crate::store;
@@ -56,6 +56,7 @@ const INVALID_FOLDER_ID: &str = "invalid folder id";
 const NO_SUCH_ITEM: &str = "no such item";
 const NO_SUCH_FOLDER: &str = "no such folder";
 const NO_OPTIMIZE_JOB: &str = "no optimize job for this item";
+const BEING_CONVERTED: &str = "this wallpaper is being converted";
 const SERIALIZATION_FAILED: &str = "serialization failed";
 const SCENE_FILES: &str = "Wallpaper Engine files";
 const NO_SCENE_FILES: &str = "This folder has no Wallpaper Engine files. Choose the “wallpaper_engine” folder.";
@@ -120,6 +121,7 @@ pub struct App {
     display_asleep: bool,
     screen_locked: bool,
     screensaver: bool,
+    displays: usize,
     low_power: bool,
     thermal_hot: bool,
     snapshot: rules::Snapshot,
@@ -147,6 +149,7 @@ pub struct App {
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
     item_hotkey_failures: std::collections::BTreeMap<ItemId, String>,
+    stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +237,12 @@ fn discard_media(paths: &Paths, item: &Item) {
     } else if managed {
         remove_quietly(file);
     }
+    discard_thumbnails(paths, item.id);
+}
+
+fn discard_thumbnails(paths: &Paths, item: ItemId) {
     for visibility in [Visibility::Public, Visibility::Private] {
-        remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item.id));
+        remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item));
     }
 }
 
@@ -292,6 +299,7 @@ impl App {
             display_asleep: false,
             screen_locked: false,
             screensaver: false,
+            displays: system::online_display_count(),
             low_power: system::low_power_mode(),
             thermal_hot: system::thermal_hot(),
             snapshot: rules::Snapshot::default(),
@@ -321,6 +329,7 @@ impl App {
             previewing: None,
             rotating: std::collections::HashSet::new(),
             item_hotkey_failures: std::collections::BTreeMap::new(),
+            stopped: false,
             paths: paths.clone(),
         };
         app.register_item_hotkeys();
@@ -361,7 +370,7 @@ impl App {
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
             Event::WorkshopImported { job, items } => {
                 let first = items.first().map(|item| item.id.to_string());
-                self.add_items(items);
+                let _ = self.add_items(items, None);
                 self.workshop.complete(&job, first);
             }
             Event::WorkshopFailed { reason } => crate::ui::workshop_failed(&reason),
@@ -478,7 +487,10 @@ impl App {
     }
 
     fn on_display_changed(&mut self) {
-        if self.settings.privacy.lock_on_display && system::online_display_count() > 1 {
+        // Also sent when a display that has been there all along changes in some way.
+        let displays = system::online_display_count();
+        let connected = displays > std::mem::replace(&mut self.displays, displays).max(1);
+        if self.settings.privacy.lock_on_display && connected {
             self.lock();
         }
         self.sync(false);
@@ -590,17 +602,13 @@ impl App {
     fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>) -> Response {
         let added = report.imported.len();
         let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
-        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
-        self.add_items(items);
-        if let Some(folder) = folder.filter(|id| self.library.has_folder(*id))
-            && !ids.is_empty()
-        {
-            let _ = self.move_to_folder(&ids, Some(folder));
+        if let Err(response) = self.add_items(items, folder) {
+            return response;
         }
         return ok(&AddReport { added, skipped: report.skipped, results: &report.results });
     }
 
-    fn add_items(&mut self, mut items: Vec<Item>) {
+    fn add_items(&mut self, mut items: Vec<Item>, folder: Option<FolderId>) -> Result<(), Response> {
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
@@ -617,18 +625,25 @@ impl App {
                 queue.push(item.id);
             }
         }
+        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
         self.library.items.extend(items);
+        // A wallpaper being converted cannot be moved, so it goes to its folder first.
+        let moved = match folder.filter(|id| self.library.has_folder(*id) && !ids.is_empty()) {
+            Some(folder) => self.put_in_folder(&ids, Some(folder)).map(|_| ()),
+            None => Ok(()),
+        };
         self.persist_library();
         self.reapply();
         for item in queue {
             let _ = self.on_optimize_requested(item);
         }
+        return moved;
     }
 
     fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
         let done =
             items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
-        self.add_items(items);
+        let _ = self.add_items(items, None);
         if let Some(state) = done {
             self.downloads.complete(job, state);
         }
@@ -753,6 +768,9 @@ impl App {
                     entry.needs_optimize = false;
                     entry.optimize_reason = None;
                     entry.optimized = true;
+                } else {
+                    remove_quietly(std::path::Path::new(&optimized.path));
+                    discard_thumbnails(&self.paths, item);
                 }
                 self.engine.forget(item);
                 tracing::info!(%item, "optimize complete");
@@ -797,7 +815,7 @@ impl App {
             return;
         }
         if self.optimizing_item(item) || !self.rotating.insert(item) {
-            let _ = reply.send(Response::err(ErrorCode::Busy, "this wallpaper is being converted"));
+            let _ = reply.send(Response::err(ErrorCode::Busy, BEING_CONVERTED));
             return;
         }
         let (input, kind) = (PathBuf::from(&entry.path), entry.kind);
@@ -825,6 +843,7 @@ impl App {
             return self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry));
         });
         let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) else {
+            remove_quietly(std::path::Path::new(&path));
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         entry.path.clone_from(&path);
@@ -905,6 +924,9 @@ impl App {
         };
         if !entry.needs_optimize {
             return Err((ErrorCode::Media, "item does not need optimization".to_string()));
+        }
+        if self.rotating.contains(&item) {
+            return Err((ErrorCode::Busy, BEING_CONVERTED.to_string()));
         }
         let tools_dir = self.paths.tools_dir();
         let container =
@@ -1058,6 +1080,14 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.wind_down();
+        NSApplication::sharedApplication(self.mtm).terminate(None);
+    }
+
+    pub fn wind_down(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         if self.save_timer.take().is_some() {
             self.persist_library();
         }
@@ -1065,7 +1095,6 @@ impl App {
         self.engine.restore_desktop();
         process::kill_all();
         crate::ui::dismiss_sheets();
-        quit(self.mtm);
     }
 
     fn sync_menu(&self) {
@@ -1280,13 +1309,15 @@ impl App {
             Ok(item) => item,
             Err(response) => return response,
         };
-        if let Some(id) = item
-            && let Some(entry) = self.library.items.iter().find(|entry| entry.id == id)
-            && !entry.playable
-        {
-            let reason =
-                entry.optimize_reason.clone().unwrap_or_else(|| "media is not playable until optimized".to_string());
-            return Response::err(ErrorCode::Media, reason);
+        if let Some(id) = item {
+            let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+            };
+            if !entry.playable {
+                let reason = entry.optimize_reason.clone();
+                let reason = reason.unwrap_or_else(|| "media is not playable until optimized".to_string());
+                return Response::err(ErrorCode::Media, reason);
+            }
         }
         self.apply_target(item, target);
         if everywhere {
@@ -1514,7 +1545,11 @@ impl App {
         let (path, changed) = (PathBuf::from(&entry.path), std::mem::take(&mut entry.properties));
         if !changed.is_empty() {
             let project = bundle::cover(&path).unwrap_or_default().project;
-            for property in project.properties.iter().filter(|property| changed.contains_key(&property.name)) {
+            for property in &project.properties {
+                let Some(old) = changed.get(&property.name) else { continue };
+                if property.is_given() {
+                    page::discard(&path, old);
+                }
                 self.engine.set_property(id, &property.name, &property.value);
             }
         }
@@ -1569,7 +1604,7 @@ impl App {
             return Err(Response::err(ErrorCode::NotFound, "no such setting"));
         };
         let value = value.unwrap_or_else(|| property.value.clone());
-        let given = matches!(property.control, Control::File { .. } | Control::Folder);
+        let given = property.is_given();
         if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
             let folder = PathBuf::from(&entry.path);
             let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
@@ -1809,7 +1844,7 @@ impl App {
             entry.volume = volume.clamp(0.0, 1.0);
         }
         if let Some(speed) = speed {
-            entry.speed = speed.clamp(0.25, 4.0);
+            entry.speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end());
         }
         if let Some(muted) = muted {
             entry.muted = muted;
@@ -1912,19 +1947,18 @@ impl App {
         if let Some((other, _)) = &previous {
             self.hotkeys.unregister_item(*other);
         }
-        match self.hotkeys.register_item(item, &combo) {
-            Ok(()) => {}
-            Err(RegisterError::TakenByOtherApp) => {
-                if let Some((other, _)) = &previous {
-                    self.register_item_hotkeys_for(*other);
-                }
-                let message = self.strings.format(
+        if let Err(error) = self.hotkeys.register_item(item, &combo) {
+            if let Some((other, _)) = &previous {
+                self.register_item_hotkeys_for(*other);
+            }
+            let message = match error {
+                RegisterError::TakenByOtherApp => self.strings.format(
                     "%@ is already used by another app. Press another combination.",
                     &[i18n::Arg::Text(hotkey::display(&combo))],
-                );
-                return Response::err(ErrorCode::Invalid, message);
-            }
-            Err(error) => return Response::err(ErrorCode::Invalid, register_message(error)),
+                ),
+                RegisterError::Failed(_) => register_message(error),
+            };
+            return Response::err(ErrorCode::Invalid, message);
         }
         if let Some((other, _)) = &previous
             && let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == *other)
@@ -2249,7 +2283,7 @@ impl App {
         let index = match selection {
             Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
             Selection::Previous => current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len()),
-            Selection::Random => random_index(ids.len(), current),
+            Selection::Random => random::index_but(ids.len(), current),
         };
         self.library.placement.default.item = Some(ids[index]);
         self.library.remember(None, Some(ids[index]));
@@ -2369,18 +2403,6 @@ fn current_title(library: &Library, unlocked: bool, privacy: &crate::model::Priv
         privacy::Title::Name(name) => name,
         privacy::Title::Private => i18n::tr("Private wallpaper"),
     });
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn random_index(len: usize, current: Option<usize>) -> usize {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.subsec_nanos());
-    let mut index = usize::try_from(seed).unwrap_or(0) % len;
-    if Some(index) == current && len > 1 {
-        index = (index + 1) % len;
-    }
-    return index;
 }
 
 #[derive(Serialize)]
@@ -2526,17 +2548,6 @@ async fn require_tool(
         return Err((ErrorCode::ConsentRequired, format!("{kind} is not installed; consent required")));
     }
     return tools::install(kind, tools_dir).await.map_err(|error| (ErrorCode::ToolMissing, error));
-}
-
-static TERMINATING: AtomicBool = AtomicBool::new(false);
-
-pub fn terminating() -> bool {
-    return TERMINATING.load(Ordering::SeqCst);
-}
-
-fn quit(mtm: MainThreadMarker) {
-    TERMINATING.store(true, Ordering::SeqCst);
-    NSApplication::sharedApplication(mtm).terminate(None);
 }
 
 thread_local! {

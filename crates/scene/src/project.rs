@@ -55,6 +55,11 @@ pub struct Project {
 }
 
 impl Property {
+    // Its value is a file or a folder chosen by the user.
+    pub fn is_given(&self) -> bool {
+        return matches!(self.control, Control::File { .. } | Control::Folder);
+    }
+
     pub fn data(&self, value: &Value) -> Data {
         return match self.control {
             Control::Switch => Data::Flag(value::flag(value, false)),
@@ -83,7 +88,7 @@ impl Project {
         let listed = root.pointer("/general/properties").and_then(Value::as_object);
         // Only pages can be given files.
         let usable = |property: &Property| {
-            return kind == Kind::Web || !matches!(property.control, Control::File { .. } | Control::Folder);
+            return kind == Kind::Web || !property.is_given();
         };
         let mut properties: Vec<Property> =
             listed.into_iter().flatten().filter_map(|(name, note)| property(name, note)).filter(usable).collect();

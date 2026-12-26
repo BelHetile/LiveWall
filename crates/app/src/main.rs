@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use livewall::{App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, terminating, ui};
+use livewall::{App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, ui, with};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -41,12 +41,9 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _application: &NSApplication) -> NSApplicationTerminateReply {
-            if terminating() {
-                NSApplicationTerminateReply::TerminateNow
-            } else {
-                post(Event::Quit);
-                NSApplicationTerminateReply::TerminateCancel
-            }
+            // A refusal, even for a second, would call off the restart or the shutdown of the whole Mac.
+            let _ = with(App::wind_down);
+            NSApplicationTerminateReply::TerminateNow
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -96,6 +93,7 @@ fn main() -> ExitCode {
     if let Err(error) = paths.reset_incoming() {
         tracing::warn!(%error, "cannot reset the incoming directory");
     }
+    paths.discard_unfinished();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,

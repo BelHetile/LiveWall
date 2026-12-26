@@ -7,6 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const DIR_MODE: u32 = 0o700;
+pub const CONVERTING: &str = ".optimize.";
+pub const TURNING: &str = ".rotating.";
+const UNFINISHED: [&str; 2] = [CONVERTING, TURNING];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
@@ -135,6 +138,20 @@ impl Paths {
         return Ok(());
     }
 
+    // Left when LiveWall stopped in the middle of converting or turning a wallpaper.
+    pub fn discard_unfinished(&self) {
+        for visibility in [Visibility::Public, Visibility::Private] {
+            for entry in fs::read_dir(self.dir_for(DirKind::Wallpapers, visibility)).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if UNFINISHED.iter().any(|mark| name.contains(mark))
+                    && let Err(error) = fs::remove_file(entry.path())
+                {
+                    tracing::warn!(%error, %name, "cannot remove an unfinished file");
+                }
+            }
+        }
+    }
+
     pub fn reset_incoming(&self) -> io::Result<()> {
         let dir = self.incoming_dir();
         if dir.exists() {
@@ -206,6 +223,20 @@ mod tests {
         paths.ensure().expect("second");
         assert!(kept.exists());
         assert_ne!(fs::metadata(paths.private_dir()).expect("metadata").st_flags() & libc::UF_HIDDEN, 0);
+    }
+
+    #[test]
+    fn unfinished_files_go_and_wallpapers_stay() {
+        let (_guard, paths) = paths();
+        paths.ensure().expect("ensure");
+        let place = |name: &str| paths.dir_for(DirKind::Wallpapers, Visibility::Private).join(name);
+        for name in ["a.optimize.mp4", "a.rotating.mov", "a.mp4", "b.web/x.rotating.png"] {
+            fs::create_dir_all(place(name).parent().expect("parent")).expect("folder");
+            fs::write(place(name), b"x").expect("write");
+        }
+        paths.discard_unfinished();
+        assert!(!place("a.optimize.mp4").exists() && !place("a.rotating.mov").exists());
+        assert!(place("a.mp4").exists() && place("b.web/x.rotating.png").exists());
     }
 
     #[test]

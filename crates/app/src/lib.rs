@@ -15,13 +15,14 @@ mod model;
 mod paths;
 mod platform;
 mod process;
+mod random;
 mod rules;
 mod steam;
 mod store;
 mod tools;
 pub mod ui;
 
-pub use app::{App, Event, install, post, terminating, with};
+pub use app::{App, Event, install, post, with};
 pub use i18n::{Arg, Strings};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
 pub use model::Language;

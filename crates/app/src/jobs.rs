@@ -98,7 +98,8 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
             record.state = S::cancelled();
             return true;
         }
-        return false;
+        // Asked for again after a cancel, the same work waits twice; the second turn finds it done.
+        return !record.state.is_queued();
     }
 
     pub fn cancel(&self, key: &K) {

@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use proto::{ErrorCode, Request, Response};
 use serde::Serialize;
 
-use super::{App, LOCKED, NO_SUCH_FOLDER, ok};
+use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, ok};
 use crate::engine::still;
-use crate::media::{optimize, thumb};
+use crate::media::thumb;
 use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, Privacy};
 use crate::paths::{DirKind, Paths, Visibility};
 
@@ -244,16 +244,9 @@ impl App {
         self.refresh_power();
     }
 
-    fn optimizing(&self, item: ItemId) -> bool {
-        return matches!(
-            self.optimize.status(item),
-            Some(optimize::JobState::Queued | optimize::JobState::Running { .. })
-        );
-    }
-
     fn relocate(&mut self, items: &[ItemId], to: Visibility) -> Result<(), Response> {
-        if items.iter().any(|item| self.optimizing(*item)) {
-            return Err(Response::err(ErrorCode::Busy, "optimize is in progress for this item"));
+        if items.iter().any(|item| self.optimizing_item(*item) || self.is_rotating(*item)) {
+            return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
         }
         let lock = self.library.placement.lock;
         if let Err(error) = relocate_many(&self.paths, &mut self.library.items, items, to, lock) {
@@ -267,6 +260,16 @@ impl App {
     }
 
     pub fn move_to_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Response {
+        let moved = match self.put_in_folder(ids, folder) {
+            Ok(moved) => moved,
+            Err(response) => return response,
+        };
+        self.persist_library();
+        self.refresh_visibility();
+        return ok(&serde_json::json!({ "moved": moved }));
+    }
+
+    pub fn put_in_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Result<usize, Response> {
         let to = Visibility::from(self.library.is_locked_folder(folder));
         let changing: Vec<ItemId> = self
             .library
@@ -275,13 +278,8 @@ impl App {
             .filter(|item| ids.contains(&item.id) && self.library.visibility(item) != to)
             .map(|item| item.id)
             .collect();
-        if let Err(response) = self.relocate(&changing, to) {
-            return response;
-        }
-        let moved = self.library.move_items(ids, folder);
-        self.persist_library();
-        self.refresh_visibility();
-        return ok(&serde_json::json!({ "moved": moved }));
+        self.relocate(&changing, to)?;
+        return Ok(self.library.move_items(ids, folder));
     }
 
     pub fn delete_folder(&mut self, id: FolderId) -> Response {
