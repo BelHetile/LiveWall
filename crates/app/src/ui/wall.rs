@@ -395,7 +395,7 @@ impl TileView {
         self.ivars().stale.set(true);
     }
 
-    fn content(&self, library: &Library, index: usize, scope: Scope, theme: &Theme) {
+    fn content(&self, library: &Library, index: usize, scope: Scope, theme: &Theme) -> bool {
         let ivars = self.ivars();
         ivars.index.set(index);
         let item = &library.items[index];
@@ -409,7 +409,7 @@ impl TileView {
         let marker_list = markers(library, index, scope);
         let key = chip_key(&marker_list);
         if !ivars.stale.replace(false) && *ivars.chips_key.borrow() == key {
-            return;
+            return false;
         }
         *ivars.chips_key.borrow_mut() = key;
         *ivars.accent.borrow_mut() = theme.accent.clone();
@@ -434,6 +434,7 @@ impl TileView {
             ivars.chip_views.borrow_mut().push(chip);
         }
         self.paint_selection();
+        return true;
     }
 
     fn fade(&self, entering: bool) {
@@ -915,9 +916,10 @@ impl WallView {
             .collect();
         let mut tiles: Vec<Retained<TileView>> = Vec::with_capacity(visible.len());
         let mut entering: Vec<Retained<TileView>> = Vec::new();
+        let mut rechipped = false;
         for index in visible {
             if let Some(tile) = previous.remove(&library.items[*index].id) {
-                tile.content(library, *index, scope, theme);
+                rechipped |= tile.content(library, *index, scope, theme);
                 tiles.push(tile);
                 continue;
             }
@@ -938,7 +940,7 @@ impl WallView {
         ivars.list.set(list);
         self.show_empty(visible.is_empty());
         self.set_selected(selected);
-        self.relayout(morph, morph);
+        self.relayout(morph || rechipped, morph);
         for tile in entering {
             tile.fade(true);
         }
