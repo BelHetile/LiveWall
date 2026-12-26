@@ -590,7 +590,7 @@ impl Engine {
         return match entry.kind {
             ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
             ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
-            ItemKind::Image => ImageNode::new(&entry.path).map(Node::Image),
+            ItemKind::Image => ImageNode::new(&entry.path, self.display.max_px()).map(Node::Image),
             ItemKind::Scene => Some(Node::Scene(Box::new(SceneNode::new(entry, self.scene_files.as_deref())))),
             ItemKind::Web => Some(Node::Page(Box::new(PageNode::new(entry)))),
         };
