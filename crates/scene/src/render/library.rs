@@ -19,6 +19,8 @@ const SHADER_VERSION: i64 = 60;
 const SYSTEM_FONT: &str = "systemfont_";
 const SYSTEM_TEXTURE: char = '$';
 const DEFAULT_FONT: &str = "fonts/NotoSans-Regular.ttf";
+const SQUARE: [u32; 6] = [0, 1, 2, 2, 1, 3];
+const MIN_SQUARES: u32 = 256;
 
 pub trait Film {
     fn size(&self) -> (u32, u32);
@@ -66,6 +68,7 @@ pub struct Library {
     post: RefCell<Post>,
     blank: Rc<Sheet>,
     zeros: wgpu::Buffer,
+    squares: RefCell<Option<wgpu::Buffer>>,
     problems: RefCell<Vec<String>>,
 }
 
@@ -111,6 +114,7 @@ impl Library {
             post,
             blank,
             zeros,
+            squares: RefCell::new(None),
             problems: RefCell::new(Vec::new()),
         };
     }
@@ -171,7 +175,7 @@ impl Library {
     }
 
     pub fn fill(&self, buffer: Option<wgpu::Buffer>, data: &[f32]) -> wgpu::Buffer {
-        let bytes: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(data);
         let size = bytes.len().max(4) as u64;
         let buffer = buffer.filter(|buffer| buffer.size() >= size).unwrap_or_else(|| {
             return self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -181,19 +185,33 @@ impl Library {
                 mapped_at_creation: false,
             });
         });
-        self.gpu.queue.write_buffer(&buffer, 0, &bytes);
+        self.gpu.queue.write_buffer(&buffer, 0, bytes);
+        return buffer;
+    }
+
+    // The triangles of `count` squares given by their four corners. One buffer serves all that is made of squares.
+    pub fn squares(&self, count: u32) -> wgpu::Buffer {
+        let mut known = self.squares.borrow_mut();
+        let size = u64::from(count) * SQUARE.len() as u64 * size_of::<u32>() as u64;
+        if let Some(buffer) = known.as_ref().filter(|buffer| buffer.size() >= size) {
+            return buffer.clone();
+        }
+        let list = 0..count.max(MIN_SQUARES).next_power_of_two();
+        let buffer =
+            self.indices(&list.flat_map(|index| SQUARE.map(|corner| index * 4 + corner)).collect::<Vec<u32>>());
+        *known = Some(buffer.clone());
         return buffer;
     }
 
     pub fn indices(&self, data: &[u32]) -> wgpu::Buffer {
-        let bytes: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(data);
         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("indices"),
             size: bytes.len().max(4) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.gpu.queue.write_buffer(&buffer, 0, &bytes);
+        self.gpu.queue.write_buffer(&buffer, 0, bytes);
         return buffer;
     }
 

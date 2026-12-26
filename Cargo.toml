@@ -83,6 +83,7 @@ lz4_flex = { version = "0.14", default-features = false, features = [
   "safe-encode",
 ] }
 ab_glyph = "0.2"
+bytemuck = "1"
 glam = "0.34"
 naga = { version = "31", features = ["wgsl-in"] }
 pollster = "1"
