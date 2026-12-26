@@ -106,7 +106,11 @@ impl Dust {
         return self.brushes.iter().flat_map(|brush| &brush.strokes).any(|stroke| stroke.painter.reads_frame());
     }
 
-    pub fn paint(&mut self, stage: &Stage<'_>, encoder: &mut wgpu::CommandEncoder, world: Mat4, tuning: &Tuning) {
+    pub fn release(&mut self) {
+        self.brushes.iter_mut().flat_map(|brush| &mut brush.strokes).for_each(|stroke| stroke.painter.release());
+    }
+
+    pub fn paint(&mut self, stage: &Stage<'_>, world: Mat4, tuning: &Tuning) {
         for brush in &mut self.brushes {
             let shade = Shade { tuning, grid: brush.grid, frames: brush.system.frames, repeat: brush.system.repeat };
             for stroke in &mut brush.strokes {
@@ -134,10 +138,8 @@ impl Dust {
                 let find = finder(|input: &Input| -> Option<&Picture> {
                     return if matches!(input, Input::FrameBuffer) { Some(stage.backdrop) } else { None };
                 });
-                let mut pass = stage.scene_pass(encoder);
-                let mesh = (Mesh::Sprite, &buffer, &(0..count * TRIANGLES), Some(&squares));
-                stroke.painter.paint(stage, &mut pass, stage.format, &draw, mesh, &find, (None, false, false));
-                drop(pass);
+                let mesh = (Mesh::Sprite, buffer.clone(), 0..count * TRIANGLES, Some(squares));
+                stage.show(stroke.painter.stroke(stage, stage.format, &draw, mesh, &find, (None, false, false)));
                 stroke.buffer = Some(buffer);
             }
         }

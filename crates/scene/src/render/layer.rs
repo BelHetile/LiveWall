@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -8,10 +9,10 @@ use crate::Error;
 use crate::document::{AnimationLayer, Content, EffectUse, ImageObject, Object, TextObject};
 use crate::material::{self, Blending, Buffer, Effect, Pass, SLOTS, Setup, Step};
 use crate::puppet::Puppet;
-use crate::render::gpu::{Picture, Sheet};
+use crate::render::copy;
+use crate::render::gpu::{Gpu, Picture, Sheet};
 use crate::render::library::{Library, Stage};
-use crate::render::shade::{Compiled, Constant, Draw, Mesh, Uniforms};
-use crate::render::{copy, open};
+use crate::render::shade::{Compiled, Constant, Draw, Mesh, Stroke, Uniforms};
 use crate::sway::{Air, Sway};
 use crate::text::Fonts;
 use crate::value::{self, Data};
@@ -22,6 +23,8 @@ const COMPOSITE: &str = "_rt_imageLayerComposite_";
 const PASSTHROUGH: &str = "materials/util/effectpassthrough.json";
 const LETTERS: &str = "materials/fonts/basefont.json";
 const LARGEST_TEXT: f32 = 4096.0;
+
+pub type Shape = (Mesh, wgpu::Buffer, Range<u32>, Option<wgpu::Buffer>);
 
 #[derive(Clone)]
 pub enum Input {
@@ -37,11 +40,28 @@ pub struct Painter {
     uniforms: Uniforms,
     inputs: Vec<Input>,
     blending: Blending,
+    bound: Option<Bound>,
+}
+
+// The pictures of the last pass. The next one mostly uses the same.
+struct Bound {
+    keys: Vec<u64>,
+    clamped: bool,
+    group: wgpu::BindGroup,
 }
 
 enum Move {
     Draw { painter: Box<Painter>, target: Option<String> },
     Copy { source: String, target: String },
+}
+
+impl Move {
+    fn painter(&mut self) -> Option<&mut Painter> {
+        return match self {
+            Self::Draw { painter, .. } => Some(painter),
+            Self::Copy { .. } => None,
+        };
+    }
 }
 
 struct Chain {
@@ -125,6 +145,21 @@ fn constants(pass: &Pass) -> Vec<Constant> {
     return pass.constants.iter().filter_map(read).collect();
 }
 
+impl Bound {
+    fn renew<'b>(
+        known: &'b mut Option<Self>,
+        gpu: &Gpu,
+        compiled: &Compiled,
+        pictures: &[&Picture],
+        clamped: bool,
+    ) -> &'b wgpu::BindGroup {
+        let keys = || pictures.iter().map(|picture| picture.key);
+        *known = known.take().filter(|bound| bound.clamped == clamped && bound.keys.iter().copied().eq(keys()));
+        let fresh = || Self { keys: keys().collect(), clamped, group: compiled.bind(gpu, pictures, clamped) };
+        return &known.get_or_insert_with(fresh).group;
+    }
+}
+
 impl Painter {
     pub fn new(
         library: &Library,
@@ -169,8 +204,8 @@ impl Painter {
             return given.or_else(fallback).unwrap_or_else(|| Input::Sheet(library.blank()));
         });
         let sources = sources.collect();
-        let uniforms = Uniforms::new(library.gpu(), &compiled, &constants(&pass));
-        return Ok(Self { compiled, uniforms, inputs: sources, blending: pass.blending });
+        let uniforms = Uniforms::new(&compiled, &constants(&pass));
+        return Ok(Self { compiled, uniforms, inputs: sources, blending: pass.blending, bound: None });
     }
 
     pub fn set(&mut self, name: &str, value: &Data) {
@@ -201,17 +236,20 @@ impl Painter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint<'p>(
+    // Lets go of pictures that may have been replaced.
+    pub fn release(&mut self) {
+        self.bound = None;
+    }
+
+    pub fn stroke<'p>(
         &mut self,
         stage: &Stage<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
         format: wgpu::TextureFormat,
         draw: &Draw,
-        mesh: (Mesh, &wgpu::Buffer, &std::ops::Range<u32>, Option<&wgpu::Buffer>),
+        mesh: Shape,
         find: &dyn Fn(&Input) -> Option<&'p Picture>,
         look: (Option<Blending>, bool, bool),
-    ) {
+    ) -> Stroke {
         let blank = stage.library.blank();
         let mut draw = draw.clone();
         let mut pictures: Vec<&Picture> = Vec::with_capacity(self.inputs.len());
@@ -235,22 +273,20 @@ impl Painter {
         }
         let (blending, clamped, premultiplied) = look;
         let gpu = stage.library.gpu();
-        self.uniforms.write(gpu, stage.frame, &draw);
+        let mut batch = stage.library.batch();
+        let places = self.uniforms.write(gpu, &mut batch, stage.frame, &draw);
+        let numbers = self.compiled.numbers(gpu, &batch);
+        drop(batch);
         let (kind, vertices, range, indices) = mesh;
         let blending = blending.unwrap_or(self.blending);
-        let pipeline = self.compiled.pipeline(gpu, (format, blending, kind, premultiplied));
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &self.uniforms.group, &[]);
-        pass.set_bind_group(1, &self.compiled.bind(gpu, &pictures, clamped), &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_vertex_buffer(1, stage.library.zeros().slice(..));
-        match indices {
-            Some(indices) => {
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(range.clone(), 0, 0..1);
-            }
-            None => pass.draw(range.clone(), 0..1),
-        }
+        return Stroke {
+            pipeline: self.compiled.pipeline(gpu, (format, blending, kind, premultiplied)),
+            numbers: (numbers, places),
+            pictures: Bound::renew(&mut self.bound, gpu, &self.compiled, &pictures, clamped).clone(),
+            vertices,
+            indices,
+            range,
+        };
     }
 }
 
@@ -494,6 +530,11 @@ impl Layer {
         }
     }
 
+    pub fn release(&mut self) {
+        let steps = self.chains.iter_mut().flat_map(|chain| &mut chain.moves).filter_map(Move::painter);
+        steps.chain(&mut self.finish).chain([&mut self.base]).for_each(Painter::release);
+    }
+
     pub fn anchor(&self, name: &str) -> Option<Mat4> {
         let skin = self.skin.as_ref()?;
         return skin.puppet.anchor(name, &skin.placed);
@@ -558,10 +599,8 @@ impl Layer {
         let plain = !active && !self.referenced && !self.blended && self.skin.is_none();
         if self.finish.is_none() || plain {
             if visible && !self.passthrough {
-                let (kind, vertices, range, indices) = shape(&self.base_quad);
-                let mut pass = stage.scene_pass(encoder);
-                let mesh = (kind, &vertices, &range, indices.as_ref());
-                self.base.paint(stage, &mut pass, stage.format, &draw, mesh, &outside, (None, true, false));
+                let mesh = shape(&self.base_quad);
+                stage.show(self.base.stroke(stage, stage.format, &draw, mesh, &outside, (None, true, false)));
             }
             return;
         }
@@ -583,19 +622,10 @@ impl Layer {
         });
         let projection = if self.passthrough { draw.effect_texture } else { flat(self.size) };
         let inner = Draw { projection, ..draw.clone() };
-        {
-            let mut pass = open(encoder, &pair[0], Some(wgpu::Color::TRANSPARENT));
-            let mesh = (Mesh::Quad, &self.base_quad, &(0..6), None);
-            self.base.paint(
-                stage,
-                &mut pass,
-                stage.format,
-                &inner,
-                mesh,
-                &outside,
-                (Some(Blending::Normal), true, false),
-            );
-        }
+        let mesh = (Mesh::Quad, self.base_quad.clone(), 0..6, None);
+        let look = (Some(Blending::Normal), true, false);
+        let stroke = self.base.stroke(stage, stage.format, &inner, mesh, &outside, look);
+        stage.hide(encoder, &pair[0], &stroke);
         self.current = 0;
         let copied = Draw { projection: Mat4::IDENTITY, effect: effect_texture, color: Vec4::ONE, ..draw.clone() };
         let shown = Draw { color: Vec4::ONE, ..draw.clone() };
@@ -622,10 +652,9 @@ impl Layer {
                     other => outside(other),
                 });
                 if end && Some(position) == last {
-                    let mut pass = stage.scene_pass(encoder);
-                    let mesh = (Mesh::Quad, &self.quad, &(0..6), None);
+                    let mesh = (Mesh::Quad, self.quad.clone(), 0..6, None);
                     let look = (Some(self.blending), true, false);
-                    painter.paint(stage, &mut pass, stage.format, &shown, mesh, &find, look);
+                    stage.show(painter.stroke(stage, stage.format, &shown, mesh, &find, look));
                     done = true;
                     continue;
                 }
@@ -634,11 +663,10 @@ impl Layer {
                     None => Some(&pair[1 - self.current]),
                 };
                 let Some(output) = output else { continue };
-                let mut pass = open(encoder, output, Some(wgpu::Color::TRANSPARENT));
-                let mesh = (Mesh::Quad, &self.unit, &(0..6), None);
+                let mesh = (Mesh::Quad, self.unit.clone(), 0..6, None);
                 let look = (Some(Blending::Normal), false, false);
-                painter.paint(stage, &mut pass, output.texture.format(), &copied, mesh, &find, look);
-                drop(pass);
+                let stroke = painter.stroke(stage, output.texture.format(), &copied, mesh, &find, look);
+                stage.hide(encoder, output, &stroke);
                 if target.is_none() {
                     self.current = 1 - self.current;
                 }
@@ -647,13 +675,12 @@ impl Layer {
         if !visible || done {
             return;
         }
-        let (kind, vertices, range, indices) = shape(&self.quad);
+        let mesh = shape(&self.quad);
         let previous = &pair[self.current];
         let find = finder(|input| if matches!(input, Input::Previous) { Some(previous) } else { outside(input) });
         if let Some(finish) = &mut self.finish {
-            let mut pass = stage.scene_pass(encoder);
-            let mesh = (kind, &vertices, &range, indices.as_ref());
-            finish.paint(stage, &mut pass, stage.format, &shown, mesh, &find, (Some(self.blending), true, false));
+            let look = (Some(self.blending), true, false);
+            stage.show(finish.stroke(stage, stage.format, &shown, mesh, &find, look));
         }
     }
 }
@@ -696,11 +723,7 @@ impl Chain {
     }
 
     fn retune(&mut self, constants: &[BTreeMap<String, Data>]) {
-        let painters = self.moves.iter_mut().filter_map(|step| match step {
-            Move::Draw { painter, .. } => Some(painter),
-            Move::Copy { .. } => None,
-        });
-        for (painter, list) in painters.zip(constants) {
+        for (painter, list) in self.moves.iter_mut().filter_map(Move::painter).zip(constants) {
             for (name, value) in list {
                 painter.set(name, value);
             }

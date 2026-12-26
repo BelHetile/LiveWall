@@ -56,6 +56,13 @@ impl Node {
             Self::Dust(dust) => dust.reads_frame(),
         };
     }
+
+    fn release(&mut self) {
+        match self {
+            Self::Layer(layer) => layer.release(),
+            Self::Dust(dust) => dust.release(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +410,7 @@ impl Renderer {
             return targets.scene.texture.width() == width && targets.scene.texture.height() == height;
         };
         return self.targets.take().filter(fits).unwrap_or_else(|| {
+            self.nodes.iter_mut().flatten().for_each(Node::release);
             let target = || self.library.gpu().target(width, height, self.library.format());
             return Targets { scene: target(), backdrop: target() };
         });
@@ -415,6 +423,7 @@ impl Renderer {
         board.screen = Vec2::from_array(targets.scene.size);
         let (frame, document) = (self.frame(&board, board.screen), &board.document);
         let general = &document.general;
+        let clear = general.clear.unwrap_or(Vec3::ZERO).as_dvec3();
         let gpu = self.library.gpu_handle();
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
         let stage = Stage {
@@ -424,16 +433,16 @@ impl Renderer {
             backdrop: &targets.backdrop,
             format: self.library.format(),
             limit: (width.max(height) * SPARE_DETAIL / 4).next_multiple_of(256),
+            clear: Cell::new(Some(wgpu::Color { r: clear.x, g: clear.y, b: clear.z, a: 1.0 })),
+            strokes: RefCell::default(),
         };
-        let clear = general.clear.unwrap_or(Vec3::ZERO).as_dvec3();
-        let clear = wgpu::Color { r: clear.x, g: clear.y, b: clear.z, a: 1.0 };
-        drop(open(&mut encoder, &targets.scene, Some(clear)));
         self.fresh.set(false);
         for index in document.order.iter().copied() {
             let Some(mut node) = self.nodes.get_mut(index).and_then(Option::take) else { continue };
             let (world, visible) = self.world(document, index);
             let needed = visible || node.layer().is_some_and(|layer| layer.referenced);
             if needed && node.reads_frame() && !self.fresh.replace(true) {
+                stage.flush(&mut encoder);
                 copy(&mut encoder, &targets.scene, &targets.backdrop);
             }
             let object = &document.objects[index];
@@ -453,7 +462,7 @@ impl Renderer {
                     layer.paint(&stage, &mut encoder, world, color, visible, &others);
                 }
                 (Node::Dust(dust), Content::Particles(particles)) if visible => {
-                    dust.paint(&stage, &mut encoder, world, &particles.tuning);
+                    dust.paint(&stage, world, &particles.tuning);
                 }
                 _ => {}
             }
@@ -462,6 +471,7 @@ impl Renderer {
             }
             self.nodes[index] = Some(node);
         }
+        stage.flush(&mut encoder);
         let mut post = self.library.post();
         if general.bloom {
             let bloom = Bloom {
@@ -473,6 +483,7 @@ impl Renderer {
         }
         post.show(&gpu, &mut encoder, &targets.scene, (target, format));
         drop(post);
+        self.library.batch().send(&gpu);
         gpu.queue.submit([encoder.finish()]);
         self.targets = Some(targets);
         self.pointer_last = board.pointer;

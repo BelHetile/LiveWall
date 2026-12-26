@@ -4,6 +4,7 @@ use crate::Error;
 use crate::texture::{Format, Frame, Mip, Texture};
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+const BATCH: u64 = 64 << 10;
 
 pub struct Gpu {
     pub device: wgpu::Device,
@@ -21,6 +22,16 @@ pub struct Picture {
     pub content: [f32; 2],
     pub smooth: bool,
     pub clamped: bool,
+}
+
+// The numbers for all passes of a frame, which travel to the GPU together: a trip for each pass would cost the processor
+// more than the rest of the frame.
+pub struct Batch {
+    pub buffer: wgpu::Buffer,
+    pub key: u64,
+    bytes: Vec<u8>,
+    full: Vec<(wgpu::Buffer, Vec<u8>)>,
+    step: usize,
 }
 
 pub struct Sheet {
@@ -239,6 +250,47 @@ fn complete_levels(mips: &[Mip], width: u32, height: u32, blocks: u32) -> usize 
         levels = level + 1;
     }
     return levels.max(1);
+}
+
+impl Batch {
+    pub fn new(gpu: &Gpu) -> Self {
+        let step = gpu.device.limits().min_uniform_buffer_offset_alignment as usize;
+        return Self { buffer: Self::buffer(gpu, BATCH), key: 0, bytes: Vec::new(), full: Vec::new(), step };
+    }
+
+    fn buffer(gpu: &Gpu, size: u64) -> wgpu::Buffer {
+        return gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("numbers"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
+
+    // Both parts end up in the same buffer, and the answer is where. Even an empty part has a place of its own.
+    pub fn add(&mut self, gpu: &Gpu, parts: [&[u8]; 2]) -> [u32; 2] {
+        let [first, second] = parts.map(|part| part.len().max(1).next_multiple_of(self.step));
+        if (self.bytes.len() + first + second) as u64 > self.buffer.size() {
+            let larger = Self::buffer(gpu, (self.buffer.size() * 2).max((first + second) as u64));
+            self.full.push((std::mem::replace(&mut self.buffer, larger), std::mem::take(&mut self.bytes)));
+            self.key += 1;
+        }
+        let start = self.bytes.len();
+        let places = [start, start + first];
+        self.bytes.resize(start + first + second, 0);
+        for (place, part) in places.into_iter().zip(parts) {
+            self.bytes[place..place + part.len()].copy_from_slice(part);
+        }
+        return places.map(|place| u32::try_from(place).unwrap_or(u32::MAX));
+    }
+
+    pub fn send(&mut self, gpu: &Gpu) {
+        for (buffer, bytes) in self.full.drain(..) {
+            gpu.queue.write_buffer(&buffer, 0, &bytes);
+        }
+        gpu.queue.write_buffer(&self.buffer, 0, &self.bytes);
+        self.bytes.clear();
+    }
 }
 
 impl Picture {

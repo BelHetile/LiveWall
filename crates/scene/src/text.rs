@@ -103,6 +103,9 @@ impl Fonts {
 
     fn wrap(&self, text: &str, em: f32, spacing: f32, limit: f32) -> Vec<String> {
         let fits = |text: &str| self.line(text.trim_end(), em, spacing).width <= limit;
+        if fits(text) {
+            return vec![text.to_string()];
+        }
         let mut lines = Vec::new();
         let mut current = String::new();
         for word in text.split_inclusive(' ') {

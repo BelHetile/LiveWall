@@ -1,4 +1,4 @@
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -8,10 +8,10 @@ use crate::Error;
 use crate::document::{Content, Document};
 use crate::files::Files;
 use crate::material::{Pass, Setup, Shader};
-use crate::render::gpu::{Gpu, Picture, Sheet};
+use crate::render::gpu::{Batch, Gpu, Picture, Sheet};
 use crate::render::open;
 use crate::render::post::Post;
-use crate::render::shade::{Compiled, Frame};
+use crate::render::shade::{Compiled, Frame, Stroke};
 use crate::text::{Fonts, Written};
 use crate::texture::Texture;
 
@@ -66,6 +66,7 @@ pub struct Library {
     fonts: RefCell<HashMap<String, Rc<Fonts>>>,
     reels: RefCell<Vec<Reel>>,
     post: RefCell<Post>,
+    batch: RefCell<Batch>,
     blank: Rc<Sheet>,
     zeros: wgpu::Buffer,
     squares: RefCell<Option<wgpu::Buffer>>,
@@ -79,11 +80,32 @@ pub struct Stage<'a> {
     pub backdrop: &'a Picture,
     pub format: wgpu::TextureFormat,
     pub limit: u32,
+    pub clear: Cell<Option<wgpu::Color>>,
+    pub strokes: RefCell<Vec<Stroke>>,
 }
 
 impl Stage<'_> {
-    pub fn scene_pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
-        return open(encoder, self.scene, None);
+    pub fn show(&self, stroke: Stroke) {
+        self.strokes.borrow_mut().push(stroke);
+    }
+
+    pub fn hide(&self, encoder: &mut wgpu::CommandEncoder, target: &Picture, stroke: &Stroke) {
+        let mut pass = open(encoder, target, Some(wgpu::Color::TRANSPARENT));
+        pass.set_vertex_buffer(1, self.library.zeros().slice(..));
+        stroke.draw(&mut pass);
+    }
+
+    // Draws all that waits to be shown in one pass: each one makes the GPU read the whole screen and write it back.
+    pub fn flush(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (clear, strokes) = (self.clear.take(), self.strokes.take());
+        if clear.is_none() && strokes.is_empty() {
+            return;
+        }
+        let mut pass = open(encoder, self.scene, clear);
+        pass.set_vertex_buffer(1, self.library.zeros().slice(..));
+        for stroke in &strokes {
+            stroke.draw(&mut pass);
+        }
     }
 }
 
@@ -99,7 +121,7 @@ impl Library {
             mapped_at_creation: false,
         });
         let lights = document.objects.iter().filter(|object| matches!(object.content, Content::Light(_))).count();
-        let post = RefCell::new(Post::new(&gpu));
+        let (post, batch) = (RefCell::new(Post::new(&gpu)), RefCell::new(Batch::new(&gpu)));
         return Self {
             files,
             gpu,
@@ -112,6 +134,7 @@ impl Library {
             fonts: RefCell::new(HashMap::new()),
             reels: RefCell::new(Vec::new()),
             post,
+            batch,
             blank,
             zeros,
             squares: RefCell::new(None),
@@ -145,6 +168,10 @@ impl Library {
 
     pub fn post(&self) -> RefMut<'_, Post> {
         return self.post.borrow_mut();
+    }
+
+    pub fn batch(&self) -> RefMut<'_, Batch> {
+        return self.batch.borrow_mut();
     }
 
     pub fn blank(&self) -> Rc<Sheet> {
