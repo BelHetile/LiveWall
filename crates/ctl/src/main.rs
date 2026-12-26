@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
-    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, MAX_LINE, Request, RequestEnvelope, Response,
-    ResponseBody, TransitionKind, WorkshopKind, WorkshopSort,
+    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response, ResponseBody,
+    TransitionKind, WorkshopKind, WorkshopSort,
 };
 use serde_json::Value;
 
@@ -519,11 +519,9 @@ fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> 
     if line.is_empty() {
         return Err("app closed the connection".into());
     }
-    if line.len() > MAX_LINE {
-        return Err("response line too long".into());
-    }
+
     let raw = String::from_utf8_lossy(&line).trim_end().to_string();
-    let response = proto::decode::<Response>(&line).map_err(|error| error.to_string())?;
+    let response = proto::decode_response(&line).map_err(|error| error.to_string())?;
     return Ok((response, raw));
 }
 

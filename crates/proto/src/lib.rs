@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MAX_LINE: usize = 64 * 1024;
+// The longest request. Hundreds of files can be added with one.
+pub const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -655,6 +656,11 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     return Ok(serde_json::from_slice(trimmed)?);
 }
 
+// Answers come from LiveWall itself and have no limit: the list of a big library is a long one.
+pub fn decode_response(bytes: &[u8]) -> Result<Response, Error> {
+    return Ok(serde_json::from_slice(trim(bytes))?);
+}
+
 pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("LIVEWALL_SOCKET") {
         return PathBuf::from(path);
@@ -834,6 +840,15 @@ mod tests {
         let mut bytes = vec![b'"'; MAX_LINE + 16];
         bytes.push(b'\n');
         assert!(matches!(decode::<Request>(&bytes), Err(Error::TooLong)));
+    }
+
+    #[test]
+    fn long_answers_are_read() {
+        let titles: Vec<String> = (0..MAX_LINE / 8).map(|index| format!("wallpaper {index}")).collect();
+        let answer = Response::ok(json!({ "items": titles }));
+        let bytes = encode(&answer);
+        assert!(bytes.len() > MAX_LINE);
+        assert_eq!(decode_response(&bytes).expect("answer"), answer);
     }
 
     #[test]
