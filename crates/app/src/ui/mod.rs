@@ -66,6 +66,9 @@ struct Ui {
     hotkeys: proto::Hotkeys,
     location: String,
     awaiting: bool,
+    // Nothing is drawn for a library that is closed or covered; it catches up when it is seen again.
+    seen: bool,
+    stale: bool,
     ticker: Option<Retained<NSTimer>>,
     window: Retained<NSWindow>,
     split: Retained<NSSplitViewController>,
@@ -127,21 +130,28 @@ impl Ui {
         if restyle {
             self.look = look;
             self.restyle(mtm);
-        } else {
+        } else if self.seen || fresh.is_some() {
             self.refresh(mtm);
+        } else {
+            self.stale = true;
         }
         if let Some(index) = fresh {
             self.wall.reveal(index);
         }
         self.fit_inspector();
-        if let Some(settings) = &self.settings {
-            settings.sync_look(&self.look);
-            settings.sync(&self.values);
-            settings.sync_steam(&self.library.steam);
-            settings.sync_shortcuts(&self.hotkeys);
+        if self.settings.as_ref().is_some_and(|settings| settings.window.isVisible()) {
+            self.sync_settings();
         }
         self.sync_steam(mtm);
         self.tick();
+    }
+
+    fn sync_settings(&self) {
+        let Some(settings) = &self.settings else { return };
+        settings.sync_look(&self.look);
+        settings.sync(&self.values);
+        settings.sync_steam(&self.library.steam);
+        settings.sync_shortcuts(&self.hotkeys);
     }
 
     fn sync_steam(&mut self, mtm: MainThreadMarker) {
@@ -203,6 +213,7 @@ impl Ui {
     }
 
     fn refresh(&mut self, mtm: MainThreadMarker) {
+        self.stale = false;
         if self.selected.is_some_and(|index| index >= self.library.items.len()) {
             self.selected = None;
         }
@@ -258,10 +269,6 @@ impl Ui {
         return self.settings.get_or_insert_with(|| {
             let settings = settings::Settings::new(mtm, &self.look, &self.location, &self.actions);
             settings.window.setDelegate(Some(ProtocolObject::from_ref(&*self.actions)));
-            settings.sync_look(&self.look);
-            settings.sync(&self.values);
-            settings.sync_steam(&self.library.steam);
-            settings.sync_shortcuts(&self.hotkeys);
             return settings;
         });
     }
@@ -297,6 +304,8 @@ impl Ui {
 
     fn show_settings(&mut self, mtm: MainThreadMarker, tab: Option<isize>) {
         self.open(mtm);
+        self.settings(mtm);
+        self.sync_settings();
         let window = self.window.clone();
         self.settings(mtm).show(&window, tab);
     }
@@ -308,16 +317,23 @@ impl Ui {
         self.refresh(mtm);
     }
 
-    fn watch(&mut self) {
-        let seen = self.window.isVisible() && self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+    fn watch(&mut self, mtm: MainThreadMarker) {
+        let visible = NSWindowOcclusionState::Visible;
+        self.set_seen(mtm, self.window.isVisible() && self.window.occlusionState().contains(visible));
+    }
+
+    fn set_seen(&mut self, mtm: MainThreadMarker, seen: bool) {
+        self.seen = seen;
         self.inspector.set_seen(seen);
+        if seen && self.stale {
+            self.refresh(mtm);
+        }
         sync_inspector(self);
     }
 
     #[allow(deprecated)]
     fn open(&mut self, mtm: MainThreadMarker) {
-        self.inspector.set_seen(true);
-        sync_inspector(self);
+        self.set_seen(mtm, true);
         show_in_dock(mtm, true);
         if self.window.isMiniaturized() {
             self.window.deminiaturize(None);
@@ -713,11 +729,12 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         hotkeys,
         location,
         awaiting: false,
+        seen: false,
+        stale: true,
         ticker: None,
         window,
         split,
     };
-    ui.refresh(mtm);
     ui.tick();
     UI.with_borrow_mut(|slot| *slot = Some(ui));
     return Ok(());
