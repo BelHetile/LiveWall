@@ -1,16 +1,15 @@
-use std::fs;
-use std::io;
-use std::path::PathBuf;
-
-use proto::{ErrorCode, Request, Response};
+use proto::Request;
 use serde::Serialize;
 
-use super::{App, LOCKED, NO_SUCH_FOLDER, ok};
-use crate::engine::still;
 use crate::i18n;
-use crate::media::{optimize, thumb};
-use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, Privacy};
-use crate::paths::{DirKind, Paths, Visibility};
+use crate::model::{Folder, FolderId, Item, ItemId, Library, Privacy};
+use crate::paths::Visibility;
+use crate::platform::{auth, cancel_timer, schedule_timer, system};
+
+use super::{App, Event};
+
+const IDLE_POLL_SECONDS: f64 = 10.0;
+const UNLOCK_REASON: &str = i18n::key("Unlock private wallpaper folders");
 
 #[derive(Serialize)]
 pub struct LibraryView<'a> {
@@ -197,82 +196,6 @@ pub fn denies(library: &Library, request: &Request) -> bool {
     };
 }
 
-fn relocate(
-    paths: &Paths,
-    item: &mut Item,
-    to: Visibility,
-    lock: Option<LockAssignment>,
-) -> io::Result<()> {
-    let from = PathBuf::from(&item.path);
-    let Some(name) = from.file_name() else {
-        return Err(io::Error::other("item has no file name"));
-    };
-    let target = paths.dir_for(DirKind::Wallpapers, to).join(name);
-    let mtime = still::mtime_secs(&item.path);
-    if from != target {
-        match fs::rename(&from, &target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    move_thumb(paths, item.id, to);
-    let times = lock
-        .filter(|lock| lock.item == item.id)
-        .map(|lock| lock.time);
-    drop_stills(paths, item, mtime, times, to.opposite());
-    item.path = target.to_string_lossy().into_owned();
-    return Ok(());
-}
-
-fn relocate_many(
-    paths: &Paths,
-    items: &mut [Item],
-    ids: &[ItemId],
-    to: Visibility,
-    lock: Option<LockAssignment>,
-) -> io::Result<()> {
-    let mut moved: Vec<ItemId> = Vec::new();
-    for id in ids {
-        let Some(item) = items.iter_mut().find(|item| item.id == *id) else {
-            continue;
-        };
-        if let Err(error) = relocate(paths, item, to, lock) {
-            for done in moved {
-                if let Some(item) = items.iter_mut().find(|item| item.id == done) {
-                    let _ = relocate(paths, item, to.opposite(), lock);
-                }
-            }
-            return Err(error);
-        }
-        moved.push(*id);
-    }
-    return Ok(());
-}
-
-fn move_thumb(paths: &Paths, id: ItemId, to: Visibility) {
-    let source = thumb::file(&paths.dir_for(DirKind::Thumbs, to.opposite()), id);
-    if !source.exists() {
-        return;
-    }
-    if fs::rename(
-        &source,
-        thumb::file(&paths.dir_for(DirKind::Thumbs, to), id),
-    )
-    .is_err()
-    {
-        let _ = fs::remove_file(&source);
-    }
-}
-
-fn drop_stills(paths: &Paths, item: &Item, mtime: i64, lock_time: Option<f32>, from: Visibility) {
-    let dir = paths.dir_for(DirKind::Stills, from);
-    for time in std::iter::once(item.still_time).chain(lock_time) {
-        let key = still::cache_key(&item.path, mtime, f64::from(time));
-        let _ = fs::remove_file(still::cache_file(&dir, &key));
-    }
-}
-
 impl App {
     pub fn library_view(&self) -> LibraryView<'_> {
         return LibraryView {
@@ -292,100 +215,97 @@ impl App {
         self.refresh_power();
     }
 
-    fn optimizing(&self, item: ItemId) -> bool {
-        return matches!(
-            self.optimize.status(item),
-            Some(optimize::JobState::Queued | optimize::JobState::Running { .. })
-        );
+    pub(super) fn reveals_desktop(&self) -> bool {
+        return reveals_desktop(self.unlocked, &self.settings.privacy);
     }
 
-    fn relocate(&mut self, items: &[ItemId], to: Visibility) -> Result<(), Response> {
-        if items.iter().any(|item| self.optimizing(*item)) {
-            return Err(Response::err(
-                ErrorCode::Busy,
-                i18n::key("optimize is in progress for this item"),
-            ));
-        }
-        let lock = self.library.placement.lock;
-        if let Err(error) = relocate_many(&self.paths, &mut self.library.items, items, to, lock) {
-            self.reapply();
-            return Err(Response::err(
-                ErrorCode::Internal,
-                format!("cannot move media: {error}"),
-            ));
-        }
-        for item in items {
-            self.engine.rehome(*item, &self.library);
-        }
-        return Ok(());
-    }
-
-    pub fn move_to_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Response {
-        let to = Visibility::from(self.library.is_locked_folder(folder));
-        let changing: Vec<ItemId> = self
-            .library
-            .items
-            .iter()
-            .filter(|item| ids.contains(&item.id) && self.library.visibility(item) != to)
-            .map(|item| item.id)
-            .collect();
-        if let Err(response) = self.relocate(&changing, to) {
-            return response;
-        }
-        let moved = self.library.move_items(ids, folder);
-        self.persist_library();
-        self.refresh_visibility();
-        return ok(&serde_json::json!({ "moved": moved }));
-    }
-
-    pub fn delete_folder(&mut self, id: FolderId) -> Response {
-        if !self.library.has_folder(id) {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
-        }
-        if self.library.is_locked_folder(Some(id))
-            && let Err(response) = self.relocate(&self.library.folder_items(id), Visibility::Public)
-        {
-            return response;
-        }
-        let Some(moved) = self.library.delete_folder(id) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
-        };
-        self.persist_library();
-        self.refresh_visibility();
-        return ok(&serde_json::json!({ "deleted": true, "moved": moved }));
-    }
-
-    pub fn set_folder_lock(
-        &mut self,
-        id: FolderId,
-        locked: Option<bool>,
-        hidden: Option<bool>,
-    ) -> Response {
-        let Some(folder) = self.library.folder(id) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
-        };
-        let (was_locked, was_hidden) = (folder.locked, folder.hidden);
-        let unlocking = locked == Some(false);
-        let restyling = hidden.is_some_and(|hidden| hidden != was_hidden);
-        if was_locked && !self.unlocked && (unlocking || restyling) {
-            return Response::err(ErrorCode::Locked, LOCKED);
-        }
-        if let Some(to_private) = locked.filter(|locked| *locked != was_locked) {
-            let members = self.library.folder_items(id);
-            if let Err(response) = self.relocate(&members, Visibility::from(to_private)) {
-                return response;
-            }
-        }
-        self.library.set_folder_flags(id, locked, hidden);
-        self.persist_library();
-        if locked == Some(true) && !was_locked {
+    pub(super) fn lock_for_screen_lock(&mut self) {
+        if self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
-        self.refresh_visibility();
-        return ok(
-            &serde_json::json!({ "id": id.to_string(), "locked": locked, "hidden": hidden }),
-        );
     }
+
+    pub fn is_unlocked(&self) -> bool {
+        return self.unlocked;
+    }
+
+    pub fn lock(&mut self) {
+        self.unlock_epoch += 1;
+        if let Some(context) = self.unlock_pending.take() {
+            auth::cancel(&context);
+        }
+        if !self.unlocked {
+            return;
+        }
+        self.unlocked = false;
+        self.refresh_visibility();
+        self.sync_idle_timer();
+        self.sync_menu();
+        crate::ui::changed();
+    }
+
+    pub fn request_unlock(&mut self) {
+        if self.unlocked || self.unlock_pending.is_some() {
+            return;
+        }
+        self.unlock_epoch += 1;
+        let reason = i18n::tr(UNLOCK_REASON);
+        crate::ui::auth_began();
+        self.unlock_pending = Some(auth::evaluate(&reason, self.unlock_epoch));
+    }
+
+    pub(super) fn finish_unlock(&mut self, success: bool, epoch: u64) {
+        if epoch == self.unlock_epoch {
+            crate::ui::auth_ended();
+        }
+        if epoch != self.unlock_epoch || self.unlock_pending.take().is_none() || !success {
+            return;
+        }
+        self.unlocked = true;
+        self.reapply();
+        self.sync_idle_timer();
+        self.sync_menu();
+        crate::ui::changed();
+    }
+
+    pub(super) fn sync_idle_timer(&mut self) {
+        let needed = self.unlocked && self.settings.privacy.lock_on_idle;
+        match (needed, self.idle_timer.is_some()) {
+            (true, false) => {
+                self.idle_timer = Some(schedule_timer(IDLE_POLL_SECONDS, true, || Event::IdleTick));
+            }
+            (false, true) => cancel_timer(self.idle_timer.take()),
+            _ => {}
+        }
+    }
+
+    pub(super) fn idle_tick(&mut self) {
+        let limit = f64::from(self.settings.privacy.idle_minutes) * 60.0;
+        if self.unlocked && self.settings.privacy.lock_on_idle && system::idle_seconds() >= limit {
+            self.lock();
+        }
+    }
+}
+
+pub(super) fn current_title(
+    library: &Library,
+    unlocked: bool,
+    privacy: &crate::model::Privacy,
+) -> Option<String> {
+    return menu_title(library, unlocked, privacy).map(|title| match title {
+        Title::Name(name) => name,
+        Title::Private => i18n::tr("Private wallpaper"),
+    });
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn test_unlocked() -> bool {
+    return std::env::var_os("LIVEWALL_TEST_UNLOCKED").is_some();
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) fn test_unlocked() -> bool {
+    return false;
 }
 
 #[cfg(test)]
@@ -425,148 +345,6 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
         };
-    }
-
-    fn setup() -> (tempfile::TempDir, Paths) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(dir.path().join("data"));
-        paths.ensure().expect("ensure");
-        return (dir, paths);
-    }
-
-    fn stored(paths: &Paths, name: &str) -> Item {
-        let path = paths.wallpapers_dir().join(name);
-        fs::write(&path, name.as_bytes()).expect("media");
-        return item(&path.to_string_lossy());
-    }
-
-    #[test]
-    fn relocate_moves_media_and_thumb_there_and_back() {
-        let (_guard, paths) = setup();
-        let mut entry = stored(&paths, "a.png");
-        let thumb_public = thumb::file(&paths.thumbs_dir(), entry.id);
-        fs::write(&thumb_public, b"thumb").expect("thumb");
-
-        relocate(&paths, &mut entry, Visibility::Private, None).expect("lock");
-        let private = paths
-            .dir_for(DirKind::Wallpapers, Visibility::Private)
-            .join("a.png");
-        assert_eq!(entry.path, private.to_string_lossy());
-        assert_eq!(fs::read(&private).expect("moved"), b"a.png");
-        assert!(!paths.wallpapers_dir().join("a.png").exists());
-        assert!(!thumb_public.exists());
-        assert_eq!(
-            fs::read(thumb::file(
-                &paths.dir_for(DirKind::Thumbs, Visibility::Private),
-                entry.id
-            ))
-            .expect("thumb"),
-            b"thumb"
-        );
-
-        relocate(&paths, &mut entry, Visibility::Public, None).expect("unlock");
-        assert_eq!(
-            entry.path,
-            paths.wallpapers_dir().join("a.png").to_string_lossy()
-        );
-        assert!(paths.wallpapers_dir().join("a.png").exists());
-        assert!(!private.exists());
-        assert!(thumb_public.exists());
-        assert!(
-            !thumb::file(
-                &paths.dir_for(DirKind::Thumbs, Visibility::Private),
-                entry.id
-            )
-            .exists()
-        );
-    }
-
-    #[test]
-    fn relocate_drops_known_stills_from_the_old_cache() {
-        let (_guard, paths) = setup();
-        let mut entry = stored(&paths, "b.png");
-        let mtime = still::mtime_secs(&entry.path);
-        let lock = LockAssignment {
-            item: entry.id,
-            time: 7.0,
-        };
-        let mut files = Vec::new();
-        for time in [entry.still_time, lock.time, 9.0] {
-            let key = still::cache_key(&entry.path, mtime, f64::from(time));
-            let file = still::cache_file(&paths.stills_dir(), &key);
-            fs::write(&file, b"png").expect("still");
-            files.push(file);
-        }
-        relocate(&paths, &mut entry, Visibility::Private, Some(lock)).expect("lock");
-        assert!(!files[0].exists());
-        assert!(!files[1].exists());
-        assert!(files[2].exists());
-    }
-
-    #[test]
-    fn relocate_tolerates_a_missing_media_file() {
-        let (_guard, paths) = setup();
-        let mut entry = item(&paths.wallpapers_dir().join("gone.png").to_string_lossy());
-        relocate(&paths, &mut entry, Visibility::Private, None).expect("lock");
-        assert_eq!(
-            entry.path,
-            paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join("gone.png")
-                .to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn relocate_many_rolls_back_when_one_move_fails() {
-        let (_guard, paths) = setup();
-        let first = stored(&paths, "c.png");
-        let second = stored(&paths, "d.png");
-        fs::create_dir(
-            paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join("d.png"),
-        )
-        .expect("blocker");
-        let (first_path, second_path) = (first.path.clone(), second.path.clone());
-        let ids = [first.id, second.id];
-        let mut items = vec![first, second];
-
-        assert!(relocate_many(&paths, &mut items, &ids, Visibility::Private, None).is_err());
-        assert_eq!(items[0].path, first_path);
-        assert_eq!(items[1].path, second_path);
-        assert!(PathBuf::from(&first_path).exists());
-        assert!(PathBuf::from(&second_path).exists());
-        assert!(
-            !paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join("c.png")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn relocate_many_moves_every_listed_item() {
-        let (_guard, paths) = setup();
-        let first = stored(&paths, "e.png");
-        let second = stored(&paths, "f.png");
-        let untouched = stored(&paths, "g.png");
-        let ids = [first.id, second.id];
-        let mut items = vec![first, second, untouched];
-        relocate_many(&paths, &mut items, &ids, Visibility::Private, None).expect("lock");
-        assert!(
-            paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join("e.png")
-                .exists()
-        );
-        assert!(
-            paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join("f.png")
-                .exists()
-        );
-        assert!(paths.wallpapers_dir().join("g.png").exists());
     }
 
     fn vault() -> (Library, Item, Item) {
