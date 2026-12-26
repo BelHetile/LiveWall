@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use objc2::AnyThread;
@@ -17,11 +17,13 @@ use objc2_core_audio::{
     kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
 };
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
-use objc2_core_foundation::CFDictionary;
+use objc2_core_foundation::{CFDictionary, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use scene::spectrum::{Analyzer, Levels};
 
 const NAME: &str = "LiveWall";
+const PERMISSIONS: &CStr = c"/System/Library/PrivateFrameworks/TCC.framework/TCC";
+const RECORDING: &str = "kTCCServiceAudioCapture";
 const SYSTEM: AudioObjectID = 1;
 const KEPT: usize = 32_768;
 const CHECK: Duration = Duration::from_secs(2);
@@ -124,11 +126,24 @@ impl Ear {
     }
 }
 
-// The recording belongs to the output it was made for, so another output starts it over.
+type Preflight = unsafe extern "C" fn(&CFString, Option<&CFDictionary>) -> isize;
+
+// Whether the user lets LiveWall record sound. macOS has no public question for it, and none is needed to record.
+fn permission() -> Option<isize> {
+    static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
+    let ask = PREFLIGHT.get_or_init(|| unsafe {
+        let handle = libc::dlopen(PERMISSIONS.as_ptr(), libc::RTLD_LAZY);
+        let ask = if handle.is_null() { handle } else { libc::dlsym(handle, c"TCCAccessPreflight".as_ptr()) };
+        return (!ask.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(ask));
+    });
+    return ask.map(|ask| unsafe { ask(&CFString::from_static_str(RECORDING), None) });
+}
+
+// The recording belongs to the output it was made for, and one begun before the user allowed it may stay silent.
 fn run(tape: &Shared, stopped: &Receiver<()>) {
     let mut told = false;
     loop {
-        let output = default_output();
+        let begun = (default_output(), permission());
         let session = Session::open(tape);
         if let Err(problem) = &session
             && !std::mem::replace(&mut told, true)
@@ -138,10 +153,11 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
         loop {
             match stopped.recv_timeout(CHECK) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if default_output() != output => break,
+                Err(RecvTimeoutError::Timeout) if (default_output(), permission()) != begun => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+        tracing::info!("the output or the permission has changed, listening to the sound starts over");
     }
 }
 
