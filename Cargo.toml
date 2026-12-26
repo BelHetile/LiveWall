@@ -5,7 +5,7 @@ members = ["crates/proto", "crates/ctl", "crates/app"]
 [workspace.package]
 version = "2.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/BelHetile/LiveWall"
 
 [workspace.lints.rust]

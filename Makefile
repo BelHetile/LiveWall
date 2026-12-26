@@ -27,7 +27,7 @@ app:
 	mkdir -p $(CONTENTS)/MacOS $(CONTENTS)/Resources
 	cp target/release/LiveWall target/release/lwctl $(CONTENTS)/MacOS/
 	cp resources/Info.plist $(CONTENTS)/Info.plist
-	cp -R resources/en.lproj resources/ru.lproj $(CONTENTS)/Resources/
+	cp -R LICENSE resources/en.lproj resources/ru.lproj $(CONTENTS)/Resources/
 	iconutil -c icns resources/AppIcon.iconset -o $(CONTENTS)/Resources/AppIcon.icns
 	plutil -replace CFBundleShortVersionString -string '$(VERSION)' $(CONTENTS)/Info.plist
 	plutil -replace CFBundleVersion -string '$(BUILD)' $(CONTENTS)/Info.plist

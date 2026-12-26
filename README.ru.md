@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Apple%20Silicon-only-lightgrey" alt="Только Apple Silicon">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Лицензия MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-green" alt="Лицензия GPL-3.0-or-later"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
@@ -154,4 +154,4 @@ LiveWall появляются и среди ваших фото в **Систе�
 
 ## Лицензия
 
-[MIT](LICENSE) © 2026 BelHetile
+[GPL-3.0-or-later](LICENSE) © 2026 BelHetile и MoguchiyDuh

@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Apple%20Silicon-only-lightgrey" alt="Apple Silicon only">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-green" alt="GPL-3.0-or-later license"></a>
 </p>
 
 <p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
@@ -191,4 +191,4 @@ desktop also show up in **System Settings → Wallpaper → Your Photos**. Remov
 
 ## License
 
-[MIT](LICENSE) © 2026 BelHetile
+[GPL-3.0-or-later](LICENSE) © 2026 BelHetile and MoguchiyDuh
