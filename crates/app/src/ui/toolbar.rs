@@ -1,28 +1,28 @@
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{Bool, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSFont, NSImage,
-    NSImageSymbolConfiguration, NSImageSymbolScale, NSImageView, NSLayoutAttribute,
-    NSLineBreakMode, NSMenu, NSMenuItem, NSMenuToolbarItem, NSPopUpButton, NSSearchField,
-    NSSearchFieldDelegate, NSSearchToolbarItem, NSStackView, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarInspectorTrackingSeparatorItemIdentifier,
-    NSToolbarItem, NSToolbarItemGroup, NSToolbarItemGroupControlRepresentation,
-    NSToolbarItemGroupSelectionMode, NSToolbarItemIdentifier, NSToolbarItemStyle,
-    NSToolbarItemVisibilityPriorityHigh, NSToolbarItemVisibilityPriorityLow,
-    NSToolbarSidebarTrackingSeparatorItemIdentifier, NSToolbarSpaceItemIdentifier,
-    NSToolbarToggleInspectorItemIdentifier, NSToolbarToggleSidebarItemIdentifier,
-    NSUserInterfaceLayoutOrientation, NSView,
+    NSAccessibility, NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSControlSize, NSControlTextEditingDelegate, NSFont, NSImage, NSImageSymbolConfiguration,
+    NSImageSymbolScale, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSMenuToolbarItem, NSPopUpButton, NSSearchField, NSSearchFieldDelegate, NSSearchToolbarItem,
+    NSStackView, NSTextField, NSTextFieldDelegate, NSTextView, NSToolbar, NSToolbarDelegate,
+    NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier,
+    NSToolbarInspectorTrackingSeparatorItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
+    NSToolbarItemGroupControlRepresentation, NSToolbarItemGroupSelectionMode,
+    NSToolbarItemIdentifier, NSToolbarItemStyle, NSToolbarItemVisibilityPriorityHigh,
+    NSToolbarItemVisibilityPriorityLow, NSToolbarSidebarTrackingSeparatorItemIdentifier,
+    NSToolbarSpaceItemIdentifier, NSToolbarToggleInspectorItemIdentifier,
+    NSToolbarToggleSidebarItemIdentifier, NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSCopying, NSEdgeInsets, NSObject, NSObjectProtocol, NSString};
 
 use crate::app::{PlayState, Sound};
-use crate::i18n::{self, Arg, tr, trf};
+use crate::i18n::{self, Arg, key, tr, trf};
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
 use crate::ui::{dialogs, ns};
@@ -82,12 +82,17 @@ define_class!(
         }
 
         #[unsafe(method(showDesktop:))]
-        fn show_desktop(&self, _sender: Option<&NSToolbarItem>) {
+        fn show_desktop(&self, _sender: Option<&NSButton>) {
             crate::ui::reveal_desktop();
         }
 
+        #[unsafe(method(toggleLink:))]
+        fn toggle_link(&self, _sender: Option<&AnyObject>) {
+            crate::ui::toggle_link();
+        }
+
         #[unsafe(method(showLock:))]
-        fn show_lock(&self, _sender: Option<&NSToolbarItem>) {
+        fn show_lock(&self, _sender: Option<&NSButton>) {
             crate::ui::reveal_lock();
         }
     }
@@ -162,8 +167,10 @@ pub struct Toolbar {
     search: Retained<NSSearchToolbarItem>,
     sorts: Vec<Retained<NSMenuItem>>,
     kinds: Vec<Retained<NSMenuItem>>,
-    desktop: Retained<NSToolbarItem>,
-    lock: Retained<NSToolbarItem>,
+    desktop: Retained<NSButton>,
+    chain: Retained<NSButton>,
+    link: Retained<NSMenuItem>,
+    lock: Retained<NSButton>,
     status: StatusBadge,
     _delegate: Retained<ToolbarDelegate>,
 }
@@ -216,16 +223,21 @@ impl Toolbar {
         if available!(macos = 26.0) {
             add.setStyle(NSToolbarItemStyle::Prominent);
         }
-        let desktop = preview_item(mtm, "desktop", "Desktop", sel!(showDesktop:));
-        let lock = preview_item(mtm, "lock", "Lock Screen", sel!(showLock:));
+        let desktop = preview_button(mtm, "Desktop", sel!(showDesktop:));
+        let chain = preview_button(
+            mtm,
+            key("Link Wallpaper and Lock Screen"),
+            sel!(toggleLink:),
+        );
+        let lock = preview_button(mtm, "Lock Screen", sel!(showLock:));
+        let (pair, link) = pair_item(mtm, &[&desktop, &chain, &lock]);
         let status = StatusBadge::new(mtm);
         let (low, high) = (
             NSToolbarItemVisibilityPriorityLow,
             NSToolbarItemVisibilityPriorityHigh,
         );
-        for item in [&status.item, &desktop, &lock] {
-            item.setVisibilityPriority(low);
-        }
+        status.item.setVisibilityPriority(low);
+        pair.setVisibilityPriority(high);
         sort.setVisibilityPriority(high);
         layout.setVisibilityPriority(high);
         add.setVisibilityPriority(high);
@@ -235,8 +247,7 @@ impl Toolbar {
             ns("scope"),
             unsafe { NSToolbarFlexibleSpaceItemIdentifier }.copy(),
             ns("status"),
-            ns("desktop"),
-            ns("lock"),
+            ns("pair"),
             unsafe { NSToolbarSpaceItemIdentifier }.copy(),
             ns("sort"),
             ns("layout"),
@@ -249,8 +260,7 @@ impl Toolbar {
         let items = vec![
             scope,
             status.item.clone(),
-            desktop.clone(),
-            lock.clone(),
+            pair,
             Retained::into_super(sort),
             Retained::into_super(layout.clone()),
             Retained::into_super(search.clone()),
@@ -265,9 +275,10 @@ impl Toolbar {
             for item in sorts.iter().chain(&kinds).chain(&adds) {
                 item.setTarget(Some(&delegate));
             }
-            for item in [&desktop, &lock] {
-                item.setTarget(Some(&delegate));
+            for button in [&desktop, &chain, &lock] {
+                button.setTarget(Some(&delegate));
             }
+            link.setTarget(Some(&delegate));
             search.searchField().setTarget(Some(&delegate));
             search.searchField().setAction(Some(sel!(search:)));
         }
@@ -289,6 +300,8 @@ impl Toolbar {
             sorts,
             kinds,
             desktop,
+            chain,
+            link,
             lock,
             status,
             _delegate: delegate,
@@ -350,6 +363,29 @@ impl Toolbar {
         let lock = lock_item(library);
         let still = library.lock.as_ref().and_then(|lock| lock.image.clone());
         show_wallpaper(&self.lock, "lock", "Lock Screen", library, lock, still);
+        let (link, tip) = match (library.linked, library.own_lock) {
+            (true, false) => (
+                Link::Joined,
+                tr(
+                    "Linked: double-click a wallpaper to set the desktop and the lock screen. Click to unlink.",
+                ),
+            ),
+            (true, true) => (
+                Link::OwnLock,
+                tr(
+                    "Linked, but the lock screen has its own picture until your next double-click. Click to unlink.",
+                ),
+            ),
+            (false, _) => (
+                Link::Split,
+                tr(
+                    "Not linked: double-click changes only the desktop. Click to link, and the lock screen takes the desktop’s wallpaper.",
+                ),
+            ),
+        };
+        self.chain.setImage(chain_image(link).as_deref());
+        self.chain.setToolTip(Some(&ns(&tip)));
+        self.link.setState(isize::from(library.linked));
         self.status.update(library);
     }
 }
@@ -391,6 +427,8 @@ const PREVIEW_GLYPH: CGFloat = 15.0;
 const PREVIEW_GAP: CGFloat = 6.0;
 const PREVIEW_THUMBNAIL: CGSize = CGSize::new(42.0, 24.0);
 const PREVIEW_PLACEHOLDER: CGFloat = 14.0;
+const CHAIN_DOT: CGFloat = 5.0;
+const PAIR_GAP: CGFloat = 5.0;
 const STATUS_TEXT_WIDTH: CGFloat = 150.0;
 
 fn glyph_and_thumbnail(
@@ -435,22 +473,82 @@ fn glyph_and_thumbnail(
     ));
 }
 
-fn preview_item(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Joined,
+    OwnLock,
+    Split,
+}
+
+fn chain_image(link: Link) -> Option<Retained<NSImage>> {
+    let color = match link {
+        Link::Joined | Link::OwnLock => NSColor::controlAccentColor(),
+        Link::Split => NSColor::secondaryLabelColor(),
+    };
+    let tint = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&color);
+    let glyph = symbol("link")?.imageWithSymbolConfiguration(&tint)?;
+    let glyph_size = glyph.size();
+    let size = CGSize::new(glyph_size.width + CHAIN_DOT, glyph_size.height);
+    let draw = RcBlock::new(move |_bounds: CGRect| -> Bool {
+        let origin = CGPoint::new(CHAIN_DOT / 2.0, 0.0);
+        glyph.drawInRect(CGRect::new(origin, glyph_size));
+        color.set();
+        match link {
+            Link::Joined => {}
+            Link::OwnLock => {
+                let corner = CGPoint::new(size.width - CHAIN_DOT, 0.0);
+                let dot = CGRect::new(corner, CGSize::new(CHAIN_DOT, CHAIN_DOT));
+                NSBezierPath::bezierPathWithOvalInRect(dot).fill();
+            }
+            Link::Split => {
+                let slash = NSBezierPath::bezierPath();
+                slash.moveToPoint(CGPoint::new(origin.x, size.height - 1.0));
+                slash.lineToPoint(CGPoint::new(origin.x + glyph_size.width, 1.0));
+                slash.setLineWidth(1.5);
+                slash.stroke();
+            }
+        }
+        return Bool::YES;
+    });
+    return Some(NSImage::imageWithSize_flipped_drawingHandler(
+        size, false, &draw,
+    ));
+}
+
+fn preview_button(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSButton> {
+    let button = NSButton::new(mtm);
+    button.setTitle(&ns(&tr(title)));
+    button.setAccessibilityLabel(Some(&ns(&tr(title))));
+    button.setImagePosition(NSCellImagePosition::ImageOnly);
+    button.setBordered(false);
+    unsafe { button.setAction(Some(action)) };
+    return button;
+}
+
+fn pair_item(
     mtm: MainThreadMarker,
-    identifier: &str,
-    title: &str,
-    action: Sel,
-) -> Retained<NSToolbarItem> {
-    let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), &ns(identifier));
-    item.setLabel(&ns(&tr(title)));
-    item.setPaletteLabel(&ns(&tr(title)));
-    item.setAutovalidates(false);
-    unsafe { item.setAction(Some(action)) };
-    return item;
+    buttons: &[&NSView],
+) -> (Retained<NSToolbarItem>, Retained<NSMenuItem>) {
+    let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(buttons), mtm);
+    stack.setSpacing(PAIR_GAP);
+    stack.setEdgeInsets(NSEdgeInsets {
+        top: 0.0,
+        left: PAIR_GAP,
+        bottom: 0.0,
+        right: PAIR_GAP,
+    });
+    let link = menu_item(mtm, &tr("Link Wallpaper and Lock Screen"));
+    unsafe { link.setAction(Some(sel!(toggleLink:))) };
+    let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), &ns("pair"));
+    item.setLabel(&ns(&tr("Desktop and Lock Screen")));
+    item.setPaletteLabel(&ns(&tr("Desktop and Lock Screen")));
+    item.setView(Some(&stack));
+    item.setMenuFormRepresentation(Some(&link));
+    return (item, link);
 }
 
 fn show_wallpaper(
-    item: &NSToolbarItem,
+    item: &NSButton,
     glyph: &str,
     title: &str,
     library: &Library,

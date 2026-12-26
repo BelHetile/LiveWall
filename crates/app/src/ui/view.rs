@@ -116,10 +116,12 @@ pub struct FolderLock {
     pub hidden: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct Library {
     pub items: Vec<Item>,
     pub lock: Option<Lock>,
-    pub lock_follows: bool,
+    pub linked: bool,
+    pub own_lock: bool,
     pub folders: Vec<String>,
     pub folder_ids: Vec<Uuid>,
     pub icons: Vec<Option<String>>,
@@ -359,7 +361,6 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
             assignments.push((Target::Desktop(space), index));
         }
     }
-    let lock_follows = defaults.lock_follows_wallpaper;
     let following = || {
         let item = app.showing_item()?;
         let time = model
@@ -369,12 +370,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
             .still_time;
         return Some(model::LockAssignment { item, time });
     };
-    let pinned = if lock_follows {
-        following()
-    } else {
-        placement.lock
-    };
-    let lock = pinned.and_then(|lock| {
+    let lock = placement.lock.or_else(following).and_then(|lock| {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
@@ -400,7 +396,8 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
 
     return Library {
         lock,
-        lock_follows,
+        linked: defaults.lock_linked,
+        own_lock: placement.lock.is_some(),
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         counts: (0..folder_ids.len())
             .map(|folder| {

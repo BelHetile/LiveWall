@@ -490,6 +490,15 @@ fn set_query(query: String) {
     });
 }
 
+fn toggle_link() {
+    update(|ui, _| {
+        let request = Request::SettingsSet {
+            patch: serde_json::json!({ "lock_linked": !ui.library.linked }),
+        };
+        submit(move |app| Some(app.dispatch(&request)));
+    });
+}
+
 fn reveal_desktop() {
     update(|ui, mtm| {
         if let Some(index) = toolbar::desktop_item(&ui.library, ui.filter.scope) {

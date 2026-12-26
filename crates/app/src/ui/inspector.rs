@@ -26,8 +26,9 @@ use objc2_foundation::{
     NSNumberFormatterStyle, NSObject, NSObjectProtocol, NSString, NSTimer,
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
-use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope, Request};
+use proto::{FillMode, Geometry, HotkeyScope, Request};
 
+use crate::app::Parts;
 use crate::cf::file_url;
 use crate::geometry::{self, Size};
 use crate::i18n::{self, Arg, tr, trf};
@@ -35,7 +36,7 @@ use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::settings::{Bind, Recorder, rescope, unbind};
-use crate::ui::state::{Marker, Scope, TAG_ALL, desktop_name, duration, markers};
+use crate::ui::state::{Marker, Scope, TAG_ALL, desktop_name, duration, markers, wallpaper_title};
 use crate::ui::view::{Item, Library};
 use crate::ui::{Ui, context, folders, ns, submit, update};
 
@@ -179,25 +180,12 @@ define_class!(
 
         #[unsafe(method(setWallpaper:))]
         fn set_wallpaper(&self, _sender: Option<&AnyObject>) {
-            selected(|ui, index| {
-                let id = ui.library.items[index].id.to_string();
-                let spaces: Vec<String> = ui
-                    .inspector
-                    .desktops
-                    .iter()
-                    .filter_map(|space| ui.library.spaces.get(*space).cloned())
-                    .collect();
-                submit(move |app| {
-                    if spaces.is_empty() {
-                        return Some(app.apply(Some(&id), &ApplyTarget::Default, true, None));
-                    }
-                    let mut last = None;
-                    for space in spaces {
-                        last = Some(app.apply(Some(&id), &ApplyTarget::Space { space }, false, None));
-                    }
-                    return last;
-                });
-            });
+            place(Parts::Linked);
+        }
+
+        #[unsafe(method(setDesktop:))]
+        fn set_desktop(&self, _sender: Option<&AnyObject>) {
+            place(Parts::Desktop);
         }
 
         #[unsafe(method(setLock:))]
@@ -275,6 +263,19 @@ fn selected(change: impl FnOnce(&mut Ui, usize)) {
     });
 }
 
+fn place(parts: Parts) {
+    selected(move |ui, index| {
+        let id = ui.library.items[index].id;
+        let spaces: Vec<String> = ui
+            .inspector
+            .desktops
+            .iter()
+            .filter_map(|space| ui.library.spaces.get(*space).cloned())
+            .collect();
+        submit(move |app| Some(app.place(id, &spaces, parts)));
+    });
+}
+
 #[allow(clippy::cast_possible_truncation)]
 pub fn lock(frame: bool) {
     selected(|ui, index| {
@@ -283,7 +284,12 @@ pub fn lock(frame: bool) {
             .then(|| ui.inspector.time())
             .flatten()
             .map(|time| time as f32);
-        submit(move |app| Some(app.set_lock(Some((id, time)))));
+        submit(move |app| {
+            return Some(match time {
+                Some(time) => app.use_frame(id, time),
+                None => app.set_lock(Some((id, None))),
+            });
+        });
     });
 }
 
@@ -424,8 +430,7 @@ struct Controls {
     play: Retained<NSButton>,
     listen: Retained<NSButton>,
     markers: Retained<NSStackView>,
-    preview: Retained<NSView>,
-    lock: Retained<NSButton>,
+    wallpaper: Retained<NSButton>,
     frame: Retained<NSButton>,
     destination: Retained<NSPopUpButton>,
     scrub: Retained<NSSlider>,
@@ -947,7 +952,7 @@ impl Inspector {
         header.setCustomSpacing_afterView(8.0, &details);
 
         let (title_text, icon) = match (item.playable, item.progress) {
-            (true, _) => (tr("Set as Wallpaper"), "photo.on.rectangle"),
+            (true, _) => (tr(wallpaper_title(true)), "photo.on.rectangle"),
             (false, None) => (tr("Optimize"), "wand.and.sparkles"),
             (false, Some(_)) => (tr("Optimizing…"), "wand.and.sparkles"),
         };
@@ -970,9 +975,22 @@ impl Inspector {
                 sel!(optimize:)
             },
         );
+        wallpaper.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let desktop = unsafe {
+            NSButton::buttonWithTitle_target_action(&ns(&tr("Desktop")), None, None, mtm)
+        };
+        desktop.setImage(folders::symbol("desktopcomputer").as_deref());
+        desktop.setImagePosition(NSCellImagePosition::ImageLeading);
+        desktop.setEnabled(item.playable);
+        desktop.setToolTip(Some(&ns(&tr("Change only the desktop"))));
+        wire(&desktop, target, sel!(setDesktop:));
         let lock = unsafe {
             NSButton::buttonWithTitle_target_action(&ns(&tr("Lock Screen")), None, None, mtm)
         };
+        lock.setToolTip(Some(&ns(&tr("Change only the lock screen"))));
         lock.setImage(folders::symbol("lock").as_deref());
         lock.setImagePosition(NSCellImagePosition::ImageLeading);
         wire(&lock, target, sel!(setLock:));
@@ -985,8 +1003,8 @@ impl Inspector {
         if let Some(menu) = destination.menu() {
             menu.setAutoenablesItems(false);
         }
-        let top = stack(mtm, &[&wallpaper, &lock], false);
-        top.setDistribution(NSStackViewDistribution::Fill);
+        let top = stack(mtm, &[&desktop, &lock], false);
+        top.setDistribution(NSStackViewDistribution::FillEqually);
         let frame = unsafe {
             NSButton::buttonWithTitle_target_action(&ns(&tr("Use This Frame")), None, None, mtm)
         };
@@ -994,16 +1012,9 @@ impl Inspector {
         frame.setImagePosition(NSCellImagePosition::ImageLeading);
         wire(&frame, target, sel!(lockFrame:));
         let bottom = stack(mtm, &[&destination, &frame], false);
-        bottom.setDistribution(NSStackViewDistribution::Fill);
-        let actions = stack(mtm, &[&top, &bottom], true);
-        destination
-            .widthAnchor()
-            .constraintEqualToAnchor(&wallpaper.widthAnchor())
-            .setActive(true);
-        frame
-            .widthAnchor()
-            .constraintEqualToAnchor(&lock.widthAnchor())
-            .setActive(true);
+        bottom.setDistribution(NSStackViewDistribution::FillEqually);
+        let actions = stack(mtm, &[&wallpaper, &top, &bottom], true);
+        pin_width(&actions, &wallpaper);
         pin_width(&actions, &top);
         pin_width(&actions, &bottom);
 
@@ -1173,8 +1184,7 @@ impl Inspector {
             play,
             listen,
             markers: marker_row,
-            preview,
-            lock,
+            wallpaper,
             frame,
             destination,
             scrub,
@@ -1269,21 +1279,17 @@ impl Inspector {
             field.setEnabled(enabled);
         }
         controls.reset.setEnabled(item.changed);
-        let frame_enabled = item.kind == ItemKind::Video && !library.lock_follows;
-        controls.lock.setEnabled(!library.lock_follows);
-        controls.frame.setEnabled(frame_enabled);
-        if let Some(entry) = controls.preview.menu().and_then(|menu| menu.itemAtIndex(0)) {
-            entry.setEnabled(frame_enabled);
+        if item.playable {
+            controls
+                .wallpaper
+                .setTitle(&ns(&tr(wallpaper_title(library.linked))));
         }
+        controls.frame.setEnabled(item.kind == ItemKind::Video);
         fill_folders(&controls.folder, library, item.folder);
-        let chosen = match (&item.hotkey, library.lock_follows) {
-            (Some((_, scope)), _) => *scope,
-            (None, true) => HotkeyScope::Desktop,
-            (None, false) => self
-                .scopes
-                .get(&item.id)
-                .copied()
-                .unwrap_or(HotkeyScope::Desktop),
+        let chosen = match (&item.hotkey, self.scopes.get(&item.id)) {
+            (Some((_, scope)), _) | (None, Some(scope)) => *scope,
+            (None, None) if library.linked => HotkeyScope::Both,
+            (None, None) => HotkeyScope::Desktop,
         };
         controls
             .recorder
@@ -1301,7 +1307,6 @@ impl Inspector {
                 .and_then(|position| isize::try_from(position).ok())
                 .unwrap_or(0),
         );
-        controls.scope.setHidden(library.lock_follows);
         controls.clear.setEnabled(item.hotkey.is_some());
 
         let mtm = self.controller.mtm();

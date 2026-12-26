@@ -59,7 +59,6 @@ const SERIALIZATION_FAILED: &str = i18n::key("serialization failed");
 const INVALID_ICON: &str = i18n::key("icon must be symbol:<name> or image:<file>.png");
 const INVALID_COLOR: &str = i18n::key("color must be a tag name or a #RRGGBB hex value");
 const NO_SUCH_ICON: &str = i18n::key("no such icon image");
-const LOCK_FOLLOWS: &str = i18n::key("the lock screen follows the wallpaper");
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
@@ -372,6 +371,7 @@ impl App {
         if app.library.migrate_colors() {
             app.persist_library();
         }
+        app.adopt_link();
         app.register_item_hotkeys();
         app.sync(false);
         app.refresh_rules();
@@ -988,7 +988,6 @@ impl App {
             stop_after: self.settings.stop_after_seconds,
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
-            follow_lock: self.settings.lock_follows_wallpaper,
             silenced: self.previewing,
         };
     }
@@ -1198,38 +1197,125 @@ impl App {
         return ok(&self.state());
     }
 
-    pub fn apply(
+    fn playable(&self, id: ItemId) -> Result<&Item, Response> {
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
+        };
+        if !entry.playable {
+            let reason = entry
+                .optimize_reason
+                .clone()
+                .unwrap_or_else(|| i18n::key("media is not playable until optimized").to_string());
+            return Err(Response::err(ErrorCode::Media, reason));
+        }
+        return Ok(entry);
+    }
+
+    fn apply(
         &mut self,
         item: Option<&str>,
         target: &ApplyTarget,
-        everywhere: bool,
         transition: Option<&proto::Transition>,
     ) -> Response {
         let item = match item.map(parse_item).transpose() {
             Ok(item) => item,
             Err(response) => return response,
         };
-        if let Some(id) = item {
-            let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
-                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-            };
-            if !entry.playable {
-                let reason = entry.optimize_reason.clone().unwrap_or_else(|| {
-                    i18n::key("media is not playable until optimized").to_string()
-                });
-                return Response::err(ErrorCode::Media, reason);
-            }
+        if let Some(Err(response)) = item.map(|id| self.playable(id)) {
+            return response;
+        }
+        if !self.settings.lock_linked {
+            self.pin_lock();
         }
         self.apply_target(item, target);
-        if everywhere {
-            for assignment in self.library.placement.spaces.values_mut() {
-                assignment.item = None;
-            }
-        }
         self.persist_library();
         self.reapply_with(transition);
         self.restart_rotation();
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
+    }
+
+    pub fn place(&mut self, item: ItemId, spaces: &[String], parts: Parts) -> Response {
+        let time = match self.playable(item) {
+            Ok(entry) => entry.still_time.max(0.0),
+            Err(response) => return response,
+        };
+        let linked = self.settings.lock_linked;
+        let both = parts == Parts::Both || (parts == Parts::Linked && linked);
+        if !both {
+            self.pin_lock();
+        }
+        if spaces.is_empty() {
+            self.apply_target(Some(item), &ApplyTarget::Default);
+            for assignment in self.library.placement.spaces.values_mut() {
+                assignment.item = None;
+            }
+        }
+        for space in spaces {
+            let space = space.clone();
+            self.apply_target(Some(item), &ApplyTarget::Space { space });
+        }
+        if both {
+            self.library.placement.lock = (!linked).then_some(LockAssignment { item, time });
+        }
+        self.persist_library();
+        self.reapply();
+        self.restart_rotation();
+        return ok(&serde_json::json!({ "applied": item.to_string() }));
+    }
+
+    fn shown_still(&self) -> Option<LockAssignment> {
+        let space = self.current_space();
+        let shown = self
+            .library
+            .resolve(space.as_deref(), self.reveals_desktop());
+        let item = self.library.playable_item(shown)?;
+        let entry = self.library.items.iter().find(|entry| entry.id == item)?;
+        return Some(LockAssignment {
+            item,
+            time: entry.still_time.max(0.0),
+        });
+    }
+
+    fn pin_lock(&mut self) {
+        if self.library.placement.lock.is_none() {
+            self.library.placement.lock = self.shown_still();
+        }
+    }
+
+    fn relink(&mut self) {
+        if self.settings.lock_linked {
+            self.library.placement.lock = None;
+            self.library.placement.shortcut_lock_back = None;
+        } else {
+            self.pin_lock();
+        }
+        self.persist_library();
+        self.reapply();
+    }
+
+    fn adopt_link(&mut self) {
+        let stored = std::fs::read(self.paths.settings_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_default();
+        if stored.get("lock_linked").is_some() {
+            return;
+        }
+        if stored["lock_follows_wallpaper"] == true {
+            self.library.placement.lock = None;
+            self.library.placement.shortcut_lock_back = None;
+            for bound in self
+                .library
+                .items
+                .iter_mut()
+                .filter_map(|item| item.hotkey.as_mut())
+            {
+                bound.scope = HotkeyScope::Both;
+            }
+            self.persist_library();
+        }
+        self.settings.lock_linked = self.library.placement.lock.is_none();
+        self.persist_settings();
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -1366,9 +1452,6 @@ impl App {
             self.reapply();
             return ok(&serde_json::json!({ "lock": null }));
         };
-        if self.settings.lock_follows_wallpaper {
-            return Response::err(ErrorCode::Invalid, LOCK_FOLLOWS);
-        }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
@@ -1377,6 +1460,14 @@ impl App {
         self.persist_library();
         self.reapply();
         return ok(&serde_json::json!({ "lock": item.to_string(), "time": time }));
+    }
+
+    pub fn use_frame(&mut self, item: ItemId, time: f32) -> Response {
+        let follows = self.settings.lock_linked && self.library.placement.lock.is_none();
+        if follows && self.shown_still().map(|still| still.item) == Some(item) {
+            return self.set_item(&item.to_string(), None, None, None, Some(time));
+        }
+        return self.set_lock(Some((item, Some(time))));
     }
 
     pub fn style_folder(
@@ -1583,7 +1674,7 @@ impl App {
                 item,
                 target,
                 transition,
-            } => self.apply(item.as_deref(), target, false, transition.as_ref()),
+            } => self.apply(item.as_deref(), target, transition.as_ref()),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
             Request::Previous { transition } => {
                 self.select(Selection::Previous, transition.as_ref())
@@ -1629,13 +1720,13 @@ impl App {
             Request::SettingsGet => ok(&self.settings),
             Request::SettingsSet { patch } => {
                 let rotation = self.rotation_settings();
-                let follows = self.settings.lock_follows_wallpaper;
+                let linked = self.settings.lock_linked;
                 if let Err(message) = apply_patch(&mut self.settings, patch) {
                     return Err(Response::err(ErrorCode::Invalid, message));
                 }
                 self.persist_settings();
-                if self.settings.lock_follows_wallpaper != follows {
-                    self.reapply();
+                if self.settings.lock_linked != linked {
+                    self.relink();
                 }
                 if self.rotation_settings() != rotation {
                     self.restart_rotation();
@@ -1945,16 +2036,20 @@ impl App {
             objc2_app_kit::NSBeep();
             return;
         }
-        let scope = effective_scope(
-            entry
-                .hotkey
-                .as_ref()
-                .map_or(HotkeyScope::Desktop, |bound| bound.scope),
-            self.settings.lock_follows_wallpaper,
-        );
+        let scope = entry
+            .hotkey
+            .as_ref()
+            .map_or(HotkeyScope::Desktop, |bound| bound.scope);
+        let linked = self.settings.lock_linked;
         let space = self.current_space();
         let on_desktop = self.library.resolve(space.as_deref(), true) == Some(item);
-        let on_lock = self.library.placement.lock.map(|lock| lock.item) == Some(item);
+        if !linked || scope == HotkeyScope::Desktop {
+            self.pin_lock();
+        }
+        let on_lock = match self.library.placement.lock {
+            Some(lock) => lock.item == item,
+            None => scope == HotkeyScope::Both && on_desktop,
+        };
         let desktop_back = self.library.playable_item(
             space
                 .as_ref()
@@ -1968,9 +2063,20 @@ impl App {
         let plan = hotkey_toggle(scope, on_desktop, on_lock, desktop_back, lock_back);
         if let Some(step) = plan.desktop {
             self.move_desktop(item, space.as_deref(), step);
+            if linked
+                && scope == HotkeyScope::Desktop
+                && step != DesktopMove::Show
+                && self.library.placement.lock == self.shown_still()
+            {
+                self.library.placement.lock = None;
+            }
         }
-        if let Some(step) = plan.lock {
-            self.move_lock(item, step);
+        match plan.lock {
+            Some(LockMove::Show) if linked && scope == HotkeyScope::Both => {
+                self.move_lock(item, LockMove::Restore(None));
+            }
+            Some(step) => self.move_lock(item, step),
+            None => {}
         }
         self.persist_library();
         self.reapply();
@@ -2322,6 +2428,9 @@ impl App {
             }
             Selection::Random => random_index(ids.len(), current),
         };
+        if !self.settings.lock_linked {
+            self.pin_lock();
+        }
         self.library.placement.default.item = Some(ids[index]);
         self.library.remember(None, Some(ids[index]));
         self.persist_library();
@@ -2336,6 +2445,13 @@ enum Selection {
     Next,
     Previous,
     Random,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parts {
+    Linked,
+    Both,
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2355,14 +2471,6 @@ enum LockMove {
 struct Toggle {
     desktop: Option<DesktopMove>,
     lock: Option<LockMove>,
-}
-
-fn effective_scope(scope: HotkeyScope, lock_follows: bool) -> HotkeyScope {
-    return if lock_follows {
-        HotkeyScope::Desktop
-    } else {
-        scope
-    };
 }
 
 fn hotkey_toggle(
@@ -2722,27 +2830,6 @@ mod tests {
             mixed.lock, None,
             "a lock screen showing something else is left alone"
         );
-    }
-
-    #[test]
-    fn following_lock_screen_forces_the_desktop_scope() {
-        assert_eq!(
-            effective_scope(HotkeyScope::Both, true),
-            HotkeyScope::Desktop
-        );
-        assert_eq!(
-            effective_scope(HotkeyScope::Lock, true),
-            HotkeyScope::Desktop
-        );
-        assert_eq!(effective_scope(HotkeyScope::Lock, false), HotkeyScope::Lock);
-        let toggle = hotkey_toggle(
-            effective_scope(HotkeyScope::Both, true),
-            false,
-            false,
-            None,
-            None,
-        );
-        assert_eq!(toggle.lock, None);
     }
 
     #[test]

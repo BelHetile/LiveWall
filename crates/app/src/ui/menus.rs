@@ -8,10 +8,10 @@ use objc2_app_kit::{
 use objc2_foundation::{NSObject, NSObjectProtocol};
 use proto::HotkeyAction;
 
-use crate::app;
+use crate::app::{self, Parts};
 use crate::i18n::{key, tr};
 use crate::model::ItemKind;
-use crate::ui::state::{Layout, privacy_title};
+use crate::ui::state::{Layout, privacy_title, wallpaper_title};
 use crate::ui::{UI, Ui, context, dialogs, inspector, later, ns, settings, submit, update};
 
 const PRIVACY_KEY: &str = "x";
@@ -125,15 +125,19 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
         menu_item.setState(isize::from(ui.filter.layout.index() == menu_item.tag()));
         return true;
     }
+    if action == sel!(toggleLink:) {
+        menu_item.setState(isize::from(ui.library.linked));
+        return true;
+    }
     if action == sel!(setWallpaper:) {
+        menu_item.setTitle(&ns(&tr(wallpaper_title(ui.library.linked))));
         return selected.is_some_and(|item| item.playable);
     }
     if action == sel!(setLock:) {
-        return selected.is_some() && !ui.library.lock_follows;
+        return selected.is_some();
     }
     if action == sel!(lockFrame:) {
-        return !ui.library.lock_follows
-            && selected.is_some_and(|item| item.kind == ItemKind::Video);
+        return selected.is_some_and(|item| item.kind == ItemKind::Video);
     }
     if action == sel!(resetSettings:) {
         return selected.is_some_and(|item| item.changed);
@@ -242,8 +246,13 @@ define_class!(
         fn set_wallpaper(&self, _sender: Option<&AnyObject>) {
             let scope = with_ui(|ui| ui.filter.scope);
             if let Some(scope) = scope {
-                context::apply(scope);
+                context::place(scope, Parts::Linked);
             }
+        }
+
+        #[unsafe(method(toggleLink:))]
+        fn toggle_link(&self, _sender: Option<&AnyObject>) {
+            crate::ui::toggle_link();
         }
 
         #[unsafe(method(setLock:))]
@@ -574,7 +583,7 @@ impl Menus {
             &[
                 item(
                     mtm,
-                    &tr("Set as Wallpaper"),
+                    &tr(wallpaper_title(true)),
                     Some(sel!(setWallpaper:)),
                     Some(object),
                     Some(("\r", command)),
@@ -593,6 +602,14 @@ impl Menus {
                     Some(object),
                     Some(("l", shift | NSEventModifierFlags::Option)),
                 ),
+                item(
+                    mtm,
+                    &tr("Link Wallpaper and Lock Screen"),
+                    Some(sel!(toggleLink:)),
+                    Some(object),
+                    None,
+                ),
+                separator(mtm),
                 item(
                     mtm,
                     &tr("Reset to Defaults"),

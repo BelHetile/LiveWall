@@ -61,7 +61,7 @@ const LOCK_IDLE: isize = 19;
 const IDLE_AFTER: isize = 20;
 const HIDE_DESKTOP: isize = 21;
 const APPEARANCE: isize = 22;
-const LOCK_FOLLOWS: isize = 23;
+const LOCK_LINKED: isize = 23;
 
 const MODES: [(AppearanceMode, &str, &str); 3] = [
     (AppearanceMode::System, "system", i18n::key("System")),
@@ -441,7 +441,7 @@ fn flag(tag: isize, on: bool) {
         SOUND => patch(json!({ "muted": !on })),
         SHUFFLE => patch(json!({ "shuffle": on })),
         ROTATE => patch(json!({ "auto_rotate": on })),
-        LOCK_FOLLOWS => patch(json!({ "lock_follows_wallpaper": on })),
+        LOCK_LINKED => patch(json!({ "lock_linked": on })),
         LOCK_SCREEN => patch(json!({ "privacy": { "lock_on_screen_lock": on } })),
         LOCK_IDLE => patch(json!({ "privacy": { "lock_on_idle": on } })),
         HIDE_DESKTOP => patch(json!({ "privacy": { "hide_desktop": on } })),
@@ -533,7 +533,7 @@ impl Panel {
                 TRANSITION => animate,
                 ROTATE => rotate,
                 SHUFFLE => on(&["shuffle"]),
-                LOCK_FOLLOWS => on(&["lock_follows_wallpaper"]),
+                LOCK_LINKED => on(&["lock_linked"]),
                 LOCK_SCREEN => on(&["privacy", "lock_on_screen_lock"]),
                 LOCK_IDLE => idle,
                 HIDE_DESKTOP => on(&["privacy", "hide_desktop"]),
@@ -972,10 +972,10 @@ fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
     build.group(ROTATE, vec![control(&every), control(&shuffle)]);
     form.section(
         &tr("Lock Screen"),
-        &build.check(&tr("Follow the Wallpaper"), LOCK_FOLLOWS),
+        &build.check(&tr("Link Wallpaper and Lock Screen"), LOCK_LINKED),
     );
     form.note(
-        &tr("Changes whenever the wallpaper changes"),
+        &tr("Double-clicking a wallpaper sets both"),
         CHECKBOX_INDENT,
     );
     return form.page(&tr("Playback"), "play.rectangle");

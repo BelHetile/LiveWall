@@ -752,22 +752,16 @@ fn lwctl_run(socket: &Path, args: &[&str]) -> Output {
 
 fn lock_screen_verbs(socket: &Path, id: &str) {
     ok_json(socket, &["lock-screen", "set", id, "--time", "1"]);
-    ok_json(
-        socket,
-        &["settings", "set", r#"{"lock_follows_wallpaper":true}"#],
-    );
-    let followed = ok_json(socket, &["settings", "get"]);
-    assert_eq!(
-        followed["data"]["lock_follows_wallpaper"],
-        serde_json::json!(true),
-        "follow stored: {followed}"
-    );
-    err(socket, &["lock-screen", "set", id]);
-    ok_json(socket, &["lock-screen", "clear"]);
-    ok_json(
-        socket,
-        &["settings", "set", r#"{"lock_follows_wallpaper":false}"#],
-    );
+    for linked in [false, true] {
+        let patch = serde_json::json!({ "lock_linked": linked }).to_string();
+        ok_json(socket, &["settings", "set", &patch]);
+        let stored = ok_json(socket, &["settings", "get"]);
+        assert_eq!(
+            stored["data"]["lock_linked"],
+            serde_json::json!(linked),
+            "link stored: {stored}"
+        );
+    }
     ok_json(socket, &["lock-screen", "set", id]);
     ok_json(socket, &["lock-screen", "clear"]);
     err(socket, &["lock-screen", "set", MISSING]);

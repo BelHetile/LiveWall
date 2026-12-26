@@ -25,6 +25,14 @@ pub fn privacy_title(unlocked: bool) -> &'static str {
     };
 }
 
+pub fn wallpaper_title(linked: bool) -> &'static str {
+    return if linked {
+        key("Set as Wallpaper and Lock Screen")
+    } else {
+        key("Set as Wallpaper")
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     All,

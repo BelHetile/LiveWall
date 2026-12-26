@@ -8,9 +8,9 @@ use objc2_app_kit::{
     NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardWriting,
 };
 use objc2_foundation::{NSCopying, NSObject, NSObjectProtocol, NSString, NSURL};
-use proto::{ApplyTarget, Request};
+use proto::Request;
 
-use crate::app;
+use crate::app::{self, Parts};
 use crate::i18n::{Arg, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Scope, TAG_ALL, desktop_name};
@@ -29,7 +29,12 @@ define_class!(
     impl ContextActions {
         #[unsafe(method(applyTo:))]
         fn apply_to(&self, sender: &NSMenuItem) {
-            apply(Scope::from_tag(sender.tag()));
+            place(Scope::from_tag(sender.tag()), Parts::Desktop);
+        }
+
+        #[unsafe(method(applyBoth:))]
+        fn apply_both(&self, sender: &NSMenuItem) {
+            place(Scope::from_tag(sender.tag()), Parts::Both);
         }
 
         #[unsafe(method(setLock:))]
@@ -69,22 +74,16 @@ fn selected(change: impl FnOnce(&mut Ui, ItemId)) {
     });
 }
 
-pub fn apply(scope: Scope) {
+pub fn place(scope: Scope, parts: Parts) {
     selected(move |ui, id| {
-        let target = match scope {
-            Scope::All => Some(ApplyTarget::Default),
-            Scope::Space(space) => ui
-                .library
-                .spaces
-                .get(space)
-                .cloned()
-                .map(|space| ApplyTarget::Space { space }),
+        let spaces = match scope {
+            Scope::All => Vec::new(),
+            Scope::Space(space) => match ui.library.spaces.get(space) {
+                Some(space) => vec![space.clone()],
+                None => return,
+            },
         };
-        if let Some(target) = target {
-            let id = id.to_string();
-            let everywhere = scope == Scope::All;
-            submit(move |app| Some(app.apply(Some(&id), &target, everywhere, None)));
-        }
+        submit(move |app| Some(app.place(id, &spaces, parts)));
     });
 }
 
@@ -155,12 +154,27 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
                 target,
             ));
         }
-        let wallpaper = submenu(mtm, &tr("Set as Wallpaper"), &destinations);
+        menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(&tr("Set as")), mtm));
+        let both = entry(
+            mtm,
+            &tr("Wallpaper and Lock Screen"),
+            sel!(applyBoth:),
+            ui.filter.scope.tag(),
+            target,
+        );
+        both.setEnabled(item.playable);
+        menu.addItem(&both);
+        let wallpaper = submenu(mtm, &tr("Wallpaper Only"), &destinations);
         wallpaper.setEnabled(item.playable);
         menu.addItem(&wallpaper);
-        let lock = entry(mtm, &tr("Set as Lock Screen"), sel!(setLock:), 0, target);
-        lock.setEnabled(!ui.library.lock_follows);
-        menu.addItem(&lock);
+        menu.addItem(&entry(
+            mtm,
+            &tr("Lock Screen Only"),
+            sel!(setLock:),
+            0,
+            target,
+        ));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         if item.optimizable {
             let optimize = entry(mtm, &tr("Optimize…"), sel!(optimize:), 0, target);
             optimize.setEnabled(item.progress.is_none());

@@ -64,7 +64,6 @@ pub struct Engine {
     occlusion: Occlusion,
     wake: Wake,
     reveal: bool,
-    follow_lock: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -74,7 +73,6 @@ pub struct Playback {
     pub stop_after: u32,
     pub verdict: rules::Verdict,
     pub reveal: bool,
-    pub follow_lock: bool,
     pub silenced: Option<ItemId>,
 }
 
@@ -115,7 +113,6 @@ impl Engine {
             occlusion: Occlusion::default(),
             wake: Wake::default(),
             reveal: true,
-            follow_lock: false,
         };
     }
 
@@ -137,7 +134,6 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
     ) {
         self.reveal = playback.reveal;
-        self.follow_lock = playback.follow_lock;
         self.apply_assignments(library, transition.is_some(), playback.reveal);
         self.apply_frames(library);
         self.begin_transitions(transition);

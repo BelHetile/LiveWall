@@ -654,12 +654,6 @@
 	<string>осталось %@</string>
 	<key>Downloading %ld videos · %@</key>
 	<string>Загрузка видео: %ld · %@</string>
-	<key>Changes whenever the wallpaper changes</key>
-	<string>Меняется вместе с обоями</string>
-	<key>Follow the Wallpaper</key>
-	<string>Следовать за обоями</string>
-	<key>the lock screen follows the wallpaper</key>
-	<string>экран блокировки следует за обоями</string>
 	<key>the name is empty</key>
 	<string>имя не может быть пустым</string>
 	<key>%@ was moved from “%@”.</key>
@@ -670,5 +664,29 @@
 	<string>Сочетание клавиш</string>
 	<key>Clear Shortcut</key>
 	<string>Удалить сочетание клавиш</string>
+	<key>Link Wallpaper and Lock Screen</key>
+	<string>Связать обои и экран блокировки</string>
+	<key>Double-clicking a wallpaper sets both</key>
+	<string>Двойной щелчок по обоям меняет и то, и другое</string>
+	<key>Set as Wallpaper and Lock Screen</key>
+	<string>Сделать обоями и экраном блокировки</string>
+	<key>Set as</key>
+	<string>Сделать</string>
+	<key>Wallpaper and Lock Screen</key>
+	<string>Обоями и экраном блокировки</string>
+	<key>Wallpaper Only</key>
+	<string>Только обоями</string>
+	<key>Lock Screen Only</key>
+	<string>Только экраном блокировки</string>
+	<key>Change only the desktop</key>
+	<string>Изменить только рабочий стол</string>
+	<key>Change only the lock screen</key>
+	<string>Изменить только экран блокировки</string>
+	<key>Linked: double-click a wallpaper to set the desktop and the lock screen. Click to unlink.</key>
+	<string>Связаны: двойной щелчок по обоям меняет рабочий стол и экран блокировки. Нажмите, чтобы разъединить.</string>
+	<key>Linked, but the lock screen has its own picture until your next double-click. Click to unlink.</key>
+	<string>Связаны, но до следующего двойного щелчка на экране блокировки своя картинка. Нажмите, чтобы разъединить.</string>
+	<key>Not linked: double-click changes only the desktop. Click to link, and the lock screen takes the desktop’s wallpaper.</key>
+	<string>Не связаны: двойной щелчок меняет только рабочий стол. Нажмите, чтобы связать: экран блокировки возьмёт обои рабочего стола.</string>
 </dict>
 </plist>

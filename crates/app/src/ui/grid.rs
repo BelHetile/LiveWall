@@ -35,6 +35,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
+use crate::app::Parts;
 use crate::i18n::{self, tr};
 use crate::model::{ItemId, ItemKind};
 use crate::ui::state::{Filter, Layout, Scope, duration, markers};
@@ -721,7 +722,7 @@ fn place(scope: Option<Scope>) {
         chosen = Some(scope);
     });
     if let Some(scope) = chosen {
-        context::apply(scope);
+        context::place(scope, Parts::Linked);
     }
 }
 
