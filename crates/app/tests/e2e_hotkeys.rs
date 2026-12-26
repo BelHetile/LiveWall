@@ -10,7 +10,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{NSDate, NSRunLoop};
 
-use support::Sandbox;
+use support::{Guard, Sandbox};
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
 const PUMP: Duration = Duration::from_millis(50);
@@ -24,10 +24,12 @@ fn main() -> ExitCode {
         eprintln!("e2e_hotkeys: must run on the main thread");
         return ExitCode::FAILURE;
     };
+    let guard = Guard::capture();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         in_process(mtm);
         cross_process();
     }));
+    drop(guard);
     return match result {
         Ok(()) => {
             println!("e2e_hotkeys: ok");

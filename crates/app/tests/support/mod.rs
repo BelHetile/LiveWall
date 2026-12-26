@@ -66,11 +66,20 @@ impl Sandbox {
     }
 
     pub fn launch(&self) {
+        self.launch_with(&[]);
+    }
+
+    pub fn launch_unlocked(&self) {
+        self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1")]);
+    }
+
+    fn launch_with(&self, extra: &[(&str, &str)]) {
         let data = self.data_dir();
         std::fs::create_dir_all(&data).expect("data dir");
         let child = Command::new(env!("CARGO_BIN_EXE_LiveWall"))
             .env("LIVEWALL_DATA_DIR", &data)
             .env("LIVEWALL_SOCKET", self.socket())
+            .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
