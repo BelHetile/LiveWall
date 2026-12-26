@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,11 +16,12 @@ use scene::wgpu;
 use serde_json::Value;
 
 use crate::app::{Event, post};
+use crate::engine::catcher::on_screen;
 use crate::engine::scene::canvas::{Canvas, Exchange, FORMAT, News};
 use crate::engine::scene::host::System;
 use crate::engine::scene::voices::Voices;
 use crate::model::ItemId;
-use crate::platform::pointer::Pointer;
+use crate::platform::pointer;
 use crate::platform::sound::Ear;
 
 const STACK: usize = 8 << 20;
@@ -67,6 +68,7 @@ pub enum Command {
     View(View),
     Pace(Pace),
     Set(String, Value),
+    Press(bool),
 }
 
 pub struct Worker {
@@ -80,7 +82,8 @@ struct Stage {
     properties: Vec<Property>,
     voices: Voices,
     canvas: Canvas,
-    pointer: Pointer,
+    presses: VecDeque<bool>,
+    pressed: bool,
     ear: Option<Ear>,
     view: Option<View>,
     pace: Pace,
@@ -103,6 +106,10 @@ impl View {
         // Core Animation counts from the bottom of the screen, the pointer from its top.
         let corner = CGPoint::new(layer.origin.x, screen.height - layer.origin.y - layer.size.height);
         return Some(Self { pixels: (side(width), side(height)), corner, size: layer.size });
+    }
+
+    pub fn show(&self, grip: [f32; 4], screen: CGRect) -> CGRect {
+        return on_screen(grip, self.corner, (self.size.width, self.size.height), screen);
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -140,6 +147,10 @@ impl Worker {
 
     pub fn news(&self) -> Option<News> {
         return self.exchange.news();
+    }
+
+    pub fn grip(&self) -> Option<[f32; 4]> {
+        return self.exchange.grip();
     }
 }
 
@@ -181,7 +192,8 @@ impl Stage {
             properties,
             voices: Voices::default(),
             canvas: Canvas::default(),
-            pointer: Pointer::default(),
+            presses: VecDeque::new(),
+            pressed: false,
             ear: None,
             view: None,
             pace: Pace::default(),
@@ -213,6 +225,10 @@ impl Stage {
                 if !pace.playing || pace.volume <= 0.0 {
                     self.voices.pause();
                 }
+                if !pace.playing {
+                    self.presses.clear();
+                    self.pressed = false;
+                }
                 if !pace.playing || !pace.manner.listen {
                     self.ear = None;
                     self.renderer.hear(&Levels::default());
@@ -225,6 +241,8 @@ impl Stage {
                     self.stale = true;
                 }
             }
+            Command::Press(down) if self.pace.playing => self.presses.push_back(down),
+            Command::Press(_) => {}
         }
     }
 
@@ -237,8 +255,10 @@ impl Stage {
         if self.fresh && !self.pace.playing {
             (0..WARM_STEPS).for_each(|_| self.renderer.advance(WARM_STEP));
         }
-        if let Some((point, pressed)) = self.pointer.read() {
-            self.renderer.point(view.place(point), pressed);
+        // One change a frame, so a tap shorter than a frame still presses and lets go.
+        self.pressed = self.presses.pop_front().unwrap_or(self.pressed);
+        if let Some(point) = pointer::location() {
+            self.renderer.point(view.place(point), self.pressed);
         }
         if self.pace.playing && self.pace.manner.listen && self.renderer.listens() {
             let ear = self.ear.get_or_insert_with(Ear::open);
@@ -260,7 +280,8 @@ impl Stage {
                 tracing::info!(%item, %problem, "a part of the scene is left out");
             }
         }
-        return Ok(exchange.offer(frame));
+        let regripped = exchange.regrip(if self.pace.playing { self.renderer.grip() } else { None });
+        return Ok(exchange.offer(frame) || regripped);
     }
 }
 

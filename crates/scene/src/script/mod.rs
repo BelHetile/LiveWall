@@ -207,7 +207,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::document::Document;
+    use crate::document::{BoneNote, BoneOrder, Content, Document};
 
     fn board(root: &serde_json::Value) -> Shared {
         return Rc::new(RefCell::new(Board::new(Document::parse(root))));
@@ -371,6 +371,35 @@ mod tests {
         let board = run(&json!({ "objects": [{ "text": scripted(code, json!("")), "alpha": 1 }] }), 4);
         assert_eq!(text(&board, 0), "5 true tick once tick done");
         assert!((board.borrow().document.objects[0].alpha - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bones_are_read_turned_and_pushed() {
+        let code = "export function update() {
+            thisLayer.setLocalBoneAngles('hand', new Vec3(0, 0, Math.PI / 2));
+            thisLayer.applyBonePhysicsImpulse('hand', new Vec3(1, 2, 0), new Vec3(0, 0, 45));
+            thisLayer.resetBonePhysicsSimulation(0);
+            thisLayer.text = 0;
+            return [thisLayer.getBoneCount(), thisLayer.getBoneIndex('hand'), thisLayer.getBoneParentIndex(1), thisLayer.getBoneIndex('none'),
+                thisLayer.getLocalBoneOrigin('hand'), thisLayer.getLocalBoneAngles('hand').z.toFixed(3), thisLayer.getBoneTransform(1).translation()].join('|');
+        }";
+        let board = board(&json!({ "objects": [
+            { "name": "note", "text": scripted(&code.replace("thisLayer", "thisScene.getLayer('doll')").replace("thisScene.getLayer('doll').text = 0;", ""), json!("")) },
+            { "name": "doll", "image": "models/doll.json" },
+        ] }));
+        let place = glam::Mat4::from_translation(glam::Vec3::new(3.0, 4.0, 0.0));
+        let bone = |name: &str, parent| BoneNote { name: name.into(), parent, local: place, placed: place };
+        if let Content::Image(image) = &mut board.borrow_mut().document.objects[1].content {
+            image.bones = vec![bone("arm", None), bone("hand", Some(0))];
+        }
+        let mut scripts = Scripts::start(&board).expect("start").expect("scripts");
+        scripts.frame(0.0);
+        assert_eq!(text(&board, 0), "2|1|0|-1|3 4 0|1.571|3 4 0", "{:?}", board.borrow().notes);
+        let board = board.borrow();
+        let Content::Image(image) = &board.document.objects[1].content else { panic!("an image") };
+        assert!(matches!(image.orders[0], (1, BoneOrder::Local(_))));
+        assert_eq!(image.orders[1], (1, BoneOrder::Push { along: glam::Vec3::new(1.0, 2.0, 0.0), spin: 45.0 }));
+        assert_eq!(image.orders[2], (0, BoneOrder::Reset));
     }
 
     #[test]

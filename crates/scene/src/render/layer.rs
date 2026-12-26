@@ -12,6 +12,7 @@ use crate::render::gpu::{Picture, Sheet};
 use crate::render::library::{Library, Stage};
 use crate::render::shade::{Compiled, Constant, Draw, Mesh, Uniforms};
 use crate::render::{copy, open};
+use crate::sway::{Air, Sway};
 use crate::text::Fonts;
 use crate::value::{self, Data};
 
@@ -52,6 +53,7 @@ struct Chain {
 
 struct Skin {
     puppet: Puppet,
+    sway: Sway,
     placed: Vec<Mat4>,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -288,11 +290,21 @@ impl Skin {
         }
         return Ok(Self {
             placed: puppet.placed(layers),
+            sway: Sway::default(),
             vertices: library.vertices(&data),
             indices: library.indices(&puppet.indices),
             count: u32::try_from(puppet.indices.len()).unwrap_or(0),
             puppet,
         });
+    }
+
+    fn settle(&mut self, image: &mut ImageObject, air: &Air) {
+        let orders = std::mem::take(&mut image.orders);
+        let (locals, placed) = self.puppet.settled(&image.layers, &orders, &mut self.sway, air);
+        for ((note, local), placed) in image.bones.iter_mut().zip(locals).zip(&placed) {
+            (note.local, note.placed) = (local, air.to_scene * *placed);
+        }
+        self.placed = placed;
     }
 
     fn defines(&self) -> Vec<(&'static str, i64)> {
@@ -421,18 +433,19 @@ impl Layer {
         });
     }
 
-    pub fn sync(&mut self, library: &Library, object: &Object) {
+    pub fn sync(&mut self, library: &Library, object: &mut Object, world: Mat4, seconds: f32) {
+        let world = world * self.place(object);
         for (chain, effect) in self.chains.iter_mut().zip(&object.effects) {
             chain.visible = effect.visible && !chain.moves.is_empty();
             if effect.changed {
                 chain.retune(&effect.constants);
             }
         }
-        match &object.content {
+        match &mut object.content {
             Content::Image(image) => {
                 self.seconds = image.film.seconds;
                 if let Some(skin) = &mut self.skin {
-                    skin.placed = skin.puppet.placed(&image.layers);
+                    skin.settle(image, &Air::new(world, seconds));
                 }
             }
             Content::Text(text) => self.rewrite(library, text),
@@ -471,6 +484,7 @@ impl Layer {
 
     pub fn describe(&self, image: &mut ImageObject) {
         if let Some(skin) = &self.skin {
+            image.bones = skin.puppet.notes();
             for layer in &mut image.layers {
                 layer.reel = skin.puppet.clip(layer).map_or(layer.reel, |clip| (clip.rate, clip.length));
             }

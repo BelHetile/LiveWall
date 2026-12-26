@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use serde_json::Value;
 
 use crate::curve::Animation;
@@ -102,6 +102,22 @@ pub struct AnimationLayer {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct BoneNote {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub local: Mat4,
+    pub placed: Mat4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoneOrder {
+    Local(Mat4),
+    Placed(Mat4),
+    Push { along: Vec3, spin: f32 },
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImageObject {
     pub model: String,
     pub size: Option<Vec2>,
@@ -112,6 +128,9 @@ pub struct ImageObject {
     pub film: Clock,
     pub reel: (f32, f32),
     pub passthrough: bool,
+    // The bones of a puppet as they were drawn last, and what scripts want from them in the next frame.
+    pub bones: Vec<BoneNote>,
+    pub orders: Vec<(usize, BoneOrder)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -544,6 +563,8 @@ impl Reader {
                 film: Clock::default(),
                 reel: (30.0, 0.0),
                 passthrough: flag(&object["config"]["passthrough"], false),
+                bones: Vec::new(),
+                orders: Vec::new(),
             }));
         }
         if let Some(file) = object.get("particle").and_then(Value::as_str) {

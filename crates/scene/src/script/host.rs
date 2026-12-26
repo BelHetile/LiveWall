@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
+use glam::Mat4;
 use rquickjs::{Ctx, FromJs, Function, IntoJs, Object, Value};
 
 use crate::board::Board;
-use crate::document::{Clock, Content, Document, Field, Object as Layer, Source};
+use crate::document::{BoneNote, BoneOrder, Clock, Content, Document, Field, ImageObject, Object as Layer, Source};
 use crate::script::Shared;
 use crate::value::Data;
 
@@ -138,6 +139,26 @@ fn set_parent(document: &mut Document, index: i32, parent: i32, attachment: &str
     }
 }
 
+fn bones(document: &Document, index: i32) -> &[BoneNote] {
+    return match layer(document, index).map(|layer| &layer.content) {
+        Some(Content::Image(image)) => &image.bones,
+        _ => &[],
+    };
+}
+
+fn picture(document: &mut Document, index: i32) -> Option<&mut ImageObject> {
+    return match &mut document.objects.get_mut(at(index)?)?.content {
+        Content::Image(image) => Some(image),
+        _ => None,
+    };
+}
+
+fn order(document: &mut Document, index: i32, bone: i32, order: BoneOrder) {
+    if let (Some(image), Some(bone)) = (picture(document, index), at(bone)) {
+        image.orders.push((bone, order));
+    }
+}
+
 macro_rules! bind {
     ($object:ident, $ctx:ident, $shared:ident, $($name:ident($board:ident $(, $argument:ident: $kind:ty)*) $body:expr;)*) => {
         $({
@@ -233,6 +254,34 @@ pub fn object<'js>(ctx: &Ctx<'js>, shared: &Shared) -> rquickjs::Result<Object<'
             let object = at(index).and_then(|index| board.document.objects.get_mut(index));
             object.map_or(-1, |object| number(object.add_motion(&name, &config)))
         };
+        bones(board, index: i32) count(bones(&board.document, index).len());
+        findBone(board, index: i32, name: Data) {
+            named(bones(&board.document, index).iter().map(|bone| bone.name.as_str()), &name)
+        };
+        boneParent(board, index: i32, bone: i32) {
+            at(bone).and_then(|bone| bones(&board.document, index).get(bone)).map_or(-1, |bone| number(bone.parent))
+        };
+        bone(board, index: i32, bone: i32, local: bool) {
+            let bone = at(bone).and_then(|bone| bones(&board.document, index).get(bone));
+            let matrix = bone.map_or(Mat4::IDENTITY, |bone| if local { bone.local } else { bone.placed });
+            matrix.to_cols_array().map(f64::from).to_vec()
+        };
+        setBone(board, index: i32, bone: i32, local: bool, cells: Vec<f64>) {
+            let cells: Vec<f32> = cells.iter().map(|cell| *cell as f32).collect();
+            let matrix = <[f32; 16]>::try_from(cells).map(|cells| Mat4::from_cols_array(&cells));
+            if let Some(matrix) = matrix.ok().filter(Mat4::is_finite) {
+                let wanted = if local { BoneOrder::Local(matrix) } else { BoneOrder::Placed(matrix) };
+                order(&mut board.document, index, bone, wanted);
+                if let Some(note) = picture(&mut board.document, index).zip(at(bone)).and_then(|(image, bone)| image.bones.get_mut(bone)) {
+                    *(if local { &mut note.local } else { &mut note.placed }) = matrix;
+                }
+            }
+        };
+        pushBone(board, index: i32, bone: i32, along: Data, spin: Data) {
+            let (along, spin) = (along.vector().truncate(), spin.vector().z);
+            order(&mut board.document, index, bone, BoneOrder::Push { along, spin });
+        };
+        resetBone(board, index: i32, bone: i32) order(&mut board.document, index, bone, BoneOrder::Reset);
         reel(board, index: i32, place: i32) {
             let Some(Content::Image(image)) = layer(&board.document, index).map(|layer| &layer.content) else {
                 return vec![30.0, 0.0];

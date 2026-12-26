@@ -1,3 +1,4 @@
+pub mod catcher;
 pub mod desktop;
 pub mod gif;
 pub mod image;
@@ -24,6 +25,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
+use crate::engine::catcher::Catcher;
 use crate::engine::desktop::{Desktop, Mode};
 use crate::engine::display::Display;
 use crate::engine::gif::GifNode;
@@ -40,6 +42,7 @@ use crate::engine::window::WallpaperWindow;
 use crate::geometry::{self, Size};
 use crate::model::{ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
+use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 
@@ -69,6 +72,9 @@ pub struct Engine {
     wake: Wake,
     reveal: bool,
     scene_files: Option<PathBuf>,
+    catcher: Option<Catcher>,
+    watch: Option<Watch>,
+    held: bool,
 }
 
 pub struct Playback {
@@ -112,6 +118,9 @@ impl Engine {
             wake: Wake::default(),
             reveal: true,
             scene_files: None,
+            catcher: None,
+            watch: None,
+            held: false,
         };
     }
 
@@ -191,7 +200,41 @@ impl Engine {
         if matches!(change, Change::First | Change::Failed) {
             self.begin_waiting(item);
         }
+        self.catch_clicks();
         return change;
+    }
+
+    fn shown_scenes(&self) -> impl Iterator<Item = &SceneNode> {
+        let shown = self.surfaces.values().filter(|surface| surface.active).filter_map(|surface| surface.item);
+        return shown
+            .filter_map(|item| self.nodes.get(&item))
+            .filter_map(Node::scene)
+            .filter(|scene| scene.is_playing());
+    }
+
+    fn catch_clicks(&mut self) {
+        if self.held {
+            // The window that got a press gets its release too, so the catcher waits for it, but not forever.
+            if !pointer::is_down() {
+                self.press(false);
+            }
+            return;
+        }
+        let grip = self.shown_scenes().find_map(|scene| scene.grip(self.display.frame));
+        if grip.is_some() && self.catcher.is_none() {
+            self.catcher = Some(Catcher::new(self.mtm));
+        }
+        if let Some(catcher) = &self.catcher {
+            catcher.cover(grip);
+        }
+    }
+
+    pub fn press(&mut self, down: bool) {
+        self.held = down;
+        self.shown_scenes().for_each(|scene| scene.press(down));
+        if !down {
+            self.catch_clicks();
+        }
     }
 
     pub fn playing_count(&self) -> usize {
@@ -491,6 +534,11 @@ impl Engine {
             self.reload_video(item, time, library);
         }
         self.playing = playing_count;
+        let answers = self.shown_scenes().next().is_some();
+        if answers != self.watch.is_some() {
+            self.watch = answers.then(Watch::start);
+        }
+        self.catch_clicks();
     }
 
     fn ensure_node(&mut self, item: ItemId, library: &Library) {
