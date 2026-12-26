@@ -26,6 +26,7 @@ const STACK_LIMIT: usize = 512 << 10;
 const START_LIMIT: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: Duration = Duration::from_millis(400);
 const MAX_STRIKES: u32 = 3;
+const FORGIVEN_AFTER: u32 = 300;
 const PARTICLE_EFFECT: i32 = -2;
 
 type Shared = Rc<RefCell<Board>>;
@@ -37,7 +38,28 @@ pub struct Scripts {
     context: Context,
     board: Shared,
     deadline: Rc<Cell<Instant>>,
+    patience: Patience,
+}
+
+// Scripts that fail again and again are left out. A stumble now and then, as when the computer wakes up, is forgiven.
+#[derive(Default)]
+struct Patience {
     strikes: u32,
+    calm: u32,
+}
+
+impl Patience {
+    fn is_over(&self) -> bool {
+        return self.strikes >= MAX_STRIKES;
+    }
+
+    fn judge(&mut self, failed: bool) {
+        self.calm = if failed { 0 } else { self.calm + 1 };
+        self.strikes += u32::from(failed);
+        if self.calm >= FORGIVEN_AFTER {
+            *self = Self::default();
+        }
+    }
 }
 
 struct Site {
@@ -158,11 +180,11 @@ impl Scripts {
         let (frame, renew) = context.with(|ctx| {
             return begin(&ctx, board, &properties).map_err(|error| Error::Script(reason(&ctx, &error)));
         })?;
-        return Ok(Self { frame, renew, context, board: Rc::clone(board), deadline, strikes: 0 });
+        return Ok(Self { frame, renew, context, board: Rc::clone(board), deadline, patience: Patience::default() });
     }
 
     pub fn frame(&mut self, daytime: f32) {
-        if self.strikes >= MAX_STRIKES {
+        if self.patience.is_over() {
             return;
         }
         let (values, hits, changed) = {
@@ -195,8 +217,8 @@ impl Scripts {
             let failure = work().err().map(|error| reason(&ctx, &error));
             return failure.or_else(|| ctx.drain_jobs().is_err().then(|| "a promise was rejected".to_string()));
         });
+        self.patience.judge(failure.is_some());
         if let Some(reason) = failure {
-            self.strikes += 1;
             self.board.borrow_mut().note(format!("the scripts failed: {reason}"));
         }
     }
@@ -239,6 +261,22 @@ mod tests {
         let notes = board.borrow().notes.join("; ");
         assert!(notes.is_empty(), "{notes}");
         return text(&board, 0);
+    }
+
+    #[test]
+    fn rare_failures_are_forgiven_and_constant_ones_are_not() {
+        let mut patience = Patience::default();
+        for _ in 0..10 {
+            patience.judge(true);
+            patience.judge(true);
+            assert!(!patience.is_over());
+            (0..FORGIVEN_AFTER).for_each(|_| patience.judge(false));
+        }
+        for _ in 0..MAX_STRIKES {
+            patience.judge(true);
+            (0..FORGIVEN_AFTER / 2).for_each(|_| patience.judge(false));
+        }
+        assert!(patience.is_over());
     }
 
     #[test]
