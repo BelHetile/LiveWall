@@ -43,29 +43,10 @@ of() { sed -E 's/.*"id":"([^"]+)".*/\1/'; }
 
 echo "=== fixtures"
 brew install ffmpeg yt-dlp deno >/dev/null 2>&1; which ffmpeg && bash scripts/fixtures.sh > run/fixtures.txt 2>&1; tail -1 run/fixtures.txt
-source probe/compare.sh
-
-echo "=== a page in a private folder, its files, a link"
-start private --env LIVEWALL_TEST_UNLOCKED=1
-ctl settings set '{"scenes":{"listen":false},"muted":true}' >/dev/null
-ctl library add "$root/probe/clock" >/dev/null; page=$(ctl library list | tr '{' '\n' | grep '"kind":"web"' | of)
-ctl apply --item "$page" --target default >/dev/null; sleep 5; conceal
-ctl set-property "$page" photo "$root/run/photos/photo 2.png" >/dev/null; sleep 1
-where() { echo "public: $(ls "$data/Wallpapers" | tr '\n' ' ') private: $(ls "$data/private/Wallpapers" | tr '\n' ' ')"; }
-folder=$(ctl folder create Vault | of)
-ctl library move "$page" --folder "$folder"; ctl folder lock "$folder" --locked true; sleep 6
-where; shot private-1; ctl windows; ctl library list | head -c 300; echo
-stop; start unlocked --env LIVEWALL_TEST_UNLOCKED=1; locked() { echo "$1: $(ctl status | grep -o '"locked":[a-z]*')"; }; locked "at once"; sleep 5; locked "after 5 s"; conceal; locked hidden; shot private-2
-ctl library move "$page"; sleep 6; where; shot private-3; ctl windows
-ctl set-property "$page" photo >/dev/null; sleep 1; echo "files left after a reset: $(find "$data" -path '*livewall-files*' -type f | wc -l)"
-out/mouse 0.045 0.508 0.045 0.508; sleep 5; echo "front after a click on a link: $(front)"
-osascript -e 'tell application "Safari" to quit' >/dev/null 2>&1; sleep 1
-ctl library remove "$page"; sleep 20; echo "left after removal: $(find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null)"
-stop
-source probe/spaces.sh
-kept="$data"; source probe/sound.sh; data="$kept"
+mkdir -p run/pics; cp probe/clock/preview.png run/pics/1.png
+pid() { pgrep -x LiveWall | head -1; }
+kinds() { ctl library list | tr '{' '\n' | grep "\"kind\":\"$1\"" | of; }
+source probe/leaks.sh
 echo "=== log"
 log show --last 20m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -30
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true
-echo "=== end-to-end tests of the project"
-for suite in e2e_ipc e2e_hotkeys e2e_desktop e2e_media; do echo "--- $suite"; LW_E2E=1 perl -e 'alarm shift; exec @ARGV' 600 cargo test --locked -p livewall --test $suite 2>&1 | tail -25; done
