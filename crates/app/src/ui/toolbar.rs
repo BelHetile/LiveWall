@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
@@ -23,9 +25,10 @@ use objc2_foundation::{NSArray, NSCopying, NSEdgeInsets, NSObject, NSObjectProto
 
 use crate::app::{PlayState, Sound};
 use crate::i18n::{self, Arg, key, tr, trf};
+use crate::model::ItemId;
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
-use crate::ui::{dialogs, ns};
+use crate::ui::{dialogs, motion, ns};
 
 pub struct DelegateIvars {
     items: Vec<(Retained<NSString>, Retained<NSToolbarItem>)>,
@@ -171,6 +174,9 @@ pub struct Toolbar {
     chain: Retained<NSButton>,
     link: Retained<NSMenuItem>,
     lock: Retained<NSButton>,
+    linked: Cell<Option<Link>>,
+    desktop_shown: Shown,
+    lock_shown: Shown,
     status: StatusBadge,
     _delegate: Retained<ToolbarDelegate>,
 }
@@ -303,6 +309,9 @@ impl Toolbar {
             chain,
             link,
             lock,
+            linked: Cell::new(None),
+            desktop_shown: Cell::new(None),
+            lock_shown: Cell::new(None),
             status,
             _delegate: delegate,
         };
@@ -354,6 +363,7 @@ impl Toolbar {
         let desktop = desktop_item(library, filter.scope);
         show_wallpaper(
             &self.desktop,
+            &self.desktop_shown,
             "desktopcomputer",
             "Desktop",
             library,
@@ -362,7 +372,15 @@ impl Toolbar {
         );
         let lock = lock_item(library);
         let still = library.lock.as_ref().and_then(|lock| lock.image.clone());
-        show_wallpaper(&self.lock, "lock", "Lock Screen", library, lock, still);
+        show_wallpaper(
+            &self.lock,
+            &self.lock_shown,
+            "lock",
+            "Lock Screen",
+            library,
+            lock,
+            still,
+        );
         let (link, tip) = match (library.linked, library.own_lock) {
             (true, false) => (
                 Link::Joined,
@@ -383,6 +401,13 @@ impl Toolbar {
                 ),
             ),
         };
+        if self
+            .linked
+            .replace(Some(link))
+            .is_some_and(|before| before != link)
+        {
+            motion::crossfade(&self.chain);
+        }
         self.chain.setImage(chain_image(link).as_deref());
         self.chain.setToolTip(Some(&ns(&tip)));
         self.link.setState(isize::from(library.linked));
@@ -547,8 +572,11 @@ fn pair_item(
     return (item, link);
 }
 
+type Shown = Cell<Option<(Option<ItemId>, *const NSImage)>>;
+
 fn show_wallpaper(
     item: &NSButton,
+    shown: &Shown,
     glyph: &str,
     title: &str,
     library: &Library,
@@ -557,6 +585,15 @@ fn show_wallpaper(
 ) {
     let entry = index.and_then(|index| library.items.get(index));
     let thumbnail = entry.and_then(|entry| still.or_else(|| entry.image.clone()));
+    let now = (
+        entry.map(|entry| entry.id),
+        thumbnail
+            .as_ref()
+            .map_or(std::ptr::null(), Retained::as_ptr),
+    );
+    if shown.replace(Some(now)).is_some_and(|before| before != now) {
+        motion::crossfade(item);
+    }
     item.setImage(glyph_and_thumbnail(glyph, thumbnail).as_deref());
     item.setEnabled(entry.is_some());
     let tip = entry.map_or_else(|| tr(title), |entry| entry.title.clone());

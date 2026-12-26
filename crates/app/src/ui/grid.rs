@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -9,9 +10,9 @@ use objc2::{
 };
 use objc2_app_kit::NSIndexPathNSCollectionViewAdditions;
 use objc2_app_kit::{
-    NSBeep, NSBezierPath, NSCompositingOperation, NSControlSize, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSEventModifierFlags, NSFontTextStyleHeadline, NSImage,
-    NSProgressIndicator, NSProgressIndicatorStyle,
+    NSAnimationContext, NSBeep, NSBezierPath, NSCompositingOperation, NSControlSize,
+    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSEventModifierFlags,
+    NSFontTextStyleHeadline, NSImage, NSProgressIndicator, NSProgressIndicatorStyle,
 };
 use objc2_app_kit::{
     NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
@@ -21,8 +22,8 @@ use objc2_app_kit::{
 };
 use objc2_app_kit::{
     NSControlTextEditingDelegate, NSTableCellView, NSTableColumn, NSTableView,
-    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewStyle,
+    NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewStyle,
 };
 use objc2_app_kit::{
     NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSMenu, NSPasteboardWriting,
@@ -30,17 +31,20 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{
-    NSArray, NSCopying, NSDictionary, NSEdgeInsets, NSIndexPath, NSIndexSet, NSNotification,
-    NSObject, NSObjectProtocol, NSSet,
+    NSArray, NSCopying, NSDictionary, NSEdgeInsets, NSIndexPath, NSIndexSet, NSMutableIndexSet,
+    NSNotification, NSObject, NSObjectProtocol, NSRange, NSSet,
 };
+use uuid::Uuid;
+
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
 use crate::app::Parts;
 use crate::i18n::{self, tr};
 use crate::model::{ItemId, ItemKind};
+use crate::platform::schedule_block;
 use crate::ui::state::{Filter, Layout, Scope, duration, markers};
 use crate::ui::view::{Item, Library};
-use crate::ui::{context, folders, frame, inspector, ns, toggle_play, update};
+use crate::ui::{context, folders, frame, inspector, motion, ns, toggle_play, update};
 
 const TILE: &str = "tile";
 const LARGE: CGFloat = 240.0;
@@ -51,6 +55,7 @@ const INSET: CGFloat = 20.0;
 const ASPECT: CGFloat = 10.0 / 16.0;
 const RADIUS: CGFloat = 8.0;
 const RING: CGFloat = 3.0;
+const RING_KEY: &str = "ring";
 const TEXT_GAP: CGFloat = 6.0;
 const DASH: &str = "—";
 const ROW_HEIGHT: CGFloat = 36.0;
@@ -60,6 +65,7 @@ const NAME: &str = "name";
 const BAR_INSET: CGFloat = 8.0;
 const BAR_WIDTH: CGFloat = 80.0;
 const BAR: usize = 4;
+const MOVES: usize = 300;
 const EMPTY_GAP: CGFloat = 4.0;
 const KEY_RETURN: u16 = 36;
 const KEY_ENTER: u16 = 76;
@@ -131,8 +137,9 @@ define_class!(
 
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
+            let changed = self.isSelected() != selected;
             let _: () = unsafe { msg_send![super(self), setSelected: selected] };
-            self.paint();
+            self.paint(changed);
         }
 
         #[unsafe(method_id(draggingImageComponents))]
@@ -394,6 +401,20 @@ impl Tile {
         return (index < views.count()).then(|| views.objectAtIndex(index));
     }
 
+    fn refill(&self, old: &Cell, cell: &Cell) {
+        if old.image != cell.image
+            && let Some(thumb) = self.part(0)
+        {
+            motion::crossfade(&thumb);
+        }
+        if old.markers != cell.markers
+            && let Some(marks) = self.part(3)
+        {
+            motion::crossfade(&marks);
+        }
+        self.fill(cell);
+    }
+
     fn fill(&self, cell: &Cell) {
         let mtm = self.mtm();
         if let Some(title) = self.textField() {
@@ -437,7 +458,7 @@ impl Tile {
             );
         }
         self.show_progress(cell.progress);
-        self.paint();
+        self.paint(false);
     }
 
     fn show_progress(&self, progress: Option<f64>) {
@@ -450,19 +471,29 @@ impl Tile {
         }
     }
 
-    fn paint(&self) {
+    fn paint(&self, animated: bool) {
         if let Some(thumb) = self.part(0)
             && let Some(host) = thumb.layer()
         {
+            let accent = NSColor::controlAccentColor();
+            let color = if self.isSelected() {
+                accent.CGColor()
+            } else {
+                accent.colorWithAlphaComponent(0.0).CGColor()
+            };
+            let before = unsafe { host.presentationLayer() }.and_then(|shown| shown.borderColor());
+            host.removeAnimationForKey(&ns(RING_KEY));
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            if self.isSelected() {
-                host.setBorderWidth(RING);
-                host.setBorderColor(Some(&NSColor::controlAccentColor().CGColor()));
-            } else {
-                host.setBorderWidth(0.0);
-            }
+            host.setBorderWidth(RING);
+            host.setBorderColor(Some(&color));
             CATransaction::commit();
+            if animated
+                && motion::live(&thumb)
+                && let Some(before) = before
+            {
+                motion::from(&host, "borderColor", RING_KEY, before.as_ref());
+            }
         }
     }
 }
@@ -799,6 +830,8 @@ pub struct Grid {
     scroll: Retained<NSScrollView>,
     list: Retained<NSScrollView>,
     empty: Retained<NSStackView>,
+    ghosts: RefCell<Vec<Retained<NSView>>>,
+    folder: std::cell::Cell<Option<Uuid>>,
     actions: Retained<context::ContextActions>,
 }
 
@@ -931,6 +964,8 @@ impl Grid {
             scroll,
             list,
             empty,
+            ghosts: RefCell::new(Vec::new()),
+            folder: std::cell::Cell::new(None),
             actions: context::ContextActions::new(mtm),
         };
     }
@@ -1027,9 +1062,20 @@ impl Grid {
         return Retained::into_super(ivars.view.clone());
     }
 
-    pub fn set_layout(&self, layout: Layout) {
-        self.scroll.setHidden(layout == Layout::List);
-        self.list.setHidden(layout != Layout::List);
+    pub fn set_layout(&self, layout: Layout, selected: Option<ItemId>) {
+        self.select(selected, false);
+        let anchor = self.anchor(selected);
+        let list = layout == Layout::List;
+        let slides = !list && self.list.isHidden();
+        let before = if slides {
+            self.visible_tiles()
+        } else {
+            motion::crossfade(&self.controller.view());
+            Vec::new()
+        };
+        self.clear_ghosts();
+        self.scroll.setHidden(list);
+        self.list.setHidden(!list);
         let minimum = if layout == Layout::Small {
             SMALL
         } else {
@@ -1038,6 +1084,226 @@ impl Grid {
         let (text, _) = self.collection.ivars().get();
         self.collection.ivars().set((text, minimum));
         self.collection.resize(self.collection.frame().size.width);
+        self.controller.view().layoutSubtreeIfNeeded();
+        if let Some(anchor) = anchor {
+            self.restore(&anchor);
+        }
+        if slides {
+            let ivars = self.source.ivars();
+            let cells: HashMap<ItemId, Cell> = ivars
+                .ids
+                .borrow()
+                .iter()
+                .copied()
+                .zip(ivars.cells.borrow().iter().cloned())
+                .collect();
+            self.slide(&before, &cells);
+        }
+    }
+
+    fn pane(&self) -> &NSScrollView {
+        return if self.list.isHidden() {
+            &self.scroll
+        } else {
+            &self.list
+        };
+    }
+
+    fn rect(&self, index: usize) -> Option<CGRect> {
+        let ivars = self.source.ivars();
+        let index = isize::try_from(index).ok()?;
+        if !self.list.isHidden() {
+            return Some(ivars.table.rectOfRow(index));
+        }
+        let path = NSIndexPath::indexPathForItem_inSection(index, 0);
+        return ivars
+            .view
+            .collectionViewLayout()
+            .and_then(|layout| layout.layoutAttributesForItemAtIndexPath(&path))
+            .map(|attributes| attributes.frame());
+    }
+
+    fn anchor(&self, selected: Option<ItemId>) -> Option<Anchor> {
+        let clip = self.pane().contentView();
+        let bounds = clip.bounds();
+        let top = bounds.origin.y + clip.contentInsets().top;
+        let bottom = bounds.origin.y + bounds.size.height;
+        let ids = self.source.ivars().ids.borrow();
+        let whole = |index: usize| {
+            let rect = self.rect(index)?;
+            let inside = rect.origin.y >= top && rect.origin.y + rect.size.height <= bottom;
+            return inside.then_some(Anchor {
+                index,
+                offset: rect.origin.y - top,
+            });
+        };
+        let chosen = selected
+            .and_then(|id| ids.iter().position(|other| *other == id))
+            .and_then(whole);
+        if chosen.is_some() {
+            return chosen;
+        }
+        let first = (0..ids.len()).find_map(whole)?;
+        return (first.index > 0).then_some(first);
+    }
+
+    fn restore(&self, anchor: &Anchor) {
+        let Some(rect) = self.rect(anchor.index) else {
+            return;
+        };
+        let pane = self.pane();
+        let clip = pane.contentView();
+        let mut bounds = clip.bounds();
+        let top = clip.contentInsets().top;
+        let room = (bounds.size.height - top - rect.size.height).max(0.0);
+        bounds.origin.y = rect.origin.y - top - anchor.offset.min(room);
+        clip.scrollToPoint(clip.constrainBoundsRect(bounds).origin);
+        pane.reflectScrolledClipView(&clip);
+        self.controller.view().layoutSubtreeIfNeeded();
+    }
+
+    fn visible_tiles(&self) -> Vec<(ItemId, motion::Seen)> {
+        let ivars = self.source.ivars();
+        let ids = ivars.ids.borrow();
+        let top = self.scroll.contentView().bounds().origin.y;
+        return ivars
+            .view
+            .visibleItems()
+            .iter()
+            .filter_map(|item| {
+                let path = ivars.view.indexPathForItem(&item)?;
+                let id = *ids.get(usize::try_from(path.item()).ok()?)?;
+                let mut seen = motion::seen(&*item.view().layer()?);
+                seen.frame.origin.y -= top;
+                return Some((id, seen));
+            })
+            .collect();
+    }
+
+    fn slide(&self, before: &[(ItemId, motion::Seen)], old: &HashMap<ItemId, Cell>) {
+        let ivars = self.source.ivars();
+        if !motion::live(&ivars.view) {
+            return;
+        }
+        let ids = ivars.ids.borrow();
+        let top = self.scroll.contentView().bounds().origin.y;
+        let mut left: HashMap<ItemId, motion::Seen> = before.iter().copied().collect();
+        for item in &ivars.view.visibleItems() {
+            let id = ivars
+                .view
+                .indexPathForItem(&item)
+                .and_then(|path| usize::try_from(path.item()).ok())
+                .and_then(|index| ids.get(index));
+            let (Some(id), Some(layer)) = (id, item.view().layer()) else {
+                continue;
+            };
+            motion::settle(&layer);
+            let Some(mut seen) = left.remove(id) else {
+                motion::opacity(&layer, 0.0);
+                continue;
+            };
+            seen.frame.origin.y += top;
+            motion::slide(&layer, seen.frame);
+            if seen.opacity < 1.0 {
+                motion::opacity(&layer, seen.opacity);
+            }
+        }
+        drop(ids);
+        for (id, mut seen) in left {
+            if let Some(cell) = old.get(&id) {
+                seen.frame.origin.y += top;
+                self.leave(cell, seen);
+            }
+        }
+    }
+
+    fn leave(&self, cell: &Cell, seen: motion::Seen) {
+        let mtm = self.controller.mtm();
+        let tile: Retained<Tile> = unsafe { msg_send![Tile::alloc(mtm), init] };
+        let view = tile.view();
+        view.setWantsLayer(true);
+        tile.fill(cell);
+        view.setFrame(seen.frame);
+        self.source.ivars().view.addSubview(&view);
+        if let Some(layer) = view.layer() {
+            motion::vanish(&layer, seen.opacity);
+        }
+        self.ghosts.borrow_mut().push(view.clone());
+        schedule_block(motion::DURATION, false, move || view.removeFromSuperview());
+    }
+
+    fn clear_ghosts(&self) {
+        for view in self.ghosts.take() {
+            view.removeFromSuperview();
+        }
+    }
+
+    fn refill(&self, old: &[Cell]) {
+        let ivars = self.source.ivars();
+        let cells = ivars.cells.borrow();
+        for item in &ivars.view.visibleItems() {
+            let index = ivars
+                .view
+                .indexPathForItem(&item)
+                .and_then(|path| usize::try_from(path.item()).ok());
+            if let Some(index) = index
+                && let (Some(old), Some(new)) = (old.get(index), cells.get(index))
+                && !old.same_shape(new)
+                && let Ok(tile) = item.downcast::<Tile>()
+            {
+                tile.refill(old, new);
+            }
+        }
+        let changed: Vec<usize> = old
+            .iter()
+            .zip(cells.iter())
+            .enumerate()
+            .filter(|(_, (old, new))| !old.same_shape(new))
+            .map(|(index, _)| index)
+            .collect();
+        for row in &changed {
+            let faded =
+                old[*row].markers != cells[*row].markers || old[*row].image != cells[*row].image;
+            if faded
+                && let Some(view) = isize::try_from(*row)
+                    .ok()
+                    .and_then(|row| ivars.table.rowViewAtRow_makeIfNecessary(row, false))
+            {
+                motion::crossfade(&view);
+            }
+        }
+        drop(cells);
+        self.reload_rows(&changed);
+    }
+
+    fn reload_rows(&self, rows: &[usize]) {
+        let table = &self.source.ivars().table;
+        let columns =
+            NSIndexSet::indexSetWithIndexesInRange(NSRange::new(0, table.tableColumns().count()));
+        table.reloadDataForRowIndexes_columnIndexes(&index_set(rows), &columns);
+    }
+
+    fn move_rows(&self, plan: &Plan) {
+        let table = &self.source.ivars().table;
+        NSAnimationContext::beginGrouping();
+        let context = NSAnimationContext::currentContext();
+        context.setDuration(motion::DURATION);
+        context.setTimingFunction(Some(&motion::timing()));
+        table.beginUpdates();
+        table.removeRowsAtIndexes_withAnimation(
+            &index_set(&plan.removed),
+            NSTableViewAnimationOptions::EffectFade,
+        );
+        for (from, to) in &plan.moved {
+            table.moveRowAtIndex_toIndex(*from, *to);
+        }
+        table.insertRowsAtIndexes_withAnimation(
+            &index_set(&plan.inserted),
+            NSTableViewAnimationOptions::EffectFade,
+        );
+        table.endUpdates();
+        NSAnimationContext::endGrouping();
+        self.reload_rows(&plan.changed);
     }
 
     pub fn reload(&self, library: &Library, filter: &Filter, selected: Option<ItemId>) {
@@ -1076,29 +1342,50 @@ impl Grid {
                 };
             })
             .collect();
-        self.empty.setHidden(!visible.is_empty());
         let ids: Vec<ItemId> = visible
             .iter()
             .map(|index| library.items[*index].id)
             .collect();
         let position = selected.and_then(|id| ids.iter().position(|other| *other == id));
         let ivars = self.source.ivars();
-        let in_place = *ivars.ids.borrow() == ids
-            && ivars
-                .cells
-                .borrow()
-                .iter()
-                .zip(&cells)
-                .all(|(old, new)| old.same_shape(new));
-        *ivars.cells.borrow_mut() = cells;
-        *ivars.ids.borrow_mut() = ids;
-        if in_place {
+        let folder = filter
+            .folder
+            .and_then(|folder| library.folder_ids.get(folder))
+            .copied();
+        let switched = self.folder.replace(folder) != folder;
+        let shows = !self.list.isHidden();
+        let before = self.visible_tiles();
+        let old_cells = ivars.cells.replace(cells);
+        let old_ids = ivars.ids.replace(ids);
+        if *ivars.ids.borrow() == old_ids {
+            self.refill(&old_cells);
             self.update_progress();
             return;
         }
+        self.clear_ghosts();
+        let plan = (motion::live(&self.controller.view())
+            && !switched
+            && !old_ids.is_empty()
+            && !visible.is_empty())
+        .then(|| {
+            Plan::new(
+                &old_ids,
+                &ivars.ids.borrow(),
+                &old_cells,
+                &ivars.cells.borrow(),
+            )
+        })
+        .filter(|plan| !shows || plan.moved.len() <= MOVES);
+        if plan.is_none() {
+            motion::crossfade(&self.controller.view());
+        }
+        self.empty.setHidden(!visible.is_empty());
         ivars.view.reloadData();
         ivars.syncing.set(true);
-        ivars.table.reloadData();
+        match &plan {
+            Some(plan) if shows => self.move_rows(plan),
+            _ => ivars.table.reloadData(),
+        }
         if let Some(position) = position.and_then(|position| isize::try_from(position).ok()) {
             let path = NSIndexPath::indexPathForItem_inSection(position, 0);
             ivars
@@ -1112,7 +1399,68 @@ impl Grid {
             }
         }
         ivars.syncing.set(false);
+        if plan.is_some() && !shows {
+            self.controller.view().layoutSubtreeIfNeeded();
+            let old: HashMap<ItemId, Cell> = old_ids.into_iter().zip(old_cells).collect();
+            self.slide(&before, &old);
+        }
     }
+}
+
+struct Anchor {
+    index: usize,
+    offset: CGFloat,
+}
+
+struct Plan {
+    removed: Vec<usize>,
+    moved: Vec<(isize, isize)>,
+    inserted: Vec<usize>,
+    changed: Vec<usize>,
+}
+
+impl Plan {
+    fn new(old: &[ItemId], new: &[ItemId], old_cells: &[Cell], new_cells: &[Cell]) -> Self {
+        let was: HashMap<ItemId, usize> = old.iter().copied().zip(0..).collect();
+        let now: HashSet<ItemId> = new.iter().copied().collect();
+        let mut rows: Vec<ItemId> = old.iter().copied().filter(|id| now.contains(id)).collect();
+        let mut moved = Vec::new();
+        for (to, id) in new.iter().filter(|id| was.contains_key(id)).enumerate() {
+            if rows[to] == *id {
+                continue;
+            }
+            if let Some(from) = rows.iter().position(|other| other == id) {
+                rows.remove(from);
+                rows.insert(to, *id);
+                if let (Ok(from), Ok(to)) = (isize::try_from(from), isize::try_from(to)) {
+                    moved.push((from, to));
+                }
+            }
+        }
+        return Self {
+            removed: (0..old.len())
+                .filter(|index| !now.contains(&old[*index]))
+                .collect(),
+            moved,
+            inserted: (0..new.len())
+                .filter(|index| !was.contains_key(&new[*index]))
+                .collect(),
+            changed: (0..new.len())
+                .filter(|index| {
+                    was.get(&new[*index])
+                        .is_some_and(|before| !old_cells[*before].same_shape(&new_cells[*index]))
+                })
+                .collect(),
+        };
+    }
+}
+
+fn index_set(indexes: &[usize]) -> Retained<NSMutableIndexSet> {
+    let set = NSMutableIndexSet::new();
+    for index in indexes {
+        set.addIndex(*index);
+    }
+    return set;
 }
 
 fn list_table(mtm: MainThreadMarker) -> Retained<NSTableView> {

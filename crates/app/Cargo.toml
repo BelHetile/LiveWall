@@ -224,6 +224,7 @@ objc2-quartz-core = { workspace = true, features = [
   "CALayer",
   "CAGradientLayer",
   "CATransform3D",
+  "CAMediaTiming",
   "CAMediaTimingFunction",
   "CATransaction",
   "objc2-core-foundation",

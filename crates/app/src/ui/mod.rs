@@ -4,6 +4,7 @@ mod folders;
 mod grid;
 mod inspector;
 mod menus;
+mod motion;
 mod picker;
 mod settings;
 mod sidebar;
@@ -76,6 +77,7 @@ impl Ui {
             .folder
             .and_then(|index| self.library.folder_ids.get(index))
             .copied();
+        let sealed = self.library.unlocked && !library.unlocked;
         self.library = library;
         if self
             .selected
@@ -96,7 +98,11 @@ impl Ui {
         {
             self.filter.scope = Scope::Space(self.library.desktops.saturating_sub(1));
         }
-        self.refresh(mtm);
+        if sealed {
+            motion::instantly(|| self.refresh(mtm));
+        } else {
+            self.refresh(mtm);
+        }
         self.tick();
         settings::sync();
     }
@@ -343,7 +349,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         filter.scope,
     );
     let grid = grid::Grid::new(mtm);
-    grid.set_layout(filter.layout);
+    grid.set_layout(filter.layout, None);
     grid.reload(&library, &filter, selected);
     let panes = windows::panes(&sidebar.controller, &grid.controller, &inspector.controller);
     let (window, restored) = windows::main_window(mtm, &panes.split);
@@ -457,7 +463,7 @@ fn set_layout(layout: Layout) {
     update(|ui, _| {
         if ui.filter.layout != layout {
             ui.filter.layout = layout;
-            ui.grid.set_layout(layout);
+            ui.grid.set_layout(layout, ui.selected);
             ui.toolbar.show_layout(layout);
         }
     });
