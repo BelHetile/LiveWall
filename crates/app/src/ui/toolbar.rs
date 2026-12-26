@@ -148,6 +148,8 @@ struct Pill {
     badge: Retained<NSTextField>,
     chevron: Retained<NSView>,
     width: Retained<NSLayoutConstraint>,
+    image: RefCell<Option<Retained<NSImage>>>,
+    name: RefCell<Option<String>>,
 }
 
 impl Toolbar {
@@ -554,7 +556,7 @@ impl Pill {
             )
         };
         view.addTrackingArea(&area);
-        return Self { view, thumb, title, badge, chevron, width };
+        return Self { view, thumb, title, badge, chevron, width, image: RefCell::new(None), name: RefCell::new(None) };
     }
 
     fn update(
@@ -566,19 +568,26 @@ impl Pill {
         menu: Option<Retained<NSMenu>>,
     ) {
         let (name, image) = shown.unzip();
-        widgets::fade(&self.thumb);
-        if let Some(layer) = self.thumb.layer() {
-            unsafe {
-                match image.flatten() {
-                    Some(image) => layer.setContents(Some(image)),
-                    None => layer.setContents(None),
+        let image = image.flatten();
+        if self.image.borrow().as_deref() != image {
+            widgets::fade(&self.thumb);
+            if let Some(layer) = self.thumb.layer() {
+                unsafe {
+                    match image {
+                        Some(image) => layer.setContents(Some(image)),
+                        None => layer.setContents(None),
+                    }
                 }
             }
+            *self.image.borrow_mut() = image.map(Retained::from);
         }
-        widgets::fade(&self.title);
-        let color = if name.is_some() { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() };
-        self.title.setStringValue(&name.as_deref().map_or_else(|| widgets::ns(caption), widgets::raw));
-        self.title.setTextColor(Some(&color));
+        if *self.name.borrow() != name {
+            widgets::fade(&self.title);
+            let color = if name.is_some() { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() };
+            self.title.setStringValue(&name.as_deref().map_or_else(|| widgets::ns(caption), widgets::raw));
+            self.title.setTextColor(Some(&color));
+            *self.name.borrow_mut() = name;
+        }
         let expanded = others > 0;
         self.badge.setStringValue(&widgets::ns(&format!("+{others}")));
         if self.badge.isHidden() == expanded {
