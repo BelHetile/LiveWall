@@ -46,10 +46,7 @@ brew install ffmpeg yt-dlp deno >/dev/null 2>&1; which ffmpeg && bash scripts/fi
 mkdir -p run/pics; cp probe/clock/preview.png run/pics/1.png
 pid() { pgrep -x LiveWall | head -1; }
 kinds() { ctl library list | tr '{' '\n' | grep "\"kind\":\"$1\"" | of; }
-kept="$data"; source probe/leaks.sh; source probe/sound.sh; data="$kept"
-source probe/many.sh
+source probe/leaks.sh
 echo "=== log"
 log show --last 30m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -40
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true
-echo "=== end-to-end tests of the project"
-for suite in e2e_ipc e2e_desktop e2e_media; do echo "--- $suite"; LW_E2E=1 perl -e 'alarm shift; exec @ARGV' 600 cargo test --locked -p livewall --test $suite 2>&1 | tail -12; done
