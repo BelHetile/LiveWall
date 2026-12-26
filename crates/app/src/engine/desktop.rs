@@ -164,11 +164,26 @@ impl Desktop {
         force: bool,
     ) {
         if force {
-            self.applied.clear();
+            self.recheck(targets);
         }
         self.capture(mtm, targets);
         self.apply(mtm, targets, stills);
         self.schedule();
+    }
+
+    // A picture that is set again is loaded again by the system, so only one that is no longer ours is.
+    fn recheck(&mut self, targets: &[Target]) {
+        if self.mode == Mode::Screen {
+            // The picture of a screen is another one on every space.
+            self.applied.clear();
+            return;
+        }
+        let api = self.api;
+        self.applied.retain(|space, still| {
+            let display = targets.iter().find(|target| target.space == *space).map(|target| target.display_id);
+            let config = display.and_then(|display| api.copy(display, space));
+            return config.and_then(|config| ffi::image_path(&config)).as_ref() == Some(still);
+        });
     }
 
     pub fn on_lock(&mut self) {
