@@ -719,7 +719,7 @@ define_class!(
         #[unsafe(method(didAddSubview:))]
         fn did_add_subview(&self, view: &NSView) {
             let () = unsafe { msg_send![super(self), didAddSubview: view] };
-            if view.class().name().to_string_lossy().contains("ScrollPocket") {
+            if view.class().name().to_string_lossy().contains("NSScrollPocket") {
                 view.setHidden(true);
             }
         }
