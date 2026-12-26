@@ -64,8 +64,26 @@ pub fn noise(place: Vec3, channel: u64) -> f32 {
     return total;
 }
 
+// Three independent fields of noise for the price of one: each corner of a cell is mixed only once, and its bits are
+// enough for all three.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 pub fn drift(place: Vec3) -> Vec3 {
-    return Vec3::new(noise(place, 1), noise(place, 2), noise(place, 3));
+    const BITS: u32 = 21;
+    let floor = place.floor();
+    let part = place - floor;
+    let ease = part * part * (Vec3::splat(3.0) - 2.0 * part);
+    let (x, y, z) = (floor.x as i32, floor.y as i32, floor.z as i32);
+    let corner = |x: i32, y: i32, z: i32| {
+        let mixed = mix(u64::from(x.cast_unsigned())
+            ^ (u64::from(y.cast_unsigned()) << BITS)
+            ^ (u64::from(z.cast_unsigned()) << (2 * BITS)));
+        let share =
+            |index: u32| ((mixed >> (index * BITS)) & ((1 << BITS) - 1)) as f32 / (1_u64 << (BITS - 1)) as f32 - 1.0;
+        return Vec3::new(share(0), share(1), share(2));
+    };
+    let edge = |y: i32, z: i32| corner(x, y, z).lerp(corner(x.wrapping_add(1), y, z), ease.x);
+    let side = |z: i32| edge(y, z).lerp(edge(y.wrapping_add(1), z), ease.y);
+    return side(z).lerp(side(z.wrapping_add(1)), ease.z);
 }
 
 #[cfg(test)]
@@ -94,5 +112,23 @@ mod tests {
             assert!(here.abs() <= 1.0 && (here - near).abs() < 0.02);
         }
         assert_ne!(drift(Vec3::splat(0.4)), drift(Vec3::splat(5.4)));
+    }
+
+    #[test]
+    fn drifting_has_no_favourite_direction() {
+        let places = (0_u8..60).flat_map(|x| (0_u8..60).map(move |y| (f32::from(x), f32::from(y))));
+        let list: Vec<Vec3> = places.map(|(x, y)| drift(Vec3::new(x * 0.61, y * 0.47 - 9.0, 0.3))).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let mean = |part: &dyn Fn(&Vec3) -> f32| list.iter().map(part).sum::<f32>() / list.len() as f32;
+        for axis in 0..3 {
+            assert!(mean(&|push| push[axis]).abs() < 0.05, "it pushes neither way");
+            assert!((0.08..0.25).contains(&mean(&|push| push[axis] * push[axis])), "as strongly as plain noise");
+            assert!(mean(&|push| push[axis] * push[(axis + 1) % 3]).abs() < 0.03, "each axis for itself");
+        }
+        for step in 0_u8..200 {
+            let place = Vec3::new(f32::from(step) * 0.093 - 9.0, 2.2, f32::from(step) * 0.051);
+            assert!(drift(place).abs().max_element() <= 1.0);
+            assert!(drift(place).distance(drift(place + Vec3::splat(0.001))) < 0.02, "it has no steps");
+        }
     }
 }
