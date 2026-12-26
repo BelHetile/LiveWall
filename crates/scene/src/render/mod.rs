@@ -29,6 +29,7 @@ use crate::script::Scripts;
 use crate::spectrum::Levels;
 use crate::value::Data;
 
+const LARGEST_GRIP: f32 = 0.4;
 const DEPTH: f32 = 20_000.0;
 const MAX_PARENTS: usize = 64;
 const SHAKE_REACH: f32 = 0.01;
@@ -281,6 +282,27 @@ impl Renderer {
         self.camera += (board.pointer - self.camera) * (1.0 - (-seconds / delay).exp());
     }
 
+    // The part of the picture under the pointer that takes clicks: left, top, right and bottom, as fractions of it.
+    // A layer that covers most of the scene is not one, or nothing else on the desktop could be clicked.
+    pub fn grip(&self) -> Option<[f32; 4]> {
+        let board = self.board.borrow();
+        let size = board.document.general.size;
+        let bounds = |hit: &Hit| {
+            let object = board.document.objects.get(hit.object)?;
+            let layer = self.nodes.get(hit.object)?.as_ref().and_then(Node::layer)?;
+            let place = self.world(&board.document, hit.object).0 * layer.place(object);
+            let corner = |x: f32, y: f32| place.transform_point3((layer.inner / 2.0 * Vec2::new(x, y)).extend(0.0));
+            let corners = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)];
+            let corners = corners.map(|corner| corner.truncate() / size);
+            let low = corners.into_iter().fold(Vec2::INFINITY, Vec2::min).max(Vec2::ZERO);
+            let high = corners.into_iter().fold(Vec2::NEG_INFINITY, Vec2::max).min(Vec2::ONE);
+            return Some([low.x, 1.0 - high.y, high.x, 1.0 - low.y]);
+        };
+        let area = |[left, top, right, bottom]: &[f32; 4]| (right - left) * (bottom - top);
+        let small = board.hits.iter().filter_map(bounds).filter(|bounds| area(bounds) < LARGEST_GRIP);
+        return small.min_by(|left, right| area(left).total_cmp(&area(right)));
+    }
+
     fn touch(&self, board: &Board) -> Vec<Hit> {
         let pointer = board.pointer_place().extend(0.0);
         let hit = |index: usize| {
@@ -462,6 +484,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bundle;
+    use crate::package::pack;
+
+    const DRAG: &str = "let held = false, offset;
+        export function cursorDown(event) { held = true; offset = thisLayer.origin.subtract(event.worldPosition); }
+        export function cursorUp() { held = false; }
+        export function cursorMove(event) { if (held) thisLayer.origin = event.worldPosition.add(offset); }";
+
+    #[test]
+    fn a_pressed_layer_follows_the_pointer() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else { return };
+        let scene = json!({
+            "general": { "clearcolor": "0 0 0", "orthogonalprojection": { "width": 1600, "height": 900 } },
+            "objects": [{
+                "id": 1, "image": "models/box.json", "size": "320 180", "color": "1 0 0",
+                "origin": { "value": "400 450 0", "script": DRAG },
+            }],
+        });
+        let vertex = "uniform mat4 g_ModelViewProjectionMatrix; attribute vec3 a_Position;
+            void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix); }";
+        let fragment = "uniform vec3 g_Color; void main() { gl_FragColor = vec4(g_Color, 1.0); }";
+        let files: [(&str, &str); 5] = [
+            ("scene.json", &scene.to_string()),
+            ("models/box.json", r#"{"material":"materials/box.json","solidlayer":true}"#),
+            ("materials/box.json", r#"{"passes":[{"shader":"box","blending":"normal","cullmode":"nocull"}]}"#),
+            ("shaders/box.vert", vertex),
+            ("shaders/box.frag", fragment),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("box.pkg");
+        let files = files.map(|(name, text)| (name, text.as_bytes()));
+        std::fs::write(&path, pack(&files).expect("pack")).expect("write");
+        let opened = bundle::load(&path, None).expect("load");
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &std::collections::BTreeMap::new());
+        let step = |renderer: &mut Renderer, place: [f32; 2], pressed: bool| {
+            renderer.point(place, pressed);
+            renderer.advance(1.0 / 30.0);
+        };
+        step(&mut renderer, [0.8, 0.8], false);
+        assert_eq!(renderer.grip(), None, "nothing answers there");
+        step(&mut renderer, [0.25, 0.5], false);
+        let grip = renderer.grip().expect("the box answers");
+        assert!(grip.iter().zip([0.15, 0.4, 0.35, 0.6]).all(|(have, want)| (have - want).abs() < 1e-3), "{grip:?}");
+        for (place, pressed) in [([0.25, 0.5], true), ([0.5, 0.4], true), ([0.7, 0.3], true), ([0.7, 0.3], false)] {
+            step(&mut renderer, place, pressed);
+        }
+        step(&mut renderer, [0.1, 0.9], false);
+        let still = renderer.still(&gpu, 0.0, 160).expect("still");
+        let red = |x: usize, y: usize| still.pixels[(y * 160 + x) * 4] > 200;
+        assert!(red(112, 27) && !red(40, 45), "the box moved and stayed: {:?}", renderer.problems());
+    }
 
     #[test]
     fn the_projection_covers_the_scene_from_corner_to_corner() {

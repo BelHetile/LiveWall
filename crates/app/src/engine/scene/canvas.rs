@@ -36,6 +36,7 @@ struct Slots {
     waiting: Option<Frame>,
     shown: Option<Frame>,
     problem: Option<String>,
+    grip: Option<[f32; 4]>,
 }
 
 #[derive(Default)]
@@ -77,6 +78,14 @@ impl Exchange {
         let frame = slots.waiting.take()?;
         slots.shown = Some(frame.clone());
         return Some(News::Frame(frame));
+    }
+
+    pub fn regrip(&self, grip: Option<[f32; 4]>) -> bool {
+        return self.0.lock().is_ok_and(|mut slots| std::mem::replace(&mut slots.grip, grip) != grip);
+    }
+
+    pub fn grip(&self) -> Option<[f32; 4]> {
+        return self.0.lock().ok()?.grip;
     }
 
     fn uses(&self, frame: &Frame) -> bool {

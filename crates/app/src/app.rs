@@ -82,6 +82,7 @@ pub enum Event {
     VideoLoaded { item: ItemId },
     GifTick { item: ItemId },
     SceneChanged { item: ItemId },
+    Pressed(bool),
     StillReady { item: ItemId, path: PathBuf },
     StillFailed { path: String },
     DesktopVerify,
@@ -381,6 +382,7 @@ impl App {
                 self.refresh_power();
             }
             Event::GifTick { item } => self.engine.on_gif_tick(item),
+            Event::Pressed(down) => self.engine.press(down),
             Event::SceneChanged { item } => {
                 if !matches!(self.engine.on_scene_changed(item), Change::First | Change::Failed) {
                     return;

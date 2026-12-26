@@ -1,5 +1,5 @@
 use objc2_app_kit::NSWorkspace;
-use objc2_core_foundation::{CFDictionary, CFString, CFType, CGPoint};
+use objc2_core_foundation::{CFDictionary, CFString, CFType};
 use objc2_core_graphics::{
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
     kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
@@ -9,7 +9,6 @@ use crate::cf::{cf_f64, cf_i64, downcast_dict};
 use crate::rules;
 
 const FULLSCREEN_TOLERANCE: f64 = 2.0;
-const DOCK_LAYER: i64 = 20;
 
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
@@ -87,16 +86,13 @@ fn on_screen_windows() -> Vec<Window> {
     return windows;
 }
 
-pub fn desktop_at(point: CGPoint) -> bool {
-    return !on_screen_windows().iter().any(|window| covers(window, point));
-}
-
-fn covers(window: &Window, point: CGPoint) -> bool {
-    let bounds = window.bounds;
-    return window.alpha > 0.0
-        && (0..DOCK_LAYER).contains(&window.layer)
-        && (bounds.x..bounds.x + bounds.w).contains(&point.x)
-        && (bounds.y..bounds.y + bounds.h).contains(&point.y);
+pub fn layer(window: u32) -> Option<i64> {
+    let raw = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
+    if raw.count() == 0 {
+        return None;
+    }
+    let value: &CFType = unsafe { raw.value_at_index(0).cast::<CFType>().as_ref() }?;
+    return cf_i64(downcast_dict(Some(value))?.get(unsafe { kCGWindowLayer }).as_deref());
 }
 
 fn cf_rect(dictionary: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<rules::Rect> {
