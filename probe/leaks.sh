@@ -9,24 +9,24 @@ holders() {
   echo "  held at ${where:-nowhere}"; [ -z "$where" ] && { sudo heap --addresses=WKWebView "$(pid)" 2>/dev/null | grep 0x | head -5; return; }
   sudo leaks --trace="$where" "$(pid)" 2>/dev/null | grep -v -E '^(Process|Path|Load|Identifier|Version|Code|Platform|Parent|Date|Launch|OS|Report|Analysis|Physical|Idle)' | cut -c1-230 | head -${1:-70}
 }
+views_now() { echo "  $1: views $(views), web processes $(pgrep -f WebKit.WebContent | wc -l | tr -d ' ')"; }
 way() {
-  echo "=== $1"
-  data="$root/run/data-way-$1"; rm -rf "$data"; start "way-$1"
+  local without="$1"
+  echo "=== without $without"
+  data="$root/run/data-way-$1"; rm -rf "$data"; start "way-$1-first" --env LIVEWALL_TEST_UNLOCKED=1
   ctl settings set '{"scenes":{"listen":false},"muted":true}' >/dev/null
-  ctl library add "$root/probe/clock" "$root/run/pics/1.png" >/dev/null; local page picture; page=$(kinds web); picture=$(kinds image)
+  ctl library add "$root/probe/clock" >/dev/null; local page folder; page=$(kinds web)
   ctl apply --item "$page" --target default >/dev/null; sleep 5; conceal
-  case $1 in
-    plain) ;;
-    button) out/mouse 0.097 0.424 0.097 0.424 >/dev/null; sleep 1;;
-    link) out/mouse 0.045 0.508 0.045 0.508 >/dev/null; sleep 5; safari_gone; sleep 1;;
-    link-slow) out/mouse 0.045 0.508 0.045 0.508 >/dev/null; sleep 5; safari_gone; sleep 6;;
-    covered) open -a Safari; sleep 5; safari_gone; sleep 1;;
-    paused|replaced) ctl pause >/dev/null; sleep 4; ctl resume >/dev/null; sleep 1;;
-  esac
-  if [ "$1" = replaced ]; then ctl apply --item "$picture" --target default >/dev/null; else ctl library remove "$page" >/dev/null; fi
-  sleep 7; local left; left=$(views)
-  echo "  views left ${left:-0}, web processes $(pgrep -f WebKit.WebContent | wc -l | tr -d ' '), data left $(stored "$page")"
-  [ -n "$left" ] && holders 70
+  [ "$without" = photo ] || { ctl set-property "$page" photo "$root/run/photos/photo 2.png" >/dev/null; sleep 1; }
+  folder=$(ctl folder create Vault | of); ctl library move "$page" --folder "$folder" >/dev/null; ctl folder lock "$folder" --locked true >/dev/null; sleep 6
+  views_now "in the folder"
+  [ "$without" = restart ] || { stop; start "way-$1" --env LIVEWALL_TEST_UNLOCKED=1; sleep 5; conceal; views_now "after a restart"; }
+  [ "$without" = move ] || { ctl library move "$page" >/dev/null; sleep 6; views_now "moved back"; }
+  [ "$without" = photo ] || { ctl set-property "$page" photo >/dev/null; sleep 1; views_now "without its photo"; }
+  [ "$without" = link ] || { out/mouse 0.045 0.508 0.045 0.508 >/dev/null; sleep 5; safari_gone; sleep 1; views_now "after a link"; }
+  ctl library remove "$page" >/dev/null; sleep 7; views_now removed; echo "  data left $(stored "$page")"
+  local left; left=$(views); [ -n "$left" ] && holders "${2:-25}"
   stop
 }
-for one in plain button link link-slow covered paused replaced; do way $one; done
+way nothing 110
+for one in photo restart move link; do way $one; done
