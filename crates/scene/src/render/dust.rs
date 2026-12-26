@@ -6,7 +6,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use crate::Error;
 use crate::document::ParticleObject;
 use crate::material;
-use crate::particles::{Frames, Look, Particle, Swarm, System, Tuning};
+use crate::particles::{Frames, Look, Outside, Particle, Swarm, System, Tuning};
 use crate::render::gpu::Picture;
 use crate::render::layer::{Input, Painter, finder};
 use crate::render::library::{Library, Stage};
@@ -91,10 +91,14 @@ impl Dust {
         return Ok(Self { swarm: Swarm::new(system, seed), brushes, vertices: Vec::new() });
     }
 
-    pub fn advance(&mut self, seconds: f32, object: &ParticleObject, pointer: Vec3) {
+    pub fn advance(&mut self, seconds: f32, object: &ParticleObject, outside: &Outside) {
         if object.playing {
-            self.swarm.advance(seconds, &object.tuning, pointer);
+            self.swarm.advance(seconds, &object.tuning, outside);
         }
+    }
+
+    pub fn listens(&self) -> bool {
+        return self.brushes.iter().any(|brush| brush.system.listens());
     }
 
     pub fn reads_frame(&self) -> bool {

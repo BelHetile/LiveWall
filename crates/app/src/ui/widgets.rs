@@ -455,7 +455,8 @@ pub fn retint(surface: &NSView, fill: &NSColor, tint: Option<&NSColor>) {
     let Some(backdrop) = surface.subviews().firstObject() else {
         return;
     };
-    if let Some(glass) = backdrop.downcast_ref::<NSGlassEffectView>() {
+    let glass = if liquid_glass() { backdrop.downcast_ref::<NSGlassEffectView>() } else { None };
+    if let Some(glass) = glass {
         glass.setTintColor(tint);
     } else if let Some(card) = backdrop.downcast_ref::<NSBox>() {
         card.setFillColor(fill);

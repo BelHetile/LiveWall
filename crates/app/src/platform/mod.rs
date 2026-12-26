@@ -4,6 +4,7 @@ pub mod detect;
 pub mod hotkeys;
 pub mod observe;
 pub mod pointer;
+pub mod sound;
 pub mod spaces;
 pub mod system;
 

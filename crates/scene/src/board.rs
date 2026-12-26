@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{Vec2, Vec3};
 
 use crate::document::Document;
+use crate::spectrum::Levels;
 use crate::value::Data;
 
 const MAX_NOTES: usize = 200;
@@ -28,6 +29,8 @@ pub struct Board {
     pub hits: Vec<Hit>,
     pub memory: BTreeMap<String, String>,
     pub notes: Vec<String>,
+    pub levels: Levels,
+    pub listens: bool,
 }
 
 impl Board {
@@ -46,6 +49,8 @@ impl Board {
             hits: Vec::new(),
             memory: BTreeMap::new(),
             notes: Vec::new(),
+            levels: Levels::default(),
+            listens: false,
         };
     }
 

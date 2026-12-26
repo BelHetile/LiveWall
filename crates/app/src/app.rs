@@ -19,7 +19,7 @@ use uuid::Uuid;
 use workshop::search::Query;
 
 use crate::download;
-use crate::engine::scene::Change;
+use crate::engine::scene::{Change, Manner};
 use crate::engine::{Engine, Playback};
 use crate::hotkey;
 use crate::i18n::{self, Strings};
@@ -1056,7 +1056,7 @@ impl App {
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
             silenced: self.previewing,
-            scene_fps: self.settings.scenes.fps_limit,
+            scenes: Manner { fps: self.settings.scenes.fps_limit, listen: self.settings.scenes.listen },
         };
     }
 

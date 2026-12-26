@@ -336,6 +336,7 @@ function world(host) {
       const size = [16, 32, 64].includes(resolution) ? resolution : 16;
       const made = { left: new Float32Array(size), right: new Float32Array(size), average: new Float32Array(size) };
       buffers.push(made);
+      host.listen();
       return made;
     },
 
@@ -529,6 +530,23 @@ function world(host) {
     for (const index of found.keys()) inside.add(index);
   }
 
+  function hear() {
+    if (buffers.length === 0) return;
+    const heard = host.heard();
+    const half = heard.length / 2;
+    for (const { left, right, average } of buffers) {
+      const group = half / left.length;
+      left.fill(0);
+      right.fill(0);
+      for (let index = 0; index < half; index++) {
+        const band = Math.floor(index / group);
+        left[band] = Math.max(left[band], heard[index]);
+        right[band] = Math.max(right[band], heard[half + index]);
+      }
+      average.forEach((_, band) => { average[band] = (left[band] + right[band]) / 2; });
+    }
+  }
+
   function wake() {
     for (const timer of [...timers]) {
       if (timer.due > state.clock || !timers.has(timer)) continue;
@@ -561,6 +579,7 @@ function world(host) {
       state.screen = new Vec2(width, height);
       if (!first) spread("resizeScreen", state.screen.copy());
     }
+    hear();
     point(pressed !== 0, hits, moved);
     wake();
     for (const unit of units) if (typeof unit.exports.update === "function") give(unit, call(unit, "update", read(unit)));

@@ -306,6 +306,8 @@ pub fn object<'js>(ctx: &Ctx<'js>, shared: &Shared) -> rquickjs::Result<Object<'
                 board.watched.insert(index);
             }
         };
+        listen(board) board.listens = true;
+        heard(board) board.levels.0.to_vec();
         note(board, text: String) board.note(text);
     }
     return Ok(object);

@@ -155,6 +155,10 @@ impl Library {
         return self.problems.borrow().clone();
     }
 
+    pub fn listens(&self) -> bool {
+        return self.shaders.borrow().values().any(|shader| shader.listens);
+    }
+
     pub fn report(&self, problem: &str) {
         let mut problems = self.problems.borrow_mut();
         if !problems.iter().any(|known| known == problem) {

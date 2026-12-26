@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::Error;
 use crate::chance::{Chance, drift, noise};
 use crate::files::Files;
+use crate::spectrum::Levels;
 use crate::value::{Data, flag, identifier, number, vec3};
 
 pub const POINTS: usize = 8;
@@ -16,6 +17,7 @@ const MAX_DEPTH: usize = 4;
 const MAX_STEP: f32 = 0.1;
 const WARM_STEP: f32 = 1.0 / 20.0;
 const MAX_WARM: f32 = 30.0;
+const EAR_BANDS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frames {
@@ -39,8 +41,25 @@ enum Birth {
     Death,
 }
 
+// What reaches particles from outside of their system.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Outside {
+    pub pointer: Vec3,
+    pub levels: Levels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ear {
+    left: bool,
+    right: bool,
+    bands: (usize, usize),
+    bounds: (f32, f32),
+    exponent: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Emitter {
+    ear: Option<Ear>,
     round: bool,
     point: usize,
     origin: Vec3,
@@ -66,9 +85,24 @@ enum Start {
     Velocity(Vec3, Vec3),
     Rotation(Vec3, Vec3),
     Spin(Vec3, Vec3),
-    Wander { speed: (f32, f32), scale: f32, pace: f32, offset: f32, phase: f32, forward: Vec3, right: Vec3 },
-    Between { count: usize, mirror: bool },
-    Around { count: usize, speed: (Vec3, Vec3) },
+    Wander {
+        speed: (f32, f32),
+        scale: f32,
+        pace: f32,
+        offset: f32,
+        phase: f32,
+        forward: Vec3,
+        right: Vec3,
+        ear: Option<Ear>,
+    },
+    Between {
+        count: usize,
+        mirror: bool,
+    },
+    Around {
+        count: usize,
+        speed: (Vec3, Vec3),
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,7 +162,7 @@ pub struct System {
     warm: f32,
     emitters: Vec<Emitter>,
     starts: Vec<Start>,
-    changes: Vec<Change>,
+    changes: Vec<(Change, Option<Ear>)>,
     points: [Point; POINTS],
     children: Vec<Child>,
 }
@@ -235,6 +269,40 @@ fn list<'a>(value: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {
     return value.get(name).and_then(Value::as_array).into_iter().flatten();
 }
 
+impl Ear {
+    fn read(value: &Value) -> Option<Self> {
+        let mode = identifier(&value["audioprocessingmode"]).filter(|mode| (1..=3).contains(mode))?;
+        let first = count(&value["audioprocessingfrequencystart"], 0, EAR_BANDS - 1);
+        let last = count(&value["audioprocessingfrequencyend"], 1, EAR_BANDS - 1);
+        let bounds = vec3(&value["audioprocessingbounds"], Vec3::new(0.5, 1.0, 0.0));
+        return Some(Self {
+            left: mode != 2,
+            right: mode != 1,
+            bands: (first, last.max(first)),
+            bounds: (bounds.x, bounds.y),
+            exponent: number(&value["audioprocessingexponent"], 1.0),
+        });
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn level(&self, levels: &Levels) -> f32 {
+        let (first, last) = self.bands;
+        let side = |right: bool| levels.grouped(EAR_BANDS, right).skip(first).take(last - first + 1).sum::<f32>();
+        let (left, right) = (if self.left { side(false) } else { 0.0 }, if self.right { side(true) } else { 0.0 });
+        let sides = f32::from(u8::from(self.left) + u8::from(self.right));
+        let loudness = (left + right) / sides / (last - first + 1) as f32;
+        // The bounds may be swapped, and then silence gives the most.
+        let (low, high) = self.bounds;
+        let width = if (high - low).abs() < 1e-4 { 1e-4 } else { high - low };
+        let part = ((loudness - low) / width).clamp(0.0, 1.0);
+        return (part * part * (3.0 - 2.0 * part)).powf(self.exponent.max(0.0)).clamp(0.0, 1.0);
+    }
+}
+
+fn heard(ear: Option<&Ear>, levels: &Levels) -> f32 {
+    return ear.map_or(1.0, |ear| ear.level(levels));
+}
+
 impl Emitter {
     fn read(value: &Value) -> Option<Self> {
         let round = match value["name"].as_str()? {
@@ -244,6 +312,7 @@ impl Emitter {
         };
         let far = Vec3::new(256.0, 256.0, if round { 256.0 } else { 0.0 });
         return Some(Self {
+            ear: Ear::read(value),
             round,
             point: count(&value["controlpoint"], 0, POINTS - 1),
             origin: vec3(&value["origin"], Vec3::ZERO),
@@ -340,6 +409,7 @@ impl Start {
                 phase: number(&value["phasemax"], 0.1),
                 forward: vec3(&value["forward"], Vec3::Y),
                 right: vec3(&value["right"], Vec3::Z),
+                ear: Ear::read(value),
             },
             "mapsequencebetweencontrolpoints" => Self::Between {
                 count: count(&value["count"], 1, MAX_PARTICLES).max(2),
@@ -470,7 +540,9 @@ impl System {
             warm: number(&root["starttime"], 0.0).clamp(0.0, MAX_WARM),
             emitters: list(&root, "emitter").filter_map(Emitter::read).collect(),
             starts: list(&root, "initializer").filter_map(Start::read).collect(),
-            changes: list(&root, "operator").filter_map(Change::read).collect(),
+            changes: list(&root, "operator")
+                .filter_map(|value| Some((Change::read(value)?, Ear::read(value))))
+                .collect(),
             points,
             children,
         });
@@ -478,6 +550,12 @@ impl System {
 
     pub fn families(&self) -> Vec<Rc<System>> {
         return self.children.iter().map(|child| Rc::clone(&child.system)).collect();
+    }
+
+    pub fn listens(&self) -> bool {
+        return self.emitters.iter().any(|emitter| emitter.ear.is_some())
+            || self.changes.iter().any(|(_, ear)| ear.is_some())
+            || self.starts.iter().any(|start| matches!(start, Start::Wander { ear: Some(_), .. }));
     }
 }
 
@@ -574,18 +652,18 @@ impl Swarm {
         }
     }
 
-    pub fn advance(&mut self, seconds: f32, tuning: &Tuning, pointer: Vec3) {
+    pub fn advance(&mut self, seconds: f32, tuning: &Tuning, outside: &Outside) {
         if !self.started {
             self.started = true;
             let mut left = self.system.warm;
             while left > 0.0 {
-                self.step(WARM_STEP.min(left), tuning, pointer);
+                self.step(WARM_STEP.min(left), tuning, outside);
                 left -= WARM_STEP;
             }
         }
         let mut left = seconds.clamp(0.0, 1.0);
         while left > 0.0 {
-            self.step(left.min(MAX_STEP), tuning, pointer);
+            self.step(left.min(MAX_STEP), tuning, outside);
             left -= MAX_STEP;
         }
     }
@@ -603,11 +681,11 @@ impl Swarm {
         }
     }
 
-    fn step(&mut self, seconds: f32, tuning: &Tuning, pointer: Vec3) {
+    fn step(&mut self, seconds: f32, tuning: &Tuning, outside: &Outside) {
         let system = Rc::clone(&self.system);
         self.clock += seconds;
-        self.place_points(tuning, pointer);
-        self.emit(&system, seconds, tuning);
+        self.place_points(tuning, outside.pointer);
+        self.emit(&system, seconds, tuning, &outside.levels);
         let speed = seconds * tuning.speed;
         let mut dead: Vec<(u64, Vec3)> = Vec::new();
         self.particles.retain_mut(|particle| {
@@ -618,11 +696,12 @@ impl Swarm {
             }
             return true;
         });
+        let forces: Vec<f32> = system.changes.iter().map(|(_, ear)| heard(ear.as_ref(), &outside.levels)).collect();
         for particle in &mut self.particles {
-            change(particle, &system.changes, &self.points, self.clock, speed);
+            change(particle, &system.changes, &forces, &self.points, self.clock, speed);
         }
         self.record(&system, seconds);
-        self.raise(&system, seconds, tuning, pointer, &dead);
+        self.raise(&system, seconds, tuning, outside, &dead);
     }
 
     fn record(&mut self, system: &System, seconds: f32) {
@@ -648,7 +727,7 @@ impl Swarm {
         }
     }
 
-    fn raise(&mut self, system: &System, seconds: f32, tuning: &Tuning, pointer: Vec3, dead: &[(u64, Vec3)]) {
+    fn raise(&mut self, system: &System, seconds: f32, tuning: &Tuning, outside: &Outside, dead: &[(u64, Vec3)]) {
         if system.children.is_empty() {
             return;
         }
@@ -688,13 +767,13 @@ impl Swarm {
                 Birth::Spawn | Birth::Death => feeding = brood.swarm.clock < 1.0,
             }
             let quiet = Tuning { rate: if feeding { tuning.rate } else { 0.0 }, ..tuning.clone() };
-            brood.swarm.advance(seconds, &quiet, pointer);
+            brood.swarm.advance(seconds, &quiet, outside);
             return feeding || !brood.swarm.particles.is_empty();
         });
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn emit(&mut self, system: &System, seconds: f32, tuning: &Tuning) {
+    fn emit(&mut self, system: &System, seconds: f32, tuning: &Tuning, levels: &Levels) {
         let limit = ((system.limit as f32 * tuning.count).ceil() as usize).min(MAX_PARTICLES);
         for (index, emitter) in system.emitters.iter().enumerate() {
             let first = self.clock <= seconds + 1e-5;
@@ -712,7 +791,7 @@ impl Swarm {
                 active &= cycle.0;
             }
             if active {
-                self.debts[index] += emitter.rate * tuning.rate * seconds;
+                self.debts[index] += emitter.rate * tuning.rate * seconds * heard(emitter.ear.as_ref(), levels);
             }
             let owed = self.debts[index].floor();
             self.debts[index] -= owed;
@@ -720,13 +799,13 @@ impl Swarm {
                 if self.particles.len() >= limit {
                     break;
                 }
-                let particle = self.birth(system, emitter, tuning);
+                let particle = self.birth(system, emitter, tuning, levels);
                 self.particles.push(particle);
             }
         }
     }
 
-    fn birth(&mut self, system: &System, emitter: &Emitter, tuning: &Tuning) -> Particle {
+    fn birth(&mut self, system: &System, emitter: &Emitter, tuning: &Tuning, levels: &Levels) -> Particle {
         self.serial += 1;
         let (offset, direction) = emitter.place(&mut self.chance);
         let speed = self.chance.between(emitter.speed.0, emitter.speed.1);
@@ -746,7 +825,7 @@ impl Swarm {
             serial: self.serial,
         };
         for start in &system.starts {
-            self.start(start, &mut particle);
+            self.start(start, &mut particle, levels);
         }
         particle.lifetime = (particle.lifetime * tuning.lifetime).max(1e-3);
         particle.base = (particle.size * tuning.size, particle.color, particle.alpha);
@@ -755,7 +834,7 @@ impl Swarm {
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn start(&mut self, start: &Start, particle: &mut Particle) {
+    fn start(&mut self, start: &Start, particle: &mut Particle, levels: &Levels) {
         let chance = &mut self.chance;
         match start {
             Start::Lifetime(low, high, exponent) => particle.lifetime = chance.curved(*low, *high, *exponent),
@@ -768,11 +847,12 @@ impl Swarm {
             Start::Velocity(low, high) => particle.velocity += chance.vector(*low, *high),
             Start::Rotation(low, high) => particle.rotation = chance.vector(*low, *high),
             Start::Spin(low, high) => particle.spin = chance.vector(*low, *high),
-            Start::Wander { speed, scale, pace, offset, phase, forward, right } => {
+            Start::Wander { speed, scale, pace, offset, phase, forward, right, ear } => {
                 let place = Vec3::new(self.clock * pace, chance.between(0.0, *phase) * 10.0, 0.5);
                 let angle = noise(place, 9) * PI * scale + offset;
                 let turn = Quat::from_axis_angle(right.normalize_or(Vec3::Z), angle);
-                particle.velocity += turn * forward.normalize_or_zero() * chance.between(speed.0, speed.1);
+                let push = chance.between(speed.0, speed.1) * heard(ear.as_ref(), levels);
+                particle.velocity += turn * forward.normalize_or_zero() * push;
             }
             Start::Between { count, mirror } => {
                 let step = (self.serial - 1) as usize;
@@ -810,10 +890,17 @@ fn swing(wave: &Wave, particle: &Particle, salt: u64) -> (f32, f32) {
     return (angle, frequency);
 }
 
-fn change(particle: &mut Particle, changes: &[Change], points: &[Vec3; POINTS], clock: f32, seconds: f32) {
+fn change(
+    particle: &mut Particle,
+    changes: &[(Change, Option<Ear>)],
+    forces: &[f32],
+    points: &[Vec3; POINTS],
+    clock: f32,
+    seconds: f32,
+) {
     let part = particle.part();
     let (mut size, mut color, mut alpha) = particle.base;
-    for (index, change) in changes.iter().enumerate() {
+    for (index, ((change, _), force)) in changes.iter().zip(forces).enumerate() {
         let salt = index as u64 * 7 + 100;
         match change {
             Change::Move { gravity, drag } => {
@@ -856,13 +943,13 @@ fn change(particle: &mut Particle, changes: &[Change], points: &[Vec3; POINTS], 
                 let push = speed.0 + (speed.1 - speed.0) * particle.own(salt + 1);
                 let place =
                     particle.place * *scale * 2.0 + Vec3::new(start, start * 1.7, clock * pace * scale.max(0.1));
-                particle.velocity += drift(place) * push * *mask * seconds;
+                particle.velocity += drift(place) * push * *mask * *force * seconds;
             }
             Change::Attract { point, origin, strength, reach } => {
                 let away = points[*point] + *origin - particle.place;
                 let distance = away.length();
                 if distance < *reach && distance > 1e-3 {
-                    particle.velocity += away / distance * *strength * seconds;
+                    particle.velocity += away / distance * *strength * *force * seconds;
                 }
             }
             Change::Swirl { point, offset, axis, inner, outer } => {
@@ -872,7 +959,7 @@ fn change(particle: &mut Particle, changes: &[Change], points: &[Vec3; POINTS], 
                 if distance > 1e-3 && distance < outer.0.max(inner.0) {
                     let part = ((distance - inner.0) / (outer.0 - inner.0).max(1e-3)).clamp(0.0, 1.0);
                     let speed = inner.1 + (outer.1 - inner.1) * part;
-                    particle.velocity += axis.cross(away / distance) * speed * seconds;
+                    particle.velocity += axis.cross(away / distance) * speed * *force * seconds;
                 }
             }
         }
@@ -901,7 +988,8 @@ mod tests {
     fn run(swarm: &mut Swarm, seconds: f32, tuning: &Tuning) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         for _ in 0..(seconds * 60.0) as usize {
-            swarm.advance(1.0 / 60.0, tuning, Vec3::new(500.0, 0.0, 0.0));
+            let outside = Outside { pointer: Vec3::new(500.0, 0.0, 0.0), levels: Levels::default() };
+            swarm.advance(1.0 / 60.0, tuning, &outside);
         }
     }
 
@@ -946,8 +1034,33 @@ mod tests {
     #[test]
     fn warm_systems_start_full() {
         let mut swarm = Swarm::new(system(&steady(&json!({ "starttime": 5 }))), 1);
-        swarm.advance(0.0, &Tuning::default(), Vec3::ZERO);
+        swarm.advance(0.0, &Tuning::default(), &Outside::default());
         assert!(swarm.particles.len() > 15);
+    }
+
+    #[test]
+    fn sound_feeds_and_pushes_particles() {
+        let mut levels = Levels::default();
+        levels.0[..8].fill(1.0);
+        let ear = |value: Value| Ear::read(&value).expect("ear").level(&levels);
+        assert!((ear(json!({ "audioprocessingmode": 1 })) - 1.0).abs() < 1e-6, "the bass on the left");
+        assert!(ear(json!({ "audioprocessingmode": 2 })).abs() < 1e-6, "nothing on the right");
+        let both = ear(json!({ "audioprocessingmode": 3, "audioprocessingbounds": "0 1" }));
+        assert!((both - 0.5).abs() < 1e-6, "half of both sides: {both}");
+        let swapped = json!({ "audioprocessingmode": 3, "audioprocessingbounds": "1 0", "audioprocessingexponent": 2 });
+        assert!((ear(swapped) - 0.25).abs() < 1e-6);
+        assert_eq!(Ear::read(&json!({ "audioprocessingbounds": "0 1" })), None, "off without a mode");
+
+        let quiet = steady(&json!({ "emitter": [{ "name": "boxrandom", "rate": 60, "audioprocessingmode": 1 }] }));
+        let system = system(&quiet);
+        assert!(system.listens());
+        let mut swarm = Swarm::new(Rc::clone(&system), 1);
+        run(&mut swarm, 0.5, &Tuning::default());
+        assert!(swarm.particles.is_empty(), "silence feeds nothing");
+        for _ in 0..30 {
+            swarm.advance(1.0 / 60.0, &Tuning::default(), &Outside { pointer: Vec3::ZERO, levels });
+        }
+        assert!(swarm.particles.len() > 10);
     }
 
     #[test]

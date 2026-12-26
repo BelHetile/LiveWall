@@ -303,13 +303,14 @@ pub const SCENE_FPS: [u32; 4] = [15, 30, 60, 120];
 #[serde(default)]
 pub struct Scenes {
     pub fps_limit: u32,
+    pub listen: bool,
     pub engine_folder: Option<String>,
     pub steam_account: Option<String>,
 }
 
 impl Default for Scenes {
     fn default() -> Self {
-        return Self { fps_limit: 30, engine_folder: None, steam_account: None };
+        return Self { fps_limit: 30, listen: true, engine_folder: None, steam_account: None };
     }
 }
 
@@ -760,7 +761,7 @@ mod tests {
     #[test]
     fn scene_settings_have_safe_defaults() {
         let mut settings: Settings = serde_json::from_str("{}").expect("older settings");
-        assert_eq!(settings.scenes, Scenes { fps_limit: 30, engine_folder: None, steam_account: None });
+        assert_eq!(settings.scenes, Scenes { fps_limit: 30, listen: true, engine_folder: None, steam_account: None });
         apply_patch(&mut settings, &serde_json::json!({ "scenes": { "fps_limit": 5, "engine_folder": "/we" } }))
             .expect("patch");
         assert_eq!((settings.scenes.fps_limit, settings.scenes.engine_folder.as_deref()), (15, Some("/we")));

@@ -59,6 +59,7 @@ pub const CANVAS: isize = 2;
 const LANGUAGES: [(&str, Option<&str>); 3] = [("System", None), ("English", Some("en")), ("Русский", Some("ru"))];
 const FRAME_RATES: [u32; 6] = [24, 30, 48, 60, 90, 120];
 const SCENE_RATE: isize = 26;
+const LISTEN: isize = 27;
 const RELEASES: [(&str, u32); 5] = [
     ("Never", 0),
     ("After 15 Seconds", 15),
@@ -103,6 +104,7 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         (LOCK_IDLE, Input::Flag(on)) => patch(json!({ "privacy": { "lock_on_idle": on } })),
         (HIDE_DESKTOP, Input::Flag(on)) => patch(json!({ "privacy": { "hide_desktop": on } })),
         (ROTATE, Input::Flag(on)) => patch(json!({ "auto_rotate": on })),
+        (LISTEN, Input::Flag(on)) => patch(json!({ "scenes": { "listen": on } })),
         (PAUSE, Input::Flag(on)) => {
             let mut map = serde_json::Map::new();
             for key in PAUSE_KEYS {
@@ -380,8 +382,9 @@ struct Locking {
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
         let General { page: general, pause, mut switches, mut popups } = general(mtm, location, target);
-        let (scenes, steam, scene_rate) = scenes(mtm, target);
+        let (scenes, steam, scene_rate, listen) = scenes(mtm, target);
         popups.push(scene_rate);
+        switches.push(listen);
         let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, &scenes, target);
         switches.extend(more_switches);
         popups.extend(more_popups);
@@ -531,6 +534,7 @@ impl Settings {
                 LOCK_DISPLAY => locks("lock_on_display"),
                 LOCK_IDLE => locks("lock_on_idle"),
                 HIDE_DESKTOP => locks("hide_desktop"),
+                LISTEN => values.pointer("/scenes/listen").and_then(Value::as_bool).unwrap_or(false),
                 _ => continue,
             };
             switch.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -900,7 +904,9 @@ type PlaybackPage = (
     Vec<Retained<NSPopUpButton>>,
 );
 
-fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, SteamRows, Retained<NSPopUpButton>) {
+type ScenesCard = (Retained<NSView>, SteamRows, Retained<NSPopUpButton>, Retained<NSSwitch>);
+
+fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
     let status = || {
         let label = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         label.widthAnchor().constraintLessThanOrEqualToConstant(160.0).setActive(true);
@@ -908,6 +914,7 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Steam
     };
     let rate =
         choice(mtm, &SCENE_FPS.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), SCENE_RATE, target);
+    let listen = switch(mtm, LISTEN, target);
     let (files, account) = (status(), status());
     let get = widgets::compact(mtm, "Download", Some(sel!(sceneFiles:)), Some(target));
     let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
@@ -919,11 +926,12 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Steam
         "Wallpaper Engine Scenes",
         &[
             line(mtm, "Frame Rate", Some("Higher is smoother and uses more energy"), &rate),
+            line(mtm, "React to Sound", Some("Visualizers move to what your Mac plays"), &listen),
             line(mtm, "Scene Files", Some("Shared shaders and textures"), &files_row),
             line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
         ],
     );
-    return (form, SteamRows { files, get, account, sign_out }, rate);
+    return (form, SteamRows { files, get, account, sign_out }, rate, listen);
 }
 
 fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> PlaybackPage {

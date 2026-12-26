@@ -9,9 +9,8 @@ use crate::material::{Blending, SLOTS, Shader};
 use crate::render::gpu::{Gpu, Picture};
 use crate::shader::emit::Module;
 use crate::shader::types::{Scalar, Type};
+use crate::spectrum::Levels;
 use crate::value::Data;
-
-pub const SPECTRUM: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mesh {
@@ -72,7 +71,7 @@ pub struct Frame {
     pub ambient: Vec3,
     pub skylight: Vec3,
     pub lights: Vec<(Vec4, Vec4)>,
-    pub spectrum: Vec<f32>,
+    pub spectrum: Levels,
 }
 
 #[derive(Debug, Clone)]
@@ -265,15 +264,7 @@ fn floats(value: Builtin, frame: &Frame, draw: &Draw, out: &mut Vec<f32>) {
         Builtin::BonesAlpha => out.extend(draw.bones.iter().map(|_| 1.0)),
         Builtin::LightPlaces => out.extend(frame.lights.iter().flat_map(|(place, _)| place.to_array())),
         Builtin::LightColors => out.extend(frame.lights.iter().flat_map(|(_, color)| color.to_array())),
-        Builtin::Spectrum { bands, right } => {
-            let group = (SPECTRUM / bands).max(1);
-            let start = if right { SPECTRUM } else { 0 };
-            for band in 0..bands {
-                let from = start + band * group;
-                let list = frame.spectrum.get(from..from + group).unwrap_or_default();
-                out.push(list.iter().copied().fold(0.0, f32::max));
-            }
-        }
+        Builtin::Spectrum { bands, right } => out.extend(frame.spectrum.grouped(bands, right)),
         _ => {
             let vector = short(value, frame, draw);
             out.extend(vector.to_array());
@@ -430,6 +421,7 @@ pub struct Compiled {
     layout: wgpu::PipelineLayout,
     pipelines: RefCell<HashMap<PipelineKey, Rc<wgpu::RenderPipeline>>>,
     slots: Vec<Option<usize>>,
+    pub listens: bool,
 }
 
 fn slot(name: &str) -> Option<usize> {
@@ -502,7 +494,9 @@ impl Compiled {
         }
         let slots = shader.program.fragment.textures.iter().map(|name| slot(name)).collect();
         let pipelines = RefCell::new(HashMap::new());
-        return Ok(Self { shader, vertex, fragment, uniforms, textures, layout, pipelines, slots });
+        let mut named = shader.program.vertex.uniforms.iter().chain(&shader.program.fragment.uniforms);
+        let listens = named.any(|uniform| matches!(builtin(&uniform.name), Some(Builtin::Spectrum { .. })));
+        return Ok(Self { shader, vertex, fragment, uniforms, textures, layout, pipelines, slots, listens });
     }
 
     pub fn slots(&self) -> &[Option<usize>] {
@@ -694,7 +688,9 @@ mod tests {
 
     #[test]
     fn values_land_where_the_shader_reads_them() {
-        let frame = Frame { time: 3.0, spectrum: (0_u8..128).map(f32::from).collect(), ..Frame::default() };
+        let mut spectrum = Levels::default();
+        spectrum.0.iter_mut().zip(0_u8..).for_each(|(level, band)| *level = f32::from(band));
+        let frame = Frame { time: 3.0, spectrum, ..Frame::default() };
         let bones = vec![Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)); 2];
         let draw = Draw { bones, ..Draw::default() };
         assert_eq!(filled(FLOAT, Feed::Builtin(Builtin::Time), &frame, &draw)[..1], [3.0]);
