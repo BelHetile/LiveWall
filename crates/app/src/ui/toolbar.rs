@@ -28,7 +28,7 @@ use crate::i18n::{self, Arg, key, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
-use crate::ui::{dialogs, motion, ns};
+use crate::ui::{dialogs, grid, motion, ns};
 
 pub struct DelegateIvars {
     items: Vec<(Retained<NSString>, Retained<NSToolbarItem>)>,
@@ -451,9 +451,11 @@ fn scope_item(mtm: MainThreadMarker) -> (Retained<NSToolbarItem>, Retained<NSPop
 const PREVIEW_GLYPH: CGFloat = 15.0;
 const PREVIEW_GAP: CGFloat = 6.0;
 const PREVIEW_THUMBNAIL: CGSize = CGSize::new(42.0, 24.0);
+const PREVIEW_RADIUS: CGFloat = 4.0;
 const PREVIEW_PLACEHOLDER: CGFloat = 14.0;
 const CHAIN_DOT: CGFloat = 5.0;
 const PAIR_GAP: CGFloat = 5.0;
+const PAIR_END: CGFloat = 10.0;
 const STATUS_TEXT_WIDTH: CGFloat = 150.0;
 
 fn glyph_and_thumbnail(
@@ -465,6 +467,7 @@ fn glyph_and_thumbnail(
     let glyph = symbol(symbol_name)?.imageWithSymbolConfiguration(&tint(&NSColor::labelColor()))?;
     let placeholder =
         symbol("photo")?.imageWithSymbolConfiguration(&tint(&NSColor::secondaryLabelColor()))?;
+    let thumbnail = thumbnail.map(|image| grid::filled(image, PREVIEW_THUMBNAIL, PREVIEW_RADIUS));
     let size = CGSize::new(
         PREVIEW_GLYPH + PREVIEW_GAP + PREVIEW_THUMBNAIL.width,
         PREVIEW_THUMBNAIL.height,
@@ -560,7 +563,7 @@ fn pair_item(
         top: 0.0,
         left: PAIR_GAP,
         bottom: 0.0,
-        right: PAIR_GAP,
+        right: PAIR_END,
     });
     let link = menu_item(mtm, &tr("Link Wallpaper and Lock Screen"));
     unsafe { link.setAction(Some(sel!(toggleLink:))) };

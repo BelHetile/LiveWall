@@ -198,7 +198,7 @@ fn with_thumbnail(
     return NSArray::from_retained_slice(&all);
 }
 
-fn filled(image: Retained<NSImage>, size: CGSize, radius: CGFloat) -> Retained<NSImage> {
+pub fn filled(image: Retained<NSImage>, size: CGSize, radius: CGFloat) -> Retained<NSImage> {
     let draw = RcBlock::new(move |bounds: CGRect| -> Bool {
         let source = image.size();
         let scale = (bounds.size.width / source.width).max(bounds.size.height / source.height);
