@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
-    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, MAX_LINE, Request, RequestEnvelope, Response,
-    ResponseBody, TransitionKind,
+    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response, ResponseBody,
+    TransitionKind,
 };
 use serde_json::Value;
 
@@ -74,9 +74,9 @@ enum Command {
         item: String,
         #[arg(long, value_enum)]
         mode: FillMode,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         x: f64,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         y: f64,
         #[arg(long, default_value_t = 1.0)]
         zoom: f64,
@@ -242,11 +242,11 @@ struct TransitionArgs {
     transition: Option<TransitionKind>,
     #[arg(long, help = "Transition duration in seconds")]
     duration: Option<f64>,
-    #[arg(long, help = "Bezier control points as a,b,c,d")]
+    #[arg(long, allow_hyphen_values = true, help = "Bezier control points as a,b,c,d")]
     bezier: Option<String>,
-    #[arg(long, help = "Wipe and wave angle in degrees")]
+    #[arg(long, allow_negative_numbers = true, help = "Wipe and wave angle in degrees")]
     angle: Option<f64>,
-    #[arg(long, help = "Circle origin: x,y or an alias such as center")]
+    #[arg(long, allow_hyphen_values = true, help = "Circle origin: x,y or an alias such as center")]
     pos: Option<String>,
     #[arg(long, help = "Flip the y axis of --pos")]
     invert_y: bool,
@@ -481,11 +481,8 @@ fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> 
     if line.is_empty() {
         return Err("app closed the connection".into());
     }
-    if line.len() > MAX_LINE {
-        return Err("response line too long".into());
-    }
     let raw = String::from_utf8_lossy(&line).trim_end().to_string();
-    let response = proto::decode::<Response>(&line).map_err(|error| error.to_string())?;
+    let response = proto::decode_response(&line).map_err(|error| error.to_string())?;
     return Ok((response, raw));
 }
 

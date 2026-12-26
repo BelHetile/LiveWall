@@ -89,7 +89,7 @@
 	<key>Choose Image…</key>
 	<string>Выбрать изображение…</string>
 	<key>Click, then press a shortcut. ⌫ clears it, ⎋ cancels.</key>
-	<string>Нажмите, затем введите сочетание. ⌫ — очистить, ⎋ — отмена.</string>
+	<string>Нажмите, затем введите сочетание. ⌫ — очистить, ⎋ — отмена.</string>
 	<key>Close Window</key>
 	<string>Закрыть окно</string>
 	<key>Convert videos that need it for smooth playback</key>
@@ -660,6 +660,8 @@
 	<string>Следовать за обоями</string>
 	<key>the lock screen follows the wallpaper</key>
 	<string>экран блокировки следует за обоями</string>
+	<key>the name is empty</key>
+	<string>имя не может быть пустым</string>
 	<key>%@ was moved from “%@”.</key>
 	<string>%@ перенесено с «%@».</string>
 	<key>Desktop and Lock Screen</key>

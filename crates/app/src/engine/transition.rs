@@ -10,6 +10,7 @@ use proto::{Axis, Pos, Transition, TransitionKind};
 
 use crate::cf::object;
 use crate::engine::layer::without_actions;
+use crate::random;
 
 const CIRCLE_SEGMENTS: usize = 96;
 const WAVE_SAMPLES_PER_PERIOD: f64 = 16.0;
@@ -307,29 +308,12 @@ fn pixels_to_f64(pixels: i64) -> f64 {
 }
 
 fn random_point(size: CGSize) -> (f64, f64) {
-    return (random_unit() * size.width, random_unit() * size.height);
+    return (random::unit() * size.width, random::unit() * size.height);
 }
 
 fn random_kind() -> TransitionKind {
     let pool = TransitionKind::RANDOM_POOL;
-    let index = random_index(pool.len());
-    return pool[index];
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-fn random_index(len: usize) -> usize {
-    let seed = random_unit();
-    if len == 0 {
-        return 0;
-    }
-    return ((seed * len as f64) as usize).min(len - 1);
-}
-
-fn random_unit() -> f64 {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.subsec_nanos());
-    return f64::from(seed) / 1_000_000_000.0;
+    return pool[random::below(pool.len())];
 }
 
 #[cfg(test)]

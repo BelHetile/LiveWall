@@ -286,7 +286,7 @@ impl Axis {
         if let Ok(value) = text.parse::<i64>() {
             return Ok(Self::Pixels(value));
         }
-        return text.parse::<f64>().map(Self::Fraction).map_err(|_| format!("invalid coordinate '{text}'"));
+        return finite(text).map(Self::Fraction).ok_or_else(|| format!("invalid coordinate '{text}'"));
     }
 }
 
@@ -319,6 +319,10 @@ impl Pos {
         let (x, y) = key.split_once(',').ok_or_else(|| format!("invalid position '{text}'"))?;
         return Ok(Self { x: Axis::parse(x.trim())?, y: Axis::parse(y.trim())? });
     }
+}
+
+fn finite(text: &str) -> Option<f64> {
+    return text.parse::<f64>().ok().filter(|value| value.is_finite());
 }
 
 fn alias(key: &str) -> Option<(f64, f64)> {
@@ -398,7 +402,7 @@ pub fn parse_bezier(text: &str) -> Result<[f64; 4], String> {
     }
     let mut out = [0.0; 4];
     for (slot, part) in out.iter_mut().zip(parts) {
-        *slot = part.parse::<f64>().map_err(|_| format!("invalid bezier control point '{part}'"))?;
+        *slot = finite(part).ok_or_else(|| format!("invalid bezier control point '{part}'"))?;
     }
     return Ok(out);
 }
@@ -411,7 +415,7 @@ pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
     }
     let mut out = [0.0; 2];
     for (slot, part) in out.iter_mut().zip(parts) {
-        *slot = part.parse::<f64>().map_err(|_| format!("invalid wave dimension '{part}'"))?;
+        *slot = finite(part).ok_or_else(|| format!("invalid wave dimension '{part}'"))?;
     }
     return Ok(out);
 }
@@ -612,6 +616,10 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
         return Err(Error::TooLong);
     }
     return Ok(serde_json::from_slice(trimmed)?);
+}
+
+pub fn decode_response(bytes: &[u8]) -> Result<Response, Error> {
+    return Ok(serde_json::from_slice(trim(bytes))?);
 }
 
 pub fn socket_path() -> PathBuf {

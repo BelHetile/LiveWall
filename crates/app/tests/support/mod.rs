@@ -28,7 +28,7 @@ pub fn send(socket: &Path, request: Request, timeout: Duration) -> Option<Respon
     if line.is_empty() {
         return None;
     }
-    return proto::decode::<Response>(&line).ok();
+    return proto::decode_response(&line).ok();
 }
 
 pub fn wait_for_socket(socket: &Path, timeout: Duration) {

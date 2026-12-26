@@ -31,6 +31,7 @@ use crate::platform::spaces::{self, SurfaceKey};
 use crate::platform::system::{self, LoginItemStatus};
 use crate::platform::{auth, cancel_timer, detect, schedule_timer};
 use crate::process;
+use crate::random;
 use crate::rules;
 use crate::store;
 use crate::tools;
@@ -48,6 +49,7 @@ const LOCKED: &str = i18n::key("locked");
 const INVALID_ITEM_ID: &str = i18n::key("invalid item id");
 const INVALID_FOLDER_ID: &str = i18n::key("invalid folder id");
 const NO_SUCH_ITEM: &str = i18n::key("no such item");
+const EMPTY_NAME: &str = i18n::key("the name is empty");
 const NO_SUCH_FOLDER: &str = i18n::key("no such folder");
 const NO_OPTIMIZE_JOB: &str = i18n::key("no optimize job for this item");
 const SERIALIZATION_FAILED: &str = i18n::key("serialization failed");
@@ -1029,15 +1031,17 @@ impl App {
             Ok(item) => item,
             Err(response) => return response,
         };
-        if let Some(id) = item
-            && let Some(entry) = self.library.items.iter().find(|entry| entry.id == id)
-            && !entry.playable
-        {
-            let reason = entry
-                .optimize_reason
-                .clone()
-                .unwrap_or_else(|| i18n::key("media is not playable until optimized").to_string());
-            return Response::err(ErrorCode::Media, reason);
+        if let Some(id) = item {
+            let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+            };
+            if !entry.playable {
+                let reason = entry
+                    .optimize_reason
+                    .clone()
+                    .unwrap_or_else(|| i18n::key("media is not playable until optimized").to_string());
+                return Response::err(ErrorCode::Media, reason);
+            }
         }
         self.apply_target(item, target);
         if everywhere {
@@ -1306,6 +1310,13 @@ impl App {
                 self.persist_library();
                 self.reapply();
                 ok(&serde_json::json!({ "removed": removed }))
+            }
+            Request::LibraryRename { title: name, .. }
+            | Request::FolderCreate { name }
+            | Request::FolderRename { name, .. }
+                if name.trim().is_empty() =>
+            {
+                return Err(Response::err(ErrorCode::Invalid, EMPTY_NAME));
             }
             Request::LibraryRename { id, title } => {
                 let id = parse_item(id)?;
@@ -2082,14 +2093,10 @@ fn current_title(library: &Library, unlocked: bool, privacy: &crate::model::Priv
 
 #[allow(clippy::cast_possible_truncation)]
 fn random_index(len: usize, current: Option<usize>) -> usize {
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.subsec_nanos());
-    let mut index = usize::try_from(seed).unwrap_or(0) % len;
-    if Some(index) == current && len > 1 {
-        index = (index + 1) % len;
-    }
-    return index;
+    return match current {
+        Some(current) if len > 1 => (current + 1 + random::below(len - 1)) % len,
+        _ => random::below(len),
+    };
 }
 
 #[derive(Serialize)]

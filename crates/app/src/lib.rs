@@ -15,6 +15,7 @@ mod model;
 mod paths;
 mod platform;
 mod process;
+mod random;
 mod rules;
 mod store;
 mod style;

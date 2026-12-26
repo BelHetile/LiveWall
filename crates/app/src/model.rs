@@ -411,6 +411,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn normalize(&mut self) {
+        self.volume = self.volume.clamp(0.0, 1.0);
+        self.speed = self.speed.clamp(0.25, 4.0);
         self.optimize_fps_limit = self.optimize_fps_limit.clamp(15, 120);
         self.rotate_minutes = self.rotate_minutes.clamp(1, 1440);
         self.privacy.idle_minutes = self.privacy.idle_minutes.clamp(1, 1440);
