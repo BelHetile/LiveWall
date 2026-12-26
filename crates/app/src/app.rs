@@ -1336,6 +1336,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
+        tracing::warn!(unlocked = self.unlocked, trace = %std::backtrace::Backtrace::force_capture(), "locking");
         self.unlock_epoch += 1;
         if let Some(context) = self.unlock_pending.take() {
             auth::cancel(&context);
