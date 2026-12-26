@@ -394,7 +394,11 @@ impl App {
                 self.engine.on_video_loaded(item, &self.library, &playback);
                 self.refresh_power();
             }
-            Event::GifTick { item } => self.engine.on_gif_tick(item),
+            // Frames change nothing the menu shows.
+            Event::GifTick { item } => {
+                self.engine.on_gif_tick(item);
+                return;
+            }
             Event::Pressed(down) => self.engine.press(down),
             Event::PageTick { item } => {
                 self.engine.on_page_tick(item);

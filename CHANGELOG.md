@@ -7,12 +7,17 @@ All notable changes to LiveWall are listed here. The format is based on
 ## [Unreleased]
 
 ### Added
-- Wallpaper Engine scenes play natively: layers and effects, particles, puppet animation, text and clocks, parallax,
-  scripts, sounds and videos inside scenes. The settings of a scene are in the inspector. Scenes pause and unload
-  like videos and give the lock screen a still.
+- Wallpaper Engine scenes play natively: layers and effects, particles, puppet animation and physics, text and clocks,
+  parallax, scripts, sounds and videos inside scenes. The settings of a scene are in the inspector. Scenes pause and
+  unload like videos and give the lock screen a still.
+- Web wallpapers from Wallpaper Engine, with their settings, including pictures and folders of your own. A page sees
+  only its own folder, and what it remembers goes with it.
+- Visualizers in scenes and web wallpapers move to the sound of your Mac. macOS asks for a permission the first time;
+  *Settings → Playback → React to Sound* turns it off.
+- Widgets of scenes and web wallpapers can be clicked and dragged on the desktop.
 - *File → Browse Wallpaper Engine Workshop…* (⌘B): search the Workshop, look through what is popular, and download
-  scenes and videos with your Steam account. You sign in by scanning a QR code with the Steam app; LiveWall never
-  sees your password.
+  scenes, videos and web wallpapers with your Steam account. You sign in by scanning a QR code with the Steam app;
+  LiveWall never sees your password.
 - Drop files, folders and links on the library window, or files on the Dock icon, to add them. A folder from a
   Wallpaper Engine library, its `project.json` or a `scene.pkg` works too.
 - Settings → Playback → *Wallpaper Engine Scenes*: frame rate, scene files and the Steam account.
@@ -20,6 +25,11 @@ All notable changes to LiveWall are listed here. The format is based on
 
 ### Changed
 - Files that can't be added are named together with the reason; before, nothing happened.
+
+### Fixed
+- LiveWall starts on macOS 15 again.
+- A new wallpaper could show for a moment before its transition began.
+- On macOS 26 the first rows of the pages in Settings were hidden below the toolbar.
 
 ## [2.1.0] - 2026-10-16
 

@@ -26,7 +26,8 @@ The workspace has five crates:
 
 - `crates/app` — the app (`LiveWall`): wallpaper engine, library window, menu bar item, IPC server.
 - `crates/scene` — Wallpaper Engine scenes: packages, textures, the shader translator (GLSL to WGSL), particles,
-  puppets, scripts and the `wgpu` renderer. It runs on any system `wgpu` supports.
+  puppets, scripts and the `wgpu` renderer; and `page/shim.js`, which gives web wallpapers what they expect from
+  Wallpaper Engine. It runs on any system `wgpu` supports.
 - `crates/workshop` — Workshop search and what LiveWall reads from DepotDownloader. No network code of its own.
 - `crates/ctl` — `lwctl`, the command-line client.
 - `crates/proto` — the IPC types shared by the app and `lwctl`.

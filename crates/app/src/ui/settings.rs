@@ -740,6 +740,7 @@ fn page(mtm: MainThreadMarker, sections: &[&NSView]) -> Retained<NSView> {
 }
 
 define_class!(
+    // macOS 26 fades what scrolls away under a toolbar. A page starts below it, and still the fade covered its top.
     #[unsafe(super(NSScrollView))]
     #[thread_kind = MainThreadOnly]
     struct PageScroll;
@@ -755,18 +756,9 @@ define_class!(
     }
 );
 
-fn way() -> String {
-    return std::env::var("LW_PROBE_FIX").unwrap_or_default();
-}
-
 fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
-    let scroll: Retained<NSScrollView> = if way() == "4" {
-        let this = PageScroll::alloc(mtm).set_ivars(());
-        let this: Retained<PageScroll> = unsafe { msg_send![super(this), init] };
-        Retained::into_super(this)
-    } else {
-        NSScrollView::new(mtm)
-    };
+    let scroll = PageScroll::alloc(mtm).set_ivars(());
+    let scroll: Retained<PageScroll> = unsafe { msg_send![super(scroll), init] };
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -784,7 +776,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     let fill = page.heightAnchor().constraintEqualToAnchor(&room);
     fill.setPriority(1.0);
     fill.setActive(true);
-    return Retained::into_super(scroll);
+    return Retained::into_super(Retained::into_super(scroll));
 }
 
 fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retained<NSView> {

@@ -3,8 +3,8 @@
 <h1 align="center">LiveWall</h1>
 
 <p align="center">
-  Videos, GIFs, images and Wallpaper Engine scenes as your macOS desktop wallpaper, below the desktop icons, on
-  every Space. A native app written in Rust, with hardware video decoding and no permission prompts.
+  Videos, GIFs, images, Wallpaper Engine scenes and web wallpapers on your macOS desktop, below the desktop icons,
+  on every Space. A native app written in Rust, with hardware video decoding.
 </p>
 
 <p align="center">
@@ -61,8 +61,8 @@ cd LiveWall
 - **Wallpapers:** videos (mp4, mov, m4v, webm, mkv), animated GIFs and images (png, jpg, heic, webp, tiff, bmp),
   below the desktop icons on every Space, including full-screen app Spaces. One wallpaper for all desktops, or a
   different one per desktop (keys 1–9 in the library, ` for all).
-- **Wallpaper Engine:** search the Workshop in the app, download scenes and videos, and play scenes natively on the
-  GPU, without Windows or a virtual machine ([details](#wallpaper-engine)).
+- **Wallpaper Engine:** search the Workshop in the app, download scenes, videos and web wallpapers, and play them
+  natively, without Windows or a virtual machine ([details](#wallpaper-engine)).
 - **Library:** add files and folders with a button or by dropping them on the library or the Dock icon (files are
   copied into the library), or
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
@@ -115,13 +115,24 @@ You can also drop a wallpaper folder, its `project.json` or a `scene.pkg` on the
 
 | | |
 | --- | --- |
-| Works | layers and effects, particles, puppet animation, text and clocks, parallax and clicks, scripts, sounds, videos inside scenes, presets, and the settings of a scene (in the inspector) |
-| Stays still | visualizers that react to sound: capturing audio would need a permission; widgets that show the track being played |
-| Left out | puppet physics, images you would pick yourself in a scene's settings |
-| Not supported | web page and application wallpapers |
+| Scenes | layers and effects, particles, puppet animation and physics, text and clocks, parallax, scripts, sounds, videos inside scenes, presets |
+| Web wallpapers | pages of any kind, 2D and WebGL, with your own pictures and folders in their settings; they run in WebKit, the engine of Safari |
+| Both | visualizers that move to the sound of your Mac, widgets you can click and drag, and the settings the author made (in the inspector) |
+| Stays still | widgets that show the track being played |
+| Left out | images you would pick yourself in a scene's settings |
+| Not supported | application wallpapers: they are Windows programs |
 
-Scenes run at 30 frames per second (**Settings → Playback** has 15 to 120), pause and unload like videos, and the
-lock screen gets a still of them.
+Scenes and web wallpapers run at 30 frames per second (**Settings → Playback** has 15 to 120), pause and unload like
+videos, and the lock screen gets a still of them.
+
+**Sound.** The first wallpaper that moves to sound makes macOS ask whether LiveWall may record system audio. LiveWall
+measures how loud the sound is and keeps nothing. Turn it off with **Settings → Playback → React to Sound**.
+
+**Mouse.** Widgets take clicks without a permission. If the windows move aside when you click a wallpaper, that is
+macOS: set **System Settings → Desktop & Dock → Click wallpaper to reveal desktop** to *Only in Stage Manager*.
+
+A web wallpaper can use the internet like any page. It sees only its own folder on your Mac: files you choose in its
+settings are copied there.
 
 ## Hotkeys
 
@@ -164,8 +175,8 @@ item-hotkey ID [COMBO] [--scope desktop|lock|both]
 apply [--item ID] [--target default|space] [--target-id ID]
 set-geometry ID --mode fill|fit|stretch|center|custom [--x N --y N --zoom N]
 set-item ID [--volume N --speed N --muted BOOL --still-time N]
-properties ID  set-property ID NAME [VALUE]
-workshop search [TEXT] [--kind any|scene|video] [--sort relevance|trending|popular|newest] [--mature] [--page N]
+properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)
+workshop search [TEXT] [--kind any|scene|video|web] [--sort relevance|trending|popular|newest] [--mature] [--page N]
 workshop download ID|LINK [--consent] [--no-wait]
 workshop files [--folder DIR] [--consent] [--no-wait]  workshop sign-out
 settings {get,set JSON}
@@ -203,18 +214,21 @@ Everything lives in `~/Library/Application Support/LiveWall/`:
 | `library.json` | wallpapers, folders, what is shown where |
 | `settings.json` | settings and hotkeys |
 | `swap-state.json` | your original desktop pictures, while LiveWall replaces them |
-| `Wallpapers/`, `Thumbs/`, `Stills/` | media, thumbnails, still frames |
+| `Wallpapers/`, `Thumbs/`, `Stills/` | media (a web wallpaper is a folder), thumbnails, still frames |
 | `private/` | the same for locked folders (hidden, owner-only) |
 | `Icons/` | folder icons made from your images |
 | `Wallpaper Engine/` | shaders and textures scenes share, from your copy of Wallpaper Engine |
 | `Tools/` | DepotDownloader, and your own ffmpeg, yt-dlp or deno, used before Homebrew's |
 | `Incoming/` | downloads in progress |
 
+What web wallpapers remember is kept by WebKit in `~/Library/WebKit/io.github.belhetile.livewall/`, apart for each one,
+and goes when you remove the wallpaper.
+
 ## Uninstall
 
 Quit LiveWall from the menu bar (this puts your desktop picture back), then delete
 `/Applications/LiveWall.app`. To remove your wallpapers and settings too, delete
-`~/Library/Application Support/LiveWall`.
+`~/Library/Application Support/LiveWall` and `~/Library/WebKit/io.github.belhetile.livewall`.
 
 ## License
 
