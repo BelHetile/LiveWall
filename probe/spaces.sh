@@ -10,11 +10,11 @@ tell application "System Events" to tell process "Dock"
     set bar to group "Spaces Bar" of group 1 of group "Mission Control"
     click button 1 of bar
     set found to "group 1"
-  on error first
+  on error one
     try
-      set found to "names: " & (name of every UI element of group "Mission Control" as text) & " / " & first
-    on error second
-      set found to "elements: " & (name of every UI element as text) & " / " & second
+      set found to "names: " & (name of every UI element of group "Mission Control" as text) & " / " & one
+    on error two
+      set found to "elements: " & (name of every UI element as text) & " / " & two
     end try
   end try
 end tell
@@ -36,5 +36,8 @@ turn 124 0.05; for n in 1 2 3 4; do quick "turn-$n"; done; sleep 2
 ctl spaces; ctl windows; shot space-2-second; webs
 turn 123 0.05; for n in 5 6 7 8; do quick "turn-$n"; done; sleep 2
 shot space-3-back; ctl windows
+agents() { pgrep -x WallpaperAgent; pgrep -x Dock; }
+a=$(seconds "$(agents)"); b=$(seconds "$(pid)"); for _ in 1 2 3 4 5; do turn 124 1; turn 123 1; done
+echo "10 switches: the system's wallpaper $(less "$(seconds "$(agents)")" "$a") s, LiveWall $(less "$(seconds "$(pid)")" "$b") s"
 for n in 1 2 3 4 5 6 7 8; do sips -Z 500 "$out/turn-$n.png" >/dev/null 2>&1; done
 stop

@@ -41,10 +41,9 @@ start() { rm -f "$LIVEWALL_SOCKET"; open -n --stderr "$out/livewall-$1.txt" --en
 stop() { ctl quit >/dev/null 2>&1; sleep 3; pkill -x LiveWall; sleep 1; }
 of() { sed -E 's/.*"id":"([^"]+)".*/\1/'; }
 
-echo "=== settings"
-start settings --env LW_UI_SETTINGS=0; sleep 3; shot settings-0
-for place in "1 0.441" "2 0.508" "3 0.573" "4 0.630"; do set -- $place; out/mouse $2 0.115 $2 0.115 >/dev/null; sleep 1.5; shot "settings-$1"; done
-stop
+echo "=== fixtures"
+brew install ffmpeg >/dev/null 2>&1; which ffmpeg && bash scripts/fixtures.sh > run/fixtures.txt 2>&1; tail -1 run/fixtures.txt
+source probe/compare.sh
 
 echo "=== a page in a private folder, its files, a link"
 start private --env LIVEWALL_TEST_UNLOCKED=1
@@ -56,7 +55,7 @@ where() { echo "public: $(ls "$data/Wallpapers" | tr '\n' ' ') private: $(ls "$d
 folder=$(ctl folder create Vault | of)
 ctl library move "$page" --folder "$folder"; ctl folder lock "$folder" --locked true; sleep 6
 where; shot private-1; ctl windows; ctl library list | head -c 300; echo
-stop; start unlocked --env LIVEWALL_TEST_UNLOCKED=1; sleep 5; conceal; shot private-2
+stop; start unlocked --env LIVEWALL_TEST_UNLOCKED=1; locked() { echo "$1: $(ctl status | grep -o '"locked":[a-z]*')"; }; locked "at once"; sleep 5; locked "after 5 s"; conceal; locked hidden; shot private-2
 ctl library move "$page"; sleep 6; where; shot private-3; ctl windows
 ctl set-property "$page" photo >/dev/null; sleep 1; echo "files left after a reset: $(find "$data" -path '*livewall-files*' -type f | wc -l)"
 out/mouse 0.045 0.508 0.045 0.508; sleep 5; echo "front after a click on a link: $(front)"
@@ -68,5 +67,4 @@ echo "=== log"
 log show --last 20m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -30
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true
 echo "=== end-to-end tests of the project"
-brew install ffmpeg >/dev/null 2>&1; which ffmpeg && bash scripts/fixtures.sh > run/fixtures.txt 2>&1; tail -2 run/fixtures.txt
 for suite in e2e_ipc e2e_hotkeys e2e_desktop e2e_media; do echo "--- $suite"; LW_E2E=1 perl -e 'alarm shift; exec @ARGV' 600 cargo test --locked -p livewall --test $suite 2>&1 | tail -25; done
