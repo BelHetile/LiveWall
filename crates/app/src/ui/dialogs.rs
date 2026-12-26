@@ -1,16 +1,17 @@
 use std::path::Path;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSButton, NSButtonType,
     NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
     NSSavePanel, NSTextField, NSView,
 };
 use objc2_core_foundation::CGRect;
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSRunLoop, NSString};
 use proto::Request;
 use scene::project::{Control, Property};
 use uuid::Uuid;
@@ -31,7 +32,10 @@ const STEAM_CONSENT: &str = "LiveWall downloads from Steam with DepotDownloader,
 fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
     alert.window().setPreventsApplicationTerminationWhenModal(false);
     let Some(window) = UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)) else {
-        done(alert.runModal());
+        // Not from a block of the main queue: the whole queue, wallpapers included, would wait for the answer.
+        let alert = alert.retain();
+        let ask = RcBlock::new(move || done(alert.runModal()));
+        unsafe { NSRunLoop::mainRunLoop().performBlock(&ask) };
         return;
     };
     let block = RcBlock::new(done);
@@ -390,10 +394,7 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
         code if code >= PICK_RESPONSE => PICKING.with_borrow(|icons| {
             usize::try_from(code - PICK_RESPONSE).ok().and_then(|index| icons.get(index).cloned())
         }),
-        REOPEN_RESPONSE => {
-            later(move |_, mtm| icon_picker(mtm, folder));
-            return;
-        }
+        REOPEN_RESPONSE => return icon_picker(mtm, folder),
         code if code == NSAlertFirstButtonReturn => match choose_icon_image(mtm) {
             Some(Ok(icon)) => Some(icon),
             Some(Err(message)) => {
@@ -442,7 +443,8 @@ pub fn save_style(mtm: MainThreadMarker) {
             Ok(style) => {
                 app::with(|app| app.save_style(style, &crate::ui::palette::reserved_names()));
             }
-            Err(message) => later(move |_, _| notice(&message)),
+            // Once the window is free again: a notice looks for it.
+            Err(message) => DispatchQueue::main().exec_async(move || notice(&message)),
         }
     });
 }

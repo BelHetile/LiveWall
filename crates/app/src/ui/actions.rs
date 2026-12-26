@@ -580,9 +580,15 @@ define_class!(
             later(|ui, mtm| {
                 if !ui.window.isVisible() {
                     ui.inspector.stop_listening();
+                    ui.watch();
                     crate::ui::show_in_dock(mtm, false);
                 }
             });
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            later(|ui, _| ui.watch());
         }
 
         #[unsafe(method(windowDidResignKey:))]
