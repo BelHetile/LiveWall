@@ -123,7 +123,7 @@ fn run(fixtures: &Fixtures) {
         let playable = hardware == Some(true) && width.is_some_and(|width| width <= u64::from(max_px));
         let expected = if playable { "playable" } else { "needs-optimize" };
         assert_eq!(entry["verdict"]["verdict"].as_str(), Some(expected), "AV1 verdict (screen {max_px}): {entry}");
-        return (!playable).then(|| id_of(entry));
+        return (hardware != Some(true)).then(|| id_of(entry));
     });
 
     let uhd_status = wait_optimize(&sandbox, &uhd_id, &["done", "failed"]);

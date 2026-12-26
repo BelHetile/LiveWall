@@ -7,9 +7,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use support::{Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures};
+use livewall::proto::MAX_LINE;
 
-const MAX_LINE: usize = 64 * 1024;
+use support::{Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures};
 
 const MISSING: &str = "11111111-1111-1111-1111-111111111111";
 

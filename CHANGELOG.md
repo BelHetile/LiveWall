@@ -36,6 +36,7 @@ All notable changes to LiveWall are listed here. The format is based on
 - Restarting or shutting down the Mac is no longer called off by LiveWall.
 - *Random Wallpaper* and *Shuffle* reach the whole library; with 2, 4, 5, 8 or 10 wallpapers and many other numbers
   they went back and forth between the first two.
+- `lwctl library list` works for libraries of more than about a hundred wallpapers.
 - The speed of a wallpaper changes at once, not after the next pause.
 - The preview in the inspector rests while the library is closed or covered, which saves energy.
 - Saving a style without a name and removing an icon of your own no longer crash LiveWall.
