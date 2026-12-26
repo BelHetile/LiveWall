@@ -241,6 +241,7 @@ fn recording(on: bool) {
         app::with(|app| app.record_hotkey(on));
         if !on {
             settings::sync();
+            changed();
         }
     });
 }
