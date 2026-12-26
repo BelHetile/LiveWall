@@ -177,11 +177,7 @@ impl App {
                 tracing::info!(%item, "optimize complete");
             }
             Err(reason) => {
-                let playable = self
-                    .library
-                    .items
-                    .iter()
-                    .any(|entry| entry.id == item && entry.playable);
+                let playable = self.library.item(item).is_some_and(|entry| entry.playable);
                 if playable {
                     tracing::warn!(%item, %reason, "optimize failed; keeping original");
                 } else {

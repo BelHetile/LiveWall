@@ -363,17 +363,13 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
     }
     let following = || {
         let item = app.showing_item()?;
-        let time = model
-            .items
-            .iter()
-            .find(|entry| entry.id == item)?
-            .still_time;
+        let time = model.item(item)?.still_time;
         return Some(model::LockAssignment { item, time });
     };
     let lock = placement.lock.or_else(following).and_then(|lock| {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
-        let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
+        let entry = model.item(lock.item)?;
         let image = thumbs.still(app, entry, lock.time);
         return Some(Lock {
             time: f64::from(lock.time),

@@ -155,11 +155,7 @@ pub fn new_folder(mtm: MainThreadMarker) {
 
 pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     let Some((name, count, locked)) = app::with(|app| {
-        let folder = app
-            .library()
-            .folders
-            .iter()
-            .find(|folder| folder.id == id)?;
+        let folder = app.library().folder(id)?;
         return Some((
             folder.name.clone(),
             app.library().folder_items(id).len(),

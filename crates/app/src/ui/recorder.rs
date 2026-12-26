@@ -214,9 +214,7 @@ pub(crate) fn rescope(item: ItemId, scope: HotkeyScope) {
     DispatchQueue::main().exec_async(move || {
         let combo = app::with(|app| {
             app.library()
-                .items
-                .iter()
-                .find(|entry| entry.id == item)
+                .item(item)
                 .and_then(|entry| entry.hotkey.as_ref())
                 .map(|bound| hotkey::format(&bound.combo))
         })

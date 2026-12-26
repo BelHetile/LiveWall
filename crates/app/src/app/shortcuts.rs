@@ -151,9 +151,7 @@ impl App {
     fn register_item_hotkeys_for(&mut self, item: ItemId) {
         let bound = self
             .library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
+            .item(item)
             .and_then(|entry| entry.hotkey.clone());
         if let Some(bound) = bound
             && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
