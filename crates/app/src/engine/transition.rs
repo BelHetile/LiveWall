@@ -3,8 +3,8 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, kCAFillRuleEvenOdd,
-    kCAFillRuleNonZero, kCAMediaTimingFunctionLinear,
+    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
+    kCAFillRuleEvenOdd, kCAFillRuleNonZero, kCAMediaTimingFunctionLinear,
 };
 use proto::{Axis, Pos, Transition, TransitionKind};
 
@@ -40,7 +40,8 @@ impl ResolvedTransition {
 pub fn resolve(settings: &Transition, request: Option<&Transition>) -> ResolvedTransition {
     return ResolvedTransition {
         kind: pick(request, settings, |value| value.kind).unwrap_or(TransitionKind::Fade),
-        duration: pick(request, settings, |value| value.duration).unwrap_or(Transition::DEFAULT_DURATION),
+        duration: pick(request, settings, |value| value.duration)
+            .unwrap_or(Transition::DEFAULT_DURATION),
         bezier: pick(request, settings, |value| value.bezier).unwrap_or(Transition::DEFAULT_BEZIER),
         angle: pick(request, settings, |value| value.angle).unwrap_or(Transition::DEFAULT_ANGLE),
         pos: pick(request, settings, |value| value.pos).unwrap_or_else(Pos::center),
@@ -77,10 +78,28 @@ fn decorate(layer: &CALayer, spec: &ResolvedTransition) {
         TransitionKind::Bottom => sweep(layer, spec, 270.0, false),
         TransitionKind::Wipe => sweep(layer, spec, spec.angle, false),
         TransitionKind::Wave => sweep(layer, spec, spec.angle, true),
-        TransitionKind::Grow => reveal_circle(layer, spec, size, point(&spec.pos, size, spec.invert_y), false),
-        TransitionKind::Center => reveal_circle(layer, spec, size, (size.width / 2.0, size.height / 2.0), false),
+        TransitionKind::Grow => reveal_circle(
+            layer,
+            spec,
+            size,
+            point(&spec.pos, size, spec.invert_y),
+            false,
+        ),
+        TransitionKind::Center => reveal_circle(
+            layer,
+            spec,
+            size,
+            (size.width / 2.0, size.height / 2.0),
+            false,
+        ),
         TransitionKind::Any => reveal_circle(layer, spec, size, random_point(size), false),
-        TransitionKind::Outer => reveal_circle(layer, spec, size, point(&spec.pos, size, spec.invert_y), true),
+        TransitionKind::Outer => reveal_circle(
+            layer,
+            spec,
+            size,
+            point(&spec.pos, size, spec.invert_y),
+            true,
+        ),
     }
 }
 
@@ -92,7 +111,10 @@ fn crossfade(layer: &CALayer, spec: &ResolvedTransition, linear: bool) {
         animation.setFromValue(Some(object(&*from)));
         animation.setToValue(Some(object(&*to)));
     }
-    layer.addAnimation_forKey(AsRef::<objc2_quartz_core::CAAnimation>::as_ref(&*animation), None);
+    layer.addAnimation_forKey(
+        AsRef::<objc2_quartz_core::CAAnimation>::as_ref(&*animation),
+        None,
+    );
 }
 
 fn sweep(layer: &CALayer, spec: &ResolvedTransition, angle: f64, wavy: bool) {
@@ -100,7 +122,11 @@ fn sweep(layer: &CALayer, spec: &ResolvedTransition, angle: f64, wavy: bool) {
     let direction = direction(angle);
     let normal = (-direction.1, direction.0);
     let diagonal = (size.width * size.width + size.height * size.height).sqrt();
-    let (amplitude, period) = if wavy { (spec.wave[1], spec.wave[0].max(1.0)) } else { (0.0, 1.0) };
+    let (amplitude, period) = if wavy {
+        (spec.wave[1], spec.wave[0].max(1.0))
+    } else {
+        (0.0, 1.0)
+    };
     let extent = diagonal + amplitude;
     let path = edge_path(direction, normal, extent, amplitude, period, wavy);
 
@@ -131,10 +157,20 @@ fn sweep(layer: &CALayer, spec: &ResolvedTransition, angle: f64, wavy: bool) {
     unsafe { layer.setMask(Some(&mask)) };
 }
 
-fn reveal_circle(layer: &CALayer, spec: &ResolvedTransition, size: CGSize, center: (f64, f64), outer: bool) {
+fn reveal_circle(
+    layer: &CALayer,
+    spec: &ResolvedTransition,
+    size: CGSize,
+    center: (f64, f64),
+    outer: bool,
+) {
     let radius = max_radius(center, size);
     let small = (radius * 0.001).max(0.5);
-    let (from_radius, to_radius) = if outer { (radius, small) } else { (small, radius) };
+    let (from_radius, to_radius) = if outer {
+        (radius, small)
+    } else {
+        (small, radius)
+    };
     let from = circle_path(size, center, from_radius, outer);
     let to = circle_path(size, center, to_radius, outer);
 
@@ -144,7 +180,13 @@ fn reveal_circle(layer: &CALayer, spec: &ResolvedTransition, size: CGSize, cente
     mask.setPosition(CGPoint::ZERO);
     let fill = fill_color();
     mask.setFillColor(Some(&*fill));
-    mask.setFillRule(unsafe { if outer { kCAFillRuleEvenOdd } else { kCAFillRuleNonZero } });
+    mask.setFillRule(unsafe {
+        if outer {
+            kCAFillRuleEvenOdd
+        } else {
+            kCAFillRuleNonZero
+        }
+    });
     mask.setPath(Some(&**to));
 
     let animation = basic("path", spec, false);
@@ -189,9 +231,16 @@ fn edge_path(
     wavy: bool,
 ) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
-    let samples = if wavy { wave_samples(extent, period) } else { 2 };
+    let samples = if wavy {
+        wave_samples(extent, period)
+    } else {
+        2
+    };
     let point_at = |along: f64, across: f64| {
-        CGPoint::new(along * direction.0 + across * normal.0, along * direction.1 + across * normal.1)
+        CGPoint::new(
+            along * direction.0 + across * normal.0,
+            along * direction.1 + across * normal.1,
+        )
     };
     let edge = |across: f64| {
         if !wavy {
@@ -224,7 +273,12 @@ fn wave_samples(extent: f64, period: f64) -> usize {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn circle_path(size: CGSize, center: (f64, f64), radius: f64, outer: bool) -> CFRetained<CGMutablePath> {
+fn circle_path(
+    size: CGSize,
+    center: (f64, f64),
+    radius: f64,
+    outer: bool,
+) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
     let transform = std::ptr::null();
     unsafe {
@@ -244,7 +298,10 @@ fn circle_path(size: CGSize, center: (f64, f64), radius: f64, outer: bool) -> CF
 }
 
 fn arc_point(center: (f64, f64), radius: f64, angle: f64) -> (f64, f64) {
-    return (center.0 + radius * angle.cos(), center.1 + radius * angle.sin());
+    return (
+        center.0 + radius * angle.cos(),
+        center.1 + radius * angle.sin(),
+    );
 }
 
 fn fill_color() -> CFRetained<CGColor> {
@@ -266,7 +323,12 @@ fn offset(direction: (f64, f64), distance: f64) -> CGPoint {
 }
 
 fn projection_range(size: CGSize, direction: (f64, f64)) -> (f64, f64) {
-    let corners = [(0.0, 0.0), (size.width, 0.0), (size.width, size.height), (0.0, size.height)];
+    let corners = [
+        (0.0, 0.0),
+        (size.width, 0.0),
+        (size.width, size.height),
+        (0.0, size.height),
+    ];
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
     for (x, y) in corners {
@@ -278,7 +340,12 @@ fn projection_range(size: CGSize, direction: (f64, f64)) -> (f64, f64) {
 }
 
 fn max_radius(center: (f64, f64), size: CGSize) -> f64 {
-    let corners = [(0.0, 0.0), (size.width, 0.0), (size.width, size.height), (0.0, size.height)];
+    let corners = [
+        (0.0, 0.0),
+        (size.width, 0.0),
+        (size.width, size.height),
+        (0.0, size.height),
+    ];
     let mut radius: f64 = 0.0;
     for (x, y) in corners {
         let dx = x - center.0;
@@ -330,17 +397,35 @@ mod tests {
         let spec = transition::resolve(&Transition::default(), None);
         assert_eq!(spec.kind, TransitionKind::Fade);
         assert!(approx(spec.duration, 1.0));
-        assert!(spec.bezier.iter().zip(Transition::DEFAULT_BEZIER).all(|(a, b)| approx(*a, b)));
+        assert!(
+            spec.bezier
+                .iter()
+                .zip(Transition::DEFAULT_BEZIER)
+                .all(|(a, b)| approx(*a, b))
+        );
         assert!(approx(spec.angle, 45.0));
         assert_eq!(spec.pos, Pos::center());
         assert!(!spec.invert_y);
-        assert!(spec.wave.iter().zip(Transition::DEFAULT_WAVE).all(|(a, b)| approx(*a, b)));
+        assert!(
+            spec.wave
+                .iter()
+                .zip(Transition::DEFAULT_WAVE)
+                .all(|(a, b)| approx(*a, b))
+        );
     }
 
     #[test]
     fn resolve_prefers_request_then_settings() {
-        let settings = Transition { kind: Some(TransitionKind::Wipe), duration: Some(2.0), ..Transition::default() };
-        let request = Transition { duration: Some(0.5), angle: Some(90.0), ..Transition::default() };
+        let settings = Transition {
+            kind: Some(TransitionKind::Wipe),
+            duration: Some(2.0),
+            ..Transition::default()
+        };
+        let request = Transition {
+            duration: Some(0.5),
+            angle: Some(90.0),
+            ..Transition::default()
+        };
         let spec = transition::resolve(&settings, Some(&request));
         assert_eq!(spec.kind, TransitionKind::Wipe);
         assert!(approx(spec.duration, 0.5));
@@ -382,10 +467,22 @@ mod tests {
     #[test]
     fn point_converts_fractions_pixels_and_aliases() {
         let size = CGSize::new(200.0, 100.0);
-        assert_eq!(transition::point(&Pos::center(), size, false), (100.0, 50.0));
-        assert_eq!(transition::point(&Pos::parse("top-right").unwrap(), size, false), (200.0, 100.0));
-        assert_eq!(transition::point(&Pos::parse("10,20").unwrap(), size, false), (10.0, 20.0));
-        assert_eq!(transition::point(&Pos::parse("0.0,0.0").unwrap(), size, true), (0.0, 100.0));
+        assert_eq!(
+            transition::point(&Pos::center(), size, false),
+            (100.0, 50.0)
+        );
+        assert_eq!(
+            transition::point(&Pos::parse("top-right").unwrap(), size, false),
+            (200.0, 100.0)
+        );
+        assert_eq!(
+            transition::point(&Pos::parse("10,20").unwrap(), size, false),
+            (10.0, 20.0)
+        );
+        assert_eq!(
+            transition::point(&Pos::parse("0.0,0.0").unwrap(), size, true),
+            (0.0, 100.0)
+        );
     }
 
     #[test]
@@ -399,7 +496,10 @@ mod tests {
     #[test]
     fn max_radius_reaches_the_farthest_corner() {
         let size = CGSize::new(100.0, 100.0);
-        assert!(approx(transition::max_radius((50.0, 50.0), size), 50.0 * 2.0_f64.sqrt()));
+        assert!(approx(
+            transition::max_radius((50.0, 50.0), size),
+            50.0 * 2.0_f64.sqrt()
+        ));
     }
 
     #[test]

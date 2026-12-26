@@ -46,7 +46,12 @@ impl Rect {
         if right <= x || bottom <= y {
             return None;
         }
-        return Some(Self { x, y, w: right - x, h: bottom - y });
+        return Some(Self {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        });
     }
 }
 
@@ -161,13 +166,28 @@ pub fn evaluate(snapshot: &Snapshot, config: &Config) -> Verdict {
     let mut action = Action::KeepRunning;
     let mut cause = None;
     if snapshot.display_asleep {
-        consider(&mut action, &mut cause, config.display_asleep, Cause::DisplayAsleep);
+        consider(
+            &mut action,
+            &mut cause,
+            config.display_asleep,
+            Cause::DisplayAsleep,
+        );
     }
     if snapshot.screen_locked {
-        consider(&mut action, &mut cause, config.screen_locked, Cause::ScreenLocked);
+        consider(
+            &mut action,
+            &mut cause,
+            config.screen_locked,
+            Cause::ScreenLocked,
+        );
     }
     if snapshot.screensaver {
-        consider(&mut action, &mut cause, config.screensaver, Cause::Screensaver);
+        consider(
+            &mut action,
+            &mut cause,
+            config.screensaver,
+            Cause::Screensaver,
+        );
     }
     if snapshot.occluded {
         consider(&mut action, &mut cause, config.occlusion, Cause::Occluded);
@@ -179,7 +199,12 @@ pub fn evaluate(snapshot: &Snapshot, config: &Config) -> Verdict {
         consider(&mut action, &mut cause, config.low_power, Cause::LowPower);
     }
     if snapshot.fullscreen {
-        consider(&mut action, &mut cause, config.fullscreen, Cause::Fullscreen);
+        consider(
+            &mut action,
+            &mut cause,
+            config.fullscreen,
+            Cause::Fullscreen,
+        );
     }
     if snapshot.coverage >= config.coverage_threshold {
         consider(&mut action, &mut cause, config.coverage, Cause::Coverage);
@@ -191,7 +216,12 @@ pub fn evaluate(snapshot: &Snapshot, config: &Config) -> Verdict {
     }
     for rule in &config.app_rules {
         if app_running(rule, snapshot) {
-            consider(&mut action, &mut cause, Action::Pause, Cause::App(rule.bundle_id.clone()));
+            consider(
+                &mut action,
+                &mut cause,
+                Action::Pause,
+                Cause::App(rule.bundle_id.clone()),
+            );
         }
     }
     return Verdict { action, cause };
@@ -214,7 +244,10 @@ fn focus_exempt(snapshot: &Snapshot, config: &Config) -> bool {
 fn app_running(rule: &AppRule, snapshot: &Snapshot) -> bool {
     return match rule.scope {
         RuleScope::Frontmost => snapshot.frontmost.as_deref() == Some(rule.bundle_id.as_str()),
-        RuleScope::Running => snapshot.running_apps.iter().any(|bundle| bundle == &rule.bundle_id),
+        RuleScope::Running => snapshot
+            .running_apps
+            .iter()
+            .any(|bundle| bundle == &rule.bundle_id),
     };
 }
 
@@ -235,7 +268,12 @@ mod tests {
     use super::*;
 
     fn make(fullscreen: bool, coverage: f64) -> Snapshot {
-        return Snapshot { frame: Rect::new(0.0, 0.0, 1920.0, 1080.0), fullscreen, coverage, ..Snapshot::default() };
+        return Snapshot {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            fullscreen,
+            coverage,
+            ..Snapshot::default()
+        };
     }
 
     fn base() -> Config {
@@ -264,7 +302,10 @@ mod tests {
 
     #[test]
     fn display_asleep_stops() {
-        let snapshot = Snapshot { display_asleep: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            display_asleep: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Stop);
         assert_eq!(verdict.cause, Some(Cause::DisplayAsleep));
@@ -272,7 +313,10 @@ mod tests {
 
     #[test]
     fn screen_locked_stops() {
-        let snapshot = Snapshot { screen_locked: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            screen_locked: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Stop);
         assert_eq!(verdict.cause, Some(Cause::ScreenLocked));
@@ -280,7 +324,10 @@ mod tests {
 
     #[test]
     fn screensaver_stops() {
-        let snapshot = Snapshot { screensaver: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            screensaver: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Stop);
         assert_eq!(verdict.cause, Some(Cause::Screensaver));
@@ -288,7 +335,10 @@ mod tests {
 
     #[test]
     fn occluded_pauses() {
-        let snapshot = Snapshot { occluded: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            occluded: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::Occluded));
@@ -296,7 +346,10 @@ mod tests {
 
     #[test]
     fn thermal_pauses_when_hot() {
-        let snapshot = Snapshot { thermal_hot: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            thermal_hot: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::Thermal));
@@ -304,14 +357,23 @@ mod tests {
 
     #[test]
     fn thermal_ignored_when_disabled() {
-        let config = Config::from_settings(&Settings { pause_when_hot: false, ..Settings::default() });
-        let snapshot = Snapshot { thermal_hot: true, ..make(false, 0.0) };
+        let config = Config::from_settings(&Settings {
+            pause_when_hot: false,
+            ..Settings::default()
+        });
+        let snapshot = Snapshot {
+            thermal_hot: true,
+            ..make(false, 0.0)
+        };
         assert_eq!(one(&snapshot, &config).action, Action::KeepRunning);
     }
 
     #[test]
     fn low_power_pauses() {
-        let snapshot = Snapshot { low_power: true, ..make(false, 0.0) };
+        let snapshot = Snapshot {
+            low_power: true,
+            ..make(false, 0.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::LowPower));
@@ -351,7 +413,10 @@ mod tests {
     fn focus_pauses_for_other_apps() {
         let mut config = base();
         config.focus = Some(Action::Pause);
-        let focused = Snapshot { frontmost: Some("com.example.app".into()), ..make(false, 0.0) };
+        let focused = Snapshot {
+            frontmost: Some("com.example.app".into()),
+            ..make(false, 0.0)
+        };
         let verdict = one(&focused, &config);
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::Focus));
@@ -362,29 +427,50 @@ mod tests {
         let mut config = base();
         config.focus = Some(Action::Pause);
         for frontmost in [SELF_BUNDLE_ID.to_string(), "com.apple.finder".to_string()] {
-            let snapshot = Snapshot { frontmost: Some(frontmost), ..make(false, 0.0) };
+            let snapshot = Snapshot {
+                frontmost: Some(frontmost),
+                ..make(false, 0.0)
+            };
             assert_eq!(one(&snapshot, &config).action, Action::KeepRunning);
         }
     }
 
     #[test]
     fn app_rules_match_running_and_frontmost() {
-        let running =
-            Snapshot { frontmost: Some("com.other".into()), running_apps: vec!["com.game".into()], ..make(false, 0.0) };
+        let running = Snapshot {
+            frontmost: Some("com.other".into()),
+            running_apps: vec!["com.game".into()],
+            ..make(false, 0.0)
+        };
         let mut config = base();
-        config.app_rules = vec![AppRule { bundle_id: "com.game".into(), scope: RuleScope::Running }];
+        config.app_rules = vec![AppRule {
+            bundle_id: "com.game".into(),
+            scope: RuleScope::Running,
+        }];
         let verdict = one(&running, &config);
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::App("com.game".into())));
 
-        let frontmost =
-            Snapshot { frontmost: Some("com.game".into()), running_apps: vec!["com.game".into()], ..make(false, 0.0) };
+        let frontmost = Snapshot {
+            frontmost: Some("com.game".into()),
+            running_apps: vec!["com.game".into()],
+            ..make(false, 0.0)
+        };
         let mut config = base();
-        config.app_rules = vec![AppRule { bundle_id: "com.game".into(), scope: RuleScope::Frontmost }];
-        assert_eq!(one(&frontmost, &config).cause, Some(Cause::App("com.game".into())));
+        config.app_rules = vec![AppRule {
+            bundle_id: "com.game".into(),
+            scope: RuleScope::Frontmost,
+        }];
+        assert_eq!(
+            one(&frontmost, &config).cause,
+            Some(Cause::App("com.game".into()))
+        );
 
-        let background =
-            Snapshot { frontmost: Some("com.other".into()), running_apps: vec!["com.game".into()], ..make(false, 0.0) };
+        let background = Snapshot {
+            frontmost: Some("com.other".into()),
+            running_apps: vec!["com.game".into()],
+            ..make(false, 0.0)
+        };
         assert_eq!(one(&background, &config).action, Action::KeepRunning);
     }
 
@@ -397,22 +483,37 @@ mod tests {
 
     #[test]
     fn most_restrictive_wins() {
-        let snapshot = Snapshot { low_power: true, thermal_hot: true, ..make(true, 1.0) };
+        let snapshot = Snapshot {
+            low_power: true,
+            thermal_hot: true,
+            ..make(true, 1.0)
+        };
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::Thermal));
 
-        let stopped = Snapshot { screen_locked: true, ..snapshot };
+        let stopped = Snapshot {
+            screen_locked: true,
+            ..snapshot
+        };
         assert_eq!(one(&stopped, &base()).action, Action::Stop);
     }
 
     #[test]
     fn settings_toggles_drive_geometry_rules() {
-        let settings = Settings { pause_when_fullscreen: false, pause_when_maximized: false, ..Settings::default() };
+        let settings = Settings {
+            pause_when_fullscreen: false,
+            pause_when_maximized: false,
+            ..Settings::default()
+        };
         let config = Config::from_settings(&settings);
         assert_eq!(config.fullscreen, Action::KeepRunning);
         assert_eq!(config.coverage, Action::KeepRunning);
-        let settings = Settings { pause_when_fullscreen: true, pause_when_maximized: true, ..Settings::default() };
+        let settings = Settings {
+            pause_when_fullscreen: true,
+            pause_when_maximized: true,
+            ..Settings::default()
+        };
         let config = Config::from_settings(&settings);
         assert_eq!(config.fullscreen, Action::Pause);
         assert_eq!(config.coverage, Action::Pause);
@@ -420,9 +521,15 @@ mod tests {
 
     #[test]
     fn focus_setting_maps_to_optional_rule() {
-        let off = Config::from_settings(&Settings { pause_when_focused: false, ..Settings::default() });
+        let off = Config::from_settings(&Settings {
+            pause_when_focused: false,
+            ..Settings::default()
+        });
         assert_eq!(off.focus, None);
-        let on = Config::from_settings(&Settings { pause_when_focused: true, ..Settings::default() });
+        let on = Config::from_settings(&Settings {
+            pause_when_focused: true,
+            ..Settings::default()
+        });
         assert_eq!(on.focus, Some(Action::Pause));
     }
 
@@ -435,22 +542,57 @@ mod tests {
                 ..Settings::default()
             };
         };
-        let paused = Verdict { action: Action::Pause, cause: Some(Cause::Coverage) };
-        let thermal = Verdict { action: Action::Pause, cause: Some(Cause::Thermal) };
-        let streaming = Verdict { action: Action::KeepRunning, cause: None };
-        assert!(geometry_poll_needed(true, &streaming, &settings(true, false)));
-        assert!(geometry_poll_needed(true, &streaming, &settings(false, true)));
+        let paused = Verdict {
+            action: Action::Pause,
+            cause: Some(Cause::Coverage),
+        };
+        let thermal = Verdict {
+            action: Action::Pause,
+            cause: Some(Cause::Thermal),
+        };
+        let streaming = Verdict {
+            action: Action::KeepRunning,
+            cause: None,
+        };
+        assert!(geometry_poll_needed(
+            true,
+            &streaming,
+            &settings(true, false)
+        ));
+        assert!(geometry_poll_needed(
+            true,
+            &streaming,
+            &settings(false, true)
+        ));
         assert!(geometry_poll_needed(false, &paused, &settings(false, true)));
-        assert!(!geometry_poll_needed(false, &thermal, &settings(true, true)));
-        assert!(!geometry_poll_needed(false, &streaming, &settings(true, true)));
-        assert!(!geometry_poll_needed(true, &paused, &settings(false, false)));
+        assert!(!geometry_poll_needed(
+            false,
+            &thermal,
+            &settings(true, true)
+        ));
+        assert!(!geometry_poll_needed(
+            false,
+            &streaming,
+            &settings(true, true)
+        ));
+        assert!(!geometry_poll_needed(
+            true,
+            &paused,
+            &settings(false, false)
+        ));
     }
 
     #[test]
     fn rotation_requires_enabled_running_playback_and_two_items() {
         let running = Verdict::default();
-        let paused = Verdict { action: Action::Pause, cause: Some(Cause::LowPower) };
-        let stopped = Verdict { action: Action::Stop, cause: Some(Cause::ScreenLocked) };
+        let paused = Verdict {
+            action: Action::Pause,
+            cause: Some(Cause::LowPower),
+        };
+        let stopped = Verdict {
+            action: Action::Stop,
+            cause: Some(Cause::ScreenLocked),
+        };
         assert!(should_rotate(true, false, &running, 2));
         assert!(should_rotate(true, false, &running, 10));
         assert!(!should_rotate(false, false, &running, 2));

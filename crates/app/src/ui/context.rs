@@ -4,8 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSDraggingInfo, NSMenu, NSMenuItem, NSPasteboardItem,
-    NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardWriting,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSDraggingInfo, NSMenu, NSMenuItem,
+    NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardWriting,
 };
 use objc2_foundation::{NSCopying, NSObject, NSObjectProtocol, NSString, NSURL};
 use proto::{ApplyTarget, Request};
@@ -73,7 +73,12 @@ pub fn apply(scope: Scope) {
     selected(move |ui, id| {
         let target = match scope {
             Scope::All => Some(ApplyTarget::Default),
-            Scope::Space(space) => ui.library.spaces.get(space).cloned().map(|space| ApplyTarget::Space { space }),
+            Scope::Space(space) => ui
+                .library
+                .spaces
+                .get(space)
+                .cloned()
+                .map(|space| ApplyTarget::Space { space }),
         };
         if let Some(target) = target {
             let id = id.to_string();
@@ -94,9 +99,20 @@ pub fn reset() {
     selected(|_, id| submit(move |app| Some(app.reset_item(id))));
 }
 
-fn entry(mtm: MainThreadMarker, title: &str, action: Sel, tag: isize, target: &AnyObject) -> Retained<NSMenuItem> {
+fn entry(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    tag: isize,
+    target: &AnyObject,
+) -> Retained<NSMenuItem> {
     let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns(title), Some(action), &ns(""))
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &ns(title),
+            Some(action),
+            &ns(""),
+        )
     };
     item.setTag(tag);
     unsafe { item.setTarget(Some(target)) };
@@ -119,13 +135,25 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let destinations = NSMenu::new(mtm);
-        destinations.addItem(&entry(mtm, &tr("All Desktops"), sel!(applyTo:), TAG_ALL, target));
+        destinations.addItem(&entry(
+            mtm,
+            &tr("All Desktops"),
+            sel!(applyTo:),
+            TAG_ALL,
+            target,
+        ));
         if ui.library.desktops > 0 {
             destinations.addItem(&NSMenuItem::separatorItem(mtm));
         }
         for space in 0..ui.library.desktops {
             let tag = isize::try_from(space).unwrap_or(TAG_ALL);
-            destinations.addItem(&entry(mtm, &desktop_name(space), sel!(applyTo:), tag, target));
+            destinations.addItem(&entry(
+                mtm,
+                &desktop_name(space),
+                sel!(applyTo:),
+                tag,
+                target,
+            ));
         }
         let wallpaper = submenu(mtm, &tr("Set as Wallpaper"), &destinations);
         wallpaper.setEnabled(item.playable);
@@ -144,12 +172,24 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         fill_folders(mtm, &folders, ui, item, target);
         menu.addItem(&submenu(mtm, &tr("Move to"), &folders));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&entry(mtm, &tr("Remove from Library…"), sel!(delete:), 0, target));
+        menu.addItem(&entry(
+            mtm,
+            &tr("Remove from Library…"),
+            sel!(delete:),
+            0,
+            target,
+        ));
         return Some(menu);
     });
 }
 
-pub fn fill_folders(mtm: MainThreadMarker, menu: &NSMenu, ui: &Ui, item: &Item, target: &AnyObject) {
+pub fn fill_folders(
+    mtm: MainThreadMarker,
+    menu: &NSMenu,
+    ui: &Ui,
+    item: &Item,
+    target: &AnyObject,
+) {
     let unfiled = entry(mtm, &tr("Unfiled"), sel!(moveTo:), TAG_ALL, target);
     unfiled.setState(isize::from(item.folder.is_none()));
     menu.addItem(&unfiled);
@@ -157,7 +197,13 @@ pub fn fill_folders(mtm: MainThreadMarker, menu: &NSMenu, ui: &Ui, item: &Item, 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
     for (position, name) in ui.library.folders.iter().enumerate() {
-        let folder = entry(mtm, name, sel!(moveTo:), isize::try_from(position).unwrap_or(TAG_ALL), target);
+        let folder = entry(
+            mtm,
+            name,
+            sel!(moveTo:),
+            isize::try_from(position).unwrap_or(TAG_ALL),
+            target,
+        );
         folder.setState(isize::from(item.folder == Some(position)));
         folder.setEnabled(!ui.library.sealed(position));
         menu.addItem(&folder);
@@ -174,14 +220,21 @@ pub fn confirm_delete(mtm: MainThreadMarker) {
     };
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&ns(&trf("Remove “%@” from the library?", &[Arg::Text(title)])));
-    alert.setInformativeText(&ns(&tr("LiveWall deletes its copy. Your original file isn’t affected.")));
+    alert.setMessageText(&ns(&trf(
+        "Remove “%@” from the library?",
+        &[Arg::Text(title)],
+    )));
+    alert.setInformativeText(&ns(&tr(
+        "LiveWall deletes its copy. Your original file isn’t affected.",
+    )));
     let remove = alert.addButtonWithTitle(&ns(&tr("Remove")));
     remove.setHasDestructiveAction(true);
     alert.addButtonWithTitle(&ns(&tr("Cancel")));
     dialogs::sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
-            let request = Request::LibraryRemove { ids: vec![id.to_string()] };
+            let request = Request::LibraryRemove {
+                ids: vec![id.to_string()],
+            };
             submit(move |app| Some(app.dispatch(&request)));
         }
     });
@@ -196,7 +249,10 @@ pub fn move_items(ui: &Ui, ids: &[ItemId], folder: Option<usize>) {
         },
         None => None,
     };
-    let request = Request::LibraryMove { ids: ids.iter().map(ToString::to_string).collect(), folder };
+    let request = Request::LibraryMove {
+        ids: ids.iter().map(ToString::to_string).collect(),
+        folder,
+    };
     submit(move |app| Some(app.dispatch(&request)));
 }
 
@@ -204,7 +260,9 @@ pub fn import(ui: &Ui, paths: Vec<String>, folder: Option<usize>) {
     if paths.is_empty() || folder.is_some_and(|index| ui.library.sealed(index)) {
         return;
     }
-    let folder = folder.and_then(|index| ui.library.folder_ids.get(index)).map(ToString::to_string);
+    let folder = folder
+        .and_then(|index| ui.library.folder_ids.get(index))
+        .map(ToString::to_string);
     let request = Request::LibraryAdd { paths, folder };
     dispatch2::DispatchQueue::main().exec_async(move || {
         app::with(|app| app.submit(request));
@@ -261,7 +319,12 @@ pub fn media_in(path: &Path) -> Vec<String> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|file| file.extension().and_then(|value| value.to_str()).and_then(crate::import::kind_for).is_some())
+        .filter(|file| {
+            file.extension()
+                .and_then(|value| value.to_str())
+                .and_then(crate::import::kind_for)
+                .is_some()
+        })
         .map(|file| file.to_string_lossy().into_owned())
         .collect();
     files.sort();

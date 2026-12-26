@@ -30,7 +30,11 @@ impl LayerSet {
     }
 
     pub fn detach(&mut self, key: &SurfaceKey) {
-        let Some(index) = self.entries.iter().position(|(existing, _)| existing == key) else {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == key)
+        else {
             return;
         };
         let (_, layer) = self.entries.remove(index);
@@ -62,7 +66,11 @@ impl LayerSet {
     }
 
     pub fn layer(&self, key: &SurfaceKey) -> Option<Retained<CALayer>> {
-        return self.entries.iter().find(|(existing, _)| existing == key).map(|(_, layer)| layer.clone());
+        return self
+            .entries
+            .iter()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, layer)| layer.clone());
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &CALayer> {

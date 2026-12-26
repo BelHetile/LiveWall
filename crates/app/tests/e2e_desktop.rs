@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use livewall::proto::{ApplyTarget, Request, ResponseBody};
 
-use support::{Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures};
+use support::{
+    Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures,
+};
 
 fn main() -> ExitCode {
     if std::env::var("LW_E2E").as_deref() != Ok("1") {
@@ -36,7 +38,11 @@ fn main() -> ExitCode {
 
 fn fixture() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures");
-    for name in ["clip-h264-720p60.mp4", "clip-hevc-1080p30.mp4", "portrait.mp4"] {
+    for name in [
+        "clip-h264-720p60.mp4",
+        "clip-hevc-1080p30.mp4",
+        "portrait.mp4",
+    ] {
         let candidate = root.join(name);
         if candidate.exists() {
             return Some(candidate);
@@ -53,12 +59,19 @@ fn clean_takeover_and_restore(fixture: &Path) {
     let response = sandbox.add_and_apply(fixture);
     assert!(response, "library add/apply failed");
     let still = sandbox.await_owned();
-    assert!(still.contains("Stills"), "desktop still was not applied: {still}");
+    assert!(
+        still.contains("Stills"),
+        "desktop still was not applied: {still}"
+    );
 
     sandbox.quit();
     sandbox.await_idle();
     await_pictures(&original, RESTORE_TIMEOUT);
-    assert_eq!(current_pictures(), original, "desktop picture was not restored exactly");
+    assert_eq!(
+        current_pictures(),
+        original,
+        "desktop picture was not restored exactly"
+    );
 }
 
 fn crash_recovery(fixture: &Path) {
@@ -68,18 +81,28 @@ fn crash_recovery(fixture: &Path) {
     sandbox.launch();
     assert!(sandbox.add_and_apply(fixture), "library add/apply failed");
     let still = sandbox.await_owned();
-    assert!(still.contains("Stills"), "desktop still was not applied: {still}");
+    assert!(
+        still.contains("Stills"),
+        "desktop still was not applied: {still}"
+    );
     assert!(sandbox.swap_state_exists(), "swap state was not persisted");
 
     sandbox.kill9();
 
     sandbox.launch();
     let retaken = sandbox.await_owned();
-    assert!(retaken.contains("Stills"), "desktop still was not retaken after crash: {retaken}");
+    assert!(
+        retaken.contains("Stills"),
+        "desktop still was not retaken after crash: {retaken}"
+    );
     sandbox.quit();
     sandbox.await_idle();
     await_pictures(&original, RESTORE_TIMEOUT);
-    assert_eq!(current_pictures(), original, "desktop picture was not restored after crash");
+    assert_eq!(
+        current_pictures(),
+        original,
+        "desktop picture was not restored after crash"
+    );
     assert!(!sandbox.swap_state_exists(), "swap state was not cleared");
 }
 
@@ -89,18 +112,31 @@ impl Sandbox {
     }
 
     fn add_and_apply(&self, fixture: &Path) -> bool {
-        let added =
-            self.request(Request::LibraryAdd { paths: vec![fixture.to_string_lossy().into_owned()], folder: None });
-        let ResponseBody::Ok { data } = added.body else { return false };
+        let added = self.request(Request::LibraryAdd {
+            paths: vec![fixture.to_string_lossy().into_owned()],
+            folder: None,
+        });
+        let ResponseBody::Ok { data } = added.body else {
+            return false;
+        };
         if data["added"].as_u64().unwrap_or(0) != 1 {
             return false;
         }
         let list = self.request(Request::LibraryList);
-        let ResponseBody::Ok { data } = list.body else { return false };
-        let Some(items) = data["items"].as_array() else { return false };
-        let Some(id) = items.first().and_then(|item| item["id"].as_str()) else { return false };
-        let applied =
-            self.request(Request::Apply { item: Some(id.to_string()), target: ApplyTarget::Default, transition: None });
+        let ResponseBody::Ok { data } = list.body else {
+            return false;
+        };
+        let Some(items) = data["items"].as_array() else {
+            return false;
+        };
+        let Some(id) = items.first().and_then(|item| item["id"].as_str()) else {
+            return false;
+        };
+        let applied = self.request(Request::Apply {
+            item: Some(id.to_string()),
+            target: ApplyTarget::Default,
+            transition: None,
+        });
         return matches!(applied.body, ResponseBody::Ok { .. });
     }
 
@@ -110,7 +146,10 @@ impl Sandbox {
             if let Some(current) = self.owned_current() {
                 return current;
             }
-            assert!(Instant::now() < deadline, "desktop takeover did not complete");
+            assert!(
+                Instant::now() < deadline,
+                "desktop takeover did not complete"
+            );
             std::thread::sleep(POLL);
         }
     }
@@ -127,12 +166,16 @@ impl Sandbox {
 
     fn owned_current(&self) -> Option<String> {
         let response = self.request_opt(Request::Desktop)?;
-        let ResponseBody::Ok { data } = response.body else { return None };
+        let ResponseBody::Ok { data } = response.body else {
+            return None;
+        };
         let surfaces = data["surfaces"].as_array()?;
         if surfaces.is_empty() {
             return None;
         }
-        let all_owned = surfaces.iter().all(|surface| surface["state"].as_str() == Some("owned"));
+        let all_owned = surfaces
+            .iter()
+            .all(|surface| surface["state"].as_str() == Some("owned"));
         if !all_owned {
             return None;
         }
@@ -142,7 +185,9 @@ impl Sandbox {
                 return None;
             }
         }
-        let current = surfaces.iter().find_map(|surface| surface["current"].as_str().map(ToString::to_string))?;
+        let current = surfaces
+            .iter()
+            .find_map(|surface| surface["current"].as_str().map(ToString::to_string))?;
         return Some(current);
     }
 }

@@ -83,18 +83,30 @@ pub struct Download {
 impl Download {
     fn from_report(report: &crate::download::JobReport) -> Self {
         let stage = match report.state {
-            crate::download::Phase::Downloading if report.progress > 0.0 || report.speed.is_some() => {
+            crate::download::Phase::Downloading
+                if report.progress > 0.0 || report.speed.is_some() =>
+            {
                 Stage::Downloading
             }
             crate::download::Phase::Merging => Stage::Merging,
             crate::download::Phase::Importing => Stage::Importing,
             _ => Stage::Preparing,
         };
-        return Self { stage, percent: report.progress, speed: report.speed, eta: report.eta };
+        return Self {
+            stage,
+            percent: report.progress,
+            speed: report.speed,
+            eta: report.eta,
+        };
     }
 
     fn preparing() -> Self {
-        return Self { stage: Stage::Preparing, percent: 0.0, speed: None, eta: None };
+        return Self {
+            stage: Stage::Preparing,
+            percent: 0.0,
+            speed: None,
+            eta: None,
+        };
     }
 }
 
@@ -132,18 +144,30 @@ pub struct Status {
 
 impl Library {
     pub fn markers(&self, item: usize) -> Vec<Target> {
-        return self.assignments.iter().filter(|(_, index)| *index == item).map(|(target, _)| *target).collect();
+        return self
+            .assignments
+            .iter()
+            .filter(|(_, index)| *index == item)
+            .map(|(target, _)| *target)
+            .collect();
     }
 
     fn find(&self, target: Target) -> Option<usize> {
-        return self.assignments.iter().find(|(candidate, _)| *candidate == target).map(|(_, index)| *index);
+        return self
+            .assignments
+            .iter()
+            .find(|(candidate, _)| *candidate == target)
+            .map(|(_, index)| *index);
     }
 
     pub fn showing(&self, scope: Scope) -> Vec<Target> {
         return match scope {
-            Scope::All => {
-                self.assignments.iter().map(|(target, _)| *target).filter(|target| *target != Target::Lock).collect()
-            }
+            Scope::All => self
+                .assignments
+                .iter()
+                .map(|(target, _)| *target)
+                .filter(|target| *target != Target::Lock)
+                .collect(),
             Scope::Space(space) => [Target::Desktop(space), Target::All]
                 .into_iter()
                 .find(|target| self.find(*target).is_some())
@@ -153,7 +177,9 @@ impl Library {
     }
 
     pub fn effective(&self, space: usize) -> Option<usize> {
-        return self.find(Target::Desktop(space)).or_else(|| self.find(Target::All));
+        return self
+            .find(Target::Desktop(space))
+            .or_else(|| self.find(Target::All));
     }
 
     pub fn desktops(&self, scope: Scope) -> Vec<(usize, Option<usize>)> {
@@ -161,7 +187,10 @@ impl Library {
             Scope::All => (0..self.desktops).collect(),
             Scope::Space(space) => vec![space],
         };
-        return spaces.into_iter().map(|space| (space, self.effective(space))).collect();
+        return spaces
+            .into_iter()
+            .map(|space| (space, self.effective(space)))
+            .collect();
     }
 
     pub fn lock(&self) -> Option<usize> {
@@ -186,7 +215,11 @@ pub struct Thumbs {
 
 impl Thumbs {
     fn image(&mut self, app: &App, item: &model::Item) -> Option<Retained<NSImage>> {
-        let file = thumb::file(&app.paths().dir_for(DirKind::Thumbs, app.library().visibility(item)), item.id);
+        let file = thumb::file(
+            &app.paths()
+                .dir_for(DirKind::Thumbs, app.library().visibility(item)),
+            item.id,
+        );
         let Ok(stamp) = fs::metadata(&file).and_then(|meta| meta.modified()) else {
             if self.requested.insert(item.id) {
                 app.ensure_thumbnail(item);
@@ -205,7 +238,11 @@ impl Thumbs {
 
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
         let key = still::cache_key(&item.path, still::mtime_secs(&item.path), f64::from(time));
-        let file = still::cache_file(&app.paths().dir_for(DirKind::Stills, app.library().visibility(item)), &key);
+        let file = still::cache_file(
+            &app.paths()
+                .dir_for(DirKind::Stills, app.library().visibility(item)),
+            &key,
+        );
         if let Some(image) = self.stills.get(&file) {
             return Some(image.clone());
         }
@@ -252,13 +289,18 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 || item.speed.to_bits() != defaults.speed.to_bits()
                 || !item.muted
                 || item.mode != FillMode::Fill
-                || item.modes.values().any(|stored| *stored != Geometry::default());
+                || item
+                    .modes
+                    .values()
+                    .any(|stored| *stored != Geometry::default());
             return Item {
                 id: item.id,
                 title: item.title.clone(),
                 path: PathBuf::from(&item.path),
                 kind: item.kind,
-                folder: item.folder.and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
+                folder: item
+                    .folder
+                    .and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
                 image: thumbs.image(app, item),
                 added: item.added_at,
                 settings: Settings {
@@ -274,14 +316,20 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 changed,
                 playable: item.playable,
                 optimizable: item.needs_optimize,
-                progress: item.needs_optimize.then(|| app.optimize_progress(item.id)).flatten(),
+                progress: item
+                    .needs_optimize
+                    .then(|| app.optimize_progress(item.id))
+                    .flatten(),
                 width: item.width,
                 height: item.height,
                 fps: item.fps,
                 codec: item.codec.clone(),
                 duration: item.duration,
                 bytes: fs::metadata(&item.path).map_or(0, |meta| meta.len()),
-                hotkey: item.hotkey.as_ref().map(|bound| (crate::hotkey::display(&bound.combo), bound.scope)),
+                hotkey: item
+                    .hotkey
+                    .as_ref()
+                    .map(|bound| (crate::hotkey::display(&bound.combo), bound.scope)),
                 hotkey_problem: app.item_hotkey_failure(item.id).map(ToString::to_string),
             };
         })
@@ -291,7 +339,11 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
     let placement = &model.placement;
     let position = |id: Option<ItemId>, space: Option<&str>| {
         let id = id?;
-        let shown = if unlocked || !model.is_private_id(id) { id } else { model.replacement(space)? };
+        let shown = if unlocked || !model.is_private_id(id) {
+            id
+        } else {
+            model.replacement(space)?
+        };
         return items.iter().position(|item| item.id == shown);
     };
     let mut assignments: Vec<(Target, usize)> = Vec::new();
@@ -299,7 +351,10 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         assignments.push((Target::All, index));
     }
     for (space, uuid) in spaces.iter().enumerate() {
-        let assigned = placement.spaces.get(uuid).and_then(|assignment| assignment.item);
+        let assigned = placement
+            .spaces
+            .get(uuid)
+            .and_then(|assignment| assignment.item);
         if let Some(index) = position(assigned, Some(uuid.as_str())) {
             assignments.push((Target::Desktop(space), index));
         }
@@ -307,16 +362,27 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
     let lock_follows = defaults.lock_follows_wallpaper;
     let following = || {
         let item = app.showing_item()?;
-        let time = model.items.iter().find(|entry| entry.id == item)?.still_time;
+        let time = model
+            .items
+            .iter()
+            .find(|entry| entry.id == item)?
+            .still_time;
         return Some(model::LockAssignment { item, time });
     };
-    let pinned = if lock_follows { following() } else { placement.lock };
+    let pinned = if lock_follows {
+        following()
+    } else {
+        placement.lock
+    };
     let lock = pinned.and_then(|lock| {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
         let image = thumbs.still(app, entry, lock.time);
-        return Some(Lock { time: f64::from(lock.time), image });
+        return Some(Lock {
+            time: f64::from(lock.time),
+            image,
+        });
     });
     let downloads = app
         .download_progress()
@@ -326,7 +392,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         .collect();
     let status = app.wallpaper_status().map(|status| Status {
         state: status.state,
-        reason: status.reason.map(|reason| (reason.brief(), reason.localized())),
+        reason: status
+            .reason
+            .map(|reason| (reason.brief(), reason.localized())),
         sound: status.sound,
     });
 
@@ -335,14 +403,25 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         lock_follows,
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         counts: (0..folder_ids.len())
-            .map(|folder| items.iter().filter(|item| item.folder == Some(folder)).count())
+            .map(|folder| {
+                items
+                    .iter()
+                    .filter(|item| item.folder == Some(folder))
+                    .count()
+            })
             .collect(),
         icons: folders.iter().map(|folder| folder.icon.clone()).collect(),
         colors: folders.iter().map(|folder| folder.color.clone()).collect(),
         folder_ids,
         items,
         icons_dir: app.paths().icons_dir(),
-        locks: folders.iter().map(|folder| FolderLock { locked: folder.locked, hidden: folder.hidden }).collect(),
+        locks: folders
+            .iter()
+            .map(|folder| FolderLock {
+                locked: folder.locked,
+                hidden: folder.hidden,
+            })
+            .collect(),
         unlocked,
         has_locked: model.folders.iter().any(|folder| folder.locked),
         desktops: spaces.len(),

@@ -35,7 +35,9 @@ pub struct ErrorBody {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum FillMode {
@@ -56,7 +58,11 @@ pub struct Geometry {
 
 impl Default for Geometry {
     fn default() -> Self {
-        return Self { x: 0.0, y: 0.0, zoom: 1.0 };
+        return Self {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+        };
     }
 }
 
@@ -77,11 +83,17 @@ pub struct KeyCombo {
 
 impl KeyCombo {
     pub fn new(key: impl Into<String>, modifiers: Vec<Modifier>) -> Self {
-        return Self { key: key.into(), modifiers };
+        return Self {
+            key: key.into(),
+            modifiers,
+        };
     }
 
     fn default_combo(key: impl Into<String>) -> Self {
-        return Self::new(key, vec![Modifier::Control, Modifier::Option, Modifier::Command]);
+        return Self::new(
+            key,
+            vec![Modifier::Control, Modifier::Option, Modifier::Command],
+        );
     }
 }
 
@@ -140,7 +152,10 @@ impl Hotkeys {
     }
 
     fn with_default_lock() -> Self {
-        return Self { lock: Self::default().lock, ..Self::unbound() };
+        return Self {
+            lock: Self::default().lock,
+            ..Self::unbound()
+        };
     }
 
     pub fn get(&self, action: HotkeyAction) -> Option<&KeyCombo> {
@@ -174,12 +189,21 @@ impl Default for Hotkeys {
     fn default() -> Self {
         let mut hotkeys = Self::unbound();
         hotkeys.set(HotkeyAction::Next, Some(KeyCombo::default_combo("right")));
-        hotkeys.set(HotkeyAction::Previous, Some(KeyCombo::default_combo("left")));
-        hotkeys.set(HotkeyAction::TogglePause, Some(KeyCombo::default_combo("space")));
+        hotkeys.set(
+            HotkeyAction::Previous,
+            Some(KeyCombo::default_combo("left")),
+        );
+        hotkeys.set(
+            HotkeyAction::TogglePause,
+            Some(KeyCombo::default_combo("space")),
+        );
         hotkeys.set(HotkeyAction::ToggleMute, Some(KeyCombo::default_combo("m")));
         hotkeys.set(HotkeyAction::Random, Some(KeyCombo::default_combo("r")));
         hotkeys.set(HotkeyAction::VolumeUp, Some(KeyCombo::default_combo("up")));
-        hotkeys.set(HotkeyAction::VolumeDown, Some(KeyCombo::default_combo("down")));
+        hotkeys.set(
+            HotkeyAction::VolumeDown,
+            Some(KeyCombo::default_combo("down")),
+        );
         hotkeys.set(HotkeyAction::Lock, Some(KeyCombo::default_combo("x")));
         return hotkeys;
     }
@@ -286,7 +310,9 @@ impl Axis {
         if let Ok(value) = text.parse::<i64>() {
             return Ok(Self::Pixels(value));
         }
-        return finite(text).map(Self::Fraction).ok_or_else(|| format!("invalid coordinate '{text}'"));
+        return finite(text)
+            .map(Self::Fraction)
+            .ok_or_else(|| format!("invalid coordinate '{text}'"));
     }
 }
 
@@ -308,16 +334,27 @@ pub struct Pos {
 
 impl Pos {
     pub fn center() -> Self {
-        return Self { x: Axis::Fraction(0.5), y: Axis::Fraction(0.5) };
+        return Self {
+            x: Axis::Fraction(0.5),
+            y: Axis::Fraction(0.5),
+        };
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let key = text.trim().to_ascii_lowercase();
         if let Some((x, y)) = alias(&key) {
-            return Ok(Self { x: Axis::Fraction(x), y: Axis::Fraction(y) });
+            return Ok(Self {
+                x: Axis::Fraction(x),
+                y: Axis::Fraction(y),
+            });
         }
-        let (x, y) = key.split_once(',').ok_or_else(|| format!("invalid position '{text}'"))?;
-        return Ok(Self { x: Axis::parse(x.trim())?, y: Axis::parse(y.trim())? });
+        let (x, y) = key
+            .split_once(',')
+            .ok_or_else(|| format!("invalid position '{text}'"))?;
+        return Ok(Self {
+            x: Axis::parse(x.trim())?,
+            y: Axis::parse(y.trim())?,
+        });
     }
 }
 
@@ -398,7 +435,10 @@ impl Transition {
 pub fn parse_bezier(text: &str) -> Result<[f64; 4], String> {
     let parts: Vec<&str> = text.split(',').map(str::trim).collect();
     if parts.len() != 4 {
-        return Err(format!("expected four bezier control points, got {}", parts.len()));
+        return Err(format!(
+            "expected four bezier control points, got {}",
+            parts.len()
+        ));
     }
     let mut out = [0.0; 4];
     for (slot, part) in out.iter_mut().zip(parts) {
@@ -409,9 +449,16 @@ pub fn parse_bezier(text: &str) -> Result<[f64; 4], String> {
 
 pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
     let normalized = text.replace(['x', 'X'], ",");
-    let parts: Vec<&str> = normalized.split(',').map(str::trim).filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = normalized
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
     if parts.len() != 2 {
-        return Err(format!("expected a wave width and height, got {}", parts.len()));
+        return Err(format!(
+            "expected a wave width and height, got {}",
+            parts.len()
+        ));
     }
     let mut out = [0.0; 2];
     for (slot, part) in out.iter_mut().zip(parts) {
@@ -421,7 +468,11 @@ pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+#[serde(
+    tag = "cmd",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case"
+)]
 pub enum Request {
     Pause,
     Resume,
@@ -576,7 +627,10 @@ pub struct RequestEnvelope {
 
 impl RequestEnvelope {
     pub fn new(request: Request) -> Self {
-        return Self { v: PROTOCOL_VERSION, request };
+        return Self {
+            v: PROTOCOL_VERSION,
+            request,
+        };
     }
 }
 
@@ -589,11 +643,20 @@ pub struct Response {
 
 impl Response {
     pub fn ok(data: Value) -> Self {
-        return Self { v: PROTOCOL_VERSION, body: ResponseBody::Ok { data } };
+        return Self {
+            v: PROTOCOL_VERSION,
+            body: ResponseBody::Ok { data },
+        };
     }
 
     pub fn err(code: ErrorCode, message: impl Into<String>) -> Self {
-        return Self { v: PROTOCOL_VERSION, body: ResponseBody::Err(ErrorBody { code, message: message.into() }) };
+        return Self {
+            v: PROTOCOL_VERSION,
+            body: ResponseBody::Err(ErrorBody {
+                code,
+                message: message.into(),
+            }),
+        };
     }
 }
 
@@ -678,18 +741,49 @@ mod tests {
             Request::Desktop,
             Request::Rules,
             Request::LibraryList,
-            Request::LibraryAdd { paths: vec!["/a/b.mp4".into(), "/c/d.gif".into()], folder: None },
-            Request::LibraryAdd { paths: vec!["/a/b.mp4".into()], folder: Some("f".into()) },
-            Request::LibraryRemove { ids: vec!["a".into(), "b".into()] },
-            Request::LibraryRename { id: "a".into(), title: "Title".into() },
-            Request::LibraryMove { ids: vec!["a".into()], folder: Some("f".into()) },
-            Request::FolderCreate { name: "Folder".into() },
-            Request::FolderRename { id: "f".into(), name: "Renamed".into() },
+            Request::LibraryAdd {
+                paths: vec!["/a/b.mp4".into(), "/c/d.gif".into()],
+                folder: None,
+            },
+            Request::LibraryAdd {
+                paths: vec!["/a/b.mp4".into()],
+                folder: Some("f".into()),
+            },
+            Request::LibraryRemove {
+                ids: vec!["a".into(), "b".into()],
+            },
+            Request::LibraryRename {
+                id: "a".into(),
+                title: "Title".into(),
+            },
+            Request::LibraryMove {
+                ids: vec!["a".into()],
+                folder: Some("f".into()),
+            },
+            Request::FolderCreate {
+                name: "Folder".into(),
+            },
+            Request::FolderRename {
+                id: "f".into(),
+                name: "Renamed".into(),
+            },
             Request::FolderDelete { id: "f".into() },
-            Request::FolderLock { id: "f".into(), locked: Some(true), hidden: None },
-            Request::FolderLock { id: "f".into(), locked: None, hidden: Some(true) },
+            Request::FolderLock {
+                id: "f".into(),
+                locked: Some(true),
+                hidden: None,
+            },
+            Request::FolderLock {
+                id: "f".into(),
+                locked: None,
+                hidden: Some(true),
+            },
             Request::Lock,
-            Request::Apply { item: Some("a".into()), target: ApplyTarget::Default, transition: None },
+            Request::Apply {
+                item: Some("a".into()),
+                target: ApplyTarget::Default,
+                transition: None,
+            },
             Request::Apply {
                 item: Some("a".into()),
                 target: ApplyTarget::Space { space: "s".into() },
@@ -702,7 +796,11 @@ mod tests {
             Request::SetGeometry {
                 item: "a".into(),
                 mode: FillMode::Custom,
-                geometry: Geometry { x: 0.5, y: -0.25, zoom: 2.0 },
+                geometry: Geometry {
+                    x: 0.5,
+                    y: -0.25,
+                    zoom: 2.0,
+                },
             },
             Request::SetItem {
                 item: "a".into(),
@@ -711,22 +809,52 @@ mod tests {
                 muted: Some(false),
                 still_time: Some(12.0),
             },
-            Request::ItemHotkey { item: "a".into(), combo: Some("ctrl+opt+cmd+1".into()), scope: HotkeyScope::Both },
-            Request::ItemHotkey { item: "a".into(), combo: None, scope: HotkeyScope::Desktop },
-            Request::LockScreen { item: Some("a".into()), time: Some(3.5) },
-            Request::LockScreen { item: None, time: None },
+            Request::ItemHotkey {
+                item: "a".into(),
+                combo: Some("ctrl+opt+cmd+1".into()),
+                scope: HotkeyScope::Both,
+            },
+            Request::ItemHotkey {
+                item: "a".into(),
+                combo: None,
+                scope: HotkeyScope::Desktop,
+            },
+            Request::LockScreen {
+                item: Some("a".into()),
+                time: Some(3.5),
+            },
+            Request::LockScreen {
+                item: None,
+                time: None,
+            },
             Request::SettingsGet,
-            Request::SettingsSet { patch: json!({ "muted": false }) },
+            Request::SettingsSet {
+                patch: json!({ "muted": false }),
+            },
             Request::HotkeysGet,
-            Request::HotkeysSet { action: HotkeyAction::TogglePause, combo: Some("ctrl+opt+cmd+p".into()) },
-            Request::HotkeysSet { action: HotkeyAction::Random, combo: None },
+            Request::HotkeysSet {
+                action: HotkeyAction::TogglePause,
+                combo: Some("ctrl+opt+cmd+p".into()),
+            },
+            Request::HotkeysSet {
+                action: HotkeyAction::Random,
+                combo: None,
+            },
             Request::LoginItemGet,
             Request::LoginItemSet { enabled: true },
             Request::Menu,
             Request::Tools,
-            Request::ToolsInstall { tool: "ffmpeg".into(), consent: true },
-            Request::Probe { path: "/a/b.mp4".into() },
-            Request::Download { url: "https://example.com/v".into(), consent: true },
+            Request::ToolsInstall {
+                tool: "ffmpeg".into(),
+                consent: true,
+            },
+            Request::Probe {
+                path: "/a/b.mp4".into(),
+            },
+            Request::Download {
+                url: "https://example.com/v".into(),
+                consent: true,
+            },
             Request::DownloadStatus { id: "job".into() },
             Request::DownloadCancel { id: "job".into() },
             Request::Downloads,
@@ -738,10 +866,18 @@ mod tests {
                 icon: Some("symbol:star.fill".into()),
                 color: Some("#E07A5F".into()),
             },
-            Request::FolderStyle { id: "f".into(), icon: Some(String::new()), color: None },
-            Request::IconImport { path: "/tmp/a.png".into() },
+            Request::FolderStyle {
+                id: "f".into(),
+                icon: Some(String::new()),
+                color: None,
+            },
+            Request::IconImport {
+                path: "/tmp/a.png".into(),
+            },
             Request::IconList,
-            Request::IconRemove { icon: "image:a.png".into() },
+            Request::IconRemove {
+                icon: "image:a.png".into(),
+            },
         ];
     }
 
@@ -799,9 +935,15 @@ mod tests {
 
     #[test]
     fn rejects_malformed() {
-        assert!(matches!(decode::<Request>(b"not json\n"), Err(Error::Malformed(_))));
+        assert!(matches!(
+            decode::<Request>(b"not json\n"),
+            Err(Error::Malformed(_))
+        ));
         assert!(matches!(decode::<Request>(b"\n"), Err(Error::Malformed(_))));
-        assert!(matches!(decode::<Request>(b"{\"cmd\":\"bogus\"}\n"), Err(Error::Malformed(_))));
+        assert!(matches!(
+            decode::<Request>(b"{\"cmd\":\"bogus\"}\n"),
+            Err(Error::Malformed(_))
+        ));
     }
 
     #[test]
@@ -827,14 +969,21 @@ mod tests {
         assert_eq!(hotkeys.get(HotkeyAction::Random).unwrap().key, "r");
         hotkeys.set(HotkeyAction::Random, None);
         assert!(hotkeys.get(HotkeyAction::Random).is_none());
-        hotkeys.set(HotkeyAction::ToggleMute, Some(KeyCombo::new("M", vec![Modifier::Control])));
-        assert_eq!(hotkeys.mute.as_ref().unwrap().modifiers, vec![Modifier::Control]);
+        hotkeys.set(
+            HotkeyAction::ToggleMute,
+            Some(KeyCombo::new("M", vec![Modifier::Control])),
+        );
+        assert_eq!(
+            hotkeys.mute.as_ref().unwrap().modifiers,
+            vec![Modifier::Control]
+        );
     }
 
     #[test]
     fn hotkeys_partial_object_leaves_missing_actions_unbound() {
         let hotkeys: Hotkeys =
-            serde_json::from_str(r#"{"pause":{"key":"P","modifiers":["control"]}}"#).expect("partial");
+            serde_json::from_str(r#"{"pause":{"key":"P","modifiers":["control"]}}"#)
+                .expect("partial");
         assert!(hotkeys.pause.is_some());
         assert!(hotkeys.next.is_none());
         assert!(hotkeys.random.is_none());
@@ -845,10 +994,16 @@ mod tests {
         let missing: Hotkeys = serde_json::from_str("{}").expect("missing");
         let combo = missing.lock.expect("default lock combo");
         assert_eq!(combo.key, "x");
-        assert_eq!(combo.modifiers, vec![Modifier::Control, Modifier::Option, Modifier::Command]);
+        assert_eq!(
+            combo.modifiers,
+            vec![Modifier::Control, Modifier::Option, Modifier::Command]
+        );
         let cleared: Hotkeys = serde_json::from_str(r#"{"lock":null}"#).expect("null");
         assert!(cleared.lock.is_none());
-        assert_eq!(Hotkeys::default().get(HotkeyAction::Lock), Hotkeys::with_default_lock().lock.as_ref());
+        assert_eq!(
+            Hotkeys::default().get(HotkeyAction::Lock),
+            Hotkeys::with_default_lock().lock.as_ref()
+        );
     }
 
     #[test]
@@ -870,11 +1025,41 @@ mod tests {
 
     #[test]
     fn pos_parses_aliases_fractions_and_pixels() {
-        assert_eq!(Pos::parse("center").unwrap(), Pos { x: Axis::Fraction(0.5), y: Axis::Fraction(0.5) });
-        assert_eq!(Pos::parse("TOP-LEFT").unwrap(), Pos { x: Axis::Fraction(0.0), y: Axis::Fraction(1.0) });
-        assert_eq!(Pos::parse("0.25,0.75").unwrap(), Pos { x: Axis::Fraction(0.25), y: Axis::Fraction(0.75) });
-        assert_eq!(Pos::parse("100, 200").unwrap(), Pos { x: Axis::Pixels(100), y: Axis::Pixels(200) });
-        assert_eq!(Pos::parse("0.5,100").unwrap(), Pos { x: Axis::Fraction(0.5), y: Axis::Pixels(100) });
+        assert_eq!(
+            Pos::parse("center").unwrap(),
+            Pos {
+                x: Axis::Fraction(0.5),
+                y: Axis::Fraction(0.5)
+            }
+        );
+        assert_eq!(
+            Pos::parse("TOP-LEFT").unwrap(),
+            Pos {
+                x: Axis::Fraction(0.0),
+                y: Axis::Fraction(1.0)
+            }
+        );
+        assert_eq!(
+            Pos::parse("0.25,0.75").unwrap(),
+            Pos {
+                x: Axis::Fraction(0.25),
+                y: Axis::Fraction(0.75)
+            }
+        );
+        assert_eq!(
+            Pos::parse("100, 200").unwrap(),
+            Pos {
+                x: Axis::Pixels(100),
+                y: Axis::Pixels(200)
+            }
+        );
+        assert_eq!(
+            Pos::parse("0.5,100").unwrap(),
+            Pos {
+                x: Axis::Fraction(0.5),
+                y: Axis::Pixels(100)
+            }
+        );
         assert!(Pos::parse("bogus").is_err());
         assert!(Pos::parse("1,2,3").is_err());
         assert!(Pos::parse("0.5,x").is_err());
@@ -888,12 +1073,26 @@ mod tests {
             let decoded: Pos = serde_json::from_str(&encoded).expect("deserialize");
             assert_eq!(decoded, pos, "{text}");
         }
-        assert_eq!(serde_json::to_string(&Pos::center()).unwrap(), "\"0.5,0.5\"");
         assert_eq!(
-            serde_json::to_string(&Pos { x: Axis::Fraction(1.0), y: Axis::Fraction(0.0) }).unwrap(),
+            serde_json::to_string(&Pos::center()).unwrap(),
+            "\"0.5,0.5\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Pos {
+                x: Axis::Fraction(1.0),
+                y: Axis::Fraction(0.0)
+            })
+            .unwrap(),
             "\"1.0,0.0\""
         );
-        assert_eq!(serde_json::to_string(&Pos { x: Axis::Pixels(10), y: Axis::Pixels(20) }).unwrap(), "\"10,20\"");
+        assert_eq!(
+            serde_json::to_string(&Pos {
+                x: Axis::Pixels(10),
+                y: Axis::Pixels(20)
+            })
+            .unwrap(),
+            "\"10,20\""
+        );
     }
 
     #[test]

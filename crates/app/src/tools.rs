@@ -59,7 +59,8 @@ pub struct ToolsReport {
 }
 
 fn brew_path() -> PathBuf {
-    return std::env::var_os("LIVEWALL_BREW").map_or_else(|| PathBuf::from(HOMEBREW_BIN).join("brew"), PathBuf::from);
+    return std::env::var_os("LIVEWALL_BREW")
+        .map_or_else(|| PathBuf::from(HOMEBREW_BIN).join("brew"), PathBuf::from);
 }
 
 fn search_dirs(tools_dir: &Path) -> [PathBuf; 2] {
@@ -83,7 +84,11 @@ pub fn parse_version(text: &str) -> Option<String> {
             return Some(cleaned.to_string());
         }
     }
-    return text.lines().map(str::trim).find(|line| !line.is_empty()).map(ToString::to_string);
+    return text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToString::to_string);
 }
 
 pub async fn version(path: &Path, tool: ToolKind) -> Option<String> {
@@ -91,7 +96,11 @@ pub async fn version(path: &Path, tool: ToolKind) -> Option<String> {
     process.args(tool.version_args());
     let output = process.output().await.ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let text = if stdout.trim().is_empty() { String::from_utf8_lossy(&output.stderr).into_owned() } else { stdout };
+    let text = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    } else {
+        stdout
+    };
     return parse_version(&text);
 }
 
@@ -105,7 +114,9 @@ pub async fn report(tools_dir: &Path) -> ToolsReport {
         };
         tools.push(ToolStatus {
             tool,
-            path: path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            path: path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
             version,
             missing: path.is_none(),
         });
@@ -134,7 +145,8 @@ pub async fn install(tool: ToolKind, tools_dir: &Path) -> Result<PathBuf, String
         let message = String::from_utf8_lossy(&output.stderr);
         return Err(format!("brew install {tool} failed: {}", message.trim()));
     }
-    return locate(tool, tools_dir).ok_or_else(|| format!("{tool} was not found after installation"));
+    return locate(tool, tools_dir)
+        .ok_or_else(|| format!("{tool} was not found after installation"));
 }
 
 #[cfg(test)]
@@ -146,7 +158,8 @@ mod tests {
         let mut file = std::fs::File::create(path).expect("stub");
         file.write_all(body.as_bytes()).expect("write stub");
         file.sync_all().expect("sync");
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
     }
 
     #[test]
@@ -165,12 +178,18 @@ mod tests {
             Some("7.1.1".to_string())
         );
         assert_eq!(parse_version("2025.09.26"), Some("2025.09.26".to_string()));
-        assert_eq!(parse_version("deno 2.1.4 (stable, release)"), Some("2.1.4".to_string()));
+        assert_eq!(
+            parse_version("deno 2.1.4 (stable, release)"),
+            Some("2.1.4".to_string())
+        );
     }
 
     #[test]
     fn parse_version_falls_back_to_first_line() {
-        assert_eq!(parse_version("unknown build\nsecond"), Some("unknown build".to_string()));
+        assert_eq!(
+            parse_version("unknown build\nsecond"),
+            Some("unknown build".to_string())
+        );
     }
 
     #[test]
@@ -200,7 +219,9 @@ mod tests {
             std::env::set_var("LIVEWALL_BREW", &brew);
             std::env::set_var("LIVEWALL_BREW_RECORD", &record);
         }
-        let installed = install(ToolKind::Ffmpeg, &tools_dir).await.expect("install");
+        let installed = install(ToolKind::Ffmpeg, &tools_dir)
+            .await
+            .expect("install");
         unsafe {
             std::env::remove_var("LIVEWALL_BREW");
             std::env::remove_var("LIVEWALL_BREW_RECORD");

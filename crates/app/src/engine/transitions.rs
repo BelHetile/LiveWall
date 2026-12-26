@@ -33,8 +33,14 @@ impl Engine {
             return;
         };
         for (key, old) in pending {
-            let Some(new) = self.surfaces.get(&key).and_then(|surface| surface.item) else { continue };
-            let Some(layer) = self.nodes.get(&new).and_then(|node| node.layers().layer(&key)) else {
+            let Some(new) = self.surfaces.get(&key).and_then(|surface| surface.item) else {
+                continue;
+            };
+            let Some(layer) = self
+                .nodes
+                .get(&new)
+                .and_then(|node| node.layers().layer(&key))
+            else {
                 self.detach(old, &key);
                 continue;
             };
@@ -43,22 +49,32 @@ impl Engine {
                 let key = key.clone();
                 move || Event::TransitionDone { key: key.clone() }
             });
-            self.transitions.insert(key, ActiveTransition { old, layer, timer });
+            self.transitions
+                .insert(key, ActiveTransition { old, layer, timer });
         }
         self.prune_orphans();
     }
 
     pub(super) fn finish_transition(&mut self, key: &SurfaceKey) {
-        let Some(active) = self.transitions.remove(key) else { return };
+        let Some(active) = self.transitions.remove(key) else {
+            return;
+        };
         cancel_timer(Some(active.timer));
         self.detach(active.old, key);
         without_actions(|| unsafe { active.layer.setMask(None) });
         self.prune_orphans();
     }
 
-    pub(super) fn finish_transitions_matching(&mut self, matches: impl Fn(&ActiveTransition) -> bool) {
-        let fading: Vec<SurfaceKey> =
-            self.transitions.iter().filter(|(_, active)| matches(active)).map(|(key, _)| key.clone()).collect();
+    pub(super) fn finish_transitions_matching(
+        &mut self,
+        matches: impl Fn(&ActiveTransition) -> bool,
+    ) {
+        let fading: Vec<SurfaceKey> = self
+            .transitions
+            .iter()
+            .filter(|(_, active)| matches(active))
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in fading {
             self.finish_transition(&key);
         }

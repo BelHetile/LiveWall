@@ -234,7 +234,9 @@ impl fmt::Display for ValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         return match self {
             ValidationError::UnknownKey(key) => write!(formatter, "unknown key {key}"),
-            ValidationError::MissingModifier => formatter.write_str("needs at least one of ⌘ ⌃ ⌥, or an F-key"),
+            ValidationError::MissingModifier => {
+                formatter.write_str("needs at least one of ⌘ ⌃ ⌥, or an F-key")
+            }
             ValidationError::Reserved(owner) => write!(formatter, "reserved by {owner}"),
             ValidationError::Duplicate(_) => formatter.write_str("already bound to another action"),
         };
@@ -243,11 +245,17 @@ impl fmt::Display for ValidationError {
 
 pub fn keycode(key: &str) -> Option<u32> {
     let key = normalize_key(key);
-    return KEYS.iter().find(|(name, _)| *name == key).map(|(_, code)| *code);
+    return KEYS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, code)| *code);
 }
 
 pub fn key_name(code: u32) -> Option<&'static str> {
-    return KEYS.iter().find(|(_, value)| *value == code).map(|(name, _)| *name);
+    return KEYS
+        .iter()
+        .find(|(_, value)| *value == code)
+        .map(|(name, _)| *name);
 }
 
 pub fn modifier_mask(modifiers: &[Modifier]) -> u32 {
@@ -283,7 +291,9 @@ pub fn parse(input: &str) -> Result<KeyCombo, ParseError> {
         }
         key = Some(normalized);
     }
-    let Some(key) = key else { return Err(ParseError::Empty) };
+    let Some(key) = key else {
+        return Err(ParseError::Empty);
+    };
     sort_modifiers(&mut modifiers);
     return Ok(KeyCombo { key, modifiers });
 }
@@ -322,7 +332,10 @@ pub fn display(combo: &KeyCombo) -> String {
 pub fn reserved(combo: &KeyCombo) -> Option<&'static str> {
     let key = normalize_key(&combo.key);
     let mask = modifier_mask(&combo.modifiers);
-    return RESERVED.iter().find(|(name, needed, _)| *name == key && *needed == mask).map(|(_, _, owner)| *owner);
+    return RESERVED
+        .iter()
+        .find(|(name, needed, _)| *name == key && *needed == mask)
+        .map(|(_, _, owner)| *owner);
 }
 
 pub fn validate_shape(candidate: &KeyCombo) -> Result<(), ValidationError> {
@@ -351,9 +364,16 @@ pub fn validate_item(candidate: &KeyCombo, hotkeys: &Hotkeys) -> Result<(), Vali
     return Ok(());
 }
 
-pub fn validate(candidate: &KeyCombo, action: HotkeyAction, hotkeys: &Hotkeys) -> Result<(), ValidationError> {
+pub fn validate(
+    candidate: &KeyCombo,
+    action: HotkeyAction,
+    hotkeys: &Hotkeys,
+) -> Result<(), ValidationError> {
     validate_shape(candidate)?;
-    for other in HotkeyAction::ALL.into_iter().filter(|other| *other != action) {
+    for other in HotkeyAction::ALL
+        .into_iter()
+        .filter(|other| *other != action)
+    {
         if let Some(existing) = hotkeys.get(other)
             && same(existing, candidate)
         {
@@ -382,12 +402,16 @@ pub fn registration_id(action: HotkeyAction) -> u32 {
 }
 
 pub fn action_from_id(id: u32) -> Option<HotkeyAction> {
-    return HotkeyAction::ALL.into_iter().find(|action| registration_id(*action) == id);
+    return HotkeyAction::ALL
+        .into_iter()
+        .find(|action| registration_id(*action) == id);
 }
 
 fn is_function_key(key: &str) -> bool {
     let normalized = normalize_key(key);
-    let Some(digits) = normalized.strip_prefix('f') else { return false };
+    let Some(digits) = normalized.strip_prefix('f') else {
+        return false;
+    };
     return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
 }
 
@@ -402,8 +426,12 @@ fn modifier_token(token: &str) -> Option<Modifier> {
 }
 
 fn normalize_key(key: &str) -> String {
-    let lowered: String =
-        key.trim().chars().filter(|character| !character.is_whitespace()).flat_map(char::to_lowercase).collect();
+    let lowered: String = key
+        .trim()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
     if lowered.chars().count() == 1 {
         return lowered;
     }
@@ -454,30 +482,50 @@ mod tests {
     fn parses_the_canonical_form() {
         let combo = parse("ctrl+opt+cmd+right").expect("parse");
         assert_eq!(combo.key, "right");
-        assert_eq!(combo.modifiers, vec![Modifier::Control, Modifier::Option, Modifier::Command]);
+        assert_eq!(
+            combo.modifiers,
+            vec![Modifier::Control, Modifier::Option, Modifier::Command]
+        );
         assert_eq!(format(&combo), "ctrl+opt+cmd+right");
         assert_eq!(display(&combo), "⌃⌥⌘→");
     }
 
     #[test]
     fn parses_case_and_alias_variants() {
-        assert_eq!(parse("Cmd+P").expect("parse"), parse("command+ p ").expect("parse"));
+        assert_eq!(
+            parse("Cmd+P").expect("parse"),
+            parse("command+ p ").expect("parse")
+        );
         assert_eq!(parse("option+cmd+f1").expect("parse").key, "f1");
-        assert_eq!(parse("shift+cmd+3").expect("parse").modifiers, vec![Modifier::Shift, Modifier::Command]);
+        assert_eq!(
+            parse("shift+cmd+3").expect("parse").modifiers,
+            vec![Modifier::Shift, Modifier::Command]
+        );
         assert_eq!(parse("enter").expect("parse").key, "return");
         assert_eq!(parse("esc").expect("parse").key, "escape");
     }
 
     #[test]
     fn rejects_unknown_and_empty() {
-        assert!(matches!(parse("ctrl+banana"), Err(ParseError::UnknownKey(_))));
+        assert!(matches!(
+            parse("ctrl+banana"),
+            Err(ParseError::UnknownKey(_))
+        ));
         assert!(matches!(parse("ctrl"), Err(ParseError::Empty)));
     }
 
     #[test]
     fn modifier_order_is_canonical() {
         let combo = parse("cmd+shift+ctrl+opt+a").expect("parse");
-        assert_eq!(combo.modifiers, vec![Modifier::Control, Modifier::Option, Modifier::Shift, Modifier::Command]);
+        assert_eq!(
+            combo.modifiers,
+            vec![
+                Modifier::Control,
+                Modifier::Option,
+                Modifier::Shift,
+                Modifier::Command
+            ]
+        );
         assert_eq!(display(&combo), "⌃⌥⇧⌘A");
         assert_eq!(format(&combo), "ctrl+opt+shift+cmd+a");
     }
@@ -488,7 +536,10 @@ mod tests {
         assert_eq!(modifier_mask(&[Modifier::Shift]), 0x0200);
         assert_eq!(modifier_mask(&[Modifier::Option]), 0x0800);
         assert_eq!(modifier_mask(&[Modifier::Control]), 0x1000);
-        assert_eq!(modifier_mask(&[Modifier::Control, Modifier::Option, Modifier::Command]), 0x1000 | 0x0800 | 0x0100);
+        assert_eq!(
+            modifier_mask(&[Modifier::Control, Modifier::Option, Modifier::Command]),
+            0x1000 | 0x0800 | 0x0100
+        );
     }
 
     #[test]
@@ -509,15 +560,42 @@ mod tests {
 
     #[test]
     fn reserved_combos_name_their_owner() {
-        assert_eq!(reserved(&parse("cmd+space").expect("parse")), Some("Spotlight"));
-        assert_eq!(reserved(&parse("ctrl+space").expect("parse")), Some("Switch input source"));
-        assert_eq!(reserved(&parse("cmd+tab").expect("parse")), Some("App switcher"));
-        assert_eq!(reserved(&parse("cmd+q").expect("parse")), Some("app commands (⌘ + key)"));
-        assert_eq!(reserved(&parse("cmd+shift+4").expect("parse")), Some("Screenshot"));
-        assert_eq!(reserved(&parse("ctrl+up").expect("parse")), Some("Mission Control"));
-        assert_eq!(reserved(&parse("ctrl+down").expect("parse")), Some("App windows"));
-        assert_eq!(reserved(&parse("ctrl+left").expect("parse")), Some("Move one space left"));
-        assert_eq!(reserved(&parse("ctrl+right").expect("parse")), Some("Move one space right"));
+        assert_eq!(
+            reserved(&parse("cmd+space").expect("parse")),
+            Some("Spotlight")
+        );
+        assert_eq!(
+            reserved(&parse("ctrl+space").expect("parse")),
+            Some("Switch input source")
+        );
+        assert_eq!(
+            reserved(&parse("cmd+tab").expect("parse")),
+            Some("App switcher")
+        );
+        assert_eq!(
+            reserved(&parse("cmd+q").expect("parse")),
+            Some("app commands (⌘ + key)")
+        );
+        assert_eq!(
+            reserved(&parse("cmd+shift+4").expect("parse")),
+            Some("Screenshot")
+        );
+        assert_eq!(
+            reserved(&parse("ctrl+up").expect("parse")),
+            Some("Mission Control")
+        );
+        assert_eq!(
+            reserved(&parse("ctrl+down").expect("parse")),
+            Some("App windows")
+        );
+        assert_eq!(
+            reserved(&parse("ctrl+left").expect("parse")),
+            Some("Move one space left")
+        );
+        assert_eq!(
+            reserved(&parse("ctrl+right").expect("parse")),
+            Some("Move one space right")
+        );
     }
 
     #[test]
@@ -540,36 +618,74 @@ mod tests {
             lock: None,
         };
         assert_eq!(
-            validate(&parse("shift+a").expect("parse"), HotkeyAction::Next, &hotkeys),
+            validate(
+                &parse("shift+a").expect("parse"),
+                HotkeyAction::Next,
+                &hotkeys
+            ),
             Err(ValidationError::MissingModifier)
         );
         assert_eq!(
             validate(&parse("a").expect("parse"), HotkeyAction::Next, &hotkeys),
             Err(ValidationError::MissingModifier)
         );
-        assert_eq!(validate(&parse("f5").expect("parse"), HotkeyAction::Next, &hotkeys), Ok(()));
-        assert_eq!(validate(&parse("shift+f5").expect("parse"), HotkeyAction::Next, &hotkeys), Ok(()));
+        assert_eq!(
+            validate(&parse("f5").expect("parse"), HotkeyAction::Next, &hotkeys),
+            Ok(())
+        );
+        assert_eq!(
+            validate(
+                &parse("shift+f5").expect("parse"),
+                HotkeyAction::Next,
+                &hotkeys
+            ),
+            Ok(())
+        );
     }
 
     #[test]
     fn validation_rejects_reserved_and_duplicates() {
         let hotkeys = Hotkeys::default();
         assert_eq!(
-            validate(&parse("cmd+space").expect("parse"), HotkeyAction::Next, &hotkeys),
+            validate(
+                &parse("cmd+space").expect("parse"),
+                HotkeyAction::Next,
+                &hotkeys
+            ),
             Err(ValidationError::Reserved("Spotlight"))
         );
         assert_eq!(
-            validate(&parse("ctrl+opt+cmd+space").expect("parse"), HotkeyAction::Next, &hotkeys),
+            validate(
+                &parse("ctrl+opt+cmd+space").expect("parse"),
+                HotkeyAction::Next,
+                &hotkeys
+            ),
             Err(ValidationError::Duplicate(HotkeyAction::TogglePause))
         );
-        assert_eq!(validate(&parse("ctrl+opt+cmd+space").expect("parse"), HotkeyAction::TogglePause, &hotkeys), Ok(()));
+        assert_eq!(
+            validate(
+                &parse("ctrl+opt+cmd+space").expect("parse"),
+                HotkeyAction::TogglePause,
+                &hotkeys
+            ),
+            Ok(())
+        );
     }
 
     #[test]
     fn shape_validation_has_no_duplicate_check() {
-        assert_eq!(validate_shape(&parse("ctrl+opt+cmd+space").expect("parse")), Ok(()));
-        assert_eq!(validate_shape(&parse("cmd+space").expect("parse")), Err(ValidationError::Reserved("Spotlight")));
-        assert_eq!(validate_shape(&parse("a").expect("parse")), Err(ValidationError::MissingModifier));
+        assert_eq!(
+            validate_shape(&parse("ctrl+opt+cmd+space").expect("parse")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_shape(&parse("cmd+space").expect("parse")),
+            Err(ValidationError::Reserved("Spotlight"))
+        );
+        assert_eq!(
+            validate_shape(&parse("a").expect("parse")),
+            Err(ValidationError::MissingModifier)
+        );
         assert_eq!(
             validate_shape(&KeyCombo::new("banana", vec![Modifier::Control])),
             Err(ValidationError::UnknownKey("banana".into()))
@@ -587,7 +703,10 @@ mod tests {
             validate_item(&parse("cmd+space").expect("parse"), &hotkeys),
             Err(ValidationError::Reserved("Spotlight"))
         );
-        assert_eq!(validate_item(&parse("ctrl+opt+cmd+1").expect("parse"), &hotkeys), Ok(()));
+        assert_eq!(
+            validate_item(&parse("ctrl+opt+cmd+1").expect("parse"), &hotkeys),
+            Ok(())
+        );
     }
 
     #[test]

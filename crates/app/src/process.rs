@@ -10,7 +10,9 @@ use tokio::process::{ChildStderr, ChildStdout, Command};
 static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 pub fn kill_all() {
-    let pids: Vec<u32> = LIVE.lock().map_or_else(|_| Vec::new(), |guard| guard.iter().copied().collect());
+    let pids: Vec<u32> = LIVE
+        .lock()
+        .map_or_else(|_| Vec::new(), |guard| guard.iter().copied().collect());
     for pid in pids {
         signal_group(pid, libc::SIGKILL);
     }
@@ -56,7 +58,11 @@ pub struct Process {
 
 impl Process {
     pub fn new(program: impl Into<OsString>) -> Self {
-        return Self { program: program.into(), args: Vec::new(), envs: Vec::new() };
+        return Self {
+            program: program.into(),
+            args: Vec::new(),
+            envs: Vec::new(),
+        };
     }
 
     pub fn arg(&mut self, arg: impl Into<OsString>) -> &mut Self {
@@ -119,7 +125,11 @@ impl Child {
     fn adopt(inner: tokio::process::Child) -> Self {
         let pid = inner.id().unwrap_or(0);
         register(pid);
-        return Self { inner, pid, alive: true };
+        return Self {
+            inner,
+            pid,
+            alive: true,
+        };
     }
 
     #[cfg(test)]
@@ -220,10 +230,19 @@ mod tests {
         assert!(pid > 1);
         await_marker(&marker).await;
         let started = Instant::now();
-        child.cancel(Duration::from_millis(300)).await.expect("cancel");
+        child
+            .cancel(Duration::from_millis(300))
+            .await
+            .expect("cancel");
         let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_millis(250), "escalation delay was skipped: {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "cancel took too long: {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "escalation delay was skipped: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancel took too long: {elapsed:?}"
+        );
         wait_gone(pid).await;
         assert!(!group_alive(pid), "process group survived the kill");
     }
@@ -234,7 +253,10 @@ mod tests {
         let pid = child.pid();
         let started = Instant::now();
         child.cancel(Duration::from_secs(5)).await.expect("cancel");
-        assert!(started.elapsed() < Duration::from_secs(2), "did not exit on SIGTERM");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "did not exit on SIGTERM"
+        );
         wait_gone(pid).await;
         assert!(!group_alive(pid), "process group survived the kill");
     }

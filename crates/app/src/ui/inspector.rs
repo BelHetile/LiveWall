@@ -2,24 +2,28 @@ use std::collections::HashMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    AllocAnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlSize,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventType, NSFont, NSFontTextStyleHeadline,
-    NSFontWeightRegular, NSForegroundColorAttributeName, NSGridCellPlacement, NSGridView, NSImageView,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSScreen,
-    NSScrollView, NSSegmentDistribution, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
-    NSStackViewDistribution, NSStackViewGravity, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSView, NSViewController,
+    NSApplication, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventType, NSFont,
+    NSFontTextStyleHeadline, NSFontWeightRegular, NSForegroundColorAttributeName,
+    NSGridCellPlacement, NSGridView, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton, NSScreen, NSScrollView,
+    NSSegmentDistribution, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
+    NSStackViewDistribution, NSStackViewGravity, NSTextAlignment, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
 use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
+    AVQueuePlayer, AVURLAsset,
 };
 use objc2_core_foundation::{CGFloat, CGRect};
 use objc2_core_media::CMTime;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNumberFormatter, NSNumberFormatterStyle,
-    NSObject, NSObjectProtocol, NSString, NSTimer,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNumberFormatter,
+    NSNumberFormatterStyle, NSObject, NSObjectProtocol, NSString, NSTimer,
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope, Request};
@@ -275,7 +279,10 @@ fn selected(change: impl FnOnce(&mut Ui, usize)) {
 pub fn lock(frame: bool) {
     selected(|ui, index| {
         let id = ui.library.items[index].id;
-        let time = frame.then(|| ui.inspector.time()).flatten().map(|time| time as f32);
+        let time = frame
+            .then(|| ui.inspector.time())
+            .flatten()
+            .map(|time| time as f32);
         submit(move |app| Some(app.set_lock(Some((id, time)))));
     });
 }
@@ -295,7 +302,11 @@ fn adjust(tag: isize, value: f64, live: bool) {
             }
             SPEED => settings.speed = ((value * 20.0).round() / 20.0).max(0.05),
             HORIZONTAL | VERTICAL => {
-                let value = if span > 0.0 { (value / span).clamp(-1.0, 1.0) } else { 0.0 };
+                let value = if span > 0.0 {
+                    (value / span).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
                 if tag == HORIZONTAL {
                     settings.x = value;
                 } else {
@@ -310,8 +321,16 @@ fn adjust(tag: isize, value: f64, live: bool) {
                 VOLUME => commit(id, Some(settings.volume), None, Some(settings.muted)),
                 SPEED => commit(id, None, Some(settings.speed), None),
                 _ => {
-                    let geometry = Geometry { x: settings.x, y: settings.y, zoom: settings.zoom };
-                    let request = Request::SetGeometry { item: id.to_string(), mode, geometry };
+                    let geometry = Geometry {
+                        x: settings.x,
+                        y: settings.y,
+                        zoom: settings.zoom,
+                    };
+                    let request = Request::SetGeometry {
+                        item: id.to_string(),
+                        mode,
+                        geometry,
+                    };
                     submit(move |app| Some(app.dispatch(&request)));
                 }
             }
@@ -324,7 +343,12 @@ fn parse_time(text: &str) -> Option<f64> {
     return text
         .split(':')
         .try_fold(0.0, |total, part| {
-            return part.trim().replace(',', ".").parse::<f64>().ok().map(|value| total * 60.0 + value);
+            return part
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .map(|value| total * 60.0 + value);
         })
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
 }
@@ -352,8 +376,12 @@ fn tagged(slider: &NSSlider, field: &NSTextField, tag: isize, target: &AnyObject
 
 pub fn dragging(mtm: MainThreadMarker) -> bool {
     let event = NSApplication::sharedApplication(mtm).currentEvent();
-    return event
-        .is_some_and(|event| matches!(event.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged));
+    return event.is_some_and(|event| {
+        matches!(
+            event.r#type(),
+            NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+        )
+    });
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -443,7 +471,12 @@ fn font(size: CGFloat) -> Retained<NSFont> {
     return NSFont::systemFontOfSize(size);
 }
 
-fn label(mtm: MainThreadMarker, text: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
+fn label(
+    mtm: MainThreadMarker,
+    text: &str,
+    font: &NSFont,
+    color: &NSColor,
+) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&ns(text), mtm);
     label.setFont(Some(font));
     label.setTextColor(Some(color));
@@ -458,7 +491,11 @@ fn stack(mtm: MainThreadMarker, views: &[&NSView], vertical: bool) -> Retained<N
     } else {
         NSUserInterfaceLayoutOrientation::Horizontal
     });
-    stack.setAlignment(if vertical { NSLayoutAttribute::Leading } else { NSLayoutAttribute::CenterY });
+    stack.setAlignment(if vertical {
+        NSLayoutAttribute::Leading
+    } else {
+        NSLayoutAttribute::CenterY
+    });
     for view in views {
         stack.addArrangedSubview(view);
     }
@@ -472,11 +509,20 @@ fn separator(mtm: MainThreadMarker) -> Retained<NSBox> {
 }
 
 fn pin_width(parent: &NSStackView, view: &NSView) {
-    view.leadingAnchor().constraintEqualToAnchor(&parent.leadingAnchor()).setActive(true);
-    view.trailingAnchor().constraintEqualToAnchor(&parent.trailingAnchor()).setActive(true);
+    view.leadingAnchor()
+        .constraintEqualToAnchor(&parent.leadingAnchor())
+        .setActive(true);
+    view.trailingAnchor()
+        .constraintEqualToAnchor(&parent.trailingAnchor())
+        .setActive(true);
 }
 
-pub fn value_field(mtm: MainThreadMarker, prefix: &str, suffix: &str, digits: usize) -> Retained<NSTextField> {
+pub fn value_field(
+    mtm: MainThreadMarker,
+    prefix: &str,
+    suffix: &str,
+    digits: usize,
+) -> Retained<NSTextField> {
     let formatter = NSNumberFormatter::new();
     formatter.setNumberStyle(NSNumberFormatterStyle::DecimalStyle);
     formatter.setUsesGroupingSeparator(false);
@@ -492,15 +538,22 @@ pub fn value_field(mtm: MainThreadMarker, prefix: &str, suffix: &str, digits: us
     field.setFormatter(Some(&formatter));
     field.setControlSize(NSControlSize::Small);
     let digits_font =
-        NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe { NSFontWeightRegular });
+        NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe {
+            NSFontWeightRegular
+        });
     field.setFont(Some(&digits_font));
     field.setAlignment(NSTextAlignment::Right);
-    field.widthAnchor().constraintEqualToConstant(VALUE_WIDTH).setActive(true);
+    field
+        .widthAnchor()
+        .constraintEqualToConstant(VALUE_WIDTH)
+        .setActive(true);
     return field;
 }
 
 fn slider(mtm: MainThreadMarker, min: f64, max: f64) -> Retained<NSSlider> {
-    let slider = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(min, min, max, None, None, mtm) };
+    let slider = unsafe {
+        NSSlider::sliderWithValue_minValue_maxValue_target_action(min, min, max, None, None, mtm)
+    };
     slider.setControlSize(NSControlSize::Small);
     slider.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
     return slider;
@@ -522,14 +575,18 @@ fn form(mtm: MainThreadMarker, rows: &[Row], fill: isize) -> Retained<NSGridView
     let grid = NSGridView::new(mtm);
     let color = NSColor::secondaryLabelColor();
     let small_font = font(NSFont::smallSystemFontSize());
-    let columns = rows.first().map_or(0, |(_, cells)| isize::try_from(cells.len()).unwrap_or(0));
+    let columns = rows
+        .first()
+        .map_or(0, |(_, cells)| isize::try_from(cells.len()).unwrap_or(0));
     for (name, cells) in rows {
         let name = label(mtm, name, &small_font, &color);
         let mut views: Vec<&NSView> = vec![&name];
         views.extend(cells.iter().copied());
-        grid.addRowWithViews(&NSArray::from_slice(&views)).setYPlacement(NSGridCellPlacement::Center);
+        grid.addRowWithViews(&NSArray::from_slice(&views))
+            .setYPlacement(NSGridCellPlacement::Center);
     }
-    grid.columnAtIndex(0).setXPlacement(NSGridCellPlacement::Trailing);
+    grid.columnAtIndex(0)
+        .setXPlacement(NSGridCellPlacement::Trailing);
     for column in 1..=columns {
         let placement = if column == fill {
             NSGridCellPlacement::Fill
@@ -544,48 +601,105 @@ fn form(mtm: MainThreadMarker, rows: &[Row], fill: isize) -> Retained<NSGridView
 }
 
 fn section(mtm: MainThreadMarker, title: &str, body: &NSView) -> Retained<NSStackView> {
-    let header =
-        label(mtm, title, &NSFont::boldSystemFontOfSize(NSFont::smallSystemFontSize()), &NSColor::labelColor());
+    let header = label(
+        mtm,
+        title,
+        &NSFont::boldSystemFontOfSize(NSFont::smallSystemFontSize()),
+        &NSColor::labelColor(),
+    );
     let section = stack(mtm, &[&header, body], true);
-    body.leadingAnchor().constraintEqualToAnchor(&section.leadingAnchor()).setActive(true);
-    body.trailingAnchor().constraintEqualToAnchor(&section.trailingAnchor()).setActive(true);
+    body.leadingAnchor()
+        .constraintEqualToAnchor(&section.leadingAnchor())
+        .setActive(true);
+    body.trailingAnchor()
+        .constraintEqualToAnchor(&section.trailingAnchor())
+        .setActive(true);
     return section;
 }
 
 impl Inspector {
     pub fn new(mtm: MainThreadMarker) -> Self {
         let content = stack(mtm, &[], true);
-        content.setEdgeInsets(objc2_foundation::NSEdgeInsets { top: INSET, left: INSET, bottom: INSET, right: INSET });
+        content.setEdgeInsets(objc2_foundation::NSEdgeInsets {
+            top: INSET,
+            left: INSET,
+            bottom: INSET,
+            right: INSET,
+        });
         content.setTranslatesAutoresizingMaskIntoConstraints(false);
         let document: Retained<Flipped> = unsafe { msg_send![Flipped::alloc(mtm), init] };
         document.setTranslatesAutoresizingMaskIntoConstraints(false);
         document.addSubview(&content);
-        content.leadingAnchor().constraintEqualToAnchor(&document.leadingAnchor()).setActive(true);
-        content.trailingAnchor().constraintEqualToAnchor(&document.trailingAnchor()).setActive(true);
-        content.topAnchor().constraintEqualToAnchor(&document.topAnchor()).setActive(true);
-        content.bottomAnchor().constraintEqualToAnchor(&document.bottomAnchor()).setActive(true);
+        content
+            .leadingAnchor()
+            .constraintEqualToAnchor(&document.leadingAnchor())
+            .setActive(true);
+        content
+            .trailingAnchor()
+            .constraintEqualToAnchor(&document.trailingAnchor())
+            .setActive(true);
+        content
+            .topAnchor()
+            .constraintEqualToAnchor(&document.topAnchor())
+            .setActive(true);
+        content
+            .bottomAnchor()
+            .constraintEqualToAnchor(&document.bottomAnchor())
+            .setActive(true);
         let scroll = NSScrollView::new(mtm);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
         scroll.setDocumentView(Some(&document));
         let clip = scroll.contentView();
-        document.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
-        document.trailingAnchor().constraintEqualToAnchor(&clip.trailingAnchor()).setActive(true);
-        document.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
+        document
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        document
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        document
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
 
-        let empty = label(mtm, &tr("No Selection"), &font(NSFont::systemFontSize()), &NSColor::secondaryLabelColor());
+        let empty = label(
+            mtm,
+            &tr("No Selection"),
+            &font(NSFont::systemFontSize()),
+            &NSColor::secondaryLabelColor(),
+        );
         let root = NSView::new(mtm);
         for view in [&*scroll as &NSView, &empty] {
             view.setTranslatesAutoresizingMaskIntoConstraints(false);
             root.addSubview(view);
         }
-        scroll.leadingAnchor().constraintEqualToAnchor(&root.leadingAnchor()).setActive(true);
-        scroll.trailingAnchor().constraintEqualToAnchor(&root.trailingAnchor()).setActive(true);
-        scroll.topAnchor().constraintEqualToAnchor(&root.topAnchor()).setActive(true);
-        scroll.bottomAnchor().constraintEqualToAnchor(&root.bottomAnchor()).setActive(true);
-        empty.centerXAnchor().constraintEqualToAnchor(&root.centerXAnchor()).setActive(true);
-        empty.centerYAnchor().constraintEqualToAnchor(&root.centerYAnchor()).setActive(true);
+        scroll
+            .leadingAnchor()
+            .constraintEqualToAnchor(&root.leadingAnchor())
+            .setActive(true);
+        scroll
+            .trailingAnchor()
+            .constraintEqualToAnchor(&root.trailingAnchor())
+            .setActive(true);
+        scroll
+            .topAnchor()
+            .constraintEqualToAnchor(&root.topAnchor())
+            .setActive(true);
+        scroll
+            .bottomAnchor()
+            .constraintEqualToAnchor(&root.bottomAnchor())
+            .setActive(true);
+        empty
+            .centerXAnchor()
+            .constraintEqualToAnchor(&root.centerXAnchor())
+            .setActive(true);
+        empty
+            .centerYAnchor()
+            .constraintEqualToAnchor(&root.centerYAnchor())
+            .setActive(true);
         let controller = NSViewController::new(mtm);
         controller.setView(&root);
         let target: Retained<Actions> = unsafe { msg_send![Actions::alloc(mtm), init] };
@@ -608,7 +722,13 @@ impl Inspector {
         };
     }
 
-    pub fn set_visible(&mut self, visible: bool, library: &Library, selected: Option<usize>, scope: Scope) {
+    pub fn set_visible(
+        &mut self,
+        visible: bool,
+        library: &Library,
+        selected: Option<usize>,
+        scope: Scope,
+    ) {
         if self.visible != visible {
             self.visible = visible;
             self.show(library, selected, scope);
@@ -630,7 +750,12 @@ impl Inspector {
             self.clear();
             return;
         };
-        let key = (item.id, item.progress.is_some(), item.playable, library.folders.len());
+        let key = (
+            item.id,
+            item.progress.is_some(),
+            item.playable,
+            library.folders.len(),
+        );
         if self.shown != Some(key) || self.controls.is_none() {
             self.desktops = match scope {
                 Scope::Space(space) => vec![space],
@@ -724,7 +849,10 @@ impl Inspector {
     }
 
     fn jump(&self, seconds: Option<f64>, length: f64) {
-        let seconds = seconds.or_else(|| self.time().map(|time| if length > 0.0 { time % length } else { time }));
+        let seconds = seconds.or_else(|| {
+            self.time()
+                .map(|time| if length > 0.0 { time % length } else { time })
+        });
         let seconds = seconds.unwrap_or(0.0).clamp(0.0, length.max(0.0));
         self.seek(seconds);
         if let Some(controls) = &self.controls {
@@ -738,7 +866,8 @@ impl Inspector {
             return;
         };
         let player = player.clone();
-        let (scrub, time): (Retained<NSSlider>, Retained<NSTextField>) = (scrub.retain(), time.retain());
+        let (scrub, time): (Retained<NSSlider>, Retained<NSTextField>) =
+            (scrub.retain(), time.retain());
         self.timer = Some(schedule_block(0.25, true, move || {
             let seconds = unsafe { player.currentTime().seconds() };
             if seconds.is_finite() && length > 0.0 && !dragging(scrub.mtm()) {
@@ -770,24 +899,35 @@ impl Inspector {
         wire(&play, target, sel!(play:));
         let scrub = slider(mtm, 0.0, item.duration.max(0.01));
         wire(&scrub, target, sel!(scrub:));
-        let digits = NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe {
-            NSFontWeightRegular
-        });
+        let digits =
+            NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), unsafe {
+                NSFontWeightRegular
+            });
         let time = NSTextField::textFieldWithString(&ns(&duration(0.0)), mtm);
         time.setControlSize(NSControlSize::Small);
         time.setFont(Some(&digits));
         time.setAlignment(NSTextAlignment::Right);
-        time.widthAnchor().constraintEqualToConstant(VALUE_WIDTH).setActive(true);
+        time.widthAnchor()
+            .constraintEqualToConstant(VALUE_WIDTH)
+            .setActive(true);
         wire(&time, target, sel!(seekTo:));
-        let length = label(mtm, &format!("/ {}", duration(item.duration)), &digits, &secondary);
-        length
-            .setContentCompressionResistancePriority_forOrientation(1000.0, NSLayoutConstraintOrientation::Horizontal);
+        let length = label(
+            mtm,
+            &format!("/ {}", duration(item.duration)),
+            &digits,
+            &secondary,
+        );
+        length.setContentCompressionResistancePriority_forOrientation(
+            1000.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         let listen = symbol_button(mtm, "headphones");
         wire(&listen, target, sel!(listen:));
         let transport = stack(mtm, &[&play, &scrub, &time, &length, &listen], false);
 
-        let headline =
-            unsafe { NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new()) };
+        let headline = unsafe {
+            NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new())
+        };
         let title = label(mtm, &item.title, &headline, &NSColor::labelColor());
         title.setSelectable(true);
         let (primary, details) = facts(item);
@@ -811,34 +951,59 @@ impl Inspector {
             (false, None) => (tr("Optimize"), "wand.and.sparkles"),
             (false, Some(_)) => (tr("Optimizing…"), "wand.and.sparkles"),
         };
-        let wallpaper = unsafe { NSButton::buttonWithTitle_target_action(&ns(&title_text), None, None, mtm) };
+        let wallpaper =
+            unsafe { NSButton::buttonWithTitle_target_action(&ns(&title_text), None, None, mtm) };
         wallpaper.setImage(folders::symbol(icon).as_deref());
         wallpaper.setImagePosition(NSCellImagePosition::ImageLeading);
         wallpaper.setKeyEquivalent(&ns("\r"));
         wallpaper.setEnabled(item.playable || item.progress.is_none());
-        wallpaper.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
-        wire(&wallpaper, target, if item.playable { sel!(setWallpaper:) } else { sel!(optimize:) });
-        let lock = unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Lock Screen")), None, None, mtm) };
+        wallpaper.setContentHuggingPriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        wire(
+            &wallpaper,
+            target,
+            if item.playable {
+                sel!(setWallpaper:)
+            } else {
+                sel!(optimize:)
+            },
+        );
+        let lock = unsafe {
+            NSButton::buttonWithTitle_target_action(&ns(&tr("Lock Screen")), None, None, mtm)
+        };
         lock.setImage(folders::symbol("lock").as_deref());
         lock.setImagePosition(NSCellImagePosition::ImageLeading);
         wire(&lock, target, sel!(setLock:));
-        let destination = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, true);
-        destination
-            .setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
+        let destination =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, true);
+        destination.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         if let Some(menu) = destination.menu() {
             menu.setAutoenablesItems(false);
         }
         let top = stack(mtm, &[&wallpaper, &lock], false);
         top.setDistribution(NSStackViewDistribution::Fill);
-        let frame = unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Use This Frame")), None, None, mtm) };
+        let frame = unsafe {
+            NSButton::buttonWithTitle_target_action(&ns(&tr("Use This Frame")), None, None, mtm)
+        };
         frame.setImage(folders::symbol("film").as_deref());
         frame.setImagePosition(NSCellImagePosition::ImageLeading);
         wire(&frame, target, sel!(lockFrame:));
         let bottom = stack(mtm, &[&destination, &frame], false);
         bottom.setDistribution(NSStackViewDistribution::Fill);
         let actions = stack(mtm, &[&top, &bottom], true);
-        destination.widthAnchor().constraintEqualToAnchor(&wallpaper.widthAnchor()).setActive(true);
-        frame.widthAnchor().constraintEqualToAnchor(&lock.widthAnchor()).setActive(true);
+        destination
+            .widthAnchor()
+            .constraintEqualToAnchor(&wallpaper.widthAnchor())
+            .setActive(true);
+        frame
+            .widthAnchor()
+            .constraintEqualToAnchor(&lock.widthAnchor())
+            .setActive(true);
         pin_width(&actions, &top);
         pin_width(&actions, &bottom);
 
@@ -848,7 +1013,9 @@ impl Inspector {
             .filter_map(|name| folders::symbol(name))
             .map(|image| image.size().width)
             .fold(0.0, CGFloat::max);
-        mute.widthAnchor().constraintEqualToConstant(widest).setActive(true);
+        mute.widthAnchor()
+            .constraintEqualToConstant(widest)
+            .setActive(true);
         wire(&mute, target, sel!(mute:));
         let volume = slider(mtm, 0.0, 100.0);
         let volume_value = value_field(mtm, "", "%", 0);
@@ -859,7 +1026,10 @@ impl Inspector {
         let blank = NSView::new(mtm);
         let playback = form(
             mtm,
-            &[(&tr("Volume"), vec![&mute, &volume, &volume_value]), (&tr("Speed"), vec![&blank, &speed, &speed_value])],
+            &[
+                (&tr("Volume"), vec![&mute, &volume, &volume_value]),
+                (&tr("Speed"), vec![&blank, &speed, &speed_value]),
+            ],
             2,
         );
 
@@ -879,7 +1049,10 @@ impl Inspector {
         let offsets = [
             (slider(mtm, -100.0, 100.0), value_field(mtm, "+", " px", 0)),
             (slider(mtm, -100.0, 100.0), value_field(mtm, "+", " px", 0)),
-            (slider(mtm, ZOOM_MIN, ZOOM_MAX), value_field(mtm, "", "×", 2)),
+            (
+                slider(mtm, ZOOM_MIN, ZOOM_MAX),
+                value_field(mtm, "", "×", 2),
+            ),
         ];
         for ((control, field), tag) in offsets.iter().zip([HORIZONTAL, VERTICAL, ZOOM]) {
             tagged(control, field, tag, target);
@@ -897,18 +1070,30 @@ impl Inspector {
         pin_width(&placement, &mode);
         pin_width(&placement, &offset_rows);
 
-        let folder = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+        let folder =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
         folder.setControlSize(NSControlSize::Small);
         if let Some(menu) = folder.menu() {
             menu.setAutoenablesItems(false);
         }
-        folder.setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
+        folder.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         wire(&folder, target, sel!(moveFolder:));
         let library_form = folder.clone();
 
-        let reset = unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Reset to Defaults")), None, None, mtm) };
-        let remove =
-            unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Remove from Library")), None, None, mtm) };
+        let reset = unsafe {
+            NSButton::buttonWithTitle_target_action(&ns(&tr("Reset to Defaults")), None, None, mtm)
+        };
+        let remove = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns(&tr("Remove from Library")),
+                None,
+                None,
+                mtm,
+            )
+        };
         remove.setHasDestructiveAction(true);
         wire(&reset, target, sel!(resetSettings:));
         wire(&remove, target, sel!(removeItem:));
@@ -928,18 +1113,28 @@ impl Inspector {
 
         let recorder = Recorder::new(mtm, Bind::Item(item.id));
         recorder.setControlSize(NSControlSize::Small);
-        let scope = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+        let scope =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
         scope.setControlSize(NSControlSize::Small);
         for (_, name) in SCOPES {
             scope.addItemWithTitle(&ns(&tr(name)));
         }
-        scope.setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
+        scope.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         wire(&scope, target, sel!(hotkeyScope:));
         let clear = symbol_button(mtm, "xmark.circle.fill");
         clear.setToolTip(Some(&ns(&tr("Clear Shortcut"))));
         wire(&clear, target, sel!(clearHotkey:));
-        recorder.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
-        clear.setContentHuggingPriority_forOrientation(1000.0, NSLayoutConstraintOrientation::Horizontal);
+        recorder.setContentHuggingPriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        clear.setContentHuggingPriority_forOrientation(
+            1000.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         let keys = stack(mtm, &[&recorder, &clear], false);
         let shortcut = stack(mtm, &[&keys, &scope], true);
         pin_width(&shortcut, &keys);
@@ -965,7 +1160,9 @@ impl Inspector {
         sections.push(up(&buttons));
         for view in &sections {
             self.content.addArrangedSubview(view);
-            view.leadingAnchor().constraintEqualToAnchor_constant(&self.content.leadingAnchor(), INSET).setActive(true);
+            view.leadingAnchor()
+                .constraintEqualToAnchor_constant(&self.content.leadingAnchor(), INSET)
+                .setActive(true);
             view.trailingAnchor()
                 .constraintEqualToAnchor_constant(&self.content.trailingAnchor(), -INSET)
                 .setActive(true);
@@ -1003,14 +1200,26 @@ impl Inspector {
         };
         let settings = &item.settings;
         let silent = settings.muted || settings.volume <= 0.0;
-        if let Some(image) = folders::symbol(if silent { "speaker.slash.fill" } else { "speaker.wave.2.fill" }) {
+        if let Some(image) = folders::symbol(if silent {
+            "speaker.slash.fill"
+        } else {
+            "speaker.wave.2.fill"
+        }) {
             controls.mute.setImage(Some(&image));
         }
-        if let Some(image) = folders::symbol(if self.playing { "pause.fill" } else { "play.fill" }) {
+        if let Some(image) = folders::symbol(if self.playing {
+            "pause.fill"
+        } else {
+            "play.fill"
+        }) {
             controls.play.setImage(Some(&image));
         }
         let listening = self.listening.is_some();
-        let tint = if listening { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
+        let tint = if listening {
+            NSColor::controlAccentColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
         controls.listen.setContentTintColor(Some(&tint));
         let tip = if listening {
             tr("Stop listening; the desktop plays its own sound again")
@@ -1018,21 +1227,37 @@ impl Inspector {
             tr("Listen to the preview; the desktop copy is muted meanwhile")
         };
         controls.listen.setToolTip(Some(&ns(&tip)));
-        let volume = if settings.muted { 0.0 } else { settings.volume * 100.0 };
+        let volume = if settings.muted {
+            0.0
+        } else {
+            settings.volume * 100.0
+        };
         controls.volume.setDoubleValue(volume);
         controls.volume_value.setDoubleValue(volume);
-        controls.speed.setDoubleValue(speed_to_slider(settings.speed));
+        controls
+            .speed
+            .setDoubleValue(speed_to_slider(settings.speed));
         controls.speed_value.setDoubleValue(settings.speed);
         controls.mode.setSelectedSegment(fill_index(settings.mode));
-        fill_destination(&controls.destination, library.desktops, &self.desktops, &self.target);
-        let shifts = matches!(settings.mode, FillMode::Fill | FillMode::Center | FillMode::Custom);
+        fill_destination(
+            &controls.destination,
+            library.desktops,
+            &self.desktops,
+            &self.target,
+        );
+        let shifts = matches!(
+            settings.mode,
+            FillMode::Fill | FillMode::Center | FillMode::Custom
+        );
         let (width, height) = reach(item);
         let values = [
             (settings.x * width, width, shifts && width > 0.0),
             (settings.y * height, height, shifts && height > 0.0),
             (settings.zoom, 0.0, settings.mode == FillMode::Custom),
         ];
-        for (position, ((control, field), (value, span, enabled))) in controls.offsets.iter().zip(values).enumerate() {
+        for (position, ((control, field), (value, span, enabled))) in
+            controls.offsets.iter().zip(values).enumerate()
+        {
             if position < 2 {
                 let span = if span > 0.0 { span } else { 1.0 };
                 control.setMinValue(-span);
@@ -1054,12 +1279,20 @@ impl Inspector {
         let chosen = match (&item.hotkey, library.lock_follows) {
             (Some((_, scope)), _) => *scope,
             (None, true) => HotkeyScope::Desktop,
-            (None, false) => self.scopes.get(&item.id).copied().unwrap_or(HotkeyScope::Desktop),
+            (None, false) => self
+                .scopes
+                .get(&item.id)
+                .copied()
+                .unwrap_or(HotkeyScope::Desktop),
         };
-        controls.recorder.show_text(item.hotkey.as_ref().map(|(text, _)| text.as_str()));
+        controls
+            .recorder
+            .show_text(item.hotkey.as_ref().map(|(text, _)| text.as_str()));
         controls.recorder.set_scope(chosen);
-        let hint =
-            item.hotkey_problem.clone().unwrap_or_else(|| tr("Click, then press a shortcut. ⌫ clears it, ⎋ cancels."));
+        let hint = item
+            .hotkey_problem
+            .clone()
+            .unwrap_or_else(|| tr("Click, then press a shortcut. ⌫ clears it, ⎋ cancels."));
         controls.recorder.setToolTip(Some(&ns(&hint)));
         controls.scope.selectItemAtIndex(
             SCOPES
@@ -1072,16 +1305,24 @@ impl Inspector {
         controls.clear.setEnabled(item.hotkey.is_some());
 
         let mtm = self.controller.mtm();
-        let views: Vec<Retained<NSView>> =
-            markers(library, index, self.scope).iter().map(|marker| marker_view(mtm, marker)).collect();
+        let views: Vec<Retained<NSView>> = markers(library, index, self.scope)
+            .iter()
+            .map(|marker| marker_view(mtm, marker))
+            .collect();
         let refs: Vec<&NSView> = views.iter().map(|view| &**view).collect();
-        controls.markers.setViews_inGravity(&NSArray::from_slice(&refs), NSStackViewGravity::Leading);
+        controls
+            .markers
+            .setViews_inGravity(&NSArray::from_slice(&refs), NSStackViewGravity::Leading);
         controls.markers.setHidden(refs.is_empty());
 
         if let Some((player, _)) = &self.player {
             #[allow(clippy::cast_possible_truncation)]
             unsafe {
-                player.setVolume(if settings.volume > 0.0 { settings.volume as f32 } else { 1.0 });
+                player.setVolume(if settings.volume > 0.0 {
+                    settings.volume as f32
+                } else {
+                    1.0
+                });
                 player.setMuted(!listening);
                 if self.playing {
                     player.setRate(settings.speed as f32);
@@ -1102,7 +1343,8 @@ impl Inspector {
             let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(&item.path), None) };
             let player = unsafe { AVQueuePlayer::new(mtm) };
             let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
-            let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
+            let looper =
+                unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
             unsafe {
                 player.setMuted(true);
                 player.play();
@@ -1143,13 +1385,22 @@ impl Inspector {
 }
 
 fn marker_view(mtm: MainThreadMarker, marker: &Marker) -> Retained<NSView> {
-    let color = if marker.active { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
+    let color = if marker.active {
+        NSColor::controlAccentColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
     let glyph = match folders::symbol(marker.icon) {
         Some(image) => NSImageView::imageViewWithImage(&image, mtm),
         None => NSImageView::new(mtm),
     };
     glyph.setContentTintColor(Some(&color));
-    let text = label(mtm, &marker.text, &font(NSFont::smallSystemFontSize()), &color);
+    let text = label(
+        mtm,
+        &marker.text,
+        &font(NSFont::smallSystemFontSize()),
+        &color,
+    );
     let row = stack(mtm, &[&glyph, &text], false);
     row.setSpacing(4.0);
     row.setHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
@@ -1176,14 +1427,22 @@ fn fill_destination(popup: &NSPopUpButton, desktops: usize, chosen: &[usize], ta
             item.setAction(Some(sel!(destination:)));
         }
         item.setTag(tag);
-        item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+        item.setState(if on {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
         menu.addItem(&item);
     };
     entry(&trf("On %@", &[Arg::Text(place)]), TAG_ALL, false);
     entry(&tr("All Desktops"), TAG_ALL, chosen.is_empty());
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     for space in 0..desktops {
-        entry(&desktop_name(space), isize::try_from(space).unwrap_or(TAG_ALL), chosen.contains(&space));
+        entry(
+            &desktop_name(space),
+            isize::try_from(space).unwrap_or(TAG_ALL),
+            chosen.contains(&space),
+        );
     }
     popup.setMenu(Some(&menu));
 }
@@ -1233,20 +1492,26 @@ fn facts(item: &Item) -> (String, String) {
     let mut primary = vec![tr(kind_name(item.kind))];
     if item.width > 0 {
         let size = format!("{} × {}", item.width, item.height);
-        primary.push(match resolution(item).filter(|short| short.ends_with('p') || short == "4K") {
-            Some(short) => format!("{size} ({short})"),
-            None => size,
-        });
+        primary.push(
+            match resolution(item).filter(|short| short.ends_with('p') || short == "4K") {
+                Some(short) => format!("{size} ({short})"),
+                None => size,
+            },
+        );
     }
     if item.kind == ItemKind::Video && item.duration > 0.0 {
         primary.push(duration(item.duration));
     }
     let mut secondary: Vec<String> = Vec::new();
-    secondary.extend(item.codec.as_ref().map(|codec| match codec.to_lowercase().as_str() {
-        "hvc1" | "hev1" | "hevc" => "HEVC".to_string(),
-        "avc1" | "avc3" | "h264" => "H.264".to_string(),
-        other => other.to_uppercase(),
-    }));
+    secondary.extend(
+        item.codec
+            .as_ref()
+            .map(|codec| match codec.to_lowercase().as_str() {
+                "hvc1" | "hev1" | "hevc" => "HEVC".to_string(),
+                "avc1" | "avc3" | "h264" => "H.264".to_string(),
+                other => other.to_uppercase(),
+            }),
+    );
     if item.fps > 0.0 {
         secondary.push(format!("{:.0} fps", item.fps));
     }
@@ -1256,15 +1521,30 @@ fn facts(item: &Item) -> (String, String) {
 }
 
 fn reach(item: &Item) -> (f64, f64) {
-    let screen = MainThreadMarker::new().and_then(NSScreen::mainScreen).map_or(Size::new(3024.0, 1964.0), |screen| {
-        let frame = screen.frame();
-        let scale = screen.backingScaleFactor();
-        return Size::new(frame.size.width * scale, frame.size.height * scale);
-    });
+    let screen = MainThreadMarker::new()
+        .and_then(NSScreen::mainScreen)
+        .map_or(Size::new(3024.0, 1964.0), |screen| {
+            let frame = screen.frame();
+            let scale = screen.backingScaleFactor();
+            return Size::new(frame.size.width * scale, frame.size.height * scale);
+        });
     let settings = &item.settings;
     let media = Size::new(f64::from(item.width), f64::from(item.height));
-    let rect = geometry::resolve(settings.mode, Geometry { x: 0.0, y: 0.0, zoom: settings.zoom }, media, screen).rect;
-    return (((rect.w - screen.w) / 2.0).max(0.0).round(), ((rect.h - screen.h) / 2.0).max(0.0).round());
+    let rect = geometry::resolve(
+        settings.mode,
+        Geometry {
+            x: 0.0,
+            y: 0.0,
+            zoom: settings.zoom,
+        },
+        media,
+        screen,
+    )
+    .rect;
+    return (
+        ((rect.w - screen.w) / 2.0).max(0.0).round(),
+        ((rect.h - screen.h) / 2.0).max(0.0).round(),
+    );
 }
 
 fn fill_index(mode: FillMode) -> isize {

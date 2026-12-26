@@ -173,7 +173,9 @@ mod tests {
 
     fn paths() -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths { base: dir.path().join("data") };
+        let paths = Paths {
+            base: dir.path().join("data"),
+        };
         return (dir, paths);
     }
 
@@ -187,9 +189,15 @@ mod tests {
             }
         }
         assert!(paths.private_dir().join(".metadata_never_index").is_file());
-        let flags = fs::metadata(paths.private_dir()).expect("metadata").st_flags();
+        let flags = fs::metadata(paths.private_dir())
+            .expect("metadata")
+            .st_flags();
         assert_ne!(flags & libc::UF_HIDDEN, 0);
-        let mode = fs::metadata(paths.private_dir()).expect("metadata").permissions().mode() & 0o777;
+        let mode = fs::metadata(paths.private_dir())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, DIR_MODE);
     }
 
@@ -197,21 +205,42 @@ mod tests {
     fn ensure_is_idempotent_and_keeps_existing_files() {
         let (_guard, paths) = paths();
         paths.ensure().expect("first");
-        let kept = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("a.bin");
+        let kept = paths
+            .dir_for(DirKind::Wallpapers, Visibility::Private)
+            .join("a.bin");
         fs::write(&kept, b"x").expect("write");
         paths.ensure().expect("second");
         assert!(kept.exists());
-        assert_ne!(fs::metadata(paths.private_dir()).expect("metadata").st_flags() & libc::UF_HIDDEN, 0);
+        assert_ne!(
+            fs::metadata(paths.private_dir())
+                .expect("metadata")
+                .st_flags()
+                & libc::UF_HIDDEN,
+            0
+        );
     }
 
     #[test]
     fn dir_for_picks_by_visibility() {
         let (_guard, paths) = paths();
-        assert_eq!(paths.dir_for(DirKind::Wallpapers, Visibility::Public), paths.wallpapers_dir());
-        assert_eq!(paths.dir_for(DirKind::Thumbs, Visibility::Public), paths.thumbs_dir());
-        assert_eq!(paths.dir_for(DirKind::Stills, Visibility::Public), paths.stills_dir());
+        assert_eq!(
+            paths.dir_for(DirKind::Wallpapers, Visibility::Public),
+            paths.wallpapers_dir()
+        );
+        assert_eq!(
+            paths.dir_for(DirKind::Thumbs, Visibility::Public),
+            paths.thumbs_dir()
+        );
+        assert_eq!(
+            paths.dir_for(DirKind::Stills, Visibility::Public),
+            paths.stills_dir()
+        );
         for kind in [DirKind::Wallpapers, DirKind::Thumbs, DirKind::Stills] {
-            assert!(paths.dir_for(kind, Visibility::Private).starts_with(paths.private_dir()));
+            assert!(
+                paths
+                    .dir_for(kind, Visibility::Private)
+                    .starts_with(paths.private_dir())
+            );
         }
     }
 

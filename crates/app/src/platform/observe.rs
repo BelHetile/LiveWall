@@ -5,20 +5,25 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSApplicationDidChangeScreenParametersNotification, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject,
-    NSObjectProtocol, NSOperationQueue, NSProcessInfoPowerStateDidChangeNotification,
-    NSProcessInfoThermalStateDidChangeNotification, NSString,
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
+    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSOperationQueue,
+    NSProcessInfoPowerStateDidChangeNotification, NSProcessInfoThermalStateDidChangeNotification,
+    NSString,
 };
 
 use crate::app::{Event, post};
 
-type Subscription = (Retained<NSNotificationCenter>, Retained<ProtocolObject<dyn NSObjectProtocol>>);
+type Subscription = (
+    Retained<NSNotificationCenter>,
+    Retained<ProtocolObject<dyn NSObjectProtocol>>,
+);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -216,7 +221,11 @@ impl Observers {
             );
         }
 
-        return Self { subscriptions, lock_center: Some(lock_center), lock_observer: Some(lock_observer) };
+        return Self {
+            subscriptions,
+            lock_center: Some(lock_center),
+            lock_observer: Some(lock_observer),
+        };
     }
 }
 

@@ -17,7 +17,9 @@ use objc2_quartz_core::CALayer;
 use crate::app::{Event, post};
 
 pub fn desktop_icon_level() -> i64 {
-    return i64::from(CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey)) - 1;
+    return i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::DesktopIconWindowLevelKey,
+    )) - 1;
 }
 
 pub struct WallpaperWindow {
@@ -53,7 +55,8 @@ impl WallpaperWindow {
         window.setExcludedFromWindowsMenu(true);
         unsafe { window.setReleasedWhenClosed(false) };
 
-        let view = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
+        let view =
+            NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
         view.setWantsLayer(true);
         let root = view.layer().unwrap_or_else(CALayer::layer);
         root.setMasksToBounds(true);
@@ -72,7 +75,11 @@ impl WallpaperWindow {
             )
         };
 
-        return Self { window, root, occlusion };
+        return Self {
+            window,
+            root,
+            occlusion,
+        };
     }
 
     pub fn root(&self) -> &CALayer {
@@ -88,7 +95,10 @@ impl WallpaperWindow {
     }
 
     pub fn occluded(&self) -> bool {
-        return !self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+        return !self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
     }
 
     pub fn set_frame(&self, frame: CGRect) {
@@ -103,7 +113,8 @@ impl WallpaperWindow {
 impl Drop for WallpaperWindow {
     fn drop(&mut self) {
         unsafe {
-            NSNotificationCenter::defaultCenter().removeObserver(AsRef::<AnyObject>::as_ref(&*self.occlusion));
+            NSNotificationCenter::defaultCenter()
+                .removeObserver(AsRef::<AnyObject>::as_ref(&*self.occlusion));
         }
     }
 }

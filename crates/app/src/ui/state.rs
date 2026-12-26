@@ -11,11 +11,18 @@ pub fn duration(seconds: f64) -> String {
 pub const TAG_ALL: isize = -1;
 
 pub fn desktop_name(space: usize) -> String {
-    return trf("Desktop %ld", &[Arg::Int(i64::try_from(space + 1).unwrap_or(0))]);
+    return trf(
+        "Desktop %ld",
+        &[Arg::Int(i64::try_from(space + 1).unwrap_or(0))],
+    );
 }
 
 pub fn privacy_title(unlocked: bool) -> &'static str {
-    return if unlocked { key("Lock Private Folders") } else { key("Unlock Private Folders…") };
+    return if unlocked {
+        key("Lock Private Folders")
+    } else {
+        key("Unlock Private Folders…")
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +90,10 @@ impl Layout {
     ];
 
     pub fn index(self) -> isize {
-        let position = Self::ALL.iter().position(|(layout, _, _)| *layout == self).unwrap_or(0);
+        let position = Self::ALL
+            .iter()
+            .position(|(layout, _, _)| *layout == self)
+            .unwrap_or(0);
         return isize::try_from(position).unwrap_or(0);
     }
 
@@ -142,11 +152,15 @@ pub fn showing(library: &Library, scope: Scope) -> Showing {
             None => counts.push((item, 1)),
         }
     }
-    let main = counts.iter().fold(None::<(usize, usize)>, |best, &(item, count)| match best {
-        Some((_, top)) if top >= count => best,
-        _ => Some((item, count)),
-    });
-    return Showing { main: main.map(|(item, _)| item) };
+    let main = counts
+        .iter()
+        .fold(None::<(usize, usize)>, |best, &(item, count)| match best {
+            Some((_, top)) if top >= count => best,
+            _ => Some((item, count)),
+        });
+    return Showing {
+        main: main.map(|(item, _)| item),
+    };
 }
 
 pub struct Marker {
@@ -160,7 +174,11 @@ pub struct Marker {
 pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
     let targets = library.markers(item);
     let showing = library.showing(scope);
-    let mine: Vec<Target> = targets.iter().copied().filter(|target| *target != Target::Lock).collect();
+    let mine: Vec<Target> = targets
+        .iter()
+        .copied()
+        .filter(|target| *target != Target::Lock)
+        .collect();
     let mut out = Vec::new();
     if !mine.is_empty() {
         let spaces: Vec<String> = mine
@@ -179,10 +197,22 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         };
         let active = mine.iter().any(|target| showing.contains(target));
         let numbers = (!all).then(|| short.clone());
-        out.push(Marker { icon: "desktopcomputer", text: short, short: numbers, tip: long, active });
+        out.push(Marker {
+            icon: "desktopcomputer",
+            text: short,
+            short: numbers,
+            tip: long,
+            active,
+        });
     }
     if targets.contains(&Target::Lock) {
-        out.push(Marker { icon: "lock", text: tr("Lock"), short: None, tip: lock_tip(library), active: false });
+        out.push(Marker {
+            icon: "lock",
+            text: tr("Lock"),
+            short: None,
+            tip: lock_tip(library),
+            active: false,
+        });
     }
     return out;
 }
@@ -192,5 +222,13 @@ pub fn lock_tip(library: &Library) -> String {
         .lock
         .as_ref()
         .filter(|lock| lock.time > 0.0)
-        .map_or_else(|| tr("Lock Screen"), |lock| trf("Lock Screen · Frame at %@", &[Arg::Text(duration(lock.time))]));
+        .map_or_else(
+            || tr("Lock Screen"),
+            |lock| {
+                trf(
+                    "Lock Screen · Frame at %@",
+                    &[Arg::Text(duration(lock.time))],
+                )
+            },
+        );
 }

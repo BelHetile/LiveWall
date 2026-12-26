@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
-    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response, ResponseBody,
-    TransitionKind,
+    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response,
+    ResponseBody, TransitionKind,
 };
 use serde_json::Value;
 
@@ -185,7 +185,10 @@ enum FolderCommand {
         id: String,
         #[arg(long)]
         icon: Option<String>,
-        #[arg(long, help = "#RRGGBB, a tag color (red, orange, yellow, green, blue, purple, pink, gray) or none")]
+        #[arg(
+            long,
+            help = "#RRGGBB, a tag color (red, orange, yellow, green, blue, purple, pink, gray) or none"
+        )]
         color: Option<String>,
     },
 }
@@ -242,11 +245,23 @@ struct TransitionArgs {
     transition: Option<TransitionKind>,
     #[arg(long, help = "Transition duration in seconds")]
     duration: Option<f64>,
-    #[arg(long, allow_hyphen_values = true, help = "Bezier control points as a,b,c,d")]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Bezier control points as a,b,c,d"
+    )]
     bezier: Option<String>,
-    #[arg(long, allow_negative_numbers = true, help = "Wipe and wave angle in degrees")]
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        help = "Wipe and wave angle in degrees"
+    )]
     angle: Option<f64>,
-    #[arg(long, allow_hyphen_values = true, help = "Circle origin: x,y or an alias such as center")]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Circle origin: x,y or an alias such as center"
+    )]
     pos: Option<String>,
     #[arg(long, help = "Flip the y axis of --pos")]
     invert_y: bool,
@@ -308,9 +323,11 @@ impl TargetArgs {
     fn build(self) -> Result<ApplyTarget, String> {
         return match self.target {
             TargetKind::Default => Ok(ApplyTarget::Default),
-            TargetKind::Space => {
-                Ok(ApplyTarget::Space { space: self.target_id.ok_or("--target-id is required for --target space")? })
-            }
+            TargetKind::Space => Ok(ApplyTarget::Space {
+                space: self
+                    .target_id
+                    .ok_or("--target-id is required for --target space")?,
+            }),
         };
     }
 }
@@ -320,7 +337,11 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
-            let code = if error.use_stderr() { EXIT_USAGE } else { EXIT_OK };
+            let code = if error.use_stderr() {
+                EXIT_USAGE
+            } else {
+                EXIT_OK
+            };
             return ExitCode::from(code);
         }
     };
@@ -370,7 +391,9 @@ fn connect() -> Result<UnixStream, u8> {
             return Err(EXIT_NOT_RUNNING);
         }
     };
-    if stream.set_read_timeout(Some(TIMEOUT)).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() {
+    if stream.set_read_timeout(Some(TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(TIMEOUT)).is_err()
+    {
         eprintln!("lwctl: cannot configure socket timeouts");
         return Err(EXIT_NOT_RUNNING);
     }
@@ -378,7 +401,11 @@ fn connect() -> Result<UnixStream, u8> {
 }
 
 fn cleared(value: String) -> String {
-    return if value.eq_ignore_ascii_case("none") { String::new() } else { value };
+    return if value.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        value
+    };
 }
 
 fn build_request(command: Command) -> Result<Request, String> {
@@ -388,9 +415,15 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::TogglePause => Request::TogglePause,
         Command::Mute => Request::Mute,
         Command::Unmute => Request::Unmute,
-        Command::Next { transition } => Request::Next { transition: transition.build()? },
-        Command::Previous { transition } => Request::Previous { transition: transition.build()? },
-        Command::Random { transition } => Request::Random { transition: transition.build()? },
+        Command::Next { transition } => Request::Next {
+            transition: transition.build()?,
+        },
+        Command::Previous { transition } => Request::Previous {
+            transition: transition.build()?,
+        },
+        Command::Random { transition } => Request::Random {
+            transition: transition.build()?,
+        },
         Command::Status => Request::Status,
         Command::Current => Request::Current,
         Command::Quit => Request::Quit,
@@ -410,36 +443,74 @@ fn build_request(command: Command) -> Result<Request, String> {
             FolderCommand::Create { name } => Request::FolderCreate { name },
             FolderCommand::Rename { id, name } => Request::FolderRename { id, name },
             FolderCommand::Delete { id } => Request::FolderDelete { id },
-            FolderCommand::Lock { id, locked, hidden } => Request::FolderLock { id, locked, hidden },
-            FolderCommand::Style { id, icon, color } => {
-                Request::FolderStyle { id, icon: icon.map(cleared), color: color.map(cleared) }
+            FolderCommand::Lock { id, locked, hidden } => {
+                Request::FolderLock { id, locked, hidden }
             }
+            FolderCommand::Style { id, icon, color } => Request::FolderStyle {
+                id,
+                icon: icon.map(cleared),
+                color: color.map(cleared),
+            },
         },
         Command::Icon(command) => match command {
             IconCommand::Import { path } => Request::IconImport {
-                path: std::path::absolute(&path).map_err(|error| error.to_string())?.to_string_lossy().into_owned(),
+                path: std::path::absolute(&path)
+                    .map_err(|error| error.to_string())?
+                    .to_string_lossy()
+                    .into_owned(),
             },
             IconCommand::List => Request::IconList,
             IconCommand::Remove { icon } => Request::IconRemove { icon },
         },
         Command::LockScreen(command) => match command {
-            LockScreenCommand::Set { item, time } => Request::LockScreen { item: Some(item), time },
-            LockScreenCommand::Clear => Request::LockScreen { item: None, time: None },
+            LockScreenCommand::Set { item, time } => Request::LockScreen {
+                item: Some(item),
+                time,
+            },
+            LockScreenCommand::Clear => Request::LockScreen {
+                item: None,
+                time: None,
+            },
         },
-        Command::Apply { item, target, transition } => {
-            Request::Apply { item, target: target.build()?, transition: transition.build()? }
-        }
-        Command::SetGeometry { item, mode, x, y, zoom } => {
-            Request::SetGeometry { item, mode, geometry: Geometry { x, y, zoom } }
-        }
-        Command::SetItem { item, volume, speed, muted, still_time } => {
-            Request::SetItem { item, volume, speed, muted, still_time }
-        }
+        Command::Apply {
+            item,
+            target,
+            transition,
+        } => Request::Apply {
+            item,
+            target: target.build()?,
+            transition: transition.build()?,
+        },
+        Command::SetGeometry {
+            item,
+            mode,
+            x,
+            y,
+            zoom,
+        } => Request::SetGeometry {
+            item,
+            mode,
+            geometry: Geometry { x, y, zoom },
+        },
+        Command::SetItem {
+            item,
+            volume,
+            speed,
+            muted,
+            still_time,
+        } => Request::SetItem {
+            item,
+            volume,
+            speed,
+            muted,
+            still_time,
+        },
         Command::ItemHotkey { item, combo, scope } => Request::ItemHotkey { item, combo, scope },
         Command::Settings(command) => match command {
             SettingsCommand::Get => Request::SettingsGet,
             SettingsCommand::Set { patch } => {
-                let patch: Value = serde_json::from_str(&patch).map_err(|error| error.to_string())?;
+                let patch: Value =
+                    serde_json::from_str(&patch).map_err(|error| error.to_string())?;
                 Request::SettingsSet { patch }
             }
         },
@@ -468,7 +539,9 @@ fn build_request(command: Command) -> Result<Request, String> {
 
 fn exchange(stream: &mut UnixStream, request: Request) -> Result<(Response, String), String> {
     let frame = proto::encode(&RequestEnvelope::new(request));
-    stream.write_all(&frame).map_err(|error| error.to_string())?;
+    stream
+        .write_all(&frame)
+        .map_err(|error| error.to_string())?;
     stream.flush().map_err(|error| error.to_string())?;
     let (response, raw) = read_response(stream)?;
     return Ok((response, raw));
@@ -477,7 +550,9 @@ fn exchange(stream: &mut UnixStream, request: Request) -> Result<(Response, Stri
 fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).map_err(|error| error.to_string())?;
+    reader
+        .read_until(b'\n', &mut line)
+        .map_err(|error| error.to_string())?;
     if line.is_empty() {
         return Err("app closed the connection".into());
     }

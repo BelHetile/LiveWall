@@ -31,35 +31,59 @@ pub struct Registry<K, S> {
 
 impl<K, S> Clone for Registry<K, S> {
     fn clone(&self) -> Self {
-        return Self { records: Arc::clone(&self.records), handle: self.handle.clone() };
+        return Self {
+            records: Arc::clone(&self.records),
+            handle: self.handle.clone(),
+        };
     }
 }
 
 impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
     pub fn new(handle: Handle) -> Self {
-        return Self { records: Arc::new(Mutex::new(BTreeMap::new())), handle };
+        return Self {
+            records: Arc::new(Mutex::new(BTreeMap::new())),
+            handle,
+        };
     }
 
     pub fn insert(&self, key: K) -> bool {
         let Ok(mut records) = self.records.lock() else {
             return false;
         };
-        if records.get(&key).is_some_and(|record| !record.state.is_terminal()) {
+        if records
+            .get(&key)
+            .is_some_and(|record| !record.state.is_terminal())
+        {
             return false;
         }
-        records.insert(key, Record { state: S::queued(), cancel: None, cancelled: false });
+        records.insert(
+            key,
+            Record {
+                state: S::queued(),
+                cancel: None,
+                cancelled: false,
+            },
+        );
         return true;
     }
 
     pub fn status(&self, key: &K) -> Option<S> {
-        return self.records.lock().ok()?.get(key).map(|record| record.state.clone());
+        return self
+            .records
+            .lock()
+            .ok()?
+            .get(key)
+            .map(|record| record.state.clone());
     }
 
     pub fn snapshot(&self) -> Vec<(K, S)> {
         let Ok(records) = self.records.lock() else {
             return Vec::new();
         };
-        return records.iter().map(|(key, record)| (key.clone(), record.state.clone())).collect();
+        return records
+            .iter()
+            .map(|(key, record)| (key.clone(), record.state.clone()))
+            .collect();
     }
 
     pub fn update(&self, key: &K, apply: impl FnOnce(&mut S)) {
@@ -124,7 +148,9 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
         self.handle.spawn(async move {
             tokio::time::sleep(EVICT_AFTER).await;
             if let Ok(mut records) = records.lock()
-                && records.get(&key).is_none_or(|record| record.state.is_terminal())
+                && records
+                    .get(&key)
+                    .is_none_or(|record| record.state.is_terminal())
             {
                 records.remove(&key);
             }

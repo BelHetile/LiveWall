@@ -66,10 +66,16 @@ impl Stills {
 }
 
 fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        if keep.contains(&entry.file_name()) || path.extension().is_none_or(|extension| extension != STILL_EXTENSION) {
+        if keep.contains(&entry.file_name())
+            || path
+                .extension()
+                .is_none_or(|extension| extension != STILL_EXTENSION)
+        {
             continue;
         }
         if let Err(error) = fs::remove_file(&path) {
@@ -119,10 +125,16 @@ impl Engine {
     pub fn desktop_targets(&self) -> Vec<Target> {
         let mut targets: Vec<Target> = Vec::new();
         for surface in self.surfaces.values() {
-            if targets.iter().any(|target| target.space == surface.spec.key.space) {
+            if targets
+                .iter()
+                .any(|target| target.space == surface.spec.key.space)
+            {
                 continue;
             }
-            targets.push(Target { space: surface.spec.key.space.clone(), display_id: self.display.id });
+            targets.push(Target {
+                space: surface.spec.key.space.clone(),
+                display_id: self.display.id,
+            });
         }
         return targets;
     }
@@ -138,7 +150,8 @@ impl Engine {
     }
 
     fn sweep_stills(&self) {
-        self.stills.sweep(self.desktop.stills_in_use().chain(self.unload.stills()));
+        self.stills
+            .sweep(self.desktop.stills_in_use().chain(self.unload.stills()));
     }
 
     fn desktop_stills(&mut self, library: &Library) -> (Vec<Target>, BTreeMap<String, String>) {
@@ -148,18 +161,29 @@ impl Engine {
         return (targets, stills);
     }
 
-    fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
+    fn resolve_stills(
+        &mut self,
+        library: &Library,
+        targets: &[Target],
+    ) -> (BTreeMap<String, String>, Vec<String>) {
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
-            let Some((item_id, time)) = still_choice(library, &target.space, self.reveal, self.follow_lock) else {
+            let Some((item_id, time)) =
+                still_choice(library, &target.space, self.reveal, self.follow_lock)
+            else {
                 if library.blanked(&target.space) {
                     blanked.push(target.space.clone());
                 }
                 continue;
             };
-            let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else { continue };
-            if let Still::Ready(path) = self.stills.ensure(item, f64::from(time), library.visibility(item)) {
+            let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else {
+                continue;
+            };
+            if let Still::Ready(path) =
+                self.stills
+                    .ensure(item, f64::from(time), library.visibility(item))
+            {
                 stills.insert(target.space.clone(), path);
             }
         }
@@ -167,7 +191,12 @@ impl Engine {
     }
 }
 
-pub fn still_choice(library: &Library, space: &str, reveal: bool, follow_lock: bool) -> Option<(ItemId, f32)> {
+pub fn still_choice(
+    library: &Library,
+    space: &str,
+    reveal: bool,
+    follow_lock: bool,
+) -> Option<(ItemId, f32)> {
     let shown = |id: &ItemId| reveal || !library.is_private_id(*id);
     if let Some(lock) = library.placement.lock.filter(|_| !follow_lock)
         && let Some(item) = library.playable_item(Some(lock.item).filter(shown))
@@ -175,7 +204,11 @@ pub fn still_choice(library: &Library, space: &str, reveal: bool, follow_lock: b
         return Some((item, lock.time));
     }
     let item = library.playable_item(library.resolve(Some(space), reveal))?;
-    let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
+    let time = library
+        .items
+        .iter()
+        .find(|entry| entry.id == item)?
+        .still_time;
     return Some((item, time));
 }
 
@@ -236,7 +269,10 @@ mod tests {
     #[test]
     fn the_desktop_picture_follows_what_the_desktop_shows() {
         let (library, open, hidden) = private_desktop();
-        assert_eq!(still_choice(&library, "S", true, false), Some((hidden, 4.0)));
+        assert_eq!(
+            still_choice(&library, "S", true, false),
+            Some((hidden, 4.0))
+        );
         assert_eq!(
             still_choice(&library, "S", false, false),
             Some((open, 1.0)),
@@ -247,17 +283,29 @@ mod tests {
     #[test]
     fn a_private_lock_screen_follows_the_same_rule() {
         let (mut library, open, hidden) = private_desktop();
-        library.placement.lock = Some(LockAssignment { item: hidden, time: 7.0 });
-        assert_eq!(still_choice(&library, "S", true, false), Some((hidden, 7.0)));
+        library.placement.lock = Some(LockAssignment {
+            item: hidden,
+            time: 7.0,
+        });
+        assert_eq!(
+            still_choice(&library, "S", true, false),
+            Some((hidden, 7.0))
+        );
         assert_eq!(still_choice(&library, "S", false, false), Some((open, 1.0)));
-        library.placement.lock = Some(LockAssignment { item: open, time: 2.0 });
+        library.placement.lock = Some(LockAssignment {
+            item: open,
+            time: 2.0,
+        });
         assert_eq!(still_choice(&library, "S", false, false), Some((open, 2.0)));
     }
 
     #[test]
     fn following_the_wallpaper_ignores_the_pinned_lock_screen() {
         let (mut library, open, hidden) = private_desktop();
-        library.placement.lock = Some(LockAssignment { item: open, time: 2.0 });
+        library.placement.lock = Some(LockAssignment {
+            item: open,
+            time: 2.0,
+        });
         assert_eq!(still_choice(&library, "S", true, true), Some((hidden, 4.0)));
         assert_eq!(still_choice(&library, "S", true, false), Some((open, 2.0)));
     }
@@ -279,7 +327,13 @@ mod tests {
     #[test]
     fn a_space_assignment_wins_over_the_default() {
         let (mut library, open, hidden) = private_desktop();
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(open), geometry_override: None });
+        library.placement.spaces.insert(
+            "S".into(),
+            Assignment {
+                item: Some(open),
+                geometry_override: None,
+            },
+        );
         assert_eq!(still_choice(&library, "S", true, false), Some((open, 1.0)));
         assert_eq!(still_choice(&library, "S", false, false), Some((open, 1.0)));
         let _ = hidden;

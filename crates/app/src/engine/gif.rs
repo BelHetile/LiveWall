@@ -5,7 +5,8 @@ use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSTimer;
 use objc2_image_io::{
-    CGImageSource, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime,
+    CGImageSource, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
+    kCGImagePropertyGIFUnclampedDelayTime,
 };
 use objc2_quartz_core::{CALayer, kCAGravityResize};
 
@@ -90,7 +91,9 @@ impl GifNode {
     }
 
     pub fn paused_seconds(&self) -> f64 {
-        return self.paused_since.map_or(0.0, |since| since.elapsed().as_secs_f64());
+        return self
+            .paused_since
+            .map_or(0.0, |since| since.elapsed().as_secs_f64());
     }
 
     pub fn cached_bytes(&self) -> usize {
@@ -117,9 +120,15 @@ impl GifNode {
     }
 
     fn schedule(&mut self) {
-        let delay = self.delays.get(self.index).copied().unwrap_or(GIF_DEFAULT_DELAY);
+        let delay = self
+            .delays
+            .get(self.index)
+            .copied()
+            .unwrap_or(GIF_DEFAULT_DELAY);
         let item = self.item;
-        self.timer = Some(schedule_timer(delay, false, move || Event::GifTick { item }));
+        self.timer = Some(schedule_timer(delay, false, move || Event::GifTick {
+            item,
+        }));
     }
 
     fn show_current(&mut self) {
@@ -169,7 +178,10 @@ impl GifNode {
 }
 
 pub fn delay_seconds(unclamped: Option<f64>, delay: Option<f64>) -> f64 {
-    let Some(raw) = unclamped.filter(|value| *value > 0.0).or(delay.filter(|value| *value > 0.0)) else {
+    let Some(raw) = unclamped
+        .filter(|value| *value > 0.0)
+        .or(delay.filter(|value| *value > 0.0))
+    else {
         return GIF_DEFAULT_DELAY;
     };
     if raw < GIF_TINY_DELAY {
@@ -178,12 +190,18 @@ pub fn delay_seconds(unclamped: Option<f64>, delay: Option<f64>) -> f64 {
     return raw.max(GIF_MIN_DELAY);
 }
 
-pub fn frames_to_evict(frame_bytes: &[usize], current: usize, total_bytes: usize, budget: usize) -> Vec<usize> {
+pub fn frames_to_evict(
+    frame_bytes: &[usize],
+    current: usize,
+    total_bytes: usize,
+    budget: usize,
+) -> Vec<usize> {
     if total_bytes <= budget {
         return Vec::new();
     }
-    let mut order: Vec<usize> =
-        (0..frame_bytes.len()).filter(|index| frame_bytes[*index] > 0 && *index != current).collect();
+    let mut order: Vec<usize> = (0..frame_bytes.len())
+        .filter(|index| frame_bytes[*index] > 0 && *index != current)
+        .collect();
     let distance = |index: usize| -> usize {
         return index.abs_diff(current);
     };
@@ -206,10 +224,14 @@ fn frame_delays(source: &CGImageSource) -> Vec<f64> {
     for index in 0..count {
         let properties = unsafe { source.properties_at_index(index, None) };
         let raw = properties.and_then(|properties| {
-            let properties: &CFDictionary<CFString, CFType> = unsafe { properties.cast_unchecked() };
+            let properties: &CFDictionary<CFString, CFType> =
+                unsafe { properties.cast_unchecked() };
             let gif = properties.get(unsafe { kCGImagePropertyGIFDictionary })?;
             let gif = downcast_dict(Some(&gif))?;
-            let unclamped = cf_f64(gif.get(unsafe { kCGImagePropertyGIFUnclampedDelayTime }).as_deref());
+            let unclamped = cf_f64(
+                gif.get(unsafe { kCGImagePropertyGIFUnclampedDelayTime })
+                    .as_deref(),
+            );
             let delay = cf_f64(gif.get(unsafe { kCGImagePropertyGIFDelayTime }).as_deref());
             return Some((unclamped, delay));
         });

@@ -52,16 +52,31 @@ impl Engine {
             .map(|(item, _)| *item)
             .collect();
         for item in playing {
-            let Some(video) = self.nodes.get(&item).and_then(Node::video) else { continue };
+            let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+                continue;
+            };
             let baseline = video.current_time();
-            self.wake.checks.insert(item, Check { baseline, attempts: 0 });
+            self.wake.checks.insert(
+                item,
+                Check {
+                    baseline,
+                    attempts: 0,
+                },
+            );
             self.wake.schedule(item, SETTLE_SECONDS);
         }
     }
 
     pub fn on_wake_check(&mut self, item: ItemId) {
-        let Some(check) = self.wake.checks.remove(&item) else { return };
-        let Some(video) = self.nodes.get_mut(&item).and_then(Node::video_mut).filter(|video| video.is_playing()) else {
+        let Some(check) = self.wake.checks.remove(&item) else {
+            return;
+        };
+        let Some(video) = self
+            .nodes
+            .get_mut(&item)
+            .and_then(Node::video_mut)
+            .filter(|video| video.is_playing())
+        else {
             return;
         };
         if advanced(check.baseline, video.current_time(), PROGRESS_EPSILON) {
@@ -71,7 +86,13 @@ impl Engine {
             0 => {
                 video.nudge();
                 let baseline = video.current_time();
-                self.wake.checks.insert(item, Check { baseline, attempts: 1 });
+                self.wake.checks.insert(
+                    item,
+                    Check {
+                        baseline,
+                        attempts: 1,
+                    },
+                );
                 self.wake.schedule(item, RECHECK_SECONDS);
             }
             1 => {
@@ -80,7 +101,9 @@ impl Engine {
                     .wake
                     .rebuilds
                     .get(&item)
-                    .map_or_else(Vec::new, |times| times.iter().map(|at| now.duration_since(*at)).collect());
+                    .map_or_else(Vec::new, |times| {
+                        times.iter().map(|at| now.duration_since(*at)).collect()
+                    });
                 if !rebuild_allowed(&ages, REBUILD_WINDOW, REBUILD_LIMIT) {
                     return;
                 }
@@ -120,8 +143,16 @@ mod tests {
     #[test]
     fn rebuilds_are_limited_to_two_per_window() {
         assert!(rebuild_allowed(&[], REBUILD_WINDOW, REBUILD_LIMIT));
-        assert!(rebuild_allowed(&[Duration::from_secs(1)], REBUILD_WINDOW, REBUILD_LIMIT));
-        assert!(!rebuild_allowed(&[Duration::from_secs(1), Duration::from_secs(2)], REBUILD_WINDOW, REBUILD_LIMIT));
+        assert!(rebuild_allowed(
+            &[Duration::from_secs(1)],
+            REBUILD_WINDOW,
+            REBUILD_LIMIT
+        ));
+        assert!(!rebuild_allowed(
+            &[Duration::from_secs(1), Duration::from_secs(2)],
+            REBUILD_WINDOW,
+            REBUILD_LIMIT
+        ));
     }
 
     #[test]

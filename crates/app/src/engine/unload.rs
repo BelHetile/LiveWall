@@ -53,7 +53,10 @@ impl Unload {
     }
 
     fn reschedule(&mut self, item: ItemId, paused_seconds: f64, stop_after: u32) {
-        self.schedule_in(item, (f64::from(stop_after) - paused_seconds).ceil().max(1.0));
+        self.schedule_in(
+            item,
+            (f64::from(stop_after) - paused_seconds).ceil().max(1.0),
+        );
     }
 
     pub fn cancel(&mut self, item: ItemId) {
@@ -79,14 +82,24 @@ impl Unload {
             .waiting
             .values()
             .map(|waiting| waiting.path.as_str())
-            .chain(self.unloaded.values().map(|unloaded| unloaded.still.as_str()));
+            .chain(
+                self.unloaded
+                    .values()
+                    .map(|unloaded| unloaded.still.as_str()),
+            );
     }
 }
 
 impl Engine {
     pub fn check_cover(&mut self, item: ItemId) {
-        let Some((_, since)) = self.unload.covers.get(&item) else { return };
-        let drawn = self.nodes.get(&item).and_then(Node::video).is_none_or(VideoNode::shows_frame);
+        let Some((_, since)) = self.unload.covers.get(&item) else {
+            return;
+        };
+        let drawn = self
+            .nodes
+            .get(&item)
+            .and_then(Node::video)
+            .is_none_or(VideoNode::shows_frame);
         if drawn || since.elapsed() >= COVER_LIMIT {
             self.unload.uncover(item);
             return;
@@ -107,8 +120,12 @@ impl Engine {
     }
 
     pub(super) fn finish_unload_wait(&mut self, item: ItemId, path: &str, library: &Library) {
-        let Some(time) =
-            self.unload.waiting.get(&item).filter(|waiting| waiting.path == path).map(|waiting| waiting.time)
+        let Some(time) = self
+            .unload
+            .waiting
+            .get(&item)
+            .filter(|waiting| waiting.path == path)
+            .map(|waiting| waiting.time)
         else {
             return;
         };
@@ -117,7 +134,9 @@ impl Engine {
     }
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
+        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+            return;
+        };
         let video = VideoNode::new(self.mtm, item, &entry.path);
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
@@ -136,7 +155,9 @@ impl Engine {
     }
 
     fn unload_video_tick(&mut self, item: ItemId, library: &Library, stop_after: u32) {
-        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+            return;
+        };
         if video.is_playing() {
             return;
         }
@@ -145,18 +166,25 @@ impl Engine {
             self.unload.reschedule(item, paused, stop_after);
             return;
         }
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
+        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+            return;
+        };
         let time = video.current_time();
         match self.stills.ensure(entry, time, library.visibility(entry)) {
             Still::Ready(path) => self.perform_unload(item, &path, time, library),
             Still::Pending(path) => {
-                self.unload.waiting.entry(item).or_insert(Waiting { path, time });
+                self.unload
+                    .waiting
+                    .entry(item)
+                    .or_insert(Waiting { path, time });
             }
         }
     }
 
     fn unload_gif_tick(&mut self, item: ItemId, stop_after: u32) {
-        let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) else { return };
+        let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) else {
+            return;
+        };
         let bytes = gif.cached_bytes();
         if gif.playing || bytes == 0 {
             return;
@@ -171,18 +199,30 @@ impl Engine {
     }
 
     fn perform_unload(&mut self, item: ItemId, still_path: &str, time: f64, library: &Library) {
-        let Some(node) = self.nodes.get(&item) else { return };
-        let Some(image) = ImageNode::new(still_path) else { return };
+        let Some(node) = self.nodes.get(&item) else {
+            return;
+        };
+        let Some(image) = ImageNode::new(still_path) else {
+            return;
+        };
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
         without_actions(|| {
-            let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else { return };
+            let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else {
+                return;
+            };
             for key in &keys {
                 self.attach(item, key);
             }
             self.apply_frames(library);
             old.layers_mut().clear();
         });
-        self.unload.unloaded.insert(item, Unloaded { time, still: still_path.to_string() });
+        self.unload.unloaded.insert(
+            item,
+            Unloaded {
+                time,
+                still: still_path.to_string(),
+            },
+        );
         tracing::info!(%item, "unloaded paused video to a still frame");
     }
 }

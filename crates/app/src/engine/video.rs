@@ -3,8 +3,8 @@ use std::time::Instant;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_av_foundation::{
-    AVAsynchronousKeyValueLoading, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
-    AVQueuePlayer, AVURLAsset,
+    AVAsynchronousKeyValueLoading, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer,
+    AVPlayerLooper, AVQueuePlayer, AVURLAsset,
 };
 use objc2_core_media::{CMTime, kCMTimeZero};
 use objc2_foundation::{NSArray, NSString};
@@ -60,11 +60,17 @@ impl VideoNode {
 
     fn load(&self) {
         let item = self.item;
-        let keys = NSArray::from_retained_slice(&[NSString::from_str("duration"), NSString::from_str("tracks")]);
+        let keys = NSArray::from_retained_slice(&[
+            NSString::from_str("duration"),
+            NSString::from_str("tracks"),
+        ]);
         let block = block2::RcBlock::new(move || {
             post(Event::VideoLoaded { item });
         });
-        unsafe { self.asset.loadValuesAsynchronouslyForKeys_completionHandler(&keys, Some(&block)) };
+        unsafe {
+            self.asset
+                .loadValuesAsynchronouslyForKeys_completionHandler(&keys, Some(&block));
+        };
     }
 
     pub fn on_loaded(&mut self, mtm: MainThreadMarker) {
@@ -73,11 +79,16 @@ impl VideoNode {
         }
         self.size = video_size(&self.asset);
         let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
-        let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) };
+        let looper = unsafe {
+            AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item)
+        };
         self.looper = Some(looper);
         self.loaded = true;
         if let Some(seconds) = self.pending_seek.take() {
-            unsafe { self.player.seekToTime(CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE)) };
+            unsafe {
+                self.player
+                    .seekToTime(CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE));
+            };
         }
     }
 
@@ -120,7 +131,9 @@ impl VideoNode {
     }
 
     pub fn paused_seconds(&self) -> f64 {
-        return self.paused_since.map_or(0.0, |since| since.elapsed().as_secs_f64());
+        return self
+            .paused_since
+            .map_or(0.0, |since| since.elapsed().as_secs_f64());
     }
 
     pub fn current_time(&self) -> f64 {
@@ -157,14 +170,21 @@ impl VideoNode {
             player.setMuted(self.player.isMuted());
             player.setVolume(self.player.volume());
         }
-        for layer in self.layers.iter().filter_map(|layer| layer.downcast_ref::<AVPlayerLayer>()) {
+        for layer in self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.downcast_ref::<AVPlayerLayer>())
+        {
             unsafe { layer.setPlayer(Some(&player)) };
         }
         self.player = player;
         let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
-        self.looper = Some(unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) });
+        self.looper = Some(unsafe {
+            AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item)
+        });
         unsafe {
-            self.player.seekToTime(CMTime::with_seconds(time.max(0.0), CM_TIMESCALE));
+            self.player
+                .seekToTime(CMTime::with_seconds(time.max(0.0), CM_TIMESCALE));
             if self.playing {
                 self.player.play();
                 self.player.setRate(self.speed);
@@ -186,7 +206,9 @@ impl VideoNode {
 
     pub fn shows_frame(&self) -> bool {
         return self.layers.iter().all(|layer| {
-            layer.downcast_ref::<AVPlayerLayer>().is_some_and(|layer| unsafe { layer.isReadyForDisplay() })
+            layer
+                .downcast_ref::<AVPlayerLayer>()
+                .is_some_and(|layer| unsafe { layer.isReadyForDisplay() })
         });
     }
 }

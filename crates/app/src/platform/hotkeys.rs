@@ -79,7 +79,13 @@ unsafe extern "C" {
         attributes: u32,
         out_event: *mut *mut c_void,
     ) -> i32;
-    fn SetEventParameter(event: *mut c_void, name: u32, kind: u32, size: usize, data: *const c_void) -> i32;
+    fn SetEventParameter(
+        event: *mut c_void,
+        name: u32,
+        kind: u32,
+        size: usize,
+        data: *const c_void,
+    ) -> i32;
     fn SendEventToEventTarget(event: *mut c_void, target: *mut c_void) -> i32;
     fn ReleaseEvent(event: *mut c_void) -> i32;
 }
@@ -99,9 +105,16 @@ impl RegisterError {
     }
 }
 
-unsafe extern "C" fn event_handler(_call: *mut c_void, event: *mut c_void, _user: *mut c_void) -> i32 {
+unsafe extern "C" fn event_handler(
+    _call: *mut c_void,
+    event: *mut c_void,
+    _user: *mut c_void,
+) -> i32 {
     return unsafe {
-        let mut id = EventHotKeyId { signature: 0, id: 0 };
+        let mut id = EventHotKeyId {
+            signature: 0,
+            id: 0,
+        };
         let status = GetEventParameter(
             event,
             PARAM_DIRECT_OBJECT,
@@ -147,7 +160,10 @@ impl Hotkeys {
         let target = unsafe { GetApplicationEventTarget() };
         let mut handler: *mut c_void = ptr::null_mut();
         if !target.is_null() {
-            let spec = EventTypeSpec { event_class: KEYBOARD_CLASS, event_kind: HOTKEY_PRESSED };
+            let spec = EventTypeSpec {
+                event_class: KEYBOARD_CLASS,
+                event_kind: HOTKEY_PRESSED,
+            };
             let status = unsafe {
                 InstallEventHandler(
                     target,
@@ -172,7 +188,11 @@ impl Hotkeys {
         };
     }
 
-    pub fn register(&mut self, action: HotkeyAction, combo: &KeyCombo) -> Result<(), RegisterError> {
+    pub fn register(
+        &mut self,
+        action: HotkeyAction,
+        combo: &KeyCombo,
+    ) -> Result<(), RegisterError> {
         if crate::dev::isolated() {
             return Ok(());
         }
@@ -185,10 +205,20 @@ impl Hotkeys {
             return Err(RegisterError::Failed(PARAM_ERR));
         };
         let mask = hotkey::modifier_mask(&combo.modifiers);
-        let id = EventHotKeyId { signature: SIGNATURE, id: hotkey::registration_id(action) };
+        let id = EventHotKeyId {
+            signature: SIGNATURE,
+            id: hotkey::registration_id(action),
+        };
         let mut reference: *mut c_void = ptr::null_mut();
         let status = unsafe {
-            RegisterEventHotKey(code, mask, id, self.target, HOTKEY_EXCLUSIVE, ptr::from_mut(&mut reference))
+            RegisterEventHotKey(
+                code,
+                mask,
+                id,
+                self.target,
+                HOTKEY_EXCLUSIVE,
+                ptr::from_mut(&mut reference),
+            )
         };
         if status != 0 {
             return Err(RegisterError::from_status(status));
@@ -231,10 +261,20 @@ impl Hotkeys {
             self.next_item = self.next_item.wrapping_add(1).max(hotkey::ITEM_BASE);
             number
         };
-        let id = EventHotKeyId { signature: SIGNATURE, id: number };
+        let id = EventHotKeyId {
+            signature: SIGNATURE,
+            id: number,
+        };
         let mut reference: *mut c_void = ptr::null_mut();
         let status = unsafe {
-            RegisterEventHotKey(code, mask, id, self.target, HOTKEY_EXCLUSIVE, ptr::from_mut(&mut reference))
+            RegisterEventHotKey(
+                code,
+                mask,
+                id,
+                self.target,
+                HOTKEY_EXCLUSIVE,
+                ptr::from_mut(&mut reference),
+            )
         };
         if status != 0 {
             return Err(RegisterError::from_status(status));
@@ -252,7 +292,11 @@ impl Hotkeys {
     }
 
     pub fn item_for(&self, id: u32) -> Option<ItemId> {
-        return self.items.iter().find(|(_, (number, _, _))| *number == id).map(|(item, _)| *item);
+        return self
+            .items
+            .iter()
+            .find(|(_, (number, _, _))| *number == id)
+            .map(|(item, _)| *item);
     }
 
     pub fn registered_items(&self) -> Vec<ItemId> {
@@ -282,13 +326,22 @@ pub fn synthesize_press(action: HotkeyAction) -> bool {
             return false;
         }
         let mut event: *mut c_void = ptr::null_mut();
-        if CreateEvent(ptr::null_mut(), KEYBOARD_CLASS, HOTKEY_PRESSED, 0.0, ATTRIBUTE_NONE, ptr::from_mut(&mut event))
-            != 0
+        if CreateEvent(
+            ptr::null_mut(),
+            KEYBOARD_CLASS,
+            HOTKEY_PRESSED,
+            0.0,
+            ATTRIBUTE_NONE,
+            ptr::from_mut(&mut event),
+        ) != 0
             || event.is_null()
         {
             return false;
         }
-        let id = EventHotKeyId { signature: SIGNATURE, id: hotkey::registration_id(action) };
+        let id = EventHotKeyId {
+            signature: SIGNATURE,
+            id: hotkey::registration_id(action),
+        };
         let parameter = SetEventParameter(
             event,
             PARAM_DIRECT_OBJECT,
@@ -296,7 +349,11 @@ pub fn synthesize_press(action: HotkeyAction) -> bool {
             size_of::<EventHotKeyId>(),
             ptr::from_ref(&id).cast(),
         );
-        let status = if parameter == 0 { SendEventToEventTarget(event, target) } else { parameter };
+        let status = if parameter == 0 {
+            SendEventToEventTarget(event, target)
+        } else {
+            parameter
+        };
         ReleaseEvent(event);
         status == 0
     };

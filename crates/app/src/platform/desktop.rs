@@ -35,14 +35,20 @@ pub struct DesktopApi {
 
 impl DesktopApi {
     pub fn load() -> Self {
-        return Self { space: *SYMBOLS.get_or_init(resolve) };
+        return Self {
+            space: *SYMBOLS.get_or_init(resolve),
+        };
     }
 
     pub fn per_space(&self) -> bool {
         return self.space.is_some();
     }
 
-    pub fn copy(&self, display: u32, space: &str) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+    pub fn copy(
+        &self,
+        display: u32,
+        space: &str,
+    ) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
         let fns = self.space?;
         let space = CFString::from_str(space);
         let raw = unsafe { (fns.copy)(display, 0, CFRetained::as_ptr(&space).as_ptr().cast()) };
@@ -55,7 +61,13 @@ impl DesktopApi {
         let Some(fns) = self.space else { return };
         let space = CFString::from_str(space);
         unsafe {
-            (fns.set)(display, std::ptr::from_ref(config).cast(), 0, 0, CFRetained::as_ptr(&space).as_ptr().cast());
+            (fns.set)(
+                display,
+                std::ptr::from_ref(config).cast(),
+                0,
+                0,
+                CFRetained::as_ptr(&space).as_ptr().cast(),
+            );
         }
     }
 }
@@ -67,11 +79,13 @@ pub fn screen_path(mtm: MainThreadMarker, display: u32) -> Option<String> {
 }
 
 pub fn screen_set(mtm: MainThreadMarker, display: u32, path: &str) -> Result<(), String> {
-    let screen = screen_for(mtm, display).ok_or_else(|| format!("no screen for display {display}"))?;
+    let screen =
+        screen_for(mtm, display).ok_or_else(|| format!("no screen for display {display}"))?;
     let url = file_url(path);
     let options = NSDictionary::<NSWorkspaceDesktopImageOptionKey, AnyObject>::new();
     return unsafe {
-        NSWorkspace::sharedWorkspace().setDesktopImageURL_forScreen_options_error(&url, &screen, &options)
+        NSWorkspace::sharedWorkspace()
+            .setDesktopImageURL_forScreen_options_error(&url, &screen, &options)
     }
     .map_err(|error| error.localizedDescription().to_string());
 }
@@ -120,7 +134,9 @@ pub fn encode(config: &CFDictionary<CFString, CFType>) -> Option<String> {
             ptr::null_mut(),
         )
     }?;
-    let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).ok()?) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).ok()?)
+    };
     return Some(STANDARD.encode(bytes));
 }
 
@@ -128,7 +144,13 @@ pub fn decode(encoded: &str) -> Option<CFRetained<CFDictionary<CFString, CFType>
     let bytes = STANDARD.decode(encoded).ok()?;
     let data = unsafe { CFData::new(None, bytes.as_ptr(), isize::try_from(bytes.len()).ok()?) }?;
     let plist = unsafe {
-        objc2_core_foundation::CFPropertyListCreateWithData(None, Some(&data), 0, ptr::null_mut(), ptr::null_mut())
+        objc2_core_foundation::CFPropertyListCreateWithData(
+            None,
+            Some(&data),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
     }?;
     let dict = plist.downcast::<CFDictionary>().ok()?;
     return Some(unsafe { CFRetained::cast_unchecked(dict) });
@@ -149,9 +171,14 @@ pub fn still_config(path: &str) -> CFRetained<CFDictionary<CFString, CFType>> {
     let key_color = CFString::from_str("BackgroundColor");
     let path = CFString::from_str(path);
     let placement = CFString::from_str("FillScreen");
-    let black = [CFNumber::new_i64(0), CFNumber::new_i64(0), CFNumber::new_i64(0)];
+    let black = [
+        CFNumber::new_i64(0),
+        CFNumber::new_i64(0),
+        CFNumber::new_i64(0),
+    ];
     let color_refs: Vec<&CFType> = black.iter().map(|value| cf_ref(&**value)).collect();
-    let color: CFRetained<CFType> = unsafe { CFRetained::cast_unchecked(CFArray::<CFType>::from_objects(&color_refs)) };
+    let color: CFRetained<CFType> =
+        unsafe { CFRetained::cast_unchecked(CFArray::<CFType>::from_objects(&color_refs)) };
     let keys: [&CFString; 3] = [&key_path, &key_placement, &key_color];
     let values: [&CFType; 3] = [cf_ref(&*path), cf_ref(&*placement), cf_ref(&*color)];
     return CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
@@ -163,7 +190,10 @@ mod tests {
 
     #[test]
     fn symbols_resolve_on_this_machine() {
-        assert!(DesktopApi::load().per_space(), "HIServices desktop-picture symbols did not resolve");
+        assert!(
+            DesktopApi::load().per_space(),
+            "HIServices desktop-picture symbols did not resolve"
+        );
     }
 
     #[test]

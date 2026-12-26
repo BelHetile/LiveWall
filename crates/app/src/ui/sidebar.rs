@@ -4,10 +4,11 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent, NSFont, NSImage,
-    NSImageScaling, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSScrollView, NSStackView, NSStackViewDistribution, NSTableCellView, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate,
+    NSEvent, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutConstraintOrientation,
+    NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSScrollView, NSStackView,
+    NSStackViewDistribution, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewStyle, NSTextField, NSTextFieldDelegate, NSTextView,
     NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
 use objc2_app_kit::{NSDragOperation, NSDraggingInfo, NSTableViewDropOperation};
@@ -80,7 +81,10 @@ fn folder(tag: isize) -> Option<(Uuid, FolderLock)> {
     return UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
         let index = usize::try_from(tag).ok()?;
-        return Some((*ui.library.folder_ids.get(index)?, *ui.library.locks.get(index)?));
+        return Some((
+            *ui.library.folder_ids.get(index)?,
+            *ui.library.locks.get(index)?,
+        ));
     });
 }
 
@@ -341,12 +345,9 @@ impl SidebarSource {
 
     fn begin_rename(&self, index: usize) {
         let table = &self.ivars().table;
-        let position = self
-            .ivars()
-            .rows
-            .borrow()
-            .iter()
-            .position(|row| matches!(row, Row::Folder(folder) if folder.index == index && !folder.sealed));
+        let position = self.ivars().rows.borrow().iter().position(
+            |row| matches!(row, Row::Folder(folder) if folder.index == index && !folder.sealed),
+        );
         let Some(row) = position.and_then(|position| isize::try_from(position).ok()) else {
             return;
         };
@@ -387,7 +388,10 @@ impl SidebarSource {
         let Some((id, _)) = folder(isize::try_from(row.index).unwrap_or(NEW_TAG)) else {
             return;
         };
-        let request = Request::FolderRename { id: id.to_string(), name };
+        let request = Request::FolderRename {
+            id: id.to_string(),
+            name,
+        };
         submit(move |app| Some(app.dispatch(&request)));
     }
 
@@ -429,7 +433,12 @@ impl SidebarSource {
         }
         if ivars.has_locked.get() {
             menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-            menu.addItem(&self.entry(privacy_title(ivars.unlocked.get()), sel!(togglePrivacy:), 0, false));
+            menu.addItem(&self.entry(
+                privacy_title(ivars.unlocked.get()),
+                sel!(togglePrivacy:),
+                0,
+                false,
+            ));
         }
     }
 }
@@ -449,16 +458,36 @@ fn cell(mtm: MainThreadMarker, row: &Row) -> Retained<NSView> {
             let text = label(mtm, title);
             cell.addSubview(&text);
             unsafe { cell.setTextField(Some(&text)) };
-            text.leadingAnchor().constraintEqualToAnchor(&cell.leadingAnchor()).setActive(true);
-            text.trailingAnchor().constraintEqualToAnchor(&cell.trailingAnchor()).setActive(true);
-            text.centerYAnchor().constraintEqualToAnchor(&cell.centerYAnchor()).setActive(true);
+            text.leadingAnchor()
+                .constraintEqualToAnchor(&cell.leadingAnchor())
+                .setActive(true);
+            text.trailingAnchor()
+                .constraintEqualToAnchor(&cell.trailingAnchor())
+                .setActive(true);
+            text.centerYAnchor()
+                .constraintEqualToAnchor(&cell.centerYAnchor())
+                .setActive(true);
         }
         Row::All(count) => {
             let image = folders::symbol("photo.on.rectangle.angled");
-            item_cell(mtm, &cell, &tr("All Wallpapers"), image.as_deref(), None, Some(*count));
+            item_cell(
+                mtm,
+                &cell,
+                &tr("All Wallpapers"),
+                image.as_deref(),
+                None,
+                Some(*count),
+            );
         }
         Row::Folder(row) => {
-            item_cell(mtm, &cell, &row.name, row.image.as_deref(), row.tint.as_deref(), row.count);
+            item_cell(
+                mtm,
+                &cell,
+                &row.name,
+                row.image.as_deref(),
+                row.tint.as_deref(),
+                row.count,
+            );
         }
     }
     return Retained::into_super(cell);
@@ -478,43 +507,76 @@ fn item_cell(
     icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
     icon.setContentTintColor(tint);
     let text = label(mtm, title);
-    text.setContentCompressionResistancePriority_forOrientation(250.0, NSLayoutConstraintOrientation::Horizontal);
+    text.setContentCompressionResistancePriority_forOrientation(
+        250.0,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
     cell.addSubview(&icon);
     cell.addSubview(&text);
     unsafe {
         cell.setImageView(Some(&icon));
         cell.setTextField(Some(&text));
     }
-    icon.leadingAnchor().constraintEqualToAnchor(&cell.leadingAnchor()).setActive(true);
-    icon.centerYAnchor().constraintEqualToAnchor(&cell.centerYAnchor()).setActive(true);
-    icon.heightAnchor().constraintEqualToAnchor(&text.heightAnchor()).setActive(true);
-    icon.widthAnchor().constraintEqualToAnchor(&icon.heightAnchor()).setActive(true);
+    icon.leadingAnchor()
+        .constraintEqualToAnchor(&cell.leadingAnchor())
+        .setActive(true);
+    icon.centerYAnchor()
+        .constraintEqualToAnchor(&cell.centerYAnchor())
+        .setActive(true);
+    icon.heightAnchor()
+        .constraintEqualToAnchor(&text.heightAnchor())
+        .setActive(true);
+    icon.widthAnchor()
+        .constraintEqualToAnchor(&icon.heightAnchor())
+        .setActive(true);
     text.leadingAnchor()
         .constraintEqualToSystemSpacingAfterAnchor_multiplier(&icon.trailingAnchor(), 1.0)
         .setActive(true);
-    text.centerYAnchor().constraintEqualToAnchor(&cell.centerYAnchor()).setActive(true);
+    text.centerYAnchor()
+        .constraintEqualToAnchor(&cell.centerYAnchor())
+        .setActive(true);
     match count {
         Some(count) => {
             let badge = label(mtm, &count.to_string());
             badge.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            badge.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
+            badge.setFont(Some(&NSFont::systemFontOfSize(
+                NSFont::smallSystemFontSize(),
+            )));
             cell.addSubview(&badge);
-            badge.trailingAnchor().constraintEqualToAnchor(&cell.trailingAnchor()).setActive(true);
-            badge.centerYAnchor().constraintEqualToAnchor(&cell.centerYAnchor()).setActive(true);
+            badge
+                .trailingAnchor()
+                .constraintEqualToAnchor(&cell.trailingAnchor())
+                .setActive(true);
+            badge
+                .centerYAnchor()
+                .constraintEqualToAnchor(&cell.centerYAnchor())
+                .setActive(true);
             badge
                 .leadingAnchor()
-                .constraintGreaterThanOrEqualToSystemSpacingAfterAnchor_multiplier(&text.trailingAnchor(), 1.0)
+                .constraintGreaterThanOrEqualToSystemSpacingAfterAnchor_multiplier(
+                    &text.trailingAnchor(),
+                    1.0,
+                )
                 .setActive(true);
         }
         None => {
-            text.trailingAnchor().constraintLessThanOrEqualToAnchor(&cell.trailingAnchor()).setActive(true);
+            text.trailingAnchor()
+                .constraintLessThanOrEqualToAnchor(&cell.trailingAnchor())
+                .setActive(true);
         }
     }
 }
 
-fn bar_button(mtm: MainThreadMarker, symbol: &str, tip: &str, target: &AnyObject, action: Sel) -> Retained<NSButton> {
+fn bar_button(
+    mtm: MainThreadMarker,
+    symbol: &str,
+    tip: &str,
+    target: &AnyObject,
+    action: Sel,
+) -> Retained<NSButton> {
     let image = folders::symbol(symbol).unwrap_or_default();
-    let button = unsafe { NSButton::buttonWithImage_target_action(&image, Some(target), Some(action), mtm) };
+    let button =
+        unsafe { NSButton::buttonWithImage_target_action(&image, Some(target), Some(action), mtm) };
     button.setBezelStyle(NSBezelStyle::Push);
     button.setControlSize(NSControlSize::Large);
     button.setToolTip(Some(&ns(tip)));
@@ -529,7 +591,9 @@ pub struct Sidebar {
 
 impl Sidebar {
     pub fn new(mtm: MainThreadMarker) -> Self {
-        let table = SidebarTable::alloc(mtm).set_ivars(TableIvars { source: RefCell::new(None) });
+        let table = SidebarTable::alloc(mtm).set_ivars(TableIvars {
+            source: RefCell::new(None),
+        });
         let table: Retained<SidebarTable> = unsafe { msg_send![super(table), init] };
         table.setStyle(NSTableViewStyle::SourceList);
         table.setHeaderView(None);
@@ -559,10 +623,19 @@ impl Sidebar {
 
         let target: &AnyObject = &source;
         let add = bar_button(mtm, "plus", &tr("New Folder"), target, sel!(newFolder:));
-        let privacy = bar_button(mtm, "lock", &tr(privacy_title(false)), target, sel!(togglePrivacy:));
+        let privacy = bar_button(
+            mtm,
+            "lock",
+            &tr(privacy_title(false)),
+            target,
+            sel!(togglePrivacy:),
+        );
         privacy.setHidden(true);
 
-        let bar = NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*add as &NSView, &privacy]), mtm);
+        let bar = NSStackView::stackViewWithViews(
+            &NSArray::from_slice(&[&*add as &NSView, &privacy]),
+            mtm,
+        );
         bar.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
         bar.setDistribution(NSStackViewDistribution::FillEqually);
         bar.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -570,9 +643,18 @@ impl Sidebar {
         let view = NSView::new(mtm);
         view.addSubview(&scroll);
         view.addSubview(&bar);
-        scroll.topAnchor().constraintEqualToAnchor(&view.topAnchor()).setActive(true);
-        scroll.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
-        scroll.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
+        scroll
+            .topAnchor()
+            .constraintEqualToAnchor(&view.topAnchor())
+            .setActive(true);
+        scroll
+            .leadingAnchor()
+            .constraintEqualToAnchor(&view.leadingAnchor())
+            .setActive(true);
+        scroll
+            .trailingAnchor()
+            .constraintEqualToAnchor(&view.trailingAnchor())
+            .setActive(true);
         bar.topAnchor()
             .constraintEqualToSystemSpacingBelowAnchor_multiplier(&scroll.bottomAnchor(), 1.0)
             .setActive(true);
@@ -588,7 +670,11 @@ impl Sidebar {
 
         let controller = NSViewController::new(mtm);
         controller.setView(&view);
-        return Self { controller, source, privacy };
+        return Self {
+            controller,
+            source,
+            privacy,
+        };
     }
 
     pub fn reload(&self, library: &Library, selected: Option<usize>) {
@@ -599,11 +685,16 @@ impl Sidebar {
         }
         for (index, name) in library.folders.iter().enumerate() {
             let sealed = library.sealed(index);
-            let lock = library.locks.get(index).copied().unwrap_or(FolderLock { locked: false, hidden: false });
+            let lock = library.locks.get(index).copied().unwrap_or(FolderLock {
+                locked: false,
+                hidden: false,
+            });
             rows.push(Row::Folder(FolderRow {
                 index,
                 name: name.clone(),
-                count: (!sealed).then(|| library.counts.get(index).copied()).flatten(),
+                count: (!sealed)
+                    .then(|| library.counts.get(index).copied())
+                    .flatten(),
                 image: folders::image(library, index),
                 tint: folders::tint(library, index),
                 locked: lock.locked,
@@ -622,12 +713,20 @@ impl Sidebar {
         ivars.unlocked.set(library.unlocked);
         ivars.table.reloadData();
         if let Some(position) = position {
-            ivars.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(position), false);
+            ivars.table.selectRowIndexes_byExtendingSelection(
+                &NSIndexSet::indexSetWithIndex(position),
+                false,
+            );
         }
         ivars.syncing.set(false);
         self.privacy.setHidden(!library.has_locked);
-        let glyph = if library.unlocked { "lock.open" } else { "lock" };
+        let glyph = if library.unlocked {
+            "lock.open"
+        } else {
+            "lock"
+        };
         self.privacy.setImage(folders::symbol(glyph).as_deref());
-        self.privacy.setToolTip(Some(&ns(&tr(privacy_title(library.unlocked)))));
+        self.privacy
+            .setToolTip(Some(&ns(&tr(privacy_title(library.unlocked)))));
     }
 }

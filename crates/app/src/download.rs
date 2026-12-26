@@ -43,7 +43,11 @@ pub fn selector(max_height: u32, av1_hw: bool) -> String {
         Some(codec) => format!("[vcodec^={codec}]"),
         None => String::new(),
     };
-    let avoid = if av1_hw { String::new() } else { "[vcodec!*=av01]".to_string() };
+    let avoid = if av1_hw {
+        String::new()
+    } else {
+        "[vcodec!*=av01]".to_string()
+    };
     let best = format!("bv*[height<={cap}]{preferred}+ba[ext=m4a]");
     let fallback_split = format!("bv*[height<={cap}]{avoid}+ba");
     let merged = format!("b[height<={cap}]{avoid}");
@@ -79,8 +83,13 @@ impl ProgressTracker {
         let Some(downloaded) = raw.downloaded_bytes else {
             return self.percent;
         };
-        let total = raw.total_bytes.or(raw.total_bytes_estimate).filter(|total| *total > 0);
-        let fraction = total.map_or(0.0, |total| (downloaded as f64 / total as f64).clamp(0.0, 1.0));
+        let total = raw
+            .total_bytes
+            .or(raw.total_bytes_estimate)
+            .filter(|total| *total > 0);
+        let fraction = total.map_or(0.0, |total| {
+            (downloaded as f64 / total as f64).clamp(0.0, 1.0)
+        });
         let key = raw.filename.clone().unwrap_or_default();
         let next = self.stages.len();
         let stage = *self.stages.entry(key).or_insert(next);
@@ -102,11 +111,20 @@ struct RawPost {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
     Queued,
-    Downloading { percent: f64, speed: Option<f64>, eta: Option<f64> },
+    Downloading {
+        percent: f64,
+        speed: Option<f64>,
+        eta: Option<f64>,
+    },
     Merging,
     Importing,
-    Done { item: String, path: String },
-    Failed { reason: String },
+    Done {
+        item: String,
+        path: String,
+    },
+    Failed {
+        reason: String,
+    },
     Cancelled,
 }
 
@@ -124,7 +142,10 @@ impl Lifecycle for JobState {
     }
 
     fn is_terminal(&self) -> bool {
-        return matches!(self, JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled);
+        return matches!(
+            self,
+            JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled
+        );
     }
 }
 
@@ -176,17 +197,26 @@ impl JobState {
     pub fn report(&self, id: &str) -> JobReport {
         return match self {
             JobState::Queued => JobReport::new(id, Phase::Queued, 0.0),
-            JobState::Downloading { percent, speed, eta } => {
-                JobReport { speed: *speed, eta: *eta, ..JobReport::new(id, Phase::Downloading, *percent) }
-            }
+            JobState::Downloading {
+                percent,
+                speed,
+                eta,
+            } => JobReport {
+                speed: *speed,
+                eta: *eta,
+                ..JobReport::new(id, Phase::Downloading, *percent)
+            },
             JobState::Merging => JobReport::new(id, Phase::Merging, 0.9),
             JobState::Importing => JobReport::new(id, Phase::Importing, 1.0),
-            JobState::Done { item, path } => {
-                JobReport { item: Some(item.clone()), path: Some(path.clone()), ..JobReport::new(id, Phase::Done, 1.0) }
-            }
-            JobState::Failed { reason } => {
-                JobReport { reason: Some(reason.clone()), ..JobReport::new(id, Phase::Failed, 0.0) }
-            }
+            JobState::Done { item, path } => JobReport {
+                item: Some(item.clone()),
+                path: Some(path.clone()),
+                ..JobReport::new(id, Phase::Done, 1.0)
+            },
+            JobState::Failed { reason } => JobReport {
+                reason: Some(reason.clone()),
+                ..JobReport::new(id, Phase::Failed, 0.0)
+            },
             JobState::Cancelled => JobReport::new(id, Phase::Cancelled, 0.0),
         };
     }
@@ -206,7 +236,11 @@ pub struct Spec {
 }
 
 fn yt_args(spec: &Spec, job_dir: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["--no-playlist".into(), "--newline".into(), "--no-mtime".into()];
+    let mut args: Vec<OsString> = vec![
+        "--no-playlist".into(),
+        "--newline".into(),
+        "--no-mtime".into(),
+    ];
     args.push("--ffmpeg-location".into());
     args.push(spec.ffmpeg.as_os_str().to_owned());
     if let Some(deno) = &spec.deno {
@@ -234,7 +268,10 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(handle: Handle) -> Self {
-        return Self { jobs: Registry::new(handle.clone()), handle };
+        return Self {
+            jobs: Registry::new(handle.clone()),
+            handle,
+        };
     }
 
     pub fn enqueue(&self, spec: Spec) -> String {
@@ -253,7 +290,12 @@ impl Queue {
     }
 
     pub fn reports(&self) -> Vec<JobReport> {
-        return self.jobs.snapshot().iter().map(|(id, state)| state.report(id)).collect();
+        return self
+            .jobs
+            .snapshot()
+            .iter()
+            .map(|(id, state)| state.report(id))
+            .collect();
     }
 
     pub fn complete(&self, id: &str, state: JobState) {
@@ -278,7 +320,14 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
 
     let notify = Arc::new(Notify::new());
     jobs.register_cancel(&id, Arc::clone(&notify));
-    jobs.set_state(&id, JobState::Downloading { percent: 0.0, speed: None, eta: None });
+    jobs.set_state(
+        &id,
+        JobState::Downloading {
+            percent: 0.0,
+            speed: None,
+            eta: None,
+        },
+    );
 
     let args = yt_args(&spec, &job_dir);
     let mut process = Process::new(spec.yt_dlp.as_os_str().to_owned());
@@ -294,7 +343,13 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     let stderr = child.take_stderr();
     let tracker = Arc::new(Mutex::new(ProgressTracker::default()));
     if let Some(stdout) = stdout {
-        spawn_progress(&handle, jobs.clone(), id.clone(), stdout, Arc::clone(&tracker));
+        spawn_progress(
+            &handle,
+            jobs.clone(),
+            id.clone(),
+            stdout,
+            Arc::clone(&tracker),
+        );
     }
     let stderr_task = jobs::drain_stderr(&handle, stderr);
 
@@ -332,10 +387,21 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
 
     jobs.set_state(&id, JobState::Importing);
     let inputs = vec![file.to_string_lossy().into_owned()];
-    let report = import::run(&inputs, &spec.wallpapers, &spec.thumbs, spec.policy, Transfer::Move).await;
+    let report = import::run(
+        &inputs,
+        &spec.wallpapers,
+        &spec.thumbs,
+        spec.policy,
+        Transfer::Move,
+    )
+    .await;
     let _ = std::fs::remove_dir_all(&job_dir);
 
-    let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
+    let items: Vec<Item> = report
+        .imported
+        .iter()
+        .map(|imported| imported.item.clone())
+        .collect();
     if items.is_empty() {
         let reason = report
             .results
@@ -346,7 +412,10 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
         fail(&jobs, &id, reason);
         return;
     }
-    post(Event::DownloadImported { job: id.clone(), items });
+    post(Event::DownloadImported {
+        job: id.clone(),
+        items,
+    });
     jobs.evict(&id);
 }
 
@@ -363,10 +432,19 @@ fn spawn_progress(
             if let Some(payload) = line.strip_prefix(LW_PROGRESS) {
                 if let Ok(raw) = serde_json::from_str::<RawProgress>(payload) {
                     let (percent, speed, eta) = {
-                        let Ok(mut tracker) = tracker.lock() else { break };
+                        let Ok(mut tracker) = tracker.lock() else {
+                            break;
+                        };
                         (tracker.update(&raw), raw.speed, raw.eta)
                     };
-                    jobs.set_state(&id, JobState::Downloading { percent, speed, eta });
+                    jobs.set_state(
+                        &id,
+                        JobState::Downloading {
+                            percent,
+                            speed,
+                            eta,
+                        },
+                    );
                 }
             } else if let Some(payload) = line.strip_prefix(LW_POST)
                 && let Ok(raw) = serde_json::from_str::<RawPost>(payload)
@@ -380,7 +458,12 @@ fn spawn_progress(
 
 fn fail(jobs: &Registry<String, JobState>, id: &String, reason: impl Into<String>) {
     let reason = reason.into();
-    jobs.set_state(id, JobState::Failed { reason: reason.clone() });
+    jobs.set_state(
+        id,
+        JobState::Failed {
+            reason: reason.clone(),
+        },
+    );
     jobs.evict(id);
     post(Event::DownloadFailed { reason });
 }
@@ -393,7 +476,9 @@ fn find_output(dir: &Path) -> Option<PathBuf> {
         if !path.is_file() {
             continue;
         }
-        let extension = path.extension().map(|value| value.to_string_lossy().to_ascii_lowercase());
+        let extension = path
+            .extension()
+            .map(|value| value.to_string_lossy().to_ascii_lowercase());
         if matches!(extension.as_deref(), Some("part" | "ytdl" | "temp")) {
             continue;
         }
@@ -467,6 +552,9 @@ mod tests {
             speed: None,
             eta: None,
         });
-        assert!((regressed - 0.95).abs() < 1e-9, "progress regressed: {regressed}");
+        assert!(
+            (regressed - 0.95).abs() < 1e-9,
+            "progress regressed: {regressed}"
+        );
     }
 }

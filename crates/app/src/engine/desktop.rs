@@ -48,12 +48,20 @@ struct SwapState {
 
 impl Default for SwapState {
     fn default() -> Self {
-        return Self { v: SWAP_VERSION, mode: Mode::PerSpace, surfaces: BTreeMap::new() };
+        return Self {
+            v: SWAP_VERSION,
+            mode: Mode::PerSpace,
+            surfaces: BTreeMap::new(),
+        };
     }
 }
 
 pub fn capture_targets(recorded: &BTreeMap<String, Original>, targets: &[Target]) -> Vec<Target> {
-    return targets.iter().filter(|target| !recorded.contains_key(&target.space)).cloned().collect();
+    return targets
+        .iter()
+        .filter(|target| !recorded.contains_key(&target.space))
+        .cloned()
+        .collect();
 }
 
 pub fn apply_targets(
@@ -68,7 +76,9 @@ pub fn apply_targets(
         if !recorded.contains_key(&surface) {
             continue;
         }
-        let Some(still) = stills.get(&surface) else { continue };
+        let Some(still) = stills.get(&surface) else {
+            continue;
+        };
         if applied.get(&surface) == Some(still) {
             continue;
         }
@@ -78,14 +88,24 @@ pub fn apply_targets(
 }
 
 pub fn is_owned(original: &Original, owned: &[PathBuf]) -> bool {
-    return original.url.as_deref().is_some_and(|url| owned.iter().any(|dir| Path::new(url).starts_with(dir)));
+    return original
+        .url
+        .as_deref()
+        .is_some_and(|url| owned.iter().any(|dir| Path::new(url).starts_with(dir)));
 }
 
 pub fn is_dangling(original: &Original) -> bool {
-    return original.url.as_deref().is_some_and(|url| !Path::new(url).exists());
+    return original
+        .url
+        .as_deref()
+        .is_some_and(|url| !Path::new(url).exists());
 }
 
-pub fn adopt_foreign(original: Original, recorded: &BTreeMap<String, Original>, owned: &[PathBuf]) -> Original {
+pub fn adopt_foreign(
+    original: Original,
+    recorded: &BTreeMap<String, Original>,
+    owned: &[PathBuf],
+) -> Original {
     if !is_owned(&original, owned) {
         return original;
     }
@@ -98,7 +118,11 @@ pub fn adopt_foreign(original: Original, recorded: &BTreeMap<String, Original>, 
         return original;
     };
     tracing::info!(space = %original.space, "desktop picture was a leftover LiveWall still; adopting another original");
-    return Original { config: donor.config.clone(), url: donor.url.clone(), ..original };
+    return Original {
+        config: donor.config.clone(),
+        url: donor.url.clone(),
+        ..original
+    };
 }
 
 pub fn is_user_wallpaper(original: &Original, owned: &[PathBuf]) -> bool {
@@ -121,7 +145,11 @@ pub fn restore_source(
         .values()
         .filter(|candidate| is_user_wallpaper(candidate, owned))
         .min_by_key(|candidate| candidate.display_id != original.display_id)?;
-    return Some(Original { config: donor.config.clone(), url: donor.url.clone(), ..original.clone() });
+    return Some(Original {
+        config: donor.config.clone(),
+        url: donor.url.clone(),
+        ..original.clone()
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -176,7 +204,10 @@ impl Desktop {
             let _ = std::fs::remove_file(&self.swap_path);
             return;
         }
-        tracing::info!(surfaces = state.surfaces.len(), "restoring desktop pictures from a previous run");
+        tracing::info!(
+            surfaces = state.surfaces.len(),
+            "restoring desktop pictures from a previous run"
+        );
         self.mode = state.mode;
         self.recorded = state.surfaces;
         self.send_originals(mtm, &BTreeSet::new(), None);
@@ -215,10 +246,19 @@ impl Desktop {
             .chain(self.pending.values().map(|pending| &pending.still))
             .chain(self.deferred.values().map(|(_, still)| still))
             .map(String::as_str)
-            .chain(self.recorded.values().filter_map(|original| original.url.as_deref()));
+            .chain(
+                self.recorded
+                    .values()
+                    .filter_map(|original| original.url.as_deref()),
+            );
     }
 
-    pub fn on_unlock(&mut self, mtm: MainThreadMarker, targets: &[Target], stills: &BTreeMap<String, String>) {
+    pub fn on_unlock(
+        &mut self,
+        mtm: MainThreadMarker,
+        targets: &[Target],
+        stills: &BTreeMap<String, String>,
+    ) {
         self.locked = false;
         self.update(mtm, targets, stills, true);
     }
@@ -269,7 +309,14 @@ impl Desktop {
             let adopted = adopt_foreign(original, &self.recorded, &self.owned);
             if is_dangling(&adopted) {
                 tracing::warn!(space = %adopted.space, "desktop picture file is gone; the space has nothing to restore");
-                self.recorded.insert(adopted.space.clone(), Original { url: None, config: None, ..adopted });
+                self.recorded.insert(
+                    adopted.space.clone(),
+                    Original {
+                        url: None,
+                        config: None,
+                        ..adopted
+                    },
+                );
                 continue;
             }
             self.recorded.insert(adopted.space.clone(), adopted);
@@ -277,11 +324,17 @@ impl Desktop {
         self.persist();
     }
 
-    fn apply(&mut self, mtm: MainThreadMarker, targets: &[Target], stills: &BTreeMap<String, String>) {
+    fn apply(
+        &mut self,
+        mtm: MainThreadMarker,
+        targets: &[Target],
+        stills: &BTreeMap<String, String>,
+    ) {
         if self.locked && self.mode == Mode::Screen {
             return;
         }
-        self.deferred.retain(|surface, (_, still)| stills.get(surface) == Some(still));
+        self.deferred
+            .retain(|surface, (_, still)| stills.get(surface) == Some(still));
         for (target, still) in apply_targets(&self.recorded, &self.applied, stills, targets) {
             let surface = target.space.clone();
             if self.pending.contains_key(&surface) {
@@ -307,7 +360,14 @@ impl Desktop {
         }
         let surface = target.space.clone();
         self.applied.insert(surface.clone(), still.clone());
-        self.pending.insert(surface, Pending { display_id: target.display_id, space: target.space.clone(), still });
+        self.pending.insert(
+            surface,
+            Pending {
+                display_id: target.display_id,
+                space: target.space.clone(),
+                still,
+            },
+        );
         self.verify_started = Some(Instant::now());
     }
 
@@ -315,19 +375,28 @@ impl Desktop {
         if self.pending.is_empty() || self.timer.is_some() {
             return;
         }
-        self.timer = Some(schedule_timer(VERIFY_INTERVAL, true, || Event::DesktopVerify));
+        self.timer = Some(schedule_timer(VERIFY_INTERVAL, true, || {
+            Event::DesktopVerify
+        }));
     }
 
     pub fn verify_tick(&mut self, mtm: MainThreadMarker) {
-        let timed_out = self.verify_started.is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
+        let timed_out = self
+            .verify_started
+            .is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
         let settled: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, pending)| timed_out || self.read_back(mtm, pending).as_deref() == Some(pending.still.as_str()))
+            .filter(|(_, pending)| {
+                timed_out || self.read_back(mtm, pending).as_deref() == Some(pending.still.as_str())
+            })
             .map(|(surface, _)| surface.clone())
             .collect();
         if timed_out {
-            tracing::warn!(pending = settled.len(), "desktop picture takeover unconfirmed");
+            tracing::warn!(
+                pending = settled.len(),
+                "desktop picture takeover unconfirmed"
+            );
         }
         for surface in settled {
             self.pending.remove(&surface);
@@ -387,7 +456,12 @@ impl Desktop {
         }
     }
 
-    fn restorable(&self, mtm: MainThreadMarker, original: &Original, in_flight: bool) -> Option<Original> {
+    fn restorable(
+        &self,
+        mtm: MainThreadMarker,
+        original: &Original,
+        in_flight: bool,
+    ) -> Option<Original> {
         let current = self.current(mtm, original.display_id, &original.space);
         if !in_flight && !shows_still(current.as_deref(), &self.owned) {
             return None;
@@ -399,14 +473,26 @@ impl Desktop {
         return source;
     }
 
-    fn send_originals(&self, mtm: MainThreadMarker, in_flight: &BTreeSet<String>, since: Option<Instant>) {
+    fn send_originals(
+        &self,
+        mtm: MainThreadMarker,
+        in_flight: &BTreeSet<String>,
+        since: Option<Instant>,
+    ) {
         let mut unconfirmed = 0;
         for _ in 0..RESTORE_ATTEMPTS {
-            let landing = !in_flight.is_empty() && since.is_some_and(|started| started.elapsed() < VERIFY_TIMEOUT);
+            let landing = !in_flight.is_empty()
+                && since.is_some_and(|started| started.elapsed() < VERIFY_TIMEOUT);
             let sources: Vec<Original> = self
                 .recorded
                 .values()
-                .filter_map(|original| self.restorable(mtm, original, landing && in_flight.contains(&original.space)))
+                .filter_map(|original| {
+                    self.restorable(
+                        mtm,
+                        original,
+                        landing && in_flight.contains(&original.space),
+                    )
+                })
                 .collect();
             if sources.is_empty() && !landing {
                 return;
@@ -415,7 +501,10 @@ impl Desktop {
                 self.send_original(mtm, source);
             }
             std::thread::sleep(RESTORE_WAIT);
-            unconfirmed = sources.iter().filter(|source| !self.restored(mtm, source)).count();
+            unconfirmed = sources
+                .iter()
+                .filter(|source| !self.restored(mtm, source))
+                .count();
             if unconfirmed == 0 && !landing {
                 return;
             }
@@ -425,7 +514,10 @@ impl Desktop {
 
     fn current(&self, mtm: MainThreadMarker, display_id: u32, space: &str) -> Option<String> {
         return match self.mode {
-            Mode::PerSpace => self.api.copy(display_id, space).and_then(|config| ffi::image_path(&config)),
+            Mode::PerSpace => self
+                .api
+                .copy(display_id, space)
+                .and_then(|config| ffi::image_path(&config)),
             Mode::Screen => ffi::screen_path(mtm, display_id),
         };
     }
@@ -433,8 +525,12 @@ impl Desktop {
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) {
         match self.mode {
             Mode::PerSpace => {
-                let Some(encoded) = &original.config else { return };
-                let Some(config) = ffi::decode(encoded) else { return };
+                let Some(encoded) = &original.config else {
+                    return;
+                };
+                let Some(config) = ffi::decode(encoded) else {
+                    return;
+                };
                 if ffi::is_empty(&config) {
                     tracing::warn!(space = %original.space, "skipping restore of an empty desktop picture config");
                     return;
@@ -450,12 +546,20 @@ impl Desktop {
     }
 
     fn restored(&self, mtm: MainThreadMarker, original: &Original) -> bool {
-        let Some(url) = &original.url else { return true };
-        return self.current(mtm, original.display_id, &original.space).is_some_and(|value| value == *url);
+        let Some(url) = &original.url else {
+            return true;
+        };
+        return self
+            .current(mtm, original.display_id, &original.space)
+            .is_some_and(|value| value == *url);
     }
 
     fn persist(&self) {
-        let state = SwapState { v: SWAP_VERSION, mode: self.mode, surfaces: self.recorded.clone() };
+        let state = SwapState {
+            v: SWAP_VERSION,
+            mode: self.mode,
+            surfaces: self.recorded.clone(),
+        };
         if let Err(error) = store::save(&self.swap_path, &state) {
             tracing::warn!(%error, "cannot save swap state");
         }
@@ -474,7 +578,11 @@ impl Desktop {
                 original_url: original.and_then(|value| value.url.clone()),
                 taken_at: original.map(|value| value.taken_at),
                 current,
-                state: if owned { SurfaceState::Owned } else { SurfaceState::Idle },
+                state: if owned {
+                    SurfaceState::Owned
+                } else {
+                    SurfaceState::Idle
+                },
             });
         }
         return DesktopReport {
@@ -518,7 +626,10 @@ mod tests {
     use super::*;
 
     fn target(space: &str) -> Target {
-        return Target { space: space.into(), display_id: 1 };
+        return Target {
+            space: space.into(),
+            display_id: 1,
+        };
     }
 
     fn original(space: &str) -> Original {
@@ -535,8 +646,11 @@ mod tests {
     fn leftover_still_adopts_a_foreign_original() {
         let owned = vec![PathBuf::from("/data/Stills")];
         let recorded = BTreeMap::from([("S1".to_string(), original("S1"))]);
-        let leftover =
-            Original { url: Some("/data/Stills/abc.png".into()), config: Some("y".into()), ..original("S2") };
+        let leftover = Original {
+            url: Some("/data/Stills/abc.png".into()),
+            config: Some("y".into()),
+            ..original("S2")
+        };
         let adopted = adopt_foreign(leftover, &recorded, &owned);
         assert_eq!(adopted.space, "S2");
         assert_eq!(adopted.url.as_deref(), Some("/a.jpg"));
@@ -553,7 +667,10 @@ mod tests {
     #[test]
     fn leftover_without_donor_is_kept() {
         let owned = vec![PathBuf::from("/data/Stills")];
-        let leftover = Original { url: Some("/data/Stills/abc.png".into()), ..original("S2") };
+        let leftover = Original {
+            url: Some("/data/Stills/abc.png".into()),
+            ..original("S2")
+        };
         let adopted = adopt_foreign(leftover.clone(), &BTreeMap::new(), &owned);
         assert_eq!(adopted, leftover);
     }
@@ -568,7 +685,10 @@ mod tests {
 
     #[test]
     fn apply_skips_unrecorded_and_unchanged() {
-        let recorded = BTreeMap::from([("S1".to_string(), original("S1")), ("S2".to_string(), original("S2"))]);
+        let recorded = BTreeMap::from([
+            ("S1".to_string(), original("S1")),
+            ("S2".to_string(), original("S2")),
+        ]);
         let applied = BTreeMap::from([("S1".to_string(), "/still1.png".to_string())]);
         let stills = BTreeMap::from([
             ("S1".to_string(), "/still1.png".to_string()),
@@ -592,20 +712,44 @@ mod tests {
     #[test]
     fn a_user_wallpaper_is_restored_as_recorded() {
         let owned = vec![PathBuf::from("/data/Stills")];
-        assert_eq!(restore_source(&original("S1"), &BTreeMap::new(), &owned), Some(original("S1")));
+        assert_eq!(
+            restore_source(&original("S1"), &BTreeMap::new(), &owned),
+            Some(original("S1"))
+        );
     }
 
     #[test]
     fn a_leftover_still_restores_another_original_on_the_same_display_first() {
-        let owned = vec![PathBuf::from("/data/Stills"), PathBuf::from("/data/private/Stills")];
-        let leftover = Original { url: Some("/data/private/Stills/old.png".into()), ..original("S1") };
-        let other = Original { display_id: 2, url: Some("/b.jpg".into()), ..original("S2") };
-        let same = Original { url: Some("/c.jpg".into()), config: Some("c".into()), ..original("S3") };
-        let recorded =
-            BTreeMap::from([("S1".to_string(), leftover.clone()), ("S2".to_string(), other), ("S3".to_string(), same)]);
+        let owned = vec![
+            PathBuf::from("/data/Stills"),
+            PathBuf::from("/data/private/Stills"),
+        ];
+        let leftover = Original {
+            url: Some("/data/private/Stills/old.png".into()),
+            ..original("S1")
+        };
+        let other = Original {
+            display_id: 2,
+            url: Some("/b.jpg".into()),
+            ..original("S2")
+        };
+        let same = Original {
+            url: Some("/c.jpg".into()),
+            config: Some("c".into()),
+            ..original("S3")
+        };
+        let recorded = BTreeMap::from([
+            ("S1".to_string(), leftover.clone()),
+            ("S2".to_string(), other),
+            ("S3".to_string(), same),
+        ]);
         let source = restore_source(&leftover, &recorded, &owned).expect("donor");
         assert_eq!(
-            (source.space.as_str(), source.url.as_deref(), source.config.as_deref()),
+            (
+                source.space.as_str(),
+                source.url.as_deref(),
+                source.config.as_deref()
+            ),
             ("S1", Some("/c.jpg"), Some("c"))
         );
     }
@@ -613,9 +757,18 @@ mod tests {
     #[test]
     fn nothing_is_restored_without_a_known_user_wallpaper() {
         let owned = vec![PathBuf::from("/data/Stills")];
-        let leftover = Original { url: Some("/data/Stills/old.png".into()), ..original("S1") };
-        let pathless = Original { url: None, ..original("S2") };
-        let recorded = BTreeMap::from([("S1".to_string(), leftover.clone()), ("S2".to_string(), pathless.clone())]);
+        let leftover = Original {
+            url: Some("/data/Stills/old.png".into()),
+            ..original("S1")
+        };
+        let pathless = Original {
+            url: None,
+            ..original("S2")
+        };
+        let recorded = BTreeMap::from([
+            ("S1".to_string(), leftover.clone()),
+            ("S2".to_string(), pathless.clone()),
+        ]);
         assert_eq!(restore_source(&leftover, &recorded, &owned), None);
         assert_eq!(restore_source(&pathless, &recorded, &owned), None);
     }
@@ -625,11 +778,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("real.jpg");
         std::fs::write(&file, b"jpg").expect("file");
-        let existing = Original { url: Some(file.to_string_lossy().into_owned()), ..original("S2") };
+        let existing = Original {
+            url: Some(file.to_string_lossy().into_owned()),
+            ..original("S2")
+        };
         assert!(!is_dangling(&existing));
-        let missing = Original { url: Some("/tmp/livewall-e2e-gone/abc.png".into()), ..original("S1") };
+        let missing = Original {
+            url: Some("/tmp/livewall-e2e-gone/abc.png".into()),
+            ..original("S1")
+        };
         assert!(is_dangling(&missing));
-        let pathless = Original { url: None, ..original("S3") };
+        let pathless = Original {
+            url: None,
+            ..original("S3")
+        };
         assert!(!is_dangling(&pathless));
     }
     #[test]

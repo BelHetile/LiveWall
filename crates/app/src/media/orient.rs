@@ -16,7 +16,11 @@ pub fn fit(transform: CGAffineTransform, width: f64, height: f64) -> CGAffineTra
     let xs = corners.map(|(x, y)| transform.a * x + transform.c * y);
     let ys = corners.map(|(x, y)| transform.b * x + transform.d * y);
     let min = |values: [f64; 4]| values.into_iter().fold(f64::INFINITY, f64::min);
-    return CGAffineTransform { tx: -min(xs), ty: -min(ys), ..transform };
+    return CGAffineTransform {
+        tx: -min(xs),
+        ty: -min(ys),
+        ..transform
+    };
 }
 
 pub fn orientation(source: &CGImageSource) -> u32 {
@@ -24,10 +28,14 @@ pub fn orientation(source: &CGImageSource) -> u32 {
         return 1;
     };
     let properties: &CFDictionary<CFString, CFType> = unsafe { properties.cast_unchecked() };
-    return cf_i64(properties.get(unsafe { kCGImagePropertyOrientation }).as_deref())
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| (1..=8).contains(value))
-        .unwrap_or(1);
+    return cf_i64(
+        properties
+            .get(unsafe { kCGImagePropertyOrientation })
+            .as_deref(),
+    )
+    .and_then(|value| u32::try_from(value).ok())
+    .filter(|value| (1..=8).contains(value))
+    .unwrap_or(1);
 }
 
 pub fn write_png(input: &Path, output: &Path, max_px: usize) -> Result<(), String> {
@@ -95,29 +103,38 @@ mod tests {
     #[test]
     fn fit_recomputes_the_translation_for_a_smaller_frame() {
         let source = transform(0.0, 1.0, -1.0, 0.0, 1964.0, 0.0);
-        assert!(same(fit(source, 2704.0, 1756.0), transform(0.0, 1.0, -1.0, 0.0, 1756.0, 0.0)));
+        assert!(same(
+            fit(source, 2704.0, 1756.0),
+            transform(0.0, 1.0, -1.0, 0.0, 1756.0, 0.0)
+        ));
         assert!(same(
             fit(transform(-1.0, 0.0, 0.0, -1.0, 9.0, 9.0), 4.0, 2.0),
             transform(-1.0, 0.0, 0.0, -1.0, 4.0, 2.0)
         ));
-        assert!(same(fit(transform(1.0, 0.0, 0.0, 1.0, 5.0, 5.0), 4.0, 2.0), transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)));
+        assert!(same(
+            fit(transform(1.0, 0.0, 0.0, 1.0, 5.0, 5.0), 4.0, 2.0),
+            transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        ));
     }
 
     const WIDE: [u8; 70] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
-        0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
-        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0x00, 0x04, 0xff, 0x01, 0x07, 0x00, 0x01, 0xff,
-        0xe2, 0x23, 0x9e, 0x59, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7b,
+        0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0x00, 0x04, 0xff, 0x01, 0x07, 0x00, 0x01, 0xff, 0xe2, 0x23, 0x9e, 0x59, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
     fn oriented(dir: &Path, value: i64) -> std::path::PathBuf {
         let wide = dir.join("wide.png");
         std::fs::write(&wide, WIDE).expect("png");
         let output = dir.join(format!("wide-{value}.png"));
-        let source = unsafe { CGImageSource::with_url(&cf_file_url(&wide).expect("url"), None) }.expect("source");
+        let source = unsafe { CGImageSource::with_url(&cf_file_url(&wide).expect("url"), None) }
+            .expect("source");
         let kind = CFString::from_static_str("public.png");
         let target = cf_file_url(&output).expect("url");
-        let destination = unsafe { CGImageDestination::with_url(&target, &kind, 1, None) }.expect("writer");
+        let destination =
+            unsafe { CGImageDestination::with_url(&target, &kind, 1, None) }.expect("writer");
         let number = CFNumber::new_i64(value);
         let keys: [&CFString; 1] = [unsafe { kCGImagePropertyOrientation }];
         let values: [&CFType; 1] = [number.as_ref()];
@@ -139,7 +156,11 @@ mod tests {
         let turned = oriented(dir.path(), 6);
         let icon = dir.path().join("icon.png");
         write_png(&turned, &icon, 16).expect("icon");
-        assert_eq!(upright_size(&icon), (1, 2), "no upscaling, upright orientation kept");
+        assert_eq!(
+            upright_size(&icon),
+            (1, 2),
+            "no upscaling, upright orientation kept"
+        );
         assert!(write_png(&dir.path().join("missing.png"), &icon, 16).is_err());
     }
 
@@ -150,7 +171,8 @@ mod tests {
         let turned = oriented(dir.path(), 6);
         assert_eq!(upright_size(&plain), (2, 1));
         assert_eq!(upright_size(&turned), (1, 2));
-        let source = unsafe { CGImageSource::with_url(&cf_file_url(&turned).expect("url"), None) }.expect("source");
+        let source = unsafe { CGImageSource::with_url(&cf_file_url(&turned).expect("url"), None) }
+            .expect("source");
         assert_eq!(orientation(&source), 6);
         assert_eq!(image_size(&source), (1, 2));
         assert!(upright_image(&dir.path().join("missing.png")).is_none());

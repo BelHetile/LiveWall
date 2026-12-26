@@ -8,7 +8,9 @@ use objc2::rc::Retained;
 use objc2_app_kit::NSApplication;
 use objc2_foundation::NSTimer;
 use objc2_local_authentication::LAContext;
-use proto::{ApplyTarget, ErrorCode, FillMode, HotkeyAction, HotkeyScope, KeyCombo, Request, Response};
+use proto::{
+    ApplyTarget, ErrorCode, FillMode, HotkeyAction, HotkeyScope, KeyCombo, Request, Response,
+};
 use serde::Serialize;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -22,7 +24,8 @@ use crate::media::probe;
 use crate::media::{optimize, plan, thumb};
 use crate::menu::{Menu, MenuAction, MenuState};
 use crate::model::{
-    FolderId, IMAGE_PREFIX, Icon, Item, ItemHotkey, ItemId, ItemKind, Library, LockAssignment, Settings, apply_patch,
+    FolderId, IMAGE_PREFIX, Icon, Item, ItemHotkey, ItemId, ItemKind, Library, LockAssignment,
+    Settings, apply_patch,
 };
 use crate::paths::{DirKind, Paths, Visibility};
 use crate::platform::hotkeys::{Hotkeys, RegisterError};
@@ -71,29 +74,61 @@ pub enum Event {
     SystemWake,
     OcclusionChanged,
     OcclusionSettled,
-    WakeCheck { item: ItemId },
+    WakeCheck {
+        item: ItemId,
+    },
     GeometryTick,
     IdleTick,
     RotateTick,
-    UnlockResult { success: bool, epoch: u64 },
-    VideoLoaded { item: ItemId },
-    GifTick { item: ItemId },
-    StillReady { item: ItemId, path: PathBuf },
-    StillFailed { path: String },
+    UnlockResult {
+        success: bool,
+        epoch: u64,
+    },
+    VideoLoaded {
+        item: ItemId,
+    },
+    GifTick {
+        item: ItemId,
+    },
+    StillReady {
+        item: ItemId,
+        path: PathBuf,
+    },
+    StillFailed {
+        path: String,
+    },
     DesktopVerify,
     ScreenLocked,
     ScreenUnlocked,
-    VideoUnloadTick { item: ItemId },
-    CoverTick { item: ItemId },
-    TransitionDone { key: SurfaceKey },
+    VideoUnloadTick {
+        item: ItemId,
+    },
+    CoverTick {
+        item: ItemId,
+    },
+    TransitionDone {
+        key: SurfaceKey,
+    },
     Hotkey(HotkeyAction),
     ItemHotkey(u32),
     Menu(MenuAction),
-    ImportDone { report: import::Report, folder: Option<FolderId>, reply: oneshot::Sender<Response> },
-    OptimizeDone { item: ItemId, result: Result<optimize::Optimized, String> },
-    DownloadImported { job: String, items: Vec<Item> },
+    ImportDone {
+        report: import::Report,
+        folder: Option<FolderId>,
+        reply: oneshot::Sender<Response>,
+    },
+    OptimizeDone {
+        item: ItemId,
+        result: Result<optimize::Optimized, String>,
+    },
+    DownloadImported {
+        job: String,
+        items: Vec<Item>,
+    },
     DownloadResolved,
-    DownloadFailed { reason: String },
+    DownloadFailed {
+        reason: String,
+    },
     Reply(Request, Response),
 }
 
@@ -169,16 +204,35 @@ impl PauseReason {
 
     fn from_cause(cause: &rules::Cause) -> Self {
         let (key, brief) = match cause {
-            rules::Cause::DisplayAsleep => (i18n::key("Display asleep"), i18n::key("display asleep")),
+            rules::Cause::DisplayAsleep => {
+                (i18n::key("Display asleep"), i18n::key("display asleep"))
+            }
             rules::Cause::ScreenLocked => (i18n::key("Screen locked"), i18n::key("screen locked")),
-            rules::Cause::Screensaver => (i18n::key("Screen saver is running"), i18n::key("screen saver")),
+            rules::Cause::Screensaver => (
+                i18n::key("Screen saver is running"),
+                i18n::key("screen saver"),
+            ),
             rules::Cause::Occluded => (i18n::key("Desktop is hidden"), i18n::key("desktop hidden")),
             rules::Cause::Thermal => (i18n::key("Mac is running hot"), i18n::key("Mac is hot")),
-            rules::Cause::LowPower => (i18n::key("Low Power Mode is on"), i18n::key("Low Power Mode")),
-            rules::Cause::Fullscreen => (i18n::key("An app is in fullscreen"), i18n::key("full screen")),
-            rules::Cause::Coverage => (i18n::key("Desktop covered by windows"), i18n::key("covered")),
-            rules::Cause::Focus => (i18n::key("Another app is focused"), i18n::key("app focused")),
-            rules::Cause::App(bundle) => return Self::new(i18n::key("App rule: %@"), "", Some(app_name(bundle))),
+            rules::Cause::LowPower => (
+                i18n::key("Low Power Mode is on"),
+                i18n::key("Low Power Mode"),
+            ),
+            rules::Cause::Fullscreen => (
+                i18n::key("An app is in fullscreen"),
+                i18n::key("full screen"),
+            ),
+            rules::Cause::Coverage => (
+                i18n::key("Desktop covered by windows"),
+                i18n::key("covered"),
+            ),
+            rules::Cause::Focus => (
+                i18n::key("Another app is focused"),
+                i18n::key("app focused"),
+            ),
+            rules::Cause::App(bundle) => {
+                return Self::new(i18n::key("App rule: %@"), "", Some(app_name(bundle)));
+            }
         };
         return Self::new(key, brief, None);
     }
@@ -208,12 +262,17 @@ fn discard_media(paths: &Paths, item: &Item) {
     let file = std::path::Path::new(&item.path);
     let managed = [Visibility::Public, Visibility::Private]
         .into_iter()
-        .any(|visibility| file.parent() == Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path()));
+        .any(|visibility| {
+            file.parent() == Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path())
+        });
     if managed {
         remove_quietly(file);
     }
     for visibility in [Visibility::Public, Visibility::Private] {
-        remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item.id));
+        remove_quietly(&thumb::file(
+            &paths.dir_for(DirKind::Thumbs, visibility),
+            item.id,
+        ));
     }
 }
 
@@ -221,7 +280,9 @@ fn remove_quietly(path: &std::path::Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(%error, path = %path.display(), "cannot delete removed wallpaper file"),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot delete removed wallpaper file");
+        }
     }
 }
 
@@ -230,7 +291,11 @@ fn app_name(bundle: &str) -> String {
         .runningApplications()
         .to_vec()
         .into_iter()
-        .find(|application| application.bundleIdentifier().is_some_and(|id| id.to_string() == bundle))
+        .find(|application| {
+            application
+                .bundleIdentifier()
+                .is_some_and(|id| id.to_string() == bundle)
+        })
         .and_then(|application| application.localizedName())
         .map_or_else(|| bundle.to_string(), |name| name.to_string());
 }
@@ -240,9 +305,12 @@ impl App {
         let (library, library_warning) = store::load::<Library>(&paths.library_file());
         let (mut settings, settings_warning) = store::load::<Settings>(&paths.settings_file());
         settings.normalize();
-        settings.launch_at_login =
-            !crate::dev::isolated() && matches!(system::login_item_status(), LoginItemStatus::Enabled);
-        let warnings = library_warning.into_iter().chain(settings_warning).collect();
+        settings.launch_at_login = !crate::dev::isolated()
+            && matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        let warnings = library_warning
+            .into_iter()
+            .chain(settings_warning)
+            .collect();
 
         let (hotkeys, hotkey_failures) = register_all(&settings.hotkeys);
         let unlocked = test_unlocked();
@@ -323,7 +391,11 @@ impl App {
                 }
             }
             Event::Menu(action) => self.run_menu(action),
-            Event::ImportDone { report, folder, reply } => {
+            Event::ImportDone {
+                report,
+                folder,
+                reply,
+            } => {
                 let response = self.finish_import(&report, folder);
                 let _ = reply.send(response);
             }
@@ -345,7 +417,8 @@ impl App {
             }
             Event::GifTick { item } => self.engine.on_gif_tick(item),
             Event::StillReady { item, path } => {
-                self.engine.on_still_ready(item, &path.to_string_lossy(), &self.library);
+                self.engine
+                    .on_still_ready(item, &path.to_string_lossy(), &self.library);
                 self.publish_status();
                 crate::ui::changed();
             }
@@ -445,10 +518,14 @@ impl App {
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
         match request {
-            Request::LibraryAdd { paths, folder } => self.start_import(paths, folder.as_deref(), reply),
+            Request::LibraryAdd { paths, folder } => {
+                self.start_import(paths, folder.as_deref(), reply);
+            }
             Request::Probe { path } => self.start_probe(path, reply),
             Request::Tools => self.start_tools(reply),
-            Request::ToolsInstall { tool, consent } => self.start_tools_install(&tool, consent, reply),
+            Request::ToolsInstall { tool, consent } => {
+                self.start_tools_install(&tool, consent, reply);
+            }
             Request::Download { url, consent } => self.start_download(url, consent, reply),
             other => {
                 let response = self.dispatch(&other);
@@ -457,7 +534,11 @@ impl App {
         }
     }
 
-    fn reply_with(&self, reply: oneshot::Sender<Response>, work: impl Future<Output = Response> + Send + 'static) {
+    fn reply_with(
+        &self,
+        reply: oneshot::Sender<Response>,
+        work: impl Future<Output = Response> + Send + 'static,
+    ) {
         self.handle.spawn(async move {
             let _ = reply.send(work.await);
         });
@@ -474,7 +555,12 @@ impl App {
         });
     }
 
-    fn start_import(&mut self, paths: Vec<String>, folder: Option<&str>, reply: oneshot::Sender<Response>) {
+    fn start_import(
+        &mut self,
+        paths: Vec<String>,
+        folder: Option<&str>,
+        reply: oneshot::Sender<Response>,
+    ) {
         let folder = match folder.map(parse_folder).transpose() {
             Ok(folder) => folder,
             Err(response) => {
@@ -495,13 +581,21 @@ impl App {
         let policy = self.probe_policy();
         self.handle.spawn(async move {
             let report = import::run(&paths, &dest, &thumbs, policy, import::Transfer::Copy).await;
-            post(Event::ImportDone { report, folder, reply });
+            post(Event::ImportDone {
+                report,
+                folder,
+                reply,
+            });
         });
     }
 
     fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>) -> Response {
         let added = report.imported.len();
-        let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
+        let items: Vec<Item> = report
+            .imported
+            .iter()
+            .map(|imported| imported.item.clone())
+            .collect();
         let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
         self.add_items(items);
         if let Some(folder) = folder.filter(|id| self.library.has_folder(*id))
@@ -509,14 +603,22 @@ impl App {
         {
             let _ = self.move_to_folder(&ids, Some(folder));
         }
-        return ok(&AddReport { added, skipped: report.skipped, results: &report.results });
+        return ok(&AddReport {
+            added,
+            skipped: report.skipped,
+            results: &report.results,
+        });
     }
 
     fn add_items(&mut self, mut items: Vec<Item>) {
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
-            items.iter().filter(|item| item.codec.as_deref() == Some("av01")).map(|item| item.title.clone()).collect()
+            items
+                .iter()
+                .filter(|item| item.codec.as_deref() == Some("av01"))
+                .map(|item| item.title.clone())
+                .collect()
         };
         if !av1.is_empty() {
             crate::ui::av1_notice(&av1, self.settings.optimize_on_import);
@@ -538,8 +640,10 @@ impl App {
     }
 
     fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
-        let done =
-            items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
+        let done = items.first().map(|item| download::JobState::Done {
+            item: item.id.to_string(),
+            path: item.path.clone(),
+        });
         self.add_items(items);
         if let Some(state) = done {
             self.downloads.complete(job, state);
@@ -556,8 +660,16 @@ impl App {
         self.preparing_downloads += 1;
         crate::ui::changed();
         self.reply_with(reply, async move {
-            let resolved =
-                resolve_download(&url, consent || settings_consent, &paths, policy, height, av1_hw, &queue).await;
+            let resolved = resolve_download(
+                &url,
+                consent || settings_consent,
+                &paths,
+                policy,
+                height,
+                av1_hw,
+                &queue,
+            )
+            .await;
             post(Event::DownloadResolved);
             return match resolved {
                 Ok(id) => ok(&serde_json::json!({ "id": id, "state": "queued" })),
@@ -588,7 +700,11 @@ impl App {
                 tracing::info!(%item, "optimize complete");
             }
             Err(reason) => {
-                let playable = self.library.items.iter().any(|entry| entry.id == item && entry.playable);
+                let playable = self
+                    .library
+                    .items
+                    .iter()
+                    .any(|entry| entry.id == item && entry.playable);
                 if playable {
                     tracing::warn!(%item, %reason, "optimize failed; keeping original");
                 } else {
@@ -602,10 +718,15 @@ impl App {
     }
 
     fn start_probe(&mut self, path: String, reply: oneshot::Sender<Response>) {
-        let Some(kind) =
-            std::path::Path::new(&path).extension().and_then(|value| value.to_str()).and_then(import::kind_for)
+        let Some(kind) = std::path::Path::new(&path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .and_then(import::kind_for)
         else {
-            let _ = reply.send(Response::err(ErrorCode::Media, i18n::key("unsupported format")));
+            let _ = reply.send(Response::err(
+                ErrorCode::Media,
+                i18n::key("unsupported format"),
+            ));
             return;
         };
         let policy = self.probe_policy();
@@ -616,7 +737,9 @@ impl App {
                 return (found, verdict);
             });
             return match task.await {
-                Ok((found, verdict)) => ok(&serde_json::json!({ "probe": found, "verdict": verdict })),
+                Ok((found, verdict)) => {
+                    ok(&serde_json::json!({ "probe": found, "verdict": verdict }))
+                }
                 Err(_) => Response::err(ErrorCode::Internal, i18n::key("probe failed")),
             };
         });
@@ -636,14 +759,18 @@ impl App {
             return;
         };
         if !consent && !self.settings.tools.install_consent {
-            let _ =
-                reply.send(Response::err(ErrorCode::ConsentRequired, i18n::key("tool installation requires consent")));
+            let _ = reply.send(Response::err(
+                ErrorCode::ConsentRequired,
+                i18n::key("tool installation requires consent"),
+            ));
             return;
         }
         let tools_dir = self.paths.tools_dir();
         self.reply_with(reply, async move {
             return match tools::install(kind, &tools_dir).await {
-                Ok(path) => ok(&serde_json::json!({ "tool": kind, "path": path.to_string_lossy() })),
+                Ok(path) => {
+                    ok(&serde_json::json!({ "tool": kind, "path": path.to_string_lossy() }))
+                }
                 Err(message) => Response::err(ErrorCode::ToolMissing, message),
             };
         });
@@ -654,21 +781,35 @@ impl App {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
         if !entry.needs_optimize {
-            return Err((ErrorCode::Media, i18n::key("item does not need optimization").to_string()));
+            return Err((
+                ErrorCode::Media,
+                i18n::key("item does not need optimization").to_string(),
+            ));
         }
         let tools_dir = self.paths.tools_dir();
-        let container =
-            std::path::Path::new(&entry.path).extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase);
+        let container = std::path::Path::new(&entry.path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
         let route = if entry.kind == ItemKind::Gif {
             plan::Route::Apple
         } else {
-            plan::route(container.as_deref(), entry.codec.as_deref(), probe::av1_hardware())
+            plan::route(
+                container.as_deref(),
+                entry.codec.as_deref(),
+                probe::av1_hardware(),
+            )
         };
         let ffmpeg = match route {
             plan::Route::Apple => None,
             plan::Route::Ffmpeg => match tools::locate(tools::ToolKind::Ffmpeg, &tools_dir) {
                 Some(path) => Some(path),
-                None => return Err((ErrorCode::ToolMissing, i18n::key("ffmpeg is not installed").to_string())),
+                None => {
+                    return Err((
+                        ErrorCode::ToolMissing,
+                        i18n::key("ffmpeg is not installed").to_string(),
+                    ));
+                }
             },
         };
         let fallback = plan::Source {
@@ -684,7 +825,9 @@ impl App {
             item,
             kind: entry.kind,
             input: PathBuf::from(&entry.path),
-            thumbs_dir: self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry)),
+            thumbs_dir: self
+                .paths
+                .dir_for(DirKind::Thumbs, self.library.visibility(entry)),
             ffmpeg,
             fps_limit: self.settings.optimize_fps_limit,
             max_pixels: self.max_display_px(),
@@ -692,7 +835,10 @@ impl App {
             fallback,
         };
         if !self.optimize.enqueue(job) {
-            return Err((ErrorCode::Busy, i18n::key("optimize is already queued for this item").to_string()));
+            return Err((
+                ErrorCode::Busy,
+                i18n::key("optimize is already queued for this item").to_string(),
+            ));
         }
         return Ok(());
     }
@@ -724,7 +870,10 @@ impl App {
     }
 
     fn probe_policy(&self) -> probe::Policy {
-        return probe::Policy { fps_limit: self.settings.optimize_fps_limit, max_pixels: self.max_display_px() };
+        return probe::Policy {
+            fps_limit: self.settings.optimize_fps_limit,
+            max_pixels: self.max_display_px(),
+        };
     }
 
     fn max_display_px(&self) -> u32 {
@@ -757,11 +906,21 @@ impl App {
     }
 
     fn nudge_volume(&mut self, delta: f32) {
-        let Some(id) = self.showing_item() else { return };
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else { return };
+        let Some(id) = self.showing_item() else {
+            return;
+        };
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+            return;
+        };
         let base = if entry.muted { 0.0 } else { entry.volume };
         let volume = (base + delta).clamp(0.0, 1.0);
-        let _ = self.set_item(&id.to_string(), Some(volume), None, Some(volume <= 0.0), None);
+        let _ = self.set_item(
+            &id.to_string(),
+            Some(volume),
+            None,
+            Some(volume <= 0.0),
+            None,
+        );
     }
 
     pub fn showing_item(&self) -> Option<ItemId> {
@@ -887,7 +1046,8 @@ impl App {
     }
 
     fn update_geometry_timer(&mut self) {
-        let needed = rules::geometry_poll_needed(self.engine.any_playing(), &self.verdict, &self.settings);
+        let needed =
+            rules::geometry_poll_needed(self.engine.any_playing(), &self.verdict, &self.settings);
         match (needed, self.geometry_timer.is_some()) {
             (true, false) => self.start_geometry_timer(),
             (false, true) => cancel_timer(self.geometry_timer.take()),
@@ -896,7 +1056,9 @@ impl App {
     }
 
     fn start_geometry_timer(&mut self) {
-        self.geometry_timer = Some(schedule_timer(GEOMETRY_POLL_SECONDS, true, || Event::GeometryTick));
+        self.geometry_timer = Some(schedule_timer(GEOMETRY_POLL_SECONDS, true, || {
+            Event::GeometryTick
+        }));
     }
 
     fn sync(&mut self, force_desktop: bool) {
@@ -913,7 +1075,8 @@ impl App {
     fn reapply_with(&mut self, request: Option<&proto::Transition>) {
         let playback = self.playback();
         let transition = crate::engine::transition::resolve(&self.settings.transition, request);
-        self.engine.reapply(&self.library, &playback, Some(&transition));
+        self.engine
+            .reapply(&self.library, &playback, Some(&transition));
         self.engine.refresh_desktop(&self.library, false);
         self.refresh_power();
         self.publish_status();
@@ -955,8 +1118,14 @@ impl App {
 
     pub fn desktops(&self) -> (Vec<String>, usize) {
         let topology = self.engine.spaces();
-        let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
-        let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(0);
+        let spaces: Vec<String> = spaces::plan(topology)
+            .into_iter()
+            .map(|spec| spec.key.space)
+            .collect();
+        let current = spaces
+            .iter()
+            .position(|space| *space == topology.current)
+            .unwrap_or(0);
         return (spaces, current);
     }
 
@@ -990,10 +1159,16 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
-        let (id, kind, path, duration) = (item.id, item.kind, PathBuf::from(&item.path), item.duration);
-        let thumbs = self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item));
+        let (id, kind, path, duration) =
+            (item.id, item.kind, PathBuf::from(&item.path), item.duration);
+        let thumbs = self
+            .paths
+            .dir_for(DirKind::Thumbs, self.library.visibility(item));
         self.handle.spawn(async move {
-            if crate::media::thumb::ensure(id, kind, path, duration, thumbs).await.is_some() {
+            if crate::media::thumb::ensure(id, kind, path, duration, thumbs)
+                .await
+                .is_some()
+            {
                 crate::ui::changed();
             }
         });
@@ -1004,7 +1179,10 @@ impl App {
     }
 
     fn state(&self) -> StateReport {
-        return StateReport { paused: self.paused, muted: self.settings.muted };
+        return StateReport {
+            paused: self.paused,
+            muted: self.settings.muted,
+        };
     }
 
     fn set_paused(&mut self, paused: bool) -> Response {
@@ -1036,10 +1214,9 @@ impl App {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
             if !entry.playable {
-                let reason = entry
-                    .optimize_reason
-                    .clone()
-                    .unwrap_or_else(|| i18n::key("media is not playable until optimized").to_string());
+                let reason = entry.optimize_reason.clone().unwrap_or_else(|| {
+                    i18n::key("media is not playable until optimized").to_string()
+                });
                 return Response::err(ErrorCode::Media, reason);
             }
         }
@@ -1101,7 +1278,9 @@ impl App {
     fn sync_idle_timer(&mut self) {
         let needed = self.unlocked && self.settings.privacy.lock_on_idle;
         match (needed, self.idle_timer.is_some()) {
-            (true, false) => self.idle_timer = Some(schedule_timer(IDLE_POLL_SECONDS, true, || Event::IdleTick)),
+            (true, false) => {
+                self.idle_timer = Some(schedule_timer(IDLE_POLL_SECONDS, true, || Event::IdleTick));
+            }
             (false, true) => cancel_timer(self.idle_timer.take()),
             _ => {}
         }
@@ -1115,7 +1294,11 @@ impl App {
     }
 
     fn rotation_settings(&self) -> (bool, u32, bool) {
-        return (self.settings.auto_rotate, self.settings.rotate_minutes, self.settings.shuffle);
+        return (
+            self.settings.auto_rotate,
+            self.settings.rotate_minutes,
+            self.settings.shuffle,
+        );
     }
 
     fn restart_rotation(&mut self) {
@@ -1128,13 +1311,22 @@ impl App {
 
     fn rotate_tick(&mut self) {
         let eligible = self.selectable_ids().len();
-        if !rules::should_rotate(self.settings.auto_rotate, self.paused, &self.verdict, eligible) {
+        if !rules::should_rotate(
+            self.settings.auto_rotate,
+            self.paused,
+            &self.verdict,
+            eligible,
+        ) {
             return;
         }
         if privacy::holds_private(&self.library, self.unlocked, &self.settings.privacy) {
             return;
         }
-        let selection = if self.settings.shuffle { Selection::Random } else { Selection::Next };
+        let selection = if self.settings.shuffle {
+            Selection::Random
+        } else {
+            Selection::Next
+        };
         let _ = self.select(selection, None);
     }
 
@@ -1145,7 +1337,12 @@ impl App {
         return Some(Response::err(ErrorCode::Locked, LOCKED));
     }
 
-    pub fn create_folder(&mut self, name: String, item: Option<ItemId>, private: Option<bool>) -> Uuid {
+    pub fn create_folder(
+        &mut self,
+        name: String,
+        item: Option<ItemId>,
+        private: Option<bool>,
+    ) -> Uuid {
         let id = self.library.create_folder(name);
         if let Some(hidden) = private {
             self.library.set_folder_flags(id, Some(true), Some(hidden));
@@ -1182,7 +1379,12 @@ impl App {
         return ok(&serde_json::json!({ "lock": item.to_string(), "time": time }));
     }
 
-    pub fn style_folder(&mut self, id: FolderId, icon: Option<&str>, color: Option<&str>) -> Response {
+    pub fn style_folder(
+        &mut self,
+        id: FolderId,
+        icon: Option<&str>,
+        color: Option<&str>,
+    ) -> Response {
         let Some(folder) = self.library.folders.iter().find(|folder| folder.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         };
@@ -1222,17 +1424,18 @@ impl App {
     }
 
     pub fn custom_icons(&self) -> Vec<String> {
-        let mut files: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(self.paths.icons_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let value = format!("{IMAGE_PREFIX}{}", entry.file_name().to_string_lossy());
-                Icon::parse(&value)?;
-                let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
-                return Some((modified, value));
-            })
-            .collect();
+        let mut files: Vec<(std::time::SystemTime, String)> =
+            std::fs::read_dir(self.paths.icons_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let value = format!("{IMAGE_PREFIX}{}", entry.file_name().to_string_lossy());
+                    Icon::parse(&value)?;
+                    let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+                    return Some((modified, value));
+                })
+                .collect();
         files.sort();
         return files.into_iter().map(|(_, value)| value).collect();
     }
@@ -1246,7 +1449,11 @@ impl App {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ICON);
         }
         if !self.unlocked
-            && self.library.folders.iter().any(|folder| folder.locked && folder.icon.as_deref() == Some(icon))
+            && self
+                .library
+                .folders
+                .iter()
+                .any(|folder| folder.locked && folder.icon.as_deref() == Some(icon))
         {
             return Response::err(ErrorCode::Locked, LOCKED);
         }
@@ -1337,7 +1544,10 @@ impl App {
                     }
                     None => None,
                 };
-                let ids: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
+                let ids: Vec<Uuid> = ids
+                    .iter()
+                    .filter_map(|value| value.parse::<Uuid>().ok())
+                    .collect();
                 self.move_to_folder(&ids, folder)
             }
             Request::FolderCreate { name } => {
@@ -1353,7 +1563,9 @@ impl App {
                 ok(&serde_json::json!({ "id": id.to_string(), "name": name }))
             }
             Request::FolderDelete { id } => self.delete_folder(parse_folder(id)?),
-            Request::FolderLock { id, locked, hidden } => self.set_folder_lock(parse_folder(id)?, *locked, *hidden),
+            Request::FolderLock { id, locked, hidden } => {
+                self.set_folder_lock(parse_folder(id)?, *locked, *hidden)
+            }
             Request::FolderStyle { id, icon, color } => {
                 self.style_folder(parse_folder(id)?, icon.as_deref(), color.as_deref())
             }
@@ -1367,13 +1579,21 @@ impl App {
                 self.lock();
                 ok(&serde_json::json!({ "locked": true }))
             }
-            Request::Apply { item, target, transition } => {
-                self.apply(item.as_deref(), target, false, transition.as_ref())
-            }
+            Request::Apply {
+                item,
+                target,
+                transition,
+            } => self.apply(item.as_deref(), target, false, transition.as_ref()),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
-            Request::Previous { transition } => self.select(Selection::Previous, transition.as_ref()),
+            Request::Previous { transition } => {
+                self.select(Selection::Previous, transition.as_ref())
+            }
             Request::Random { transition } => self.select(Selection::Random, transition.as_ref()),
-            Request::SetGeometry { item, mode, geometry } => {
+            Request::SetGeometry {
+                item,
+                mode,
+                geometry,
+            } => {
                 let id = parse_item(item)?;
                 let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
                     return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
@@ -1384,11 +1604,18 @@ impl App {
                 self.reapply();
                 ok(&serde_json::json!({ "item": id.to_string() }))
             }
-            Request::SetItem { item, volume, speed, muted, still_time } => {
-                self.set_item(item, *volume, *speed, *muted, *still_time)
-            }
+            Request::SetItem {
+                item,
+                volume,
+                speed,
+                muted,
+                still_time,
+            } => self.set_item(item, *volume, *speed, *muted, *still_time),
             Request::LockScreen { item: None, .. } => self.set_lock(None),
-            Request::LockScreen { item: Some(id), time } => self.set_lock(Some((parse_item(id)?, *time))),
+            Request::LockScreen {
+                item: Some(id),
+                time,
+            } => self.set_lock(Some((parse_item(id)?, *time))),
             Request::Spaces => ok(&serde_json::json!({
                 "separate_spaces": self.engine.separate_spaces(),
                 "topology": self.engine.spaces(),
@@ -1448,9 +1675,10 @@ impl App {
             | Request::Tools
             | Request::ToolsInstall { .. }
             | Request::Probe { .. }
-            | Request::Download { .. } => {
-                Response::err(ErrorCode::Internal, i18n::key("request is handled asynchronously"))
-            }
+            | Request::Download { .. } => Response::err(
+                ErrorCode::Internal,
+                i18n::key("request is handled asynchronously"),
+            ),
         });
     }
 
@@ -1532,21 +1760,32 @@ impl App {
             .library
             .items
             .iter()
-            .filter_map(|item| item.hotkey.as_ref().map(|hotkey| (item.id, hotkey.combo.clone())))
+            .filter_map(|item| {
+                item.hotkey
+                    .as_ref()
+                    .map(|hotkey| (item.id, hotkey.combo.clone()))
+            })
             .collect();
         for (item, combo) in bound {
             if let Err(error) = self.hotkeys.register_item(item, &combo) {
-                self.item_hotkey_failures.insert(item, register_message(error));
+                self.item_hotkey_failures
+                    .insert(item, register_message(error));
             }
         }
     }
 
     fn register_item_hotkeys_for(&mut self, item: ItemId) {
-        let bound = self.library.items.iter().find(|entry| entry.id == item).and_then(|entry| entry.hotkey.clone());
+        let bound = self
+            .library
+            .items
+            .iter()
+            .find(|entry| entry.id == item)
+            .and_then(|entry| entry.hotkey.clone());
         if let Some(bound) = bound
             && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
         {
-            self.item_hotkey_failures.insert(item, register_message(error));
+            self.item_hotkey_failures
+                .insert(item, register_message(error));
         }
     }
 
@@ -1568,7 +1807,12 @@ impl App {
         self.persist_library();
     }
 
-    fn item_hotkey_report(item: ItemId, combo: &KeyCombo, scope: HotkeyScope, moved: Option<&str>) -> Response {
+    fn item_hotkey_report(
+        item: ItemId,
+        combo: &KeyCombo,
+        scope: HotkeyScope,
+        moved: Option<&str>,
+    ) -> Response {
         return ok(&serde_json::json!({
             "item": item.to_string(),
             "combo": hotkey::format(combo),
@@ -1578,7 +1822,12 @@ impl App {
         }));
     }
 
-    pub fn set_item_hotkey(&mut self, item: ItemId, combo: Option<&str>, scope: HotkeyScope) -> Response {
+    pub fn set_item_hotkey(
+        &mut self,
+        item: ItemId,
+        combo: Option<&str>,
+        scope: HotkeyScope,
+    ) -> Response {
         if !self.library.items.iter().any(|entry| entry.id == item) {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         }
@@ -1603,7 +1852,13 @@ impl App {
             .and_then(|entry| entry.hotkey.as_ref())
             .is_some_and(|bound| hotkey::same(&bound.combo, &combo));
         if unchanged && !self.item_hotkey_failures.contains_key(&item) {
-            self.store_item_hotkey(item, Some(ItemHotkey { combo: combo.clone(), scope }));
+            self.store_item_hotkey(
+                item,
+                Some(ItemHotkey {
+                    combo: combo.clone(),
+                    scope,
+                }),
+            );
             return Self::item_hotkey_report(item, &combo, scope, None);
         }
         let previous = self
@@ -1611,7 +1866,11 @@ impl App {
             .items
             .iter()
             .find(|entry| {
-                entry.id != item && entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo))
+                entry.id != item
+                    && entry
+                        .hotkey
+                        .as_ref()
+                        .is_some_and(|bound| hotkey::same(&bound.combo, &combo))
             })
             .map(|entry| (entry.id, self.shown_title(entry)));
         if let Some((other, _)) = &previous {
@@ -1635,11 +1894,20 @@ impl App {
             self.store_item_hotkey(*other, None);
         }
         self.item_hotkey_failures.remove(&item);
-        self.store_item_hotkey(item, Some(ItemHotkey { combo: combo.clone(), scope }));
+        self.store_item_hotkey(
+            item,
+            Some(ItemHotkey {
+                combo: combo.clone(),
+                scope,
+            }),
+        );
         let moved = previous.map(|(_, title)| {
             return i18n::trf(
                 "%@ was moved from “%@”.",
-                &[i18n::Arg::Text(hotkey::display(&combo)), i18n::Arg::Text(title)],
+                &[
+                    i18n::Arg::Text(hotkey::display(&combo)),
+                    i18n::Arg::Text(title),
+                ],
             );
         });
         return Self::item_hotkey_report(item, &combo, scope, moved.as_deref());
@@ -1653,13 +1921,24 @@ impl App {
     fn hotkey_target(&self, space: Option<&str>) -> ApplyTarget {
         return space
             .filter(|space| {
-                self.library.placement.spaces.get(*space).is_some_and(|assignment| assignment.item.is_some())
+                self.library
+                    .placement
+                    .spaces
+                    .get(*space)
+                    .is_some_and(|assignment| assignment.item.is_some())
             })
-            .map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space: space.to_string() });
+            .map_or(ApplyTarget::Default, |space| ApplyTarget::Space {
+                space: space.to_string(),
+            });
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item && entry.playable) else {
+        let Some(entry) = self
+            .library
+            .items
+            .iter()
+            .find(|entry| entry.id == item && entry.playable)
+        else {
             return;
         };
         if !self.unlocked && self.library.is_private(entry) {
@@ -1667,15 +1946,20 @@ impl App {
             return;
         }
         let scope = effective_scope(
-            entry.hotkey.as_ref().map_or(HotkeyScope::Desktop, |bound| bound.scope),
+            entry
+                .hotkey
+                .as_ref()
+                .map_or(HotkeyScope::Desktop, |bound| bound.scope),
             self.settings.lock_follows_wallpaper,
         );
         let space = self.current_space();
         let on_desktop = self.library.resolve(space.as_deref(), true) == Some(item);
         let on_lock = self.library.placement.lock.map(|lock| lock.item) == Some(item);
-        let desktop_back = self
-            .library
-            .playable_item(space.as_ref().and_then(|space| self.library.placement.shortcut_back.get(space).copied()));
+        let desktop_back = self.library.playable_item(
+            space
+                .as_ref()
+                .and_then(|space| self.library.placement.shortcut_back.get(space).copied()),
+        );
         let lock_back = self
             .library
             .placement
@@ -1700,7 +1984,10 @@ impl App {
                 if let Some(space) = space {
                     match self.library.resolve(Some(space), true) {
                         Some(current) => {
-                            self.library.placement.shortcut_back.insert(space.to_string(), current);
+                            self.library
+                                .placement
+                                .shortcut_back
+                                .insert(space.to_string(), current);
                         }
                         None => {
                             self.library.placement.shortcut_back.remove(space);
@@ -1759,7 +2046,11 @@ impl App {
         return ok(&self.hotkeys_report());
     }
 
-    fn apply_binding(&mut self, action: HotkeyAction, combo: Option<KeyCombo>) -> Result<(), Response> {
+    fn apply_binding(
+        &mut self,
+        action: HotkeyAction,
+        combo: Option<KeyCombo>,
+    ) -> Result<(), Response> {
         let Some(combo) = combo else {
             self.hotkeys.unregister(action);
             self.settings.hotkeys.set(action, None);
@@ -1767,17 +2058,23 @@ impl App {
             return Ok(());
         };
         if let Err(error) = hotkey::validate(&combo, action, &self.settings.hotkeys) {
-            return Err(Response::err(ErrorCode::Invalid, validation_message(&error, &combo)));
+            return Err(Response::err(
+                ErrorCode::Invalid,
+                validation_message(&error, &combo),
+            ));
         }
-        if let Some(entry) = self
-            .library
-            .items
-            .iter()
-            .find(|entry| entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo)))
-        {
+        if let Some(entry) = self.library.items.iter().find(|entry| {
+            entry
+                .hotkey
+                .as_ref()
+                .is_some_and(|bound| hotkey::same(&bound.combo, &combo))
+        }) {
             let message = i18n::trf(
                 "%@ is already used by %@. Press another combination.",
-                &[i18n::Arg::Text(hotkey::display(&combo)), i18n::Arg::Text(self.shown_title(entry))],
+                &[
+                    i18n::Arg::Text(hotkey::display(&combo)),
+                    i18n::Arg::Text(self.shown_title(entry)),
+                ],
             );
             return Err(Response::err(ErrorCode::Invalid, message));
         }
@@ -1853,7 +2150,11 @@ impl App {
             return None;
         }
         if self.paused {
-            return Some(PauseReason::new(i18n::key("Paused by you"), i18n::key("by you"), None));
+            return Some(PauseReason::new(
+                i18n::key("Paused by you"),
+                i18n::key("by you"),
+                None,
+            ));
         }
         if self.verdict.action == rules::Action::KeepRunning {
             return None;
@@ -1864,9 +2165,15 @@ impl App {
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
         let id = self.showing_item()?;
         let item = self.library.items.iter().find(|item| item.id == id)?;
-        let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
+        let preview = self.previewing.map(|previewing| Sound::Preview {
+            here: previewing == id,
+        });
         if item.kind == ItemKind::Image {
-            return Some(WallpaperStatus { state: PlayState::Still, reason: None, sound: preview });
+            return Some(WallpaperStatus {
+                state: PlayState::Still,
+                reason: None,
+                sound: preview,
+            });
         }
         let reason = self.pause_reason();
         let state = if self.engine.unloaded(id) {
@@ -1883,8 +2190,13 @@ impl App {
         } else {
             Sound::On
         };
-        let sound = preview.or((item.kind == ItemKind::Video && item.audio_codec.is_some()).then_some(sound));
-        return Some(WallpaperStatus { state, reason, sound });
+        let sound = preview
+            .or((item.kind == ItemKind::Video && item.audio_codec.is_some()).then_some(sound));
+        return Some(WallpaperStatus {
+            state,
+            reason,
+            sound,
+        });
     }
 
     fn publish_status(&mut self) {
@@ -1906,7 +2218,9 @@ impl App {
     }
 
     fn current_report(&self) -> CurrentReport {
-        let item = self.current_item().and_then(|id| self.library.items.iter().find(|entry| entry.id == id));
+        let item = self
+            .current_item()
+            .and_then(|id| self.library.items.iter().find(|entry| entry.id == id));
         let (rate, ready) = item.map_or((0.0, false), |entry| self.engine.rate_ready(entry.id));
         return CurrentReport {
             item: item.map(|entry| entry.id.to_string()),
@@ -1922,25 +2236,44 @@ impl App {
     }
 
     fn remove_items(&mut self, ids: &[String]) -> usize {
-        let parsed: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
+        let parsed: Vec<Uuid> = ids
+            .iter()
+            .filter_map(|value| value.parse::<Uuid>().ok())
+            .collect();
         for item in &parsed {
             self.hotkeys.unregister_item(*item);
             self.item_hotkey_failures.remove(item);
         }
         let before = self.library.items.len();
-        for item in self.library.items.iter().filter(|item| parsed.contains(&item.id)) {
+        for item in self
+            .library
+            .items
+            .iter()
+            .filter(|item| parsed.contains(&item.id))
+        {
             self.optimize.cancel(item.id);
             discard_media(&self.paths, item);
         }
         self.library.items.retain(|item| !parsed.contains(&item.id));
-        self.library.placement.default.item = clear_if_removed(self.library.placement.default.item, &parsed);
+        self.library.placement.default.item =
+            clear_if_removed(self.library.placement.default.item, &parsed);
         for assignment in self.library.placement.spaces.values_mut() {
             assignment.item = clear_if_removed(assignment.item, &parsed);
         }
-        self.library.placement.lock = self.library.placement.lock.filter(|lock| !parsed.contains(&lock.item));
-        self.library.placement.shortcut_back.retain(|_, id| !parsed.contains(id));
-        self.library.placement.shortcut_lock_back =
-            self.library.placement.shortcut_lock_back.filter(|lock| !parsed.contains(&lock.item));
+        self.library.placement.lock = self
+            .library
+            .placement
+            .lock
+            .filter(|lock| !parsed.contains(&lock.item));
+        self.library
+            .placement
+            .shortcut_back
+            .retain(|_, id| !parsed.contains(id));
+        self.library.placement.shortcut_lock_back = self
+            .library
+            .placement
+            .shortcut_lock_back
+            .filter(|lock| !parsed.contains(&lock.item));
         self.library.forget_safe(&parsed);
         return before - self.library.items.len();
     }
@@ -1952,7 +2285,12 @@ impl App {
                 self.library.remember(None, item);
             }
             ApplyTarget::Space { space } => {
-                let assignment = self.library.placement.spaces.entry(space.clone()).or_default();
+                let assignment = self
+                    .library
+                    .placement
+                    .spaces
+                    .entry(space.clone())
+                    .or_default();
                 assignment.item = item;
                 self.library.remember(Some(space), item);
             }
@@ -1974,10 +2312,14 @@ impl App {
         if ids.is_empty() {
             return Response::err(ErrorCode::NotFound, i18n::key("library is empty"));
         }
-        let current = self.current_item().and_then(|id| ids.iter().position(|existing| *existing == id));
+        let current = self
+            .current_item()
+            .and_then(|id| ids.iter().position(|existing| *existing == id));
         let index = match selection {
             Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
-            Selection::Previous => current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len()),
+            Selection::Previous => {
+                current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len())
+            }
             Selection::Random => random_index(ids.len(), current),
         };
         self.library.placement.default.item = Some(ids[index]);
@@ -2016,7 +2358,11 @@ struct Toggle {
 }
 
 fn effective_scope(scope: HotkeyScope, lock_follows: bool) -> HotkeyScope {
-    return if lock_follows { HotkeyScope::Desktop } else { scope };
+    return if lock_follows {
+        HotkeyScope::Desktop
+    } else {
+        scope
+    };
 }
 
 fn hotkey_toggle(
@@ -2033,8 +2379,14 @@ fn hotkey_toggle(
     };
     let restore = || LockMove::Restore(lock_back);
     return match scope {
-        HotkeyScope::Desktop => Toggle { desktop: Some(desktop()), lock: None },
-        HotkeyScope::Lock => Toggle { desktop: None, lock: Some(if on_lock { restore() } else { LockMove::Show }) },
+        HotkeyScope::Desktop => Toggle {
+            desktop: Some(desktop()),
+            lock: None,
+        },
+        HotkeyScope::Lock => Toggle {
+            desktop: None,
+            lock: Some(if on_lock { restore() } else { LockMove::Show }),
+        },
         HotkeyScope::Both => Toggle {
             desktop: Some(desktop()),
             lock: match (on_desktop, on_lock) {
@@ -2050,11 +2402,15 @@ fn clear_if_removed(item: Option<ItemId>, removed: &[Uuid]) -> Option<ItemId> {
     return item.filter(|id| !removed.contains(id));
 }
 
-fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMap<HotkeyAction, String>) {
+fn register_all(
+    hotkeys: &proto::Hotkeys,
+) -> (Hotkeys, std::collections::BTreeMap<HotkeyAction, String>) {
     let mut registry = Hotkeys::install();
     let mut failures = std::collections::BTreeMap::new();
     for action in HotkeyAction::ALL {
-        let Some(combo) = hotkeys.get(action) else { continue };
+        let Some(combo) = hotkeys.get(action) else {
+            continue;
+        };
         if let Err(error) = registry.register(action, combo) {
             failures.insert(action, register_message(error));
         }
@@ -2073,18 +2429,30 @@ fn validation_message(error: &hotkey::ValidationError, combo: &KeyCombo) -> Stri
     return match error {
         hotkey::ValidationError::Reserved(owner) => i18n::trf(
             "%@ is already used by %@. Press another combination.",
-            &[i18n::Arg::Text(hotkey::display(combo)), i18n::Arg::Text(i18n::tr(owner))],
+            &[
+                i18n::Arg::Text(hotkey::display(combo)),
+                i18n::Arg::Text(i18n::tr(owner)),
+            ],
         ),
         hotkey::ValidationError::Duplicate(other) => i18n::trf(
             "%@ is already used by %@. Press another combination.",
-            &[i18n::Arg::Text(hotkey::display(combo)), i18n::Arg::Text(i18n::tr(hotkey::title(*other)))],
+            &[
+                i18n::Arg::Text(hotkey::display(combo)),
+                i18n::Arg::Text(i18n::tr(hotkey::title(*other))),
+            ],
         ),
-        hotkey::ValidationError::MissingModifier => i18n::tr("Needs at least one of ⌘ ⌃ ⌥, or an F-key"),
+        hotkey::ValidationError::MissingModifier => {
+            i18n::tr("Needs at least one of ⌘ ⌃ ⌥, or an F-key")
+        }
         hotkey::ValidationError::UnknownKey(_) => error.to_string(),
     };
 }
 
-fn current_title(library: &Library, unlocked: bool, privacy: &crate::model::Privacy) -> Option<String> {
+fn current_title(
+    library: &Library,
+    unlocked: bool,
+    privacy: &crate::model::Privacy,
+) -> Option<String> {
     return privacy::menu_title(library, unlocked, privacy).map(|title| match title {
         crate::app::privacy::Title::Name(name) => name,
         crate::app::privacy::Title::Private => i18n::tr("Private wallpaper"),
@@ -2166,7 +2534,9 @@ fn ok<T: Serialize>(value: &T) -> Response {
 }
 
 fn parse_id(value: &str, message: &'static str) -> Result<Uuid, Response> {
-    return value.parse::<Uuid>().map_err(|_| Response::err(ErrorCode::Invalid, message));
+    return value
+        .parse::<Uuid>()
+        .map_err(|_| Response::err(ErrorCode::Invalid, message));
 }
 
 fn parse_item(value: &str) -> Result<ItemId, Response> {
@@ -2231,9 +2601,14 @@ async fn require_tool(
         return Ok(path);
     }
     if !consent {
-        return Err((ErrorCode::ConsentRequired, format!("{kind} is not installed; consent required")));
+        return Err((
+            ErrorCode::ConsentRequired,
+            format!("{kind} is not installed; consent required"),
+        ));
     }
-    return tools::install(kind, tools_dir).await.map_err(|error| (ErrorCode::ToolMissing, error));
+    return tools::install(kind, tools_dir)
+        .await
+        .map_err(|error| (ErrorCode::ToolMissing, error));
 }
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
@@ -2258,7 +2633,11 @@ pub fn install(app: App) {
 }
 
 pub fn with<R>(body: impl FnOnce(&mut App) -> R) -> Option<R> {
-    return APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.as_mut().map(body)));
+    return APP.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().map(body))
+    });
 }
 
 pub fn post(event: Event) {
@@ -2279,7 +2658,13 @@ mod tests {
     fn desktop_shortcut_switches_to_the_wallpaper_and_back() {
         let previous = Uuid::new_v4();
         let first = hotkey_toggle(HotkeyScope::Desktop, false, false, Some(previous), None);
-        assert_eq!(first, Toggle { desktop: Some(DesktopMove::Show), lock: None });
+        assert_eq!(
+            first,
+            Toggle {
+                desktop: Some(DesktopMove::Show),
+                lock: None
+            }
+        );
         let second = hotkey_toggle(HotkeyScope::Desktop, true, false, Some(previous), None);
         assert_eq!(second.desktop, Some(DesktopMove::Back(previous)));
     }
@@ -2292,47 +2677,98 @@ mod tests {
 
     #[test]
     fn lock_screen_shortcut_restores_the_previous_lock_screen_with_its_time() {
-        let previous = LockAssignment { item: Uuid::new_v4(), time: 3.0 };
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, false, None, None).lock, Some(LockMove::Show));
+        let previous = LockAssignment {
+            item: Uuid::new_v4(),
+            time: 3.0,
+        };
+        assert_eq!(
+            hotkey_toggle(HotkeyScope::Lock, false, false, None, None).lock,
+            Some(LockMove::Show)
+        );
         assert_eq!(
             hotkey_toggle(HotkeyScope::Lock, false, true, None, Some(previous)).lock,
             Some(LockMove::Restore(Some(previous)))
         );
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock, Some(LockMove::Restore(None)));
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop, None);
+        assert_eq!(
+            hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock,
+            Some(LockMove::Restore(None))
+        );
+        assert_eq!(
+            hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop,
+            None
+        );
     }
 
     #[test]
     fn both_lets_the_desktop_decide_the_direction() {
         let toggle = hotkey_toggle(HotkeyScope::Both, false, true, None, None);
-        assert_eq!(toggle, Toggle { desktop: Some(DesktopMove::Show), lock: Some(LockMove::Show) });
+        assert_eq!(
+            toggle,
+            Toggle {
+                desktop: Some(DesktopMove::Show),
+                lock: Some(LockMove::Show)
+            }
+        );
         let back = hotkey_toggle(HotkeyScope::Both, true, true, None, None);
-        assert_eq!(back, Toggle { desktop: Some(DesktopMove::Default), lock: Some(LockMove::Restore(None)) });
+        assert_eq!(
+            back,
+            Toggle {
+                desktop: Some(DesktopMove::Default),
+                lock: Some(LockMove::Restore(None))
+            }
+        );
         let mixed = hotkey_toggle(HotkeyScope::Both, true, false, None, None);
-        assert_eq!(mixed.lock, None, "a lock screen showing something else is left alone");
+        assert_eq!(
+            mixed.lock, None,
+            "a lock screen showing something else is left alone"
+        );
     }
 
     #[test]
     fn following_lock_screen_forces_the_desktop_scope() {
-        assert_eq!(effective_scope(HotkeyScope::Both, true), HotkeyScope::Desktop);
-        assert_eq!(effective_scope(HotkeyScope::Lock, true), HotkeyScope::Desktop);
+        assert_eq!(
+            effective_scope(HotkeyScope::Both, true),
+            HotkeyScope::Desktop
+        );
+        assert_eq!(
+            effective_scope(HotkeyScope::Lock, true),
+            HotkeyScope::Desktop
+        );
         assert_eq!(effective_scope(HotkeyScope::Lock, false), HotkeyScope::Lock);
-        let toggle = hotkey_toggle(effective_scope(HotkeyScope::Both, true), false, false, None, None);
+        let toggle = hotkey_toggle(
+            effective_scope(HotkeyScope::Both, true),
+            false,
+            false,
+            None,
+            None,
+        );
         assert_eq!(toggle.lock, None);
     }
 
     #[test]
     fn back_slots_survive_a_restart_per_space() {
         let (before, shortcut) = (Uuid::new_v4(), Uuid::new_v4());
-        let earlier_lock = LockAssignment { item: before, time: 2.0 };
+        let earlier_lock = LockAssignment {
+            item: before,
+            time: 2.0,
+        };
         let mut library = Library::default();
         library.placement.default.item = Some(shortcut);
-        library.placement.lock = Some(LockAssignment { item: shortcut, time: 4.5 });
-        library.placement.shortcut_back.insert("space-a".into(), before);
+        library.placement.lock = Some(LockAssignment {
+            item: shortcut,
+            time: 4.5,
+        });
+        library
+            .placement
+            .shortcut_back
+            .insert("space-a".into(), before);
         library.placement.shortcut_lock_back = Some(earlier_lock);
         let saved = serde_json::to_string(&library).expect("save");
         let restarted: Library = serde_json::from_str(&saved).expect("load");
-        assert_eq!(restarted.placement.shortcut_back.get("space-a"), Some(&before));
+        assert_eq!(
+            restarted.placement.shortcut_back.get("space-a"),
+            Some(&before)
+        );
         assert!(!restarted.placement.shortcut_back.contains_key("space-b"));
         let toggle = hotkey_toggle(
             HotkeyScope::Both,

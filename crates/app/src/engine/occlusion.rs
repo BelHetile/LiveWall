@@ -21,7 +21,9 @@ impl Engine {
     pub fn on_occlusion_changed(&mut self) -> bool {
         if self.occluded_now() {
             if !self.occlusion.occluded && self.occlusion.timer.is_none() {
-                self.occlusion.timer = Some(schedule_timer(SETTLE_SECONDS, false, || Event::OcclusionSettled));
+                self.occlusion.timer = Some(schedule_timer(SETTLE_SECONDS, false, || {
+                    Event::OcclusionSettled
+                }));
             }
             return false;
         }

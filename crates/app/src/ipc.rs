@@ -55,7 +55,11 @@ async fn handle(stream: UnixStream) {
         match read_frame(&mut reader).await {
             Ok(Some(frame)) => {
                 let (response, is_quit) = handle_frame(&frame).await;
-                if write_half.write_all(&proto::encode(&response)).await.is_err() {
+                if write_half
+                    .write_all(&proto::encode(&response))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 if is_quit {
@@ -77,7 +81,10 @@ async fn handle_frame(frame: &[u8]) -> (Response, bool) {
     match proto::decode::<RequestEnvelope>(frame) {
         Ok(envelope) => {
             if envelope.v != proto::PROTOCOL_VERSION {
-                return (Response::err(ErrorCode::Invalid, "unsupported protocol version"), false);
+                return (
+                    Response::err(ErrorCode::Invalid, "unsupported protocol version"),
+                    false,
+                );
             }
             let is_quit = matches!(envelope.request, Request::Quit);
             let (sender, receiver) = oneshot::channel();
@@ -88,19 +95,32 @@ async fn handle_frame(frame: &[u8]) -> (Response, bool) {
             };
             return (response, is_quit);
         }
-        Err(Error::TooLong) => return (Response::err(ErrorCode::Malformed, "line too long"), false),
-        Err(Error::Malformed(_)) => return (Response::err(ErrorCode::Malformed, "malformed request"), false),
+        Err(Error::TooLong) => {
+            return (Response::err(ErrorCode::Malformed, "line too long"), false);
+        }
+        Err(Error::Malformed(_)) => {
+            return (
+                Response::err(ErrorCode::Malformed, "malformed request"),
+                false,
+            );
+        }
     }
 }
 
 async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut frame = Vec::new();
-    let read = (&mut *reader).take(proto::MAX_LINE as u64).read_until(b'\n', &mut frame).await?;
+    let read = (&mut *reader)
+        .take(proto::MAX_LINE as u64)
+        .read_until(b'\n', &mut frame)
+        .await?;
     if read == 0 {
         return Ok(None);
     }
     if frame.last() != Some(&b'\n') {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame exceeds the line limit or is incomplete"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame exceeds the line limit or is incomplete",
+        ));
     }
     return Ok(Some(frame));
 }

@@ -112,18 +112,20 @@ impl<'a> Icon<'a> {
         if let Some(name) = value.strip_prefix(SYMBOL_PREFIX) {
             let valid = !name.is_empty()
                 && name.len() <= 64
-                && name
-                    .chars()
-                    .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '.');
+                && name.chars().all(|character| {
+                    character.is_ascii_lowercase() || character.is_ascii_digit() || character == '.'
+                });
             return valid.then_some(Self::Symbol(name));
         }
         if let Some(file) = value.strip_prefix(IMAGE_PREFIX) {
             let valid = !file.is_empty()
                 && !file.starts_with('.')
-                && std::path::Path::new(file).extension().is_some_and(|extension| extension == "png")
-                && file
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'));
+                && std::path::Path::new(file)
+                    .extension()
+                    .is_some_and(|extension| extension == "png")
+                && file.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                });
             return valid.then_some(Self::Image(file));
         }
         return None;
@@ -139,10 +141,17 @@ pub fn parse_color(value: &str) -> Option<String> {
     return valid.then(|| format!("#{}", hex.to_ascii_uppercase()));
 }
 
-const OLD_PRESETS: [&str; 8] = ["#D9785A", "#D9A441", "#7FA77F", "#5E8C6A", "#6A8CC4", "#9C88C9", "#C97C8C", "#9C7055"];
+const OLD_PRESETS: [&str; 8] = [
+    "#D9785A", "#D9A441", "#7FA77F", "#5E8C6A", "#6A8CC4", "#9C88C9", "#C97C8C", "#9C7055",
+];
 
 impl Library {
-    pub fn style_folder(&mut self, id: FolderId, icon: Option<String>, color: Option<String>) -> bool {
+    pub fn style_folder(
+        &mut self,
+        id: FolderId,
+        icon: Option<String>,
+        color: Option<String>,
+    ) -> bool {
         let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) else {
             return false;
         };
@@ -154,7 +163,11 @@ impl Library {
     pub fn migrate_colors(&mut self) -> bool {
         let mut changed = false;
         for folder in &mut self.folders {
-            let Some(color) = folder.color.as_deref().filter(|color| OLD_PRESETS.contains(color)) else {
+            let Some(color) = folder
+                .color
+                .as_deref()
+                .filter(|color| OLD_PRESETS.contains(color))
+            else {
                 continue;
             };
             if let Some(rgba) = Rgba::parse(color) {
@@ -227,14 +240,26 @@ pub struct Library {
 
 impl Default for Library {
     fn default() -> Self {
-        return Self { v: LIBRARY_VERSION, items: Vec::new(), folders: Vec::new(), placement: Placement::default() };
+        return Self {
+            v: LIBRARY_VERSION,
+            items: Vec::new(),
+            folders: Vec::new(),
+            placement: Placement::default(),
+        };
     }
 }
 
 impl Library {
     pub fn create_folder(&mut self, name: String) -> FolderId {
         let id = Uuid::new_v4();
-        self.folders.push(Folder { id, name, icon: None, color: None, locked: false, hidden: false });
+        self.folders.push(Folder {
+            id,
+            name,
+            icon: None,
+            color: None,
+            locked: false,
+            hidden: false,
+        });
         return id;
     }
 
@@ -309,7 +334,9 @@ pub struct Tools {
 
 impl Default for Tools {
     fn default() -> Self {
-        return Self { install_consent: false };
+        return Self {
+            install_consent: false,
+        };
     }
 }
 
@@ -475,7 +502,8 @@ mod tests {
 
     #[test]
     fn settings_partial_object_keeps_other_defaults() {
-        let settings: Settings = serde_json::from_str(r#"{"volume":0.5,"shuffle":true}"#).expect("partial");
+        let settings: Settings =
+            serde_json::from_str(r#"{"volume":0.5,"shuffle":true}"#).expect("partial");
         assert!((settings.volume - 0.5).abs() < f32::EPSILON);
         assert!(settings.shuffle);
         assert!(settings.muted);
@@ -484,20 +512,32 @@ mod tests {
 
     #[test]
     fn normalize_clamps_fps_limit() {
-        let mut settings = Settings { optimize_fps_limit: 999, ..Settings::default() };
+        let mut settings = Settings {
+            optimize_fps_limit: 999,
+            ..Settings::default()
+        };
         settings.normalize();
         assert_eq!(settings.optimize_fps_limit, 120);
-        let mut settings = Settings { optimize_fps_limit: 1, ..Settings::default() };
+        let mut settings = Settings {
+            optimize_fps_limit: 1,
+            ..Settings::default()
+        };
         settings.normalize();
         assert_eq!(settings.optimize_fps_limit, 15);
     }
 
     #[test]
     fn normalize_clamps_rotate_minutes() {
-        let mut settings = Settings { rotate_minutes: 0, ..Settings::default() };
+        let mut settings = Settings {
+            rotate_minutes: 0,
+            ..Settings::default()
+        };
         settings.normalize();
         assert_eq!(settings.rotate_minutes, 1);
-        let mut settings = Settings { rotate_minutes: 100_000, ..Settings::default() };
+        let mut settings = Settings {
+            rotate_minutes: 100_000,
+            ..Settings::default()
+        };
         settings.normalize();
         assert_eq!(settings.rotate_minutes, 1440);
     }
@@ -529,7 +569,14 @@ mod tests {
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,
             mode: FillMode::Fill,
-            modes: BTreeMap::from([(FillMode::Custom, Geometry { x: 0.1, y: 0.2, zoom: 1.5 })]),
+            modes: BTreeMap::from([(
+                FillMode::Custom,
+                Geometry {
+                    x: 0.1,
+                    y: 0.2,
+                    zoom: 1.5,
+                },
+            )]),
             volume: 0.5,
             speed: 2.0,
             muted: false,
@@ -607,7 +654,10 @@ mod tests {
         let id = item.id;
         library.items.push(item);
         library.placement.shortcut_back.insert("S".into(), id);
-        library.placement.shortcut_lock_back = Some(LockAssignment { item: id, time: 2.5 });
+        library.placement.shortcut_lock_back = Some(LockAssignment {
+            item: id,
+            time: 2.5,
+        });
         let text = serde_json::to_string(&library).expect("serialize");
         let back: Library = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, library);
@@ -636,14 +686,16 @@ mod tests {
     #[test]
     fn folder_flags_default_to_false_for_legacy_folders() {
         let folder: Folder =
-            serde_json::from_str(r#"{"id":"11111111-1111-1111-1111-111111111111","name":"x"}"#).expect("legacy folder");
+            serde_json::from_str(r#"{"id":"11111111-1111-1111-1111-111111111111","name":"x"}"#)
+                .expect("legacy folder");
         assert!(!folder.locked);
         assert!(!folder.hidden);
     }
 
     #[test]
     fn placement_history_defaults_from_legacy_placement() {
-        let library: Library = serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("legacy");
+        let library: Library =
+            serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("legacy");
         assert!(library.placement.safe_default.is_none());
         assert!(library.placement.safe.is_empty());
     }
@@ -657,12 +709,19 @@ mod tests {
         assert!(!settings.privacy.lock_on_idle);
         assert_eq!(settings.privacy.idle_minutes, 15);
         let mut settings = settings;
-        apply_patch(&mut settings, &serde_json::json!({ "privacy": { "lock_on_idle": true, "idle_minutes": 0 } }))
-            .expect("patch");
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({ "privacy": { "lock_on_idle": true, "idle_minutes": 0 } }),
+        )
+        .expect("patch");
         assert!(settings.privacy.lock_on_idle);
         assert_eq!(settings.privacy.idle_minutes, 1);
         assert!(settings.privacy.lock_on_display);
-        apply_patch(&mut settings, &serde_json::json!({ "privacy": { "idle_minutes": null } })).expect("reset");
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({ "privacy": { "idle_minutes": null } }),
+        )
+        .expect("reset");
         assert_eq!(settings.privacy.idle_minutes, 15);
     }
 
@@ -699,8 +758,16 @@ mod tests {
 
     #[test]
     fn merge_patch_null_resets_fields_to_default() {
-        let mut settings = Settings { volume: 0.25, rotate_minutes: 5, ..Settings::default() };
-        apply_patch(&mut settings, &serde_json::json!({ "volume": null, "rotate_minutes": null })).expect("patch");
+        let mut settings = Settings {
+            volume: 0.25,
+            rotate_minutes: 5,
+            ..Settings::default()
+        };
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({ "volume": null, "rotate_minutes": null }),
+        )
+        .expect("patch");
         assert!((settings.volume - 1.0).abs() < f32::EPSILON);
         assert_eq!(settings.rotate_minutes, 30);
     }
@@ -724,24 +791,46 @@ mod tests {
     #[test]
     fn merge_patch_merges_and_clears_transition_fields() {
         let mut settings = Settings::default();
-        apply_patch(&mut settings, &serde_json::json!({ "transition": { "kind": "wipe", "angle": 90.0 } }))
-            .expect("patch");
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({ "transition": { "kind": "wipe", "angle": 90.0 } }),
+        )
+        .expect("patch");
         assert_eq!(settings.transition.kind, Some(proto::TransitionKind::Wipe));
         assert_eq!(settings.transition.angle, Some(90.0));
 
-        apply_patch(&mut settings, &serde_json::json!({ "transition": { "angle": null } })).expect("patch");
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({ "transition": { "angle": null } }),
+        )
+        .expect("patch");
         assert_eq!(settings.transition.kind, Some(proto::TransitionKind::Wipe));
         assert!(settings.transition.angle.is_none());
-        assert!((settings.volume - 1.0).abs() < f32::EPSILON, "unrelated field clobbered");
+        assert!(
+            (settings.volume - 1.0).abs() < f32::EPSILON,
+            "unrelated field clobbered"
+        );
     }
 
     #[test]
     fn transition_patch_with_bad_values_is_rejected() {
         let mut settings = Settings::default();
         let before = settings.clone();
-        assert!(apply_patch(&mut settings, &serde_json::json!({ "transition": { "bezier": [1.0, 2.0] } })).is_err());
+        assert!(
+            apply_patch(
+                &mut settings,
+                &serde_json::json!({ "transition": { "bezier": [1.0, 2.0] } })
+            )
+            .is_err()
+        );
         assert_eq!(settings, before);
-        assert!(apply_patch(&mut settings, &serde_json::json!({ "transition": { "pos": "nowhere" } })).is_err());
+        assert!(
+            apply_patch(
+                &mut settings,
+                &serde_json::json!({ "transition": { "pos": "nowhere" } })
+            )
+            .is_err()
+        );
         assert_eq!(settings, before);
     }
 
@@ -757,8 +846,14 @@ mod tests {
 
     #[test]
     fn icon_values_are_validated() {
-        assert_eq!(Icon::parse("symbol:star.fill"), Some(Icon::Symbol("star.fill")));
-        assert_eq!(Icon::parse("image:abc-1.png"), Some(Icon::Image("abc-1.png")));
+        assert_eq!(
+            Icon::parse("symbol:star.fill"),
+            Some(Icon::Symbol("star.fill"))
+        );
+        assert_eq!(
+            Icon::parse("image:abc-1.png"),
+            Some(Icon::Image("abc-1.png"))
+        );
         assert!(Icon::parse("symbol:").is_none());
         assert!(Icon::parse("symbol:Star").is_none());
         assert!(Icon::parse("image:.hidden.png").is_none());
@@ -788,8 +883,21 @@ mod tests {
         }
         library.create_folder("plain".into());
         assert!(library.migrate_colors());
-        let colors: Vec<Option<&str>> = library.folders.iter().map(|folder| folder.color.as_deref()).collect();
-        assert_eq!(colors, [Some("red"), Some("blue"), Some("#123456"), Some("green"), None]);
+        let colors: Vec<Option<&str>> = library
+            .folders
+            .iter()
+            .map(|folder| folder.color.as_deref())
+            .collect();
+        assert_eq!(
+            colors,
+            [
+                Some("red"),
+                Some("blue"),
+                Some("#123456"),
+                Some("green"),
+                None
+            ]
+        );
         assert!(!library.migrate_colors());
     }
 
@@ -801,14 +909,21 @@ mod tests {
         .expect("legacy appearance");
         assert_eq!(settings.appearance.mode, AppearanceMode::Dark);
         let written = serde_json::to_value(&settings).expect("serialize");
-        assert_eq!(written["appearance"], serde_json::json!({ "mode": "dark", "list": false }));
+        assert_eq!(
+            written["appearance"],
+            serde_json::json!({ "mode": "dark", "list": false })
+        );
     }
 
     #[test]
     fn folder_styles_can_be_set_and_icons_dropped() {
         let mut library = Library::default();
         let folder = library.create_folder("F".into());
-        assert!(library.style_folder(folder, Some("symbol:star.fill".into()), Some("#E07A5F".into())));
+        assert!(library.style_folder(
+            folder,
+            Some("symbol:star.fill".into()),
+            Some("#E07A5F".into())
+        ));
         assert_eq!(library.folders[0].icon.as_deref(), Some("symbol:star.fill"));
         assert_eq!(library.folders[0].color.as_deref(), Some("#E07A5F"));
         assert!(!library.style_folder(Uuid::new_v4(), None, None));

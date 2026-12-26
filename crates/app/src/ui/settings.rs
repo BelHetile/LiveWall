@@ -3,18 +3,22 @@ use std::cell::{Cell, RefCell};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send, sel,
+};
 use objc2_app_kit::{
-    NSBezelStyle, NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSFont, NSForegroundColorAttributeName, NSGridCell, NSGridCellPlacement, NSGridRowAlignment,
-    NSGridView, NSImage, NSLineBreakMode, NSPopUpButton, NSResponder, NSSlider, NSStackView, NSTabViewController,
-    NSTabViewControllerTabStyle, NSTabViewItem, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewController, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSBezelStyle, NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSEventModifierFlags, NSFont, NSForegroundColorAttributeName, NSGridCell,
+    NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSLineBreakMode, NSPopUpButton,
+    NSResponder, NSSlider, NSStackView, NSTabViewController, NSTabViewControllerTabStyle,
+    NSTabViewItem, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
+    NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSObject, NSObjectProtocol,
-    NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSObject,
+    NSObjectProtocol, NSString,
 };
 use proto::{HotkeyAction, HotkeyScope, Request, ResponseBody};
 use serde_json::{Value, json};
@@ -78,8 +82,12 @@ const STYLES: [(&str, &str); 4] = [
     (i18n::key("Grow"), "grow"),
     (i18n::key("Wave"), "wave"),
 ];
-const INTERVALS: [(&str, u32); 4] =
-    [(i18n::key("5 Minutes"), 5), (i18n::key("15 Minutes"), 15), (i18n::key("1 Hour"), 60), (i18n::key("Daily"), 1440)];
+const INTERVALS: [(&str, u32); 4] = [
+    (i18n::key("5 Minutes"), 5),
+    (i18n::key("15 Minutes"), 15),
+    (i18n::key("1 Hour"), 60),
+    (i18n::key("Daily"), 1440),
+];
 const IDLE_MINUTES: [(&str, u32); 5] = [
     (i18n::key("1 Minute"), 1),
     (i18n::key("5 Minutes"), 5),
@@ -87,7 +95,11 @@ const IDLE_MINUTES: [(&str, u32); 5] = [
     (i18n::key("30 Minutes"), 30),
     (i18n::key("1 Hour"), 60),
 ];
-const PAUSE_KEYS: [&str; 3] = ["pause_when_fullscreen", "pause_when_maximized", "pause_when_hot"];
+const PAUSE_KEYS: [&str; 3] = [
+    "pause_when_fullscreen",
+    "pause_when_maximized",
+    "pause_when_hot",
+];
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -209,7 +221,9 @@ impl Recorder {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setBezelStyle(NSBezelStyle::Push);
-        this.widthAnchor().constraintGreaterThanOrEqualToConstant(SLIDER_WIDTH).setActive(true);
+        this.widthAnchor()
+            .constraintGreaterThanOrEqualToConstant(SLIDER_WIDTH)
+            .setActive(true);
         return this;
     }
 
@@ -234,7 +248,11 @@ impl Recorder {
         let color = NSColor::systemRedColor();
         let attributes = NSDictionary::from_slices(&[key], &[&*color as &AnyObject]);
         let title = unsafe {
-            NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &ns(message), Some(&attributes))
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &ns(message),
+                Some(&attributes),
+            )
         };
         self.setAttributedTitle(&title);
     }
@@ -375,7 +393,10 @@ fn with_panel(body: impl FnOnce(&Panel)) {
 
 pub fn window() -> Option<Retained<NSWindow>> {
     return PANEL.with(|panel| {
-        return panel.try_borrow().ok().and_then(|panel| panel.as_ref().map(|panel| panel.window.clone()));
+        return panel
+            .try_borrow()
+            .ok()
+            .and_then(|panel| panel.as_ref().map(|panel| panel.window.clone()));
     });
 }
 
@@ -393,7 +414,10 @@ pub fn resigned(resigned: &NSWindow) {
 
 fn target(mtm: MainThreadMarker) -> Retained<SettingsTarget> {
     return TARGET.with(|cell| {
-        return cell.borrow_mut().get_or_insert_with(|| unsafe { msg_send![SettingsTarget::alloc(mtm), init] }).clone();
+        return cell
+            .borrow_mut()
+            .get_or_insert_with(|| unsafe { msg_send![SettingsTarget::alloc(mtm), init] })
+            .clone();
     });
 }
 
@@ -421,8 +445,17 @@ fn flag(tag: isize, on: bool) {
         LOCK_SCREEN => patch(json!({ "privacy": { "lock_on_screen_lock": on } })),
         LOCK_IDLE => patch(json!({ "privacy": { "lock_on_idle": on } })),
         HIDE_DESKTOP => patch(json!({ "privacy": { "hide_desktop": on } })),
-        PAUSE => patch(Value::Object(PAUSE_KEYS.iter().map(|key| ((*key).to_string(), json!(on))).collect())),
-        TRANSITION => patch(json!({ "transition": { "kind": if on { Value::Null } else { json!("none") } } })),
+        PAUSE => patch(Value::Object(
+            PAUSE_KEYS
+                .iter()
+                .map(|key| ((*key).to_string(), json!(on)))
+                .collect(),
+        )),
+        TRANSITION => {
+            patch(
+                json!({ "transition": { "kind": if on { Value::Null } else { json!("none") } } }),
+            );
+        }
         _ => {}
     }
 }
@@ -433,11 +466,21 @@ fn choose(mtm: MainThreadMarker, tag: isize, index: usize) {
             windows::set_appearance(mtm, *mode);
             return json!({ "appearance": { "mode": name } });
         }),
-        FRAME_RATE => FRAME_RATES.get(index).map(|rate| json!({ "optimize_fps_limit": rate })),
-        RELEASE => RELEASES.get(index).map(|(_, seconds)| json!({ "stop_after_seconds": seconds })),
-        STYLE => STYLES.get(index).map(|(_, kind)| json!({ "transition": { "kind": kind } })),
-        EVERY => INTERVALS.get(index).map(|(_, minutes)| json!({ "rotate_minutes": minutes })),
-        IDLE_AFTER => IDLE_MINUTES.get(index).map(|(_, minutes)| json!({ "privacy": { "idle_minutes": minutes } })),
+        FRAME_RATE => FRAME_RATES
+            .get(index)
+            .map(|rate| json!({ "optimize_fps_limit": rate })),
+        RELEASE => RELEASES
+            .get(index)
+            .map(|(_, seconds)| json!({ "stop_after_seconds": seconds })),
+        STYLE => STYLES
+            .get(index)
+            .map(|(_, kind)| json!({ "transition": { "kind": kind } })),
+        EVERY => INTERVALS
+            .get(index)
+            .map(|(_, minutes)| json!({ "rotate_minutes": minutes })),
+        IDLE_AFTER => IDLE_MINUTES
+            .get(index)
+            .map(|(_, minutes)| json!({ "privacy": { "idle_minutes": minutes } })),
         _ => None,
     };
     match value {
@@ -466,8 +509,12 @@ impl Panel {
     fn sync(&self, values: &Value, hotkeys: &proto::Hotkeys) {
         let get = |path: &[&str]| path.iter().try_fold(values, |value, key| value.get(*key));
         let on = |path: &[&str]| get(path).and_then(Value::as_bool).unwrap_or(false);
-        let whole =
-            |path: &[&str]| get(path).and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).unwrap_or(0);
+        let whole = |path: &[&str]| {
+            get(path)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0)
+        };
         let kind = get(&["transition", "kind"]).and_then(Value::as_str);
         let master = PAUSE_KEYS.iter().any(|key| on(&[key]));
         let animate = kind != Some("none");
@@ -492,16 +539,27 @@ impl Panel {
                 HIDE_DESKTOP => on(&["privacy", "hide_desktop"]),
                 _ => continue,
             };
-            check.setState(if state { NSControlStateValueOn } else { NSControlStateValueOff });
+            check.setState(if state {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
         }
-        let mode = get(&["appearance", "mode"]).and_then(Value::as_str).unwrap_or("system");
+        let mode = get(&["appearance", "mode"])
+            .and_then(Value::as_str)
+            .unwrap_or("system");
         let rate = whole(&["optimize_fps_limit"]);
         let release = whole(&["stop_after_seconds"]);
         let interval = whole(&["rotate_minutes"]);
         let idle_minutes = whole(&["privacy", "idle_minutes"]);
         for popup in &self.popups {
             match popup.tag() {
-                APPEARANCE => pick(popup, MODES.len(), MODES.iter().position(|(_, name, _)| *name == mode), ""),
+                APPEARANCE => pick(
+                    popup,
+                    MODES.len(),
+                    MODES.iter().position(|(_, name, _)| *name == mode),
+                    "",
+                ),
                 FRAME_RATE => pick(
                     popup,
                     FRAME_RATES.len(),
@@ -515,7 +573,15 @@ impl Panel {
                     &trf("After %ld Seconds", &[Arg::Int(i64::from(release))]),
                 ),
                 STYLE => {
-                    pick(popup, STYLES.len(), STYLES.iter().position(|(_, name)| Some(*name) == kind).or(Some(0)), "");
+                    pick(
+                        popup,
+                        STYLES.len(),
+                        STYLES
+                            .iter()
+                            .position(|(_, name)| Some(*name) == kind)
+                            .or(Some(0)),
+                        "",
+                    );
                 }
                 EVERY => pick(
                     popup,
@@ -526,7 +592,9 @@ impl Panel {
                 IDLE_AFTER => pick(
                     popup,
                     IDLE_MINUTES.len(),
-                    IDLE_MINUTES.iter().position(|(_, value)| *value == idle_minutes),
+                    IDLE_MINUTES
+                        .iter()
+                        .position(|(_, value)| *value == idle_minutes),
                     &trf("%ld Minutes", &[Arg::Int(i64::from(idle_minutes))]),
                 ),
                 _ => {}
@@ -579,9 +647,12 @@ fn pick(popup: &NSPopUpButton, base: usize, index: Option<usize>, extra: &str) {
 }
 
 pub fn sync() {
-    let Some((values, hotkeys)) =
-        app::with(|app| (serde_json::to_value(app.settings()).unwrap_or(Value::Null), app.settings().hotkeys.clone()))
-    else {
+    let Some((values, hotkeys)) = app::with(|app| {
+        (
+            serde_json::to_value(app.settings()).unwrap_or(Value::Null),
+            app.settings().hotkeys.clone(),
+        )
+    }) else {
         return;
     };
     with_panel(|panel| panel.sync(&values, &hotkeys));
@@ -610,7 +681,12 @@ fn view<T: AsRef<NSView>>(view: &Retained<T>) -> Retained<NSView> {
 impl Builder {
     fn check(&mut self, title: &str, tag: isize) -> Retained<NSButton> {
         let button = unsafe {
-            NSButton::checkboxWithTitle_target_action(&ns(title), Some(&self.target), Some(sel!(toggle:)), self.mtm)
+            NSButton::checkboxWithTitle_target_action(
+                &ns(title),
+                Some(&self.target),
+                Some(sel!(toggle:)),
+                self.mtm,
+            )
         };
         button.setTag(tag);
         self.checks.push(button.clone());
@@ -618,7 +694,11 @@ impl Builder {
     }
 
     fn choice(&mut self, items: &[String], tag: isize) -> Retained<NSPopUpButton> {
-        let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), CGRect::ZERO, false);
+        let popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            CGRect::ZERO,
+            false,
+        );
         let titles: Vec<Retained<NSString>> = items.iter().map(|title| ns(title)).collect();
         popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
         popup.setTag(tag);
@@ -630,7 +710,13 @@ impl Builder {
         return popup;
     }
 
-    fn knob(&mut self, min: f64, max: f64, suffix: &str, tag: isize) -> (Retained<NSView>, Vec<Retained<NSControl>>) {
+    fn knob(
+        &mut self,
+        min: f64,
+        max: f64,
+        suffix: &str,
+        tag: isize,
+    ) -> (Retained<NSView>, Vec<Retained<NSControl>>) {
         let slider = unsafe {
             NSSlider::sliderWithValue_minValue_maxValue_target_action(
                 min,
@@ -642,7 +728,10 @@ impl Builder {
             )
         };
         slider.setTag(tag);
-        slider.widthAnchor().constraintEqualToConstant(SLIDER_WIDTH).setActive(true);
+        slider
+            .widthAnchor()
+            .constraintEqualToConstant(SLIDER_WIDTH)
+            .setActive(true);
         let field = value_field(self.mtm, "", suffix, 0);
         field.setTag(tag);
         unsafe {
@@ -676,7 +765,10 @@ impl Form {
     fn add(&mut self, title: Option<&str>, control: &NSView) {
         let mtm = self.grid.mtm();
         let label: Retained<NSView> = match title {
-            Some(title) => view(&NSTextField::labelWithString(&ns(&format!("{title}:")), mtm)),
+            Some(title) => view(&NSTextField::labelWithString(
+                &ns(&format!("{title}:")),
+                mtm,
+            )),
             None => NSGridCell::emptyContentView(mtm),
         };
         let views: [&NSView; 2] = [&label, control];
@@ -684,7 +776,9 @@ impl Form {
     }
 
     fn last_row_padding(&self, padding: CGFloat) {
-        self.grid.rowAtIndex(self.grid.numberOfRows() - 1).setTopPadding(padding);
+        self.grid
+            .rowAtIndex(self.grid.numberOfRows() - 1)
+            .setTopPadding(padding);
     }
 
     fn section(&mut self, title: &str, control: &NSView) {
@@ -710,7 +804,9 @@ impl Form {
     fn note(&mut self, text: &str, indent: CGFloat) {
         let mtm = self.grid.mtm();
         let label = NSTextField::wrappingLabelWithString(&ns(text), mtm);
-        label.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
+        label.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         label.setPreferredMaxLayoutWidth(NOTE_WIDTH);
         self.row(&inset(mtm, &label, indent));
@@ -720,28 +816,51 @@ impl Form {
     fn page(self, title: &str, symbol: &str) -> Retained<NSTabViewItem> {
         let mtm = self.grid.mtm();
         if self.grid.numberOfColumns() > 0 {
-            self.grid.columnAtIndex(0).setXPlacement(NSGridCellPlacement::Trailing);
+            self.grid
+                .columnAtIndex(0)
+                .setXPlacement(NSGridCellPlacement::Trailing);
         }
         let root = NSView::new(mtm);
-        self.grid.setTranslatesAutoresizingMaskIntoConstraints(false);
+        self.grid
+            .setTranslatesAutoresizingMaskIntoConstraints(false);
         root.addSubview(&self.grid);
-        self.grid.topAnchor().constraintEqualToAnchor_constant(&root.topAnchor(), INSET).setActive(true);
-        self.grid.bottomAnchor().constraintEqualToAnchor_constant(&root.bottomAnchor(), -INSET).setActive(true);
-        self.grid.leadingAnchor().constraintEqualToAnchor_constant(&root.leadingAnchor(), INSET).setActive(true);
-        self.grid.trailingAnchor().constraintEqualToAnchor_constant(&root.trailingAnchor(), -INSET).setActive(true);
+        self.grid
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&root.topAnchor(), INSET)
+            .setActive(true);
+        self.grid
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&root.bottomAnchor(), -INSET)
+            .setActive(true);
+        self.grid
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&root.leadingAnchor(), INSET)
+            .setActive(true);
+        self.grid
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&root.trailingAnchor(), -INSET)
+            .setActive(true);
         let controller = NSViewController::new(mtm);
         controller.setView(&root);
         controller.setTitle(Some(&ns(title)));
         let item = NSTabViewItem::tabViewItemWithViewController(&controller);
         item.setLabel(&ns(title));
-        item.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None).as_deref());
+        item.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None)
+                .as_deref(),
+        );
         return item;
     }
 }
 
 fn inset(mtm: MainThreadMarker, view: &NSView, indent: CGFloat) -> Retained<NSView> {
     let holder = NSStackView::stackViewWithViews(&NSArray::from_slice(&[view]), mtm);
-    holder.setEdgeInsets(NSEdgeInsets { top: 0.0, left: indent, bottom: 0.0, right: 0.0 });
+    holder.setEdgeInsets(NSEdgeInsets {
+        top: 0.0,
+        left: indent,
+        bottom: 0.0,
+        right: 0.0,
+    });
     return Retained::into_super(holder);
 }
 
@@ -764,58 +883,101 @@ fn general(build: &mut Builder, location: &str) -> Retained<NSTabViewItem> {
     form.section(&tr("Startup"), &build.check(&tr("Open at Login"), LOGIN));
     form.row(&build.check(&tr("Open Library at Launch"), OPEN_LIBRARY));
     form.note(&tr("Not when LiveWall starts at login"), CHECKBOX_INDENT);
-    form.section(&tr("Pause Playback"), &build.check(&tr("Pause Automatically"), PAUSE));
+    form.section(
+        &tr("Pause Playback"),
+        &build.check(&tr("Pause Automatically"), PAUSE),
+    );
     let fullscreen = build.check(&tr("When an App Is Full Screen"), FULLSCREEN);
     let covered = build.check(&tr("When the Desktop Is Covered"), COVERED);
     let hot = build.check(&tr("When the Mac Gets Hot"), HOT);
     form.indented(&fullscreen);
     form.indented(&covered);
-    form.note(&tr("Uses more battery to keep track of windows"), CHECKBOX_INDENT * 2.0);
+    form.note(
+        &tr("Uses more battery to keep track of windows"),
+        CHECKBOX_INDENT * 2.0,
+    );
     form.indented(&hot);
-    build.group(PAUSE, vec![control(&fullscreen), control(&covered), control(&hot)]);
-    form.line(&tr("Free Memory When Paused"), &build.choice(&titles(&RELEASES), RELEASE));
+    build.group(
+        PAUSE,
+        vec![control(&fullscreen), control(&covered), control(&hot)],
+    );
+    form.line(
+        &tr("Free Memory When Paused"),
+        &build.choice(&titles(&RELEASES), RELEASE),
+    );
     form.note(&tr("Swaps a paused video for a still frame"), 0.0);
     let place = NSTextField::labelWithString(&ns(location), mtm);
     place.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
     place.setAllowsExpansionToolTips(true);
-    place.widthAnchor().constraintLessThanOrEqualToConstant(NOTE_WIDTH - 80.0).setActive(true);
-    let change = unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Change…")), None, None, mtm) };
+    place
+        .widthAnchor()
+        .constraintLessThanOrEqualToConstant(NOTE_WIDTH - 80.0)
+        .setActive(true);
+    let change =
+        unsafe { NSButton::buttonWithTitle_target_action(&ns(&tr("Change…")), None, None, mtm) };
     change.setEnabled(false);
     form.section(&tr("Location"), &row(mtm, &[&place, &change]));
     let copy = unsafe {
-        NSButton::checkboxWithTitle_target_action(&ns(&tr("Copy Added Files into Library")), None, None, mtm)
+        NSButton::checkboxWithTitle_target_action(
+            &ns(&tr("Copy Added Files into Library")),
+            None,
+            None,
+            mtm,
+        )
     };
     copy.setState(NSControlStateValueOn);
     copy.setEnabled(false);
     form.line(&tr("Library"), &copy);
     form.row(&build.check(&tr("Optimize on Import"), OPTIMIZE));
-    form.note(&tr("Convert videos that need it for smooth playback"), CHECKBOX_INDENT);
-    let rates: Vec<String> = FRAME_RATES.iter().map(|rate| format!("{rate} fps")).collect();
+    form.note(
+        &tr("Convert videos that need it for smooth playback"),
+        CHECKBOX_INDENT,
+    );
+    let rates: Vec<String> = FRAME_RATES
+        .iter()
+        .map(|rate| format!("{rate} fps"))
+        .collect();
     form.line(&tr("Frame Rate Limit"), &build.choice(&rates, FRAME_RATE));
     return form.page(&tr("General"), "gearshape");
 }
 
 fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
     let mut form = Form::new(build.mtm);
-    form.section(&tr("Sound"), &build.check(&tr("Play Wallpaper Sound"), SOUND));
+    form.section(
+        &tr("Sound"),
+        &build.check(&tr("Play Wallpaper Sound"), SOUND),
+    );
     let (volume, _) = build.knob(0.0, 100.0, "%", VOLUME);
     form.line(&tr("Default Volume"), &volume);
-    form.section(&tr("Transitions"), &build.check(&tr("Animate Wallpaper Changes"), TRANSITION));
+    form.section(
+        &tr("Transitions"),
+        &build.check(&tr("Animate Wallpaper Changes"), TRANSITION),
+    );
     let style = build.choice(&titles(&STYLES), STYLE);
     form.line(&tr("Style"), &style);
-    let (length, mut controls) = build.knob(200.0, 3000.0, &format!("\u{a0}{}", tr("ms")), DURATION);
+    let (length, mut controls) =
+        build.knob(200.0, 3000.0, &format!("\u{a0}{}", tr("ms")), DURATION);
     form.line(&tr("Duration"), &length);
     controls.push(control(&style));
     build.group(TRANSITION, controls);
-    form.section(&tr("Rotation"), &build.check(&tr("Change Wallpaper"), ROTATE));
+    form.section(
+        &tr("Rotation"),
+        &build.check(&tr("Change Wallpaper"), ROTATE),
+    );
     form.note(&tr("Cycles through the current folder"), CHECKBOX_INDENT);
     let every = build.choice(&titles(&INTERVALS), EVERY);
     form.line(&tr("Every"), &every);
     let shuffle = build.check(&tr("Shuffle"), SHUFFLE);
     form.row(&shuffle);
     build.group(ROTATE, vec![control(&every), control(&shuffle)]);
-    form.section(&tr("Lock Screen"), &build.check(&tr("Follow the Wallpaper"), LOCK_FOLLOWS));
-    form.note(&tr("Changes whenever the wallpaper changes"), CHECKBOX_INDENT);
+    form.section(
+        &tr("Lock Screen"),
+        &build.check(&tr("Follow the Wallpaper"), LOCK_FOLLOWS),
+    );
+    form.note(
+        &tr("Changes whenever the wallpaper changes"),
+        CHECKBOX_INDENT,
+    );
     return form.page(&tr("Playback"), "play.rectangle");
 }
 
@@ -832,7 +994,10 @@ fn shortcuts(build: &mut Builder) -> Retained<NSTabViewItem> {
         }
         build.recorders.push(recorder);
     }
-    form.note(&tr("Click, then press a shortcut. ⌫ clears it, ⎋ cancels."), 0.0);
+    form.note(
+        &tr("Click, then press a shortcut. ⌫ clears it, ⎋ cancels."),
+        0.0,
+    );
     form.note(&tr("Work in any app, on the current desktop."), 0.0);
     let restore = unsafe {
         NSButton::buttonWithTitle_target_action(
@@ -855,24 +1020,36 @@ fn shortcuts(build: &mut Builder) -> Retained<NSTabViewItem> {
 
 fn privacy(build: &mut Builder) -> Retained<NSTabViewItem> {
     let mut form = Form::new(build.mtm);
-    form.section(&tr("Lock Automatically"), &build.check(&tr("Screen Locks or Sleeps"), LOCK_SCREEN));
+    form.section(
+        &tr("Lock Automatically"),
+        &build.check(&tr("Screen Locks or Sleeps"), LOCK_SCREEN),
+    );
     form.note(&tr("Includes the screen saver"), CHECKBOX_INDENT);
     form.row(&build.check(&tr("After Inactivity"), LOCK_IDLE));
     let after = build.choice(&titles(&IDLE_MINUTES), IDLE_AFTER);
     form.line(&tr("Inactive For"), &after);
     build.group(LOCK_IDLE, vec![control(&after)]);
-    form.section(&tr("While Locked"), &build.check(&tr("Take Private Wallpapers off the Desktop"), HIDE_DESKTOP));
+    form.section(
+        &tr("While Locked"),
+        &build.check(&tr("Take Private Wallpapers off the Desktop"), HIDE_DESKTOP),
+    );
     form.note(
         &tr("Off: the desktop and the lock screen keep showing them; the library and the menu bar hide them"),
         CHECKBOX_INDENT,
     );
-    form.note(&tr("Always locked at launch and quit. Unlocking needs Touch ID or your password."), 0.0);
+    form.note(
+        &tr("Always locked at launch and quit. Unlocking needs Touch ID or your password."),
+        0.0,
+    );
     return form.page(&tr("Privacy"), "lock");
 }
 
 fn location() -> String {
     return app::with(|app| app.paths().wallpapers_dir())
-        .and_then(|path| path.parent().map(|parent| parent.to_string_lossy().into_owned()))
+        .and_then(|path| {
+            path.parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+        })
         .map(|path| match std::env::var("HOME") {
             Ok(home) if path.starts_with(&home) => path.replacen(&home, "~", 1),
             _ => path,
@@ -890,9 +1067,20 @@ fn build(mtm: MainThreadMarker) -> Panel {
         groups: Vec::new(),
         recorders: Vec::new(),
     };
-    let items = [general(&mut build, &location()), playback(&mut build), shortcuts(&mut build), privacy(&mut build)];
-    let pages: Vec<Retained<NSViewController>> = items.iter().filter_map(|item| item.viewController(mtm)).collect();
-    let width = pages.iter().map(|page| page.view().fittingSize().width).fold(0.0, CGFloat::max);
+    let items = [
+        general(&mut build, &location()),
+        playback(&mut build),
+        shortcuts(&mut build),
+        privacy(&mut build),
+    ];
+    let pages: Vec<Retained<NSViewController>> = items
+        .iter()
+        .filter_map(|item| item.viewController(mtm))
+        .collect();
+    let width = pages
+        .iter()
+        .map(|page| page.view().fittingSize().width)
+        .fold(0.0, CGFloat::max);
     for page in &pages {
         page.setPreferredContentSize(CGSize::new(width, page.view().fittingSize().height));
     }

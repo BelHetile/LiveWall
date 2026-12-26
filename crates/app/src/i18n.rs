@@ -4,8 +4,9 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{ClassType, msg_send, sel};
 use objc2_foundation::{
-    NSArray, NSBundle, NSByteCountFormatter, NSByteCountFormatterCountStyle, NSDate, NSDateFormatter,
-    NSDateFormatterStyle, NSLocale, NSNumber, NSNumberFormatter, NSNumberFormatterStyle, NSString,
+    NSArray, NSBundle, NSByteCountFormatter, NSByteCountFormatterCountStyle, NSDate,
+    NSDateFormatter, NSDateFormatterStyle, NSLocale, NSNumber, NSNumberFormatter,
+    NSNumberFormatterStyle, NSString,
 };
 
 const SUPPORTED: [&str; 2] = ["en", "ru"];
@@ -27,25 +28,41 @@ pub struct Catalog {
 impl Catalog {
     pub fn system() -> Self {
         let main = NSBundle::mainBundle();
-        let bundled = main.localizations().to_vec().iter().any(|code| SUPPORTED.contains(&code.to_string().as_str()));
+        let bundled = main
+            .localizations()
+            .to_vec()
+            .iter()
+            .any(|code| SUPPORTED.contains(&code.to_string().as_str()));
         if bundled {
-            let language =
-                main.preferredLocalizations().firstObject().map_or(DEVELOPMENT.to_string(), |code| code.to_string());
-            return Self { bundle: main, language };
+            let language = main
+                .preferredLocalizations()
+                .firstObject()
+                .map_or(DEVELOPMENT.to_string(), |code| code.to_string());
+            return Self {
+                bundle: main,
+                language,
+            };
         }
         let available = NSArray::from_retained_slice(&SUPPORTED.map(NSString::from_str));
         let preferred = NSLocale::preferredLanguages();
-        let language = NSBundle::preferredLocalizationsFromArray_forPreferences(&available, Some(&preferred))
-            .firstObject()
-            .map_or(DEVELOPMENT.to_string(), |code| code.to_string());
+        let language =
+            NSBundle::preferredLocalizationsFromArray_forPreferences(&available, Some(&preferred))
+                .firstObject()
+                .map_or(DEVELOPMENT.to_string(), |code| code.to_string());
         return Self::resources(&language);
     }
 
     pub fn resources(language: &str) -> Self {
         let path = NSString::from_str(&format!("{RESOURCES}/{language}.lproj"));
         return match NSBundle::bundleWithPath(&path) {
-            Some(bundle) => Self { bundle, language: language.to_string() },
-            None => Self { bundle: NSBundle::mainBundle(), language: DEVELOPMENT.to_string() },
+            Some(bundle) => Self {
+                bundle,
+                language: language.to_string(),
+            },
+            None => Self {
+                bundle: NSBundle::mainBundle(),
+                language: DEVELOPMENT.to_string(),
+            },
         };
     }
 
@@ -66,7 +83,9 @@ impl Catalog {
     }
 
     fn lookup(&self, key: &str) -> Retained<NSString> {
-        return self.bundle.localizedStringForKey_value_table(&NSString::from_str(key), None, None);
+        return self
+            .bundle
+            .localizedStringForKey_value_table(&NSString::from_str(key), None, None);
     }
 }
 
@@ -98,23 +117,30 @@ pub fn date(timestamp: jiff::Timestamp) -> String {
         formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
         formatter.setTimeStyle(NSDateFormatterStyle::NoStyle);
         #[allow(clippy::cast_precision_loss)]
-        let date = NSDate::dateWithTimeIntervalSince1970(timestamp.as_millisecond() as f64 / 1000.0);
+        let date =
+            NSDate::dateWithTimeIntervalSince1970(timestamp.as_millisecond() as f64 / 1000.0);
         return formatter.stringFromDate(&date).to_string();
     });
 }
 
 pub fn bytes(count: i64) -> String {
     return autoreleasepool(|_| {
-        return NSByteCountFormatter::stringFromByteCount_countStyle(count, NSByteCountFormatterCountStyle::File)
-            .to_string();
+        return NSByteCountFormatter::stringFromByteCount_countStyle(
+            count,
+            NSByteCountFormatterCountStyle::File,
+        )
+        .to_string();
     });
 }
 
 pub fn percent(fraction: f64) -> String {
     return autoreleasepool(|_| {
         let number = NSNumber::numberWithDouble(fraction);
-        return NSNumberFormatter::localizedStringFromNumber_numberStyle(&number, NSNumberFormatterStyle::PercentStyle)
-            .to_string();
+        return NSNumberFormatter::localizedStringFromNumber_numberStyle(
+            &number,
+            NSNumberFormatterStyle::PercentStyle,
+        )
+        .to_string();
     });
 }
 
@@ -122,7 +148,13 @@ pub fn english(key: &str, args: &[Arg]) -> String {
     return autoreleasepool(|_| render(&NSString::from_str(key), DEVELOPMENT, args));
 }
 
-type FormatSend = unsafe extern "C" fn(*mut AnyObject, Sel, *const NSString, *const NSLocale, ...) -> *mut NSString;
+type FormatSend = unsafe extern "C" fn(
+    *mut AnyObject,
+    Sel,
+    *const NSString,
+    *const NSLocale,
+    ...
+) -> *mut NSString;
 
 fn render(template: &NSString, language: &str, args: &[Arg]) -> String {
     if args.len() > MAX_ARGS {
@@ -147,7 +179,8 @@ fn render(template: &NSString, language: &str, args: &[Arg]) -> String {
     let template = std::ptr::from_ref::<NSString>(template);
     let locale = std::ptr::from_ref::<NSLocale>(&locale);
     let raw = unsafe {
-        let send: FormatSend = std::mem::transmute::<*const (), FormatSend>(objc2::ffi::objc_msgSend as *const ());
+        let send: FormatSend =
+            std::mem::transmute::<*const (), FormatSend>(objc2::ffi::objc_msgSend as *const ());
         let allocated: *mut AnyObject = msg_send![NSString::class(), alloc];
         let selector = sel!(initWithFormat:locale:);
         let w = words;
@@ -156,14 +189,22 @@ fn render(template: &NSString, language: &str, args: &[Arg]) -> String {
             1 => send(allocated, selector, template, locale, w[0]),
             2 => send(allocated, selector, template, locale, w[0], w[1]),
             3 => send(allocated, selector, template, locale, w[0], w[1], w[2]),
-            4 => send(allocated, selector, template, locale, w[0], w[1], w[2], w[3]),
-            5 => send(allocated, selector, template, locale, w[0], w[1], w[2], w[3], w[4]),
-            _ => send(allocated, selector, template, locale, w[0], w[1], w[2], w[3], w[4], w[5]),
+            4 => send(
+                allocated, selector, template, locale, w[0], w[1], w[2], w[3],
+            ),
+            5 => send(
+                allocated, selector, template, locale, w[0], w[1], w[2], w[3], w[4],
+            ),
+            _ => send(
+                allocated, selector, template, locale, w[0], w[1], w[2], w[3], w[4], w[5],
+            ),
         }
     };
     drop(texts);
-    return unsafe { Retained::from_raw(raw) }
-        .map_or_else(|| unsafe { &*template }.to_string(), |text| text.to_string());
+    return unsafe { Retained::from_raw(raw) }.map_or_else(
+        || unsafe { &*template }.to_string(),
+        |text| text.to_string(),
+    );
 }
 
 #[cfg(test)]
@@ -199,18 +240,28 @@ mod tests {
             "%@ is already used by %@. Press another combination.",
             &[Arg::Text("⌃⌥⌘→".into()), Arg::Text("Spotlight".into())],
         );
-        assert_eq!(text, "⌃⌥⌘→ уже занято: Spotlight. Нажмите другое сочетание.");
+        assert_eq!(
+            text,
+            "⌃⌥⌘→ уже занято: Spotlight. Нажмите другое сочетание."
+        );
     }
 
     #[test]
     fn english_formats_mixed_arguments() {
         let text = english(
             "%@ skipped %ld files on %@",
-            &[Arg::Text("Import".into()), Arg::Int(7), Arg::Text("Desktop".into())],
+            &[
+                Arg::Text("Import".into()),
+                Arg::Int(7),
+                Arg::Text("Desktop".into()),
+            ],
         );
         assert_eq!(text, "Import skipped 7 files on Desktop");
         assert_eq!(english("100%% done", &[]), "100% done");
-        assert_eq!(english("App rule: %@", &[Arg::Text("50% «x»".into())]), "App rule: 50% «x»");
+        assert_eq!(
+            english("App rule: %@", &[Arg::Text("50% «x»".into())]),
+            "App rule: 50% «x»"
+        );
     }
 
     #[test]
@@ -220,7 +271,10 @@ mod tests {
         assert_eq!(en.plural(key, 1), "1 wallpaper inside moves to Unfiled.");
         assert_eq!(en.plural(key, 4), "4 wallpapers inside move to Unfiled.");
         let ru = Catalog::resources("ru");
-        assert_eq!(ru.plural(key, 21), "Обои (21) внутри перейдут в «Без папки».");
+        assert_eq!(
+            ru.plural(key, 21),
+            "Обои (21) внутри перейдут в «Без папки»."
+        );
     }
 
     use std::collections::{BTreeMap, BTreeSet};
@@ -283,7 +337,9 @@ mod tests {
                 let path = entry.path();
                 if path.is_dir() {
                     pending.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "rs") && !path.ends_with("i18n.rs") {
+                } else if path.extension().is_some_and(|extension| extension == "rs")
+                    && !path.ends_with("i18n.rs")
+                {
                     scan(&std::fs::read_to_string(&path).expect("source"), &mut keys);
                 }
             }
@@ -350,14 +406,28 @@ mod tests {
         let strings = table("ru", "Localizable.strings");
         let ru_plurals = table("ru", "Localizable.stringsdict");
         let en_plurals = table("en", "Localizable.stringsdict");
-        let plain: BTreeSet<&String> = keys.iter().filter(|(_, plural)| !**plural).map(|(key, _)| key).collect();
-        let plural: BTreeSet<&String> = keys.iter().filter(|(_, plural)| **plural).map(|(key, _)| key).collect();
-        let missing: Vec<&&String> = plain.iter().filter(|key| !strings.contains_key(key.as_str())).collect();
+        let plain: BTreeSet<&String> = keys
+            .iter()
+            .filter(|(_, plural)| !**plural)
+            .map(|(key, _)| key)
+            .collect();
+        let plural: BTreeSet<&String> = keys
+            .iter()
+            .filter(|(_, plural)| **plural)
+            .map(|(key, _)| key)
+            .collect();
+        let missing: Vec<&&String> = plain
+            .iter()
+            .filter(|key| !strings.contains_key(key.as_str()))
+            .collect();
         assert!(missing.is_empty(), "missing ru translations: {missing:#?}");
         let unused: Vec<&String> = strings.keys().filter(|key| !plain.contains(key)).collect();
         assert!(unused.is_empty(), "unused ru translations: {unused:#?}");
         for (name, dict) in [("ru", &ru_plurals), ("en", &en_plurals)] {
-            let missing: Vec<&&String> = plural.iter().filter(|key| !dict.contains_key(key.as_str())).collect();
+            let missing: Vec<&&String> = plural
+                .iter()
+                .filter(|key| !dict.contains_key(key.as_str()))
+                .collect();
             assert!(missing.is_empty(), "missing {name} plurals: {missing:#?}");
             let unused: Vec<&String> = dict.keys().filter(|key| !plural.contains(key)).collect();
             assert!(unused.is_empty(), "unused {name} plurals: {unused:#?}");
@@ -368,19 +438,33 @@ mod tests {
     fn translations_keep_the_key_specifiers() {
         for (key, plural) in source_keys() {
             let expected = specifiers(&key);
-            assert!(expected.values().all(|kind| matches!(kind, '@' | 'd')), "key {key:?} must use %@ or %ld only");
+            assert!(
+                expected.values().all(|kind| matches!(kind, '@' | 'd')),
+                "key {key:?} must use %@ or %ld only"
+            );
             if plural {
-                assert_eq!(expected, BTreeMap::from([(1, 'd')]), "plural key {key:?} must take only its %ld count");
+                assert_eq!(
+                    expected,
+                    BTreeMap::from([(1, 'd')]),
+                    "plural key {key:?} must take only its %ld count"
+                );
             }
         }
         for (key, value) in table("ru", "Localizable.strings") {
-            let text = value.as_string().unwrap_or_else(|| panic!("{key:?} is not a string"));
+            let text = value
+                .as_string()
+                .unwrap_or_else(|| panic!("{key:?} is not a string"));
             assert_eq!(specifiers(text), specifiers(&key), "ru {key:?} -> {text:?}");
         }
-        let categories = [("en", vec!["one", "other"]), ("ru", vec!["one", "few", "many", "other"])];
+        let categories = [
+            ("en", vec!["one", "other"]),
+            ("ru", vec!["one", "few", "many", "other"]),
+        ];
         for (language, needed) in categories {
             for (key, entry) in table(language, "Localizable.stringsdict") {
-                let entry = entry.as_dictionary().unwrap_or_else(|| panic!("{language} {key:?}"));
+                let entry = entry
+                    .as_dictionary()
+                    .unwrap_or_else(|| panic!("{language} {key:?}"));
                 let rules = entry
                     .iter()
                     .filter_map(|(_, value)| value.as_dictionary())
@@ -388,8 +472,12 @@ mod tests {
                     .unwrap_or_else(|| panic!("{language} {key:?} has no plural rule"));
                 for category in &needed {
                     let variant = rules.get(category).and_then(plist::Value::as_string);
-                    let variant = variant.unwrap_or_else(|| panic!("{language} {key:?} lacks {category}"));
-                    assert!(variant.contains("%ld"), "{language} {key:?} {category} must show the count: {variant:?}");
+                    let variant =
+                        variant.unwrap_or_else(|| panic!("{language} {key:?} lacks {category}"));
+                    assert!(
+                        variant.contains("%ld"),
+                        "{language} {key:?} {category} must show the count: {variant:?}"
+                    );
                 }
             }
         }
@@ -397,7 +485,9 @@ mod tests {
 
     #[test]
     fn lookups_work_off_the_main_thread() {
-        let text = std::thread::spawn(|| Catalog::resources("ru").get("Pause")).join().expect("thread");
+        let text = std::thread::spawn(|| Catalog::resources("ru").get("Pause"))
+            .join()
+            .expect("thread");
         assert_eq!(text, "Пауза");
     }
 }

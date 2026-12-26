@@ -37,7 +37,10 @@ impl Lifecycle for JobState {
     }
 
     fn is_terminal(&self) -> bool {
-        return matches!(self, JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled);
+        return matches!(
+            self,
+            JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled
+        );
     }
 }
 
@@ -67,7 +70,14 @@ pub struct JobReport {
 
 impl JobReport {
     fn new(id: ItemId, state: Phase) -> Self {
-        return Self { id: id.to_string(), state, percent: None, speed: None, path: None, reason: None };
+        return Self {
+            id: id.to_string(),
+            state,
+            percent: None,
+            speed: None,
+            path: None,
+            reason: None,
+        };
     }
 }
 
@@ -75,15 +85,20 @@ impl JobState {
     pub fn report(&self, id: ItemId) -> JobReport {
         return match self {
             JobState::Queued => JobReport::new(id, Phase::Queued),
-            JobState::Running { percent, speed } => {
-                JobReport { percent: Some(*percent), speed: *speed, ..JobReport::new(id, Phase::Running) }
-            }
-            JobState::Done { path } => {
-                JobReport { percent: Some(1.0), path: Some(path.clone()), ..JobReport::new(id, Phase::Done) }
-            }
-            JobState::Failed { reason } => {
-                JobReport { reason: Some(reason.clone()), ..JobReport::new(id, Phase::Failed) }
-            }
+            JobState::Running { percent, speed } => JobReport {
+                percent: Some(*percent),
+                speed: *speed,
+                ..JobReport::new(id, Phase::Running)
+            },
+            JobState::Done { path } => JobReport {
+                percent: Some(1.0),
+                path: Some(path.clone()),
+                ..JobReport::new(id, Phase::Done)
+            },
+            JobState::Failed { reason } => JobReport {
+                reason: Some(reason.clone()),
+                ..JobReport::new(id, Phase::Failed)
+            },
             JobState::Cancelled => JobReport::new(id, Phase::Cancelled),
         };
     }
@@ -110,7 +125,10 @@ impl Shared {
     fn set_progress(&self, item: ItemId, percent: f64, speed: Option<f64>) {
         self.jobs.update(&item, |state| {
             if matches!(state, JobState::Running { .. }) {
-                *state = JobState::Running { percent: percent.clamp(0.0, 1.0), speed };
+                *state = JobState::Running {
+                    percent: percent.clamp(0.0, 1.0),
+                    speed,
+                };
             }
         });
     }
@@ -124,8 +142,13 @@ pub struct Queue {
 impl Queue {
     pub fn new(handle: &Handle) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared { jobs: Registry::new(handle.clone()), hevc: OnceCell::new() });
-        let mut worker = Worker { shared: Arc::clone(&shared) };
+        let shared = Arc::new(Shared {
+            jobs: Registry::new(handle.clone()),
+            hevc: OnceCell::new(),
+        });
+        let mut worker = Worker {
+            shared: Arc::clone(&shared),
+        };
         handle.spawn(async move {
             worker.run(rx).await;
         });
@@ -156,7 +179,9 @@ impl Worker {
     async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<Job>) {
         while let Some(job) = rx.recv().await {
             let item = job.item;
-            let worker = Worker { shared: Arc::clone(&self.shared) };
+            let worker = Worker {
+                shared: Arc::clone(&self.shared),
+            };
             if let Err(error) = tokio::spawn(async move { worker.run_job(job).await }).await {
                 tracing::warn!(%item, %error, "optimize job failed unexpectedly");
                 self.fail(item, format!("optimize failed: {error}"));
@@ -165,7 +190,13 @@ impl Worker {
     }
 
     fn set_running(&self, item: ItemId, notify: Arc<Notify>) {
-        self.shared.jobs.set_state(&item, JobState::Running { percent: 0.0, speed: None });
+        self.shared.jobs.set_state(
+            &item,
+            JobState::Running {
+                percent: 0.0,
+                speed: None,
+            },
+        );
         self.shared.jobs.register_cancel(&item, notify);
     }
 
@@ -174,7 +205,11 @@ impl Worker {
         let start = Instant::now();
         return Arc::new(move |fraction: f64| {
             let elapsed = start.elapsed().as_secs_f64();
-            let speed = if elapsed > 0.0 && duration > 0.0 { Some(fraction * duration / elapsed) } else { None };
+            let speed = if elapsed > 0.0 && duration > 0.0 {
+                Some(fraction * duration / elapsed)
+            } else {
+                None
+            };
             shared.set_progress(item, fraction, speed);
         });
     }
@@ -206,8 +241,16 @@ impl Worker {
         };
         match result {
             Ok(optimized) => {
-                self.shared.jobs.finish(&item, JobState::Done { path: optimized.path.clone() });
-                post(Event::OptimizeDone { item, result: Ok(optimized) });
+                self.shared.jobs.finish(
+                    &item,
+                    JobState::Done {
+                        path: optimized.path.clone(),
+                    },
+                );
+                post(Event::OptimizeDone {
+                    item,
+                    result: Ok(optimized),
+                });
             }
             Err(reason) => {
                 let _ = std::fs::remove_file(&temp);
@@ -216,7 +259,12 @@ impl Worker {
         }
     }
 
-    async fn transcode(&self, job: &Job, temp: &Path, notify: &Arc<Notify>) -> Result<(), TranscodeError> {
+    async fn transcode(
+        &self,
+        job: &Job,
+        temp: &Path,
+        notify: &Arc<Notify>,
+    ) -> Result<(), TranscodeError> {
         if job.kind == ItemKind::Gif {
             return self.run_apple_gif(job, temp, notify).await;
         }
@@ -228,7 +276,10 @@ impl Worker {
             apple::register_vp9();
         }
         return match plan::route(container.as_deref(), codec.as_deref(), av1_hw) {
-            Route::Apple => self.run_apple_video(job, temp, probed.as_ref(), &source, duration, notify).await,
+            Route::Apple => {
+                self.run_apple_video(job, temp, probed.as_ref(), &source, duration, notify)
+                    .await
+            }
             Route::Ffmpeg => self.run_ffmpeg(job, temp, &source, duration, notify).await,
         };
     }
@@ -242,17 +293,36 @@ impl Worker {
         duration: f64,
         notify: &Arc<Notify>,
     ) -> Result<(), TranscodeError> {
-        let target = Target { fps_limit: job.fps_limit, max_pixels: job.max_pixels, hevc: true };
+        let target = Target {
+            fps_limit: job.fps_limit,
+            max_pixels: job.max_pixels,
+            hevc: true,
+        };
         let video = plan::video_plan(&job.input, temp, probed, source, &target, duration);
         if video.width < 2 || video.height < 2 {
-            return Err(TranscodeError::Failed("cannot read the video size".to_string()));
+            return Err(TranscodeError::Failed(
+                "cannot read the video size".to_string(),
+            ));
         }
-        return self.run_apple(job.item, apple::Task::Video(video), duration, notify).await;
+        return self
+            .run_apple(job.item, apple::Task::Video(video), duration, notify)
+            .await;
     }
 
-    async fn run_apple_gif(&self, job: &Job, temp: &Path, notify: &Arc<Notify>) -> Result<(), TranscodeError> {
-        let gif = GifPlan { input: job.input.clone(), output: temp.to_path_buf(), max_pixels: job.max_pixels };
-        return self.run_apple(job.item, apple::Task::Gif(gif), job.duration, notify).await;
+    async fn run_apple_gif(
+        &self,
+        job: &Job,
+        temp: &Path,
+        notify: &Arc<Notify>,
+    ) -> Result<(), TranscodeError> {
+        let gif = GifPlan {
+            input: job.input.clone(),
+            output: temp.to_path_buf(),
+            max_pixels: job.max_pixels,
+        };
+        return self
+            .run_apple(job.item, apple::Task::Gif(gif), job.duration, notify)
+            .await;
     }
 
     async fn run_apple(
@@ -265,7 +335,8 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = self.apple_progress(item, duration);
         let worker_cancel = Arc::clone(&cancel);
-        let handle = tokio::task::spawn_blocking(move || apple::run(&task, &progress, &worker_cancel));
+        let handle =
+            tokio::task::spawn_blocking(move || apple::run(&task, &progress, &worker_cancel));
         let waiter_cancel = Arc::clone(&cancel);
         let notify = Arc::clone(notify);
         let waiter = tokio::spawn(async move {
@@ -278,7 +349,11 @@ impl Worker {
         if cancelled {
             return Err(TranscodeError::Cancelled);
         }
-        return joined.unwrap_or_else(|error| Err(TranscodeError::Failed(format!("optimize task failed: {error}"))));
+        return joined.unwrap_or_else(|error| {
+            Err(TranscodeError::Failed(format!(
+                "optimize task failed: {error}"
+            )))
+        });
     }
 
     async fn run_ffmpeg(
@@ -290,12 +365,29 @@ impl Worker {
         notify: &Notify,
     ) -> Result<(), TranscodeError> {
         let Some(binary) = &job.ffmpeg else {
-            return Err(TranscodeError::Failed("ffmpeg is not installed".to_string()));
+            return Err(TranscodeError::Failed(
+                "ffmpeg is not installed".to_string(),
+            ));
         };
-        let hevc = *self.shared.hevc.get_or_init(|| ffmpeg::supports_hevc(binary)).await;
-        let target = Target { fps_limit: job.fps_limit, max_pixels: job.max_pixels, hevc };
+        let hevc = *self
+            .shared
+            .hevc
+            .get_or_init(|| ffmpeg::supports_hevc(binary))
+            .await;
+        let target = Target {
+            fps_limit: job.fps_limit,
+            max_pixels: job.max_pixels,
+            hevc,
+        };
         let args = plan::build_args(&job.input, temp, source, &target);
-        return ffmpeg::run(binary, args, duration, self.ffmpeg_progress(job.item), notify).await;
+        return ffmpeg::run(
+            binary,
+            args,
+            duration,
+            self.ffmpeg_progress(job.item),
+            notify,
+        )
+        .await;
     }
 
     async fn probe_source(&self, job: &Job) -> (Source, Option<Probe>, f64) {
@@ -304,7 +396,10 @@ impl Worker {
         let duration = job.duration;
         let task = tokio::task::spawn_blocking(move || probe::inspect(&input, ItemKind::Video));
         let probed = task.await.ok();
-        let total = probed.as_ref().filter(|probe| probe.duration > 0.0).map_or(duration, |probe| probe.duration);
+        let total = probed
+            .as_ref()
+            .filter(|probe| probe.duration > 0.0)
+            .map_or(duration, |probe| probe.duration);
         let source = match &probed {
             Some(probe) if probe.decodable => Source::from(probe),
             _ => fallback,
@@ -313,8 +408,16 @@ impl Worker {
     }
 
     fn fail(&self, item: ItemId, reason: String) {
-        self.shared.jobs.finish(&item, JobState::Failed { reason: reason.clone() });
-        post(Event::OptimizeDone { item, result: Err(reason) });
+        self.shared.jobs.finish(
+            &item,
+            JobState::Failed {
+                reason: reason.clone(),
+            },
+        );
+        post(Event::OptimizeDone {
+            item,
+            result: Err(reason),
+        });
     }
 }
 
@@ -332,8 +435,18 @@ async fn install(job: &Job, temp: &Path) -> Result<Optimized, String> {
         let _ = std::fs::remove_file(&job.input);
     }
     let _ = std::fs::remove_file(thumb::file(&job.thumbs_dir, job.item));
-    let _ = thumb::ensure(job.item, ItemKind::Video, final_path.clone(), probed.duration, job.thumbs_dir.clone()).await;
-    return Ok(Optimized { path: final_path.to_string_lossy().into_owned(), probe: probed });
+    let _ = thumb::ensure(
+        job.item,
+        ItemKind::Video,
+        final_path.clone(),
+        probed.duration,
+        job.thumbs_dir.clone(),
+    )
+    .await;
+    return Ok(Optimized {
+        path: final_path.to_string_lossy().into_owned(),
+        probe: probed,
+    });
 }
 
 fn temp_path(input: &Path, item: ItemId) -> PathBuf {
@@ -381,11 +494,19 @@ mod tests {
         return id;
     }
 
-    fn wait_state(runtime: &tokio::runtime::Runtime, queue: &Queue, id: ItemId) -> Option<JobState> {
+    fn wait_state(
+        runtime: &tokio::runtime::Runtime,
+        queue: &Queue,
+        id: ItemId,
+    ) -> Option<JobState> {
         return runtime.block_on(async {
             for _ in 0..600 {
                 match queue.status(id) {
-                    Some(state @ (JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled)) => {
+                    Some(
+                        state @ (JobState::Done { .. }
+                        | JobState::Failed { .. }
+                        | JobState::Cancelled),
+                    ) => {
                         return Some(state);
                     }
                     None => return None,
@@ -399,7 +520,8 @@ mod tests {
 
     #[test]
     fn queue_worker_survives_a_completed_job() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/clip-hevc-1080p30.mp4");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/clip-hevc-1080p30.mp4");
         if !fixture.exists() {
             eprintln!("skipping queue test: fixture not found");
             return;
@@ -409,9 +531,15 @@ mod tests {
         let queue = Queue::new(runtime.handle());
         let first = enqueue_fixture(&queue, &fixture, dir.path());
         let first_state = wait_state(&runtime, &queue, first);
-        assert!(matches!(first_state, Some(JobState::Done { .. })), "first job: {first_state:?}");
+        assert!(
+            matches!(first_state, Some(JobState::Done { .. })),
+            "first job: {first_state:?}"
+        );
         let second = enqueue_fixture(&queue, &fixture, dir.path());
         let second_state = wait_state(&runtime, &queue, second);
-        assert!(matches!(second_state, Some(JobState::Done { .. })), "second job: {second_state:?}");
+        assert!(
+            matches!(second_state, Some(JobState::Done { .. })),
+            "second job: {second_state:?}"
+        );
     }
 }

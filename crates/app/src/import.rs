@@ -80,7 +80,8 @@ pub async fn run(
             return (index, outcome);
         });
     }
-    let mut ordered: Vec<(usize, Result<ImportedItem, Box<PathResult>>)> = Vec::with_capacity(inputs.len());
+    let mut ordered: Vec<(usize, Result<ImportedItem, Box<PathResult>>)> =
+        Vec::with_capacity(inputs.len());
     while let Some(joined) = set.join_next().await {
         if let Ok(entry) = joined {
             ordered.push(entry);
@@ -118,16 +119,23 @@ async fn import_one(
         return Err(skipped(&input, "unsupported format"));
     };
     let task_input = PathBuf::from(&input);
-    let task = tokio::task::spawn_blocking(move || prepare(&task_input, &extension, kind, &dest_dir, policy, transfer));
+    let task = tokio::task::spawn_blocking(move || {
+        prepare(&task_input, &extension, kind, &dest_dir, policy, transfer)
+    });
     let prepared = match task.await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(rejected)) => return Err(rejected),
         Err(_) => return Err(skipped(&input, "import task failed")),
     };
-    let thumbnail =
-        thumb::ensure(prepared.id, prepared.probe.kind, prepared.path.clone(), prepared.probe.duration, thumbs_dir)
-            .await
-            .map(|path| path.to_string_lossy().into_owned());
+    let thumbnail = thumb::ensure(
+        prepared.id,
+        prepared.probe.kind,
+        prepared.path.clone(),
+        prepared.probe.duration,
+        thumbs_dir,
+    )
+    .await
+    .map(|path| path.to_string_lossy().into_owned());
     let result = PathResult {
         path: input.clone(),
         status: PathStatus::Imported,
@@ -185,7 +193,10 @@ fn prepare(
     let id = Uuid::new_v4();
     let target = dest_dir.join(format!("{id}.{extension}"));
     if let Err(error) = place(input, &target, transfer) {
-        return Err(skipped(&input.to_string_lossy(), &format!("cannot import file: {error}")));
+        return Err(skipped(
+            &input.to_string_lossy(),
+            &format!("cannot import file: {error}"),
+        ));
     }
     let found = probe::inspect(&target, kind);
     let verdict = probe::verdict(&found, policy);
@@ -203,7 +214,13 @@ fn prepare(
         }));
     }
     let needs_optimize = matches!(verdict, probe::Verdict::NeedsOptimize { .. });
-    return Ok(Prepared { id, path: target, probe: found, verdict, needs_optimize });
+    return Ok(Prepared {
+        id,
+        path: target,
+        probe: found,
+        verdict,
+        needs_optimize,
+    });
 }
 
 fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()> {
@@ -224,11 +241,18 @@ fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()>
 }
 
 fn extension_of(input: &Path) -> Option<String> {
-    return input.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase);
+    return input
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
 }
 
 fn title_of(input: &Path) -> String {
-    return input.file_stem().and_then(|stem| stem.to_str()).unwrap_or("untitled").to_string();
+    return input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("untitled")
+        .to_string();
 }
 
 fn skipped(path: &str, reason: &str) -> Box<PathResult> {
@@ -248,7 +272,10 @@ mod tests {
     use super::*;
 
     fn policy() -> probe::Policy {
-        return probe::Policy { fps_limit: 30, max_pixels: 2560 };
+        return probe::Policy {
+            fps_limit: 30,
+            max_pixels: 2560,
+        };
     }
 
     #[test]
@@ -289,7 +316,14 @@ mod tests {
         let txt = dir.path().join("notes.txt");
         std::fs::write(&txt, b"not media").expect("write");
 
-        let report = run(&[txt.to_string_lossy().into_owned()], &dest, &thumbs, policy(), Transfer::Copy).await;
+        let report = run(
+            &[txt.to_string_lossy().into_owned()],
+            &dest,
+            &thumbs,
+            policy(),
+            Transfer::Copy,
+        )
+        .await;
         assert!(report.imported.is_empty());
         assert_eq!(report.skipped, 1);
         assert_eq!(report.results.len(), 1);

@@ -24,7 +24,13 @@ pub fn file(thumbs_dir: &Path, id: Uuid) -> PathBuf {
     return thumbs_dir.join(format!("{id}.jpg"));
 }
 
-fn generate_sync(id: Uuid, kind: ItemKind, path: &Path, duration: f64, thumbs_dir: &Path) -> Option<PathBuf> {
+fn generate_sync(
+    id: Uuid,
+    kind: ItemKind,
+    path: &Path,
+    duration: f64,
+    thumbs_dir: &Path,
+) -> Option<PathBuf> {
     let dest = file(thumbs_dir, id);
     if dest.exists() {
         return Some(dest);
@@ -32,7 +38,13 @@ fn generate_sync(id: Uuid, kind: ItemKind, path: &Path, duration: f64, thumbs_di
     return generate(kind, path, duration, &dest).ok().map(|()| dest);
 }
 
-pub async fn ensure(id: Uuid, kind: ItemKind, path: PathBuf, duration: f64, thumbs_dir: PathBuf) -> Option<PathBuf> {
+pub async fn ensure(
+    id: Uuid,
+    kind: ItemKind,
+    path: PathBuf,
+    duration: f64,
+    thumbs_dir: PathBuf,
+) -> Option<PathBuf> {
     if file(&thumbs_dir, id).exists() {
         return Some(file(&thumbs_dir, id));
     }
@@ -63,26 +75,36 @@ fn video_frame(path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
         generator.setRequestedTimeToleranceAfter(kCMTimePositiveInfinity);
     }
     let (sender, receiver) = std::sync::mpsc::channel();
-    let block = block2::RcBlock::new(move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
-        let result = if error.is_null() {
-            NonNull::new(image)
-                .map(|image| unsafe { CFRetained::retain(image) })
-                .ok_or_else(|| "no image produced".to_string())
-        } else {
-            Err(unsafe { error.as_ref() }
-                .map_or_else(|| "unknown error".to_string(), |error| error.localizedDescription().to_string()))
-        };
-        let _ = sender.send(result);
-    });
-    let requested = unsafe { CMTime::with_seconds((duration * VIDEO_FRACTION).max(0.0), CM_TIMESCALE) };
+    let block = block2::RcBlock::new(
+        move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
+            let result = if error.is_null() {
+                NonNull::new(image)
+                    .map(|image| unsafe { CFRetained::retain(image) })
+                    .ok_or_else(|| "no image produced".to_string())
+            } else {
+                Err(unsafe { error.as_ref() }.map_or_else(
+                    || "unknown error".to_string(),
+                    |error| error.localizedDescription().to_string(),
+                ))
+            };
+            let _ = sender.send(result);
+        },
+    );
+    let requested =
+        unsafe { CMTime::with_seconds((duration * VIDEO_FRACTION).max(0.0), CM_TIMESCALE) };
     unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
-    let result = receiver.recv().map_err(|_| io::Error::other("video thumbnail task dropped"))?;
-    return result.map_err(|message| io::Error::other(format!("cannot generate video thumbnail: {message}")));
+    let result = receiver
+        .recv()
+        .map_err(|_| io::Error::other("video thumbnail task dropped"))?;
+    return result.map_err(|message| {
+        io::Error::other(format!("cannot generate video thumbnail: {message}"))
+    });
 }
 
 fn image_frame(path: &Path) -> io::Result<CFRetained<CGImage>> {
     let url = cf_file_url(path).ok_or_else(|| io::Error::other("invalid thumbnail path"))?;
-    let source = unsafe { CGImageSource::with_url(&url, None) }.ok_or_else(|| io::Error::other("cannot open image"))?;
+    let source = unsafe { CGImageSource::with_url(&url, None) }
+        .ok_or_else(|| io::Error::other("cannot open image"))?;
     let options = thumbnail_options(usize::from(MAX_PX));
     let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
     return unsafe { source.thumbnail_at_index(0, Some(options)) }
@@ -90,7 +112,8 @@ fn image_frame(path: &Path) -> io::Result<CFRetained<CGImage>> {
 }
 
 fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
-    let data = CFMutableData::new(None, 0).ok_or_else(|| io::Error::other("cannot allocate thumbnail data"))?;
+    let data = CFMutableData::new(None, 0)
+        .ok_or_else(|| io::Error::other("cannot allocate thumbnail data"))?;
     let kind = CFString::from_str(JPEG_TYPE);
     let destination = unsafe { CGImageDestination::with_data(&data, &kind, 1, None) }
         .ok_or_else(|| io::Error::other("cannot create image destination"))?;
@@ -98,7 +121,9 @@ fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
     if !unsafe { destination.finalize() } {
         return Err(io::Error::other("cannot finalize thumbnail"));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0)) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0))
+    };
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -115,7 +140,10 @@ mod tests {
     fn file_is_named_by_item_id() {
         let id = Uuid::nil();
         let path = file(Path::new("/Thumbs"), id);
-        assert_eq!(path, Path::new("/Thumbs/00000000-0000-0000-0000-000000000000.jpg"));
+        assert_eq!(
+            path,
+            Path::new("/Thumbs/00000000-0000-0000-0000-000000000000.jpg")
+        );
     }
 
     #[test]

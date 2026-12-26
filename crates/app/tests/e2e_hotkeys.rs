@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use livewall::proto::{ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, Request, Response, ResponseBody};
+use livewall::proto::{
+    ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, Request, Response, ResponseBody,
+};
 use livewall::{App, BindOutcome, Paths, install, prepare, serve, synthesize_press};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -39,7 +41,10 @@ fn main() -> ExitCode {
 
 fn in_process(mtm: MainThreadMarker) {
     println!("e2e_hotkeys: in-process dispatch, validation and i18n");
-    let dir = tempfile::Builder::new().prefix("livewall-hotkeys-").tempdir().expect("tempdir");
+    let dir = tempfile::Builder::new()
+        .prefix("livewall-hotkeys-")
+        .tempdir()
+        .expect("tempdir");
     let data = dir.path().join("data");
     let socket = dir.path().join("control.sock");
     unsafe {
@@ -52,7 +57,11 @@ fn in_process(mtm: MainThreadMarker) {
         BindOutcome::Bound(listener) => listener,
         BindOutcome::AlreadyRunning => panic!("socket already in use"),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio");
     let listener = {
         let _guard = runtime.enter();
         tokio::net::UnixListener::from_std(listener).expect("adopt socket")
@@ -68,32 +77,55 @@ fn in_process(mtm: MainThreadMarker) {
 
     let report = ok(&socket, Request::HotkeysGet);
     let entries = report.as_array().expect("hotkeys array");
-    assert_eq!(entries.len(), HotkeyAction::ALL.len(), "every action reported: {report}");
+    assert_eq!(
+        entries.len(),
+        HotkeyAction::ALL.len(),
+        "every action reported: {report}"
+    );
     for action in HotkeyAction::ALL {
         let entry = entry_for(&report, action);
         assert!(entry["combo"].is_object(), "{action:?} has a default combo");
-        assert!(entry["display"].as_str().is_some(), "{action:?} has a display string");
+        assert!(
+            entry["display"].as_str().is_some(),
+            "{action:?} has a display string"
+        );
     }
 
-    let reserved =
-        exchange(&socket, Request::HotkeysSet { action: HotkeyAction::TogglePause, combo: Some("cmd+space".into()) });
+    let reserved = exchange(
+        &socket,
+        Request::HotkeysSet {
+            action: HotkeyAction::TogglePause,
+            combo: Some("cmd+space".into()),
+        },
+    );
     let body = expect_error(reserved, ErrorCode::Invalid);
     assert!(body.contains("Spotlight"), "reserved reason was {body:?}");
 
     let invalid_key = exchange(
         &socket,
-        Request::HotkeysSet { action: HotkeyAction::ToggleMute, combo: Some("ctrl+opt+cmd+banana".into()) },
+        Request::HotkeysSet {
+            action: HotkeyAction::ToggleMute,
+            combo: Some("ctrl+opt+cmd+banana".into()),
+        },
     );
     let body = expect_error(invalid_key, ErrorCode::Invalid);
     assert!(body.contains("banana"), "unknown key reason was {body:?}");
 
-    let missing_modifier =
-        exchange(&socket, Request::HotkeysSet { action: HotkeyAction::ToggleMute, combo: Some("shift+j".into()) });
+    let missing_modifier = exchange(
+        &socket,
+        Request::HotkeysSet {
+            action: HotkeyAction::ToggleMute,
+            combo: Some("shift+j".into()),
+        },
+    );
     expect_error(missing_modifier, ErrorCode::Invalid);
 
     let bound = exchange(
         &socket,
-        Request::HotkeysSet { action: HotkeyAction::TogglePause, combo: Some("ctrl+opt+cmd+f18".into()) },
+        Request::HotkeysSet {
+            action: HotkeyAction::TogglePause,
+            combo: Some("ctrl+opt+cmd+f18".into()),
+        },
     );
     assert!(matches!(bound.body, ResponseBody::Ok { .. }), "{bound:?}");
     let report = ok(&socket, Request::HotkeysGet);
@@ -101,27 +133,51 @@ fn in_process(mtm: MainThreadMarker) {
     assert_eq!(entry["display"].as_str(), Some("⌃⌥⌘F18"));
     assert_eq!(entry["registered"].as_bool(), Some(true));
 
-    let duplicate =
-        exchange(&socket, Request::HotkeysSet { action: HotkeyAction::Next, combo: Some("ctrl+opt+cmd+f18".into()) });
+    let duplicate = exchange(
+        &socket,
+        Request::HotkeysSet {
+            action: HotkeyAction::Next,
+            combo: Some("ctrl+opt+cmd+f18".into()),
+        },
+    );
     let body = expect_error(duplicate, ErrorCode::Invalid);
     assert!(body.contains("⌃⌥⌘F18"), "duplicate reason was {body:?}");
 
     assert!(!status(&socket)["paused"].as_bool().unwrap_or(true));
-    assert!(synthesize_press(HotkeyAction::TogglePause), "synthetic hotkey event was not delivered");
+    assert!(
+        synthesize_press(HotkeyAction::TogglePause),
+        "synthetic hotkey event was not delivered"
+    );
     assert_eq!(status(&socket)["paused"].as_bool(), Some(true));
     assert!(synthesize_press(HotkeyAction::TogglePause));
     assert_eq!(status(&socket)["paused"].as_bool(), Some(false));
 
     let login = ok(&socket, Request::LoginItemGet);
-    assert!(login["status"].as_str().is_some(), "login item status: {login}");
+    assert!(
+        login["status"].as_str().is_some(),
+        "login item status: {login}"
+    );
 
     for action in HotkeyAction::ALL {
-        let cleared = exchange(&socket, Request::HotkeysSet { action, combo: None });
-        assert!(matches!(cleared.body, ResponseBody::Ok { .. }), "{cleared:?}");
+        let cleared = exchange(
+            &socket,
+            Request::HotkeysSet {
+                action,
+                combo: None,
+            },
+        );
+        assert!(
+            matches!(cleared.body, ResponseBody::Ok { .. }),
+            "{cleared:?}"
+        );
     }
     let report = ok(&socket, Request::HotkeysGet);
     for action in HotkeyAction::ALL {
-        assert_eq!(entry_for(&report, action)["registered"].as_bool(), Some(false), "{action:?} still registered");
+        assert_eq!(
+            entry_for(&report, action)["registered"].as_bool(),
+            Some(false),
+            "{action:?} still registered"
+        );
     }
 
     shortcut_survives_restart(mtm, &paths, &socket, dir.path(), &runtime);
@@ -143,14 +199,30 @@ fn shortcut_survives_restart(
             return path.to_string_lossy().into_owned();
         })
         .collect();
-    let added = ok(socket, Request::LibraryAdd { paths: files, folder: None });
+    let added = ok(
+        socket,
+        Request::LibraryAdd {
+            paths: files,
+            folder: None,
+        },
+    );
     let id_of = |title: &str| {
         let results = added["results"].as_array().expect("results");
-        let entry = results.iter().find(|entry| entry["title"] == title).expect("imported");
+        let entry = results
+            .iter()
+            .find(|entry| entry["title"] == title)
+            .expect("imported");
         return entry["id"].as_str().expect("id").to_string();
     };
     let (before, shortcut) = (id_of("before"), id_of("shortcut"));
-    ok(socket, Request::Apply { item: Some(before.clone()), target: ApplyTarget::Default, transition: None });
+    ok(
+        socket,
+        Request::Apply {
+            item: Some(before.clone()),
+            target: ApplyTarget::Default,
+            transition: None,
+        },
+    );
     ok(
         socket,
         Request::ItemHotkey {
@@ -159,7 +231,11 @@ fn shortcut_survives_restart(
             scope: HotkeyScope::Desktop,
         },
     );
-    let current = |socket: &Path| ok(socket, Request::Current)["item"].as_str().map(ToString::to_string);
+    let current = |socket: &Path| {
+        ok(socket, Request::Current)["item"]
+            .as_str()
+            .map(ToString::to_string)
+    };
     let press = |item: &str| {
         let item = item.parse().expect("uuid");
         livewall::with(|app| app.toggle_item(item)).expect("app installed");
@@ -167,18 +243,34 @@ fn shortcut_survives_restart(
     };
 
     press(&shortcut);
-    assert_eq!(current(socket), Some(shortcut.clone()), "first press shows the wallpaper");
+    assert_eq!(
+        current(socket),
+        Some(shortcut.clone()),
+        "first press shows the wallpaper"
+    );
 
     {
         let _guard = runtime.enter();
         let (app, _warnings) = App::new(paths, mtm);
         install(app);
     }
-    assert_eq!(current(socket), Some(shortcut.clone()), "the wallpaper is still shown after the restart");
+    assert_eq!(
+        current(socket),
+        Some(shortcut.clone()),
+        "the wallpaper is still shown after the restart"
+    );
     press(&shortcut);
-    assert_eq!(current(socket), Some(before.clone()), "second press after a restart brings back the old wallpaper");
+    assert_eq!(
+        current(socket),
+        Some(before.clone()),
+        "second press after a restart brings back the old wallpaper"
+    );
     press(&shortcut);
-    assert_eq!(current(socket), Some(shortcut), "and the next press shows it again");
+    assert_eq!(
+        current(socket),
+        Some(shortcut),
+        "and the next press shows it again"
+    );
 }
 
 fn cross_process() {
@@ -188,8 +280,15 @@ fn cross_process() {
     let report = first.ok(Request::HotkeysGet);
     for action in HotkeyAction::ALL {
         let entry = entry_for(&report, action);
-        assert_eq!(entry["registered"].as_bool(), Some(true), "first app did not register {action:?}: {entry}");
-        assert!(entry["conflict"].is_null(), "unexpected conflict in the first app: {entry}");
+        assert_eq!(
+            entry["registered"].as_bool(),
+            Some(true),
+            "first app did not register {action:?}: {entry}"
+        );
+        assert!(
+            entry["conflict"].is_null(),
+            "unexpected conflict in the first app: {entry}"
+        );
     }
 
     let second = Sandbox::new("conflict-b");
@@ -197,9 +296,16 @@ fn cross_process() {
     let report = second.ok(Request::HotkeysGet);
     for action in HotkeyAction::ALL {
         let entry = entry_for(&report, action);
-        assert_eq!(entry["registered"].as_bool(), Some(false), "second app stole {action:?}: {entry}");
+        assert_eq!(
+            entry["registered"].as_bool(),
+            Some(false),
+            "second app stole {action:?}: {entry}"
+        );
         let conflict = entry["conflict"].as_str().unwrap_or_default();
-        assert!(conflict.contains("another app"), "second app conflict reason was {conflict:?}");
+        assert!(
+            conflict.contains("another app"),
+            "second app conflict reason was {conflict:?}"
+        );
     }
 
     first.quit();
@@ -210,7 +316,11 @@ fn cross_process() {
     let report = third.ok(Request::HotkeysGet);
     for action in HotkeyAction::ALL {
         let entry = entry_for(&report, action);
-        assert_eq!(entry["registered"].as_bool(), Some(true), "hotkeys were not released after quit: {entry}");
+        assert_eq!(
+            entry["registered"].as_bool(),
+            Some(true),
+            "hotkeys were not released after quit: {entry}"
+        );
     }
     third.quit();
 }
@@ -248,13 +358,17 @@ fn status(socket: &Path) -> serde_json::Value {
 
 fn exchange(socket: &Path, request: Request) -> Response {
     let socket = socket.to_path_buf();
-    let worker = std::thread::spawn(move || support::send(&socket, request, Duration::from_secs(10)));
+    let worker =
+        std::thread::spawn(move || support::send(&socket, request, Duration::from_secs(10)));
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     loop {
         if worker.is_finished() {
             return worker.join().expect("join exchange").expect("exchange");
         }
-        assert!(Instant::now() < deadline, "no response from the in-process app");
+        assert!(
+            Instant::now() < deadline,
+            "no response from the in-process app"
+        );
         pump(PUMP.as_secs_f64());
     }
 }

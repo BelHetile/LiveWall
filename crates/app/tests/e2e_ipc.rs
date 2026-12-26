@@ -7,20 +7,23 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use support::{Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures};
+use support::{
+    Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures,
+};
 
 const MAX_LINE: usize = 64 * 1024;
 
 const MISSING: &str = "11111111-1111-1111-1111-111111111111";
 
 const PNG: [u8; 116] = [
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
-    0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xe1, 0x64, 0xe1, 0x57, 0x00, 0x00, 0x00, 0x3b, 0x49,
-    0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x50, 0x70, 0x48, 0x68, 0x58, 0x70, 0xe0, 0x01, 0x03, 0x87, 0x86, 0x47,
-    0x46, 0xc7, 0x8a, 0x13, 0x2f, 0x18, 0x04, 0x0c, 0x02, 0x0a, 0x26, 0x6c, 0xb8, 0xf0, 0x81, 0x41, 0xc2, 0x22, 0xa2,
-    0x62, 0xc6, 0x8e, 0x1b, 0x3f, 0xe0, 0x4a, 0x18, 0xa0, 0x4a, 0x38, 0x18, 0xa0, 0x4a, 0x04, 0x18, 0xa0, 0x4a, 0x24,
-    0x00, 0x2a, 0x04, 0x1f, 0x01, 0xf3, 0x86, 0xe3, 0xff, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
-    0x60, 0x82,
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xe1, 0x64, 0xe1,
+    0x57, 0x00, 0x00, 0x00, 0x3b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x50, 0x70, 0x48,
+    0x68, 0x58, 0x70, 0xe0, 0x01, 0x03, 0x87, 0x86, 0x47, 0x46, 0xc7, 0x8a, 0x13, 0x2f, 0x18, 0x04,
+    0x0c, 0x02, 0x0a, 0x26, 0x6c, 0xb8, 0xf0, 0x81, 0x41, 0xc2, 0x22, 0xa2, 0x62, 0xc6, 0x8e, 0x1b,
+    0x3f, 0xe0, 0x4a, 0x18, 0xa0, 0x4a, 0x38, 0x18, 0xa0, 0x4a, 0x04, 0x18, 0xa0, 0x4a, 0x24, 0x00,
+    0x2a, 0x04, 0x1f, 0x01, 0xf3, 0x86, 0xe3, 0xff, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
 ];
 
 #[test]
@@ -51,31 +54,80 @@ fn wallpaper_transitions() {
     let sandbox = Sandbox::new("transition");
     sandbox.launch();
     let socket = sandbox.socket();
-    let first = sandbox.write_png_named("a.png").to_string_lossy().into_owned();
-    let second = sandbox.write_png_named("b.png").to_string_lossy().into_owned();
+    let first = sandbox
+        .write_png_named("a.png")
+        .to_string_lossy()
+        .into_owned();
+    let second = sandbox
+        .write_png_named("b.png")
+        .to_string_lossy()
+        .into_owned();
 
     let added = ok_json(&socket, &["library", "add", &first]);
-    let a_id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
+    let a_id = added["data"]["results"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
     let added = ok_json(&socket, &["library", "add", &second]);
-    let b_id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
+    let b_id = added["data"]["results"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
     assert_ne!(a_id, b_id, "library deduplicated distinct files: {added}");
 
-    ok_json(&socket, &["apply", "--item", &a_id, "--target", "default", "--transition", "fade", "--duration", "0.3"]);
+    ok_json(
+        &socket,
+        &[
+            "apply",
+            "--item",
+            &a_id,
+            "--target",
+            "default",
+            "--transition",
+            "fade",
+            "--duration",
+            "0.3",
+        ],
+    );
     let current = ok_json(&socket, &["current"]);
-    assert_eq!(current["data"]["item"], serde_json::json!(a_id), "apply+a transition: {current}");
+    assert_eq!(
+        current["data"]["item"],
+        serde_json::json!(a_id),
+        "apply+a transition: {current}"
+    );
 
     let kinds = [
-        "simple", "fade", "left", "right", "top", "bottom", "wipe", "wave", "grow", "center", "any", "outer", "random",
-        "none",
+        "simple", "fade", "left", "right", "top", "bottom", "wipe", "wave", "grow", "center",
+        "any", "outer", "random", "none",
     ];
     for kind in kinds {
         ok_json(
             &socket,
-            &["apply", "--item", &b_id, "--target", "default", "--transition", kind, "--duration", "0.12"],
+            &[
+                "apply",
+                "--item",
+                &b_id,
+                "--target",
+                "default",
+                "--transition",
+                kind,
+                "--duration",
+                "0.12",
+            ],
         );
         ok_json(
             &socket,
-            &["apply", "--item", &a_id, "--target", "default", "--transition", kind, "--duration", "0.12"],
+            &[
+                "apply",
+                "--item",
+                &a_id,
+                "--target",
+                "default",
+                "--transition",
+                kind,
+                "--duration",
+                "0.12",
+            ],
         );
     }
 
@@ -132,23 +184,88 @@ fn wallpaper_transitions() {
             "100,200",
         ],
     );
-    ok_json(&socket, &["next", "--transition", "fade", "--duration", "0.1"]);
+    ok_json(
+        &socket,
+        &["next", "--transition", "fade", "--duration", "0.1"],
+    );
     ok_json(&socket, &["previous", "--transition", "wipe"]);
-    ok_json(&socket, &["random", "--transition", "grow", "--duration", "0.1"]);
+    ok_json(
+        &socket,
+        &["random", "--transition", "grow", "--duration", "0.1"],
+    );
 
-    ok_json(&socket, &["apply", "--item", &a_id, "--target", "default", "--transition", "wipe", "--duration", "3"]);
-    ok_json(&socket, &["apply", "--item", &b_id, "--target", "default", "--transition", "fade", "--duration", "0.1"]);
+    ok_json(
+        &socket,
+        &[
+            "apply",
+            "--item",
+            &a_id,
+            "--target",
+            "default",
+            "--transition",
+            "wipe",
+            "--duration",
+            "3",
+        ],
+    );
+    ok_json(
+        &socket,
+        &[
+            "apply",
+            "--item",
+            &b_id,
+            "--target",
+            "default",
+            "--transition",
+            "fade",
+            "--duration",
+            "0.1",
+        ],
+    );
     await_single_node(&socket, &b_id);
 
-    ok_json(&socket, &["settings", "set", r#"{"transition":{"kind":"wipe","angle":90.0}}"#]);
+    ok_json(
+        &socket,
+        &[
+            "settings",
+            "set",
+            r#"{"transition":{"kind":"wipe","angle":90.0}}"#,
+        ],
+    );
     let settings = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(settings["data"]["transition"]["kind"], serde_json::json!("wipe"), "transition stored: {settings}");
-    assert_eq!(settings["data"]["transition"]["angle"], serde_json::json!(90.0), "transition angle: {settings}");
+    assert_eq!(
+        settings["data"]["transition"]["kind"],
+        serde_json::json!("wipe"),
+        "transition stored: {settings}"
+    );
+    assert_eq!(
+        settings["data"]["transition"]["angle"],
+        serde_json::json!(90.0),
+        "transition angle: {settings}"
+    );
     let windows = ok_json(&socket, &["windows"]);
-    assert!(windows["data"]["nodes"].as_array().is_some(), "windows report: {windows}");
+    assert!(
+        windows["data"]["nodes"].as_array().is_some(),
+        "windows report: {windows}"
+    );
 
-    let usage = lwctl_run(&socket, &["apply", "--item", &a_id, "--transition", "wipe", "--pos", "nowhere"]);
-    assert_eq!(usage.status.code(), Some(64), "invalid --pos should be a usage error");
+    let usage = lwctl_run(
+        &socket,
+        &[
+            "apply",
+            "--item",
+            &a_id,
+            "--transition",
+            "wipe",
+            "--pos",
+            "nowhere",
+        ],
+    );
+    assert_eq!(
+        usage.status.code(),
+        Some(64),
+        "invalid --pos should be a usage error"
+    );
 
     ok_json(&socket, &["quit"]);
     sandbox.reap();
@@ -158,11 +275,17 @@ fn await_single_node(socket: &Path, item: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let windows = ok_json(socket, &["windows"]);
-        let nodes = windows["data"]["nodes"].as_array().cloned().unwrap_or_default();
+        let nodes = windows["data"]["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         if nodes.len() == 1 && nodes[0]["item"].as_str() == Some(item) {
             return;
         }
-        assert!(Instant::now() < deadline, "nodes did not settle on {item}: {windows}");
+        assert!(
+            Instant::now() < deadline,
+            "nodes did not settle on {item}: {windows}"
+        );
         std::thread::sleep(POLL);
     }
 }
@@ -176,8 +299,15 @@ fn every_verb() {
     let png = png.to_string_lossy().into_owned();
 
     let added = ok_json(&socket, &["library", "add", &png]);
-    assert_eq!(added["data"]["added"], serde_json::json!(1), "library add: {added}");
-    let id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
+    assert_eq!(
+        added["data"]["added"],
+        serde_json::json!(1),
+        "library add: {added}"
+    );
+    let id = added["data"]["results"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
 
     let simple: &[&[&str]] = &[
         &["pause"],
@@ -209,9 +339,48 @@ fn every_verb() {
     ok_json(&socket, &["library", "rename", &id, "--title", "Renamed"]);
     ok_json(&socket, &["library", "move", &id]);
     ok_json(&socket, &["library", "remove", MISSING]);
-    ok_json(&socket, &["apply", "--item", &id, "--target", "space", "--target-id", "ghost"]);
-    ok_json(&socket, &["set-geometry", &id, "--mode", "custom", "--x", "0.1", "--y", "0.2", "--zoom", "2"]);
-    ok_json(&socket, &["set-item", &id, "--volume", "0.5", "--speed", "1.5", "--muted", "false", "--still-time", "12"]);
+    ok_json(
+        &socket,
+        &[
+            "apply",
+            "--item",
+            &id,
+            "--target",
+            "space",
+            "--target-id",
+            "ghost",
+        ],
+    );
+    ok_json(
+        &socket,
+        &[
+            "set-geometry",
+            &id,
+            "--mode",
+            "custom",
+            "--x",
+            "0.1",
+            "--y",
+            "0.2",
+            "--zoom",
+            "2",
+        ],
+    );
+    ok_json(
+        &socket,
+        &[
+            "set-item",
+            &id,
+            "--volume",
+            "0.5",
+            "--speed",
+            "1.5",
+            "--muted",
+            "false",
+            "--still-time",
+            "12",
+        ],
+    );
     ok_json(&socket, &["settings", "set", "{}"]);
     ok_json(&socket, &["hotkeys", "set", "random"]);
     ok_json(&socket, &["probe", "/nonexistent.png"]);
@@ -225,75 +394,198 @@ fn every_verb() {
     err(&socket, &["optimize-status", MISSING]);
     err(&socket, &["download-status", MISSING]);
     err(&socket, &["tools-install", "ffmpeg"]);
-    err(&socket, &["download", "ftp://example.invalid/x", "--no-wait"]);
+    err(
+        &socket,
+        &["download", "ftp://example.invalid/x", "--no-wait"],
+    );
     err(&socket, &["settings", "set", r#"{"volume":"loud"}"#]);
 
     let folder = ok_json(&socket, &["folder", "create", "F"]);
-    let folder_id = folder["data"]["id"].as_str().expect("folder id").to_string();
+    let folder_id = folder["data"]["id"]
+        .as_str()
+        .expect("folder id")
+        .to_string();
     ok_json(&socket, &["folder", "rename", &folder_id, "G"]);
     ok_json(&socket, &["library", "move", &id, "--folder", &folder_id]);
     let moved = ok_json(&socket, &["library", "list"]);
-    assert_eq!(moved["data"]["items"][0]["folder"], serde_json::json!(folder_id), "move into folder: {moved}");
+    assert_eq!(
+        moved["data"]["items"][0]["folder"],
+        serde_json::json!(folder_id),
+        "move into folder: {moved}"
+    );
     folder_styles(&socket, &folder_id, &png);
     ok_json(&socket, &["folder", "delete", &folder_id]);
     let after = ok_json(&socket, &["library", "list"]);
-    assert_eq!(after["data"]["items"].as_array().map(Vec::len), Some(1), "folder delete dropped an item: {after}");
-    assert!(after["data"]["items"][0]["folder"].is_null(), "item not moved to root: {after}");
-    assert_eq!(after["data"]["folders"].as_array().map(Vec::len), Some(0), "folder not deleted: {after}");
+    assert_eq!(
+        after["data"]["items"].as_array().map(Vec::len),
+        Some(1),
+        "folder delete dropped an item: {after}"
+    );
+    assert!(
+        after["data"]["items"][0]["folder"].is_null(),
+        "item not moved to root: {after}"
+    );
+    assert_eq!(
+        after["data"]["folders"].as_array().map(Vec::len),
+        Some(0),
+        "folder not deleted: {after}"
+    );
     err(&socket, &["folder", "rename", MISSING, "G"]);
     err(&socket, &["folder", "delete", MISSING]);
     err(&socket, &["library", "move", &id, "--folder", MISSING]);
 
-    ok_json(&socket, &["settings", "set", r#"{"hotkeys":{"random":{"key":"x","modifiers":["control"]}}}"#]);
+    ok_json(
+        &socket,
+        &[
+            "settings",
+            "set",
+            r#"{"hotkeys":{"random":{"key":"x","modifiers":["control"]}}}"#,
+        ],
+    );
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(patched["data"]["hotkeys"]["random"]["key"], serde_json::json!("x"), "nested merge: {patched}");
-    assert!(patched["data"]["hotkeys"]["next"].is_object(), "sibling hotkey clobbered: {patched}");
-    ok_json(&socket, &["settings", "set", r#"{"hotkeys":{"random":null}}"#]);
+    assert_eq!(
+        patched["data"]["hotkeys"]["random"]["key"],
+        serde_json::json!("x"),
+        "nested merge: {patched}"
+    );
+    assert!(
+        patched["data"]["hotkeys"]["next"].is_object(),
+        "sibling hotkey clobbered: {patched}"
+    );
+    ok_json(
+        &socket,
+        &["settings", "set", r#"{"hotkeys":{"random":null}}"#],
+    );
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert!(patched["data"]["hotkeys"]["random"].is_null(), "nested delete failed: {patched}");
-    ok_json(&socket, &["settings", "set", r#"{"tools":{"install_consent":true}}"#]);
+    assert!(
+        patched["data"]["hotkeys"]["random"].is_null(),
+        "nested delete failed: {patched}"
+    );
+    ok_json(
+        &socket,
+        &["settings", "set", r#"{"tools":{"install_consent":true}}"#],
+    );
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(patched["data"]["tools"]["install_consent"], serde_json::json!(true), "nested merge: {patched}");
-    assert_eq!(patched["data"]["rotate_minutes"], serde_json::json!(30), "unrelated field clobbered: {patched}");
-    ok_json(&socket, &["settings", "set", r#"{"privacy":{"hide_desktop":false}}"#]);
+    assert_eq!(
+        patched["data"]["tools"]["install_consent"],
+        serde_json::json!(true),
+        "nested merge: {patched}"
+    );
+    assert_eq!(
+        patched["data"]["rotate_minutes"],
+        serde_json::json!(30),
+        "unrelated field clobbered: {patched}"
+    );
+    ok_json(
+        &socket,
+        &["settings", "set", r#"{"privacy":{"hide_desktop":false}}"#],
+    );
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(patched["data"]["privacy"]["hide_desktop"], serde_json::json!(false), "privacy patch: {patched}");
-    ok_json(&socket, &["settings", "set", r#"{"privacy":{"hide_desktop":true}}"#]);
+    assert_eq!(
+        patched["data"]["privacy"]["hide_desktop"],
+        serde_json::json!(false),
+        "privacy patch: {patched}"
+    );
+    ok_json(
+        &socket,
+        &["settings", "set", r#"{"privacy":{"hide_desktop":true}}"#],
+    );
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(patched["data"]["privacy"]["hide_desktop"], serde_json::json!(true), "privacy restore: {patched}");
+    assert_eq!(
+        patched["data"]["privacy"]["hide_desktop"],
+        serde_json::json!(true),
+        "privacy restore: {patched}"
+    );
 
     lock_screen_verbs(&socket, &id);
     item_hotkey_verbs(&socket, &id);
 
     let login = lwctl_run(&socket, &["login-item", "set", "false"]);
-    assert!(matches!(login.status.code(), Some(0 | 1)), "login-item set exit: {:?}", login.status.code());
+    assert!(
+        matches!(login.status.code(), Some(0 | 1)),
+        "login-item set exit: {:?}",
+        login.status.code()
+    );
 
     ok_json(&socket, &["quit"]);
     sandbox.reap();
 }
 
 fn folder_styles(socket: &Path, folder_id: &str, png: &str) {
-    let styled = ok_json(socket, &["folder", "style", folder_id, "--icon", "symbol:star.fill", "--color", "#e07a5f"]);
-    assert_eq!(styled["data"]["icon"], serde_json::json!("symbol:star.fill"), "set folder icon: {styled}");
-    assert_eq!(styled["data"]["color"], serde_json::json!("#E07A5F"), "color is normalized: {styled}");
+    let styled = ok_json(
+        socket,
+        &[
+            "folder",
+            "style",
+            folder_id,
+            "--icon",
+            "symbol:star.fill",
+            "--color",
+            "#e07a5f",
+        ],
+    );
+    assert_eq!(
+        styled["data"]["icon"],
+        serde_json::json!("symbol:star.fill"),
+        "set folder icon: {styled}"
+    );
+    assert_eq!(
+        styled["data"]["color"],
+        serde_json::json!("#E07A5F"),
+        "color is normalized: {styled}"
+    );
     let tagged = ok_json(socket, &["folder", "style", folder_id, "--color", "Purple"]);
-    assert_eq!(tagged["data"]["color"], serde_json::json!("purple"), "tag colors are normalized: {tagged}");
+    assert_eq!(
+        tagged["data"]["color"],
+        serde_json::json!("purple"),
+        "tag colors are normalized: {tagged}"
+    );
     let recolored = ok_json(socket, &["folder", "style", folder_id, "--color", "none"]);
-    assert_eq!(recolored["data"]["icon"], serde_json::json!("symbol:star.fill"), "icon kept: {recolored}");
-    assert!(recolored["data"]["color"].is_null(), "color cleared: {recolored}");
-    err(socket, &["folder", "style", folder_id, "--icon", "star.fill"]);
-    err(socket, &["folder", "style", folder_id, "--icon", "image:missing.png"]);
+    assert_eq!(
+        recolored["data"]["icon"],
+        serde_json::json!("symbol:star.fill"),
+        "icon kept: {recolored}"
+    );
+    assert!(
+        recolored["data"]["color"].is_null(),
+        "color cleared: {recolored}"
+    );
+    err(
+        socket,
+        &["folder", "style", folder_id, "--icon", "star.fill"],
+    );
+    err(
+        socket,
+        &["folder", "style", folder_id, "--icon", "image:missing.png"],
+    );
     err(socket, &["folder", "style", folder_id, "--color", "#12345"]);
-    err(socket, &["folder", "style", MISSING, "--icon", "symbol:star.fill"]);
+    err(
+        socket,
+        &["folder", "style", MISSING, "--icon", "symbol:star.fill"],
+    );
     let imported = ok_json(socket, &["icon", "import", png]);
-    let image = imported["data"]["icon"].as_str().expect("imported icon").to_string();
+    let image = imported["data"]["icon"]
+        .as_str()
+        .expect("imported icon")
+        .to_string();
     let listed = ok_json(socket, &["icon", "list"]);
-    assert_eq!(listed["data"]["icons"], serde_json::json!([image]), "icon list: {listed}");
+    assert_eq!(
+        listed["data"]["icons"],
+        serde_json::json!([image]),
+        "icon list: {listed}"
+    );
     ok_json(socket, &["folder", "style", folder_id, "--icon", &image]);
     let removed = ok_json(socket, &["icon", "remove", &image]);
-    assert_eq!(removed["data"]["cleared"], serde_json::json!(1), "removing clears the folder: {removed}");
+    assert_eq!(
+        removed["data"]["cleared"],
+        serde_json::json!(1),
+        "removing clears the folder: {removed}"
+    );
     let folders = ok_json(socket, &["library", "list"]);
-    assert!(folders["data"]["folders"][0]["icon"].is_null(), "icon cleared from folder: {folders}");
+    assert!(
+        folders["data"]["folders"][0]["icon"].is_null(),
+        "icon cleared from folder: {folders}"
+    );
     err(socket, &["icon", "remove", &image]);
     err(socket, &["icon", "import", "/nonexistent.png"]);
 }
@@ -308,9 +600,17 @@ fn second_instance_exits() {
         .stdin(Stdio::null())
         .output()
         .expect("second launch");
-    assert_eq!(out.status.code(), Some(0), "second instance exit: {:?}", out.status.code());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "second instance exit: {:?}",
+        out.status.code()
+    );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("already running"), "second instance said: {text:?}");
+    assert!(
+        text.contains("already running"),
+        "second instance said: {text:?}"
+    );
     ok_json(&sandbox.socket(), &["quit"]);
     sandbox.reap();
 }
@@ -338,7 +638,10 @@ fn quit_removes_socket_and_restores() {
     sandbox.launch();
 
     let added = ok_json(&socket, &["library", "add", &png]);
-    let id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
+    let id = added["data"]["results"][0]["id"]
+        .as_str()
+        .expect("item id")
+        .to_string();
     ok_json(&socket, &["apply", "--item", &id, "--target", "default"]);
     await_taken(&socket);
     assert!(sandbox.socket().exists(), "socket missing before quit");
@@ -347,7 +650,11 @@ fn quit_removes_socket_and_restores() {
     sandbox.reap();
     assert!(!sandbox.socket().exists(), "quit left the socket behind");
     await_pictures(&original, RESTORE_TIMEOUT);
-    assert_eq!(current_pictures(), original, "desktop picture was not restored after quit");
+    assert_eq!(
+        current_pictures(),
+        original,
+        "desktop picture was not restored after quit"
+    );
 }
 
 fn concurrent_clients() {
@@ -369,9 +676,18 @@ fn concurrent_clients() {
     }
     for client in clients {
         let out = client.wait_with_output().expect("wait");
-        assert_eq!(out.status.code(), Some(0), "concurrent status failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "concurrent status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let value = parse(&out.stdout);
-        assert_eq!(value["status"], serde_json::json!("ok"), "concurrent status body: {value}");
+        assert_eq!(
+            value["status"],
+            serde_json::json!("ok"),
+            "concurrent status body: {value}"
+        );
     }
     ok_json(&socket, &["quit"]);
     sandbox.reap();
@@ -392,7 +708,11 @@ fn oversize_line_rejected() {
     let _ = reader.read_until(b'\n', &mut line);
     if !line.is_empty() {
         let value = parse(&line);
-        assert_eq!(value["status"], serde_json::json!("err"), "oversize was not rejected: {value}");
+        assert_eq!(
+            value["status"],
+            serde_json::json!("err"),
+            "oversize was not rejected: {value}"
+        );
     }
     ok_json(&sandbox.socket(), &["status"]);
     ok_json(&sandbox.socket(), &["quit"]);
@@ -404,9 +724,18 @@ fn lwctl() -> &'static Path {
     return PATH.get_or_init(|| {
         let livewall = PathBuf::from(env!("CARGO_BIN_EXE_LiveWall"));
         let candidate = livewall.parent().expect("binary directory").join("lwctl");
-        let status = Command::new(env!("CARGO")).args(["build", "-p", "lwctl", "--locked"]).status();
-        assert!(status.is_ok_and(|status| status.success()), "cannot build lwctl");
-        assert!(candidate.exists(), "lwctl not found at {}", candidate.display());
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "lwctl", "--locked"])
+            .status();
+        assert!(
+            status.is_ok_and(|status| status.success()),
+            "cannot build lwctl"
+        );
+        assert!(
+            candidate.exists(),
+            "lwctl not found at {}",
+            candidate.display()
+        );
         return candidate;
     });
 }
@@ -414,17 +743,31 @@ fn lwctl() -> &'static Path {
 fn lwctl_run(socket: &Path, args: &[&str]) -> Output {
     let mut full = vec!["--json"];
     full.extend_from_slice(args);
-    return Command::new(lwctl()).args(&full).env("LIVEWALL_SOCKET", socket).output().expect("lwctl");
+    return Command::new(lwctl())
+        .args(&full)
+        .env("LIVEWALL_SOCKET", socket)
+        .output()
+        .expect("lwctl");
 }
 
 fn lock_screen_verbs(socket: &Path, id: &str) {
     ok_json(socket, &["lock-screen", "set", id, "--time", "1"]);
-    ok_json(socket, &["settings", "set", r#"{"lock_follows_wallpaper":true}"#]);
+    ok_json(
+        socket,
+        &["settings", "set", r#"{"lock_follows_wallpaper":true}"#],
+    );
     let followed = ok_json(socket, &["settings", "get"]);
-    assert_eq!(followed["data"]["lock_follows_wallpaper"], serde_json::json!(true), "follow stored: {followed}");
+    assert_eq!(
+        followed["data"]["lock_follows_wallpaper"],
+        serde_json::json!(true),
+        "follow stored: {followed}"
+    );
     err(socket, &["lock-screen", "set", id]);
     ok_json(socket, &["lock-screen", "clear"]);
-    ok_json(socket, &["settings", "set", r#"{"lock_follows_wallpaper":false}"#]);
+    ok_json(
+        socket,
+        &["settings", "set", r#"{"lock_follows_wallpaper":false}"#],
+    );
     ok_json(socket, &["lock-screen", "set", id]);
     ok_json(socket, &["lock-screen", "clear"]);
     err(socket, &["lock-screen", "set", MISSING]);
@@ -433,33 +776,78 @@ fn lock_screen_verbs(socket: &Path, id: &str) {
 fn item_hotkey_verbs(socket: &Path, id: &str) {
     let combo = "ctrl+opt+cmd+f17";
     let bound = ok_json(socket, &["item-hotkey", id, combo, "--scope", "both"]);
-    assert_eq!(bound["data"]["scope"], serde_json::json!("both"), "item hotkey scope: {bound}");
-    assert_eq!(bound["data"]["display"], serde_json::json!("⌃⌥⌘F17"), "item hotkey display: {bound}");
-    assert!(bound["data"]["moved"].is_null(), "item hotkey moved: {bound}");
+    assert_eq!(
+        bound["data"]["scope"],
+        serde_json::json!("both"),
+        "item hotkey scope: {bound}"
+    );
+    assert_eq!(
+        bound["data"]["display"],
+        serde_json::json!("⌃⌥⌘F17"),
+        "item hotkey display: {bound}"
+    );
+    assert!(
+        bound["data"]["moved"].is_null(),
+        "item hotkey moved: {bound}"
+    );
     let listed = ok_json(socket, &["library", "list"]);
-    assert_eq!(listed["data"]["items"][0]["hotkey"]["scope"], serde_json::json!("both"), "hotkey stored: {listed}");
+    assert_eq!(
+        listed["data"]["items"][0]["hotkey"]["scope"],
+        serde_json::json!("both"),
+        "hotkey stored: {listed}"
+    );
     let rescoped = ok_json(socket, &["item-hotkey", id, combo, "--scope", "lock"]);
-    assert_eq!(rescoped["data"]["scope"], serde_json::json!("lock"), "item hotkey rescope: {rescoped}");
+    assert_eq!(
+        rescoped["data"]["scope"],
+        serde_json::json!("lock"),
+        "item hotkey rescope: {rescoped}"
+    );
     err(socket, &["item-hotkey", id, "ctrl+opt+cmd+banana"]);
     err(socket, &["item-hotkey", MISSING, combo]);
     ok_json(socket, &["item-hotkey", id]);
     let cleared = ok_json(socket, &["library", "list"]);
-    assert!(cleared["data"]["items"][0]["hotkey"].is_null(), "hotkey cleared: {cleared}");
+    assert!(
+        cleared["data"]["items"][0]["hotkey"].is_null(),
+        "hotkey cleared: {cleared}"
+    );
 }
 
 fn ok_json(socket: &Path, args: &[&str]) -> serde_json::Value {
     let out = lwctl_run(socket, args);
-    assert_eq!(out.status.code(), Some(0), "lwctl {args:?} exit {:?}: {}", out.status.code(), stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "lwctl {args:?} exit {:?}: {}",
+        out.status.code(),
+        stderr(&out)
+    );
     let value = parse(&out.stdout);
-    assert_eq!(value["v"], serde_json::json!(1), "lwctl {args:?} protocol version: {value}");
-    assert_eq!(value["status"], serde_json::json!("ok"), "lwctl {args:?} status: {value}");
+    assert_eq!(
+        value["v"],
+        serde_json::json!(1),
+        "lwctl {args:?} protocol version: {value}"
+    );
+    assert_eq!(
+        value["status"],
+        serde_json::json!("ok"),
+        "lwctl {args:?} status: {value}"
+    );
     return value;
 }
 
 fn err(socket: &Path, args: &[&str]) {
     let out = lwctl_run(socket, args);
-    assert_eq!(out.status.code(), Some(1), "lwctl {args:?} expected exit 1, got {:?}", out.status.code());
-    assert!(stderr(&out).contains("lwctl:"), "lwctl {args:?} stderr: {}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "lwctl {args:?} expected exit 1, got {:?}",
+        out.status.code()
+    );
+    assert!(
+        stderr(&out).contains("lwctl:"),
+        "lwctl {args:?} stderr: {}",
+        stderr(&out)
+    );
 }
 
 fn stderr(output: &Output) -> String {
@@ -469,29 +857,41 @@ fn stderr(output: &Output) -> String {
 fn parse(bytes: &[u8]) -> serde_json::Value {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim();
-    return serde_json::from_str(text).unwrap_or_else(|error| panic!("invalid response {text:?}: {error}"));
+    return serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("invalid response {text:?}: {error}"));
 }
 
 fn await_taken(socket: &Path) {
     let deadline = Instant::now() + TAKEOVER_TIMEOUT;
     loop {
-        if let Some(surfaces) = ok_json(socket, &["desktop"])["data"]["surfaces"].as_array().cloned()
+        if let Some(surfaces) = ok_json(socket, &["desktop"])["data"]["surfaces"]
+            .as_array()
+            .cloned()
             && !surfaces.is_empty()
             && surfaces.iter().all(|surface| {
                 surface["state"].as_str() == Some("owned")
-                    && surface["current"].as_str().is_some_and(|value| value.contains("Wallpapers"))
+                    && surface["current"]
+                        .as_str()
+                        .is_some_and(|value| value.contains("Wallpapers"))
             })
         {
             return;
         }
-        assert!(Instant::now() < deadline, "desktop takeover did not complete");
+        assert!(
+            Instant::now() < deadline,
+            "desktop takeover did not complete"
+        );
         std::thread::sleep(POLL);
     }
 }
 
 fn settle(guard: &Guard) {
     await_pictures(&guard.pictures, RESTORE_TIMEOUT);
-    assert_eq!(current_pictures(), guard.pictures, "desktop picture did not settle back to the original");
+    assert_eq!(
+        current_pictures(),
+        guard.pictures,
+        "desktop picture did not settle back to the original"
+    );
 }
 
 impl Sandbox {

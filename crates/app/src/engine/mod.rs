@@ -84,7 +84,11 @@ impl Engine {
         let display = Display::main(mtm);
         let topology = cgs.topology(&display.uuid);
         let api = crate::platform::desktop::DesktopApi::load();
-        let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
+        let mode = if topology.fallback || !api.per_space() {
+            Mode::Screen
+        } else {
+            Mode::PerSpace
+        };
         let owned = vec![
             paths.dir_for(DirKind::Stills, Visibility::Public),
             paths.dir_for(DirKind::Stills, Visibility::Private),
@@ -222,8 +226,11 @@ impl Engine {
     }
 
     fn refresh_active(&mut self) {
-        let active: Vec<(SurfaceKey, bool)> =
-            self.surfaces.keys().map(|key| (key.clone(), self.topology.is_active(&key.space))).collect();
+        let active: Vec<(SurfaceKey, bool)> = self
+            .surfaces
+            .keys()
+            .map(|key| (key.clone(), self.topology.is_active(&key.space)))
+            .collect();
         for (key, is_active) in active {
             if let Some(surface) = self.surfaces.get_mut(&key) {
                 surface.active = is_active;
@@ -272,17 +279,29 @@ impl Engine {
             self.cgs.pin_window(window.window_number(), space_id);
         }
         let active = self.topology.is_active(&spec.key.space);
-        self.surfaces.insert(spec.key.clone(), Surface { window, spec, frame, active, item: None });
+        self.surfaces.insert(
+            spec.key.clone(),
+            Surface {
+                window,
+                spec,
+                frame,
+                active,
+                item: None,
+            },
+        );
     }
 
     fn remove_surface(&mut self, key: &SurfaceKey) {
         self.finish_transition(key);
-        let Some(surface) = self.surfaces.remove(key) else { return };
+        let Some(surface) = self.surfaces.remove(key) else {
+            return;
+        };
         if let Some(item) = surface.item {
             self.detach(item, key);
         }
         if let Some(space_id) = surface.spec.space_id {
-            self.cgs.unpin_window(surface.window.window_number(), space_id);
+            self.cgs
+                .unpin_window(surface.window.window_number(), space_id);
         }
         surface.window.close();
     }
@@ -305,7 +324,12 @@ impl Engine {
         let assignments: Vec<(SurfaceKey, Option<ItemId>)> = self
             .surfaces
             .keys()
-            .map(|key| (key.clone(), library.playable_item(library.resolve(Some(&key.space), reveal))))
+            .map(|key| {
+                (
+                    key.clone(),
+                    library.playable_item(library.resolve(Some(&key.space), reveal)),
+                )
+            })
             .collect();
         for (key, item) in assignments {
             let current = self.surfaces.get(&key).and_then(|surface| surface.item);
@@ -339,8 +363,12 @@ impl Engine {
     }
 
     fn prune_orphans(&mut self) {
-        let orphans: Vec<ItemId> =
-            self.nodes.iter().filter(|(_, node)| node.layers().is_empty()).map(|(item, _)| *item).collect();
+        let orphans: Vec<ItemId> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.layers().is_empty())
+            .map(|(item, _)| *item)
+            .collect();
         for item in orphans {
             self.nodes.remove(&item);
             self.unload.forget(item);
@@ -351,8 +379,12 @@ impl Engine {
     pub(super) fn apply_frames(&self, library: &Library) {
         for (key, surface) in &self.surfaces {
             let Some(item) = surface.item else { continue };
-            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { continue };
-            let Some(node) = self.nodes.get(&item) else { continue };
+            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+                continue;
+            };
+            let Some(node) = self.nodes.get(&item) else {
+                continue;
+            };
             let placement = geometry::resolve(
                 entry.mode,
                 entry.geometry(),
@@ -366,10 +398,15 @@ impl Engine {
     }
 
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
-        let states: HashMap<SurfaceKey, bool> =
-            self.surfaces.iter().map(|(key, surface)| (key.clone(), surface.active)).collect();
+        let states: HashMap<SurfaceKey, bool> = self
+            .surfaces
+            .iter()
+            .map(|(key, surface)| (key.clone(), surface.active))
+            .collect();
         let should = |key: &SurfaceKey| -> bool {
-            let Some(active) = states.get(key) else { return false };
+            let Some(active) = states.get(key) else {
+                return false;
+            };
             return should_play(playback.paused, playback.verdict.action, *active);
         };
         let mut playing_count = 0usize;
@@ -422,7 +459,11 @@ impl Engine {
             .unload
             .unloaded
             .iter()
-            .filter(|(item, _)| self.nodes.get(item).is_some_and(|node| node.layers().keys().any(&should)))
+            .filter(|(item, _)| {
+                self.nodes
+                    .get(item)
+                    .is_some_and(|node| node.layers().keys().any(&should))
+            })
             .map(|(item, unloaded)| (*item, unloaded.time))
             .collect();
         playing_count += reloading.len();
@@ -459,11 +500,18 @@ impl Engine {
 
     pub fn rehome(&mut self, item: ItemId, library: &Library) {
         self.unload.cancel(item);
-        if let Some(time) = self.unload.unloaded.get(&item).map(|unloaded| unloaded.time) {
+        if let Some(time) = self
+            .unload
+            .unloaded
+            .get(&item)
+            .map(|unloaded| unloaded.time)
+        {
             self.reload_video(item, time, library);
             return;
         }
-        let Some(node) = self.nodes.get_mut(&item) else { return };
+        let Some(node) = self.nodes.get_mut(&item) else {
+            return;
+        };
         if let Some(video) = node.video_mut() {
             let time = video.current_time();
             video.apply_playback(false, true, 0.0, 1.0);
@@ -471,9 +519,13 @@ impl Engine {
             return;
         }
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
-        let Some(fresh) = self.build_node(item, library) else { return };
+        let Some(fresh) = self.build_node(item, library) else {
+            return;
+        };
         layer::without_actions(|| {
-            let Some(mut old) = self.nodes.insert(item, fresh) else { return };
+            let Some(mut old) = self.nodes.insert(item, fresh) else {
+                return;
+            };
             for key in &keys {
                 self.attach(item, key);
             }
@@ -531,7 +583,21 @@ mod tests {
             optimize_reason: None,
         };
         assert_eq!(item.geometry(), proto::Geometry::default());
-        item.modes.insert(proto::FillMode::Custom, proto::Geometry { x: 0.5, y: 0.0, zoom: 2.0 });
-        assert_eq!(item.geometry(), proto::Geometry { x: 0.5, y: 0.0, zoom: 2.0 });
+        item.modes.insert(
+            proto::FillMode::Custom,
+            proto::Geometry {
+                x: 0.5,
+                y: 0.0,
+                zoom: 2.0,
+            },
+        );
+        assert_eq!(
+            item.geometry(),
+            proto::Geometry {
+                x: 0.5,
+                y: 0.0,
+                zoom: 2.0
+            }
+        );
     }
 }

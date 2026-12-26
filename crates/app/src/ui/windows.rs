@@ -5,9 +5,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSImage, NSScreen,
-    NSSplitViewController, NSSplitViewItem, NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWindowToolbarStyle,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSBackingStoreType, NSImage, NSScreen, NSSplitViewController, NSSplitViewItem,
+    NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSBundle, NSData, NSNotification, NSObject, NSObjectProtocol};
@@ -49,7 +50,10 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, notification: &NSNotification) {
-            if let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) {
+            if let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            {
                 settings::resigned(&window);
             }
         }
@@ -61,7 +65,10 @@ thread_local! {
 }
 
 pub fn delegate(mtm: MainThreadMarker) -> Retained<WindowDelegate> {
-    return DELEGATE.with(|cell| cell.get_or_init(|| unsafe { msg_send![WindowDelegate::alloc(mtm), init] }).clone());
+    return DELEGATE.with(|cell| {
+        cell.get_or_init(|| unsafe { msg_send![WindowDelegate::alloc(mtm), init] })
+            .clone()
+    });
 }
 
 pub fn end_sheets(window: &NSWindow) {
@@ -76,7 +83,10 @@ pub fn end_sheets(window: &NSWindow) {
 
 pub fn application_icon(mtm: MainThreadMarker) {
     let bundle = NSBundle::mainBundle().bundlePath().to_string();
-    if Path::new(&bundle).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app")) {
+    if Path::new(&bundle)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+    {
         return;
     }
     let data = NSData::with_bytes(ICON);
@@ -94,7 +104,11 @@ pub fn set_appearance(mtm: MainThreadMarker, mode: AppearanceMode) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
-pub fn panes(sidebar: &NSViewController, content: &NSViewController, inspector: &NSViewController) -> Panes {
+pub fn panes(
+    sidebar: &NSViewController,
+    content: &NSViewController,
+    inspector: &NSViewController,
+) -> Panes {
     let sidebar_item = NSSplitViewItem::sidebarWithViewController(sidebar);
     sidebar_item.setCanCollapse(true);
     sidebar_item.setMinimumThickness(SIDEBAR_MIN);
@@ -108,9 +122,17 @@ pub fn panes(sidebar: &NSViewController, content: &NSViewController, inspector: 
     split.addSplitViewItem(&sidebar_item);
     split.addSplitViewItem(&content_item);
     split.addSplitViewItem(&inspector_item);
-    let name = if crate::dev::isolated() { SPLIT_AUTOSAVE_DEV } else { SPLIT_AUTOSAVE };
+    let name = if crate::dev::isolated() {
+        SPLIT_AUTOSAVE_DEV
+    } else {
+        SPLIT_AUTOSAVE
+    };
     split.splitView().setAutosaveName(Some(&ns(name)));
-    return Panes { split, sidebar: sidebar_item, inspector: inspector_item };
+    return Panes {
+        split,
+        sidebar: sidebar_item,
+        inspector: inspector_item,
+    };
 }
 
 fn visible_size(mtm: MainThreadMarker) -> Option<CGSize> {
@@ -122,7 +144,10 @@ fn fitted(size: CGSize, limit: CGSize) -> CGSize {
     return CGSize::new(size.width.min(limit.width), size.height.min(limit.height));
 }
 
-pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> (Retained<NSWindow>, bool) {
+pub fn main_window(
+    mtm: MainThreadMarker,
+    split: &NSSplitViewController,
+) -> (Retained<NSWindow>, bool) {
     let forced = env("LW_UI_SIZE").and_then(|value| {
         let (width, height) = value.split_once('x')?;
         return Some(CGSize::new(width.parse().ok()?, height.parse().ok()?));
@@ -130,7 +155,10 @@ pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> (Ret
     let visible = visible_size(mtm);
     let size = forced.unwrap_or_else(|| {
         return visible.map_or(WINDOW_SIZE, |visible| {
-            return fitted(WINDOW_SIZE, CGSize::new(visible.width * SCREEN_SHARE, visible.height * SCREEN_SHARE));
+            return fitted(
+                WINDOW_SIZE,
+                CGSize::new(visible.width * SCREEN_SHARE, visible.height * SCREEN_SHARE),
+            );
         });
     });
     let min_size = visible.map_or(MIN_SIZE, |visible| fitted(MIN_SIZE, visible));
@@ -158,7 +186,11 @@ pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> (Ret
     window.setContentSize(size);
     let mut restored = false;
     if forced.is_none() {
-        let name = ns(if crate::dev::isolated() { AUTOSAVE_DEV } else { AUTOSAVE });
+        let name = ns(if crate::dev::isolated() {
+            AUTOSAVE_DEV
+        } else {
+            AUTOSAVE
+        });
         restored = window.setFrameUsingName(&name);
         window.setFrameAutosaveName(&name);
     }

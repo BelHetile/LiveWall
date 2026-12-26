@@ -73,19 +73,21 @@ fn generate_video(item: ItemId, path: &str, still_time: f64, dest: PathBuf) {
         generator.setRequestedTimeToleranceBefore(kCMTimeZero);
         generator.setRequestedTimeToleranceAfter(kCMTimeZero);
     }
-    let block = block2::RcBlock::new(move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
-        if !error.is_null() {
-            tracing::warn!(item = %item, "still generation failed");
-            failed(&dest);
-            return;
-        }
-        let Some(image) = NonNull::new(image) else {
-            failed(&dest);
-            return;
-        };
-        let image = unsafe { CFRetained::retain(image) };
-        finish(item, &image, &dest);
-    });
+    let block = block2::RcBlock::new(
+        move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
+            if !error.is_null() {
+                tracing::warn!(item = %item, "still generation failed");
+                failed(&dest);
+                return;
+            }
+            let Some(image) = NonNull::new(image) else {
+                failed(&dest);
+                return;
+            };
+            let image = unsafe { CFRetained::retain(image) };
+            finish(item, &image, &dest);
+        },
+    );
     let requested = unsafe { CMTime::with_seconds(still_time.max(0.0), CM_TIMESCALE) };
     unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
 }
@@ -103,7 +105,10 @@ fn spawn_frame(item: ItemId, path: &str, dest: PathBuf) {
 
 fn finish(item: ItemId, image: &CFRetained<CGImage>, dest: &Path) {
     match write_png(image, dest) {
-        Ok(()) => post(Event::StillReady { item, path: dest.to_path_buf() }),
+        Ok(()) => post(Event::StillReady {
+            item,
+            path: dest.to_path_buf(),
+        }),
         Err(error) => {
             tracing::warn!(item = %item, %error, "cannot write still");
             failed(dest);
@@ -112,11 +117,14 @@ fn finish(item: ItemId, image: &CFRetained<CGImage>, dest: &Path) {
 }
 
 fn failed(dest: &Path) {
-    post(Event::StillFailed { path: dest.to_string_lossy().into_owned() });
+    post(Event::StillFailed {
+        path: dest.to_string_lossy().into_owned(),
+    });
 }
 
 fn write_png(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
-    let data = CFMutableData::new(None, 0).ok_or_else(|| io::Error::other("cannot allocate still data"))?;
+    let data = CFMutableData::new(None, 0)
+        .ok_or_else(|| io::Error::other("cannot allocate still data"))?;
     let kind = CFString::from_str(PNG_TYPE);
     let destination = unsafe { CGImageDestination::with_data(&data, &kind, 1, None) }
         .ok_or_else(|| io::Error::other("cannot create image destination"))?;
@@ -124,7 +132,9 @@ fn write_png(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
     if !unsafe { destination.finalize() } {
         return Err(io::Error::other("cannot finalize still"));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0)) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0))
+    };
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -153,7 +163,10 @@ mod tests {
 
     #[test]
     fn key_distinguishes_close_still_times() {
-        assert_ne!(cache_key("/a.mp4", 10, 1.0), cache_key("/a.mp4", 10, 1.000_000_1));
+        assert_ne!(
+            cache_key("/a.mp4", 10, 1.0),
+            cache_key("/a.mp4", 10, 1.000_000_1)
+        );
     }
 
     #[test]

@@ -24,7 +24,9 @@ pub fn color(value: &str) -> Option<Retained<NSColor>> {
         });
     }
     let [red, green, blue, alpha] = Rgba::parse(value)?.components();
-    return Some(NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, alpha));
+    return Some(NSColor::colorWithSRGBRed_green_blue_alpha(
+        red, green, blue, alpha,
+    ));
 }
 
 pub fn from_rgba(rgba: Rgba) -> Retained<NSColor> {
@@ -34,7 +36,12 @@ pub fn from_rgba(rgba: Rgba) -> Retained<NSColor> {
 
 pub fn to_rgba(color: &NSColor) -> Option<Rgba> {
     let color = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
-    return Some(Rgba::unit(color.redComponent(), color.greenComponent(), color.blueComponent(), 1.0));
+    return Some(Rgba::unit(
+        color.redComponent(),
+        color.greenComponent(),
+        color.blueComponent(),
+        1.0,
+    ));
 }
 
 pub fn tint(library: &Library, folder: usize) -> Option<Retained<NSColor>> {
@@ -51,7 +58,11 @@ pub fn default_glyph(library: &Library, folder: usize) -> &'static str {
 }
 
 pub fn image(library: &Library, folder: usize) -> Option<Retained<NSImage>> {
-    let custom = library.icons.get(folder).and_then(|icon| icon.as_deref()).and_then(Icon::parse);
+    let custom = library
+        .icons
+        .get(folder)
+        .and_then(|icon| icon.as_deref())
+        .and_then(Icon::parse);
     return match custom {
         Some(Icon::Symbol(name)) => symbol(name),
         Some(Icon::Image(file)) => icon_file(&library.icons_dir.join(file)),

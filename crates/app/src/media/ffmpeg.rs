@@ -50,7 +50,10 @@ fn percent(state: &ProgressState, total_seconds: f64) -> f64 {
 }
 
 fn has_hevc_videotoolbox(encoders: &str) -> bool {
-    return encoders.lines().any(|line| line.split_whitespace().any(|token| token == "hevc_videotoolbox"));
+    return encoders.lines().any(|line| {
+        line.split_whitespace()
+            .any(|token| token == "hevc_videotoolbox")
+    });
 }
 
 pub async fn supports_hevc(ffmpeg: &Path) -> bool {
@@ -85,8 +88,9 @@ pub async fn run(
     let handle = Handle::current();
     let mut process = Process::new(ffmpeg.as_os_str().to_owned());
     process.args(args);
-    let mut child =
-        process.spawn_piped().map_err(|error| TranscodeError::Failed(format!("cannot start ffmpeg: {error}")))?;
+    let mut child = process
+        .spawn_piped()
+        .map_err(|error| TranscodeError::Failed(format!("cannot start ffmpeg: {error}")))?;
     let stdout = child.take_stdout();
     let stderr = child.take_stderr();
     if let Some(stdout) = stdout {
@@ -113,7 +117,10 @@ pub async fn run(
 
     let success = matches!(status, Some(Ok(exit)) if exit.success());
     if !success {
-        return Err(TranscodeError::Failed(jobs::failure_reason(&stderr_text, "ffmpeg")));
+        return Err(TranscodeError::Failed(jobs::failure_reason(
+            &stderr_text,
+            "ffmpeg",
+        )));
     }
     return Ok(());
 }
@@ -126,7 +133,9 @@ mod tests {
     fn hevc_encoder_detection() {
         let text = " V....D h264_videotoolbox    VideoToolbox H.264 Encoder\n V....D hevc_videotoolbox    VideoToolbox H.265 Encoder";
         assert!(has_hevc_videotoolbox(text));
-        assert!(!has_hevc_videotoolbox(" V....D h264_videotoolbox  VideoToolbox H.264 Encoder"));
+        assert!(!has_hevc_videotoolbox(
+            " V....D h264_videotoolbox  VideoToolbox H.264 Encoder"
+        ));
     }
 
     #[test]

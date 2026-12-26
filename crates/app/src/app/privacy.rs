@@ -20,7 +20,11 @@ pub struct LibraryView<'a> {
 
 impl Library {
     pub fn is_locked_folder(&self, folder: Option<FolderId>) -> bool {
-        return folder.is_some_and(|id| self.folders.iter().any(|candidate| candidate.id == id && candidate.locked));
+        return folder.is_some_and(|id| {
+            self.folders
+                .iter()
+                .any(|candidate| candidate.id == id && candidate.locked)
+        });
     }
 
     pub fn is_private(&self, item: &Item) -> bool {
@@ -28,7 +32,11 @@ impl Library {
     }
 
     pub fn is_private_id(&self, id: ItemId) -> bool {
-        return self.items.iter().find(|item| item.id == id).is_some_and(|item| self.is_private(item));
+        return self
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .is_some_and(|item| self.is_private(item));
     }
 
     pub fn visibility(&self, item: &Item) -> Visibility {
@@ -36,10 +44,20 @@ impl Library {
     }
 
     pub fn folder_items(&self, folder: FolderId) -> Vec<ItemId> {
-        return self.items.iter().filter(|item| item.folder == Some(folder)).map(|item| item.id).collect();
+        return self
+            .items
+            .iter()
+            .filter(|item| item.folder == Some(folder))
+            .map(|item| item.id)
+            .collect();
     }
 
-    pub fn set_folder_flags(&mut self, id: FolderId, locked: Option<bool>, hidden: Option<bool>) -> bool {
+    pub fn set_folder_flags(
+        &mut self,
+        id: FolderId,
+        locked: Option<bool>,
+        hidden: Option<bool>,
+    ) -> bool {
         let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) else {
             return false;
         };
@@ -64,9 +82,12 @@ impl Library {
                 .find(|item| item.id == id)
                 .is_some_and(|item| item.playable && !self.is_private(item));
         };
-        return remembered
-            .filter(|id| usable(*id))
-            .or_else(|| self.items.iter().find(|item| item.playable && !self.is_private(item)).map(|item| item.id));
+        return remembered.filter(|id| usable(*id)).or_else(|| {
+            self.items
+                .iter()
+                .find(|item| item.playable && !self.is_private(item))
+                .map(|item| item.id)
+        });
     }
 
     pub fn resolve(&self, space: Option<&str>, reveal: bool) -> Option<ItemId> {
@@ -74,7 +95,8 @@ impl Library {
             let item = self.placement.spaces.get(space)?.item?;
             return Some((item, Some(space)));
         });
-        let (assigned, key) = scoped.or_else(|| self.placement.default.item.map(|item| (item, None)))?;
+        let (assigned, key) =
+            scoped.or_else(|| self.placement.default.item.map(|item| (item, None)))?;
         if reveal || !self.is_private_id(assigned) {
             return Some(assigned);
         }
@@ -82,11 +104,17 @@ impl Library {
     }
 
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
-        return item.filter(|id| self.items.iter().find(|entry| entry.id == *id).is_some_and(|entry| entry.playable));
+        return item.filter(|id| {
+            self.items
+                .iter()
+                .find(|entry| entry.id == *id)
+                .is_some_and(|entry| entry.playable)
+        });
     }
 
     pub fn blanked(&self, space: &str) -> bool {
-        return self.resolve(Some(space), false).is_none() && self.resolve(Some(space), true).is_some();
+        return self.resolve(Some(space), false).is_none()
+            && self.resolve(Some(space), true).is_some();
     }
 
     pub fn remember(&mut self, space: Option<&str>, item: Option<ItemId>) {
@@ -102,7 +130,10 @@ impl Library {
     }
 
     pub fn forget_safe(&mut self, removed: &[ItemId]) {
-        self.placement.safe_default = self.placement.safe_default.filter(|id| !removed.contains(id));
+        self.placement.safe_default = self
+            .placement
+            .safe_default
+            .filter(|id| !removed.contains(id));
         self.placement.safe.retain(|_, id| !removed.contains(id));
     }
 }
@@ -114,7 +145,9 @@ pub fn reveals_desktop(unlocked: bool, privacy: &Privacy) -> bool {
 pub fn holds_private(library: &Library, unlocked: bool, privacy: &Privacy) -> bool {
     return !unlocked
         && reveals_desktop(unlocked, privacy)
-        && library.resolve(None, true).is_some_and(|id| library.is_private_id(id));
+        && library
+            .resolve(None, true)
+            .is_some_and(|id| library.is_private_id(id));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,23 +162,44 @@ pub fn menu_title(library: &Library, unlocked: bool, privacy: &Privacy) -> Optio
     if !unlocked && library.is_private_id(id) {
         return Some(Title::Private);
     }
-    return library.items.iter().find(|item| item.id == id).map(|item| Title::Name(item.title.clone()));
+    return library
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| Title::Name(item.title.clone()));
 }
 
 pub fn visible_items(library: &Library, unlocked: bool) -> Vec<&Item> {
-    return library.items.iter().filter(|item| unlocked || !library.is_private(item)).collect();
+    return library
+        .items
+        .iter()
+        .filter(|item| unlocked || !library.is_private(item))
+        .collect();
 }
 
 pub fn visible_folders(library: &Library, unlocked: bool) -> Vec<&Folder> {
-    return library.folders.iter().filter(|folder| unlocked || !(folder.locked && folder.hidden)).collect();
+    return library
+        .folders
+        .iter()
+        .filter(|folder| unlocked || !(folder.locked && folder.hidden))
+        .collect();
 }
 
 pub fn denies(library: &Library, request: &Request) -> bool {
-    let item = |id: &String| id.parse::<ItemId>().is_ok_and(|id| library.is_private_id(id));
-    let folder = |id: &String| id.parse::<FolderId>().is_ok_and(|id| library.is_locked_folder(Some(id)));
+    let item = |id: &String| {
+        id.parse::<ItemId>()
+            .is_ok_and(|id| library.is_private_id(id))
+    };
+    let folder = |id: &String| {
+        id.parse::<FolderId>()
+            .is_ok_and(|id| library.is_locked_folder(Some(id)))
+    };
     return match request {
         Request::LibraryRemove { ids } => ids.iter().any(item),
-        Request::LibraryMove { ids, folder: target } => ids.iter().any(item) || target.as_ref().is_some_and(folder),
+        Request::LibraryMove {
+            ids,
+            folder: target,
+        } => ids.iter().any(item) || target.as_ref().is_some_and(folder),
         Request::LibraryAdd { folder: target, .. } => target.as_ref().is_some_and(folder),
         Request::LibraryRename { id, .. }
         | Request::Optimize { id }
@@ -155,12 +209,19 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::ItemHotkey { item: id, .. }
         | Request::LockScreen { item: Some(id), .. }
         | Request::Apply { item: Some(id), .. } => item(id),
-        Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderStyle { id, .. } => folder(id),
+        Request::FolderRename { id, .. }
+        | Request::FolderDelete { id }
+        | Request::FolderStyle { id, .. } => folder(id),
         _ => false,
     };
 }
 
-fn relocate(paths: &Paths, item: &mut Item, to: Visibility, lock: Option<LockAssignment>) -> io::Result<()> {
+fn relocate(
+    paths: &Paths,
+    item: &mut Item,
+    to: Visibility,
+    lock: Option<LockAssignment>,
+) -> io::Result<()> {
     let from = PathBuf::from(&item.path);
     let Some(name) = from.file_name() else {
         return Err(io::Error::other("item has no file name"));
@@ -175,7 +236,9 @@ fn relocate(paths: &Paths, item: &mut Item, to: Visibility, lock: Option<LockAss
         }
     }
     move_thumb(paths, item.id, to);
-    let times = lock.filter(|lock| lock.item == item.id).map(|lock| lock.time);
+    let times = lock
+        .filter(|lock| lock.item == item.id)
+        .map(|lock| lock.time);
     drop_stills(paths, item, mtime, times, to.opposite());
     item.path = target.to_string_lossy().into_owned();
     return Ok(());
@@ -211,7 +274,12 @@ fn move_thumb(paths: &Paths, id: ItemId, to: Visibility) {
     if !source.exists() {
         return;
     }
-    if fs::rename(&source, thumb::file(&paths.dir_for(DirKind::Thumbs, to), id)).is_err() {
+    if fs::rename(
+        &source,
+        thumb::file(&paths.dir_for(DirKind::Thumbs, to), id),
+    )
+    .is_err()
+    {
         let _ = fs::remove_file(&source);
     }
 }
@@ -252,12 +320,18 @@ impl App {
 
     fn relocate(&mut self, items: &[ItemId], to: Visibility) -> Result<(), Response> {
         if items.iter().any(|item| self.optimizing(*item)) {
-            return Err(Response::err(ErrorCode::Busy, i18n::key("optimize is in progress for this item")));
+            return Err(Response::err(
+                ErrorCode::Busy,
+                i18n::key("optimize is in progress for this item"),
+            ));
         }
         let lock = self.library.placement.lock;
         if let Err(error) = relocate_many(&self.paths, &mut self.library.items, items, to, lock) {
             self.reapply();
-            return Err(Response::err(ErrorCode::Internal, format!("cannot move media: {error}")));
+            return Err(Response::err(
+                ErrorCode::Internal,
+                format!("cannot move media: {error}"),
+            ));
         }
         for item in items {
             self.engine.rehome(*item, &self.library);
@@ -300,7 +374,12 @@ impl App {
         return ok(&serde_json::json!({ "deleted": true, "moved": moved }));
     }
 
-    pub fn set_folder_lock(&mut self, id: FolderId, locked: Option<bool>, hidden: Option<bool>) -> Response {
+    pub fn set_folder_lock(
+        &mut self,
+        id: FolderId,
+        locked: Option<bool>,
+        hidden: Option<bool>,
+    ) -> Response {
         let Some(folder) = self.library.folders.iter().find(|folder| folder.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         };
@@ -322,7 +401,9 @@ impl App {
             self.lock();
         }
         self.refresh_visibility();
-        return ok(&serde_json::json!({ "id": id.to_string(), "locked": locked, "hidden": hidden }));
+        return ok(
+            &serde_json::json!({ "id": id.to_string(), "locked": locked, "hidden": hidden }),
+        );
     }
 }
 
@@ -386,22 +467,37 @@ mod tests {
         fs::write(&thumb_public, b"thumb").expect("thumb");
 
         relocate(&paths, &mut entry, Visibility::Private, None).expect("lock");
-        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("a.png");
+        let private = paths
+            .dir_for(DirKind::Wallpapers, Visibility::Private)
+            .join("a.png");
         assert_eq!(entry.path, private.to_string_lossy());
         assert_eq!(fs::read(&private).expect("moved"), b"a.png");
         assert!(!paths.wallpapers_dir().join("a.png").exists());
         assert!(!thumb_public.exists());
         assert_eq!(
-            fs::read(thumb::file(&paths.dir_for(DirKind::Thumbs, Visibility::Private), entry.id)).expect("thumb"),
+            fs::read(thumb::file(
+                &paths.dir_for(DirKind::Thumbs, Visibility::Private),
+                entry.id
+            ))
+            .expect("thumb"),
             b"thumb"
         );
 
         relocate(&paths, &mut entry, Visibility::Public, None).expect("unlock");
-        assert_eq!(entry.path, paths.wallpapers_dir().join("a.png").to_string_lossy());
+        assert_eq!(
+            entry.path,
+            paths.wallpapers_dir().join("a.png").to_string_lossy()
+        );
         assert!(paths.wallpapers_dir().join("a.png").exists());
         assert!(!private.exists());
         assert!(thumb_public.exists());
-        assert!(!thumb::file(&paths.dir_for(DirKind::Thumbs, Visibility::Private), entry.id).exists());
+        assert!(
+            !thumb::file(
+                &paths.dir_for(DirKind::Thumbs, Visibility::Private),
+                entry.id
+            )
+            .exists()
+        );
     }
 
     #[test]
@@ -409,7 +505,10 @@ mod tests {
         let (_guard, paths) = setup();
         let mut entry = stored(&paths, "b.png");
         let mtime = still::mtime_secs(&entry.path);
-        let lock = LockAssignment { item: entry.id, time: 7.0 };
+        let lock = LockAssignment {
+            item: entry.id,
+            time: 7.0,
+        };
         let mut files = Vec::new();
         for time in [entry.still_time, lock.time, 9.0] {
             let key = still::cache_key(&entry.path, mtime, f64::from(time));
@@ -430,7 +529,10 @@ mod tests {
         relocate(&paths, &mut entry, Visibility::Private, None).expect("lock");
         assert_eq!(
             entry.path,
-            paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("gone.png").to_string_lossy()
+            paths
+                .dir_for(DirKind::Wallpapers, Visibility::Private)
+                .join("gone.png")
+                .to_string_lossy()
         );
     }
 
@@ -439,7 +541,12 @@ mod tests {
         let (_guard, paths) = setup();
         let first = stored(&paths, "c.png");
         let second = stored(&paths, "d.png");
-        fs::create_dir(paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("d.png")).expect("blocker");
+        fs::create_dir(
+            paths
+                .dir_for(DirKind::Wallpapers, Visibility::Private)
+                .join("d.png"),
+        )
+        .expect("blocker");
         let (first_path, second_path) = (first.path.clone(), second.path.clone());
         let ids = [first.id, second.id];
         let mut items = vec![first, second];
@@ -449,7 +556,12 @@ mod tests {
         assert_eq!(items[1].path, second_path);
         assert!(PathBuf::from(&first_path).exists());
         assert!(PathBuf::from(&second_path).exists());
-        assert!(!paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("c.png").exists());
+        assert!(
+            !paths
+                .dir_for(DirKind::Wallpapers, Visibility::Private)
+                .join("c.png")
+                .exists()
+        );
     }
 
     #[test]
@@ -461,8 +573,18 @@ mod tests {
         let ids = [first.id, second.id];
         let mut items = vec![first, second, untouched];
         relocate_many(&paths, &mut items, &ids, Visibility::Private, None).expect("lock");
-        assert!(paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("e.png").exists());
-        assert!(paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("f.png").exists());
+        assert!(
+            paths
+                .dir_for(DirKind::Wallpapers, Visibility::Private)
+                .join("e.png")
+                .exists()
+        );
+        assert!(
+            paths
+                .dir_for(DirKind::Wallpapers, Visibility::Private)
+                .join("f.png")
+                .exists()
+        );
         assert!(paths.wallpapers_dir().join("g.png").exists());
     }
 
@@ -481,7 +603,10 @@ mod tests {
     fn visibility_hides_private_items_and_hidden_locked_folders_only_while_locked() {
         let (mut library, open, private) = vault();
         let shown = |library: &Library, unlocked| {
-            return visible_items(library, unlocked).iter().map(|item| item.id).collect::<Vec<_>>();
+            return visible_items(library, unlocked)
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>();
         };
         assert_eq!(shown(&library, false), vec![open.id]);
         assert_eq!(shown(&library, true), vec![open.id, private.id]);
@@ -498,30 +623,89 @@ mod tests {
         let folder = library.folders[0].id.to_string();
         let (open, private) = (open.id.to_string(), private.id.to_string());
         let denied = [
-            Request::LibraryRemove { ids: vec![open.clone(), private.clone()] },
-            Request::LibraryMove { ids: vec![private.clone()], folder: None },
-            Request::LibraryMove { ids: vec![open.clone()], folder: Some(folder.clone()) },
-            Request::LibraryRename { id: private.clone(), title: "x".into() },
-            Request::SetItem { item: private.clone(), volume: None, speed: None, muted: None, still_time: None },
-            Request::ItemHotkey { item: private.clone(), combo: None, scope: proto::HotkeyScope::Desktop },
-            Request::SetGeometry { item: private.clone(), mode: FillMode::Fill, geometry: proto::Geometry::default() },
-            Request::Apply { item: Some(private.clone()), target: ApplyTarget::Default, transition: None },
-            Request::LockScreen { item: Some(private.clone()), time: None },
-            Request::Optimize { id: private.clone() },
+            Request::LibraryRemove {
+                ids: vec![open.clone(), private.clone()],
+            },
+            Request::LibraryMove {
+                ids: vec![private.clone()],
+                folder: None,
+            },
+            Request::LibraryMove {
+                ids: vec![open.clone()],
+                folder: Some(folder.clone()),
+            },
+            Request::LibraryRename {
+                id: private.clone(),
+                title: "x".into(),
+            },
+            Request::SetItem {
+                item: private.clone(),
+                volume: None,
+                speed: None,
+                muted: None,
+                still_time: None,
+            },
+            Request::ItemHotkey {
+                item: private.clone(),
+                combo: None,
+                scope: proto::HotkeyScope::Desktop,
+            },
+            Request::SetGeometry {
+                item: private.clone(),
+                mode: FillMode::Fill,
+                geometry: proto::Geometry::default(),
+            },
+            Request::Apply {
+                item: Some(private.clone()),
+                target: ApplyTarget::Default,
+                transition: None,
+            },
+            Request::LockScreen {
+                item: Some(private.clone()),
+                time: None,
+            },
+            Request::Optimize {
+                id: private.clone(),
+            },
             Request::OptimizeCancel { id: private },
-            Request::FolderRename { id: folder.clone(), name: "x".into() },
+            Request::FolderRename {
+                id: folder.clone(),
+                name: "x".into(),
+            },
             Request::FolderDelete { id: folder.clone() },
         ];
         for request in denied {
             assert!(denies(&library, &request), "{request:?}");
         }
         let allowed = [
-            Request::LibraryRemove { ids: vec![open.clone()] },
-            Request::LibraryMove { ids: vec![open.clone()], folder: None },
-            Request::Apply { item: Some(open.clone()), target: ApplyTarget::Default, transition: None },
-            Request::Apply { item: None, target: ApplyTarget::Default, transition: None },
-            Request::SetItem { item: open, volume: None, speed: None, muted: None, still_time: None },
-            Request::LockScreen { item: None, time: None },
+            Request::LibraryRemove {
+                ids: vec![open.clone()],
+            },
+            Request::LibraryMove {
+                ids: vec![open.clone()],
+                folder: None,
+            },
+            Request::Apply {
+                item: Some(open.clone()),
+                target: ApplyTarget::Default,
+                transition: None,
+            },
+            Request::Apply {
+                item: None,
+                target: ApplyTarget::Default,
+                transition: None,
+            },
+            Request::SetItem {
+                item: open,
+                volume: None,
+                speed: None,
+                muted: None,
+                still_time: None,
+            },
+            Request::LockScreen {
+                item: None,
+                time: None,
+            },
             Request::FolderCreate { name: "x".into() },
             Request::Status,
             Request::Lock,
@@ -532,14 +716,18 @@ mod tests {
     }
 
     fn hiding(hide_desktop: bool) -> Privacy {
-        return Privacy { hide_desktop, ..Privacy::default() };
+        return Privacy {
+            hide_desktop,
+            ..Privacy::default()
+        };
     }
 
     fn private_library() -> (Library, ItemId, ItemId, ItemId) {
         let mut library = Library::default();
         let vault = library.create_folder("Vault".into());
         library.set_folder_flags(vault, Some(true), None);
-        let (open, mut hidden, spare) = (item("/open.png"), item("/hidden.png"), item("/spare.png"));
+        let (open, mut hidden, spare) =
+            (item("/open.png"), item("/hidden.png"), item("/spare.png"));
         hidden.folder = Some(vault);
         let ids = (open.id, hidden.id, spare.id);
         library.items.extend([open, hidden, spare]);
@@ -580,11 +768,23 @@ mod tests {
         assert_eq!(library.resolve(Some("S"), true), Some(hidden));
         assert_eq!(library.resolve(Some("S"), false), Some(spare));
         assert_eq!(library.resolve(None, false), Some(spare));
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), geometry_override: None });
+        library.placement.spaces.insert(
+            "S".into(),
+            Assignment {
+                item: Some(hidden),
+                geometry_override: None,
+            },
+        );
         library.placement.safe.insert("S".into(), open);
         assert_eq!(library.resolve(Some("S"), false), Some(open));
         assert_eq!(library.resolve(Some("T"), false), Some(spare));
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(spare), geometry_override: None });
+        library.placement.spaces.insert(
+            "S".into(),
+            Assignment {
+                item: Some(spare),
+                geometry_override: None,
+            },
+        );
         assert_eq!(library.resolve(Some("S"), false), Some(spare));
     }
 
@@ -638,14 +838,29 @@ mod tests {
     #[test]
     fn menu_title_never_names_a_private_wallpaper_while_locked() {
         let (mut library, open, hidden, _) = private_library();
-        library.items.iter_mut().for_each(|item| item.title = item.path.clone());
+        library
+            .items
+            .iter_mut()
+            .for_each(|item| item.title = item.path.clone());
         library.placement.default.item = Some(hidden);
         library.placement.safe_default = Some(open);
-        assert_eq!(menu_title(&library, false, &hiding(false)), Some(Title::Private));
-        assert_eq!(menu_title(&library, false, &hiding(true)), Some(Title::Name("/open.png".into())));
-        assert_eq!(menu_title(&library, true, &hiding(false)), Some(Title::Name("/hidden.png".into())));
+        assert_eq!(
+            menu_title(&library, false, &hiding(false)),
+            Some(Title::Private)
+        );
+        assert_eq!(
+            menu_title(&library, false, &hiding(true)),
+            Some(Title::Name("/open.png".into()))
+        );
+        assert_eq!(
+            menu_title(&library, true, &hiding(false)),
+            Some(Title::Name("/hidden.png".into()))
+        );
         library.placement.default.item = Some(open);
-        assert_eq!(menu_title(&library, false, &hiding(false)), Some(Title::Name("/open.png".into())));
+        assert_eq!(
+            menu_title(&library, false, &hiding(false)),
+            Some(Title::Name("/open.png".into()))
+        );
         library.placement.default.item = None;
         assert_eq!(menu_title(&library, false, &hiding(false)), None);
     }
@@ -669,8 +884,11 @@ mod tests {
             serde_json::from_str(r#"{"privacy":{"lock_on_idle":true}}"#).expect("older settings");
         assert!(settings.privacy.hide_desktop);
         let mut settings = settings;
-        crate::model::apply_patch(&mut settings, &serde_json::json!({ "privacy": { "hide_desktop": false } }))
-            .expect("patch");
+        crate::model::apply_patch(
+            &mut settings,
+            &serde_json::json!({ "privacy": { "hide_desktop": false } }),
+        )
+        .expect("patch");
         assert!(!settings.privacy.hide_desktop);
         assert!(settings.privacy.lock_on_idle);
     }
@@ -684,7 +902,13 @@ mod tests {
     #[test]
     fn visibility_follows_the_containing_folder() {
         let (library, open, hidden, _) = private_library();
-        let find = |id: ItemId| library.items.iter().find(|item| item.id == id).expect("item");
+        let find = |id: ItemId| {
+            library
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .expect("item")
+        };
         assert_eq!(library.visibility(find(open)), Visibility::Public);
         assert_eq!(library.visibility(find(hidden)), Visibility::Private);
     }

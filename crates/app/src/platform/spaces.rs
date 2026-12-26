@@ -8,7 +8,8 @@ use crate::cf::{cf_i64, cf_ref, cf_string, cf_u64, downcast_array, downcast_dict
 
 pub const ALL_SPACES: &str = "*";
 
-const CORE_GRAPHICS: &std::ffi::CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+const CORE_GRAPHICS: &std::ffi::CStr =
+    c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -48,7 +49,9 @@ pub struct SurfaceKey {
 
 impl SurfaceKey {
     pub fn new(space: impl Into<String>) -> Self {
-        return Self { space: space.into() };
+        return Self {
+            space: space.into(),
+        };
     }
 }
 
@@ -74,7 +77,11 @@ pub enum Action {
 }
 
 fn all_spaces() -> SurfaceSpec {
-    return SurfaceSpec { key: SurfaceKey::new(ALL_SPACES), space_id: None, can_join_all: true };
+    return SurfaceSpec {
+        key: SurfaceKey::new(ALL_SPACES),
+        space_id: None,
+        can_join_all: true,
+    };
 }
 
 pub fn plan(topology: &Topology) -> Vec<SurfaceSpec> {
@@ -158,19 +165,38 @@ impl Cgs {
 
     pub fn topology(&self, main_uuid: &str) -> Topology {
         let Some(ptrs) = self.ptrs else {
-            return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
+            return Topology {
+                current: String::new(),
+                spaces: Vec::new(),
+                fallback: true,
+            };
         };
         let cid = self.connection();
         let raw = unsafe { (ptrs.copy_display_spaces)(cid) };
         let Some(ptr) = NonNull::new(raw.cast::<CFArray>()) else {
-            return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
+            return Topology {
+                current: String::new(),
+                spaces: Vec::new(),
+                fallback: true,
+            };
         };
         let array = unsafe { CFRetained::from_raw(ptr) };
         let entries: &CFArray<CFType> = unsafe { array.cast_unchecked() };
-        let Some(display) = parse_displays(entries).into_iter().find(|display| display.uuid == main_uuid) else {
-            return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
+        let Some(display) = parse_displays(entries)
+            .into_iter()
+            .find(|display| display.uuid == main_uuid)
+        else {
+            return Topology {
+                current: String::new(),
+                spaces: Vec::new(),
+                fallback: true,
+            };
         };
-        return Topology { current: display.current, spaces: display.spaces, fallback: false };
+        return Topology {
+            current: display.current,
+            spaces: display.spaces,
+            fallback: false,
+        };
     }
 
     pub fn pin_window(&self, window: u32, space_id: u64) {
@@ -184,10 +210,14 @@ impl Cgs {
     fn move_windows(&self, windows: &[u32], spaces: &[u64], add: bool) {
         let Some(ptrs) = self.ptrs else { return };
         let cid = self.connection();
-        let window_numbers: Vec<CFRetained<CFNumber>> =
-            windows.iter().map(|id| CFNumber::new_i64(i64::from(*id))).collect();
-        let space_numbers: Vec<CFRetained<CFNumber>> =
-            spaces.iter().map(|id| CFNumber::new_i64(i64::try_from(*id).unwrap_or(i64::MAX))).collect();
+        let window_numbers: Vec<CFRetained<CFNumber>> = windows
+            .iter()
+            .map(|id| CFNumber::new_i64(i64::from(*id)))
+            .collect();
+        let space_numbers: Vec<CFRetained<CFNumber>> = spaces
+            .iter()
+            .map(|id| CFNumber::new_i64(i64::try_from(*id).unwrap_or(i64::MAX)))
+            .collect();
         let window_refs: Vec<&CFType> = window_numbers.iter().map(|n| cf_ref(&**n)).collect();
         let space_refs: Vec<&CFType> = space_numbers.iter().map(|n| cf_ref(&**n)).collect();
         let window_array = CFArray::<CFType>::from_objects(&window_refs);
@@ -222,10 +252,16 @@ fn resolve() -> Option<FnPtrs> {
             return None;
         }
         return Some(FnPtrs {
-            main_connection: std::mem::transmute::<*mut c_void, CgsMainConnectionId>(main_connection),
-            copy_display_spaces: std::mem::transmute::<*mut c_void, CgsCopyManagedDisplaySpaces>(copy_display_spaces),
+            main_connection: std::mem::transmute::<*mut c_void, CgsMainConnectionId>(
+                main_connection,
+            ),
+            copy_display_spaces: std::mem::transmute::<*mut c_void, CgsCopyManagedDisplaySpaces>(
+                copy_display_spaces,
+            ),
             add_windows: std::mem::transmute::<*mut c_void, CgsAddWindowsToSpaces>(add_windows),
-            remove_windows: std::mem::transmute::<*mut c_void, CgsRemoveWindowsFromSpaces>(remove_windows),
+            remove_windows: std::mem::transmute::<*mut c_void, CgsRemoveWindowsFromSpaces>(
+                remove_windows,
+            ),
         });
     }
 }
@@ -239,7 +275,9 @@ struct DisplayTopology {
 fn parse_displays(entries: &CFArray<CFType>) -> Vec<DisplayTopology> {
     let mut displays = Vec::new();
     for entry in entries.iter() {
-        let Some(dict) = downcast_dict(Some(&entry)) else { continue };
+        let Some(dict) = downcast_dict(Some(&entry)) else {
+            continue;
+        };
         if let Some(display) = parse_display(dict) {
             displays.push(display);
         }
@@ -257,7 +295,12 @@ fn parse_display(dict: &CFDictionary<CFString, CFType>) -> Option<DisplayTopolog
     let current_entry = dict.get(&current_key);
     let current_dict = downcast_dict(current_entry.as_deref());
     let uuid_key = CFString::from_str("uuid");
-    let current = cf_string(current_dict.and_then(|current| current.get(&uuid_key)).as_deref()).unwrap_or_default();
+    let current = cf_string(
+        current_dict
+            .and_then(|current| current.get(&uuid_key))
+            .as_deref(),
+    )
+    .unwrap_or_default();
 
     let mut spaces = Vec::new();
     let spaces_entry = dict.get(&spaces_key);
@@ -268,18 +311,29 @@ fn parse_display(dict: &CFDictionary<CFString, CFType>) -> Option<DisplayTopolog
             }
         }
     }
-    return Some(DisplayTopology { uuid, current, spaces });
+    return Some(DisplayTopology {
+        uuid,
+        current,
+        spaces,
+    });
 }
 
 fn parse_space(dict: &CFDictionary<CFString, CFType>) -> Option<Space> {
     let uuid = cf_string(dict.get(&CFString::from_str("uuid")).as_deref())?;
     let id = cf_u64(dict.get(&CFString::from_str("id64")).as_deref());
-    let kind = cf_i64(dict.get(&CFString::from_str("type")).as_deref()).map_or(SpaceKind::User, |value| match value {
-        2 => SpaceKind::System,
-        4 => SpaceKind::Fullscreen,
-        _ => SpaceKind::User,
+    let kind =
+        cf_i64(dict.get(&CFString::from_str("type")).as_deref()).map_or(SpaceKind::User, |value| {
+            match value {
+                2 => SpaceKind::System,
+                4 => SpaceKind::Fullscreen,
+                _ => SpaceKind::User,
+            }
+        });
+    return Some(Space {
+        uuid,
+        id: id.unwrap_or(0),
+        kind,
     });
-    return Some(Space { uuid, id: id.unwrap_or(0), kind });
 }
 
 #[cfg(test)]
@@ -301,7 +355,10 @@ mod tests {
     fn topology(current: &str, spaces: &[(&str, u64, i64)]) -> Topology {
         return Topology {
             current: current.into(),
-            spaces: spaces.iter().map(|(uuid, id, kind)| space(uuid, *id, *kind)).collect(),
+            spaces: spaces
+                .iter()
+                .map(|(uuid, id, kind)| space(uuid, *id, *kind))
+                .collect(),
             fallback: false,
         };
     }
@@ -319,7 +376,11 @@ mod tests {
 
     #[test]
     fn plan_falls_back_when_symbols_are_missing() {
-        let specs = plan(&Topology { current: String::new(), spaces: Vec::new(), fallback: true });
+        let specs = plan(&Topology {
+            current: String::new(),
+            spaces: Vec::new(),
+            fallback: true,
+        });
         assert_eq!(specs.len(), 1);
         assert!(specs[0].can_join_all);
         assert_eq!(specs[0].key, SurfaceKey::new(ALL_SPACES));
@@ -336,8 +397,16 @@ mod tests {
     fn diff_creates_new_and_removes_stale() {
         let specs = plan(&topology("s1", &[("s1", 10, 0)]));
         let existing = vec![
-            Existing { key: SurfaceKey::new("s9"), space_id: Some(99), can_join_all: false },
-            Existing { key: SurfaceKey::new("s0"), space_id: Some(1), can_join_all: false },
+            Existing {
+                key: SurfaceKey::new("s9"),
+                space_id: Some(99),
+                can_join_all: false,
+            },
+            Existing {
+                key: SurfaceKey::new("s0"),
+                space_id: Some(1),
+                can_join_all: false,
+            },
         ];
         let actions = diff(&existing, &specs);
         assert!(actions.contains(&Action::Create(specs[0].clone())));
@@ -348,17 +417,38 @@ mod tests {
     #[test]
     fn diff_repins_when_runtime_id_changes() {
         let specs = plan(&topology("s1", &[("s1", 42, 0)]));
-        let existing = vec![Existing { key: SurfaceKey::new("s1"), space_id: Some(7), can_join_all: false }];
+        let existing = vec![Existing {
+            key: SurfaceKey::new("s1"),
+            space_id: Some(7),
+            can_join_all: false,
+        }];
         let actions = diff(&existing, &specs);
-        assert_eq!(actions, vec![Action::Repin(SurfaceKey::new("s1"), Some(42))]);
+        assert_eq!(
+            actions,
+            vec![Action::Repin(SurfaceKey::new("s1"), Some(42))]
+        );
     }
 
     #[test]
     fn diff_recreates_when_collection_behavior_changes() {
-        let specs = plan(&Topology { current: String::new(), spaces: Vec::new(), fallback: true });
-        let existing = vec![Existing { key: SurfaceKey::new(ALL_SPACES), space_id: None, can_join_all: false }];
+        let specs = plan(&Topology {
+            current: String::new(),
+            spaces: Vec::new(),
+            fallback: true,
+        });
+        let existing = vec![Existing {
+            key: SurfaceKey::new(ALL_SPACES),
+            space_id: None,
+            can_join_all: false,
+        }];
         let actions = diff(&existing, &specs);
-        assert_eq!(actions, vec![Action::Remove(SurfaceKey::new(ALL_SPACES)), Action::Create(specs[0].clone())]);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Remove(SurfaceKey::new(ALL_SPACES)),
+                Action::Create(specs[0].clone())
+            ]
+        );
     }
 
     #[test]
@@ -372,7 +462,11 @@ mod tests {
     #[test]
     fn parse_from_core_foundation_structures() {
         let space = |uuid: &str, id: i64, kind: i64| {
-            let keys = [CFString::from_str("uuid"), CFString::from_str("id64"), CFString::from_str("type")];
+            let keys = [
+                CFString::from_str("uuid"),
+                CFString::from_str("id64"),
+                CFString::from_str("type"),
+            ];
             let values: [CFRetained<CFType>; 3] = [
                 unsafe { CFRetained::cast_unchecked(CFString::from_str(uuid)) },
                 unsafe { CFRetained::cast_unchecked(CFNumber::new_i64(id)) },
@@ -383,7 +477,10 @@ mod tests {
             return CFDictionary::<CFString, CFType>::from_slices(&key_refs, &refs);
         };
 
-        let spaces = CFArray::<CFType>::from_objects(&[cf_ref(&space("s1", 10, 0)), cf_ref(&space("s2", 11, 2))]);
+        let spaces = CFArray::<CFType>::from_objects(&[
+            cf_ref(&space("s1", 10, 0)),
+            cf_ref(&space("s2", 11, 2)),
+        ]);
 
         let display_keys = [
             CFString::from_str("Display Identifier"),
@@ -392,7 +489,8 @@ mod tests {
         ];
         let current = {
             let keys = [CFString::from_str("uuid")];
-            let uuid: CFRetained<CFType> = unsafe { CFRetained::cast_unchecked(CFString::from_str("s2")) };
+            let uuid: CFRetained<CFType> =
+                unsafe { CFRetained::cast_unchecked(CFString::from_str("s2")) };
             let values: [CFRetained<CFType>; 1] = [uuid];
             let refs: Vec<&CFType> = values.iter().map(|v| cf_ref(&**v)).collect();
             let key_refs: Vec<&CFString> = keys.iter().map(|k| &**k).collect();
@@ -405,7 +503,8 @@ mod tests {
         ];
         let display_refs: Vec<&CFType> = display_values.iter().map(|v| cf_ref(&**v)).collect();
         let display_key_refs: Vec<&CFString> = display_keys.iter().map(|k| &**k).collect();
-        let display = CFDictionary::<CFString, CFType>::from_slices(&display_key_refs, &display_refs);
+        let display =
+            CFDictionary::<CFString, CFType>::from_slices(&display_key_refs, &display_refs);
 
         let display_retained: CFRetained<CFType> = unsafe { CFRetained::cast_unchecked(display) };
         let display_arr = CFArray::<CFType>::from_objects(&[cf_ref(&display_retained)]);

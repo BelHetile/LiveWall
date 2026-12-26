@@ -17,7 +17,11 @@ impl ImageNode {
         let image = crate::media::orient::upright_image(std::path::Path::new(path))?;
         let width = u32::try_from(CGImage::width(Some(&image))).map_or(0.0, f64::from);
         let height = u32::try_from(CGImage::height(Some(&image))).map_or(0.0, f64::from);
-        return Some(Self { size: Size::new(width, height), layers: LayerSet::default(), image });
+        return Some(Self {
+            size: Size::new(width, height),
+            layers: LayerSet::default(),
+            image,
+        });
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {

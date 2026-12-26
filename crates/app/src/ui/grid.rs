@@ -4,28 +4,34 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::NSIndexPathNSCollectionViewAdditions;
 use objc2_app_kit::{
     NSBeep, NSBezierPath, NSCompositingOperation, NSControlSize, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSEventModifierFlags, NSFontTextStyleHeadline, NSImage, NSProgressIndicator,
-    NSProgressIndicatorStyle,
+    NSDraggingImageComponentIconKey, NSEventModifierFlags, NSFontTextStyleHeadline, NSImage,
+    NSProgressIndicator, NSProgressIndicatorStyle,
 };
 use objc2_app_kit::{
-    NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate, NSCollectionViewFlowLayout,
-    NSCollectionViewItem, NSColor, NSFont, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode, NSResponder,
-    NSScrollView, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
+    NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
+    NSCollectionViewFlowLayout, NSCollectionViewItem, NSColor, NSFont, NSImageView,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSResponder, NSScrollView, NSStackView,
+    NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
 use objc2_app_kit::{
-    NSControlTextEditingDelegate, NSTableCellView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
+    NSControlTextEditingDelegate, NSTableCellView, NSTableColumn, NSTableView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewStyle,
 };
-use objc2_app_kit::{NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSMenu, NSPasteboardWriting};
+use objc2_app_kit::{
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSMenu, NSPasteboardWriting,
+};
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{
-    NSArray, NSCopying, NSDictionary, NSEdgeInsets, NSIndexPath, NSIndexSet, NSNotification, NSObject,
-    NSObjectProtocol, NSSet,
+    NSArray, NSCopying, NSDictionary, NSEdgeInsets, NSIndexPath, NSIndexSet, NSNotification,
+    NSObject, NSObjectProtocol, NSSet,
 };
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
@@ -157,7 +163,11 @@ fn with_thumbnail(
     base: Retained<NSArray<NSDraggingImageComponent>>,
     radius: CGFloat,
 ) -> Retained<NSArray<NSDraggingImageComponent>> {
-    let Some(thumb) = view.subviews().iter().find_map(|sub| sub.downcast::<Thumb>().ok()) else {
+    let Some(thumb) = view
+        .subviews()
+        .iter()
+        .find_map(|sub| sub.downcast::<Thumb>().ok())
+    else {
         return base;
     };
     let image = thumb
@@ -170,7 +180,9 @@ fn with_thumbnail(
         return base;
     };
     let frame = thumb.frame();
-    let component = NSDraggingImageComponent::draggingImageComponentWithKey(unsafe { NSDraggingImageComponentIconKey });
+    let component = NSDraggingImageComponent::draggingImageComponentWithKey(unsafe {
+        NSDraggingImageComponentIconKey
+    });
     unsafe { component.setContents(Some(&filled(image, frame.size, radius))) };
     component.setFrame(frame);
     let mut all: Vec<Retained<NSDraggingImageComponent>> = vec![component];
@@ -183,10 +195,20 @@ fn filled(image: Retained<NSImage>, size: CGSize, radius: CGFloat) -> Retained<N
         let source = image.size();
         let scale = (bounds.size.width / source.width).max(bounds.size.height / source.height);
         let crop = CGSize::new(bounds.size.width / scale, bounds.size.height / scale);
-        let from =
-            CGRect::new(CGPoint::new((source.width - crop.width) / 2.0, (source.height - crop.height) / 2.0), crop);
+        let from = CGRect::new(
+            CGPoint::new(
+                (source.width - crop.width) / 2.0,
+                (source.height - crop.height) / 2.0,
+            ),
+            crop,
+        );
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).addClip();
-        image.drawInRect_fromRect_operation_fraction(bounds, from, NSCompositingOperation::SourceOver, 1.0);
+        image.drawInRect_fromRect_operation_fraction(
+            bounds,
+            from,
+            NSCompositingOperation::SourceOver,
+            1.0,
+        );
         return Bool::YES;
     });
     return NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
@@ -223,7 +245,10 @@ fn label(mtm: MainThreadMarker, font: &NSFont, color: &NSColor) -> Retained<NSTe
     label.setTextColor(Some(color));
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
     label.setAllowsExpansionToolTips(true);
-    label.setContentCompressionResistancePriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    label.setContentCompressionResistancePriority_forOrientation(
+        1.0,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
     label.setTranslatesAutoresizingMaskIntoConstraints(false);
     return label;
 }
@@ -249,7 +274,11 @@ fn meta_font() -> Retained<NSFont> {
 
 fn mark_view(mtm: MainThreadMarker, mark: &Mark) -> Option<Retained<NSView>> {
     let image = folders::symbol(mark.icon)?;
-    let tint = if mark.active { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
+    let tint = if mark.active {
+        NSColor::controlAccentColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
     let glyph = NSImageView::imageViewWithImage(&image, mtm);
     glyph.setContentTintColor(Some(&tint));
     let Some(short) = &mark.short else {
@@ -259,7 +288,8 @@ fn mark_view(mtm: MainThreadMarker, mark: &Mark) -> Option<Retained<NSView>> {
     let text = NSTextField::labelWithString(&ns(short), mtm);
     text.setFont(Some(&meta_font()));
     text.setTextColor(Some(&tint));
-    let row = NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*glyph as &NSView, &text]), mtm);
+    let row =
+        NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*glyph as &NSView, &text]), mtm);
     row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
     row.setSpacing(2.0);
     row.setToolTip(Some(&ns(&mark.tip)));
@@ -287,28 +317,73 @@ impl Tile {
         marks.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
         marks.setSpacing(4.0);
         marks.setTranslatesAutoresizingMaskIntoConstraints(false);
-        marks.setContentHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Horizontal);
-        marks.setContentCompressionResistancePriority_forOrientation(1000.0, NSLayoutConstraintOrientation::Horizontal);
+        marks.setContentHuggingPriority_forOrientation(
+            750.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        marks.setContentCompressionResistancePriority_forOrientation(
+            1000.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         let bar = progress_bar(mtm);
         bar.setHidden(true);
         for view in [&*thumb as &NSView, &title, &meta, &marks, &bar] {
             root.addSubview(view);
         }
-        thumb.topAnchor().constraintEqualToAnchor(&root.topAnchor()).setActive(true);
-        thumb.leadingAnchor().constraintEqualToAnchor(&root.leadingAnchor()).setActive(true);
-        thumb.trailingAnchor().constraintEqualToAnchor(&root.trailingAnchor()).setActive(true);
-        thumb.heightAnchor().constraintEqualToAnchor_multiplier(&thumb.widthAnchor(), ASPECT).setActive(true);
-        title.topAnchor().constraintEqualToAnchor_constant(&thumb.bottomAnchor(), TEXT_GAP).setActive(true);
-        title.leadingAnchor().constraintEqualToAnchor(&root.leadingAnchor()).setActive(true);
-        title.trailingAnchor().constraintLessThanOrEqualToAnchor(&root.trailingAnchor()).setActive(true);
-        meta.topAnchor().constraintEqualToAnchor(&title.bottomAnchor()).setActive(true);
-        meta.leadingAnchor().constraintEqualToAnchor(&root.leadingAnchor()).setActive(true);
-        meta.trailingAnchor().constraintLessThanOrEqualToAnchor_constant(&marks.leadingAnchor(), -6.0).setActive(true);
-        marks.trailingAnchor().constraintEqualToAnchor(&root.trailingAnchor()).setActive(true);
-        marks.centerYAnchor().constraintEqualToAnchor(&meta.centerYAnchor()).setActive(true);
-        bar.leadingAnchor().constraintEqualToAnchor_constant(&thumb.leadingAnchor(), BAR_INSET).setActive(true);
-        bar.trailingAnchor().constraintEqualToAnchor_constant(&thumb.trailingAnchor(), -BAR_INSET).setActive(true);
-        bar.bottomAnchor().constraintEqualToAnchor_constant(&thumb.bottomAnchor(), -BAR_INSET).setActive(true);
+        thumb
+            .topAnchor()
+            .constraintEqualToAnchor(&root.topAnchor())
+            .setActive(true);
+        thumb
+            .leadingAnchor()
+            .constraintEqualToAnchor(&root.leadingAnchor())
+            .setActive(true);
+        thumb
+            .trailingAnchor()
+            .constraintEqualToAnchor(&root.trailingAnchor())
+            .setActive(true);
+        thumb
+            .heightAnchor()
+            .constraintEqualToAnchor_multiplier(&thumb.widthAnchor(), ASPECT)
+            .setActive(true);
+        title
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&thumb.bottomAnchor(), TEXT_GAP)
+            .setActive(true);
+        title
+            .leadingAnchor()
+            .constraintEqualToAnchor(&root.leadingAnchor())
+            .setActive(true);
+        title
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor(&root.trailingAnchor())
+            .setActive(true);
+        meta.topAnchor()
+            .constraintEqualToAnchor(&title.bottomAnchor())
+            .setActive(true);
+        meta.leadingAnchor()
+            .constraintEqualToAnchor(&root.leadingAnchor())
+            .setActive(true);
+        meta.trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&marks.leadingAnchor(), -6.0)
+            .setActive(true);
+        marks
+            .trailingAnchor()
+            .constraintEqualToAnchor(&root.trailingAnchor())
+            .setActive(true);
+        marks
+            .centerYAnchor()
+            .constraintEqualToAnchor(&meta.centerYAnchor())
+            .setActive(true);
+        bar.leadingAnchor()
+            .constraintEqualToAnchor_constant(&thumb.leadingAnchor(), BAR_INSET)
+            .setActive(true);
+        bar.trailingAnchor()
+            .constraintEqualToAnchor_constant(&thumb.trailingAnchor(), -BAR_INSET)
+            .setActive(true);
+        bar.bottomAnchor()
+            .constraintEqualToAnchor_constant(&thumb.bottomAnchor(), -BAR_INSET)
+            .setActive(true);
         self.setView(&root);
         self.setTextField(Some(&title));
     }
@@ -323,7 +398,10 @@ impl Tile {
         if let Some(title) = self.textField() {
             title.setStringValue(&ns(&cell.title));
         }
-        if let Some(meta) = self.part(2).and_then(|view| view.downcast::<NSTextField>().ok()) {
+        if let Some(meta) = self
+            .part(2)
+            .and_then(|view| view.downcast::<NSTextField>().ok())
+        {
             meta.setStringValue(&ns(&cell.meta));
         }
         if let Some(thumb) = self.part(0)
@@ -333,20 +411,39 @@ impl Tile {
         {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            unsafe { picture.setContents(cell.image.as_deref().map(|image| image as &objc2::runtime::AnyObject)) };
+            unsafe {
+                picture.setContents(
+                    cell.image
+                        .as_deref()
+                        .map(|image| image as &objc2::runtime::AnyObject),
+                );
+            };
             CATransaction::commit();
         }
-        if let Some(marks) = self.part(3).and_then(|view| view.downcast::<NSStackView>().ok()) {
-            let views: Vec<Retained<NSView>> = cell.markers.iter().filter_map(|mark| mark_view(mtm, mark)).collect();
+        if let Some(marks) = self
+            .part(3)
+            .and_then(|view| view.downcast::<NSStackView>().ok())
+        {
+            let views: Vec<Retained<NSView>> = cell
+                .markers
+                .iter()
+                .filter_map(|mark| mark_view(mtm, mark))
+                .collect();
             let refs: Vec<&NSView> = views.iter().map(AsRef::as_ref).collect();
-            marks.setViews_inGravity(&NSArray::from_slice(&refs), objc2_app_kit::NSStackViewGravity::Trailing);
+            marks.setViews_inGravity(
+                &NSArray::from_slice(&refs),
+                objc2_app_kit::NSStackViewGravity::Trailing,
+            );
         }
         self.show_progress(cell.progress);
         self.paint();
     }
 
     fn show_progress(&self, progress: Option<f64>) {
-        if let Some(bar) = self.part(BAR).and_then(|view| view.downcast::<NSProgressIndicator>().ok()) {
+        if let Some(bar) = self
+            .part(BAR)
+            .and_then(|view| view.downcast::<NSProgressIndicator>().ok())
+        {
             bar.setHidden(progress.is_none());
             bar.setDoubleValue(progress.unwrap_or(0.0));
         }
@@ -576,7 +673,9 @@ fn accepts(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
 }
 
 fn handle_key(mtm: MainThreadMarker, event: &NSEvent) -> bool {
-    let blocked = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+    let blocked = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Control
+        | NSEventModifierFlags::Option;
     if event.modifierFlags().intersects(blocked) {
         return false;
     }
@@ -600,7 +699,10 @@ fn handle_key(mtm: MainThreadMarker, event: &NSEvent) -> bool {
 fn place(scope: Option<Scope>) {
     let mut chosen = None;
     update(|ui, mtm| {
-        let Some(item) = ui.selected_index().and_then(|index| ui.library.items.get(index)) else {
+        let Some(item) = ui
+            .selected_index()
+            .and_then(|index| ui.library.items.get(index))
+        else {
             return;
         };
         let scope = scope.unwrap_or(ui.filter.scope);
@@ -630,7 +732,8 @@ fn context_menu(mtm: MainThreadMarker, index: Option<usize>) -> Option<Retained<
             && ui.selected != Some(id)
         {
             ui.selected = Some(id);
-            ui.inspector.show(&ui.library, ui.selected_index(), ui.filter.scope);
+            ui.inspector
+                .show(&ui.library, ui.selected_index(), ui.filter.scope);
         }
     });
     return context::menu(mtm);
@@ -640,8 +743,9 @@ impl Collection {
     fn resize(&self, width: CGFloat) {
         let (text, minimum) = self.ivars().get();
         let tile = tile_size(width, minimum, text);
-        if let Some(layout) =
-            self.collectionViewLayout().and_then(|layout| layout.downcast::<NSCollectionViewFlowLayout>().ok())
+        if let Some(layout) = self
+            .collectionViewLayout()
+            .and_then(|layout| layout.downcast::<NSCollectionViewFlowLayout>().ok())
             && layout.itemSize() != tile
         {
             layout.setItemSize(tile);
@@ -658,7 +762,9 @@ fn tile_size(available: CGFloat, minimum: CGFloat, text: CGFloat) -> CGSize {
 
 impl GridSource {
     fn id(&self, index: isize) -> Option<ItemId> {
-        return usize::try_from(index).ok().and_then(|index| self.ivars().ids.borrow().get(index).copied());
+        return usize::try_from(index)
+            .ok()
+            .and_then(|index| self.ivars().ids.borrow().get(index).copied());
     }
 
     fn writer(&self, index: isize) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
@@ -667,7 +773,9 @@ impl GridSource {
 
     fn selection_changed(&self) {
         let paths = self.ivars().view.selectionIndexPaths();
-        let index = paths.anyObject().and_then(|path| usize::try_from(path.item()).ok());
+        let index = paths
+            .anyObject()
+            .and_then(|path| usize::try_from(path.item()).ok());
         self.select(index);
     }
 
@@ -676,7 +784,8 @@ impl GridSource {
         update(move |ui, _| {
             if ui.selected != id {
                 ui.selected = id;
-                ui.inspector.show(&ui.library, ui.selected_index(), ui.filter.scope);
+                ui.inspector
+                    .show(&ui.library, ui.selected_index(), ui.filter.scope);
             }
         });
     }
@@ -709,7 +818,12 @@ impl Grid {
         let layout = NSCollectionViewFlowLayout::new(mtm);
         layout.setMinimumInteritemSpacing(GAP);
         layout.setMinimumLineSpacing(LINE_GAP);
-        layout.setSectionInset(NSEdgeInsets { top: INSET, left: INSET, bottom: INSET, right: INSET });
+        layout.setSectionInset(NSEdgeInsets {
+            top: INSET,
+            left: INSET,
+            bottom: INSET,
+            right: INSET,
+        });
         let probe = |font: &NSFont| {
             let label = NSTextField::labelWithString(&ns("Ag"), mtm);
             label.setFont(Some(font));
@@ -759,19 +873,32 @@ impl Grid {
         for pane in [&scroll, &list] {
             pane.setTranslatesAutoresizingMaskIntoConstraints(false);
             root.addSubview(pane);
-            pane.leadingAnchor().constraintEqualToAnchor(&root.leadingAnchor()).setActive(true);
-            pane.trailingAnchor().constraintEqualToAnchor(&root.trailingAnchor()).setActive(true);
-            pane.topAnchor().constraintEqualToAnchor(&root.topAnchor()).setActive(true);
-            pane.bottomAnchor().constraintEqualToAnchor(&root.bottomAnchor()).setActive(true);
+            pane.leadingAnchor()
+                .constraintEqualToAnchor(&root.leadingAnchor())
+                .setActive(true);
+            pane.trailingAnchor()
+                .constraintEqualToAnchor(&root.trailingAnchor())
+                .setActive(true);
+            pane.topAnchor()
+                .constraintEqualToAnchor(&root.topAnchor())
+                .setActive(true);
+            pane.bottomAnchor()
+                .constraintEqualToAnchor(&root.bottomAnchor())
+                .setActive(true);
         }
-        let headline =
-            unsafe { NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new()) };
+        let headline = unsafe {
+            NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new())
+        };
         let secondary = NSColor::secondaryLabelColor();
         let heading = NSTextField::labelWithString(&ns(&tr("No Wallpapers")), mtm);
         heading.setFont(Some(&headline));
         heading.setTextColor(Some(&secondary));
-        let hint =
-            NSTextField::labelWithString(&ns(&tr("Add wallpapers, or try a different search, filter or folder.")), mtm);
+        let hint = NSTextField::labelWithString(
+            &ns(&tr(
+                "Add wallpapers, or try a different search, filter or folder.",
+            )),
+            mtm,
+        );
         hint.setTextColor(Some(&secondary));
         let empty = NSStackView::new(mtm);
         empty.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
@@ -781,8 +908,14 @@ impl Grid {
         empty.setHidden(true);
         empty.setTranslatesAutoresizingMaskIntoConstraints(false);
         root.addSubview(&empty);
-        empty.centerXAnchor().constraintEqualToAnchor(&root.centerXAnchor()).setActive(true);
-        empty.centerYAnchor().constraintEqualToAnchor(&root.centerYAnchor()).setActive(true);
+        empty
+            .centerXAnchor()
+            .constraintEqualToAnchor(&root.centerXAnchor())
+            .setActive(true);
+        empty
+            .centerYAnchor()
+            .constraintEqualToAnchor(&root.centerYAnchor())
+            .setActive(true);
         let object: &AnyObject = &source;
         unsafe {
             table.setTarget(Some(object));
@@ -811,8 +944,12 @@ impl Grid {
         let ivars = self.source.ivars();
         ivars.syncing.set(true);
         let path = NSIndexPath::indexPathForItem_inSection(position, 0);
-        ivars.view.setSelectionIndexPaths(&NSSet::from_retained_slice(&[path]));
-        ivars.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
+        ivars
+            .view
+            .setSelectionIndexPaths(&NSSet::from_retained_slice(&[path]));
+        ivars
+            .table
+            .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
         ivars.syncing.set(false);
         return Some(id);
     }
@@ -821,12 +958,16 @@ impl Grid {
         let ivars = self.source.ivars();
         let position = id.and_then(|id| ivars.ids.borrow().iter().position(|other| *other == id));
         ivars.syncing.set(true);
-        if let Some((row, item)) =
-            position.and_then(|position| isize::try_from(position).ok().map(|item| (position, item)))
+        if let Some((row, item)) = position
+            .and_then(|position| isize::try_from(position).ok().map(|item| (position, item)))
         {
             let path = NSIndexPath::indexPathForItem_inSection(item, 0);
-            ivars.view.setSelectionIndexPaths(&NSSet::from_slice(&[&*path]));
-            ivars.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
+            ivars
+                .view
+                .setSelectionIndexPaths(&NSSet::from_slice(&[&*path]));
+            ivars
+                .table
+                .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
             if reveal {
                 if let Some(attributes) = ivars
                     .view
@@ -839,7 +980,9 @@ impl Grid {
             }
         } else {
             ivars.view.setSelectionIndexPaths(&NSSet::new());
-            ivars.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::new(), false);
+            ivars
+                .table
+                .selectRowIndexes_byExtendingSelection(&NSIndexSet::new(), false);
         }
         ivars.syncing.set(false);
     }
@@ -864,7 +1007,11 @@ impl Grid {
             let bar = isize::try_from(row)
                 .ok()
                 .and_then(|row| ivars.table.viewAtColumn_row_makeIfNecessary(0, row, false))
-                .and_then(|view| view.subviews().iter().find_map(|sub| sub.downcast::<NSProgressIndicator>().ok()));
+                .and_then(|view| {
+                    view.subviews()
+                        .iter()
+                        .find_map(|sub| sub.downcast::<NSProgressIndicator>().ok())
+                });
             if let (Some(bar), Some(progress)) = (bar, progress) {
                 bar.setDoubleValue(progress);
             }
@@ -882,7 +1029,11 @@ impl Grid {
     pub fn set_layout(&self, layout: Layout) {
         self.scroll.setHidden(layout == Layout::List);
         self.list.setHidden(layout != Layout::List);
-        let minimum = if layout == Layout::Small { SMALL } else { LARGE };
+        let minimum = if layout == Layout::Small {
+            SMALL
+        } else {
+            LARGE
+        };
         let (text, _) = self.collection.ivars().get();
         self.collection.ivars().set((text, minimum));
         self.collection.resize(self.collection.frame().size.width);
@@ -898,7 +1049,11 @@ impl Grid {
                     title: item.title.clone(),
                     meta: meta(item),
                     kind: tr(inspector::kind_name(item.kind)),
-                    length: if item.duration > 0.0 { duration(item.duration) } else { DASH.to_string() },
+                    length: if item.duration > 0.0 {
+                        duration(item.duration)
+                    } else {
+                        DASH.to_string()
+                    },
                     resolution: if item.width > 0 {
                         format!("{} × {}", item.width, item.height)
                     } else {
@@ -921,11 +1076,19 @@ impl Grid {
             })
             .collect();
         self.empty.setHidden(!visible.is_empty());
-        let ids: Vec<ItemId> = visible.iter().map(|index| library.items[*index].id).collect();
+        let ids: Vec<ItemId> = visible
+            .iter()
+            .map(|index| library.items[*index].id)
+            .collect();
         let position = selected.and_then(|id| ids.iter().position(|other| *other == id));
         let ivars = self.source.ivars();
-        let in_place =
-            *ivars.ids.borrow() == ids && ivars.cells.borrow().iter().zip(&cells).all(|(old, new)| old.same_shape(new));
+        let in_place = *ivars.ids.borrow() == ids
+            && ivars
+                .cells
+                .borrow()
+                .iter()
+                .zip(&cells)
+                .all(|(old, new)| old.same_shape(new));
         *ivars.cells.borrow_mut() = cells;
         *ivars.ids.borrow_mut() = ids;
         if in_place {
@@ -937,9 +1100,14 @@ impl Grid {
         ivars.table.reloadData();
         if let Some(position) = position.and_then(|position| isize::try_from(position).ok()) {
             let path = NSIndexPath::indexPathForItem_inSection(position, 0);
-            ivars.view.setSelectionIndexPaths(&NSSet::from_retained_slice(&[path]));
+            ivars
+                .view
+                .setSelectionIndexPaths(&NSSet::from_retained_slice(&[path]));
             if let Ok(row) = usize::try_from(position) {
-                ivars.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
+                ivars.table.selectRowIndexes_byExtendingSelection(
+                    &NSIndexSet::indexSetWithIndex(row),
+                    false,
+                );
             }
         }
         ivars.syncing.set(false);
@@ -952,7 +1120,9 @@ fn list_table(mtm: MainThreadMarker) -> Retained<NSTableView> {
     table.setStyle(NSTableViewStyle::Inset);
     table.setRowHeight(ROW_HEIGHT);
     table.setUsesAlternatingRowBackgroundColors(true);
-    table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle);
+    table.setColumnAutoresizingStyle(
+        NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle,
+    );
     let name = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(NAME));
     name.setTitle(&ns(&tr("Name")));
     name.setMinWidth(160.0);
@@ -993,9 +1163,18 @@ fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<N
             _ => &cell.added,
         };
         let field = text(value, &secondary);
-        field.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
-        field.trailingAnchor().constraintLessThanOrEqualToAnchor(&view.trailingAnchor()).setActive(true);
-        field.centerYAnchor().constraintEqualToAnchor(&view.centerYAnchor()).setActive(true);
+        field
+            .leadingAnchor()
+            .constraintEqualToAnchor(&view.leadingAnchor())
+            .setActive(true);
+        field
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor(&view.trailingAnchor())
+            .setActive(true);
+        field
+            .centerYAnchor()
+            .constraintEqualToAnchor(&view.centerYAnchor())
+            .setActive(true);
         unsafe { view.setTextField(Some(&field)) };
         return Retained::into_super(view);
     }
@@ -1007,7 +1186,13 @@ fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<N
         host.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
         let picture = CALayer::new();
         picture.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-        unsafe { picture.setContents(cell.image.as_deref().map(|image| image as &objc2::runtime::AnyObject)) };
+        unsafe {
+            picture.setContents(
+                cell.image
+                    .as_deref()
+                    .map(|image| image as &objc2::runtime::AnyObject),
+            );
+        };
         host.addSublayer(&picture);
     }
     thumb.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1025,24 +1210,58 @@ fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<N
         let bar = progress_bar(mtm);
         bar.setDoubleValue(value);
         view.addSubview(&bar);
-        bar.trailingAnchor().constraintEqualToAnchor_constant(&marks.leadingAnchor(), -6.0).setActive(true);
-        bar.centerYAnchor().constraintEqualToAnchor(&view.centerYAnchor()).setActive(true);
-        bar.widthAnchor().constraintEqualToConstant(BAR_WIDTH).setActive(true);
+        bar.trailingAnchor()
+            .constraintEqualToAnchor_constant(&marks.leadingAnchor(), -6.0)
+            .setActive(true);
+        bar.centerYAnchor()
+            .constraintEqualToAnchor(&view.centerYAnchor())
+            .setActive(true);
+        bar.widthAnchor()
+            .constraintEqualToConstant(BAR_WIDTH)
+            .setActive(true);
         return bar;
     });
-    thumb.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
-    thumb.centerYAnchor().constraintEqualToAnchor(&view.centerYAnchor()).setActive(true);
-    thumb.widthAnchor().constraintEqualToConstant(ROW_THUMB.width).setActive(true);
-    thumb.heightAnchor().constraintEqualToConstant(ROW_THUMB.height).setActive(true);
-    title.leadingAnchor().constraintEqualToAnchor_constant(&thumb.trailingAnchor(), 8.0).setActive(true);
-    title.centerYAnchor().constraintEqualToAnchor(&view.centerYAnchor()).setActive(true);
+    thumb
+        .leadingAnchor()
+        .constraintEqualToAnchor(&view.leadingAnchor())
+        .setActive(true);
+    thumb
+        .centerYAnchor()
+        .constraintEqualToAnchor(&view.centerYAnchor())
+        .setActive(true);
+    thumb
+        .widthAnchor()
+        .constraintEqualToConstant(ROW_THUMB.width)
+        .setActive(true);
+    thumb
+        .heightAnchor()
+        .constraintEqualToConstant(ROW_THUMB.height)
+        .setActive(true);
+    title
+        .leadingAnchor()
+        .constraintEqualToAnchor_constant(&thumb.trailingAnchor(), 8.0)
+        .setActive(true);
+    title
+        .centerYAnchor()
+        .constraintEqualToAnchor(&view.centerYAnchor())
+        .setActive(true);
     match &bar {
-        Some(bar) => title.trailingAnchor().constraintLessThanOrEqualToAnchor_constant(&bar.leadingAnchor(), -6.0),
-        None => title.trailingAnchor().constraintLessThanOrEqualToAnchor_constant(&marks.leadingAnchor(), -6.0),
+        Some(bar) => title
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&bar.leadingAnchor(), -6.0),
+        None => title
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&marks.leadingAnchor(), -6.0),
     }
     .setActive(true);
-    marks.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
-    marks.centerYAnchor().constraintEqualToAnchor(&view.centerYAnchor()).setActive(true);
+    marks
+        .trailingAnchor()
+        .constraintEqualToAnchor(&view.trailingAnchor())
+        .setActive(true);
+    marks
+        .centerYAnchor()
+        .constraintEqualToAnchor(&view.centerYAnchor())
+        .setActive(true);
     unsafe { view.setTextField(Some(&title)) };
     return Retained::into_super(view);
 }

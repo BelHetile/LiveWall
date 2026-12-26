@@ -2,8 +2,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+    NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 use serde::Serialize;
@@ -108,7 +108,8 @@ pub struct Menu {
 
 impl Menu {
     pub fn install(mtm: MainThreadMarker, state: &MenuState) -> Self {
-        let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         set_status_icon(&status_item, mtm);
 
         let target = MenuTarget::new(mtm);
@@ -167,11 +168,22 @@ impl Menu {
     pub fn update(&self, state: &MenuState) {
         let title = state.title.clone().unwrap_or_else(|| tr("No wallpaper"));
         self.title.setTitle(&NSString::from_str(&title));
-        self.title.setSubtitle(state.status.as_deref().map(NSString::from_str).as_deref());
-        self.library.setTitle(&NSString::from_str(&tr("Open Library")));
-        self.pause.setTitle(&NSString::from_str(&if state.paused { tr("Resume") } else { tr("Pause") }));
-        self.settings.setTitle(&NSString::from_str(&tr("Settings…")));
-        let privacy = if state.unlocked { tr("Lock Private Folders") } else { tr("Unlock Private Folders…") };
+        self.title
+            .setSubtitle(state.status.as_deref().map(NSString::from_str).as_deref());
+        self.library
+            .setTitle(&NSString::from_str(&tr("Open Library")));
+        self.pause.setTitle(&NSString::from_str(&if state.paused {
+            tr("Resume")
+        } else {
+            tr("Pause")
+        }));
+        self.settings
+            .setTitle(&NSString::from_str(&tr("Settings…")));
+        let privacy = if state.unlocked {
+            tr("Lock Private Folders")
+        } else {
+            tr("Unlock Private Folders…")
+        };
         self.privacy.setTitle(&NSString::from_str(&privacy));
         self.privacy.setHidden(!state.has_private);
         self.next.setTitle(&NSString::from_str(&tr("Next")));
@@ -180,10 +192,20 @@ impl Menu {
         self.next.setEnabled(state.rotatable);
         self.previous.setEnabled(state.rotatable);
         self.random.setEnabled(state.rotatable);
-        self.mute.setTitle(&NSString::from_str(&if state.muted { tr("Unmute") } else { tr("Mute") }));
-        self.login.setTitle(&NSString::from_str(&tr("Launch at Login")));
-        self.login.setState(if state.launch_at_login { NSControlStateValueOn } else { NSControlStateValueOff });
-        self.quit.setTitle(&NSString::from_str(&tr("Quit LiveWall")));
+        self.mute.setTitle(&NSString::from_str(&if state.muted {
+            tr("Unmute")
+        } else {
+            tr("Mute")
+        }));
+        self.login
+            .setTitle(&NSString::from_str(&tr("Launch at Login")));
+        self.login.setState(if state.launch_at_login {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        self.quit
+            .setTitle(&NSString::from_str(&tr("Quit LiveWall")));
     }
 
     pub fn report(&self) -> MenuReport {
@@ -259,7 +281,8 @@ fn make_quit_item(mtm: MainThreadMarker, target: &MenuTarget) -> Retained<NSMenu
 }
 
 fn set_status_icon(status_item: &NSStatusItem, mtm: MainThreadMarker) {
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(STATUS_ICON)) else {
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(STATUS_ICON))
+    else {
         return;
     };
     image.setSize(NSSize::new(STATUS_ICON_POINTS, STATUS_ICON_POINTS));

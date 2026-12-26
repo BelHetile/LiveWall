@@ -3,15 +3,16 @@ use std::path::Path;
 
 use objc2::AnyThread;
 use objc2_av_foundation::{
-    AVAsset, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack, AVMediaTypeAudio,
-    AVMediaTypeVideo, AVURLAsset,
+    AVAsset, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack,
+    AVMediaTypeAudio, AVMediaTypeVideo, AVURLAsset,
 };
 use objc2_core_foundation::{CFDictionary, CFString, CFType};
 use objc2_core_media::{
-    CMFormatDescription, kCMFormatDescriptionExtension_BitsPerComponent, kCMFormatDescriptionExtension_ColorPrimaries,
-    kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG,
-    kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ, kCMVideoCodecType_AV1, kCMVideoCodecType_H264,
-    kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9,
+    CMFormatDescription, kCMFormatDescriptionExtension_BitsPerComponent,
+    kCMFormatDescriptionExtension_ColorPrimaries, kCMFormatDescriptionExtension_TransferFunction,
+    kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG,
+    kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ, kCMVideoCodecType_AV1,
+    kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_VP9,
 };
 use objc2_image_io::CGImageSource;
 use objc2_video_toolbox::VTIsHardwareDecodeSupported;
@@ -91,7 +92,10 @@ pub fn supported_container(container: Option<&str>) -> bool {
 }
 
 fn container_of(path: &Path) -> Option<String> {
-    return path.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase);
+    return path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
 }
 
 pub fn inspect(path: &Path, kind: ItemKind) -> Probe {
@@ -104,13 +108,20 @@ pub fn inspect(path: &Path, kind: ItemKind) -> Probe {
 pub fn verdict(probe: &Probe, policy: Policy) -> Verdict {
     if !probe.decodable {
         if probe.kind == ItemKind::Video && supported_container(probe.container.as_deref()) {
-            return Verdict::NeedsOptimize { reasons: vec![Reason::ContainerUnsupported] };
+            return Verdict::NeedsOptimize {
+                reasons: vec![Reason::ContainerUnsupported],
+            };
         }
-        let reason = probe.decode_error.clone().unwrap_or_else(|| "cannot decode media".to_string());
+        let reason = probe
+            .decode_error
+            .clone()
+            .unwrap_or_else(|| "cannot decode media".to_string());
         return Verdict::Unsupported { reason };
     }
     if probe.kind == ItemKind::Gif {
-        return Verdict::NeedsOptimize { reasons: vec![Reason::GifToVideo] };
+        return Verdict::NeedsOptimize {
+            reasons: vec![Reason::GifToVideo],
+        };
     }
     if probe.kind != ItemKind::Video {
         return Verdict::Playable;
@@ -128,7 +139,9 @@ pub fn verdict(probe: &Probe, policy: Policy) -> Verdict {
     if probe.fps > f64::from(policy.fps_limit) {
         reasons.push(Reason::FpsAboveLimit);
     }
-    if policy.max_pixels > 0 && (probe.width > policy.max_pixels || probe.height > policy.max_pixels) {
+    if policy.max_pixels > 0
+        && (probe.width > policy.max_pixels || probe.height > policy.max_pixels)
+    {
         reasons.push(Reason::ResolutionAboveDisplay);
     }
     if reasons.is_empty() {
@@ -157,7 +170,8 @@ fn codec_type(codec: &str) -> Option<u32> {
 
 #[cfg(not(test))]
 pub fn hardware_decodes(codec: &str) -> bool {
-    return codec_type(codec).is_some_and(|codec_type| unsafe { VTIsHardwareDecodeSupported(codec_type) });
+    return codec_type(codec)
+        .is_some_and(|codec_type| unsafe { VTIsHardwareDecodeSupported(codec_type) });
 }
 
 #[cfg(test)]
@@ -198,15 +212,22 @@ fn video_probe(path: &Path) -> Probe {
         fps: facts.as_ref().map_or(0.0, |facts| facts.fps),
         codec: facts.as_ref().and_then(|facts| facts.codec.clone()),
         bit_depth: facts.as_ref().and_then(|facts| facts.bit_depth),
-        color_primaries: facts.as_ref().and_then(|facts| facts.color_primaries.clone()),
+        color_primaries: facts
+            .as_ref()
+            .and_then(|facts| facts.color_primaries.clone()),
         transfer: facts.as_ref().and_then(|facts| facts.transfer.clone()),
-        hdr: facts.as_ref().is_some_and(|facts| is_hdr(facts.transfer.as_deref())),
+        hdr: facts
+            .as_ref()
+            .is_some_and(|facts| is_hdr(facts.transfer.as_deref())),
         audio: audio_codec.is_some(),
         audio_codec,
         duration: facts.as_ref().map_or(0.0, |facts| facts.duration),
         frames: None,
         decodable,
-        decode_error: facts.as_ref().and_then(|facts| facts.decode_error.clone()).or(decode_error),
+        decode_error: facts
+            .as_ref()
+            .and_then(|facts| facts.decode_error.clone())
+            .or(decode_error),
         av1_hw: av1_hardware(),
         bit_rate: facts.as_ref().and_then(|facts| facts.bit_rate),
     };
@@ -229,7 +250,8 @@ fn read_video_facts(asset: &AVAsset, track: &AVAssetTrack) -> Result<VideoFacts,
     let height = size.height.abs() * transform.d.abs() + size.width.abs() * transform.b.abs();
     let fps = f64::from(unsafe { track.nominalFrameRate() });
     let duration = unsafe { track.timeRange().duration.seconds() };
-    let description = format_description(track).ok_or_else(|| "no format description".to_string())?;
+    let description =
+        format_description(track).ok_or_else(|| "no format description".to_string())?;
     let codec = fourcc(unsafe { description.media_sub_type() });
     let (bit_depth, color_primaries, transfer) = color_info(&description);
     let (decodable, decode_error) = decode_check(asset, track);
@@ -242,7 +264,11 @@ fn read_video_facts(asset: &AVAsset, track: &AVAssetTrack) -> Result<VideoFacts,
         bit_depth,
         color_primaries,
         transfer,
-        duration: if duration.is_finite() { duration.max(0.0) } else { 0.0 },
+        duration: if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            0.0
+        },
         decodable,
         decode_error,
         bit_rate: (bit_rate.is_finite() && bit_rate > 0.0).then(|| f64::from(bit_rate)),
@@ -253,16 +279,25 @@ fn load_audio(asset: &AVURLAsset) -> Option<String> {
     let media_type = (unsafe { AVMediaTypeAudio })?;
     let track = load_track(asset, media_type).ok().flatten()?;
     let description = format_description(&track)?;
-    return Some(fourcc(unsafe { description.media_sub_type() }).trim().to_ascii_lowercase());
+    return Some(
+        fourcc(unsafe { description.media_sub_type() })
+            .trim()
+            .to_ascii_lowercase(),
+    );
 }
 
 fn decode_check(asset: &AVAsset, track: &AVAssetTrack) -> (bool, Option<String>) {
-    let reader = match unsafe { AVAssetReader::initWithAsset_error(AVAssetReader::alloc(), asset) } {
+    let reader = match unsafe { AVAssetReader::initWithAsset_error(AVAssetReader::alloc(), asset) }
+    {
         Ok(reader) => reader,
         Err(error) => return (false, Some(error.localizedDescription().to_string())),
     };
     let output = unsafe {
-        AVAssetReaderTrackOutput::initWithTrack_outputSettings(AVAssetReaderTrackOutput::alloc(), track, None)
+        AVAssetReaderTrackOutput::initWithTrack_outputSettings(
+            AVAssetReaderTrackOutput::alloc(),
+            track,
+            None,
+        )
     };
     if !unsafe { reader.canAddOutput(&output) } {
         return (false, Some("cannot add video output".to_string()));
@@ -332,11 +367,24 @@ fn color_info(description: &CMFormatDescription) -> (Option<u32>, Option<String>
     let Some(extensions) = (unsafe { description.extensions() }) else {
         return (None, None, None);
     };
-    let extensions: &CFDictionary<CFString, CFType> = unsafe { extensions.cast_unchecked::<CFString, CFType>() };
-    let bit_depth = cf_i64(extensions.get(unsafe { kCMFormatDescriptionExtension_BitsPerComponent }).as_deref())
-        .and_then(|value| u32::try_from(value).ok());
-    let color_primaries = cf_string(extensions.get(unsafe { kCMFormatDescriptionExtension_ColorPrimaries }).as_deref());
-    let transfer = cf_string(extensions.get(unsafe { kCMFormatDescriptionExtension_TransferFunction }).as_deref());
+    let extensions: &CFDictionary<CFString, CFType> =
+        unsafe { extensions.cast_unchecked::<CFString, CFType>() };
+    let bit_depth = cf_i64(
+        extensions
+            .get(unsafe { kCMFormatDescriptionExtension_BitsPerComponent })
+            .as_deref(),
+    )
+    .and_then(|value| u32::try_from(value).ok());
+    let color_primaries = cf_string(
+        extensions
+            .get(unsafe { kCMFormatDescriptionExtension_ColorPrimaries })
+            .as_deref(),
+    );
+    let transfer = cf_string(
+        extensions
+            .get(unsafe { kCMFormatDescriptionExtension_TransferFunction })
+            .as_deref(),
+    );
     return (bit_depth, color_primaries, transfer);
 }
 
@@ -344,7 +392,8 @@ fn is_hdr(transfer: Option<&str>) -> bool {
     let Some(transfer) = transfer else {
         return false;
     };
-    return transfer == unsafe { kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ }.to_string()
+    return transfer
+        == unsafe { kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ }.to_string()
         || transfer == unsafe { kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG }.to_string();
 }
 
@@ -352,7 +401,13 @@ fn fourcc(code: u32) -> String {
     return code
         .to_be_bytes()
         .iter()
-        .map(|byte| if byte.is_ascii_graphic() { char::from(*byte) } else { '?' })
+        .map(|byte| {
+            if byte.is_ascii_graphic() {
+                char::from(*byte)
+            } else {
+                '?'
+            }
+        })
         .collect();
 }
 
@@ -392,7 +447,10 @@ mod tests {
     }
 
     fn policy() -> Policy {
-        return Policy { fps_limit: 30, max_pixels: 2560 };
+        return Policy {
+            fps_limit: 30,
+            max_pixels: 2560,
+        };
     }
 
     #[test]
@@ -404,13 +462,23 @@ mod tests {
     #[test]
     fn av1_without_hardware_needs_optimize() {
         let probe = video("av01", 1920, 1080, 30.0, false);
-        assert_eq!(verdict(&probe, policy()), Verdict::NeedsOptimize { reasons: vec![Reason::Av1WithoutHardware] });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::Av1WithoutHardware]
+            }
+        );
     }
 
     #[test]
     fn vp9_is_never_hardware_friendly() {
         let probe = video("vp09", 1280, 720, 30.0, true);
-        assert_eq!(verdict(&probe, policy()), Verdict::NeedsOptimize { reasons: vec![Reason::NonHardwareCodec] });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::NonHardwareCodec]
+            }
+        );
     }
 
     #[test]
@@ -418,7 +486,9 @@ mod tests {
         let probe = video("hvc1", 3840, 2160, 60.0, true);
         assert_eq!(
             verdict(&probe, policy()),
-            Verdict::NeedsOptimize { reasons: vec![Reason::FpsAboveLimit, Reason::ResolutionAboveDisplay] }
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::FpsAboveLimit, Reason::ResolutionAboveDisplay]
+            }
         );
     }
 
@@ -434,7 +504,12 @@ mod tests {
         probe.decodable = false;
         probe.decode_error = Some("cannot decode".to_string());
         probe.container = Some("mp3".to_string());
-        assert_eq!(verdict(&probe, policy()), Verdict::Unsupported { reason: "cannot decode".to_string() });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::Unsupported {
+                reason: "cannot decode".to_string()
+            }
+        );
     }
 
     #[test]
@@ -443,7 +518,12 @@ mod tests {
         probe.decodable = false;
         probe.decode_error = Some("cannot open".to_string());
         probe.container = Some("webm".to_string());
-        assert_eq!(verdict(&probe, policy()), Verdict::NeedsOptimize { reasons: vec![Reason::ContainerUnsupported] });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::ContainerUnsupported]
+            }
+        );
     }
 
     #[test]
@@ -457,7 +537,12 @@ mod tests {
     #[test]
     fn prores_without_hardware_decode_needs_optimize() {
         let probe = video("ap4h", 1920, 1080, 30.0, false);
-        assert_eq!(verdict(&probe, policy()), Verdict::NeedsOptimize { reasons: vec![Reason::NonHardwareCodec] });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::NonHardwareCodec]
+            }
+        );
     }
 
     #[test]
@@ -469,7 +554,12 @@ mod tests {
         let mut probe = video("gif", 1920, 1080, 0.0, false);
         probe.kind = ItemKind::Gif;
         probe.decodable = true;
-        assert_eq!(verdict(&probe, policy()), Verdict::NeedsOptimize { reasons: vec![Reason::GifToVideo] });
+        assert_eq!(
+            verdict(&probe, policy()),
+            Verdict::NeedsOptimize {
+                reasons: vec![Reason::GifToVideo]
+            }
+        );
     }
 
     #[test]

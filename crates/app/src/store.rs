@@ -28,7 +28,10 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> (T, Option<Warning>) 
         Err(error) => {
             return (
                 T::default(),
-                Some(Warning { message: format!("cannot read {}: {error}", path.display()), backup: None }),
+                Some(Warning {
+                    message: format!("cannot read {}: {error}", path.display()),
+                    backup: None,
+                }),
             );
         }
     };
@@ -36,7 +39,10 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> (T, Option<Warning>) 
         Ok(value) => (value, None),
         Err(error) => {
             let backup = damaged_backup(path).ok();
-            let warning = Warning { message: format!("corrupt {}: {error}", path.display()), backup };
+            let warning = Warning {
+                message: format!("corrupt {}: {error}", path.display()),
+                backup,
+            };
             return (T::default(), Some(warning));
         }
     }
@@ -54,7 +60,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
     let stamp = jiff::Timestamp::now().as_second();
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("library");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("library");
     let backup = path.with_file_name(format!("{stem}-damaged-{stamp}.json"));
     fs::rename(path, &backup)?;
     return Ok(backup);
@@ -78,7 +87,11 @@ mod tests {
     fn settings_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
-        let settings = Settings { volume: 0.25, shuffle: true, ..Settings::default() };
+        let settings = Settings {
+            volume: 0.25,
+            shuffle: true,
+            ..Settings::default()
+        };
         save(&path, &settings).expect("save");
         let (loaded, warning) = load::<Settings>(&path);
         assert_eq!(loaded, settings);
@@ -106,8 +119,16 @@ mod tests {
         let backup = warning.backup.expect("backup path");
         assert!(backup.exists());
         assert!(!path.exists());
-        let name = backup.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let name = backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         assert!(name.starts_with("library-damaged-"), "{name}");
-        assert!(std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")), "{name}");
+        assert!(
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+            "{name}"
+        );
     }
 }

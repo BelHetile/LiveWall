@@ -14,7 +14,12 @@ impl Display {
     pub fn main(mtm: MainThreadMarker) -> Self {
         let screens = NSScreen::screens(mtm);
         if screens.count() == 0 {
-            return Self { uuid: String::new(), id: 0, frame: CGRect::ZERO, scale: 1.0 };
+            return Self {
+                uuid: String::new(),
+                id: 0,
+                frame: CGRect::ZERO,
+                scale: 1.0,
+            };
         }
         let screen = screens.objectAtIndex(0);
         return Self {
@@ -44,7 +49,11 @@ fn screen_number(screen: &NSScreen) -> Option<u32> {
     let description = screen.deviceDescription();
     return description
         .objectForKey(&NSString::from_str("NSScreenNumber"))
-        .and_then(|value| value.downcast_ref::<NSNumber>().map(NSNumber::unsignedIntValue));
+        .and_then(|value| {
+            value
+                .downcast_ref::<NSNumber>()
+                .map(NSNumber::unsignedIntValue)
+        });
 }
 
 fn uuid(screen: &NSScreen) -> String {

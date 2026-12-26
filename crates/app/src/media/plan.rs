@@ -118,7 +118,11 @@ pub fn route(container: Option<&str>, codec: Option<&str>, av1_hw: bool) -> Rout
     };
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
 pub fn even(value: f64) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return 2;
@@ -145,7 +149,8 @@ pub fn scale_dims(width: u32, height: u32, max_pixels: u32) -> Option<(u32, u32)
 }
 
 fn output_dims(width: u32, height: u32, max_pixels: u32) -> (u32, u32) {
-    return scale_dims(width, height, max_pixels).unwrap_or_else(|| (even(f64::from(width)), even(f64::from(height))));
+    return scale_dims(width, height, max_pixels)
+        .unwrap_or_else(|| (even(f64::from(width)), even(f64::from(height))));
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -154,12 +159,27 @@ fn floor_bitrate(width: u32, height: u32) -> f64 {
     return (MIN_BITRATE as f64) * (pixels / REFERENCE_PIXELS).min(1.0);
 }
 
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn bitrate(width: u32, height: u32, fps: f64, ten_bit: bool, source: Option<SourceRate>) -> u64 {
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn bitrate(
+    width: u32,
+    height: u32,
+    fps: f64,
+    ten_bit: bool,
+    source: Option<SourceRate>,
+) -> u64 {
     let bpp = if ten_bit { BPP_10BIT } else { BPP_8BIT };
-    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
     let pixels = f64::from(width) * f64::from(height);
-    let mut rate = (pixels * fps * bpp).max(floor_bitrate(width, height).max(MIN_BITRATE_FLOOR as f64));
+    let mut rate =
+        (pixels * fps * bpp).max(floor_bitrate(width, height).max(MIN_BITRATE_FLOOR as f64));
     if let Some(cap) = source.and_then(|source| source_cap(source, pixels, fps)) {
         rate = rate.min(cap);
     }
@@ -168,8 +188,16 @@ pub fn bitrate(width: u32, height: u32, fps: f64, ten_bit: bool, source: Option<
 
 fn source_cap(source: SourceRate, pixels: f64, fps: f64) -> Option<f64> {
     let source_pixels = f64::from(source.width) * f64::from(source.height);
-    let source_fps = if source.fps.is_finite() && source.fps > 0.0 { source.fps } else { fps };
-    if source_pixels <= 0.0 || !source.bit_rate.is_finite() || source.bit_rate <= 0.0 || pixels > source_pixels {
+    let source_fps = if source.fps.is_finite() && source.fps > 0.0 {
+        source.fps
+    } else {
+        fps
+    };
+    if source_pixels <= 0.0
+        || !source.bit_rate.is_finite()
+        || source.bit_rate <= 0.0
+        || pixels > source_pixels
+    {
         return None;
     }
     let ratio = (pixels * fps) / (source_pixels * source_fps);
@@ -183,11 +211,20 @@ fn source_rate(probed: Option<&Probe>) -> Option<SourceRate> {
         return None;
     }
     let bit_rate = probed.bit_rate?;
-    return Some(SourceRate { width: probed.width, height: probed.height, fps: probed.fps, bit_rate });
+    return Some(SourceRate {
+        width: probed.width,
+        height: probed.height,
+        fps: probed.fps,
+        bit_rate,
+    });
 }
 
 fn capped_fps(fps: f64, limit: u32) -> f64 {
-    let base = if fps.is_finite() && fps > 0.0 { fps } else { f64::from(limit.max(1)) };
+    let base = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        f64::from(limit.max(1))
+    };
     if limit > 0 {
         return base.min(f64::from(limit));
     }
@@ -205,10 +242,17 @@ pub fn video_plan(
     let width = probed.map_or(fallback.width, |probe| probe.width);
     let height = probed.map_or(fallback.height, |probe| probe.height);
     let source_fps = probed.map_or(fallback.fps, |probe| probe.fps);
-    let bit_depth = probed.and_then(|probe| probe.bit_depth).or(fallback.bit_depth).unwrap_or(8);
+    let bit_depth = probed
+        .and_then(|probe| probe.bit_depth)
+        .or(fallback.bit_depth)
+        .unwrap_or(8);
     let hdr = probed.map_or(fallback.hdr, |probe| probe.hdr);
-    let transfer = probed.and_then(|probe| probe.transfer.clone()).or_else(|| fallback.transfer.clone());
-    let audio = probed.map_or(fallback.audio, |probe| audio_plan(probe.audio_codec.as_deref(), true));
+    let transfer = probed
+        .and_then(|probe| probe.transfer.clone())
+        .or_else(|| fallback.transfer.clone());
+    let audio = probed.map_or(fallback.audio, |probe| {
+        audio_plan(probe.audio_codec.as_deref(), true)
+    });
     let (width, height) = output_dims(width, height, target.max_pixels);
     let fps = capped_fps(source_fps, target.fps_limit);
     let ten_bit = bit_depth > 8;
@@ -259,7 +303,14 @@ pub fn build_args(input: &Path, output: &Path, source: &Source, target: &Target)
     push(&mut args, "-i");
     push(&mut args, input.as_os_str().to_owned());
     push(&mut args, "-c:v");
-    push(&mut args, if target.hevc { "hevc_videotoolbox" } else { "h264_videotoolbox" });
+    push(
+        &mut args,
+        if target.hevc {
+            "hevc_videotoolbox"
+        } else {
+            "h264_videotoolbox"
+        },
+    );
     if target.hevc {
         push(&mut args, "-tag:v");
         push(&mut args, "hvc1");
@@ -288,7 +339,17 @@ pub fn build_args(input: &Path, output: &Path, source: &Source, target: &Target)
     let (width, height) = output_dims(source.width, source.height, target.max_pixels);
     let ten_bit = source.bit_depth.is_some_and(|depth| depth > 8);
     push(&mut args, "-b:v");
-    push(&mut args, bitrate(width, height, capped_fps(source.fps, target.fps_limit), ten_bit, None).to_string());
+    push(
+        &mut args,
+        bitrate(
+            width,
+            height,
+            capped_fps(source.fps, target.fps_limit),
+            ten_bit,
+            None,
+        )
+        .to_string(),
+    );
     let chain = filters(source, target);
     if !chain.is_empty() {
         push(&mut args, "-vf");
@@ -341,49 +402,134 @@ mod tests {
 
     #[test]
     fn arguments_for_hevc_with_scale_and_fps_cap() {
-        let target = Target { fps_limit: 30, max_pixels: 2560, hevc: true };
-        let source = Source { width: 3840, height: 2160, fps: 60.0, ..source() };
-        let args = build_args(Path::new("/in/webm"), Path::new("/out/opt.mp4"), &source, &target);
-        let joined: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let target = Target {
+            fps_limit: 30,
+            max_pixels: 2560,
+            hevc: true,
+        };
+        let source = Source {
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+            ..source()
+        };
+        let args = build_args(
+            Path::new("/in/webm"),
+            Path::new("/out/opt.mp4"),
+            &source,
+            &target,
+        );
+        let joined: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         assert!(joined.contains(&"hevc_videotoolbox".to_string()));
         assert!(joined.windows(2).any(|pair| pair == ["-tag:v", "hvc1"]));
-        assert!(joined.windows(2).any(|pair| pair == ["-vf", "scale=2560:1440,fps=30"]));
+        assert!(
+            joined
+                .windows(2)
+                .any(|pair| pair == ["-vf", "scale=2560:1440,fps=30"])
+        );
         assert!(joined.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         assert!(joined.windows(2).any(|pair| pair == ["-b:v", "7741440"]));
-        assert!(joined.windows(2).any(|pair| pair == ["-movflags", "+faststart"]));
+        assert!(
+            joined
+                .windows(2)
+                .any(|pair| pair == ["-movflags", "+faststart"])
+        );
         assert_eq!(joined.last(), Some(&"/out/opt.mp4".to_string()));
     }
 
     #[test]
     fn h264_fallback_tags_bt709_and_encodes_audio() {
-        let target = Target { fps_limit: 30, max_pixels: 2560, hevc: false };
-        let source = Source { hdr: true, audio: Audio::Encode, ..source() };
-        let args = build_args(Path::new("/in.mp4"), Path::new("/out.mp4"), &source, &target);
-        let joined: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let target = Target {
+            fps_limit: 30,
+            max_pixels: 2560,
+            hevc: false,
+        };
+        let source = Source {
+            hdr: true,
+            audio: Audio::Encode,
+            ..source()
+        };
+        let args = build_args(
+            Path::new("/in.mp4"),
+            Path::new("/out.mp4"),
+            &source,
+            &target,
+        );
+        let joined: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         assert!(joined.contains(&"h264_videotoolbox".to_string()));
         assert!(!joined.contains(&"hvc1".to_string()));
-        assert!(joined.windows(2).any(|pair| pair == ["-color_trc", "bt709"]));
+        assert!(
+            joined
+                .windows(2)
+                .any(|pair| pair == ["-color_trc", "bt709"])
+        );
         assert!(joined.windows(2).any(|pair| pair == ["-c:a", "aac"]));
         assert!(joined.windows(2).any(|pair| pair == ["-b:a", "176k"]));
     }
 
     #[test]
     fn ten_bit_hdr_uses_main10_and_color_tags() {
-        let target = Target { fps_limit: 0, max_pixels: 0, hevc: true };
-        let source = Source { bit_depth: Some(10), hdr: true, transfer: Some("SMPTE ST 2084".to_string()), ..source() };
-        let args = build_args(Path::new("/in.mp4"), Path::new("/out.mp4"), &source, &target);
-        let joined: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let target = Target {
+            fps_limit: 0,
+            max_pixels: 0,
+            hevc: true,
+        };
+        let source = Source {
+            bit_depth: Some(10),
+            hdr: true,
+            transfer: Some("SMPTE ST 2084".to_string()),
+            ..source()
+        };
+        let args = build_args(
+            Path::new("/in.mp4"),
+            Path::new("/out.mp4"),
+            &source,
+            &target,
+        );
+        let joined: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         assert!(joined.windows(2).any(|pair| pair == ["-pix_fmt", "p010le"]));
-        assert!(joined.windows(2).any(|pair| pair == ["-color_trc", "smpte2084"]));
-        assert!(joined.windows(2).any(|pair| pair == ["-color_primaries", "bt2020"]));
+        assert!(
+            joined
+                .windows(2)
+                .any(|pair| pair == ["-color_trc", "smpte2084"])
+        );
+        assert!(
+            joined
+                .windows(2)
+                .any(|pair| pair == ["-color_primaries", "bt2020"])
+        );
     }
 
     #[test]
     fn missing_audio_drops_the_track() {
-        let target = Target { fps_limit: 0, max_pixels: 0, hevc: true };
-        let source = Source { audio: Audio::Drop, ..source() };
-        let args = build_args(Path::new("/in.mp4"), Path::new("/out.mp4"), &source, &target);
-        let joined: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let target = Target {
+            fps_limit: 0,
+            max_pixels: 0,
+            hevc: true,
+        };
+        let source = Source {
+            audio: Audio::Drop,
+            ..source()
+        };
+        let args = build_args(
+            Path::new("/in.mp4"),
+            Path::new("/out.mp4"),
+            &source,
+            &target,
+        );
+        let joined: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         assert!(joined.contains(&"-an".to_string()));
     }
 
@@ -411,13 +557,33 @@ mod tests {
 
     #[test]
     fn bitrate_never_exceeds_a_hardware_source_scaled_down() {
-        let four_k = SourceRate { width: 3840, height: 2160, fps: 60.0, bit_rate: 8_550_000.0 };
+        let four_k = SourceRate {
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+            bit_rate: 8_550_000.0,
+        };
         assert_eq!(bitrate(2560, 1440, 30.0, false, Some(four_k)), 2_767_303);
-        let starved = SourceRate { width: 1920, height: 1080, fps: 30.0, bit_rate: 900_000.0 };
+        let starved = SourceRate {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            bit_rate: 900_000.0,
+        };
         assert_eq!(bitrate(1920, 1080, 30.0, false, Some(starved)), 900_000);
-        let same = SourceRate { width: 1920, height: 1080, fps: 30.0, bit_rate: 3_000_000.0 };
+        let same = SourceRate {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            bit_rate: 3_000_000.0,
+        };
         assert_eq!(bitrate(1920, 1080, 30.0, false, Some(same)), 3_000_000);
-        let small = SourceRate { width: 1280, height: 720, fps: 30.0, bit_rate: 1_000_000.0 };
+        let small = SourceRate {
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            bit_rate: 1_000_000.0,
+        };
         assert_eq!(bitrate(1920, 1080, 30.0, false, Some(small)), 4_354_560);
     }
 
@@ -445,7 +611,12 @@ mod tests {
         };
         assert_eq!(
             source_rate(Some(&probe)),
-            Some(SourceRate { width: 1920, height: 1080, fps: 30.0, bit_rate: 3_000_000.0 })
+            Some(SourceRate {
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+                bit_rate: 3_000_000.0
+            })
         );
         probe.codec = Some("ap4h".to_string());
         assert_eq!(source_rate(Some(&probe)), None);
@@ -456,7 +627,11 @@ mod tests {
 
     #[test]
     fn plan_caps_fps_and_scales_without_upscaling() {
-        let target = Target { fps_limit: 30, max_pixels: 2560, hevc: true };
+        let target = Target {
+            fps_limit: 30,
+            max_pixels: 2560,
+            hevc: true,
+        };
         let probe = probe::Probe {
             kind: ItemKind::Video,
             container: Some("mp4".to_string()),
@@ -477,7 +652,14 @@ mod tests {
             av1_hw: false,
             bit_rate: None,
         };
-        let plan = video_plan(Path::new("/in.mp4"), Path::new("/out.mp4"), Some(&probe), &source(), &target, 5.0);
+        let plan = video_plan(
+            Path::new("/in.mp4"),
+            Path::new("/out.mp4"),
+            Some(&probe),
+            &source(),
+            &target,
+            5.0,
+        );
         assert_eq!((plan.width, plan.height), (2560, 1440));
         assert!((plan.fps - 30.0).abs() < 1e-9);
         assert!(plan.ten_bit);

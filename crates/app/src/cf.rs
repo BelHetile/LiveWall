@@ -19,11 +19,15 @@ pub fn ns_string(value: &CFString) -> &NSString {
 }
 
 pub fn cf_string(value: Option<&CFType>) -> Option<String> {
-    return value.and_then(|value| value.downcast_ref::<CFString>()).map(ToString::to_string);
+    return value
+        .and_then(|value| value.downcast_ref::<CFString>())
+        .map(ToString::to_string);
 }
 
 pub fn cf_i64(value: Option<&CFType>) -> Option<i64> {
-    return value.and_then(|value| value.downcast_ref::<CFNumber>()).and_then(CFNumber::as_i64);
+    return value
+        .and_then(|value| value.downcast_ref::<CFNumber>())
+        .and_then(CFNumber::as_i64);
 }
 
 pub fn cf_u64(value: Option<&CFType>) -> Option<u64> {
@@ -31,7 +35,9 @@ pub fn cf_u64(value: Option<&CFType>) -> Option<u64> {
 }
 
 pub fn cf_f64(value: Option<&CFType>) -> Option<f64> {
-    return value.and_then(|value| value.downcast_ref::<CFNumber>()).and_then(CFNumber::as_f64);
+    return value
+        .and_then(|value| value.downcast_ref::<CFNumber>())
+        .and_then(CFNumber::as_f64);
 }
 
 pub fn downcast_dict(value: Option<&CFType>) -> Option<&CFDictionary<CFString, CFType>> {

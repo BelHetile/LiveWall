@@ -2,7 +2,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSText, NSWindow,
+    NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation,
+    NSText, NSWindow,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol};
 use proto::HotkeyAction;
@@ -39,7 +40,12 @@ fn separator(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     return NSMenuItem::separatorItem(mtm);
 }
 
-fn submenu(mtm: MainThreadMarker, bar: &NSMenu, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenu> {
+fn submenu(
+    mtm: MainThreadMarker,
+    bar: &NSMenu,
+    title: &str,
+    items: &[Retained<NSMenuItem>],
+) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(title));
     for item in items {
         menu.addItem(item);
@@ -68,7 +74,16 @@ fn command_item(
         .and_then(|index| isize::try_from(index).ok())
         .unwrap_or(0);
     let title = tr(crate::hotkey::title(action));
-    return tagged(item(mtm, &title, Some(sel!(run:)), Some(target), Some((key, modifiers))), tag);
+    return tagged(
+        item(
+            mtm,
+            &title,
+            Some(sel!(run:)),
+            Some(target),
+            Some((key, modifiers)),
+        ),
+        tag,
+    );
 }
 
 fn with_ui<R>(read: impl FnOnce(&Ui) -> R) -> Option<R> {
@@ -86,7 +101,9 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
     let Some(action) = menu_item.action() else {
         return true;
     };
-    let selected = ui.selected_index().and_then(|index| ui.library.items.get(index));
+    let selected = ui
+        .selected_index()
+        .and_then(|index| ui.library.items.get(index));
     let sheeted = ui.window.attachedSheet().is_some();
     if action == sel!(togglePrivacy:) {
         let unlocked = ui.library.unlocked;
@@ -115,7 +132,8 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
         return selected.is_some() && !ui.library.lock_follows;
     }
     if action == sel!(lockFrame:) {
-        return !ui.library.lock_follows && selected.is_some_and(|item| item.kind == ItemKind::Video);
+        return !ui.library.lock_follows
+            && selected.is_some_and(|item| item.kind == ItemKind::Video);
     }
     if action == sel!(resetSettings:) {
         return selected.is_some_and(|item| item.changed);
@@ -135,14 +153,15 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
 }
 
 fn validate_command(menu_item: &NSMenuItem) -> bool {
-    let action = usize::try_from(menu_item.tag()).ok().and_then(|index| HotkeyAction::ALL.get(index)).copied();
+    let action = usize::try_from(menu_item.tag())
+        .ok()
+        .and_then(|index| HotkeyAction::ALL.get(index))
+        .copied();
     let title = match action {
-        Some(HotkeyAction::TogglePause) => {
-            app::with(|app| app.paused()).map(|paused| if paused { key("Resume") } else { key("Pause") })
-        }
-        Some(HotkeyAction::ToggleMute) => {
-            app::with(|app| app.settings().muted).map(|muted| if muted { key("Unmute") } else { key("Mute") })
-        }
+        Some(HotkeyAction::TogglePause) => app::with(|app| app.paused())
+            .map(|paused| if paused { key("Resume") } else { key("Pause") }),
+        Some(HotkeyAction::ToggleMute) => app::with(|app| app.settings().muted)
+            .map(|muted| if muted { key("Unmute") } else { key("Mute") }),
         _ => None,
     };
     if let Some(title) = title {
@@ -325,9 +344,21 @@ impl Menus {
             &bar,
             "LiveWall",
             &[
-                item(mtm, &tr("About LiveWall"), Some(sel!(orderFrontStandardAboutPanel:)), None, None),
+                item(
+                    mtm,
+                    &tr("About LiveWall"),
+                    Some(sel!(orderFrontStandardAboutPanel:)),
+                    None,
+                    None,
+                ),
                 separator(mtm),
-                item(mtm, &tr("Settings…"), Some(sel!(showSettings:)), Some(object), Some((",", command))),
+                item(
+                    mtm,
+                    &tr("Settings…"),
+                    Some(sel!(showSettings:)),
+                    Some(object),
+                    Some((",", command)),
+                ),
                 item(
                     mtm,
                     &tr(privacy_title(false)),
@@ -338,11 +369,35 @@ impl Menus {
                 separator(mtm),
                 services_item,
                 separator(mtm),
-                item(mtm, &tr("Hide LiveWall"), Some(sel!(hideLibrary:)), Some(object), Some(("h", command))),
-                item(mtm, &tr("Hide Others"), Some(sel!(hideOtherApplications:)), None, Some(("h", option))),
-                item(mtm, &tr("Show All"), Some(sel!(unhideAllApplications:)), None, None),
+                item(
+                    mtm,
+                    &tr("Hide LiveWall"),
+                    Some(sel!(hideLibrary:)),
+                    Some(object),
+                    Some(("h", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Hide Others"),
+                    Some(sel!(hideOtherApplications:)),
+                    None,
+                    Some(("h", option)),
+                ),
+                item(
+                    mtm,
+                    &tr("Show All"),
+                    Some(sel!(unhideAllApplications:)),
+                    None,
+                    None,
+                ),
                 separator(mtm),
-                item(mtm, &tr("Quit LiveWall"), Some(sel!(terminate:)), None, Some(("q", command))),
+                item(
+                    mtm,
+                    &tr("Quit LiveWall"),
+                    Some(sel!(terminate:)),
+                    None,
+                    Some(("q", command)),
+                ),
             ],
         );
         submenu(
@@ -350,12 +405,36 @@ impl Menus {
             &bar,
             &tr("File"),
             &[
-                item(mtm, &tr("Add Files…"), Some(sel!(addFiles:)), Some(object), Some(("o", command))),
-                item(mtm, &tr("Download from URL…"), Some(sel!(downloadURL:)), Some(object), Some(("l", command))),
+                item(
+                    mtm,
+                    &tr("Add Files…"),
+                    Some(sel!(addFiles:)),
+                    Some(object),
+                    Some(("o", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Download from URL…"),
+                    Some(sel!(downloadURL:)),
+                    Some(object),
+                    Some(("l", command)),
+                ),
                 separator(mtm),
-                item(mtm, &tr("New Folder…"), Some(sel!(newFolder:)), Some(object), Some(("n", shift))),
+                item(
+                    mtm,
+                    &tr("New Folder…"),
+                    Some(sel!(newFolder:)),
+                    Some(object),
+                    Some(("n", shift)),
+                ),
                 separator(mtm),
-                item(mtm, &tr("Close Window"), Some(sel!(performClose:)), None, Some(("w", command))),
+                item(
+                    mtm,
+                    &tr("Close Window"),
+                    Some(sel!(performClose:)),
+                    None,
+                    Some(("w", command)),
+                ),
             ],
         );
         submenu(
@@ -363,15 +442,57 @@ impl Menus {
             &bar,
             &tr("Edit"),
             &[
-                item(mtm, &tr("Undo"), Some(sel!(undo:)), None, Some(("z", command))),
-                item(mtm, &tr("Redo"), Some(sel!(redo:)), None, Some(("z", shift))),
+                item(
+                    mtm,
+                    &tr("Undo"),
+                    Some(sel!(undo:)),
+                    None,
+                    Some(("z", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Redo"),
+                    Some(sel!(redo:)),
+                    None,
+                    Some(("z", shift)),
+                ),
                 separator(mtm),
-                item(mtm, &tr("Cut"), Some(sel!(cut:)), None, Some(("x", command))),
-                item(mtm, &tr("Copy"), Some(sel!(copy:)), None, Some(("c", command))),
-                item(mtm, &tr("Paste"), Some(sel!(paste:)), None, Some(("v", command))),
-                item(mtm, &tr("Select All"), Some(sel!(selectAll:)), None, Some(("a", command))),
+                item(
+                    mtm,
+                    &tr("Cut"),
+                    Some(sel!(cut:)),
+                    None,
+                    Some(("x", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Copy"),
+                    Some(sel!(copy:)),
+                    None,
+                    Some(("c", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Paste"),
+                    Some(sel!(paste:)),
+                    None,
+                    Some(("v", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Select All"),
+                    Some(sel!(selectAll:)),
+                    None,
+                    Some(("a", command)),
+                ),
                 separator(mtm),
-                item(mtm, &tr("Find"), Some(sel!(find:)), Some(object), Some(("f", command))),
+                item(
+                    mtm,
+                    &tr("Find"),
+                    Some(sel!(find:)),
+                    Some(object),
+                    Some(("f", command)),
+                ),
                 item(
                     mtm,
                     &tr("Deselect"),
@@ -386,14 +507,59 @@ impl Menus {
             &bar,
             &tr("View"),
             &[
-                tagged(item(mtm, &tr("as Large Grid"), Some(sel!(setLayout:)), Some(object), Some(("1", command))), 0),
-                tagged(item(mtm, &tr("as Small Grid"), Some(sel!(setLayout:)), Some(object), Some(("2", command))), 1),
-                tagged(item(mtm, &tr("as List"), Some(sel!(setLayout:)), Some(object), Some(("3", command))), 2),
+                tagged(
+                    item(
+                        mtm,
+                        &tr("as Large Grid"),
+                        Some(sel!(setLayout:)),
+                        Some(object),
+                        Some(("1", command)),
+                    ),
+                    0,
+                ),
+                tagged(
+                    item(
+                        mtm,
+                        &tr("as Small Grid"),
+                        Some(sel!(setLayout:)),
+                        Some(object),
+                        Some(("2", command)),
+                    ),
+                    1,
+                ),
+                tagged(
+                    item(
+                        mtm,
+                        &tr("as List"),
+                        Some(sel!(setLayout:)),
+                        Some(object),
+                        Some(("3", command)),
+                    ),
+                    2,
+                ),
                 separator(mtm),
-                item(mtm, &tr("Show Sidebar"), Some(sel!(toggleSidebar:)), None, Some(("s", option))),
-                item(mtm, &tr("Show Inspector"), Some(sel!(toggleInspector:)), None, Some(("i", option))),
+                item(
+                    mtm,
+                    &tr("Show Sidebar"),
+                    Some(sel!(toggleSidebar:)),
+                    None,
+                    Some(("s", option)),
+                ),
+                item(
+                    mtm,
+                    &tr("Show Inspector"),
+                    Some(sel!(toggleInspector:)),
+                    None,
+                    Some(("i", option)),
+                ),
                 separator(mtm),
-                item(mtm, &tr("Enter Full Screen"), Some(sel!(toggleFullScreen:)), None, Some(("f", control))),
+                item(
+                    mtm,
+                    &tr("Enter Full Screen"),
+                    Some(sel!(toggleFullScreen:)),
+                    None,
+                    Some(("f", control)),
+                ),
             ],
         );
         let folders = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(&tr("Move to")));
@@ -406,8 +572,20 @@ impl Menus {
             &bar,
             &tr("Wallpaper"),
             &[
-                item(mtm, &tr("Set as Wallpaper"), Some(sel!(setWallpaper:)), Some(object), Some(("\r", command))),
-                item(mtm, &tr("Set as Lock Screen"), Some(sel!(setLock:)), Some(object), Some(("l", shift))),
+                item(
+                    mtm,
+                    &tr("Set as Wallpaper"),
+                    Some(sel!(setWallpaper:)),
+                    Some(object),
+                    Some(("\r", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Set as Lock Screen"),
+                    Some(sel!(setLock:)),
+                    Some(object),
+                    Some(("l", shift)),
+                ),
                 item(
                     mtm,
                     &tr("Set This Frame as Lock Screen"),
@@ -415,10 +593,28 @@ impl Menus {
                     Some(object),
                     Some(("l", shift | NSEventModifierFlags::Option)),
                 ),
-                item(mtm, &tr("Reset to Defaults"), Some(sel!(resetSettings:)), Some(object), Some(("r", option))),
-                item(mtm, &tr("Optimize…"), Some(sel!(optimize:)), Some(object), None),
+                item(
+                    mtm,
+                    &tr("Reset to Defaults"),
+                    Some(sel!(resetSettings:)),
+                    Some(object),
+                    Some(("r", option)),
+                ),
+                item(
+                    mtm,
+                    &tr("Optimize…"),
+                    Some(sel!(optimize:)),
+                    Some(object),
+                    None,
+                ),
                 move_to,
-                item(mtm, &tr("Remove from Library…"), Some(sel!(delete:)), Some(object), Some(("\u{8}", command))),
+                item(
+                    mtm,
+                    &tr("Remove from Library…"),
+                    Some(sel!(delete:)),
+                    Some(object),
+                    Some(("\u{8}", command)),
+                ),
                 separator(mtm),
                 command_item(mtm, HotkeyAction::Next, "]", command, object),
                 command_item(mtm, HotkeyAction::Previous, "[", command, object),
@@ -435,10 +631,22 @@ impl Menus {
             &bar,
             &tr("Window"),
             &[
-                item(mtm, &tr("Minimize"), Some(sel!(performMiniaturize:)), None, Some(("m", command))),
+                item(
+                    mtm,
+                    &tr("Minimize"),
+                    Some(sel!(performMiniaturize:)),
+                    None,
+                    Some(("m", command)),
+                ),
                 item(mtm, &tr("Zoom"), Some(sel!(performZoom:)), None, None),
                 separator(mtm),
-                item(mtm, &tr("Bring All to Front"), Some(sel!(arrangeInFront:)), None, None),
+                item(
+                    mtm,
+                    &tr("Bring All to Front"),
+                    Some(sel!(arrangeInFront:)),
+                    None,
+                    None,
+                ),
             ],
         );
         application.setWindowsMenu(Some(&window));

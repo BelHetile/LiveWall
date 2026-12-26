@@ -17,21 +17,36 @@ use crate::cf::cf_i64;
 
 pub const CM_TIMESCALE: i32 = 600;
 
-pub fn load_track(asset: &AVURLAsset, media: &AVMediaType) -> Result<Option<Retained<AVAssetTrack>>, String> {
+pub fn load_track(
+    asset: &AVURLAsset,
+    media: &AVMediaType,
+) -> Result<Option<Retained<AVAssetTrack>>, String> {
     let (sender, receiver) = mpsc::channel();
-    let block = RcBlock::new(move |tracks: *mut NSArray<AVAssetTrack>, error: *mut NSError| {
-        let result = if error.is_null() {
-            Ok(NonNull::new(tracks)
-                .map(|tracks| unsafe { tracks.as_ref() })
-                .and_then(|tracks| if tracks.count() == 0 { None } else { Some(tracks.objectAtIndex(0)) }))
-        } else {
-            Err(unsafe { error.as_ref() }
-                .map_or_else(|| "cannot load tracks".to_string(), |error| error.localizedDescription().to_string()))
-        };
-        let _ = sender.send(result);
-    });
+    let block = RcBlock::new(
+        move |tracks: *mut NSArray<AVAssetTrack>, error: *mut NSError| {
+            let result = if error.is_null() {
+                Ok(NonNull::new(tracks)
+                    .map(|tracks| unsafe { tracks.as_ref() })
+                    .and_then(|tracks| {
+                        if tracks.count() == 0 {
+                            None
+                        } else {
+                            Some(tracks.objectAtIndex(0))
+                        }
+                    }))
+            } else {
+                Err(unsafe { error.as_ref() }.map_or_else(
+                    || "cannot load tracks".to_string(),
+                    |error| error.localizedDescription().to_string(),
+                ))
+            };
+            let _ = sender.send(result);
+        },
+    );
     unsafe { asset.loadTracksWithMediaType_completionHandler(media, &block) };
-    return receiver.recv().unwrap_or_else(|_| Err("track load was dropped".to_string()));
+    return receiver
+        .recv()
+        .unwrap_or_else(|_| Err("track load was dropped".to_string()));
 }
 
 pub fn format_description(track: &AVAssetTrack) -> Option<CFRetained<CMFormatDescription>> {
@@ -49,12 +64,20 @@ pub fn image_size(source: &CGImageSource) -> (u32, u32) {
         return (0, 0);
     };
     let properties: &CFDictionary<CFString, CFType> = unsafe { properties.cast_unchecked() };
-    let width = cf_i64(properties.get(unsafe { kCGImagePropertyPixelWidth }).as_deref())
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(0);
-    let height = cf_i64(properties.get(unsafe { kCGImagePropertyPixelHeight }).as_deref())
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(0);
+    let width = cf_i64(
+        properties
+            .get(unsafe { kCGImagePropertyPixelWidth })
+            .as_deref(),
+    )
+    .and_then(|value| u32::try_from(value).ok())
+    .unwrap_or(0);
+    let height = cf_i64(
+        properties
+            .get(unsafe { kCGImagePropertyPixelHeight })
+            .as_deref(),
+    )
+    .and_then(|value| u32::try_from(value).ok())
+    .unwrap_or(0);
     if crate::media::orient::swaps_axes(crate::media::orient::orientation(source)) {
         return (height, width);
     }

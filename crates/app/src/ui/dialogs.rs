@@ -5,9 +5,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButton, NSControlStateValueOff, NSControlStateValueOn,
-    NSLayoutAttribute, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSStackView, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButton, NSControlStateValueOff,
+    NSControlStateValueOn, NSLayoutAttribute, NSModalResponse, NSModalResponseOK, NSOpenPanel,
+    NSPopUpButton, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
@@ -25,11 +25,15 @@ const QUALITIES: [&str; 5] = [i18n::key("Best Available"), "4K", "1440p", "1080p
 const DEFAULT_QUALITY: isize = 3;
 
 fn host() -> Option<Retained<NSWindow>> {
-    return UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone())).filter(|window| window.isVisible());
+    return UI
+        .with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone()))
+        .filter(|window| window.isVisible());
 }
 
 pub fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
-    alert.window().setPreventsApplicationTerminationWhenModal(false);
+    alert
+        .window()
+        .setPreventsApplicationTerminationWhenModal(false);
     let Some(window) = host() else {
         done(alert.runModal());
         return;
@@ -52,7 +56,10 @@ pub fn notice(message: &str) {
 fn input(mtm: MainThreadMarker, placeholder: &str, width: f64) -> Retained<NSTextField> {
     let field = NSTextField::textFieldWithString(&ns(""), mtm);
     field.setPlaceholderString(Some(&ns(placeholder)));
-    field.widthAnchor().constraintEqualToConstant(width).setActive(true);
+    field
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
     return field;
 }
 
@@ -67,7 +74,11 @@ fn stack(mtm: MainThreadMarker, views: &[&NSView], vertical: bool) -> Retained<N
     } else {
         NSUserInterfaceLayoutOrientation::Horizontal
     });
-    stack.setAlignment(if vertical { NSLayoutAttribute::Leading } else { NSLayoutAttribute::CenterY });
+    stack.setAlignment(if vertical {
+        NSLayoutAttribute::Leading
+    } else {
+        NSLayoutAttribute::CenterY
+    });
     return stack;
 }
 
@@ -110,7 +121,9 @@ pub fn new_folder(mtm: MainThreadMarker) {
         "Locked folders keep their wallpapers hidden until you unlock them with Touch ID.",
     )));
     let field = name_field(mtm);
-    let hidden = unsafe { NSButton::checkboxWithTitle_target_action(&ns(&tr("Hide while locked")), None, None, mtm) };
+    let hidden = unsafe {
+        NSButton::checkboxWithTitle_target_action(&ns(&tr("Hide while locked")), None, None, mtm)
+    };
     hidden.setEnabled(false);
     let flags = FolderFlags::new(mtm, hidden.clone());
     let private = unsafe {
@@ -134,7 +147,8 @@ pub fn new_folder(mtm: MainThreadMarker) {
         if response != NSAlertFirstButtonReturn || name.is_empty() {
             return;
         }
-        let private = (private.state() == NSControlStateValueOn).then(|| hidden.state() == NSControlStateValueOn);
+        let private = (private.state() == NSControlStateValueOn)
+            .then(|| hidden.state() == NSControlStateValueOn);
         later(move |ui, mtm| {
             let Some(folder) = app::with(|app| app.create_folder(name, None, private)) else {
                 return;
@@ -153,8 +167,16 @@ pub fn new_folder(mtm: MainThreadMarker) {
 
 pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     let Some((name, count, locked)) = app::with(|app| {
-        let folder = app.library().folders.iter().find(|folder| folder.id == id)?;
-        return Some((folder.name.clone(), app.library().folder_items(id).len(), folder.locked));
+        let folder = app
+            .library()
+            .folders
+            .iter()
+            .find(|folder| folder.id == id)?;
+        return Some((
+            folder.name.clone(),
+            app.library().folder_items(id).len(),
+            folder.locked,
+        ));
     })
     .flatten() else {
         return;
@@ -165,9 +187,16 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     let moved = match count {
         0 => tr("The folder is empty."),
         1 => tr("The wallpaper inside moves to Unfiled."),
-        count => trp("%ld wallpapers inside move to Unfiled.", i64::try_from(count).unwrap_or(0)),
+        count => trp(
+            "%ld wallpapers inside move to Unfiled.",
+            i64::try_from(count).unwrap_or(0),
+        ),
     };
-    let info = if locked && count > 0 { format!("{moved} {}", tr("They become public.")) } else { moved };
+    let info = if locked && count > 0 {
+        format!("{moved} {}", tr("They become public."))
+    } else {
+        moved
+    };
     alert.setInformativeText(&ns(&info));
     let delete = alert.addButtonWithTitle(&ns(&tr("Delete")));
     delete.setHasDestructiveAction(true);
@@ -220,7 +249,8 @@ pub fn download_sheet(mtm: MainThreadMarker) {
         "Paste a link from YouTube, Vimeo or any site yt-dlp supports. The video is downloaded into your library.",
     )));
     let field = input(mtm, "https://youtu.be/…", LINK_WIDTH);
-    let quality = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+    let quality =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
     let titles: Vec<Retained<NSString>> = QUALITIES.iter().map(|title| ns(&tr(title))).collect();
     quality.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
     quality.selectItemAtIndex(DEFAULT_QUALITY);
@@ -239,7 +269,10 @@ pub fn download_sheet(mtm: MainThreadMarker) {
             return;
         }
         submit(move |app| {
-            app.submit(Request::Download { url, consent: false });
+            app.submit(Request::Download {
+                url,
+                consent: false,
+            });
             return None;
         });
     });
@@ -259,7 +292,10 @@ pub fn consent_sheet(url: String, message: &str) {
     alert.addButtonWithTitle(&ns(&tr("Cancel")));
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
-            let request = Request::Download { url: url.clone(), consent: true };
+            let request = Request::Download {
+                url: url.clone(),
+                consent: true,
+            };
             submit(move |app| {
                 app.submit(request);
                 return None;

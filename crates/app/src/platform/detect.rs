@@ -1,8 +1,8 @@
 use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{CFDictionary, CFString, CFType};
 use objc2_core_graphics::{
-    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
 };
 
 use crate::cf::{cf_f64, cf_i64, downcast_dict};
@@ -24,9 +24,14 @@ pub struct Signals {
 pub fn snapshot(frame: rules::Rect, signals: Signals) -> rules::Snapshot {
     let windows = on_screen_windows(frame);
     let own = own_pid();
-    let candidates: Vec<rules::Rect> =
-        windows.iter().filter(|window| is_candidate(window, own)).map(|window| window.bounds).collect();
-    let fullscreen = candidates.iter().any(|window| approximately_covers(*window, frame, FULLSCREEN_TOLERANCE));
+    let candidates: Vec<rules::Rect> = windows
+        .iter()
+        .filter(|window| is_candidate(window, own))
+        .map(|window| window.bounds)
+        .collect();
+    let fullscreen = candidates
+        .iter()
+        .any(|window| approximately_covers(*window, frame, FULLSCREEN_TOLERANCE));
     let coverage = coverage_fraction(&candidates, frame);
     return rules::Snapshot {
         frame,
@@ -56,7 +61,8 @@ fn own_pid() -> i32 {
 }
 
 fn on_screen_windows(frame: rules::Rect) -> Vec<Window> {
-    let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(raw) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
         return Vec::new();
     };
@@ -67,15 +73,29 @@ fn on_screen_windows(frame: rules::Rect) -> Vec<Window> {
             continue;
         }
         let value: &CFType = unsafe { &*pointer.cast::<CFType>() };
-        let Some(dictionary) = downcast_dict(Some(value)) else { continue };
-        let Some(bounds) = cf_rect(dictionary, unsafe { kCGWindowBounds }) else { continue };
+        let Some(dictionary) = downcast_dict(Some(value)) else {
+            continue;
+        };
+        let Some(bounds) = cf_rect(dictionary, unsafe { kCGWindowBounds }) else {
+            continue;
+        };
         let layer = cf_i64(dictionary.get(unsafe { kCGWindowLayer }).as_deref()).unwrap_or(0);
         let pid = cf_i64(dictionary.get(unsafe { kCGWindowOwnerPID }).as_deref())
             .and_then(|value| i32::try_from(value).ok())
             .unwrap_or(0);
         let alpha = cf_f64(dictionary.get(unsafe { kCGWindowAlpha }).as_deref()).unwrap_or(1.0);
-        let flipped = rules::Rect::new(bounds.x, frame.h - (bounds.y + bounds.h), bounds.w, bounds.h);
-        windows.push(Window { bounds: flipped, layer, pid, alpha });
+        let flipped = rules::Rect::new(
+            bounds.x,
+            frame.h - (bounds.y + bounds.h),
+            bounds.w,
+            bounds.h,
+        );
+        windows.push(Window {
+            bounds: flipped,
+            layer,
+            pid,
+            alpha,
+        });
     }
     return windows;
 }
@@ -84,10 +104,17 @@ fn cf_rect(dictionary: &CFDictionary<CFString, CFType>, key: &CFString) -> Optio
     let bounds = dictionary.get(key)?;
     let bounds = bounds.downcast_ref::<CFDictionary>()?;
     let mut rect = objc2_core_foundation::CGRect::default();
-    if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), std::ptr::from_mut(&mut rect)) } {
+    if !unsafe {
+        CGRectMakeWithDictionaryRepresentation(Some(bounds), std::ptr::from_mut(&mut rect))
+    } {
         return None;
     }
-    return Some(rules::Rect::new(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height));
+    return Some(rules::Rect::new(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ));
 }
 
 fn is_candidate(window: &Window, own: i32) -> bool {
@@ -99,12 +126,18 @@ fn coverage_fraction(windows: &[rules::Rect], screen: rules::Rect) -> f64 {
     if area <= 0.0 {
         return 0.0;
     }
-    let clipped = windows.iter().filter_map(|window| window.intersection(screen));
+    let clipped = windows
+        .iter()
+        .filter_map(|window| window.intersection(screen));
     return (union_area(&clipped.collect::<Vec<_>>()) / area).clamp(0.0, 1.0);
 }
 
 fn union_area(rects: &[rules::Rect]) -> f64 {
-    let normalized: Vec<rules::Rect> = rects.iter().copied().filter(|rect| rect.w > 0.0 && rect.h > 0.0).collect();
+    let normalized: Vec<rules::Rect> = rects
+        .iter()
+        .copied()
+        .filter(|rect| rect.w > 0.0 && rect.h > 0.0)
+        .collect();
     if normalized.is_empty() {
         return 0.0;
     }
@@ -193,7 +226,10 @@ mod tests {
 
     #[test]
     fn union_area_of_disjoint_rects_is_the_sum() {
-        assert!(approx(union_area(&[rect(0.0, 0.0, 2.0, 2.0), rect(5.0, 5.0, 3.0, 1.0)]), 7.0));
+        assert!(approx(
+            union_area(&[rect(0.0, 0.0, 2.0, 2.0), rect(5.0, 5.0, 3.0, 1.0)]),
+            7.0
+        ));
     }
 
     #[test]
@@ -212,7 +248,11 @@ mod tests {
 
     #[test]
     fn union_area_of_a_column_of_rects() {
-        let rects = [rect(0.0, 0.0, 1.0, 3.0), rect(0.0, 3.0, 1.0, 3.0), rect(0.0, 6.0, 1.0, 3.0)];
+        let rects = [
+            rect(0.0, 0.0, 1.0, 3.0),
+            rect(0.0, 3.0, 1.0, 3.0),
+            rect(0.0, 6.0, 1.0, 3.0),
+        ];
         assert!(approx(union_area(&rects), 9.0));
     }
 
@@ -225,8 +265,14 @@ mod tests {
     #[test]
     fn coverage_clips_windows_to_the_screen() {
         let screen = rect(0.0, 0.0, 100.0, 100.0);
-        assert!(approx(coverage_fraction(&[rect(-50.0, -50.0, 100.0, 100.0)], screen), 0.25));
-        assert!(approx(coverage_fraction(&[rect(0.0, 0.0, 100.0, 100.0)], screen), 1.0));
+        assert!(approx(
+            coverage_fraction(&[rect(-50.0, -50.0, 100.0, 100.0)], screen),
+            0.25
+        ));
+        assert!(approx(
+            coverage_fraction(&[rect(0.0, 0.0, 100.0, 100.0)], screen),
+            1.0
+        ));
     }
 
     #[test]
@@ -239,26 +285,48 @@ mod tests {
     #[test]
     fn coverage_is_clamped() {
         let screen = rect(0.0, 0.0, 10.0, 10.0);
-        assert!(approx(coverage_fraction(&[rect(0.0, 0.0, 1000.0, 1000.0)], screen), 1.0));
+        assert!(approx(
+            coverage_fraction(&[rect(0.0, 0.0, 1000.0, 1000.0)], screen),
+            1.0
+        ));
         assert!(approx(coverage_fraction(&[], screen), 0.0));
     }
 
     #[test]
     fn coverage_is_zero_for_degenerate_screens() {
-        assert!(approx(coverage_fraction(&[rect(0.0, 0.0, 1.0, 1.0)], rect(0.0, 0.0, 0.0, 10.0)), 0.0));
+        assert!(approx(
+            coverage_fraction(&[rect(0.0, 0.0, 1.0, 1.0)], rect(0.0, 0.0, 0.0, 10.0)),
+            0.0
+        ));
     }
 
     #[test]
     fn fullscreen_detection_allows_a_small_tolerance() {
         let screen = rect(0.0, 0.0, 1920.0, 1080.0);
-        assert!(approximately_covers(rect(0.0, 0.0, 1920.0, 1080.0), screen, FULLSCREEN_TOLERANCE));
-        assert!(approximately_covers(rect(1.0, -1.0, 1920.0, 1080.0), screen, FULLSCREEN_TOLERANCE));
-        assert!(!approximately_covers(rect(0.0, 0.0, 1280.0, 720.0), screen, FULLSCREEN_TOLERANCE));
+        assert!(approximately_covers(
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            screen,
+            FULLSCREEN_TOLERANCE
+        ));
+        assert!(approximately_covers(
+            rect(1.0, -1.0, 1920.0, 1080.0),
+            screen,
+            FULLSCREEN_TOLERANCE
+        ));
+        assert!(!approximately_covers(
+            rect(0.0, 0.0, 1280.0, 720.0),
+            screen,
+            FULLSCREEN_TOLERANCE
+        ));
     }
 
     #[test]
     fn degenerate_rects_are_never_fullscreen() {
         let screen = rect(0.0, 0.0, 1920.0, 1080.0);
-        assert!(!approximately_covers(rect(0.0, 0.0, 0.0, 0.0), screen, FULLSCREEN_TOLERANCE));
+        assert!(!approximately_covers(
+            rect(0.0, 0.0, 0.0, 0.0),
+            screen,
+            FULLSCREEN_TOLERANCE
+        ));
     }
 }

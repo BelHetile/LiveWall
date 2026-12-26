@@ -18,17 +18,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow,
+};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSSplitViewDidResizeSubviewsNotification, NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState,
+    NSSplitViewDidResizeSubviewsNotification, NSWindowDidChangeOcclusionStateNotification,
+    NSWindowOcclusionState,
 };
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSNotificationName,
-    NSObjectProtocol, NSString, NSTimer,
+    NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSObjectProtocol, NSString, NSTimer,
 };
 use proto::{ErrorCode, Request, Response, ResponseBody};
 
@@ -68,13 +71,25 @@ impl Ui {
         let Some(library) = app::with(|app| view::build(app, thumbs)) else {
             return;
         };
-        let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
+        let folder = self
+            .filter
+            .folder
+            .and_then(|index| self.library.folder_ids.get(index))
+            .copied();
         self.library = library;
-        if self.selected.is_some_and(|id| self.library.position(id).is_none()) {
+        if self
+            .selected
+            .is_some_and(|id| self.library.position(id).is_none())
+        {
             self.selected = None;
         }
         self.filter.folder = folder
-            .and_then(|id| self.library.folder_ids.iter().position(|other| *other == id))
+            .and_then(|id| {
+                self.library
+                    .folder_ids
+                    .iter()
+                    .position(|other| *other == id)
+            })
             .filter(|index| !self.library.sealed(*index));
         if let Scope::Space(space) = self.filter.scope
             && space >= self.library.desktops
@@ -87,7 +102,12 @@ impl Ui {
     }
 
     fn tick(&mut self) {
-        let busy = self.library.items.iter().any(|item| item.progress.is_some()) || !self.library.downloads.is_empty();
+        let busy = self
+            .library
+            .items
+            .iter()
+            .any(|item| item.progress.is_some())
+            || !self.library.downloads.is_empty();
         match (busy, self.ticker.is_some()) {
             (true, false) => self.ticker = Some(schedule_block(PROGRESS_TICK, true, progress_tick)),
             (false, true) => cancel_timer(self.ticker.take()),
@@ -109,9 +129,13 @@ impl Ui {
     fn sync_visibility(&mut self, _mtm: MainThreadMarker) {
         let visible = !self.inspector_pane.isCollapsed()
             && self.window.isVisible()
-            && self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+            && self
+                .window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
         let selected = self.selected_index();
-        self.inspector.set_visible(visible, &self.library, selected, self.filter.scope);
+        self.inspector
+            .set_visible(visible, &self.library, selected, self.filter.scope);
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -122,7 +146,8 @@ impl Ui {
         self.toolbar.reload(&self.library, &self.filter);
         self.sidebar.reload(&self.library, self.filter.folder);
         self.grid.reload(&self.library, &self.filter, self.selected);
-        self.inspector.show(&self.library, self.selected_index(), self.filter.scope);
+        self.inspector
+            .show(&self.library, self.selected_index(), self.filter.scope);
     }
 
     #[allow(deprecated)]
@@ -165,7 +190,9 @@ impl Ui {
     }
 
     fn item_id(&self, index: Option<usize>) -> Option<ItemId> {
-        return index.and_then(|index| self.library.items.get(index)).map(|item| item.id);
+        return index
+            .and_then(|index| self.library.items.get(index))
+            .map(|item| item.id);
     }
 
     fn choose(&mut self, id: Option<ItemId>, reveal: bool) {
@@ -174,7 +201,8 @@ impl Ui {
         }
         self.selected = id;
         self.grid.select(id, reveal);
-        self.inspector.show(&self.library, self.selected_index(), self.filter.scope);
+        self.inspector
+            .show(&self.library, self.selected_index(), self.filter.scope);
     }
 }
 
@@ -232,8 +260,11 @@ fn notice(message: String) {
 }
 
 pub fn show_in_dock(mtm: MainThreadMarker, visible: bool) {
-    let policy =
-        if visible { NSApplicationActivationPolicy::Regular } else { NSApplicationActivationPolicy::Accessory };
+    let policy = if visible {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
     let application = NSApplication::sharedApplication(mtm);
     if application.activationPolicy() != policy {
         let _ = application.setActivationPolicy(policy);
@@ -241,12 +272,13 @@ pub fn show_in_dock(mtm: MainThreadMarker, visible: bool) {
 }
 
 fn initial_filter(library: &Library) -> Filter {
-    let scope =
-        match env("LW_UI_SCOPE").and_then(|value| value.parse::<usize>().ok()).and_then(|number| number.checked_sub(1))
-        {
-            Some(space) if space < library.desktops => Scope::Space(space),
-            _ => Scope::All,
-        };
+    let scope = match env("LW_UI_SCOPE")
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|number| number.checked_sub(1))
+    {
+        Some(space) if space < library.desktops => Scope::Space(space),
+        _ => Scope::All,
+    };
     let folder = env("LW_UI_FOLDER")
         .and_then(|name| library.folders.iter().position(|folder| *folder == name))
         .filter(|index| !library.sealed(*index));
@@ -272,12 +304,20 @@ fn watch_visibility(
     let block = RcBlock::new(|_: NonNull<NSNotification>| later(Ui::sync_visibility));
     let split_view = split.splitView();
     let watched: [(&NSNotificationName, &AnyObject); 2] = unsafe {
-        [(NSSplitViewDidResizeSubviewsNotification, &split_view), (NSWindowDidChangeOcclusionStateNotification, window)]
+        [
+            (NSSplitViewDidResizeSubviewsNotification, &split_view),
+            (NSWindowDidChangeOcclusionStateNotification, window),
+        ]
     };
     return watched
         .into_iter()
         .map(|(name, object)| unsafe {
-            center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), None, &block)
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                Some(object),
+                None,
+                &block,
+            )
         })
         .collect();
 }
@@ -294,9 +334,14 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let sidebar = sidebar::Sidebar::new(mtm);
     sidebar.reload(&library, filter.folder);
     let mut inspector = inspector::Inspector::new(mtm);
-    let selected =
-        env("LW_UI_SELECT").and_then(|title| library.items.iter().find(|item| item.title == title)).map(|item| item.id);
-    inspector.show(&library, selected.and_then(|id| library.position(id)), filter.scope);
+    let selected = env("LW_UI_SELECT")
+        .and_then(|title| library.items.iter().find(|item| item.title == title))
+        .map(|item| item.id);
+    inspector.show(
+        &library,
+        selected.and_then(|id| library.position(id)),
+        filter.scope,
+    );
     let grid = grid::Grid::new(mtm);
     grid.set_layout(filter.layout);
     grid.reload(&library, &filter, selected);
@@ -373,7 +418,8 @@ pub fn launched() {
 }
 
 pub fn auth_began() {
-    let active = MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+    let active =
+        MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
     REFOCUS.store(active, Ordering::Relaxed);
 }
 
@@ -464,7 +510,11 @@ fn progress_tick() {
     let visible = UI.with(|ui| {
         ui.try_borrow().ok().is_some_and(|ui| {
             ui.as_ref().is_some_and(|ui| {
-                ui.window.isVisible() && ui.window.occlusionState().contains(NSWindowOcclusionState::Visible)
+                ui.window.isVisible()
+                    && ui
+                        .window
+                        .occlusionState()
+                        .contains(NSWindowOcclusionState::Visible)
             })
         })
     });
@@ -532,17 +582,31 @@ pub fn frame(count: isize) {
 }
 
 pub fn av1_notice(titles: &[String], converting: bool) {
-    let names = titles.iter().map(|title| format!("“{title}”")).collect::<Vec<_>>().join(", ");
+    let names = titles
+        .iter()
+        .map(|title| format!("“{title}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let next = if converting {
         tr("LiveWall converts it to HEVC; it plays once the conversion finishes.")
     } else {
         tr("Use Optimize to convert it to HEVC.")
     };
-    notice(format!("{} {}", trf("This Mac’s chip can’t decode AV1 video: %@.", &[Arg::Text(names)]), next));
+    notice(format!(
+        "{} {}",
+        trf(
+            "This Mac’s chip can’t decode AV1 video: %@.",
+            &[Arg::Text(names)]
+        ),
+        next
+    ));
 }
 
 pub fn download_failed(reason: &str) {
-    notice(trf("Couldn’t download the video: %@", &[Arg::Text(reason.to_string())]));
+    notice(trf(
+        "Couldn’t download the video: %@",
+        &[Arg::Text(reason.to_string())],
+    ));
 }
 
 pub fn reply(request: &Request, response: &Response) {
@@ -559,7 +623,8 @@ pub fn reply(request: &Request, response: &Response) {
 }
 
 pub fn rebind(action: proto::HotkeyAction, combo: Option<String>) -> Result<(), String> {
-    let response = crate::app::with(|app| app.set_hotkey(action, combo)).ok_or_else(|| tr("LiveWall is busy"))?;
+    let response = crate::app::with(|app| app.set_hotkey(action, combo))
+        .ok_or_else(|| tr("LiveWall is busy"))?;
     return match response.body {
         ResponseBody::Ok { .. } => Ok(()),
         ResponseBody::Err(body) => Err(body.message),

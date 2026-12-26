@@ -16,8 +16,16 @@ pub enum Tag {
 }
 
 impl Tag {
-    pub const ALL: [Self; 8] =
-        [Self::Red, Self::Orange, Self::Yellow, Self::Green, Self::Blue, Self::Purple, Self::Pink, Self::Gray];
+    pub const ALL: [Self; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+        Self::Gray,
+    ];
 
     pub fn id(self) -> &'static str {
         return match self {
@@ -47,7 +55,9 @@ impl Tag {
 
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        return Self::ALL.into_iter().find(|tag| tag.id().eq_ignore_ascii_case(text));
+        return Self::ALL
+            .into_iter()
+            .find(|tag| tag.id().eq_ignore_ascii_case(text));
     }
 
     pub fn reference(self) -> Rgba {
@@ -73,7 +83,9 @@ impl Tag {
             return turn.min(360.0 - turn);
         };
         let chromatic = Self::ALL.into_iter().filter(|tag| *tag != Self::Gray);
-        return chromatic.min_by(|a, b| gap(a).total_cmp(&gap(b))).unwrap_or(Self::Gray);
+        return chromatic
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+            .unwrap_or(Self::Gray);
     }
 }
 
