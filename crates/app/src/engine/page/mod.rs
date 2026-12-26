@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSView, NSViewLayerContentsRedrawPolicy};
+use objc2_app_kit::{NSApplication, NSView, NSViewLayerContentsRedrawPolicy};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSTimer;
@@ -17,7 +17,7 @@ use scene::page::{self, Start, Touch};
 use scene::spectrum::Levels;
 use serde_json::Value;
 
-use crate::app::Event;
+use crate::app::{Event, post};
 use crate::engine::catcher::on_screen;
 use crate::engine::layer::{LayerSet, set_image, without_actions};
 pub use crate::engine::page::view::forget;
@@ -48,6 +48,7 @@ pub struct PageNode {
     note: Value,
     properties: BTreeMap<String, Value>,
     view: Option<PageView>,
+    waiting: bool,
     place: Option<SurfaceKey>,
     shown: bool,
     problem: Option<String>,
@@ -85,6 +86,7 @@ impl PageNode {
             folder,
             properties: item.properties.clone(),
             view: None,
+            waiting: false,
             place: None,
             shown: false,
             problem: None,
@@ -119,7 +121,16 @@ impl PageNode {
         self.layers.add_view(key, host, parent);
     }
 
+    // AppKit never lets go of a view made before the app runs, and a page is too large to stay for good.
     fn open(&mut self, mtm: MainThreadMarker) {
+        if NSApplication::sharedApplication(mtm).isRunning() {
+            self.start(mtm);
+        } else if !std::mem::replace(&mut self.waiting, true) {
+            post(Event::WallpaperChanged { item: self.item });
+        }
+    }
+
+    fn start(&mut self, mtm: MainThreadMarker) {
         if self.view.is_some() || self.problem.is_some() {
             return;
         }
@@ -275,6 +286,9 @@ impl PageNode {
     }
 
     pub fn update(&mut self, mtm: MainThreadMarker) -> Change {
+        if std::mem::take(&mut self.waiting) {
+            self.start(mtm);
+        }
         let mut change = Change::Nothing;
         for news in self.view.as_ref().map(PageView::news).unwrap_or_default() {
             match news {

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -8,10 +9,10 @@ use crate::Error;
 use crate::document::{AnimationLayer, Content, EffectUse, ImageObject, Object, TextObject};
 use crate::material::{self, Blending, Buffer, Effect, Pass, SLOTS, Setup, Step};
 use crate::puppet::Puppet;
-use crate::render::gpu::{Picture, Sheet};
+use crate::render::copy;
+use crate::render::gpu::{Gpu, Picture, Sheet, fresh_key};
 use crate::render::library::{Library, Stage};
-use crate::render::shade::{Compiled, Constant, Draw, Mesh, Uniforms};
-use crate::render::{copy, open};
+use crate::render::shade::{Compiled, Constant, Draw, Mesh, Stroke, Uniforms};
 use crate::sway::{Air, Sway};
 use crate::text::Fonts;
 use crate::value::{self, Data};
@@ -22,6 +23,10 @@ const COMPOSITE: &str = "_rt_imageLayerComposite_";
 const PASSTHROUGH: &str = "materials/util/effectpassthrough.json";
 const LETTERS: &str = "materials/fonts/basefont.json";
 const LARGEST_TEXT: f32 = 4096.0;
+const CALM: u32 = 300;
+
+pub type Shape = (Mesh, wgpu::Buffer, Range<u32>, Option<wgpu::Buffer>);
+pub type Find<'f, 'p> = &'f dyn Fn(&Input) -> Option<&'p Picture>;
 
 #[derive(Clone)]
 pub enum Input {
@@ -32,11 +37,31 @@ pub enum Input {
     Layer(i64),
 }
 
+impl Input {
+    fn picture<'p, 'o: 'p>(&'p self, seconds: f64, find: Find<'_, 'o>, blank: &'p Sheet) -> &'p Picture {
+        return match self {
+            Self::Sheet(sheet) => sheet.at(seconds).0,
+            other => find(other).unwrap_or(&blank.pictures[0]),
+        };
+    }
+}
+
 pub struct Painter {
     compiled: Rc<Compiled>,
     uniforms: Uniforms,
     inputs: Vec<Input>,
     blending: Blending,
+    bound: Option<Bound>,
+    key: u64,
+    seen: Option<Vec<u64>>,
+    same: bool,
+}
+
+// The pictures of the last pass. The next one mostly uses the same.
+struct Bound {
+    keys: Vec<u64>,
+    clamped: bool,
+    group: wgpu::BindGroup,
 }
 
 enum Move {
@@ -44,11 +69,61 @@ enum Move {
     Copy { source: String, target: String },
 }
 
+impl Move {
+    fn painter(&mut self) -> Option<&mut Painter> {
+        return match self {
+            Self::Draw { painter, .. } => Some(painter),
+            Self::Copy { .. } => None,
+        };
+    }
+
+    // The buffers it reads, and the one it fills.
+    fn uses(&self) -> (Vec<&str>, Option<&str>) {
+        return match self {
+            Self::Draw { painter, target } => {
+                let read = painter.inputs.iter().filter_map(|input| match input {
+                    Input::Buffer(name) => Some(name.as_str()),
+                    _ => None,
+                });
+                (read.collect(), target.as_deref())
+            }
+            Self::Copy { source, target } => (vec![source.as_str()], Some(target.as_str())),
+        };
+    }
+}
+
+// Whether an effect goes on from the last frame, and how many of its first steps fill a buffer nothing else touches.
+fn habits(steps: &[(Vec<&str>, Option<&str>)], buffers: &[Buffer]) -> (bool, usize) {
+    let known = |name: &str| buffers.iter().any(|buffer| buffer.name == name);
+    let filled = |name: &str, until: usize| steps[..until].iter().filter(|(_, target)| *target == Some(name)).count();
+    let old = |(place, (read, _)): (usize, &(Vec<&str>, Option<&str>))| {
+        return read.iter().any(|name| known(name) && filled(name, place) == 0);
+    };
+    if steps.iter().enumerate().any(old) {
+        return (true, 0);
+    }
+    let alone = |(_, target): &&(Vec<&str>, Option<&str>)| target.is_some_and(|name| filled(name, steps.len()) == 1);
+    return (false, steps.iter().take_while(alone).count());
+}
+
 struct Chain {
     moves: Vec<Move>,
     visible: bool,
     plans: Vec<Buffer>,
     buffers: BTreeMap<String, Picture>,
+    // It goes on from what it has drawn in the last frame.
+    remembers: bool,
+    // The first moves that fill a buffer nothing else touches: it holds what they have drawn until the next frame.
+    lasting: usize,
+    // How many of these would draw the same again.
+    still: usize,
+}
+
+// The slot with the picture after the first effects, for as long as they would draw the same again.
+#[derive(Clone, Copy)]
+struct Kept {
+    slot: usize,
+    effects: usize,
 }
 
 struct Skin {
@@ -90,9 +165,12 @@ pub struct Layer {
     base: Painter,
     chains: Vec<Chain>,
     finish: Option<Painter>,
-    composite: Option<[Picture; 2]>,
-    limit: u32,
+    slots: Vec<Picture>,
     current: usize,
+    kept: Option<Kept>,
+    active: Vec<usize>,
+    calm: u32,
+    limit: u32,
     unit: wgpu::Buffer,
     quad: wgpu::Buffer,
     base_quad: wgpu::Buffer,
@@ -123,6 +201,21 @@ pub fn input(library: &Library, name: &str) -> Input {
 fn constants(pass: &Pass) -> Vec<Constant> {
     let read = |(name, value): (&String, &Value)| Some(Constant { name: name.clone(), value: Data::read(value)? });
     return pass.constants.iter().filter_map(read).collect();
+}
+
+impl Bound {
+    fn renew<'b>(
+        known: &'b mut Option<Self>,
+        gpu: &Gpu,
+        compiled: &Compiled,
+        pictures: &[&Picture],
+        clamped: bool,
+    ) -> &'b wgpu::BindGroup {
+        let keys = || pictures.iter().map(|picture| picture.key);
+        *known = known.take().filter(|bound| bound.clamped == clamped && bound.keys.iter().copied().eq(keys()));
+        let fresh = || Self { keys: keys().collect(), clamped, group: compiled.bind(gpu, pictures, clamped) };
+        return &known.get_or_insert_with(fresh).group;
+    }
 }
 
 impl Painter {
@@ -169,8 +262,9 @@ impl Painter {
             return given.or_else(fallback).unwrap_or_else(|| Input::Sheet(library.blank()));
         });
         let sources = sources.collect();
-        let uniforms = Uniforms::new(library.gpu(), &compiled, &constants(&pass));
-        return Ok(Self { compiled, uniforms, inputs: sources, blending: pass.blending });
+        let uniforms = Uniforms::new(&compiled, &constants(&pass));
+        let (key, blending) = (fresh_key(), pass.blending);
+        return Ok(Self { compiled, uniforms, inputs: sources, blending, bound: None, key, seen: None, same: false });
     }
 
     pub fn set(&mut self, name: &str, value: &Data) {
@@ -201,29 +295,34 @@ impl Painter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint<'p>(
-        &mut self,
-        stage: &Stage<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
-        draw: &Draw,
-        mesh: (Mesh, &wgpu::Buffer, &std::ops::Range<u32>, Option<&wgpu::Buffer>),
-        find: &dyn Fn(&Input) -> Option<&'p Picture>,
-        look: (Option<Blending>, bool, bool),
-    ) {
+    // Lets go of pictures that may have been replaced.
+    pub fn release(&mut self) {
+        self.bound = None;
+    }
+
+    fn forget(&mut self) {
+        self.seen = None;
+    }
+
+    // Prepares the numbers for `stroke`, and tells whether it would draw the same as the last time. That the pictures
+    // the layer itself has made are the same is for the layer to know.
+    pub fn repeats(&mut self, stage: &Stage<'_>, draw: &Draw, find: Find<'_, '_>) -> bool {
         let blank = stage.library.blank();
         let mut draw = draw.clone();
-        let mut pictures: Vec<&Picture> = Vec::with_capacity(self.inputs.len());
+        let (mut keys, mut steady, mut alone) = (Vec::with_capacity(self.inputs.len()), true, true);
         for (input, slot) in self.inputs.iter().zip(self.compiled.slots()) {
-            let picture = match input {
-                Input::Sheet(sheet) => sheet.at(draw.seconds).0,
-                other => find(other).unwrap_or(&blank.pictures[0]),
-            };
+            let picture = input.picture(draw.seconds, find, &blank);
             if let Some(slot) = slot {
                 draw.resolutions[*slot] = Vec4::from_array(picture.resolution());
             }
-            pictures.push(picture);
+            match input {
+                Input::Sheet(sheet) => {
+                    keys.push(picture.key);
+                    steady &= !sheet.moving;
+                }
+                Input::FrameBuffer | Input::Layer(_) => alone = false,
+                Input::Previous | Input::Buffer(_) => {}
+            }
         }
         for (slot, name) in self.compiled.shader.textures.iter().enumerate() {
             let read = self.compiled.slots().contains(&Some(slot));
@@ -233,24 +332,53 @@ impl Painter {
                 draw.resolutions[slot] = Vec4::from_array(stage.library.sheet(name).pictures[0].resolution());
             }
         }
+        let same = self.uniforms.fill(stage.frame, &draw);
+        let known = self.seen.replace(keys);
+        self.same = same && steady && known == self.seen;
+        return self.same && alone;
+    }
+
+    pub fn draw(
+        &mut self,
+        stage: &Stage<'_>,
+        draw: &Draw,
+        mesh: Shape,
+        find: Find<'_, '_>,
+        look: (Option<Blending>, bool, bool),
+    ) -> Stroke {
+        self.repeats(stage, draw, find);
+        return self.stroke(stage, stage.format, draw.seconds, mesh, find, look);
+    }
+
+    fn stroke(
+        &mut self,
+        stage: &Stage<'_>,
+        format: wgpu::TextureFormat,
+        seconds: f64,
+        mesh: Shape,
+        find: Find<'_, '_>,
+        look: (Option<Blending>, bool, bool),
+    ) -> Stroke {
+        let blank = stage.library.blank();
+        let pictures: Vec<&Picture> = self.inputs.iter().map(|input| input.picture(seconds, find, &blank)).collect();
         let (blending, clamped, premultiplied) = look;
+        stage.painters.borrow_mut().push(self.key);
+        stage.moves.set(stage.moves.get() || !self.same);
         let gpu = stage.library.gpu();
-        self.uniforms.write(gpu, stage.frame, &draw);
+        let mut batch = stage.library.batch();
+        let places = self.uniforms.send(gpu, &mut batch);
+        let numbers = self.compiled.numbers(gpu, &batch);
+        drop(batch);
         let (kind, vertices, range, indices) = mesh;
         let blending = blending.unwrap_or(self.blending);
-        let pipeline = self.compiled.pipeline(gpu, (format, blending, kind, premultiplied));
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &self.uniforms.group, &[]);
-        pass.set_bind_group(1, &self.compiled.bind(gpu, &pictures, clamped), &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_vertex_buffer(1, stage.library.zeros().slice(..));
-        match indices {
-            Some(indices) => {
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(range.clone(), 0, 0..1);
-            }
-            None => pass.draw(range.clone(), 0..1),
-        }
+        return Stroke {
+            pipeline: self.compiled.pipeline(gpu, (format, blending, kind, premultiplied)),
+            numbers: (numbers, places),
+            pictures: Bound::renew(&mut self.bound, gpu, &self.compiled, &pictures, clamped).clone(),
+            vertices,
+            indices,
+            range,
+        };
     }
 }
 
@@ -420,9 +548,12 @@ impl Layer {
             base,
             chains,
             finish,
-            composite: None,
-            limit: 0,
+            slots: Vec::new(),
             current: 0,
+            kept: None,
+            active: Vec::new(),
+            calm: 0,
+            limit: 0,
             unit: library.vertices(&quad(Vec2::splat(2.0), Vec2::ONE)),
             quad: library.vertices(&quad(size, Vec2::ONE)),
             base_quad: library.vertices(&if passthrough { quad(Vec2::splat(2.0), Vec2::ONE) } else { quad(size, uv) }),
@@ -494,6 +625,11 @@ impl Layer {
         }
     }
 
+    pub fn release(&mut self) {
+        let steps = self.chains.iter_mut().flat_map(|chain| &mut chain.moves).filter_map(Move::painter);
+        steps.chain(&mut self.finish).chain([&mut self.base]).for_each(Painter::release);
+    }
+
     pub fn anchor(&self, name: &str) -> Option<Mat4> {
         let skin = self.skin.as_ref()?;
         return skin.puppet.anchor(name, &skin.placed);
@@ -511,7 +647,7 @@ impl Layer {
     }
 
     pub fn result(&self) -> Option<&Picture> {
-        return self.composite.as_ref().map(|pair| &pair[self.current]);
+        return self.slots.get(self.current);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -558,10 +694,8 @@ impl Layer {
         let plain = !active && !self.referenced && !self.blended && self.skin.is_none();
         if self.finish.is_none() || plain {
             if visible && !self.passthrough {
-                let (kind, vertices, range, indices) = shape(&self.base_quad);
-                let mut pass = stage.scene_pass(encoder);
-                let mesh = (kind, &vertices, &range, indices.as_ref());
-                self.base.paint(stage, &mut pass, stage.format, &draw, mesh, &outside, (None, true, false));
+                let mesh = shape(&self.base_quad);
+                stage.show(self.base.draw(stage, &draw, mesh, &outside, (None, true, false)));
             }
             return;
         }
@@ -569,43 +703,59 @@ impl Layer {
             return;
         }
         let gpu = stage.library.gpu();
+        let (width, height) = pixels(self.size, 1.0);
+        let canvas = || gpu.canvas(width, height, stage.limit, stage.format);
         if self.limit != stage.limit {
             self.limit = stage.limit;
-            self.composite = None;
+            self.slots = vec![canvas()];
+            self.kept = None;
             self.chains.iter_mut().for_each(|chain| chain.buffers.clear());
         }
         for chain in self.chains.iter_mut().filter(|chain| chain.visible) {
             chain.prepare(stage, self.size);
         }
-        let pair = self.composite.get_or_insert_with(|| {
-            let (width, height) = pixels(self.size, 1.0);
-            return [(); 2].map(|()| gpu.canvas(width, height, stage.limit, stage.format));
-        });
         let projection = if self.passthrough { draw.effect_texture } else { flat(self.size) };
         let inner = Draw { projection, ..draw.clone() };
-        {
-            let mut pass = open(encoder, &pair[0], Some(wgpu::Color::TRANSPARENT));
-            let mesh = (Mesh::Quad, &self.base_quad, &(0..6), None);
-            self.base.paint(
-                stage,
-                &mut pass,
-                stage.format,
-                &inner,
-                mesh,
-                &outside,
-                (Some(Blending::Normal), true, false),
-            );
-        }
-        self.current = 0;
         let copied = Draw { projection: Mat4::IDENTITY, effect: effect_texture, color: Vec4::ONE, ..draw.clone() };
         let shown = Draw { color: Vec4::ONE, ..draw.clone() };
         let straight = visible && !self.referenced && !self.blended && self.skin.is_none();
-        let end = self.chains.iter().rposition(|chain| chain.visible).filter(|_| straight);
+        let active: Vec<usize> = (0..self.chains.len()).filter(|number| self.chains[*number].visible).collect();
+        let end = active.last().copied().filter(|_| straight).map(|number| {
+            let closes = |step: &Move| matches!(step, Move::Draw { target: None, .. });
+            return (number, self.chains[number].moves.iter().rposition(closes));
+        });
+        let last = |number: usize| end.filter(|(end, _)| *end == number).and_then(|(_, position)| position);
+        // How many effects, counted from the first, would draw the same as in the last frame.
+        let same_effects = std::mem::replace(&mut self.active, active.clone()) == active;
+        let mut steady = (self.base.repeats(stage, &inner, &outside) && same_effects).then_some(0);
+        for (place, number) in active.iter().enumerate() {
+            let chain = &mut self.chains[*number];
+            let same = chain.repeats(stage, (&copied, &shown), &self.slots[0], &outside, last(*number));
+            if same && steady == Some(place) && last(*number).is_none() {
+                steady = Some(place + 1);
+            }
+        }
+        self.kept = self.kept.filter(|kept| steady.is_some_and(|steady| kept.effects <= steady));
+        let begin = if let Some(kept) = self.kept {
+            self.current = kept.slot;
+            kept.effects
+        } else {
+            let mesh = (Mesh::Quad, self.base_quad.clone(), 0..6, None);
+            let look = (Some(Blending::Normal), true, false);
+            let stroke = self.base.stroke(stage, stage.format, self.seconds, mesh, &outside, look);
+            stage.hide(encoder, &self.slots[0], &stroke);
+            self.current = 0;
+            self.kept = steady.map(|_| Kept { slot: 0, effects: 0 });
+            0
+        };
         let mut done = false;
-        for (number, chain) in self.chains.iter_mut().enumerate().filter(|(_, chain)| chain.visible) {
-            let end = Some(number) == end;
-            let last = chain.moves.iter().rposition(|step| matches!(step, Move::Draw { target: None, .. }));
-            for (position, step) in chain.moves.iter_mut().enumerate() {
+        for (place, number) in active.into_iter().enumerate().skip(begin) {
+            let last = last(number);
+            let chain = &mut self.chains[number];
+            let count = chain.moves.len();
+            stage.moves.set(stage.moves.get() || chain.remembers);
+            let skipped = if steady.is_some_and(|steady| place <= steady) { chain.still } else { 0 };
+            for (position, step) in chain.moves.iter_mut().enumerate().skip(skipped) {
                 let (painter, target) = match step {
                     Move::Draw { painter, target } => (painter, target),
                     Move::Copy { source, target } => {
@@ -615,49 +765,70 @@ impl Layer {
                         continue;
                     }
                 };
-                let previous = &pair[self.current];
+                let closes = Some(position) == last;
+                let next = if closes || target.is_some() {
+                    self.current
+                } else {
+                    spare(&mut self.slots, [Some(self.current), self.kept.map(|kept| kept.slot)], &canvas)
+                };
+                let previous = &self.slots[self.current];
                 let find = finder(|input| match input {
                     Input::Previous => Some(previous),
                     Input::Buffer(name) => chain.buffers.get(name.as_str()),
                     other => outside(other),
                 });
-                if end && Some(position) == last {
-                    let mut pass = stage.scene_pass(encoder);
-                    let mesh = (Mesh::Quad, &self.quad, &(0..6), None);
+                if closes {
+                    let mesh = (Mesh::Quad, self.quad.clone(), 0..6, None);
                     let look = (Some(self.blending), true, false);
-                    painter.paint(stage, &mut pass, stage.format, &shown, mesh, &find, look);
+                    stage.show(painter.stroke(stage, stage.format, self.seconds, mesh, &find, look));
                     done = true;
+                    if position + 1 < count {
+                        // The next steps may draw into a buffer this one reads.
+                        stage.flush(encoder);
+                    }
                     continue;
                 }
-                let output = match target {
-                    Some(name) => chain.buffers.get(name.as_str()),
-                    None => Some(&pair[1 - self.current]),
-                };
+                let output = target.as_ref().map_or(Some(&self.slots[next]), |name| chain.buffers.get(name.as_str()));
                 let Some(output) = output else { continue };
-                let mut pass = open(encoder, output, Some(wgpu::Color::TRANSPARENT));
-                let mesh = (Mesh::Quad, &self.unit, &(0..6), None);
+                let mesh = (Mesh::Quad, self.unit.clone(), 0..6, None);
                 let look = (Some(Blending::Normal), false, false);
-                painter.paint(stage, &mut pass, output.texture.format(), &copied, mesh, &find, look);
-                drop(pass);
-                if target.is_none() {
-                    self.current = 1 - self.current;
-                }
+                let stroke = painter.stroke(stage, output.texture.format(), self.seconds, mesh, &find, look);
+                stage.hide(encoder, output, &stroke);
+                self.current = next;
+            }
+            if steady.is_some_and(|steady| place < steady) {
+                self.kept = Some(Kept { slot: self.current, effects: place + 1 });
             }
         }
-        if !visible || done {
-            return;
+        if let Some(finish) = self.finish.as_mut().filter(|_| visible && !done) {
+            let previous = &self.slots[self.current];
+            let find = finder(|input| if matches!(input, Input::Previous) { Some(previous) } else { outside(input) });
+            stage.show(finish.draw(stage, &shown, shape(&self.quad), &find, (Some(self.blending), true, false)));
         }
-        let (kind, vertices, range, indices) = shape(&self.quad);
-        let previous = &pair[self.current];
-        let find = finder(|input| if matches!(input, Input::Previous) { Some(previous) } else { outside(input) });
-        if let Some(finish) = &mut self.finish {
-            let mut pass = stage.scene_pass(encoder);
-            let mesh = (kind, &vertices, &range, indices.as_ref());
-            finish.paint(stage, &mut pass, stage.format, &shown, mesh, &find, (Some(self.blending), true, false));
+        self.rest();
+    }
+
+    // When nothing has changed for a while, only the kept picture is worth its memory.
+    fn rest(&mut self) {
+        let resting = self.kept.filter(|kept| kept.slot == self.current);
+        self.calm = if resting.is_some() { self.calm.saturating_add(1) } else { 0 };
+        if let Some(kept) = resting.filter(|_| self.calm == CALM) {
+            self.release();
+            self.slots.swap(0, kept.slot);
+            self.slots.truncate(1);
+            (self.current, self.kept) = (0, Some(Kept { slot: 0, ..kept }));
         }
     }
 }
 
+// A picture to draw into, other than the busy ones.
+fn spare(slots: &mut Vec<Picture>, busy: [Option<usize>; 2], canvas: &dyn Fn() -> Picture) -> usize {
+    let free = (0..=busy.len()).find(|slot| !busy.contains(&Some(*slot))).unwrap_or(0);
+    while slots.len() <= free {
+        slots.push(canvas());
+    }
+    return free;
+}
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pixels(size: Vec2, divisor: f32) -> (u32, u32) {
     let whole = |length: f32| (length / divisor).round().clamp(1.0, 16_384.0) as u32;
@@ -684,23 +855,53 @@ fn buffer_format(name: &str, scene: wgpu::TextureFormat) -> wgpu::TextureFormat 
 
 impl Chain {
     fn new(library: &Library, effect: &EffectUse, layer: i64) -> Self {
-        let mut chain =
-            Self { moves: Vec::new(), visible: effect.visible, plans: Vec::new(), buffers: BTreeMap::new() };
+        let mut chain = Self {
+            moves: Vec::new(),
+            visible: effect.visible,
+            plans: Vec::new(),
+            buffers: BTreeMap::new(),
+            remembers: false,
+            lasting: 0,
+            still: 0,
+        };
         if let Err(error) = chain.fill(library, effect, layer) {
             library.report(&format!("the effect “{}” is left out: {error}", effect.file));
             chain.moves.clear();
-            chain.buffers.clear();
         }
         chain.visible &= !chain.moves.is_empty();
+        let steps: Vec<(Vec<&str>, Option<&str>)> = chain.moves.iter().map(Move::uses).collect();
+        let (remembers, lasting) = habits(&steps, &chain.plans);
+        (chain.remembers, chain.lasting) = (remembers, lasting);
         return chain;
     }
 
+    // Prepares every pass, and tells whether all of them would draw the same as in the last frame.
+    fn repeats(
+        &mut self,
+        stage: &Stage<'_>,
+        (copied, shown): (&Draw, &Draw),
+        previous: &Picture,
+        outside: Find<'_, '_>,
+        last: Option<usize>,
+    ) -> bool {
+        let mut same = true;
+        self.still = 0;
+        for (position, step) in self.moves.iter_mut().enumerate() {
+            if let Some(painter) = step.painter() {
+                let find = finder(|input| match input {
+                    Input::Previous => Some(previous),
+                    Input::Buffer(name) => self.buffers.get(name.as_str()),
+                    other => outside(other),
+                });
+                same &= painter.repeats(stage, if Some(position) == last { shown } else { copied }, &find);
+            }
+            self.still += usize::from(same && position < self.lasting);
+        }
+        return same && !self.remembers;
+    }
+
     fn retune(&mut self, constants: &[BTreeMap<String, Data>]) {
-        let painters = self.moves.iter_mut().filter_map(|step| match step {
-            Move::Draw { painter, .. } => Some(painter),
-            Move::Copy { .. } => None,
-        });
-        for (painter, list) in painters.zip(constants) {
+        for (painter, list) in self.moves.iter_mut().filter_map(Move::painter).zip(constants) {
             for (name, value) in list {
                 painter.set(name, value);
             }
@@ -708,9 +909,10 @@ impl Chain {
     }
 
     fn prepare(&mut self, stage: &Stage<'_>, size: Vec2) {
-        if self.buffers.len() >= self.plans.len() {
+        if self.plans.iter().all(|buffer| self.buffers.contains_key(&buffer.name)) {
             return;
         }
+        self.moves.iter_mut().filter_map(Move::painter).for_each(Painter::forget);
         for buffer in &self.plans {
             let (width, height) = match buffer.fit {
                 #[allow(clippy::cast_precision_loss)]
@@ -773,6 +975,19 @@ mod tests {
         assert_eq!(list[25..], [2.0, -1.0, 0.0, 0.5, 1.0]);
         let corner = flat(Vec2::new(4.0, 2.0)) * Vec4::new(-2.0, 1.0, 0.0, 1.0);
         assert_eq!(corner, Vec4::new(-1.0, 1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn effects_are_repeated_only_when_they_have_to_be() {
+        let buffer = |name: &str| Buffer { name: name.into(), scale: 1.0, format: String::new(), fit: None };
+        let buffers = ["half", "blurred"].map(buffer);
+        let blur = [(vec![], Some("half")), (vec!["half"], Some("blurred")), (vec!["blurred"], None)];
+        assert_eq!(habits(&blur, &buffers), (false, 2), "both buffers still hold what was drawn");
+        let twice = [(vec![], Some("half")), (vec!["half"], Some("blurred")), (vec!["blurred"], Some("half"))];
+        assert_eq!(habits(&twice, &buffers), (false, 0), "the first picture is painted over");
+        let trail = [(vec!["half"], Some("blurred")), (vec!["blurred"], Some("half")), (vec!["half"], None)];
+        assert_eq!(habits(&trail, &buffers), (true, 0), "it goes on from the last frame");
+        assert_eq!(habits(&[(vec!["gone"], None)], &buffers), (false, 0), "a buffer that is not there tells nothing");
     }
 
     #[test]

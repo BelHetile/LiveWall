@@ -91,16 +91,27 @@ pub struct Bloom {
     pub tint: [f32; 3],
 }
 
+// What a step was given last. It mostly gets the same in the next frame.
+struct Slot {
+    buffer: wgpu::Buffer,
+    settings: Option<[f32; 8]>,
+    group: Option<(u64, wgpu::BindGroup)>,
+}
+
 pub struct Post {
     module: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
     pipelines: HashMap<(Work, wgpu::TextureFormat), wgpu::RenderPipeline>,
-    settings: Vec<wgpu::Buffer>,
+    slots: Vec<Slot>,
     halves: Option<[Picture; 2]>,
 }
 
 const STEPS: usize = 5;
 const DIVISOR: u32 = 4;
+
+fn from(picture: &Picture) -> (&wgpu::TextureView, Option<u64>) {
+    return (&picture.view, Some(picture.key));
+}
 
 impl Post {
     pub fn new(gpu: &Gpu) -> Self {
@@ -136,17 +147,16 @@ impl Post {
                 ),
             ],
         });
-        let settings = (0..STEPS)
-            .map(|_| {
-                return gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("post"),
-                    size: 32,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            })
-            .collect();
-        return Self { module, layout, pipelines: HashMap::new(), settings, halves: None };
+        let slot = |_| {
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            return Slot { buffer, settings: None, group: None };
+        };
+        return Self { module, layout, pipelines: HashMap::new(), slots: (0..STEPS).map(slot).collect(), halves: None };
     }
 
     fn pipeline(&mut self, gpu: &Gpu, work: Work, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -198,21 +208,28 @@ impl Post {
         encoder: &mut wgpu::CommandEncoder,
         work: Work,
         number: usize,
-        source: &wgpu::TextureView,
+        (source, key): (&wgpu::TextureView, Option<u64>),
         target: (&wgpu::TextureView, wgpu::TextureFormat),
         settings: [f32; 8],
     ) {
-        let bytes: Vec<u8> = settings.iter().flat_map(|value| value.to_le_bytes()).collect();
-        gpu.queue.write_buffer(&self.settings[number], 0, &bytes);
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(gpu.sampler(true, true)) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.settings[number].as_entire_binding() },
-            ],
+        let slot = &mut self.slots[number];
+        if slot.settings.replace(settings) != Some(settings) {
+            gpu.queue.write_buffer(&slot.buffer, 0, bytemuck::cast_slice(&settings));
+        }
+        let known = slot.group.take().filter(|(known, _)| Some(*known) == key).map(|(_, group)| group);
+        let group = known.unwrap_or_else(|| {
+            let sampler = wgpu::BindingResource::Sampler(gpu.sampler(true, true));
+            return gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
+                    wgpu::BindGroupEntry { binding: 1, resource: sampler },
+                    wgpu::BindGroupEntry { binding: 2, resource: slot.buffer.as_entire_binding() },
+                ],
+            });
         });
+        slot.group = key.map(|key| (key, group.clone()));
         let load = if work == Work::Glow { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
         let pipeline = self.pipeline(gpu, work, target.1);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -243,11 +260,12 @@ impl Post {
             return [tint[0], tint[1], tint[2], bloom.threshold, across, down, bloom.strength, 0.0];
         };
         let (across, down) = (1.0 / halves[0].size[0], 1.0 / halves[0].size[1]);
-        let (first, second) = ((&halves[0].view, format), (&halves[1].view, format));
-        self.run(gpu, encoder, Work::Bright, 0, &scene.view, first, settings(1.0 / scene.size[0], 1.0 / scene.size[1]));
-        self.run(gpu, encoder, Work::Blur, 1, first.0, second, settings(across, 0.0));
-        self.run(gpu, encoder, Work::Blur, 2, second.0, first, settings(0.0, down));
-        self.run(gpu, encoder, Work::Glow, 3, first.0, (&scene.view, format), settings(0.0, 0.0));
+        let [first, second] = &halves;
+        let bright = settings(1.0 / scene.size[0], 1.0 / scene.size[1]);
+        self.run(gpu, encoder, Work::Bright, 0, from(scene), (&first.view, format), bright);
+        self.run(gpu, encoder, Work::Blur, 1, from(first), (&second.view, format), settings(across, 0.0));
+        self.run(gpu, encoder, Work::Blur, 2, from(second), (&first.view, format), settings(0.0, down));
+        self.run(gpu, encoder, Work::Glow, 3, from(first), (&scene.view, format), settings(0.0, 0.0));
         self.halves = Some(halves);
     }
 
@@ -262,7 +280,7 @@ impl Post {
         };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mips") });
         for level in 1..picture.texture.mip_level_count() {
-            self.run(gpu, &mut encoder, Work::Copy, 0, &view(level - 1), (&view(level), format), [0.0; 8]);
+            self.run(gpu, &mut encoder, Work::Copy, 0, (&view(level - 1), None), (&view(level), format), [0.0; 8]);
         }
         gpu.queue.submit([encoder.finish()]);
     }
@@ -274,6 +292,6 @@ impl Post {
         scene: &Picture,
         target: (&wgpu::TextureView, wgpu::TextureFormat),
     ) {
-        self.run(gpu, encoder, Work::Show, 4, &scene.view, target, [0.0; 8]);
+        self.run(gpu, encoder, Work::Show, 4, from(scene), target, [0.0; 8]);
     }
 }

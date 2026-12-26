@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::Error;
 use crate::material::{Blending, SLOTS, Shader};
-use crate::render::gpu::{Gpu, Picture};
+use crate::render::gpu::{Batch, Gpu, Picture};
 use crate::shader::emit::Module;
 use crate::shader::types::{Scalar, Type};
 use crate::spectrum::Levels;
@@ -24,6 +25,7 @@ type Stream = (&'static str, wgpu::VertexFormat, u64);
 const FLOAT2: wgpu::VertexFormat = wgpu::VertexFormat::Float32x2;
 const FLOAT3: wgpu::VertexFormat = wgpu::VertexFormat::Float32x3;
 const FLOAT4: wgpu::VertexFormat = wgpu::VertexFormat::Float32x4;
+const LEAST_NUMBERS: usize = 16;
 
 impl Mesh {
     fn streams(self) -> &'static [Stream] {
@@ -412,6 +414,32 @@ impl Plan {
 
 type PipelineKey = (wgpu::TextureFormat, Blending, Mesh, bool);
 
+// Everything one draw needs. It can wait for the pass it belongs to.
+pub struct Stroke {
+    pub pipeline: Rc<wgpu::RenderPipeline>,
+    pub numbers: (wgpu::BindGroup, [u32; 2]),
+    pub pictures: wgpu::BindGroup,
+    pub vertices: wgpu::Buffer,
+    pub indices: Option<wgpu::Buffer>,
+    pub range: Range<u32>,
+}
+
+impl Stroke {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.numbers.0, &self.numbers.1);
+        pass.set_bind_group(1, &self.pictures, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        match &self.indices {
+            Some(indices) => {
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(self.range.clone(), 0, 0..1);
+            }
+            None => pass.draw(self.range.clone(), 0..1),
+        }
+    }
+}
+
 pub struct Compiled {
     pub shader: Shader,
     vertex: wgpu::ShaderModule,
@@ -420,6 +448,7 @@ pub struct Compiled {
     textures: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     pipelines: RefCell<HashMap<PipelineKey, Rc<wgpu::RenderPipeline>>>,
+    numbers: RefCell<Option<(u64, wgpu::BindGroup)>>,
     slots: Vec<Option<usize>>,
     pub listens: bool,
 }
@@ -433,6 +462,10 @@ impl Compiled {
         if !shader.program.vertex.textures.is_empty() {
             return Err(Error::Unsupported("a texture in a vertex shader".to_string()));
         }
+        let most = shader.program.vertex.uniform_size.max(shader.program.fragment.uniform_size);
+        if most as u64 > gpu.device.limits().max_uniform_buffer_binding_size {
+            return Err(Error::Unsupported("a shader with so many numbers".to_string()));
+        }
         let guard = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = |label: &str, code: &str| {
             return gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -442,24 +475,17 @@ impl Compiled {
         };
         let vertex = module("vertex", &shader.program.vertex.code);
         let fragment = module("fragment", &shader.program.fragment.code);
-        let mut entries = Vec::new();
-        for (binding, visibility, size) in [
-            (0, wgpu::ShaderStages::VERTEX, shader.program.vertex.uniform_size),
-            (1, wgpu::ShaderStages::FRAGMENT, shader.program.fragment.uniform_size),
-        ] {
-            if size > 0 {
-                entries.push(wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                });
-            }
-        }
+        let numbers = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let entries = [numbers(0, wgpu::ShaderStages::VERTEX), numbers(1, wgpu::ShaderStages::FRAGMENT)];
         let group = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             let descriptor = wgpu::BindGroupLayoutDescriptor { label: Some(label), entries };
             return gpu.device.create_bind_group_layout(&descriptor);
@@ -493,10 +519,10 @@ impl Compiled {
             return Err(Error::Gpu(error.to_string()));
         }
         let slots = shader.program.fragment.textures.iter().map(|name| slot(name)).collect();
-        let pipelines = RefCell::new(HashMap::new());
+        let (pipelines, numbers) = (RefCell::new(HashMap::new()), RefCell::new(None));
         let mut named = shader.program.vertex.uniforms.iter().chain(&shader.program.fragment.uniforms);
         let listens = named.any(|uniform| matches!(builtin(&uniform.name), Some(Builtin::Spectrum { .. })));
-        return Ok(Self { shader, vertex, fragment, uniforms, textures, layout, pipelines, slots, listens });
+        return Ok(Self { shader, vertex, fragment, uniforms, textures, layout, pipelines, numbers, slots, listens });
     }
 
     pub fn slots(&self) -> &[Option<usize>] {
@@ -571,6 +597,27 @@ impl Compiled {
         return pipeline;
     }
 
+    // Every pass finds its numbers in the same buffer, only in other places.
+    pub fn numbers(&self, gpu: &Gpu, batch: &Batch) -> wgpu::BindGroup {
+        let mut known = self.numbers.borrow_mut();
+        if let Some((_, group)) = known.as_ref().filter(|(key, _)| *key == batch.key) {
+            return group.clone();
+        }
+        let part = |binding: u32, size: usize| {
+            let size = wgpu::BufferSize::new(size.max(LEAST_NUMBERS) as u64);
+            let part = wgpu::BufferBinding { buffer: &batch.buffer, offset: 0, size };
+            return wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::Buffer(part) };
+        };
+        let program = &self.shader.program;
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniforms"),
+            layout: &self.uniforms,
+            entries: &[part(0, program.vertex.uniform_size), part(1, program.fragment.uniform_size)],
+        });
+        *known = Some((batch.key, group.clone()));
+        return group;
+    }
+
     pub fn bind(&self, gpu: &Gpu, pictures: &[&Picture], clamped: bool) -> wgpu::BindGroup {
         let mut entries = Vec::new();
         for (index, picture) in pictures.iter().enumerate() {
@@ -609,39 +656,17 @@ fn blend(blending: Blending, premultiplied: bool) -> Option<wgpu::BlendState> {
 pub struct Uniforms {
     pub constants: Vec<Constant>,
     plans: [Plan; 2],
-    buffers: [Option<wgpu::Buffer>; 2],
-    pub group: wgpu::BindGroup,
-    scratch: Vec<u8>,
+    bytes: [Vec<u8>; 2],
+    last: [Vec<u8>; 2],
 }
 
 impl Uniforms {
-    pub fn new(gpu: &Gpu, compiled: &Compiled, given: &[Constant]) -> Self {
+    pub fn new(compiled: &Compiled, given: &[Constant]) -> Self {
         let mut constants = Vec::new();
         let program = &compiled.shader.program;
         let plans = [&program.vertex, &program.fragment]
             .map(|module| Plan::new(module, &compiled.shader, &mut constants, given));
-        let buffers = [&plans[0], &plans[1]].map(|plan| {
-            return (plan.size > 0).then(|| {
-                return gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("uniforms"),
-                    size: plan.size as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            });
-        });
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
-            .iter()
-            .zip(0..)
-            .filter_map(|(buffer, binding)| buffer.as_ref().map(|buffer| (buffer, binding)))
-            .map(|(buffer, binding)| wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() })
-            .collect();
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniforms"),
-            layout: &compiled.uniforms,
-            entries: &entries,
-        });
-        return Self { constants, plans, buffers, group, scratch: Vec::new() };
+        return Self { constants, plans, bytes: Default::default(), last: Default::default() };
     }
 
     pub fn set(&mut self, name: &str, value: &Data) {
@@ -650,13 +675,17 @@ impl Uniforms {
         }
     }
 
-    pub fn write(&mut self, gpu: &Gpu, frame: &Frame, draw: &Draw) {
-        for (plan, buffer) in self.plans.iter().zip(&self.buffers) {
-            if let Some(buffer) = buffer {
-                plan.fill(&self.constants, frame, draw, &mut self.scratch);
-                gpu.queue.write_buffer(buffer, 0, &self.scratch);
-            }
+    // Writes the numbers down, and tells whether they are the same as the last time.
+    pub fn fill(&mut self, frame: &Frame, draw: &Draw) -> bool {
+        std::mem::swap(&mut self.bytes, &mut self.last);
+        for (plan, bytes) in self.plans.iter().zip(&mut self.bytes) {
+            plan.fill(&self.constants, frame, draw, bytes);
         }
+        return self.bytes == self.last;
+    }
+
+    pub fn send(&self, gpu: &Gpu, batch: &mut Batch) -> [u32; 2] {
+        return batch.add(gpu, [&self.bytes[0], &self.bytes[1]]);
     }
 }
 
