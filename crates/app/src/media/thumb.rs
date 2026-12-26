@@ -1,19 +1,19 @@
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
-use objc2_core_foundation::{CFDictionary, CFMutableData, CFRetained, CFString, CGSize};
+use objc2_core_foundation::{CFDictionary, CFRetained, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimePositiveInfinity};
 use objc2_foundation::NSError;
-use objc2_image_io::{CGImageDestination, CGImageSource};
-use tempfile::NamedTempFile;
+use objc2_image_io::CGImageSource;
 use uuid::Uuid;
 
+use crate::atomic;
 use crate::cf::{cf_file_url, file_url};
 use crate::media::av::{CM_TIMESCALE, thumbnail_options};
-use crate::media::limiter;
+use crate::media::{encode_image, limiter};
 use crate::model::ItemKind;
 
 const MAX_PX: u16 = 480;
@@ -61,7 +61,8 @@ fn generate(kind: ItemKind, path: &Path, duration: f64, dest: &Path) -> io::Resu
         ItemKind::Video => video_frame(path, duration)?,
         ItemKind::Gif | ItemKind::Image => image_frame(path)?,
     };
-    return write_jpeg(&image, dest);
+    let bytes = encode_image(&image, JPEG_TYPE, "thumbnail")?;
+    return atomic::write(dest, &bytes);
 }
 
 fn video_frame(path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
@@ -109,27 +110,6 @@ fn image_frame(path: &Path) -> io::Result<CFRetained<CGImage>> {
     let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
     return unsafe { source.thumbnail_at_index(0, Some(options)) }
         .ok_or_else(|| io::Error::other("cannot render thumbnail"));
-}
-
-fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
-    let data = CFMutableData::new(None, 0)
-        .ok_or_else(|| io::Error::other("cannot allocate thumbnail data"))?;
-    let kind = CFString::from_str(JPEG_TYPE);
-    let destination = unsafe { CGImageDestination::with_data(&data, &kind, 1, None) }
-        .ok_or_else(|| io::Error::other("cannot create image destination"))?;
-    unsafe { destination.add_image(image, None) };
-    if !unsafe { destination.finalize() } {
-        return Err(io::Error::other("cannot finalize thumbnail"));
-    }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0))
-    };
-    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(dest).map_err(|error| error.error)?;
-    return Ok(());
 }
 
 #[cfg(test)]

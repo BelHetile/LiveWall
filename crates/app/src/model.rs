@@ -152,7 +152,7 @@ impl Library {
         icon: Option<String>,
         color: Option<String>,
     ) -> bool {
-        let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) else {
+        let Some(folder) = self.folder_mut(id) else {
             return false;
         };
         folder.icon = icon;
@@ -263,8 +263,32 @@ impl Library {
         return id;
     }
 
+    pub fn item(&self, id: ItemId) -> Option<&Item> {
+        return self.items.iter().find(|item| item.id == id);
+    }
+
+    pub fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
+        return self.items.iter_mut().find(|item| item.id == id);
+    }
+
+    pub fn folder(&self, id: FolderId) -> Option<&Folder> {
+        return self.folders.iter().find(|folder| folder.id == id);
+    }
+
+    pub fn folder_mut(&mut self, id: FolderId) -> Option<&mut Folder> {
+        return self.folders.iter_mut().find(|folder| folder.id == id);
+    }
+
+    pub fn lock_assignment(&self, item: ItemId, time: Option<f32>) -> Option<LockAssignment> {
+        let entry = self.item(item)?;
+        return Some(LockAssignment {
+            item,
+            time: time.unwrap_or(entry.still_time).max(0.0),
+        });
+    }
+
     pub fn rename_item(&mut self, id: ItemId, title: String) -> bool {
-        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+        let Some(item) = self.item_mut(id) else {
             return false;
         };
         item.title = title;
@@ -283,11 +307,11 @@ impl Library {
     }
 
     pub fn has_folder(&self, id: FolderId) -> bool {
-        return self.folders.iter().any(|folder| folder.id == id);
+        return self.folder(id).is_some();
     }
 
     pub fn rename_folder(&mut self, id: FolderId, name: String) -> bool {
-        let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) else {
+        let Some(folder) = self.folder_mut(id) else {
             return false;
         };
         folder.name = name;

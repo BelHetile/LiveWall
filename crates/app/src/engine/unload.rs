@@ -134,7 +134,7 @@ impl Engine {
     }
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+        let Some(entry) = library.item(item) else {
             return;
         };
         let video = VideoNode::new(self.mtm, item, &entry.path);
@@ -166,7 +166,7 @@ impl Engine {
             self.unload.reschedule(item, paused, stop_after);
             return;
         }
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+        let Some(entry) = library.item(item) else {
             return;
         };
         let time = video.current_time();

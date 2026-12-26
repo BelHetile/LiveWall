@@ -1,20 +1,18 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::UNIX_EPOCH;
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
-use objc2_core_foundation::{CFMutableData, CFRetained, CFString};
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimeZero};
 use objc2_foundation::NSError;
-use objc2_image_io::CGImageDestination;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 
 use crate::app::{Event, post};
+use crate::atomic;
 use crate::cf::file_url;
 use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
@@ -104,7 +102,9 @@ fn spawn_frame(item: ItemId, path: &str, dest: PathBuf) {
 }
 
 fn finish(item: ItemId, image: &CFRetained<CGImage>, dest: &Path) {
-    match write_png(image, dest) {
+    let written = crate::media::encode_image(image, PNG_TYPE, "still")
+        .and_then(|bytes| atomic::write(dest, &bytes));
+    match written {
         Ok(()) => post(Event::StillReady {
             item,
             path: dest.to_path_buf(),
@@ -120,27 +120,6 @@ fn failed(dest: &Path) {
     post(Event::StillFailed {
         path: dest.to_string_lossy().into_owned(),
     });
-}
-
-fn write_png(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
-    let data = CFMutableData::new(None, 0)
-        .ok_or_else(|| io::Error::other("cannot allocate still data"))?;
-    let kind = CFString::from_str(PNG_TYPE);
-    let destination = unsafe { CGImageDestination::with_data(&data, &kind, 1, None) }
-        .ok_or_else(|| io::Error::other("cannot create image destination"))?;
-    unsafe { destination.add_image(image, None) };
-    if !unsafe { destination.finalize() } {
-        return Err(io::Error::other("cannot finalize still"));
-    }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0))
-    };
-    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(dest).map_err(|error| error.error)?;
-    return Ok(());
 }
 
 #[cfg(test)]

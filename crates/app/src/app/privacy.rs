@@ -20,11 +20,7 @@ pub struct LibraryView<'a> {
 
 impl Library {
     pub fn is_locked_folder(&self, folder: Option<FolderId>) -> bool {
-        return folder.is_some_and(|id| {
-            self.folders
-                .iter()
-                .any(|candidate| candidate.id == id && candidate.locked)
-        });
+        return folder.is_some_and(|id| self.folder(id).is_some_and(|folder| folder.locked));
     }
 
     pub fn is_private(&self, item: &Item) -> bool {
@@ -32,11 +28,7 @@ impl Library {
     }
 
     pub fn is_private_id(&self, id: ItemId) -> bool {
-        return self
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .is_some_and(|item| self.is_private(item));
+        return self.item(id).is_some_and(|item| self.is_private(item));
     }
 
     pub fn visibility(&self, item: &Item) -> Visibility {
@@ -58,7 +50,7 @@ impl Library {
         locked: Option<bool>,
         hidden: Option<bool>,
     ) -> bool {
-        let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) else {
+        let Some(folder) = self.folder_mut(id) else {
             return false;
         };
         if let Some(locked) = locked {
@@ -77,9 +69,7 @@ impl Library {
         };
         let usable = |id: ItemId| {
             return self
-                .items
-                .iter()
-                .find(|item| item.id == id)
+                .item(id)
                 .is_some_and(|item| item.playable && !self.is_private(item));
         };
         return remembered.filter(|id| usable(*id)).or_else(|| {
@@ -104,12 +94,7 @@ impl Library {
     }
 
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
-        return item.filter(|id| {
-            self.items
-                .iter()
-                .find(|entry| entry.id == *id)
-                .is_some_and(|entry| entry.playable)
-        });
+        return item.filter(|id| self.item(*id).is_some_and(|entry| entry.playable));
     }
 
     pub fn blanked(&self, space: &str) -> bool {
@@ -162,11 +147,7 @@ pub fn menu_title(library: &Library, unlocked: bool, privacy: &Privacy) -> Optio
     if !unlocked && library.is_private_id(id) {
         return Some(Title::Private);
     }
-    return library
-        .items
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| Title::Name(item.title.clone()));
+    return library.item(id).map(|item| Title::Name(item.title.clone()));
 }
 
 pub fn visible_items(library: &Library, unlocked: bool) -> Vec<&Item> {
@@ -380,7 +361,7 @@ impl App {
         locked: Option<bool>,
         hidden: Option<bool>,
     ) -> Response {
-        let Some(folder) = self.library.folders.iter().find(|folder| folder.id == id) else {
+        let Some(folder) = self.library.folder(id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         };
         let (was_locked, was_hidden) = (folder.locked, folder.hidden);

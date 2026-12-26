@@ -375,7 +375,7 @@ impl Engine {
     pub(super) fn apply_frames(&self, library: &Library) {
         for (key, surface) in &self.surfaces {
             let Some(item) = surface.item else { continue };
-            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+            let Some(entry) = library.item(item) else {
                 continue;
             };
             let Some(node) = self.nodes.get(&item) else {
@@ -415,7 +415,7 @@ impl Engine {
             }
             match node {
                 Node::Video(video) => {
-                    let entry = library.items.iter().find(|entry| entry.id == video.item);
+                    let entry = library.item(video.item);
                     let volume = entry.map_or(1.0_f32, |entry| entry.volume);
                     let speed = entry.map_or(1.0_f32, |entry| entry.speed);
                     let muted = playback.muted
@@ -485,7 +485,7 @@ impl Engine {
     }
 
     fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
-        let entry = library.items.iter().find(|entry| entry.id == item)?;
+        let entry = library.item(item)?;
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         return match entry.kind {
             ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),

@@ -483,8 +483,8 @@ impl App {
 
     fn on_display_asleep(&mut self, asleep: bool) {
         self.display_asleep = asleep;
-        if asleep && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
+        if asleep {
+            self.lock_for_screen_lock();
         }
         self.refresh_rules();
         if !asleep {
@@ -494,17 +494,15 @@ impl App {
 
     fn on_screensaver(&mut self, active: bool) {
         self.screensaver = active;
-        if active && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
+        if active {
+            self.lock_for_screen_lock();
         }
         self.refresh_rules();
     }
 
     fn on_screen_locked(&mut self) {
         self.screen_locked = true;
-        if self.settings.privacy.lock_on_screen_lock {
-            self.lock();
-        }
+        self.lock_for_screen_lock();
         self.engine.on_lock();
         self.refresh_rules();
     }
@@ -632,8 +630,7 @@ impl App {
             }
         }
         self.library.items.extend(items);
-        self.persist_library();
-        self.reapply();
+        self.save_and_reapply();
         for item in queue {
             let _ = self.on_optimize_requested(item);
         }
@@ -681,7 +678,7 @@ impl App {
     fn finish_optimize(&mut self, item: ItemId, result: Result<optimize::Optimized, String>) {
         match result {
             Ok(optimized) => {
-                if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
+                if let Some(entry) = self.library.item_mut(item) {
                     entry.path = optimized.path;
                     entry.kind = optimized.probe.kind;
                     entry.width = optimized.probe.width;
@@ -713,8 +710,7 @@ impl App {
                 }
             }
         }
-        self.persist_library();
-        self.reapply();
+        self.save_and_reapply();
     }
 
     fn start_probe(&mut self, path: String, reply: oneshot::Sender<Response>) {
@@ -777,7 +773,7 @@ impl App {
     }
 
     fn on_optimize_requested(&self, item: ItemId) -> Result<(), (ErrorCode, String)> {
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
+        let Some(entry) = self.library.item(item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
         if !entry.needs_optimize {
@@ -909,7 +905,7 @@ impl App {
         let Some(id) = self.showing_item() else {
             return;
         };
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self.library.item(id) else {
             return;
         };
         let base = if entry.muted { 0.0 } else { entry.volume };
@@ -931,23 +927,11 @@ impl App {
 
     fn run_menu(&mut self, action: MenuAction) {
         match action {
-            MenuAction::TogglePause => {
-                let paused = self.paused;
-                let _ = self.set_paused(!paused);
-            }
-            MenuAction::Next => {
-                let _ = self.select(Selection::Next, None);
-            }
-            MenuAction::Previous => {
-                let _ = self.select(Selection::Previous, None);
-            }
-            MenuAction::Random => {
-                let _ = self.select(Selection::Random, None);
-            }
-            MenuAction::ToggleMute => {
-                let muted = self.settings.muted;
-                let _ = self.set_muted(!muted);
-            }
+            MenuAction::TogglePause => self.run_hotkey(HotkeyAction::TogglePause),
+            MenuAction::Next => self.run_hotkey(HotkeyAction::Next),
+            MenuAction::Previous => self.run_hotkey(HotkeyAction::Previous),
+            MenuAction::Random => self.run_hotkey(HotkeyAction::Random),
+            MenuAction::ToggleMute => self.run_hotkey(HotkeyAction::ToggleMute),
             MenuAction::ToggleLaunchAtLogin => {
                 let enabled = !self.settings.launch_at_login;
                 let _ = self.set_login_item(enabled);
@@ -1088,6 +1072,23 @@ impl App {
         crate::ui::changed();
     }
 
+    fn save_and_reapply(&mut self) {
+        self.persist_library();
+        self.reapply();
+    }
+
+    fn commit(&mut self, transition: Option<&proto::Transition>) {
+        self.persist_library();
+        self.reapply_with(transition);
+        self.restart_rotation();
+    }
+
+    fn lock_for_screen_lock(&mut self) {
+        if self.settings.privacy.lock_on_screen_lock {
+            self.lock();
+        }
+    }
+
     fn save_settings(&self) {
         if let Err(error) = store::save(&self.paths.settings_file(), &self.settings) {
             tracing::warn!(%error, "cannot save settings");
@@ -1198,7 +1199,7 @@ impl App {
     }
 
     fn playable(&self, id: ItemId) -> Result<&Item, Response> {
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self.library.item(id) else {
             return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         };
         if !entry.playable {
@@ -1228,17 +1229,14 @@ impl App {
             self.pin_lock();
         }
         self.apply_target(item, target);
-        self.persist_library();
-        self.reapply_with(transition);
-        self.restart_rotation();
+        self.commit(transition);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
     }
 
     pub fn place(&mut self, item: ItemId, spaces: &[String], parts: Parts) -> Response {
-        let time = match self.playable(item) {
-            Ok(entry) => entry.still_time.max(0.0),
-            Err(response) => return response,
-        };
+        if let Err(response) = self.playable(item) {
+            return response;
+        }
         let linked = self.settings.lock_linked;
         let both = parts == Parts::Both || (parts == Parts::Linked && linked);
         if !both {
@@ -1255,11 +1253,13 @@ impl App {
             self.apply_target(Some(item), &ApplyTarget::Space { space });
         }
         if both {
-            self.library.placement.lock = (!linked).then_some(LockAssignment { item, time });
+            self.library.placement.lock = if linked {
+                None
+            } else {
+                self.library.lock_assignment(item, None)
+            };
         }
-        self.persist_library();
-        self.reapply();
-        self.restart_rotation();
+        self.commit(None);
         return ok(&serde_json::json!({ "applied": item.to_string() }));
     }
 
@@ -1269,11 +1269,7 @@ impl App {
             .library
             .resolve(space.as_deref(), self.reveals_desktop());
         let item = self.library.playable_item(shown)?;
-        let entry = self.library.items.iter().find(|entry| entry.id == item)?;
-        return Some(LockAssignment {
-            item,
-            time: entry.still_time.max(0.0),
-        });
+        return self.library.lock_assignment(item, None);
     }
 
     fn pin_lock(&mut self) {
@@ -1289,8 +1285,7 @@ impl App {
         } else {
             self.pin_lock();
         }
-        self.persist_library();
-        self.reapply();
+        self.save_and_reapply();
     }
 
     fn adopt_link(&mut self) {
@@ -1448,18 +1443,15 @@ impl App {
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
         let Some((item, time)) = lock else {
             self.library.placement.lock = None;
-            self.persist_library();
-            self.reapply();
+            self.save_and_reapply();
             return ok(&serde_json::json!({ "lock": null }));
         };
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
+        let Some(assignment) = self.library.lock_assignment(item, time) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
-        let time = time.unwrap_or(entry.still_time).max(0.0);
-        self.library.placement.lock = Some(LockAssignment { item, time });
-        self.persist_library();
-        self.reapply();
-        return ok(&serde_json::json!({ "lock": item.to_string(), "time": time }));
+        self.library.placement.lock = Some(assignment);
+        self.save_and_reapply();
+        return ok(&serde_json::json!({ "lock": item.to_string(), "time": assignment.time }));
     }
 
     pub fn use_frame(&mut self, item: ItemId, time: f32) -> Response {
@@ -1476,7 +1468,7 @@ impl App {
         icon: Option<&str>,
         color: Option<&str>,
     ) -> Response {
-        let Some(folder) = self.library.folders.iter().find(|folder| folder.id == id) else {
+        let Some(folder) = self.library.folder(id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         };
         if folder.locked && !self.unlocked {
@@ -1560,7 +1552,7 @@ impl App {
 
     pub fn reset_item(&mut self, id: ItemId) -> Response {
         let (volume, speed) = (self.settings.volume, self.settings.speed);
-        let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
+        let Some(entry) = self.library.item_mut(id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         entry.volume = volume;
@@ -1568,8 +1560,7 @@ impl App {
         entry.muted = true;
         entry.mode = FillMode::Fill;
         entry.modes.clear();
-        self.persist_library();
-        self.reapply();
+        self.save_and_reapply();
         return ok(&serde_json::json!({ "item": id.to_string() }));
     }
 
@@ -1605,8 +1596,7 @@ impl App {
             Request::LibraryList => ok(&self.library_view()),
             Request::LibraryRemove { ids } => {
                 let removed = self.remove_items(ids);
-                self.persist_library();
-                self.reapply();
+                self.save_and_reapply();
                 ok(&serde_json::json!({ "removed": removed }))
             }
             Request::LibraryRename { title: name, .. }
@@ -1686,13 +1676,12 @@ impl App {
                 geometry,
             } => {
                 let id = parse_item(item)?;
-                let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
+                let Some(entry) = self.library.item_mut(id) else {
                     return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
                 };
                 entry.mode = *mode;
                 entry.modes.insert(*mode, *geometry);
-                self.persist_library();
-                self.reapply();
+                self.save_and_reapply();
                 ok(&serde_json::json!({ "item": id.to_string() }))
             }
             Request::SetItem {
@@ -1785,7 +1774,7 @@ impl App {
             Ok(id) => id,
             Err(response) => return response,
         };
-        let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
+        let Some(entry) = self.library.item_mut(id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         if let Some(volume) = volume {
@@ -1800,8 +1789,7 @@ impl App {
         if let Some(still_time) = still_time {
             entry.still_time = still_time.max(0.0);
         }
-        self.persist_library();
-        self.reapply();
+        self.save_and_reapply();
         return ok(&serde_json::json!({ "item": id.to_string() }));
     }
 
@@ -1892,7 +1880,7 @@ impl App {
     }
 
     fn store_item_hotkey(&mut self, item: ItemId, bound: Option<ItemHotkey>) {
-        if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
+        if let Some(entry) = self.library.item_mut(item) {
             entry.hotkey = bound;
         }
         self.persist_library();
@@ -1919,7 +1907,7 @@ impl App {
         combo: Option<&str>,
         scope: HotkeyScope,
     ) -> Response {
-        if !self.library.items.iter().any(|entry| entry.id == item) {
+        if self.library.item(item).is_none() {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         }
         let Some(text) = combo else {
@@ -1937,9 +1925,7 @@ impl App {
         }
         let unchanged = self
             .library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
+            .item(item)
             .and_then(|entry| entry.hotkey.as_ref())
             .is_some_and(|bound| hotkey::same(&bound.combo, &combo));
         if unchanged && !self.item_hotkey_failures.contains_key(&item) {
@@ -1971,14 +1957,7 @@ impl App {
             if let Some((other, _)) = &previous {
                 self.register_item_hotkeys_for(*other);
             }
-            let message = match error {
-                RegisterError::TakenByOtherApp => i18n::trf(
-                    "%@ is already used by another app. Press another combination.",
-                    &[i18n::Arg::Text(hotkey::display(&combo))],
-                ),
-                failed @ RegisterError::Failed(_) => register_message(failed),
-            };
-            return Response::err(ErrorCode::Invalid, message);
+            return Response::err(ErrorCode::Invalid, register_failure(error, &combo));
         }
         if let Some((other, _)) = &previous {
             self.item_hotkey_failures.remove(other);
@@ -2024,12 +2003,7 @@ impl App {
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        let Some(entry) = self
-            .library
-            .items
-            .iter()
-            .find(|entry| entry.id == item && entry.playable)
-        else {
+        let Some(entry) = self.library.item(item).filter(|entry| entry.playable) else {
             return;
         };
         if !self.unlocked && self.library.is_private(entry) {
@@ -2059,7 +2033,7 @@ impl App {
             .library
             .placement
             .shortcut_lock_back
-            .filter(|lock| self.library.items.iter().any(|entry| entry.id == lock.item));
+            .filter(|lock| self.library.item(lock.item).is_some());
         let plan = hotkey_toggle(scope, on_desktop, on_lock, desktop_back, lock_back);
         if let Some(step) = plan.desktop {
             self.move_desktop(item, space.as_deref(), step);
@@ -2078,9 +2052,7 @@ impl App {
             Some(step) => self.move_lock(item, step),
             None => {}
         }
-        self.persist_library();
-        self.reapply();
-        self.restart_rotation();
+        self.commit(None);
     }
 
     fn move_desktop(&mut self, item: ItemId, space: Option<&str>, step: DesktopMove) {
@@ -2128,14 +2100,12 @@ impl App {
                 if current.map(|lock| lock.item) == Some(item) {
                     return;
                 }
-                let time = self
+                let assignment = self
                     .library
-                    .items
-                    .iter()
-                    .find(|entry| entry.id == item)
-                    .map_or(0.0, |entry| entry.still_time.max(0.0));
+                    .lock_assignment(item, None)
+                    .unwrap_or(LockAssignment { item, time: 0.0 });
                 self.library.placement.shortcut_lock_back = current;
-                self.library.placement.lock = Some(LockAssignment { item, time });
+                self.library.placement.lock = Some(assignment);
             }
             LockMove::Restore(previous) => {
                 self.library.placement.shortcut_lock_back = current;
@@ -2190,15 +2160,12 @@ impl App {
                 self.hotkey_failures.remove(&action);
                 return Ok(());
             }
-            Err(RegisterError::TakenByOtherApp) => {
-                let display = hotkey::display(&combo);
-                let message = i18n::trf(
-                    "%@ is already used by another app. Press another combination.",
-                    &[i18n::Arg::Text(display)],
-                );
-                return Err(Response::err(ErrorCode::Invalid, message));
+            Err(error) => {
+                return Err(Response::err(
+                    ErrorCode::Invalid,
+                    register_failure(error, &combo),
+                ));
             }
-            Err(error) => return Err(Response::err(ErrorCode::Invalid, register_message(error))),
         }
     }
 
@@ -2250,7 +2217,7 @@ impl App {
     pub fn pause_reason(&self) -> Option<PauseReason> {
         let animated = self
             .showing_item()
-            .and_then(|id| self.library.items.iter().find(|item| item.id == id))
+            .and_then(|id| self.library.item(id))
             .is_some_and(|item| item.kind != ItemKind::Image);
         if !animated {
             return None;
@@ -2270,7 +2237,7 @@ impl App {
 
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
         let id = self.showing_item()?;
-        let item = self.library.items.iter().find(|item| item.id == id)?;
+        let item = self.library.item(id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview {
             here: previewing == id,
         });
@@ -2324,9 +2291,7 @@ impl App {
     }
 
     fn current_report(&self) -> CurrentReport {
-        let item = self
-            .current_item()
-            .and_then(|id| self.library.items.iter().find(|entry| entry.id == id));
+        let item = self.current_item().and_then(|id| self.library.item(id));
         let (rate, ready) = item.map_or((0.0, false), |entry| self.engine.rate_ready(entry.id));
         return CurrentReport {
             item: item.map(|entry| entry.id.to_string()),
@@ -2433,9 +2398,7 @@ impl App {
         }
         self.library.placement.default.item = Some(ids[index]);
         self.library.remember(None, Some(ids[index]));
-        self.persist_library();
-        self.reapply_with(transition);
-        self.restart_rotation();
+        self.commit(transition);
         return ok(&serde_json::json!({ "item": ids[index].to_string() }));
     }
 }
@@ -2530,6 +2493,16 @@ fn register_message(error: RegisterError) -> String {
     return match error {
         RegisterError::TakenByOtherApp => "taken by another app".to_string(),
         RegisterError::Failed(code) => format!("registration failed ({code})"),
+    };
+}
+
+fn register_failure(error: RegisterError, combo: &KeyCombo) -> String {
+    return match error {
+        RegisterError::TakenByOtherApp => i18n::trf(
+            "%@ is already used by another app. Press another combination.",
+            &[i18n::Arg::Text(hotkey::display(combo))],
+        ),
+        failed @ RegisterError::Failed(_) => register_message(failed),
     };
 }
 

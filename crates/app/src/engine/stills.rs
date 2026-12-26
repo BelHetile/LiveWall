@@ -175,7 +175,7 @@ impl Engine {
                 }
                 continue;
             };
-            let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else {
+            let Some(item) = library.item(item_id) else {
                 continue;
             };
             if let Still::Ready(path) =
@@ -197,11 +197,7 @@ pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(Ite
         return Some((item, lock.time));
     }
     let item = library.playable_item(library.resolve(Some(space), reveal))?;
-    let time = library
-        .items
-        .iter()
-        .find(|entry| entry.id == item)?
-        .still_time;
+    let time = library.item(item)?.still_time;
     return Some((item, time));
 }
 

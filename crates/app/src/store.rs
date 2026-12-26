@@ -1,9 +1,10 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, de::DeserializeOwned};
-use tempfile::NamedTempFile;
+
+use crate::atomic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
@@ -49,13 +50,9 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> (T, Option<Warning>) 
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut file, value).map_err(io::Error::other)?;
-    file.as_file_mut().write_all(b"\n")?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    return Ok(());
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    return atomic::write(path, &bytes);
 }
 
 fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
