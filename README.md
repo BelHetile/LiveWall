@@ -42,16 +42,16 @@ Or from the DMG:
 
 ## Build from source
 
-Needs the Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs);
-`rust-toolchain.toml` pins the Rust version.
+Needs the Command Line Tools (`xcode-select --install`) and stable Rust from
+[rustup](https://rustup.rs).
 
 ```bash
 git clone https://github.com/BelHetile/LiveWall.git
 cd LiveWall
-./scripts/build.sh --install
+make install
 ```
 
-`./scripts/build.sh` alone builds `build/LiveWall.app` without installing it. See
+`make` alone builds `build/LiveWall.app` without installing it; `make help` lists the rest. See
 [CONTRIBUTING](.github/CONTRIBUTING.md) for tests.
 
 ## Features

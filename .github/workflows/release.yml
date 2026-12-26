@@ -43,12 +43,12 @@ jobs:
           echo "Version: $V"
 
       - name: Unit tests
-        run: cargo test --workspace --lib --locked
+        run: make test
 
       - name: Build LiveWall.app
         env:
-          LIVEWALL_VERSION: ${{ steps.version.outputs.value }}
-        run: ./scripts/build.sh
+          VERSION: ${{ steps.version.outputs.value }}
+        run: make app
 
       - name: Check the bundle
         run: |

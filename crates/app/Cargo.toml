@@ -5,27 +5,20 @@ edition.workspace = true
 license.workspace = true
 description = "LiveWall menu-bar wallpaper engine"
 
-[lib]
-name = "livewall"
-path = "src/lib.rs"
-
 [[bin]]
 name = "LiveWall"
 path = "src/main.rs"
 
 [[test]]
 name = "e2e_desktop"
-path = "tests/e2e_desktop.rs"
 harness = false
 
 [[test]]
 name = "e2e_hotkeys"
-path = "tests/e2e_hotkeys.rs"
 harness = false
 
 [[test]]
 name = "e2e_media"
-path = "tests/e2e_media.rs"
 harness = false
 
 [features]

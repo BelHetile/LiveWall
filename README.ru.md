@@ -42,16 +42,16 @@ curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/ins
 
 ## Сборка из исходников
 
-Нужны Command Line Tools (`xcode-select --install`) и [rustup](https://rustup.rs); версию Rust задаёт
-`rust-toolchain.toml`.
+Нужны Command Line Tools (`xcode-select --install`) и стабильный Rust из
+[rustup](https://rustup.rs).
 
 ```bash
 git clone https://github.com/BelHetile/LiveWall.git
 cd LiveWall
-./scripts/build.sh --install
+make install
 ```
 
-`./scripts/build.sh` без флага только собирает `build/LiveWall.app`. Про тесты — в
+`make` без цели только собирает `build/LiveWall.app`, `make help` показывает остальное. Про тесты — в
 [CONTRIBUTING](.github/CONTRIBUTING.md).
 
 ## Возможности

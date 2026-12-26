@@ -58,22 +58,6 @@ changed_since() {
   return 1
 }
 
-stop_app() {
-  [[ -f "$PIDFILE" ]] || return 0
-  local pid
-  pid="$(cat "$PIDFILE" 2>/dev/null || true)"
-  [[ -n "$pid" ]] || return 0
-  kill "$pid" 2>/dev/null || true
-  local waited=0
-  while kill -0 "$pid" 2>/dev/null && (( waited < 50 )); do
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-}
-
 relaunch() {
   stop_app
   rm -f "$SOCKET" "$WINDOW_FILE"

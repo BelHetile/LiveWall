@@ -25,3 +25,20 @@ dev_env() {
     export LW_UI_WINDOW_FILE="$WINDOW_FILE"
     export LIVEWALL_TEST_UNLOCKED=1
 }
+
+dev_running() {
+    [[ "$(ps -wwo comm= -p "$1" 2>/dev/null)" == "$BIN" ]]
+}
+
+stop_app() {
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    rm -f "$PIDFILE"
+    [[ -n "$pid" ]] && dev_running "$pid" || return 0
+    kill "$pid"
+    for _ in {1..50}; do
+        dev_running "$pid" || return 0
+        sleep 0.1
+    done
+    kill -9 "$pid"
+}

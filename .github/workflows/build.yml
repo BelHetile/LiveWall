@@ -22,20 +22,15 @@ jobs:
       - name: Toolchain
         run: |
           sw_vers
-          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
           cargo --version
 
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Unit tests
-        run: cargo test --workspace --lib --locked
+      - name: Check
+        run: make check
 
       - name: Build LiveWall.app
-        run: ./scripts/build.sh
+        run: make app
 
       - name: Package
         run: ditto -c -k --keepParent build/LiveWall.app build/LiveWall-macOS.zip

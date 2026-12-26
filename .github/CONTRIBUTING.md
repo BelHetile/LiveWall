@@ -15,11 +15,12 @@ Open an [issue](https://github.com/BelHetile/LiveWall/issues/new/choose) and inc
 ## Building
 
 You need an Apple Silicon Mac with macOS 15 or newer, the Command Line Tools (`xcode-select --install`) and
-[rustup](https://rustup.rs). `rust-toolchain.toml` pins the Rust version; rustup installs it on the first build.
+stable Rust from [rustup](https://rustup.rs).
 
 ```bash
-./scripts/build.sh             # build/LiveWall.app
-./scripts/build.sh --install   # also copy to /Applications and launch
+make           # build/LiveWall.app
+make install   # also copy to /Applications and launch
+make help      # everything else
 ```
 
 The workspace has three crates:
@@ -31,32 +32,28 @@ The workspace has three crates:
 ## Tests
 
 ```bash
-cargo test --workspace --lib                       # unit tests
-scripts/fixtures.sh                                # test media into target/fixtures (needs ffmpeg)
-LW_E2E=1 cargo test -p livewall --test e2e_desktop
-LW_E2E=1 cargo test -p livewall --test e2e_hotkeys
-LW_E2E=1 cargo test -p livewall --test e2e_ipc
-LW_E2E=1 cargo test -p livewall --test e2e_media
+make test   # unit tests
+make e2e    # end-to-end suites; the first run generates test media (needs ffmpeg)
+LW_E2E=1 cargo test -p livewall --test e2e_ipc   # one suite
 ```
 
 The end-to-end suites need a logged-in desktop session, run the app with a temporary data directory and change
 the real desktop picture (restored when they finish). Before running them:
 
-- run `scripts/fixtures.sh` (`e2e_desktop` and `e2e_media` skip without its videos);
 - `e2e_media` expects `ffmpeg`, `yt-dlp` and `deno` from Homebrew (`brew install ffmpeg yt-dlp deno`);
 - `e2e_hotkeys` needs the default shortcuts free, so quit your own LiveWall first.
 
 To run a development build without touching your own library:
 
 ```bash
-LIVEWALL_DATA_DIR=/tmp/lw LIVEWALL_SOCKET=/tmp/lw.sock cargo run -p livewall --bin LiveWall
+make dev                          # rebuilds and relaunches on every change
+make ctl ARGS='library list'      # lwctl against the dev app
 ```
 
 ## Pull requests
 
 - Keep changes focused: one feature or fix per pull request.
-- `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --lib`
-  must pass; GitHub Actions runs them on every pull request.
+- `make check` must pass; GitHub Actions runs it on every pull request.
 - Rust 2024 edition, `objc2` bindings for Apple frameworks; no Swift or Objective-C sources.
 - Interface text shown by the menu bar item and in messages goes through `resources/*.lproj`; add the Russian
   translation to `resources/ru.lproj/Localizable.strings`, and plural forms to `Localizable.stringsdict`.
