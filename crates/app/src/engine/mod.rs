@@ -145,7 +145,7 @@ impl Engine {
     ) {
         self.reveal = playback.reveal;
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
-        layer::together(|| {
+        layer::without_actions(|| {
             self.apply_assignments(library, transition.is_some(), playback.reveal);
             self.apply_frames(library);
             self.begin_transitions(transition);
@@ -209,7 +209,7 @@ impl Engine {
 
     pub fn on_changed(&mut self, item: ItemId) -> Change {
         // The first frame and the start of the transition that brings it reach the screen together.
-        let change = layer::together(|| {
+        let change = layer::without_actions(|| {
             let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
             if matches!(change, Change::First | Change::Failed) {
                 self.begin_waiting(item);
@@ -620,7 +620,7 @@ impl Engine {
         }
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
         let Some(fresh) = self.build_node(item, library) else { return };
-        layer::together(|| {
+        layer::without_actions(|| {
             let Some(mut old) = self.nodes.insert(item, fresh) else { return };
             for key in &keys {
                 self.attach(item, key);

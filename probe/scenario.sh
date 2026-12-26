@@ -21,7 +21,6 @@ webs() { ps -Ao rss,comm | grep "WebKit.WebContent" | grep -v grep | awk '{print
 
 echo "=== tools"
 swiftc -O probe/mouse.swift -o out/mouse
-swiftc -O probe/flash.swift -o run/flash
 bundle Overlay
 swiftc -O probe/overlay.swift -o run/Overlay.app/Contents/MacOS/Overlay && codesign --force --sign - run/Overlay.app
 screencapture -x -R0,0,640,360 probe/clock/preview.png
@@ -43,47 +42,31 @@ stop() { ctl quit >/dev/null 2>&1; sleep 3; pkill -x LiveWall; sleep 1; }
 of() { sed -E 's/.*"id":"([^"]+)".*/\1/'; }
 
 echo "=== settings"
-for way in "" 4 5; do for tab in 1 2; do start "settings-$way-$tab" --env LW_UI_SETTINGS=$tab --env LW_PROBE_FIX=$way; sleep 4; shot "settings-$way-$tab"; stop; cat "$out/livewall-settings-$way-$tab.txt"; done; done
-for way in 4 5; do start "scrolled-$way" --env LW_UI_SETTINGS=2 --env LW_PROBE_FIX=$way --env LW_PROBE_SCROLL=1; sleep 4; shot "scrolled-$way"; stop; cat "$out/livewall-scrolled-$way.txt"; done
-
-echo "=== flashes"
-for split in 0 1; do
-  if [ $split = 1 ]; then start "flash-$split" --env LIVEWALL_TEST_UNLOCKED=1 --env LW_PROBE_SPLIT=1; else start "flash-$split" --env LIVEWALL_TEST_UNLOCKED=1; fi
-  ctl settings set '{"scenes":{"listen":false},"muted":true}' >/dev/null
-  ctl workshop files --folder "$root/run/engine" >/dev/null
-  if [ $split = 0 ]; then
-    scene=$(ctl library add "$root/probe/drag" | of)
-    ctl library add "$root/probe/clock" >/dev/null; page=$(ctl library list | tr '{' '\n' | grep '"kind":"web"' | of)
-  fi
-  ctl apply --item "$scene" --target default >/dev/null; sleep 4; conceal
-  for round in 1 2 3 4 5; do
-    run/flash 4.5 > run/flash.txt & sleep 0.4; ctl apply --item "$page" --target default -t left --duration 1 >/dev/null; wait; echo "split $split to page  $(cat run/flash.txt)"
-    run/flash 3.5 > run/flash.txt & sleep 0.4; ctl apply --item "$scene" --target default -t left --duration 1 >/dev/null; wait; echo "split $split to scene $(cat run/flash.txt)"
-  done
-  [ $split = 0 ] && stop
-done
+start settings --env LW_UI_SETTINGS=0; sleep 3; shot settings-0
+for place in "1 0.441" "2 0.508" "3 0.573" "4 0.630"; do set -- $place; out/mouse $2 0.115 $2 0.115 >/dev/null; sleep 1.5; shot "settings-$1"; done
 stop
 
 echo "=== a page in a private folder, its files, a link"
 start private --env LIVEWALL_TEST_UNLOCKED=1
 ctl settings set '{"scenes":{"listen":false},"muted":true}' >/dev/null
-ctl apply --item "$page" --target default >/dev/null; sleep 4; conceal
-ctl set-property "$page" photo "$root/run/photos/photo 1.png" >/dev/null; sleep 1; ctl set-property "$page" photo "$root/run/photos/photo 2.png" >/dev/null; sleep 1
-find "$data" -path '*livewall-files*' -type f
-folder=$(ctl folder create Vault | of); ctl folder lock "$folder" --locked true
-ctl library move "$page" --folder "$folder"; sleep 5
-echo "public: $(ls "$data/Wallpapers") private: $(ls "$data/private/Wallpapers")"; shot private-1; ctl windows
-ctl library move "$page"; sleep 5; echo "public: $(ls "$data/Wallpapers") private: $(ls "$data/private/Wallpapers")"; shot private-2
-ctl set-property "$page" photo; sleep 1; echo "left after a reset:"; find "$data" -path '*livewall-files*'
-out/mouse 0.045 0.508 0.045 0.508; sleep 5; echo "front after a click on a link: $(front)"; shot link
+ctl library add "$root/probe/clock" >/dev/null; page=$(ctl library list | tr '{' '\n' | grep '"kind":"web"' | of)
+ctl apply --item "$page" --target default >/dev/null; sleep 5; conceal
+ctl set-property "$page" photo "$root/run/photos/photo 2.png" >/dev/null; sleep 1
+where() { echo "public: $(ls "$data/Wallpapers" | tr '\n' ' ') private: $(ls "$data/private/Wallpapers" | tr '\n' ' ')"; }
+folder=$(ctl folder create Vault | of)
+ctl library move "$page" --folder "$folder"; ctl folder lock "$folder" --locked true; sleep 6
+where; shot private-1; ctl windows; ctl library list | head -c 300; echo
+stop; start unlocked --env LIVEWALL_TEST_UNLOCKED=1; sleep 5; conceal; shot private-2
+ctl library move "$page"; sleep 6; where; shot private-3; ctl windows
+ctl set-property "$page" photo >/dev/null; sleep 1; echo "files left after a reset: $(find "$data" -path '*livewall-files*' -type f | wc -l)"
+out/mouse 0.045 0.508 0.045 0.508; sleep 5; echo "front after a click on a link: $(front)"
 osascript -e 'tell application "Safari" to quit' >/dev/null 2>&1; sleep 1
-ctl library remove "$page"; sleep 6; echo "left after removal:"; find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null
-ctl library add "$root/probe/clock" >/dev/null
-stop
-start inspector --env LW_UI_SELECT="Probe Page"; sleep 3
-osascript -e 'tell application "System Events" to tell process "LiveWall" to set position of window 1 to {-330, 30}'; sleep 1; shot inspector
+ctl library remove "$page"; sleep 6; echo "left after removal: $(find "$data" -iname "*$page*"; find ~/Library/WebKit -maxdepth 4 -iname "*$page*" 2>/dev/null)"
 stop
 source probe/spaces.sh
 echo "=== log"
 log show --last 20m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v "takeover settled" | tail -30
 ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E 'livewall|probe|web' || true
+echo "=== end-to-end tests of the project"
+brew install ffmpeg >/dev/null 2>&1; which ffmpeg && bash scripts/fixtures.sh > run/fixtures.txt 2>&1; tail -2 run/fixtures.txt
+for suite in e2e_ipc e2e_hotkeys e2e_desktop e2e_media; do echo "--- $suite"; LW_E2E=1 perl -e 'alarm shift; exec @ARGV' 600 cargo test --locked -p livewall --test $suite 2>&1 | tail -25; done

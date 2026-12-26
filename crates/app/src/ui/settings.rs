@@ -422,7 +422,7 @@ impl Settings {
         }
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let window = NSWindow::windowWithContentViewController(&tabs);
-        window.setStyleMask(if way() == "5" { style | NSWindowStyleMask::FullSizeContentView } else { style });
+        window.setStyleMask(style);
         window.setToolbarStyle(NSWindowToolbarStyle::Preference);
         unsafe { window.setReleasedWhenClosed(false) };
         window.setPreventsApplicationTerminationWhenModal(false);
@@ -451,8 +451,6 @@ impl Settings {
     }
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
-        let later = tab;
-        let tab = tab.filter(|_| way().is_empty());
         if let Some(tab) = tab {
             self.tabs.setSelectedTabViewItemIndex(tab);
         }
@@ -464,31 +462,6 @@ impl Settings {
         }
         self.window.makeKeyAndOrderFront(None);
         self.window.makeFirstResponder(None);
-        if let Some(tab) = later.filter(|_| std::env::var_os("LW_UI_SETTINGS").is_some()) {
-            let tabs = self.tabs.clone();
-            std::mem::forget(crate::platform::schedule_block(1.0, false, move || tabs.setSelectedTabViewItemIndex(tab)));
-            let (window, tabs) = (self.window.clone(), self.tabs.clone());
-            std::mem::forget(crate::platform::schedule_block(2.0, false, move || {
-                let view = tabs.childViewControllers().objectAtIndex(usize::try_from(tab).unwrap_or(0)).view();
-                let mut text = format!("way {} tab {tab} window {:?} layout {:?}", way(), window.frame().size, window.contentLayoutRect().size);
-                if let Some(scroll) = view.downcast_ref::<NSScrollView>() {
-                    if std::env::var_os("LW_PROBE_SCROLL").is_some() {
-                        let page = scroll.documentView().map_or(0.0, |page| page.frame().size.height);
-                        scroll.contentView().scrollToPoint(objc2_core_foundation::CGPoint::new(0.0, page - scroll.contentView().bounds().size.height));
-                        scroll.reflectScrolledClipView(&scroll.contentView());
-                    }
-                    text += &format!(" insets {} clip {:?} page {:?}", scroll.contentInsets().top, scroll.contentView().bounds(), scroll.documentView().map(|page| page.frame().size));
-                    let parts = scroll.subviews();
-                    for index in 0..parts.count() {
-                        let part = parts.objectAtIndex(index);
-                        if part.class().name().to_string_lossy().contains("ScrollPocket") {
-                            text += &format!(" | pocket {:?} hidden {}", part.frame().size, part.isHidden());
-                        }
-                    }
-                }
-                eprintln!("{text}");
-            }));
-        }
     }
 
     // The tallest page does not fit on smaller screens, so the pages scroll in a window that does.
@@ -497,12 +470,9 @@ impl Settings {
             return;
         };
         let content = self.window.contentView().map_or(0.0, |view| view.frame().size.height);
-        let full = way() == "5";
-        let content = if full { self.window.contentLayoutRect().size.height } else { content };
         let chrome = (self.window.frame().size.height - content).max(0.0);
         let room = screen.visibleFrame().size.height - chrome - SCREEN_MARGIN;
-        let extra = if full { chrome } else { 0.0 };
-        let size = objc2_foundation::NSSize::new(WIDTH, self.height.min(room).max(MIN_HEIGHT) + extra);
+        let size = objc2_foundation::NSSize::new(WIDTH, self.height.min(room).max(MIN_HEIGHT));
         let controllers = self.tabs.childViewControllers();
         for index in 0..controllers.count() {
             controllers.objectAtIndex(index).setPreferredContentSize(size);
@@ -770,10 +740,9 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     page.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
     page.trailingAnchor().constraintEqualToAnchor(&clip.trailingAnchor()).setActive(true);
     page.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
-    let room = if way() == "5" { scroll.safeAreaLayoutGuide().heightAnchor() } else { clip.heightAnchor() };
-    page.heightAnchor().constraintGreaterThanOrEqualToAnchor(&room).setActive(true);
+    page.heightAnchor().constraintGreaterThanOrEqualToAnchor(&clip.heightAnchor()).setActive(true);
     // Lowest priority: anything higher squeezes the padding of the page's stack views on pages that scroll.
-    let fill = page.heightAnchor().constraintEqualToAnchor(&room);
+    let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
     fill.setPriority(1.0);
     fill.setActive(true);
     return Retained::into_super(Retained::into_super(scroll));
