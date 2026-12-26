@@ -5,7 +5,11 @@ use crate::ui::view::{Library, Target};
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn duration(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
-    return format!("{}:{:02}", total / 60, total % 60);
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        return format!("{hours}:{minutes:02}:{seconds:02}");
+    }
+    return format!("{minutes}:{seconds:02}");
 }
 
 pub const TAG_ALL: isize = -1;

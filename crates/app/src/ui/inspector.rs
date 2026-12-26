@@ -42,6 +42,7 @@ use crate::ui::{Ui, context, controls, folders, layout, ns, submit, update};
 const PREVIEW_ASPECT: CGFloat = 10.0 / 16.0;
 const PREVIEW_RADIUS: CGFloat = 8.0;
 const INSET: CGFloat = 16.0;
+const TIME_WIDTH: CGFloat = 64.0;
 const VOLUME_ON: f64 = 0.6;
 const VOLUME: isize = 1;
 const SPEED: isize = 2;
@@ -786,7 +787,7 @@ impl Inspector {
         time.setControlSize(NSControlSize::Small);
         time.setFont(Some(&digits));
         time.setAlignment(NSTextAlignment::Right);
-        layout::fixed_width(&time, controls::VALUE_WIDTH);
+        layout::fixed_width(&time, TIME_WIDTH);
         wire(&time, target, sel!(seekTo:));
         let length = label(
             mtm,

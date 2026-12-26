@@ -26,7 +26,7 @@ use objc2_foundation::{NSArray, NSCopying, NSEdgeInsets, NSObject, NSObjectProto
 use crate::app::{PlayState, Sound};
 use crate::i18n::{self, Arg, key, tr, trf};
 use crate::model::ItemId;
-use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, showing};
+use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, duration, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
 use crate::ui::{controls, dialogs, motion, ns};
 
@@ -830,21 +830,11 @@ fn download_line(download: &Download) -> String {
                 parts.push(trf("%@/s", &[Arg::Text(rate)]));
             }
             if let Some(eta) = download.eta.filter(|eta| eta.is_finite() && *eta >= 0.0) {
-                parts.push(trf("%@ left", &[Arg::Text(clock(eta))]));
+                parts.push(trf("%@ left", &[Arg::Text(duration(eta))]));
             }
             parts.join(" · ")
         }
     };
-}
-
-fn clock(seconds: f64) -> String {
-    let total = std::time::Duration::try_from_secs_f64(seconds.round())
-        .map_or(0, |duration| duration.as_secs());
-    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
-    if hours > 0 {
-        return format!("{hours}:{minutes:02}:{seconds:02}");
-    }
-    return format!("{minutes}:{seconds:02}");
 }
 
 fn layout_group(mtm: MainThreadMarker) -> Retained<NSToolbarItemGroup> {

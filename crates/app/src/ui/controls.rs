@@ -23,7 +23,7 @@ pub const KEY_DELETE: u16 = 51;
 pub const KEY_FORWARD_DELETE: u16 = 117;
 pub const KEY_ESCAPE: u16 = 53;
 pub const KEY_DIGITS: [u16; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25];
-pub const VALUE_WIDTH: CGFloat = 56.0;
+const VALUE_WIDTH: CGFloat = 56.0;
 pub const SLIDER_WIDTH: CGFloat = 160.0;
 
 pub fn view<T: AsRef<NSView>>(view: &Retained<T>) -> Retained<NSView> {
