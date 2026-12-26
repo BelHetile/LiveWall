@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Probe</title>
+<style>
+  body { margin: 0; background: #204060; overflow: hidden; color: white; font: 24px sans-serif; }
+  canvas, video { position: absolute; width: 200px; height: 200px; top: 60px; }
+  #flat { left: 20px; } #deep { left: 240px; } #film { left: 460px; background: gray; }
+  #spin { position: absolute; left: 700px; top: 80px; width: 160px; height: 160px; background: orange; animation: spin 2s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #button { position: absolute; left: 20px; top: 300px; width: 160px; height: 50px; cursor: pointer; background: teal; }
+</style>
+<script>
+  window.facts = { frames: 0, timers: 0, heard: 0, errors: [], events: [], looks: [], said: [] };
+  addEventListener("error", event => facts.errors.push("error " + (event.message || (event.target && (event.target.src || event.target.href)))), true);
+  addEventListener("unhandledrejection", event => facts.errors.push("promise " + event.reason));
+  document.addEventListener("visibilitychange", () => facts.looks.push(document.visibilityState + " " + Math.round(performance.now())));
+</script>
+</head>
+<body>
+<div id="note">loading</div>
+<canvas id="flat" width="200" height="200"></canvas>
+<canvas id="deep" width="200" height="200"></canvas>
+<video id="film" src="film.mov" autoplay loop muted></video>
+<div id="spin"></div>
+<div id="button">button</div>
+<script type="module" src="mod.js"></script>
+<script>
+  const [flat, deep, film] = ["flat", "deep", "film"].map(id => document.getElementById(id));
+  const paper = flat.getContext("2d");
+  const gl = deep.getContext("webgl");
+  const image = new Image();
+  image.onload = () => {
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      facts.texture = "ok " + gl.getError();
+    } catch (error) {
+      facts.texture = String(error);
+    }
+    try {
+      const copy = document.createElement("canvas");
+      copy.width = copy.height = 4;
+      const ink = copy.getContext("2d");
+      ink.drawImage(image, 0, 0);
+      facts.pixels = "ok " + ink.getImageData(0, 0, 1, 1).data.length;
+    } catch (error) {
+      facts.pixels = String(error);
+    }
+  };
+  image.src = "pic.png";
+  const request = new XMLHttpRequest();
+  request.open("GET", "data.json");
+  request.onload = () => { facts.xhr = request.status + " " + request.responseText.length; };
+  request.onerror = () => { facts.xhr = "error"; };
+  request.send();
+  try {
+    localStorage.setItem("count", Number(localStorage.getItem("count") || 0) + 1);
+    facts.stored = localStorage.getItem("count");
+  } catch (error) {
+    facts.stored = String(error);
+  }
+  try {
+    const sound = new AudioContext();
+    setTimeout(() => { facts.sound = sound.state + " " + sound.sampleRate; }, 800);
+  } catch (error) {
+    facts.sound = String(error);
+  }
+  setInterval(() => { facts.timers++; }, 20);
+  for (const name of ["mousemove", "mousedown", "mouseup", "click", "pointerdown", "pointerup"]) {
+    document.addEventListener(name, event => facts.events.push(`${name} ${Math.round(event.clientX)},${Math.round(event.clientY)} ${event.target.id} ${event.isTrusted}`), true);
+  }
+  document.getElementById("button").addEventListener("click", () => facts.said.push("button clicked"));
+  window.wallpaperPropertyListener = {
+    applyUserProperties(all) { facts.said.push("users " + Object.keys(all).join()); },
+    applyGeneralProperties(all) { facts.said.push("fps " + all.fps); },
+    setPaused(on) { facts.said.push("paused " + on); },
+  };
+  if (window.wallpaperRegisterAudioListener) {
+    wallpaperRegisterAudioListener(levels => { facts.heard++; facts.levels = levels.length + " " + levels[3]; });
+  }
+  (function draw() {
+    requestAnimationFrame(draw);
+    facts.frames++;
+    const time = performance.now() / 1000;
+    paper.fillStyle = "#400000";
+    paper.fillRect(0, 0, 200, 200);
+    paper.fillStyle = "red";
+    paper.fillRect(70 + 60 * Math.sin(time * 3), 70, 60, 60);
+    gl.clearColor(0, 0.6 + 0.3 * Math.sin(time * 3), 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    facts.film = film.currentTime.toFixed(2) + " " + film.paused + " " + film.videoWidth;
+    document.getElementById("note").textContent = `${innerWidth}×${innerHeight} ×${devicePixelRatio} frame ${facts.frames}`;
+  })();
+</script>
+</body>
+</html>

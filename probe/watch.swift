@@ -61,10 +61,11 @@ var device = AudioObjectID(0)
 say("device \(AudioHardwareCreateAggregateDevice(plan as CFDictionary, &device)) id \(device)")
 var calls = 0
 var process: AudioDeviceIOProcID?
-say("process \(AudioDeviceCreateIOProcIDWithBlock(&process, device, nil) { _, input, _, _, _ in
+let made = AudioDeviceCreateIOProcIDWithBlock(&process, device, nil) { _, input, _, _, _ in
     calls += 1
     if calls % 100 == 1 { say("sound call \(calls) buffers \(input.pointee.mNumberBuffers) bytes \(input.pointee.mBuffers.mDataByteSize) channels \(input.pointee.mBuffers.mNumberChannels)") }
-})")
+}
+say("process \(made)")
 say("start \(AudioDeviceStart(device, process))")
 Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { _ in say("sound calls \(calls)"); exit(0) }
 app.run()

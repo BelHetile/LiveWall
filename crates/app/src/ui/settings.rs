@@ -462,6 +462,16 @@ impl Settings {
         }
         self.window.makeKeyAndOrderFront(None);
         self.window.makeFirstResponder(None);
+        if std::env::var_os("LW_UI_SETTINGS").is_some() {
+            let (window, tabs) = (self.window.clone(), self.tabs.clone());
+            std::mem::forget(crate::platform::schedule_block(1.2, false, move || {
+                eprintln!("window {:?} layout {:?} style {:?}", window.frame(), window.contentLayoutRect(), window.styleMask());
+                if let Some(view) = window.contentView() {
+                    dump(&view, 0);
+                }
+                let _ = &tabs;
+            }));
+        }
     }
 
     // The tallest page does not fit on smaller screens, so the pages scroll in a window that does.
@@ -684,6 +694,30 @@ fn show_choice(popup: &NSPopUpButton, base: usize, index: Option<usize>, extra: 
     }
 }
 
+fn dump(view: &NSView, depth: usize) {
+    let place = view.convertRect_toView(view.bounds(), None);
+    let pad = "  ".repeat(depth);
+    let safe = view.safeAreaInsets();
+    eprintln!("{pad}{} window place {:?} safe top {} bottom {}", view.class().name().to_string_lossy(), place, safe.top, safe.bottom);
+    if let Some(scroll) = view.downcast_ref::<NSScrollView>() {
+        let insets = scroll.contentInsets();
+        let clip = scroll.contentView();
+        eprintln!("{pad}- auto {} insets top {} bottom {} clip bounds {:?} frame {:?} page {:?}", scroll.automaticallyAdjustsContentInsets(), insets.top, insets.bottom, clip.bounds(), clip.frame(), scroll.documentView().map(|page| page.frame()));
+        let parts = scroll.subviews();
+        for index in 0..parts.count() {
+            let part = parts.objectAtIndex(index);
+            eprintln!("{pad}- part {} {:?} hidden {}", part.class().name().to_string_lossy(), part.frame(), part.isHidden());
+        }
+        return;
+    }
+    if depth < 6 {
+        let views = view.subviews();
+        for index in 0..views.count() {
+            dump(&views.objectAtIndex(index), depth + 1);
+        }
+    }
+}
+
 fn close_on_escape(window: &NSWindow) {
     if let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) {
         close.setKeyEquivalent(&widgets::ns("\u{1b}"));
@@ -727,6 +761,21 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
     fill.setPriority(1.0);
     fill.setActive(true);
+    let way = std::env::var("LW_PROBE_FIX").unwrap_or_default();
+    if way == "1" || way == "2" {
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+    }
+    if way == "2" {
+        let container = NSView::new(mtm);
+        container.addSubview(&scroll);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let safe = container.safeAreaLayoutGuide();
+        scroll.leadingAnchor().constraintEqualToAnchor(&container.leadingAnchor()).setActive(true);
+        scroll.trailingAnchor().constraintEqualToAnchor(&container.trailingAnchor()).setActive(true);
+        scroll.topAnchor().constraintEqualToAnchor(&safe.topAnchor()).setActive(true);
+        scroll.bottomAnchor().constraintEqualToAnchor(&container.bottomAnchor()).setActive(true);
+        return container;
+    }
     return Retained::into_super(scroll);
 }
 
