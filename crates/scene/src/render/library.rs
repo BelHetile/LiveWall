@@ -82,6 +82,9 @@ pub struct Stage<'a> {
     pub limit: u32,
     pub clear: Cell<Option<wgpu::Color>>,
     pub strokes: RefCell<Vec<Stroke>>,
+    // The painters at work in this frame, in their order, and whether any of them draws something new.
+    pub painters: RefCell<Vec<u64>>,
+    pub moves: Cell<bool>,
 }
 
 impl Stage<'_> {
@@ -287,7 +290,7 @@ impl Library {
             return self.clear();
         };
         let (width, height) = film.size();
-        let sheet = Rc::new(Sheet::single(self.gpu.film(width, height)));
+        let sheet = Rc::new(self.gpu.film(width, height));
         self.reels.borrow_mut().push(Reel { film, sheet: Rc::clone(&sheet) });
         return sheet;
     }

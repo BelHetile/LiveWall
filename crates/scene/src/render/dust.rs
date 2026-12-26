@@ -139,7 +139,8 @@ impl Dust {
                     return if matches!(input, Input::FrameBuffer) { Some(stage.backdrop) } else { None };
                 });
                 let mesh = (Mesh::Sprite, buffer.clone(), 0..count * TRIANGLES, Some(squares));
-                stage.show(stroke.painter.stroke(stage, stage.format, &draw, mesh, &find, (None, false, false)));
+                stage.show(stroke.painter.draw(stage, &draw, mesh, &find, (None, false, false)));
+                stage.moves.set(true);
                 stroke.buffer = Some(buffer);
             }
         }

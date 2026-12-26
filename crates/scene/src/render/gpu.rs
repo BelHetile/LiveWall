@@ -6,6 +6,10 @@ use crate::texture::{Format, Frame, Mip, Texture};
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 const BATCH: u64 = 64 << 10;
 
+pub fn fresh_key() -> u64 {
+    return NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+}
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -38,6 +42,8 @@ pub struct Sheet {
     pub pictures: Vec<Picture>,
     pub frames: Vec<Frame>,
     pub code: i64,
+    // A film, whose picture changes by itself.
+    pub moving: bool,
     seconds: f32,
 }
 
@@ -121,7 +127,7 @@ impl Gpu {
         return Picture { size, content: size, ..self.target(fitted(width), fitted(height), format) };
     }
 
-    pub fn film(&self, width: u32, height: u32) -> Picture {
+    pub fn film(&self, width: u32, height: u32) -> Sheet {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("film"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -133,7 +139,7 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        return Picture::new(texture, [width, height], true, true);
+        return Sheet { moving: true, ..Sheet::single(Picture::new(texture, [width, height], true, true)) };
     }
 
     pub fn refill(&self, picture: &Picture, pixels: &[u8], row: u32) {
@@ -222,7 +228,8 @@ impl Gpu {
             return Err(Error::Format("the texture has no image"));
         }
         let seconds = texture.frames.iter().map(|frame| frame.seconds.max(0.0)).sum();
-        return Ok(Sheet { pictures, frames: texture.frames.clone(), code: texture.format.code(), seconds });
+        let (frames, code) = (texture.frames.clone(), texture.format.code());
+        return Ok(Sheet { pictures, frames, code, moving: false, seconds });
     }
 }
 
@@ -291,14 +298,18 @@ impl Batch {
         gpu.queue.write_buffer(&self.buffer, 0, &self.bytes);
         self.bytes.clear();
     }
+
+    pub fn clear(&mut self) {
+        self.full.clear();
+        self.bytes.clear();
+    }
 }
 
 impl Picture {
     fn new(texture: wgpu::Texture, size: [u32; 2], smooth: bool, clamped: bool) -> Self {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let size = size.map(whole);
-        return Self { view, texture, key, size, content: size, smooth, clamped };
+        return Self { view, texture, key: fresh_key(), size, content: size, smooth, clamped };
     }
 
     pub fn resolution(&self) -> [f32; 4] {
@@ -308,7 +319,7 @@ impl Picture {
 
 impl Sheet {
     pub fn single(picture: Picture) -> Self {
-        return Self { pictures: vec![picture], frames: Vec::new(), code: 0, seconds: 0.0 };
+        return Self { pictures: vec![picture], frames: Vec::new(), code: 0, moving: false, seconds: 0.0 };
     }
 
     pub fn reel(&self) -> (f32, f32) {

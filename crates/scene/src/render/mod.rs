@@ -10,7 +10,7 @@ mod still;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::board::{Board, Hit};
 use crate::chance::noise;
@@ -34,6 +34,8 @@ const DEPTH: f32 = 20_000.0;
 const MAX_PARENTS: usize = 64;
 const SHAKE_REACH: f32 = 0.01;
 const SPARE_DETAIL: u32 = 5;
+// A layer may show what another one has drawn in the frame before, so changes take a few frames to come through.
+const SETTLED: u32 = 3;
 
 struct Targets {
     scene: Picture,
@@ -75,6 +77,14 @@ pub struct Sound {
     pub playing: bool,
 }
 
+// What a frame was made of, apart from the numbers and pictures its painters keep an eye on themselves.
+#[derive(PartialEq)]
+struct Recipe {
+    painters: Vec<u64>,
+    clear: DVec3,
+    bloom: Option<Bloom>,
+}
+
 pub struct Renderer {
     library: Library,
     scripts: Option<Scripts>,
@@ -82,6 +92,8 @@ pub struct Renderer {
     board: Rc<RefCell<Board>>,
     nodes: Vec<Option<Node>>,
     targets: Option<Targets>,
+    recipe: Option<Recipe>,
+    calm: u32,
     fresh: Cell<bool>,
     camera: Vec2,
     pointer_last: Vec2,
@@ -175,6 +187,8 @@ impl Renderer {
             board: Rc::new(RefCell::new(board)),
             nodes: Vec::new(),
             targets: None,
+            recipe: None,
+            calm: 0,
             fresh: Cell::new(false),
             camera: Vec2::splat(0.5),
             pointer_last: Vec2::splat(0.5),
@@ -411,12 +425,29 @@ impl Renderer {
         };
         return self.targets.take().filter(fits).unwrap_or_else(|| {
             self.nodes.iter_mut().flatten().for_each(Node::release);
+            self.recipe = None;
             let target = || self.library.gpu().target(width, height, self.library.format());
             return Targets { scene: target(), backdrop: target() };
         });
     }
 
     pub fn draw(&mut self, target: &wgpu::TextureView, format: wgpu::TextureFormat, width: u32, height: u32) {
+        self.paint(target, format, (width, height), true);
+    }
+
+    // Draws only what looks different from the last frame, and tells whether it did: a scene where nothing moves lets the
+    // GPU rest.
+    pub fn redraw(&mut self, target: &wgpu::TextureView, format: wgpu::TextureFormat, width: u32, height: u32) -> bool {
+        return self.paint(target, format, (width, height), false);
+    }
+
+    fn paint(
+        &mut self,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        (width, height): (u32, u32),
+        always: bool,
+    ) -> bool {
         let targets = self.targets(width, height);
         let shared = Rc::clone(&self.board);
         let mut board = shared.borrow_mut();
@@ -435,6 +466,8 @@ impl Renderer {
             limit: (width.max(height) * SPARE_DETAIL / 4).next_multiple_of(256),
             clear: Cell::new(Some(wgpu::Color { r: clear.x, g: clear.y, b: clear.z, a: 1.0 })),
             strokes: RefCell::default(),
+            painters: RefCell::default(),
+            moves: Cell::new(false),
         };
         self.fresh.set(false);
         for index in document.order.iter().copied() {
@@ -471,22 +504,32 @@ impl Renderer {
             }
             self.nodes[index] = Some(node);
         }
-        stage.flush(&mut encoder);
-        let mut post = self.library.post();
-        if general.bloom {
-            let bloom = Bloom {
-                strength: general.bloom_strength,
-                threshold: general.bloom_threshold,
-                tint: general.bloom_tint.to_array(),
-            };
-            post.bloom(&gpu, &mut encoder, &targets.scene, bloom);
+        let bloom = general.bloom.then(|| Bloom {
+            strength: general.bloom_strength,
+            threshold: general.bloom_threshold,
+            tint: general.bloom_tint.to_array(),
+        });
+        let recipe = Recipe { painters: stage.painters.take(), clear, bloom };
+        let same = !stage.moves.get() && self.recipe.as_ref() == Some(&recipe);
+        self.calm = if same { self.calm.saturating_add(1) } else { 0 };
+        self.recipe = Some(recipe);
+        let shows = always || self.calm < SETTLED;
+        if shows {
+            stage.flush(&mut encoder);
+            let mut post = self.library.post();
+            if let Some(bloom) = bloom {
+                post.bloom(&gpu, &mut encoder, &targets.scene, bloom);
+            }
+            post.show(&gpu, &mut encoder, &targets.scene, (target, format));
+            drop(post);
+            self.library.batch().send(&gpu);
+            gpu.queue.submit([encoder.finish()]);
+        } else {
+            self.library.batch().clear();
         }
-        post.show(&gpu, &mut encoder, &targets.scene, (target, format));
-        drop(post);
-        self.library.batch().send(&gpu);
-        gpu.queue.submit([encoder.finish()]);
         self.targets = Some(targets);
         self.pointer_last = board.pointer;
+        return shows;
     }
 }
 
@@ -498,6 +541,8 @@ mod tests {
     use crate::bundle;
     use crate::package::pack;
 
+    // Long enough for a layer to give back the pictures it does not need while it rests.
+    const CALM_FRAMES: usize = 320;
     const DRAG: &str = "let held = false, offset;
         export function cursorDown(event) { held = true; offset = thisLayer.origin.subtract(event.worldPosition); }
         export function cursorUp() { held = false; }
@@ -545,6 +590,71 @@ mod tests {
         let still = renderer.still(&gpu, 0.0, 160).expect("still");
         let red = |x: usize, y: usize| still.pixels[(y * 160 + x) * 4] > 200;
         assert!(red(112, 27) && !red(40, 45), "the box moved and stayed: {:?}", renderer.problems());
+    }
+
+    const VERTEX: &str = "uniform mat4 g_ModelViewProjectionMatrix; attribute vec3 a_Position;
+        attribute vec2 a_TexCoord; varying vec2 v_Place;
+        void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix); v_Place = a_TexCoord; }";
+    const TINT: &str = "uniform sampler2D g_Texture0; varying vec2 v_Place;
+        uniform vec3 u_Tint; // {\"material\":\"tint\",\"type\":\"color\",\"default\":\"1 1 1\"}
+        void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_Place).rgb * u_Tint, 1.0); }";
+
+    #[test]
+    fn a_scene_rests_until_something_changes() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else { return };
+        let tint = |name: &str, value: &str| {
+            let pass = json!({ "constantshadervalues": { "tint": { "user": name, "value": value } } });
+            return json!({ "file": "effects/tint.json", "passes": [pass] });
+        };
+        let scene = json!({
+            "general": { "orthogonalprojection": { "width": 320, "height": 180 } },
+            "objects": [{
+                "id": 1, "image": "models/box.json", "size": "320 180", "origin": "160 90 0",
+                "effects": [tint("first", "1 0.5 1"), tint("second", "0.5 1 1"), tint("third", "1 1 1")],
+            }],
+        });
+        let files: [(&str, &str); 8] = [
+            ("scene.json", &scene.to_string()),
+            ("models/box.json", r#"{"material":"materials/box.json","solidlayer":true}"#),
+            ("materials/box.json", r#"{"passes":[{"shader":"box","blending":"normal"}]}"#),
+            ("materials/tint.json", r#"{"passes":[{"shader":"tint"}]}"#),
+            ("materials/util/effectpassthrough.json", r#"{"passes":[{"shader":"tint"}]}"#),
+            ("effects/tint.json", r#"{"passes":[{"material":"materials/tint.json"}]}"#),
+            ("shaders/box.frag", "void main() { gl_FragColor = vec4(1.0); }"),
+            ("shaders/tint.frag", TINT),
+        ];
+        let mut files = files.map(|(name, text)| (name, text.as_bytes())).to_vec();
+        files.extend([("shaders/box.vert", VERTEX.as_bytes()), ("shaders/tint.vert", VERTEX.as_bytes())]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tints.pkg");
+        std::fs::write(&path, pack(&files).expect("pack")).expect("write");
+        let opened = bundle::load(&path, None).expect("load");
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(Plain), &std::collections::BTreeMap::new());
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.target(160, 90, format);
+        let mut show = |change: Option<(&str, Vec3)>, expected: [u8; 3]| {
+            if let Some((name, color)) = change {
+                renderer.set_property(name, &Data::Vector(color.extend(0.0), 3));
+            }
+            let drawn: Vec<bool> = (0..CALM_FRAMES)
+                .map(|_| {
+                    renderer.advance(1.0 / 30.0);
+                    return renderer.redraw(&target.view, format, 160, 90);
+                })
+                .collect();
+            assert!(drawn[0], "a change is seen at once");
+            assert!(!drawn[10] && !drawn[CALM_FRAMES - 1], "then nothing is drawn");
+            let still = renderer.still(&gpu, 0.0, 160).expect("still");
+            let near = |have: &u8, want: &u8| have.abs_diff(*want) <= 1;
+            let pixel = &still.pixels[(45 * 160 + 80) * 4..][..3];
+            assert!(pixel.iter().zip(&expected).all(|(have, want)| near(have, want)), "{pixel:?} {expected:?}");
+        };
+        show(None, [128, 128, 255]);
+        show(Some(("third", Vec3::new(1.0, 1.0, 0.2))), [128, 128, 51]);
+        show(Some(("second", Vec3::ONE)), [255, 128, 51]);
+        show(Some(("first", Vec3::new(0.0, 1.0, 1.0))), [0, 255, 51]);
+        show(Some(("third", Vec3::ONE)), [0, 255, 255]);
+        assert_eq!(renderer.problems(), Vec::<String>::new());
     }
 
     #[test]

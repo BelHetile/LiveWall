@@ -656,7 +656,8 @@ fn blend(blending: Blending, premultiplied: bool) -> Option<wgpu::BlendState> {
 pub struct Uniforms {
     pub constants: Vec<Constant>,
     plans: [Plan; 2],
-    scratch: [Vec<u8>; 2],
+    bytes: [Vec<u8>; 2],
+    last: [Vec<u8>; 2],
 }
 
 impl Uniforms {
@@ -665,7 +666,7 @@ impl Uniforms {
         let program = &compiled.shader.program;
         let plans = [&program.vertex, &program.fragment]
             .map(|module| Plan::new(module, &compiled.shader, &mut constants, given));
-        return Self { constants, plans, scratch: Default::default() };
+        return Self { constants, plans, bytes: Default::default(), last: Default::default() };
     }
 
     pub fn set(&mut self, name: &str, value: &Data) {
@@ -674,11 +675,17 @@ impl Uniforms {
         }
     }
 
-    pub fn write(&mut self, gpu: &Gpu, batch: &mut Batch, frame: &Frame, draw: &Draw) -> [u32; 2] {
-        for (plan, bytes) in self.plans.iter().zip(&mut self.scratch) {
+    // Writes the numbers down, and tells whether they are the same as the last time.
+    pub fn fill(&mut self, frame: &Frame, draw: &Draw) -> bool {
+        std::mem::swap(&mut self.bytes, &mut self.last);
+        for (plan, bytes) in self.plans.iter().zip(&mut self.bytes) {
             plan.fill(&self.constants, frame, draw, bytes);
         }
-        return batch.add(gpu, [&self.scratch[0], &self.scratch[1]]);
+        return self.bytes == self.last;
+    }
+
+    pub fn send(&self, gpu: &Gpu, batch: &mut Batch) -> [u32; 2] {
+        return batch.add(gpu, [&self.bytes[0], &self.bytes[1]]);
     }
 }
 

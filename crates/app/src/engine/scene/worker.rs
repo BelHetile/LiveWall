@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::app::{Event, post};
 use crate::engine::catcher::on_screen;
-use crate::engine::scene::canvas::{Canvas, Exchange, FORMAT, News};
+use crate::engine::scene::canvas::{Canvas, Drawn, Exchange, FORMAT, News};
 use crate::engine::scene::host::System;
 use crate::engine::scene::voices::Voices;
 use crate::model::ItemId;
@@ -269,11 +269,22 @@ impl Stage {
             self.voices.update(&self.renderer, self.pace.volume);
         }
         let (width, height) = view.pixels;
-        let paint = |target: &wgpu::TextureView| self.renderer.draw(target, FORMAT, width, height);
-        let frame = self.canvas.draw(&self.gpu, exchange, view.pixels, paint)?;
+        // Every new frame also looks after a button that is let go unnoticed.
+        let always = self.pressed;
+        let paint = |target: &wgpu::TextureView| {
+            if always {
+                self.renderer.draw(target, FORMAT, width, height);
+            }
+            return always || self.renderer.redraw(target, FORMAT, width, height);
+        };
+        let drawn = self.canvas.draw(&self.gpu, exchange, view.pixels, paint)?;
         // A scene too heavy for this Mac still leaves a part of the time to other apps.
         self.due = self.due.max(Instant::now() + now.elapsed() / 4);
-        let Some(frame) = frame else { return Ok(false) };
+        let frame = match drawn {
+            Drawn::New(frame) => Some(frame),
+            Drawn::Same => None,
+            Drawn::Nowhere => return Ok(false),
+        };
         self.stale = false;
         if std::mem::take(&mut self.fresh) {
             for problem in self.renderer.problems() {
@@ -281,17 +292,27 @@ impl Stage {
             }
         }
         let regripped = exchange.regrip(if self.pace.playing { self.renderer.grip() } else { None });
-        return Ok(exchange.offer(frame) || regripped);
+        return Ok(frame.is_some_and(|frame| exchange.offer(frame)) || regripped);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::engine::scene::canvas::tests::first_pixel;
 
+    const BLINK: &str =
+        "let on = false; export function update(value) { on = !on; return new Vec3(on ? 1 : 0, 0.5, 0); }";
+
     fn sample(folder: &std::path::Path) -> Setup {
-        let scene = r#"{"general":{"clearcolor":"1 0.5 0","orthogonalprojection":{"width":320,"height":180}}}"#;
+        return colored(folder, &json!("1 0.5 0"));
+    }
+
+    fn colored(folder: &std::path::Path, color: &Value) -> Setup {
+        let size = json!({ "width": 320, "height": 180 });
+        let scene = json!({ "general": { "clearcolor": color, "orthogonalprojection": size } }).to_string();
         let project = r#"{"type":"scene","file":"scene.json","title":"Plain"}"#;
         let files: [(&str, &[u8]); 2] = [("scene.json", scene.as_bytes()), ("project.json", project.as_bytes())];
         let path = folder.join("plain.pkg");
@@ -325,8 +346,16 @@ mod tests {
         let News::Frame(paused) = wait(&worker) else { panic!("a paused scene still shows a frame") };
         assert!(close(&first_pixel(&paused), [0, 128, 255, 255]), "{:?}", first_pixel(&paused));
         worker.send(Command::Pace(Pace { playing: true, ..Pace::default() }));
+        std::thread::sleep(Duration::from_millis(500));
+        while worker.news().is_some() {}
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(worker.news().is_none(), "a scene where nothing moves rests");
+        let moving = colored(dir.path(), &json!({ "value": "1 0.5 0", "script": BLINK }));
+        let worker = Worker::start(ItemId::nil(), moving);
+        worker.send(Command::View(View::new(rect(0.0, 0.0, 320.0, 180.0), screen, 1.0).expect("view")));
+        worker.send(Command::Pace(Pace { playing: true, ..Pace::default() }));
         let shown = (0..5).filter(|_| matches!(wait(&worker), News::Frame(_))).count();
-        assert_eq!(shown, 5, "a playing scene keeps drawing");
+        assert_eq!(shown, 5, "one that moves keeps drawing");
         let mut broken = sample(dir.path());
         broken.path = dir.path().join("gone.pkg");
         assert!(matches!(wait(&Worker::start(ItemId::nil(), broken)), News::Problem(_)));

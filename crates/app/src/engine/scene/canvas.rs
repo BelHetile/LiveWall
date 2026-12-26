@@ -31,6 +31,14 @@ pub enum News {
     Problem(String),
 }
 
+pub enum Drawn {
+    New(Frame),
+    // The frame on the screen still shows what this one would.
+    Same,
+    // Every page is on the screen or on its way there.
+    Nowhere,
+}
+
 #[derive(Default)]
 struct Slots {
     waiting: Option<Frame>,
@@ -109,8 +117,8 @@ impl Canvas {
         gpu: &Gpu,
         exchange: &Exchange,
         (width, height): (u32, u32),
-        paint: impl FnOnce(&wgpu::TextureView),
-    ) -> Result<Option<Frame>, String> {
+        paint: impl FnOnce(&wgpu::TextureView) -> bool,
+    ) -> Result<Drawn, String> {
         if self.size != (width, height) {
             self.pages.clear();
             self.size = (width, height);
@@ -118,16 +126,16 @@ impl Canvas {
         let free = |page: &Page| !exchange.uses(&page.frame) && !page.frame.0.is_in_use();
         let index = match self.pages.iter().position(free) {
             Some(index) => index,
-            None if self.pages.len() >= MAX_PAGES => return Ok(None),
+            None if self.pages.len() >= MAX_PAGES => return Ok(Drawn::Nowhere),
             None => {
                 self.pages.push(Page::new(gpu, width, height).ok_or("cannot allocate a picture for the scene")?);
                 self.pages.len() - 1
             }
         };
         let page = &self.pages[index];
-        paint(&page.view);
+        let drawn = paint(&page.view);
         gpu.wait().map_err(|error| error.to_string())?;
-        return Ok(Some(page.frame.clone()));
+        return Ok(if drawn { Drawn::New(page.frame.clone()) } else { Drawn::Same });
     }
 }
 
@@ -213,8 +221,12 @@ pub mod tests {
         let Ok(gpu) = Gpu::open() else { return };
         let (mut canvas, exchange) = (Canvas::default(), Exchange::default());
         let mut draw = |color: wgpu::Color| {
-            let page = canvas.draw(&gpu, &exchange, (64, 32), |target| fill(&gpu, target, color));
-            return page.expect("draws").expect("a free page");
+            let paint = |target: &wgpu::TextureView| {
+                fill(&gpu, target, color);
+                return true;
+            };
+            let Ok(Drawn::New(page)) = canvas.draw(&gpu, &exchange, (64, 32), paint) else { panic!("a free page") };
+            return page;
         };
         let first = draw(wgpu::Color::RED);
         assert_eq!(first_pixel(&first), [0, 0, 255, 255], "blue, green, red, alpha");
@@ -227,6 +239,7 @@ pub mod tests {
         assert!(exchange.news().is_none());
         assert_eq!(draw(wgpu::Color::BLUE).0.id(), second.0.id(), "a page nobody shows is used again");
         assert_eq!(first_pixel(&first), [0, 0, 255, 255], "the shown frame stays as it was");
+        assert!(matches!(canvas.draw(&gpu, &exchange, (64, 32), |_| false), Ok(Drawn::Same)));
         exchange.fail("broken".to_string());
         assert!(matches!(exchange.news(), Some(News::Problem(problem)) if problem == "broken"));
     }
