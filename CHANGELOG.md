@@ -37,6 +37,8 @@ All notable changes to LiveWall are listed here. The format is based on
 - *Random Wallpaper* and *Shuffle* reach the whole library; with 2, 4, 5, 8 or 10 wallpapers and many other numbers
   they went back and forth between the first two.
 - `lwctl library list` works for libraries of more than about a hundred wallpapers.
+- *Next*, *Previous* and *Random Wallpaper* change the desktop you are on, also when it has a wallpaper of its own, and
+  the menu names the wallpaper of that desktop.
 - The speed of a wallpaper changes at once, not after the next pause.
 - The preview in the inspector rests while the library is closed or covered, which saves energy.
 - Saving a style without a name and removing an icon of your own no longer crash LiveWall.
