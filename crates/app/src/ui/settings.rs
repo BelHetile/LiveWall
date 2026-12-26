@@ -90,6 +90,20 @@ const PAUSE_KEYS: [&str; 3] = [
     "pause_when_maximized",
     "pause_when_hot",
 ];
+const CHECKS: [(isize, &[&str], bool); 12] = [
+    (OPEN_LIBRARY, &["open_library_at_launch"], false),
+    (FULLSCREEN, &["pause_when_fullscreen"], false),
+    (COVERED, &["pause_when_maximized"], false),
+    (HOT, &["pause_when_hot"], false),
+    (OPTIMIZE, &["optimize_on_import"], false),
+    (SOUND, &["muted"], true),
+    (SHUFFLE, &["shuffle"], false),
+    (ROTATE, &["auto_rotate"], false),
+    (LOCK_LINKED, &["lock_linked"], false),
+    (LOCK_SCREEN, &["privacy", "lock_on_screen_lock"], false),
+    (LOCK_IDLE, &["privacy", "lock_on_idle"], false),
+    (HIDE_DESKTOP, &["privacy", "hide_desktop"], false),
+];
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -198,21 +212,18 @@ fn patch(value: Value) {
     send(Request::SettingsSet { patch: value });
 }
 
+fn at(path: &[&str], value: Value) -> Value {
+    let Some((key, rest)) = path.split_first() else {
+        return value;
+    };
+    let mut map = serde_json::Map::new();
+    map.insert((*key).to_string(), at(rest, value));
+    return Value::Object(map);
+}
+
 fn flag(tag: isize, on: bool) {
     match tag {
         LOGIN => send(Request::LoginItemSet { enabled: on }),
-        OPEN_LIBRARY => patch(json!({ "open_library_at_launch": on })),
-        FULLSCREEN => patch(json!({ "pause_when_fullscreen": on })),
-        COVERED => patch(json!({ "pause_when_maximized": on })),
-        HOT => patch(json!({ "pause_when_hot": on })),
-        OPTIMIZE => patch(json!({ "optimize_on_import": on })),
-        SOUND => patch(json!({ "muted": !on })),
-        SHUFFLE => patch(json!({ "shuffle": on })),
-        ROTATE => patch(json!({ "auto_rotate": on })),
-        LOCK_LINKED => patch(json!({ "lock_linked": on })),
-        LOCK_SCREEN => patch(json!({ "privacy": { "lock_on_screen_lock": on } })),
-        LOCK_IDLE => patch(json!({ "privacy": { "lock_on_idle": on } })),
-        HIDE_DESKTOP => patch(json!({ "privacy": { "hide_desktop": on } })),
         PAUSE => patch(Value::Object(
             PAUSE_KEYS
                 .iter()
@@ -224,7 +235,11 @@ fn flag(tag: isize, on: bool) {
                 json!({ "transition": { "kind": if on { Value::Null } else { json!("none") } } }),
             );
         }
-        _ => {}
+        _ => {
+            if let Some((_, path, inverted)) = CHECKS.iter().find(|(check, _, _)| *check == tag) {
+                patch(at(path, json!(on != *inverted)));
+            }
+        }
     }
 }
 

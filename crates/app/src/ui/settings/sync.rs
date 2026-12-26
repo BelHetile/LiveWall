@@ -3,15 +3,13 @@ use serde_json::Value;
 
 use crate::app;
 use crate::i18n::{Arg, trf};
-use crate::ui::controls;
-use crate::ui::ns;
 use crate::ui::recorder::Bind;
+use crate::ui::{controls, ns};
 
 use super::{
-    APPEARANCE, COVERED, DURATION, EVERY, FRAME_RATE, FRAME_RATES, FULLSCREEN, HIDE_DESKTOP, HOT,
-    IDLE_AFTER, IDLE_MINUTES, INTERVALS, LOCK_IDLE, LOCK_LINKED, LOCK_SCREEN, LOGIN, MODES,
-    OPEN_LIBRARY, OPTIMIZE, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, ROTATE, SHUFFLE, SOUND,
-    STYLE, STYLES, TRANSITION, VOLUME, with_panel,
+    APPEARANCE, CHECKS, DURATION, EVERY, FRAME_RATE, FRAME_RATES, IDLE_AFTER, IDLE_MINUTES,
+    INTERVALS, LOCK_IDLE, LOGIN, MODES, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, ROTATE, STYLE,
+    STYLES, TRANSITION, VOLUME, with_panel,
 };
 
 impl Panel {
@@ -38,23 +36,15 @@ impl Panel {
         let rotate = on(&["auto_rotate"]);
         let idle = on(&["privacy", "lock_on_idle"]);
         for check in &self.checks {
-            let state = match check.tag() {
+            let tag = check.tag();
+            let state = match tag {
                 LOGIN => on(&["launch_at_login"]),
-                OPEN_LIBRARY => on(&["open_library_at_launch"]),
                 PAUSE => master,
-                FULLSCREEN => on(&["pause_when_fullscreen"]),
-                COVERED => on(&["pause_when_maximized"]),
-                HOT => on(&["pause_when_hot"]),
-                OPTIMIZE => on(&["optimize_on_import"]),
-                SOUND => !on(&["muted"]),
                 TRANSITION => animate,
-                ROTATE => rotate,
-                SHUFFLE => on(&["shuffle"]),
-                LOCK_LINKED => on(&["lock_linked"]),
-                LOCK_SCREEN => on(&["privacy", "lock_on_screen_lock"]),
-                LOCK_IDLE => idle,
-                HIDE_DESKTOP => on(&["privacy", "hide_desktop"]),
-                _ => continue,
+                _ => match CHECKS.iter().find(|(check, _, _)| *check == tag) {
+                    Some((_, path, inverted)) => on(path) != *inverted,
+                    None => continue,
+                },
             };
             check.setState(controls::state(state));
         }
