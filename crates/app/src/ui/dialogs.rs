@@ -42,13 +42,19 @@ fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
 }
 
+// Errors are worded for the command line, where they follow a colon.
+fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    return letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+}
+
 pub fn notice(message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&ns(message));
+    alert.setMessageText(&raw(&sentence(&tr(message))));
     alert.addButtonWithTitle(&ns("OK"));
     sheet(&alert, |_| {});
 }
@@ -608,4 +614,17 @@ pub fn download_sheet(mtm: MainThreadMarker) {
             return None;
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_become_sentences() {
+        assert_eq!(sentence("a style needs a name"), "A style needs a name");
+        assert_eq!(sentence("эти обои сейчас конвертируются"), "Эти обои сейчас конвертируются");
+        assert_eq!(sentence("“Lake” is taken"), "“Lake” is taken");
+        assert_eq!(sentence(""), "");
+    }
 }
