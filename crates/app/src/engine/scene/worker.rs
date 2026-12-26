@@ -11,6 +11,7 @@ use scene::bundle;
 use scene::project::Property;
 use scene::render::Renderer;
 use scene::render::gpu::Gpu;
+use scene::spectrum::Levels;
 use scene::wgpu;
 use serde_json::Value;
 
@@ -20,6 +21,7 @@ use crate::engine::scene::host::System;
 use crate::engine::scene::voices::Voices;
 use crate::model::ItemId;
 use crate::platform::pointer::Pointer;
+use crate::platform::sound::Ear;
 
 const STACK: usize = 8 << 20;
 const LONGEST_STEP: Duration = Duration::from_millis(100);
@@ -39,7 +41,19 @@ pub struct Pace {
     pub playing: bool,
     pub speed: f32,
     pub volume: f32,
+    pub manner: Manner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Manner {
     pub fps: u32,
+    pub listen: bool,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        return Self { playing: false, speed: 1.0, volume: 0.0, manner: Manner { fps: 30, listen: false } };
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,6 +81,7 @@ struct Stage {
     voices: Voices,
     canvas: Canvas,
     pointer: Pointer,
+    ear: Option<Ear>,
     view: Option<View>,
     pace: Pace,
     last: Instant,
@@ -167,8 +182,9 @@ impl Stage {
             voices: Voices::default(),
             canvas: Canvas::default(),
             pointer: Pointer::default(),
+            ear: None,
             view: None,
-            pace: Pace { playing: false, speed: 1.0, volume: 0.0, fps: 30 },
+            pace: Pace::default(),
             last: now,
             due: now,
             stale: true,
@@ -197,6 +213,10 @@ impl Stage {
                 if !pace.playing || pace.volume <= 0.0 {
                     self.voices.pause();
                 }
+                if !pace.playing || !pace.manner.listen {
+                    self.ear = None;
+                    self.renderer.hear(&Levels::default());
+                }
                 self.pace = pace;
             }
             Command::Set(name, value) => {
@@ -213,12 +233,16 @@ impl Stage {
         let now = Instant::now();
         let passed = now.duration_since(self.last).min(LONGEST_STEP);
         self.last = now;
-        self.due = (self.due + Duration::from_secs_f64(1.0 / f64::from(self.pace.fps.max(1)))).max(now);
+        self.due = (self.due + Duration::from_secs_f64(1.0 / f64::from(self.pace.manner.fps.max(1)))).max(now);
         if self.fresh && !self.pace.playing {
             (0..WARM_STEPS).for_each(|_| self.renderer.advance(WARM_STEP));
         }
         if let Some((point, pressed)) = self.pointer.read() {
             self.renderer.point(view.place(point), pressed);
+        }
+        if self.pace.playing && self.pace.manner.listen && self.renderer.listens() {
+            let ear = self.ear.get_or_insert_with(Ear::open);
+            self.renderer.hear(ear.levels(passed.as_secs_f32()));
         }
         self.renderer.advance(if self.pace.playing { passed.as_secs_f32() * self.pace.speed } else { 0.0 });
         if self.pace.playing && self.pace.volume > 0.0 {
@@ -279,7 +303,7 @@ mod tests {
         worker.send(Command::View(View::new(rect(0.0, 0.0, 320.0, 180.0), screen, 1.0).expect("view")));
         let News::Frame(paused) = wait(&worker) else { panic!("a paused scene still shows a frame") };
         assert!(close(&first_pixel(&paused), [0, 128, 255, 255]), "{:?}", first_pixel(&paused));
-        worker.send(Command::Pace(Pace { playing: true, speed: 1.0, volume: 0.0, fps: 60 }));
+        worker.send(Command::Pace(Pace { playing: true, ..Pace::default() }));
         let shown = (0..5).filter(|_| matches!(wait(&worker), News::Frame(_))).count();
         assert_eq!(shown, 5, "a playing scene keeps drawing");
         let mut broken = sample(dir.path());

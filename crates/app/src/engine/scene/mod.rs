@@ -18,7 +18,7 @@ use crate::cf::object;
 use crate::engine::layer::{LayerSet, set_image, without_actions};
 use crate::engine::scene::canvas::{Frame, News};
 use crate::engine::scene::worker::{Command, View, Worker};
-pub use crate::engine::scene::worker::{Pace, Setup};
+pub use crate::engine::scene::worker::{Manner, Pace, Setup};
 use crate::geometry::Size;
 use crate::media::orient;
 use crate::model::{Item, ItemId};
@@ -78,7 +78,7 @@ impl SceneNode {
             cover: OnceCell::new(),
             problem: None,
             view: Cell::new(None),
-            pace: Pace { playing: false, speed: 1.0, volume: 0.0, fps: 30 },
+            pace: Pace::default(),
             paused_since: Some(Instant::now()),
         };
         node.start();

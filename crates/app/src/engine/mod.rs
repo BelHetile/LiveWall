@@ -30,7 +30,7 @@ use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
-use crate::engine::scene::{Change, Pace, SceneNode};
+use crate::engine::scene::{Change, Manner, Pace, SceneNode};
 use crate::engine::stills::Stills;
 use crate::engine::transitions::{ActiveTransition, Waiting};
 use crate::engine::unload::Unload;
@@ -78,7 +78,7 @@ pub struct Playback {
     pub verdict: rules::Verdict,
     pub reveal: bool,
     pub silenced: Option<ItemId>,
-    pub scene_fps: u32,
+    pub scenes: Manner,
 }
 
 impl Engine {
@@ -461,7 +461,7 @@ impl Engine {
                     let (volume, speed, muted) = levels(library, playback, *item);
                     let was = scene.is_playing();
                     let volume = if muted { 0.0 } else { volume };
-                    scene.apply(Pace { playing, speed, volume, fps: playback.scene_fps });
+                    scene.apply(Pace { playing, speed, volume, manner: playback.scenes });
                     if scene.is_playing() {
                         if !was {
                             resumed.push(*item);

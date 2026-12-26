@@ -884,6 +884,8 @@
 	<string>Случайные обои</string>
 	<key>Re-encodes to HEVC at your screen size and up to %ld fps, so it uses less energy. The original is replaced.</key>
 	<string>Перекодирует в HEVC под размер экрана и до %ld fps, чтобы тратить меньше энергии. Оригинал заменяется.</string>
+	<key>React to Sound</key>
+	<string>Реагировать на звук</string>
 	<key>Reading video info…</key>
 	<string>Читаю сведения о видео…</string>
 	<key>Ready</key>
@@ -1224,6 +1226,8 @@
 	<string>Расходует больше заряда на слежение за окнами</string>
 	<key>Using a custom image</key>
 	<string>Используется своя картинка</string>
+	<key>Visualizers move to what your Mac plays</key>
+	<string>Визуализаторы двигаются под то, что играет на Mac</string>
 	<key>VP8 video can't be decoded on a Mac. Try a VP9, AV1 or MP4 version of this video.</key>
 	<string>Видео VP8 на Mac не декодируется. Найдите версию этого видео в VP9, AV1 или MP4.</string>
 	<key>Vertical</key>
