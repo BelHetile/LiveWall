@@ -28,6 +28,8 @@ fn main() -> ExitCode {
         run(&fixtures);
         run_unplayable(&fixtures);
         run_cancel(&fixtures);
+        run_private(&fixtures);
+        run_speed(&fixtures);
     });
     drop(guard);
     return match result {
@@ -111,17 +113,18 @@ fn run(fixtures: &Fixtures) {
     assert_eq!(vp9["verdict"]["verdict"].as_str(), Some("needs-optimize"), "VP9 verdict: {vp9}");
     let vp9_id = id_of(vp9);
 
+    let max_px = display_max_px(&sandbox);
     let av1_id = fixtures.av1.as_ref().and_then(|av1| {
         let name = av1.file_name().and_then(|value| value.to_str()).expect("name");
         let entry = result_for(&results, name);
         assert_eq!(entry["status"].as_str(), Some("imported"), "AV1 was not imported: {entry}");
-        let hardware = probe_path(&sandbox, &av1.to_string_lossy())["probe"]["av1_hw"].as_bool() == Some(true);
-        let expected = if hardware { "playable" } else { "needs-optimize" };
-        assert_eq!(entry["verdict"]["verdict"].as_str(), Some(expected), "AV1 verdict (hardware {hardware}): {entry}");
-        return (!hardware).then(|| id_of(entry));
+        let probe = &probe_path(&sandbox, &av1.to_string_lossy())["probe"];
+        let (hardware, width) = (probe["av1_hw"].as_bool(), probe["width"].as_u64());
+        let playable = hardware == Some(true) && width.is_some_and(|width| width <= u64::from(max_px));
+        let expected = if playable { "playable" } else { "needs-optimize" };
+        assert_eq!(entry["verdict"]["verdict"].as_str(), Some(expected), "AV1 verdict (screen {max_px}): {entry}");
+        return (!playable).then(|| id_of(entry));
     });
-
-    let max_px = display_max_px(&sandbox);
 
     let uhd_status = wait_optimize(&sandbox, &uhd_id, &["done", "failed"]);
     assert_eq!(uhd_status["state"].as_str(), Some("done"), "4K60 optimize: {uhd_status}");
@@ -243,6 +246,61 @@ fn run_cancel(fixtures: &Fixtures) {
     assert_eq!(item["needs_optimize"], json!(true), "cancelled item should stay unoptimized: {item}");
 
     sandbox.quit();
+}
+
+fn run_private(fixtures: &Fixtures) {
+    let sandbox = Sandbox::new("private");
+    sandbox.launch();
+    let folder = sandbox.ok(Request::FolderCreate { name: "Vault".into() });
+    let folder = folder["id"].as_str().expect("folder id").to_string();
+    sandbox.ok(Request::FolderLock { id: folder.clone(), locked: Some(true), hidden: None });
+    sandbox.quit();
+
+    sandbox.launch_unlocked();
+    let clip = fixtures.uhd60.to_string_lossy().into_owned();
+    let added = sandbox.ok(Request::LibraryAdd { paths: vec![clip], folder: Some(folder.clone()) });
+    let id = id_of(&added["results"][0]);
+    let in_vault = |when: &str| {
+        let item = library_item(&sandbox, &id).expect("item");
+        assert_eq!(item["folder"], json!(folder), "{when}: {item}");
+        let private = item["path"].as_str().is_some_and(|path| path.contains("/private/") && Path::new(path).exists());
+        assert!(private, "{when}, the file is among the public ones: {item}");
+    };
+    in_vault("added to a private folder");
+    let status = wait_optimize(&sandbox, &id, &["done", "failed"]);
+    assert_eq!(status["state"].as_str(), Some("done"), "private optimize: {status}");
+    in_vault("converted in a private folder");
+    let public = std::fs::read_dir(sandbox.data_dir().join("Wallpapers")).expect("wallpapers").count();
+    assert_eq!(public, 0, "a private wallpaper left files among the public ones");
+    sandbox.quit();
+}
+
+fn run_speed(fixtures: &Fixtures) {
+    let sandbox = Sandbox::new("speed");
+    sandbox.launch();
+    sandbox.ok(Request::SettingsSet { patch: json!({ "optimize_on_import": false }) });
+    let clip = fixtures.uhd60.to_string_lossy().into_owned();
+    let added = sandbox.ok(Request::LibraryAdd { paths: vec![clip], folder: None });
+    let id = id_of(&added["results"][0]);
+    let target = proto::ApplyTarget::Default;
+    sandbox.ok(Request::Apply { item: Some(id.clone()), target, transition: None });
+    wait_rate(&sandbox, 1.0);
+    let speed = Some(2.0);
+    sandbox.ok(Request::SetItem { item: id, volume: None, speed, muted: None, still_time: None });
+    wait_rate(&sandbox, 2.0);
+    sandbox.quit();
+}
+
+fn wait_rate(sandbox: &Sandbox, wanted: f64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = sandbox.ok(Request::Current);
+        if current["rate"].as_f64().is_some_and(|rate| (rate - wanted).abs() < 0.01) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the video does not play at speed {wanted}: {current}");
+        std::thread::sleep(POLL);
+    }
 }
 
 const STUB_FFMPEG: &str = "#!/bin/sh\ncase \"$*\" in *-encoders*) echo ' V....D hevc_videotoolbox'; exit 0;; esac\nfor last; do :; done\n: > \"$last\"\nsleep 30\n";

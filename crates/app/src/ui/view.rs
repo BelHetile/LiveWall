@@ -225,7 +225,7 @@ impl Library {
 #[derive(Default)]
 pub struct Thumbs {
     images: HashMap<ItemId, (SystemTime, Retained<NSImage>)>,
-    stills: HashMap<PathBuf, Retained<NSImage>>,
+    lock: Option<(PathBuf, Retained<NSImage>)>,
     requested: HashSet<ItemId>,
     weights: HashMap<ItemId, (Option<SystemTime>, u64)>,
 }
@@ -267,12 +267,19 @@ impl Thumbs {
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
         let key = still::item_key(item, still::mtime_secs(&item.path), f64::from(time));
         let file = still::cache_file(&app.paths().dir_for(DirKind::Stills, app.library().visibility(item)), &key);
-        if let Some(image) = self.stills.get(&file) {
+        if let Some((_, image)) = self.lock.as_ref().filter(|(known, _)| *known == file) {
             return Some(image.clone());
         }
         let image = load(&file)?;
-        self.stills.insert(file, image.clone());
+        self.lock = Some((file, image.clone()));
         return Some(image);
+    }
+
+    fn keep(&mut self, shown: &[&model::Item]) {
+        let known: HashSet<ItemId> = shown.iter().map(|item| item.id).collect();
+        self.images.retain(|id, _| known.contains(id));
+        self.weights.retain(|id, _| known.contains(id));
+        self.requested.retain(|id| known.contains(id));
     }
 }
 
@@ -308,7 +315,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         files,
         account: defaults.scenes.steam_account.clone(),
     };
-    let items: Vec<Item> = app::visible_items(model, unlocked)
+    let shown = app::visible_items(model, unlocked);
+    thumbs.keep(&shown);
+    let items: Vec<Item> = shown
         .into_iter()
         .map(|item| {
             let geometry = item.geometry();

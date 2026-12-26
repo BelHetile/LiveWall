@@ -67,6 +67,7 @@ fn shown_key(library: &Library, selected: Option<usize>) -> Option<Shown> {
 }
 
 type Offset = (Retained<NSSlider>, Retained<NumberField>);
+type Clock = (Retained<NSSlider>, Retained<NumberField>, f64);
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -110,7 +111,9 @@ pub struct Inspector {
     shown: Option<Shown>,
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
     timer: Option<Retained<NSTimer>>,
+    clock: Option<Clock>,
     playing: bool,
+    seen: bool,
     listening: Option<ItemId>,
     controls: Option<Controls>,
     project: Option<(ItemId, Project)>,
@@ -154,7 +157,9 @@ impl Inspector {
             shown: None,
             player: None,
             timer: None,
+            clock: None,
             playing: true,
+            seen: true,
             listening: None,
             controls: None,
             project: None,
@@ -244,6 +249,7 @@ impl Inspector {
             view.removeFromSuperview();
         }
         cancel_timer(self.timer.take());
+        self.clock = None;
         if let Some((player, _)) = self.player.take() {
             unsafe { player.pause() };
         }
@@ -260,9 +266,38 @@ impl Inspector {
 
     pub fn stop_listening(&mut self) {
         if let Some((player, _)) = &self.player {
-            unsafe { player.setMuted(true) };
+            unsafe {
+                player.setMuted(true);
+                if !self.seen {
+                    player.pause();
+                }
+            }
         }
         self.set_listening(None);
+    }
+
+    // The preview rests while its window is closed or covered, unless somebody listens to it.
+    pub fn set_seen(&mut self, seen: bool) {
+        if std::mem::replace(&mut self.seen, seen) == seen {
+            return;
+        }
+        cancel_timer(self.timer.take());
+        if seen {
+            self.start_clock();
+        }
+        if let Some((player, _)) = &self.player {
+            unsafe {
+                if self.playing && self.awake() {
+                    player.play();
+                } else {
+                    player.pause();
+                }
+            }
+        }
+    }
+
+    fn awake(&self) -> bool {
+        return self.seen || self.listening.is_some();
     }
 
     fn set_listening(&mut self, item: Option<ItemId>) {
@@ -390,7 +425,10 @@ impl Inspector {
         preview.heightAnchor().constraintEqualToAnchor_multiplier(&preview.widthAnchor(), TILE_ASPECT).setActive(true);
 
         self.content.setCustomSpacing_afterView(8.0, &library_row);
-        self.start_clock(&scrub, &time, item.duration);
+        self.clock = Some(((&*scrub).into(), (&*time).into(), item.duration));
+        if self.seen {
+            self.start_clock();
+        }
         time.show(0.0);
         self.controls = Some(Controls {
             play,
@@ -418,12 +456,11 @@ impl Inspector {
         });
     }
 
-    fn start_clock(&mut self, scrub: &NSSlider, time: &NumberField, length: f64) {
-        let Some((player, _)) = &self.player else {
+    fn start_clock(&mut self) {
+        let Some(((player, _), (scrub, time, length))) = self.player.as_ref().zip(self.clock.clone()) else {
             return;
         };
         let player = player.clone();
-        let (scrub, time): (Retained<NSSlider>, Retained<NumberField>) = (scrub.into(), time.into());
         self.timer = Some(schedule_block(0.25, true, move || {
             let seconds = unsafe { player.currentTime().seconds() };
             if seconds.is_finite() && length > 0.0 && !time.editing() {
@@ -492,7 +529,7 @@ impl Inspector {
             unsafe {
                 player.setVolume(if settings.volume > 0.0 { settings.volume as f32 } else { 1.0 });
                 player.setMuted(!listening);
-                if self.playing {
+                if self.playing && self.awake() {
                     player.setRate(settings.speed as f32);
                 }
             }
@@ -577,9 +614,9 @@ impl Inspector {
             let player = unsafe { AVQueuePlayer::new(mtm) };
             let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
             let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
-            unsafe {
-                player.setMuted(true);
-                player.play();
+            unsafe { player.setMuted(true) };
+            if self.seen {
+                unsafe { player.play() };
             }
             let layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
             if let Some(gravity) = unsafe { AVLayerVideoGravityResizeAspectFill } {

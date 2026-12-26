@@ -168,7 +168,7 @@ impl GifNode {
     }
 }
 
-pub fn delay_seconds(unclamped: Option<f64>, delay: Option<f64>) -> f64 {
+fn delay_seconds(unclamped: Option<f64>, delay: Option<f64>) -> f64 {
     let Some(raw) = unclamped.filter(|value| *value > 0.0).or(delay.filter(|value| *value > 0.0)) else {
         return GIF_DEFAULT_DELAY;
     };
@@ -200,7 +200,7 @@ pub fn frames_to_evict(frame_bytes: &[usize], current: usize, total_bytes: usize
     return evicted;
 }
 
-fn frame_delays(source: &CGImageSource) -> Vec<f64> {
+pub fn frame_delays(source: &CGImageSource) -> Vec<f64> {
     let count = unsafe { source.count() };
     let mut delays = Vec::with_capacity(count);
     for index in 0..count {

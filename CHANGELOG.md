@@ -30,6 +30,21 @@ All notable changes to LiveWall are listed here. The format is based on
 - LiveWall starts on macOS 15 again.
 - A new wallpaper could show for a moment before its transition began.
 - On macOS 26 the first rows of the pages in Settings were hidden below the toolbar.
+- *Take Private Wallpapers off the Desktop* works at once, also while the folders are locked.
+- A wallpaper added to a private folder stays private when it needs optimizing; it used to land among the public ones.
+- Private folders lock when an external display connects, not whenever something about the displays changes.
+- Restarting or shutting down the Mac is no longer called off by LiveWall.
+- *Random Wallpaper* and *Shuffle* reach the whole library; with 2, 4, 5, 8 or 10 wallpapers and many other numbers
+  they went back and forth between the first two.
+- The speed of a wallpaper changes at once, not after the next pause.
+- The preview in the inspector rests while the library is closed or covered, which saves energy.
+- Saving a style without a name and removing an icon of your own no longer crash LiveWall.
+- GIFs with very short delays keep their speed when they are converted; they played five times too fast.
+- Adding a whole folder of wallpapers no longer reads all of them into memory at once.
+- Rotating a wallpaper while it is moved, removed or converted no longer leaves files behind, and neither does quitting
+  in the middle of a conversion.
+- Starting LiveWall a second time no longer deletes what the running one is downloading.
+- A library file that can't be read is put aside instead of being written over.
 
 ## [2.1.0] - 2026-10-16
 

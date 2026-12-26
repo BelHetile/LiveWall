@@ -25,6 +25,6 @@ pub enum TranscodeError {
     Failed(String),
 }
 
-fn limiter() -> &'static Semaphore {
+pub fn limiter() -> &'static Semaphore {
     return LIMITER.get_or_init(|| Semaphore::new(MEDIA_CONCURRENCY));
 }

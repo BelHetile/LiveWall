@@ -984,7 +984,7 @@ fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> Playb
         mtm,
         "Rotation",
         &[
-            line(mtm, "Change Wallpaper", Some("Cycles through the current folder"), &rotate),
+            line(mtm, "Change Wallpaper", Some("Goes through the whole library"), &rotate),
             line(mtm, "Every", None, &every),
             line(mtm, "Shuffle", None, &shuffle),
         ],

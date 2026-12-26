@@ -194,7 +194,7 @@ impl Engine {
 
     fn perform_unload(&mut self, item: ItemId, still_path: &str, time: f64, library: &Library) {
         let Some(node) = self.nodes.get(&item) else { return };
-        let Some(image) = ImageNode::new(still_path) else { return };
+        let Some(image) = ImageNode::new(still_path, self.display.max_px()) else { return };
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
         without_actions(|| {
             let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else { return };

@@ -25,7 +25,10 @@ use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow,
+    NSWindowOcclusionState,
+};
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSTimer, NSURL};
 use proto::{Request, Response, ResponseBody};
 use serde_json::{Value, json};
@@ -305,8 +308,16 @@ impl Ui {
         self.refresh(mtm);
     }
 
+    fn watch(&mut self) {
+        let seen = self.window.isVisible() && self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+        self.inspector.set_seen(seen);
+        sync_inspector(self);
+    }
+
     #[allow(deprecated)]
-    fn open(&self, mtm: MainThreadMarker) {
+    fn open(&mut self, mtm: MainThreadMarker) {
+        self.inspector.set_seen(true);
+        sync_inspector(self);
         show_in_dock(mtm, true);
         if self.window.isMiniaturized() {
             self.window.deminiaturize(None);
@@ -786,7 +797,7 @@ pub fn relocalize() {
 }
 
 pub fn reopen() {
-    later(|ui, mtm| ui.open(mtm));
+    later(Ui::open);
 }
 
 #[cfg(test)]

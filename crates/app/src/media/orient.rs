@@ -9,6 +9,7 @@ use objc2_image_io::{CGImageDestination, CGImageSource, kCGImagePropertyOrientat
 use crate::cf::{cf_file_url, cf_i64};
 use crate::media::av::thumbnail_options;
 use crate::model::ItemKind;
+use crate::paths::TURNING;
 
 const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
@@ -57,14 +58,15 @@ pub fn orientation(source: &CGImageSource) -> u32 {
         .unwrap_or(1);
 }
 
-pub fn upright_image(path: &Path) -> Option<CFRetained<CGImage>> {
+// The image, no longer than `limit`, and the size it has in the file.
+pub fn upright_image(path: &Path, limit: u32) -> Option<(CFRetained<CGImage>, (u32, u32))> {
     let url = cf_file_url(path)?;
     let source = unsafe { CGImageSource::with_url(&url, None) }?;
-    let (width, height) = crate::media::av::image_size(&source);
-    let longest = width.max(height).max(1);
+    let size = crate::media::av::image_size(&source);
+    let longest = size.0.max(size.1).clamp(1, limit.max(1));
     let options = thumbnail_options(usize::try_from(longest).unwrap_or(usize::MAX));
     let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
-    return unsafe { source.thumbnail_at_index(0, Some(options)) };
+    return unsafe { source.thumbnail_at_index(0, Some(options)) }.map(|image| (image, size));
 }
 
 pub fn image_from_bytes(bytes: &[u8], max_px: usize) -> Option<CFRetained<CGImage>> {
@@ -128,8 +130,8 @@ pub fn rotate_file(input: &Path, kind: ItemKind, turns: u8) -> Result<PathBuf, S
     let stem = input.file_stem().and_then(|stem| stem.to_str()).ok_or("the wallpaper has no file name")?;
     let extension = input.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
     let (temp, target) = match kind {
-        ItemKind::Video => (dir.join(format!("{stem}.rotating.mov")), dir.join(format!("{stem}.mov"))),
-        ItemKind::Image => (dir.join(format!("{stem}.rotating.{extension}")), input.to_path_buf()),
+        ItemKind::Video => (dir.join(format!("{stem}{TURNING}mov")), dir.join(format!("{stem}.mov"))),
+        ItemKind::Image => (dir.join(format!("{stem}{TURNING}{extension}")), input.to_path_buf()),
         ItemKind::Gif | ItemKind::Scene | ItemKind::Web => return Err(NOT_TURNED.to_string()),
     };
     let written = match kind {
@@ -238,8 +240,17 @@ mod tests {
     }
 
     fn upright_size(path: &Path) -> (usize, usize) {
-        let image = upright_image(path).expect("decodes");
-        return (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        let (image, (width, height)) = upright_image(path, 100).expect("decodes");
+        let drawn = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        assert_eq!(drawn, (width as usize, height as usize), "small images stay as they are");
+        return drawn;
+    }
+
+    #[test]
+    fn a_huge_image_is_loaded_smaller_and_keeps_its_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (image, size) = upright_image(&png(dir.path()), 1).expect("decodes");
+        assert_eq!((CGImage::width(Some(&image)), size), (1, (2, 1)));
     }
 
     #[test]

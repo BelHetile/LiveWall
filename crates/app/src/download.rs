@@ -358,6 +358,14 @@ fn spawn_progress(
     tracker: Arc<Mutex<ProgressTracker>>,
 ) {
     handle.spawn(async move {
+        // The last lines may be read after the job has ended.
+        let advance = |next: JobState| {
+            jobs.update(&id, |state| {
+                if matches!(state, JobState::Downloading { .. } | JobState::Merging) {
+                    *state = next;
+                }
+            });
+        };
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(payload) = line.strip_prefix(LW_PROGRESS) {
@@ -366,13 +374,13 @@ fn spawn_progress(
                         let Ok(mut tracker) = tracker.lock() else { break };
                         (tracker.update(&raw), raw.speed, raw.eta)
                     };
-                    jobs.set_state(&id, JobState::Downloading { percent, speed, eta });
+                    advance(JobState::Downloading { percent, speed, eta });
                 }
             } else if let Some(payload) = line.strip_prefix(LW_POST)
                 && let Ok(raw) = serde_json::from_str::<RawPost>(payload)
                 && raw.postprocessor.is_some()
             {
-                jobs.set_state(&id, JobState::Merging);
+                advance(JobState::Merging);
             }
         }
     });

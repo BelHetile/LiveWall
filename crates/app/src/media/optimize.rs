@@ -13,6 +13,7 @@ use crate::media::plan::{self, GifPlan, Route, Source, Target};
 use crate::media::probe::{self, Probe};
 use crate::media::{TranscodeError, apple, ffmpeg, thumb};
 use crate::model::{ItemId, ItemKind};
+use crate::paths::CONVERTING;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
@@ -338,7 +339,7 @@ async fn install(job: &Job, temp: &Path) -> Result<Optimized, String> {
 
 fn temp_path(input: &Path, item: ItemId) -> PathBuf {
     let dir = input.parent().unwrap_or_else(|| Path::new("."));
-    return dir.join(format!("{item}.optimize.mp4"));
+    return dir.join(format!("{item}{CONVERTING}mp4"));
 }
 
 pub struct Optimized {

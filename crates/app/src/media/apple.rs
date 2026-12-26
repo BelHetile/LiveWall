@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::AnyThread;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack, AVAssetWriter, AVAssetWriterInput,
@@ -29,19 +29,18 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString};
-use objc2_image_io::{
-    CGImageSource, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime,
-};
+use objc2_image_io::CGImageSource;
+
 use objc2_video_toolbox::{
     VTRegisterSupplementalVideoDecoderIfAvailable, kVTCompressionPropertyKey_ContentLightLevelInfo,
     kVTCompressionPropertyKey_MasteringDisplayColorVolume, kVTProfileLevel_HEVC_Main10_AutoLevel,
 };
 
-use crate::cf::{cf_f64, cf_file_url, downcast_dict, file_url, ns_string, object};
+use crate::cf::{cf_file_url, file_url, ns_string, object};
+use crate::engine::gif::frame_delays;
 use crate::media::av::{CM_TIMESCALE, format_description, image_size, load_track, thumbnail_options};
 use crate::media::plan::{
-    AAC_BITRATE, AAC_CHANNELS, AAC_SAMPLE_RATE, Audio, GIF_DEFAULT_DELAY, GIF_MIN_DELAY, GifPlan, VideoPlan, bitrate,
-    even, scale_dims,
+    AAC_BITRATE, AAC_CHANNELS, AAC_SAMPLE_RATE, Audio, GifPlan, VideoPlan, bitrate, even, scale_dims,
 };
 use crate::media::{TranscodeError, orient};
 
@@ -368,7 +367,7 @@ fn pump_video(
     let duration = plan.duration;
     let min_step = (1.0 / plan.fps) - 0.002;
     let next_keep = Cell::new(f64::NEG_INFINITY);
-    return RcBlock::new(move || {
+    let pass = move || {
         while unsafe { input.isReadyForMoreMediaData() } {
             if cancel.load(Ordering::SeqCst) {
                 unsafe { reader.cancelReading() };
@@ -393,7 +392,8 @@ fn pump_video(
                 progress((time / duration).clamp(0.0, 1.0));
             }
         }
-    });
+    };
+    return RcBlock::new(move || autoreleasepool(|_| pass()));
 }
 
 fn pump_audio(
@@ -405,7 +405,7 @@ fn pump_audio(
     let output = output.clone();
     let input = input.clone();
     let cancel = Arc::clone(cancel);
-    return RcBlock::new(move || {
+    let pass = move || {
         while unsafe { input.isReadyForMoreMediaData() } {
             if cancel.load(Ordering::SeqCst) {
                 finish(&input, &done);
@@ -420,7 +420,8 @@ fn pump_audio(
                 return;
             }
         }
-    });
+    };
+    return RcBlock::new(move || autoreleasepool(|_| pass()));
 }
 
 fn finish(input: &AVAssetWriterInput, done: &mpsc::Sender<()>) {
@@ -696,7 +697,7 @@ impl Gif {
         }
         let (width, height) = scale_dims(source_width, source_height, plan.max_pixels)
             .unwrap_or_else(|| (even(f64::from(source_width)), even(f64::from(source_height))));
-        let delays: Vec<f64> = (0..count).map(|index| frame_delay(&source, index)).collect();
+        let delays = frame_delays(&source);
         let duration: f64 = delays.iter().sum();
         let fps = if duration > 0.0 { (count as f64 / duration).clamp(1.0, 50.0) } else { 10.0 };
         let plan = VideoPlan {
@@ -734,14 +735,17 @@ impl Gif {
             if cancel.load(Ordering::SeqCst) {
                 return Err(TranscodeError::Cancelled);
             }
-            let image = thumbnail(&self.source, index, width.max(height))?;
-            let buffer = pooled_buffer(&pool)?;
-            draw(&buffer, &image)?;
-            wait_ready(writer, input, cancel)?;
-            let time = unsafe { CMTime::with_seconds(elapsed, CM_TIMESCALE) };
-            if !unsafe { adaptor.appendPixelBuffer_withPresentationTime(&buffer, time) } {
-                return Err(writer_error(writer));
-            }
+            autoreleasepool(|_| {
+                let image = thumbnail(&self.source, index, width.max(height))?;
+                let buffer = pooled_buffer(&pool)?;
+                draw(&buffer, &image)?;
+                wait_ready(writer, input, cancel)?;
+                let time = unsafe { CMTime::with_seconds(elapsed, CM_TIMESCALE) };
+                if !unsafe { adaptor.appendPixelBuffer_withPresentationTime(&buffer, time) } {
+                    return Err(writer_error(writer));
+                }
+                return Ok(());
+            })?;
             elapsed += delay;
             if self.plan.duration > 0.0 {
                 progress((elapsed / self.plan.duration).clamp(0.0, 1.0));
@@ -810,22 +814,6 @@ fn open_image(path: &Path) -> Result<CFRetained<CGImageSource>, TranscodeError> 
     };
     return unsafe { CGImageSource::with_url(&url, None) }
         .ok_or_else(|| TranscodeError::Failed("cannot open the GIF".to_string()));
-}
-
-fn frame_delay(source: &CGImageSource, index: usize) -> f64 {
-    let Some(properties) = (unsafe { source.properties_at_index(index, None) }) else {
-        return GIF_DEFAULT_DELAY;
-    };
-    let properties: &CFDictionary<CFString, CFType> = unsafe { properties.cast_unchecked() };
-    let Some(gif) = properties.get(unsafe { kCGImagePropertyGIFDictionary }) else {
-        return GIF_DEFAULT_DELAY;
-    };
-    let Some(gif) = downcast_dict(Some(&gif)) else {
-        return GIF_DEFAULT_DELAY;
-    };
-    let delay = cf_f64(gif.get(unsafe { kCGImagePropertyGIFUnclampedDelayTime }).as_deref())
-        .or_else(|| cf_f64(gif.get(unsafe { kCGImagePropertyGIFDelayTime }).as_deref()));
-    return delay.filter(|value| *value > 0.0).map_or(GIF_DEFAULT_DELAY, |value| value.max(GIF_MIN_DELAY));
 }
 
 fn thumbnail(source: &CGImageSource, index: usize, max_pixel: u32) -> Result<CFRetained<CGImage>, TranscodeError> {

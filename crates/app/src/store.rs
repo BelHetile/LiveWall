@@ -25,11 +25,11 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> (T, Option<Warning>) 
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return (T::default(), None),
+        // The next save would write over a file that may be fine, so it is put aside first.
         Err(error) => {
-            return (
-                T::default(),
-                Some(Warning { message: format!("cannot read {}: {error}", path.display()), backup: None }),
-            );
+            let backup = damaged_backup(path).ok();
+            let message = format!("cannot read {}: {error}", path.display());
+            return (T::default(), Some(Warning { message, backup }));
         }
     };
     match serde_json::from_slice::<T>(&bytes) {
@@ -93,6 +93,18 @@ mod tests {
         let (settings, warning) = load::<Settings>(&path);
         assert_eq!(settings, Settings::default());
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_not_written_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("library.json");
+        fs::create_dir(&path).expect("something that cannot be read as a file");
+        fs::write(path.join("kept"), b"data").expect("write");
+        let (library, warning) = load::<Library>(&path);
+        let backup = warning.and_then(|warning| warning.backup).expect("backup path");
+        save(&path, &library).expect("save");
+        assert!(backup.join("kept").exists() && path.is_file());
     }
 
     #[test]

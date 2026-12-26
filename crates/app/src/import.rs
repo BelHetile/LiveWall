@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::media::{probe, thumb};
+use crate::media::{limiter, probe, thumb};
 use crate::model::{Item, ItemKind};
 
 const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
@@ -136,7 +136,10 @@ async fn import_one(
     transfer: Transfer,
 ) -> Result<ImportedItem, Box<PathResult>> {
     let task_input = PathBuf::from(&input);
+    // Scenes are packed in memory, and a whole Workshop folder may be dropped at once.
+    let permit = limiter().acquire().await.map_err(|_| skipped(&input, "import task failed"))?;
     let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         if bundle::accepts(&task_input) {
             return prepare_project(&task_input, &dest_dir, policy, transfer);
         }
