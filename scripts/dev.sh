@@ -4,11 +4,8 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Watches crates/**/*.rs, Cargo.toml/lock and resources/*.lproj, rebuilds
-target/debug/LiveWall + lwctl and relaunches the dev app on every change.
-
-  scripts/dev.sh            watch, rebuild and relaunch until ctrl-c
-  scripts/dev.sh --fresh    wipe target/dev/data first, then seed once
-  scripts/dev.sh --once     build and launch once, leave the app running
+target/debug/LiveWall + lwctl and relaunches the dev app on every change
+until ctrl-c.
 
 The app runs with its own data dir and control socket under target/dev.
 LW_UI_LANG=ru (or en) overrides the system language for the dev app only.
@@ -18,29 +15,16 @@ EOF
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source scripts/dev-env.sh
 
-FRESH=0
-ONCE=0
 for arg in "$@"; do
   case "$arg" in
-    --fresh) FRESH=1 ;;
-    --once) ONCE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; usage >&2; exit 64 ;;
   esac
 done
 
-case "$DEV_DATA" in
-  "$PWD"/*) : ;;
-  *) echo "Refusing to run: dev data dir escapes the repo: $DEV_DATA" >&2; exit 1 ;;
-esac
-
 STAMP="$DEV_DIR/stamp"
 DEBOUNCE="$DEV_DIR/debounce"
 
-mkdir -p "$DEV_DIR"
-if [[ "$FRESH" == 1 ]]; then
-  rm -rf "$DEV_DATA"
-fi
 mkdir -p "$DEV_DATA"
 touch "$STAMP"
 
@@ -97,7 +81,6 @@ trap cleanup INT TERM
 echo "==> dev loop; watching for changes (ctrl-c to stop)"
 
 FIRST=1
-SEED="$FRESH"
 while :; do
   changed=0
   if [[ "$FIRST" == 1 ]]; then
@@ -118,25 +101,12 @@ while :; do
     start="$(date +%s)"
     if cargo build --bin LiveWall --bin lwctl --locked >"$BUILD_LOG" 2>&1; then
       echo "built in $(( $(date +%s) - start ))s"
-      if relaunch; then
-        if [[ "$SEED" == 1 ]]; then
-          scripts/dev-seed.sh || echo "seed failed (continuing)" >&2
-          SEED=0
-        fi
-        if [[ "$ONCE" == 1 ]]; then
-          exit 0
-        fi
-      elif [[ "$ONCE" == 1 ]]; then
-        exit 1
-      fi
+      relaunch || true
     else
       errors="$(grep -c '^error' "$BUILD_LOG" 2>/dev/null || true)"
       [[ -n "$errors" ]] || errors=0
       echo "build FAILED ($errors errors) — see target/dev/build.log" >&2
       grep -A12 -m1 '^error' "$BUILD_LOG" >&2 || true
-      if [[ "$ONCE" == 1 ]]; then
-        exit 1
-      fi
     fi
   fi
 

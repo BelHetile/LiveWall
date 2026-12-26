@@ -9,7 +9,6 @@ PIDFILE="$DEV_DIR/app.pid"
 BUILD_LOG="$DEV_DIR/build.log"
 APP_LOG="$DEV_DIR/app.log"
 WINDOW_FILE="$DEV_DIR/window"
-SHOT="$DEV_DIR/shot.png"
 BIN="$_DEV_ROOT/target/debug/LiveWall"
 CTL="$_DEV_ROOT/target/debug/lwctl"
 
