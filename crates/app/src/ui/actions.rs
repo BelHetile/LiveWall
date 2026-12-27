@@ -703,8 +703,30 @@ fn validate(item: &NSMenuItem) -> bool {
             ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.filter.folder.is_some()))
         });
     }
-    if action == Some(sel!(moveTo:)) || action == Some(sel!(moveFolder:)) {
-        return usize::try_from(item.tag()).map_or(true, |folder| !sealed(folder));
+    if action.is_some_and(|action| {
+        [
+            sel!(setWallpaper:),
+            sel!(setLock:),
+            sel!(lockFrame:),
+            sel!(resetSettings:),
+            sel!(rotate:),
+            sel!(delete:),
+            sel!(previewWallpaper:),
+            sel!(optimize:),
+            sel!(applyTo:),
+            sel!(moveTo:),
+            sel!(moveFolder:),
+        ]
+        .contains(&action)
+    }) {
+        let selected =
+            UI.with(|ui| ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.selected.is_some())));
+        if !selected {
+            return false;
+        }
+        if action == Some(sel!(moveTo:)) || action == Some(sel!(moveFolder:)) {
+            return usize::try_from(item.tag()).map_or(true, |folder| !sealed(folder));
+        }
     }
     if action != Some(sel!(togglePrivacy:)) {
         return true;
@@ -805,10 +827,10 @@ fn adjust(tag: isize, value: f64, live: bool) {
 }
 
 fn assign(ui: &Ui, scope: Scope, index: usize) {
-    let Some(item) = ui.library.items.get(index) else {
+    let Some(index) = ui.visible_selection(Some(index)) else {
         return;
     };
-    let id = item.id.to_string();
+    let id = ui.library.items[index].id.to_string();
     let response = match scope {
         Scope::All => app::with(|app| app.apply(Some(&id), &ApplyTarget::Default, true, None)),
         Scope::Space(space) => {

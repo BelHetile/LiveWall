@@ -52,7 +52,6 @@ impl Pages {
         let wall = WallView::new(mtm, theme, target);
         let desks = DeskGrid::new(mtm);
         let workshop = NSView::new(mtm);
-        let stage = Stage::new(mtm, theme, target);
         let player = Player::new(mtm, theme, target);
         let shelf = Shelf::new(mtm, theme);
         for back in [&*canvas as &NSView, &wash] {
@@ -69,8 +68,7 @@ impl Pages {
             page.topAnchor().constraintEqualToAnchor(&view.topAnchor()).setActive(true);
             page.bottomAnchor().constraintEqualToAnchor(&view.bottomAnchor()).setActive(true);
         }
-        view.addSubview(&stage.view);
-        widgets::pin(&stage.view, &view, 0.0);
+        let stage = Stage::new(mtm, theme, target, &view);
         for float in [&*player.view as &NSView, &shelf.view] {
             view.addSubview(float);
             float.setTranslatesAutoresizingMaskIntoConstraints(false);

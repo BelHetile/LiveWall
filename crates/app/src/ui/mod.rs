@@ -128,6 +128,8 @@ impl Ui {
             self.pages.show(Page::Library);
             self.selected = Some(index);
         }
+        self.selected = self.visible_selection(self.selected);
+        let selection_lost = selected.is_some() && self.selected.is_none();
         let look = Look::new(&appearance);
         let restyle = self.look.differs(&look);
         let styles_changed = self.look.names() != look.names();
@@ -142,7 +144,7 @@ impl Ui {
         if restyle {
             self.look = look;
             self.restyle(mtm);
-        } else if self.seen || fresh.is_some() || locked_now {
+        } else if self.seen || fresh.is_some() || locked_now || selection_lost {
             self.refresh(mtm);
         } else {
             self.stale = true;
@@ -171,14 +173,6 @@ impl Ui {
         if let Some(workshop) = &mut self.workshop {
             workshop.sync(steam);
             workshop.sync_folders(&self.library);
-            for (item, folder) in workshop.arrived(&self.library) {
-                submit(move |app| {
-                    Some(app.dispatch(&Request::LibraryMove {
-                        ids: vec![item.to_string()],
-                        folder: Some(folder.to_string()),
-                    }))
-                });
-            }
         }
         let code = steam.jobs.iter().find_map(|job| job.code.as_ref());
         self.sign_in = self.sign_in.take().filter(signin::SignIn::is_open);
@@ -228,18 +222,23 @@ impl Ui {
         }
     }
 
+    fn visible_selection(&self, selected: Option<usize>) -> Option<usize> {
+        if !matches!(self.pages.page, Page::Library | Page::Stage) {
+            return None;
+        }
+        return self.filter.visible_selection(&self.library.items, selected);
+    }
+
     fn refresh(&mut self, mtm: MainThreadMarker) {
         self.stale = false;
-        if self.selected.is_some_and(|index| index >= self.library.items.len()) {
-            self.selected = None;
-        }
         let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
             self.filter.visible(&self.library)
         } else {
             Vec::new()
         };
+        self.selected = self.selected.filter(|index| visible.contains(index));
         let theme = &self.look.colors;
-        if self.pages.page == Page::Stage && !self.selected.is_some_and(|index| visible.contains(&index)) {
+        if self.pages.page == Page::Stage && self.selected.is_none() {
             self.pages.show(Page::Library);
         }
         let page = self.pages.page;
@@ -269,6 +268,7 @@ impl Ui {
     }
 
     fn select(&mut self, index: Option<usize>) {
+        let index = self.visible_selection(index);
         if self.selected == index {
             return;
         }
@@ -407,7 +407,11 @@ fn update(change: impl FnOnce(&mut Ui, MainThreadMarker)) {
 }
 
 fn commit(change: impl FnOnce(&mut Ui)) {
-    update(|ui, _| change(ui));
+    update(|ui, _| {
+        change(ui);
+        // The views refresh outside this AppKit callback, but actions must not target a hidden item in between.
+        ui.selected = ui.visible_selection(ui.selected);
+    });
     DispatchQueue::main().exec_async(|| update(Ui::refresh));
 }
 
@@ -628,7 +632,7 @@ pub fn reply(request: &Request, response: &Response) {
         if let Request::WorkshopDownload { item, .. } = &request {
             update(|ui, _| {
                 if let Some(workshop) = &mut ui.workshop {
-                    workshop.settle(item, &ui.library.steam);
+                    workshop.settle(item, Some(&response), &ui.library.steam);
                 }
             });
         }
@@ -759,6 +763,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     window.center();
 
     let selected = env("LW_UI_SELECT").and_then(|title| library.items.iter().position(|item| item.title == title));
+    let selected = filter.visible_selection(&library.items, selected);
     inspector_item.setCollapsed(selected.is_none());
 
     let mut ui = Ui {

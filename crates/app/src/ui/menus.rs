@@ -193,6 +193,7 @@ fn wallpaper_menus(mtm: MainThreadMarker, bar: &NSMenu, target: &AnyObject) {
 pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMenu>> {
     return UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
+        ui.visible_selection(Some(index))?;
         let target: &AnyObject = &ui.actions;
         let item = |title: &str, action: Sel, tag: isize| menu_item(mtm, title, action, Some(target), tag, None);
         let menu = NSMenu::new(mtm);

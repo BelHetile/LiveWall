@@ -59,17 +59,21 @@ pub fn notice(message: &str) {
     sheet(&alert, |_| {});
 }
 
+fn agreed_request(request: &Request) -> Option<Request> {
+    return match request.clone() {
+        Request::WorkshopDownload { item, folder, .. } => {
+            Some(Request::WorkshopDownload { item, consent: true, folder })
+        }
+        Request::WorkshopFiles { folder, .. } => Some(Request::WorkshopFiles { folder, consent: true }),
+        Request::Download { url, .. } => Some(Request::Download { url, consent: true }),
+        _ => None,
+    };
+}
+
 pub fn consent_sheet(request: &Request, message: &str) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(agreed) = agreed_request(request) else { return };
     let alert = NSAlert::new(mtm);
-    let agreed = match request.clone() {
-        Request::WorkshopDownload { item, .. } => Request::WorkshopDownload { item, consent: true },
-        Request::WorkshopFiles { folder, .. } => Request::WorkshopFiles { folder, consent: true },
-        Request::Download { url, .. } => Request::Download { url, consent: true },
-        _ => return,
-    };
     if matches!(agreed, Request::Download { .. }) {
         alert.setMessageText(&ns("Install download tools?"));
         alert.setInformativeText(&raw(&trf(
@@ -89,6 +93,13 @@ pub fn consent_sheet(request: &Request, message: &str) {
                 app.submit(request);
                 return None;
             });
+        } else if let Request::WorkshopDownload { item, .. } = &agreed {
+            let item = item.clone();
+            later(move |ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.settle(&item, None, &ui.library.steam);
+                }
+            });
         }
     });
 }
@@ -96,7 +107,7 @@ pub fn consent_sheet(request: &Request, message: &str) {
 pub fn confirm_delete(mtm: MainThreadMarker, index: Option<usize>) {
     let Some((id, title)) = UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
-        let index = index.or(ui.selected)?;
+        let index = ui.visible_selection(index.or(ui.selected))?;
         return ui.library.items.get(index).map(|item| (item.id, item.title.clone()));
     }) else {
         return;
@@ -619,6 +630,18 @@ pub fn download_sheet(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workshop_consent_preserves_the_original_download_destination() {
+        let folder = Some(Uuid::nil().to_string());
+        let request = Request::WorkshopDownload { item: "42".into(), consent: false, folder: folder.clone() };
+        let Some(Request::WorkshopDownload { item, consent, folder: actual }) = agreed_request(&request) else {
+            panic!("Workshop retry");
+        };
+        assert_eq!(item, "42");
+        assert!(consent);
+        assert_eq!(actual, folder);
+    }
 
     #[test]
     fn errors_become_sentences() {

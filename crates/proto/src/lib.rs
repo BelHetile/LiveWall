@@ -576,6 +576,8 @@ pub enum Request {
     WorkshopDownload {
         item: String,
         consent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     WorkshopFiles {
         #[serde(default)]
@@ -787,11 +789,22 @@ mod tests {
                 mature: false,
                 page: 2,
             },
-            Request::WorkshopDownload { item: "3263183365".into(), consent: true },
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None },
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: Some("folder".into()) },
             Request::WorkshopFiles { folder: Some("/we".into()), consent: false },
             Request::WorkshopFiles { folder: None, consent: true },
             Request::WorkshopSignOut,
         ];
+    }
+
+    #[test]
+    fn old_workshop_download_requests_remain_unfiled() {
+        let old = br#"{"v":1,"cmd":"workshop-download","item":"3263183365","consent":true}"#;
+        let envelope = decode::<RequestEnvelope>(old).expect("old client");
+        assert_eq!(
+            envelope.request,
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None }
+        );
     }
 
     #[test]

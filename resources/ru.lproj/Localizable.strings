@@ -1508,5 +1508,27 @@
 	<string>Предпросмотр обоев</string>
 	<key>Desktops: %ld · Lock Screen</key>
 	<string>Рабочие столы: %ld · Экран блокировки</string>
+	<key>Steam can include approximate matches. Put words in quotes for an exact match.</key>
+	<string>Steam может показать похожие результаты. Заключите слова в кавычки для точного поиска.</string>
+	<key>Use quotes for exact matches</key>
+	<string>Кавычки для точного поиска</string>
+	<key>Nothing found. Try different words or filters.</key>
+	<string>Ничего не найдено. Попробуйте другие слова или фильтры.</string>
+	<key>Public download folder</key>
+	<string>Общая папка для загрузки</string>
+	<key>Workshop downloads can only be saved to public folders.</key>
+	<string>Обои из Мастерской можно загружать только в общие папки.</string>
+	<key>Workshop downloads can only go into public folders.</key>
+	<string>Обои из Мастерской можно загружать только в общие папки.</string>
+	<key>Workshop download already queued for a different folder.</key>
+	<string>Эти обои уже поставлены в очередь загрузки в другую папку.</string>
+	<key>Cannot save Workshop wallpaper: {error}</key>
+	<string>Не удалось сохранить обои из Мастерской: {error}</string>
+	<key>Cannot save Workshop wallpaper.</key>
+	<string>Не удалось сохранить обои из Мастерской.</string>
+	<key>Import destination changed; try again.</key>
+	<string>Место импорта изменилось. Повторите попытку.</string>
+	<key>15 Minutes</key>
+	<string>15 минут</string>
 </dict>
 </plist>

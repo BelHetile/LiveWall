@@ -22,11 +22,10 @@ use uuid::Uuid;
 
 use crate::app;
 use crate::i18n::{Arg, text, tr, trf};
-use crate::model::ItemId;
 use crate::steam::{JobReport, Phase};
 use crate::ui::palette::Theme;
 use crate::ui::player;
-use crate::ui::view::{Library, Steam};
+use crate::ui::view::{FolderLock, Library, Steam};
 use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{later, submit};
@@ -147,8 +146,6 @@ pub struct Workshop {
     folder: Retained<NSPopUpButton>,
     // Stable destination IDs plus the visible menu contents; rebuild only when they change.
     folders: Vec<(Uuid, String, Option<String>)>,
-    // Where each download goes once it is in the library.
-    wanted: HashMap<u64, Uuid>,
     opened: bool,
     kind: Retained<NSPopUpButton>,
     category: Retained<NSPopUpButton>,
@@ -548,17 +545,54 @@ fn side_padded(row: Retained<NSStackView>) -> Retained<NSStackView> {
     return row;
 }
 
+fn public_destination(lock: Option<&FolderLock>) -> bool {
+    // Private imports must not pass through the public Workshop staging/import path, even when unlocked.
+    return lock.is_some_and(|lock| !lock.locked);
+}
+
+fn clear_pending(asked: &mut HashSet<u64>, item: &str, response: Option<&Response>) -> bool {
+    if matches!(response.map(|response| &response.body), Some(ResponseBody::Err(body)) if body.code == proto::ErrorCode::ConsentRequired)
+    {
+        return false;
+    }
+    // Card requests always use the canonical number; a dropped URL for the same item is independent.
+    return item.parse::<u64>().ok().filter(|id| id.to_string() == item).is_some_and(|id| asked.remove(&id));
+}
+
+fn search_field(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSSearchField> {
+    let search = NSSearchField::new(mtm);
+    search.setPlaceholderString(Some(&widgets::ns("Search or paste a Workshop link")));
+    search.setToolTip(Some(&widgets::ns(
+        "Steam can include approximate matches. Put words in quotes for an exact match.",
+    )));
+    search.setSendsWholeSearchString(true);
+    search.widthAnchor().constraintGreaterThanOrEqualToConstant(SEARCH_WIDTH).setActive(true);
+    search.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    unsafe {
+        search.setTarget(Some(target));
+        search.setAction(Some(sel!(workshopSearch:)));
+    }
+    return search;
+}
+
+fn filter_row(
+    mtm: MainThreadMarker,
+    kind: &NSPopUpButton,
+    category: &NSPopUpButton,
+    sort: &NSPopUpButton,
+) -> Retained<NSStackView> {
+    let gap = widgets::spacer(mtm);
+    let hint =
+        widgets::label(mtm, "Use quotes for exact matches", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+    hint.setToolTip(Some(&widgets::ns(
+        "Steam can include approximate matches. Put words in quotes for an exact match.",
+    )));
+    return side_padded(widgets::stack(mtm, &[kind, category, sort, &gap, &hint], false, 8.0));
+}
+
 impl Workshop {
     pub fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
-        let search = NSSearchField::new(mtm);
-        search.setPlaceholderString(Some(&widgets::ns("Search or paste a Workshop link")));
-        search.setSendsWholeSearchString(true);
-        search.widthAnchor().constraintGreaterThanOrEqualToConstant(SEARCH_WIDTH).setActive(true);
-        search.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
-        unsafe {
-            search.setTarget(Some(target));
-            search.setAction(Some(sel!(workshopSearch:)));
-        }
+        let search = search_field(mtm, target);
         let kind = popup(mtm, &KINDS.map(|(_, title)| title), target);
         let category = popup(mtm, &CATEGORIES, target);
         kind.setToolTip(Some(&widgets::ns("Filter by wallpaper type")));
@@ -581,16 +615,16 @@ impl Workshop {
         spinner.setDisplayedWhenStopped(false);
         let bar = side_padded(widgets::stack(mtm, &[&search, &spinner, &mature], false, 10.0));
         bar.setDistribution(NSStackViewDistribution::Fill);
-        let gap = widgets::spacer(mtm);
-        let filters = side_padded(widgets::stack(mtm, &[&kind, &category, &sort, &gap], false, 8.0));
+        let filters = filter_row(mtm, &kind, &category, &sort);
         let folder = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
         folder.addItemWithTitle(&widgets::ns("Unfiled"));
         folder.setControlSize(NSControlSize::Small);
-        folder.setToolTip(Some(&widgets::ns("The folder downloads go to")));
+        folder.setToolTip(Some(&widgets::ns("Workshop downloads can only be saved to public folders.")));
         if let Some(menu) = folder.menu() {
             menu.setAutoenablesItems(false);
         }
-        let into = widgets::label(mtm, "Download to", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        let into =
+            widgets::label(mtm, "Public download folder", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
 
         let (banner, banner_text, banner_buttons) = banner(mtm, target);
         let browser = BrowserView::new(mtm);
@@ -629,7 +663,6 @@ impl Workshop {
             view: widgets::view(&content),
             folder,
             folders: Vec::new(),
-            wanted: HashMap::new(),
             opened: false,
             search,
             kind,
@@ -660,7 +693,7 @@ impl Workshop {
     }
 
     pub fn sync_folders(&mut self, library: &Library) {
-        let open = (0..library.folders.len()).filter(|index| !library.sealed(*index));
+        let open = (0..library.folders.len()).filter(|index| public_destination(library.locks.get(*index)));
         let current = open.clone().map(|index| {
             (
                 library.folder_ids[index],
@@ -690,13 +723,6 @@ impl Workshop {
             .collect();
         let at = chosen.and_then(|id| self.folders.iter().position(|(folder, _, _)| *folder == id));
         self.folder.selectItemAtIndex(at.and_then(|at| isize::try_from(at + 1).ok()).unwrap_or(0));
-    }
-
-    // Downloads that have arrived since and the folders they were meant for.
-    pub fn arrived(&mut self, library: &Library) -> Vec<(ItemId, Uuid)> {
-        let wanted = &mut self.wanted;
-        let items = library.items.iter().filter_map(|item| Some((item.id, wanted.remove(&item.workshop?)?)));
-        return items.collect();
     }
 
     pub fn find(&mut self) {
@@ -759,7 +785,7 @@ impl Workshop {
             ResponseBody::Err(body) => Err(body.message.clone()),
         };
         let message = match &answer {
-            Ok(page) if page.entries.is_empty() => tr("Nothing found. Try other words or another kind."),
+            Ok(page) if page.entries.is_empty() => tr("Nothing found. Try different words or filters."),
             Ok(_) => String::new(),
             Err(error) => trf("Couldn’t load the Workshop: %@", &[text(tr(error))]),
         };
@@ -844,25 +870,26 @@ impl Workshop {
             if job.state == Phase::Importing {
                 return;
             }
-            self.wanted.remove(&id);
             Request::DownloadCancel { id: job.id.clone() }
         } else {
             if steam.owned.contains(&id) || !self.asked.insert(id) {
                 return;
             }
-            self.wanted.remove(&id);
             let folder = usize::try_from(self.folder.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
-            if let Some((folder, _, _)) = folder.and_then(|index| self.folders.get(index)) {
-                self.wanted.insert(id, *folder);
-            }
-            Request::WorkshopDownload { item: id.to_string(), consent: false }
+            let folder = folder.and_then(|index| self.folders.get(index)).map(|(folder, _, _)| folder.to_string());
+            // Destination belongs to this request/job, never the next item with the same Workshop ID.
+            Request::WorkshopDownload { item: id.to_string(), consent: false, folder }
         };
         self.sync(steam);
-        app::with(|app| app.submit(request));
+        if app::with(|app| app.submit(request)).is_none() {
+            self.asked.remove(&id);
+            self.sync(steam);
+        }
     }
 
-    pub fn settle(&mut self, item: &str, steam: &Steam) {
-        if link::identifier(item).is_some_and(|id| self.asked.remove(&id)) {
+    // No destination is stored here. This only releases the pending button after a reply or consent dismissal.
+    pub fn settle(&mut self, item: &str, response: Option<&Response>, steam: &Steam) {
+        if clear_pending(&mut self.asked, item, response) {
             self.sync(steam);
         }
     }
@@ -884,6 +911,38 @@ fn fetch(id: u64, url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_public_folders_are_available_to_workshop_downloads() {
+        assert!(public_destination(Some(&FolderLock { locked: false, hidden: false })));
+        assert!(!public_destination(Some(&FolderLock { locked: true, hidden: false })));
+        assert!(!public_destination(Some(&FolderLock { locked: true, hidden: true })));
+        assert!(!public_destination(None));
+    }
+
+    #[test]
+    fn pending_download_button_is_released_after_consent_decline_or_failure() {
+        let mut asked = HashSet::from([42]);
+        let consent = Response::err(proto::ErrorCode::ConsentRequired, "consent required");
+        assert!(!clear_pending(&mut asked, "42", Some(&consent)));
+        assert!(asked.contains(&42));
+        assert!(clear_pending(&mut asked, "42", None));
+        assert!(asked.is_empty());
+        assert!(!clear_pending(&mut asked, "42", None));
+        asked.insert(42);
+        let failure = Response::err(proto::ErrorCode::Internal, "error");
+        assert!(!clear_pending(
+            &mut asked,
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=42",
+            Some(&failure)
+        ));
+        assert!(clear_pending(&mut asked, "42", Some(&failure)));
+        assert!(asked.is_empty());
+        asked.insert(42);
+        let queued = Response::ok(serde_json::json!({"id": "job-42", "state": "queued"}));
+        assert!(clear_pending(&mut asked, "42", Some(&queued)));
+        assert!(asked.is_empty());
+    }
 
     #[test]
     fn category_indices_map_to_steam_tags_not_localized_labels() {

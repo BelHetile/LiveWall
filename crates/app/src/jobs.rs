@@ -108,6 +108,11 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
         return !record.state.is_queued();
     }
 
+    /// A completion posted to the main thread may race with cancellation.
+    pub fn is_cancelled(&self, key: &K) -> bool {
+        return self.records.lock().map_or(true, |records| records.get(key).is_none_or(|record| record.cancelled));
+    }
+
     pub fn cancel(&self, key: &K) {
         let Ok(mut records) = self.records.lock() else {
             return;

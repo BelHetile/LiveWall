@@ -49,7 +49,8 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(label: &str) -> Self {
-        let dir = tempfile::Builder::new().prefix(&format!("livewall-e2e-{label}-")).tempdir().expect("tempdir");
+        let dir =
+            tempfile::Builder::new().prefix(&format!("livewall-e2e-{label}-")).tempdir_in("/tmp").expect("tempdir");
         return Self { dir, child: RefCell::new(None) };
     }
 

@@ -75,39 +75,92 @@ pub enum Event {
     SystemWake,
     OcclusionChanged,
     OcclusionSettled,
-    WakeCheck { item: ItemId },
+    WakeCheck {
+        item: ItemId,
+    },
     GeometryTick,
     IdleTick,
     RotateTick,
-    UnlockResult { success: bool, epoch: u64 },
-    VideoLoaded { item: ItemId },
-    GifTick { item: ItemId },
-    WallpaperChanged { item: ItemId },
-    PageTick { item: ItemId },
+    UnlockResult {
+        success: bool,
+        epoch: u64,
+    },
+    VideoLoaded {
+        item: ItemId,
+    },
+    GifTick {
+        item: ItemId,
+    },
+    WallpaperChanged {
+        item: ItemId,
+    },
+    PageTick {
+        item: ItemId,
+    },
     Pressed(bool),
-    StillReady { item: ItemId, path: PathBuf },
-    StillFailed { path: String },
+    StillReady {
+        item: ItemId,
+        path: PathBuf,
+    },
+    StillFailed {
+        path: String,
+    },
     DesktopVerify,
     ScreenLocked,
     ScreenUnlocked,
-    VideoUnloadTick { item: ItemId },
-    CoverTick { item: ItemId },
-    TransitionDone { key: SurfaceKey },
+    VideoUnloadTick {
+        item: ItemId,
+    },
+    CoverTick {
+        item: ItemId,
+    },
+    TransitionDone {
+        key: SurfaceKey,
+    },
     Hotkey(HotkeyAction),
     ItemHotkey(u32),
     Menu(MenuAction),
-    ImportDone { report: import::Report, folder: Option<FolderId>, reply: oneshot::Sender<Response> },
-    OptimizeDone { item: ItemId, result: Result<optimize::Optimized, String> },
-    RotateDone { item: ItemId, result: Result<(String, probe::Probe), String>, reply: oneshot::Sender<Response> },
-    DownloadImported { job: String, items: Vec<Item> },
+    ImportDone {
+        report: import::Report,
+        folder: Option<FolderId>,
+        visibility: Visibility,
+        reply: oneshot::Sender<Response>,
+    },
+    OptimizeDone {
+        item: ItemId,
+        result: Result<optimize::Optimized, String>,
+    },
+    RotateDone {
+        item: ItemId,
+        result: Result<(String, probe::Probe), String>,
+        reply: oneshot::Sender<Response>,
+    },
+    DownloadImported {
+        job: String,
+        items: Vec<Item>,
+    },
     DownloadResolved,
-    DownloadFailed { reason: String },
-    WorkshopImported { job: String, items: Vec<Item> },
-    WorkshopFailed { reason: String },
+    DownloadFailed {
+        reason: String,
+    },
+    WorkshopImported {
+        job: String,
+        staged: steam::StagedImport,
+    },
+    WorkshopFailed {
+        reason: String,
+    },
     SceneFilesReady,
     SaveLibrary,
-    FileTaken { item: ItemId, name: String, folder: PathBuf, result: Result<String, String> },
-    SteamAccount { name: Option<String> },
+    FileTaken {
+        item: ItemId,
+        name: String,
+        folder: PathBuf,
+        result: Result<String, String>,
+    },
+    SteamAccount {
+        name: Option<String>,
+    },
     Reply(Request, Response),
 }
 
@@ -240,6 +293,29 @@ fn discard_media(paths: &Paths, item: &Item) {
     discard_thumbnails(paths, item.id);
 }
 
+/// Clean only a newly created managed import, never user source files or
+/// shared/existing library items (even in the unlikely event of an ID collision).
+fn discard_new_import(paths: &Paths, library: &Library, item: &Item, visibility: Visibility) {
+    if library.items.iter().any(|existing| existing.id == item.id || existing.path == item.path) {
+        return;
+    }
+    let file = std::path::Path::new(&item.path);
+    let id = item.id.to_string();
+    if file.parent() != Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path())
+        || file.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
+    {
+        return;
+    }
+    if item.kind == ItemKind::Web {
+        if let Err(error) = std::fs::remove_dir_all(file) {
+            tracing::warn!(%error, "cannot discard rejected imported page");
+        }
+    } else {
+        remove_quietly(file);
+    }
+    remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item.id));
+}
+
 fn discard_thumbnails(paths: &Paths, item: ItemId) {
     for visibility in [Visibility::Public, Visibility::Private] {
         remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item));
@@ -354,8 +430,8 @@ impl App {
                 }
             }
             Event::Menu(action) => self.run_menu(action),
-            Event::ImportDone { report, folder, reply } => {
-                let response = self.finish_import(&report, folder);
+            Event::ImportDone { report, folder, visibility, reply } => {
+                let response = self.finish_import(&report, folder, visibility);
                 let _ = reply.send(response);
             }
             Event::OptimizeDone { item, result } => self.finish_optimize(item, result),
@@ -369,11 +445,7 @@ impl App {
                 crate::ui::changed();
             }
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
-            Event::WorkshopImported { job, items } => {
-                let first = items.first().map(|item| item.id.to_string());
-                let _ = self.add_items(items, None);
-                self.workshop.complete(&job, first);
-            }
+            Event::WorkshopImported { job, staged } => self.finish_workshop_import(&job, staged),
             Event::WorkshopFailed { reason } => crate::ui::workshop_failed(&reason),
             Event::SceneFilesReady => {
                 self.refresh_scene_files();
@@ -550,7 +622,9 @@ impl App {
                     };
                 });
             }
-            Request::WorkshopDownload { item, consent } => self.start_workshop_download(&item, consent, reply),
+            Request::WorkshopDownload { item, consent, folder } => {
+                self.start_workshop_download(&item, consent, folder.as_deref(), reply);
+            }
             other => {
                 let response = self.dispatch(&other);
                 let _ = reply.send(response);
@@ -583,33 +657,45 @@ impl App {
                 return;
             }
         };
-        if folder.is_some_and(|id| !self.library.has_folder(id)) {
-            let _ = reply.send(Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER));
-            return;
-        }
-        if !self.unlocked && self.library.is_locked_folder(folder) {
-            let _ = reply.send(Response::err(ErrorCode::Locked, LOCKED));
-            return;
-        }
-        let dest = self.paths.wallpapers_dir();
-        let thumbs = self.paths.thumbs_dir();
+        let visibility = match import_destination(&self.library, self.unlocked, folder) {
+            Ok(visibility) => visibility,
+            Err((code, message)) => {
+                let _ = reply.send(Response::err(code, message));
+                return;
+            }
+        };
+        // A private import must never create public media or thumbnails.
+        let dest = self.paths.dir_for(DirKind::Wallpapers, visibility);
+        let thumbs = self.paths.dir_for(DirKind::Thumbs, visibility);
         let policy = self.probe_policy();
         self.handle.spawn(async move {
             let report = import::run(&paths, &dest, &thumbs, policy, import::Transfer::Copy).await;
-            post(Event::ImportDone { report, folder, reply });
+            post(Event::ImportDone { report, folder, visibility, reply });
         });
     }
 
-    fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>) -> Response {
-        let added = report.imported.len();
-        let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
-        if let Err(response) = self.add_items(items, folder) {
-            return response;
+    fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>, visibility: Visibility) -> Response {
+        if let Err((code, message)) = finish_import_destination(&self.library, self.unlocked, folder, visibility) {
+            for imported in &report.imported {
+                discard_new_import(&self.paths, &self.library, &imported.item, visibility);
+            }
+            return Response::err(code, message);
         }
+        let added = report.imported.len();
+        let items = report
+            .imported
+            .iter()
+            .map(|imported| {
+                let mut item = imported.item.clone();
+                item.folder = folder;
+                return item;
+            })
+            .collect();
+        self.add_items(items);
         return ok(&AddReport { added, skipped: report.skipped, results: &report.results });
     }
 
-    fn add_items(&mut self, mut items: Vec<Item>, folder: Option<FolderId>) -> Result<(), Response> {
+    fn add_items(&mut self, mut items: Vec<Item>) {
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
@@ -626,25 +712,20 @@ impl App {
                 queue.push(item.id);
             }
         }
-        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
+        // Import producers have already validated the destination and assigned
+        // it before inserting the item. Optimization never races with a move.
         self.library.items.extend(items);
-        // A wallpaper being converted cannot be moved, so it goes to its folder first.
-        let moved = match folder.filter(|id| self.library.has_folder(*id) && !ids.is_empty()) {
-            Some(folder) => self.put_in_folder(&ids, Some(folder)).map(|_| ()),
-            None => Ok(()),
-        };
         self.persist_library();
         self.reapply();
         for item in queue {
             let _ = self.on_optimize_requested(item);
         }
-        return moved;
     }
 
     fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
         let done =
             items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
-        let _ = self.add_items(items, None);
+        self.add_items(items);
         if let Some(state) = done {
             self.downloads.complete(job, state);
         }
@@ -676,21 +757,38 @@ impl App {
             title,
             tools: self.paths.tools_dir(),
             incoming: self.paths.incoming_dir(),
-            wallpapers: self.paths.wallpapers_dir(),
-            thumbs: self.paths.thumbs_dir(),
+            folder: None,
             files: self.paths.engine_dir(),
             policy: self.probe_policy(),
         };
     }
 
-    fn start_workshop_download(&mut self, item: &str, consent: bool, reply: oneshot::Sender<Response>) {
+    fn start_workshop_download(
+        &mut self,
+        item: &str,
+        consent: bool,
+        folder: Option<&str>,
+        reply: oneshot::Sender<Response>,
+    ) {
         let Some(id) = workshop::link::identifier(item) else {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "not a Workshop link or number"));
             return;
         };
+        let folder = match folder.map(parse_folder).transpose() {
+            Ok(folder) => folder,
+            Err(response) => {
+                let _ = reply.send(response);
+                return;
+            }
+        };
+        if let Err((code, message)) = workshop_destination(&self.library, folder) {
+            let _ = reply.send(Response::err(code, message));
+            return;
+        }
         let consent = consent || self.settings.tools.install_consent;
         let files = self.scene_files().is_none().then(|| self.workshop_spec(Work::Files, SCENE_FILES.to_string()));
         let mut spec = self.workshop_spec(Work::Item(id), String::new());
+        spec.folder = folder;
         let queue = Arc::clone(&self.workshop);
         self.reply_with(reply, async move {
             let entry = match steam::details(&[id]).await {
@@ -704,14 +802,46 @@ impl App {
                 return response;
             }
             spec.title = entry.title;
-            let job = queue.enqueue(spec);
+            let job = match queue.enqueue(spec) {
+                Ok(job) => job,
+                Err(reason) => return Response::err(ErrorCode::Busy, reason),
+            };
             let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
             if let Some(files) = files.filter(|_| drawn) {
-                queue.enqueue(files);
+                let _ = queue.enqueue(files);
             }
             crate::ui::changed();
             return ok(&serde_json::json!({ "id": job, "state": "queued" }));
         });
+    }
+
+    fn finish_workshop_import(&mut self, job: &str, staged: steam::StagedImport) {
+        if self.workshop.is_cancelled(job) {
+            self.workshop.finish_cancelled(job);
+            return;
+        }
+        // Revalidate the exact originally selected folder. It may have been
+        // deleted or made private while Steam was downloading. Never fall back
+        // to an unfiled copy or expose media in a public directory on rejection.
+        let items = workshop_destination(&self.library, staged.folder())
+            .map_err(|(_, message)| message.to_string())
+            .and_then(|()| {
+                staged
+                    .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
+                    .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"))
+            });
+        match items {
+            Ok(items) => {
+                let first = items.first().map(|item| item.id.to_string());
+                // The freshly published items already carry their destination.
+                self.add_items(items);
+                self.workshop.complete(job, first);
+            }
+            Err(reason) => {
+                self.workshop.fail(job, reason.clone());
+                crate::ui::workshop_failed(&reason);
+            }
+        }
     }
 
     fn start_scene_files(&mut self, consent: bool) -> Response {
@@ -719,7 +849,10 @@ impl App {
         if let Err(response) = may_download(&spec, consent || self.settings.tools.install_consent) {
             return response;
         }
-        let job = self.workshop.enqueue(spec);
+        let job = match self.workshop.enqueue(spec) {
+            Ok(job) => job,
+            Err(reason) => return Response::err(ErrorCode::Busy, reason),
+        };
         crate::ui::changed();
         return ok(&serde_json::json!({ "id": job, "state": "queued" }));
     }
@@ -2515,6 +2648,43 @@ fn parse_folder(value: &str) -> Result<FolderId, Response> {
     return parse_id(value, INVALID_FOLDER_ID);
 }
 
+fn import_destination(
+    library: &Library,
+    unlocked: bool,
+    folder: Option<FolderId>,
+) -> Result<Visibility, (ErrorCode, &'static str)> {
+    if folder.is_some_and(|id| !library.has_folder(id)) {
+        return Err((ErrorCode::NotFound, NO_SUCH_FOLDER));
+    }
+    let private = library.is_locked_folder(folder);
+    if private && !unlocked {
+        return Err((ErrorCode::Locked, LOCKED));
+    }
+    return Ok(Visibility::from(private));
+}
+
+fn finish_import_destination(
+    library: &Library,
+    unlocked: bool,
+    folder: Option<FolderId>,
+    original: Visibility,
+) -> Result<(), (ErrorCode, &'static str)> {
+    if import_destination(library, unlocked, folder)? != original {
+        return Err((ErrorCode::Invalid, "Import destination changed; try again."));
+    }
+    return Ok(());
+}
+
+fn workshop_destination(library: &Library, folder: Option<FolderId>) -> Result<(), (ErrorCode, &'static str)> {
+    if folder.is_some_and(|id| !library.has_folder(id)) {
+        return Err((ErrorCode::NotFound, NO_SUCH_FOLDER));
+    }
+    if library.is_locked_folder(folder) {
+        return Err((ErrorCode::Locked, "Workshop downloads can only go into public folders."));
+    }
+    return Ok(());
+}
+
 #[cfg(feature = "test-support")]
 fn test_unlocked() -> bool {
     return std::env::var_os("LIVEWALL_TEST_UNLOCKED").is_some();
@@ -2636,6 +2806,80 @@ mod tests {
         );
         assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock, Some(LockMove::Restore(None)));
         assert_eq!(hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop, None);
+    }
+
+    #[test]
+    fn ordinary_import_uses_original_visibility_and_fails_closed_if_it_changes() {
+        let mut library = Library::default();
+        let folder = library.create_folder("destination".into());
+        assert_eq!(import_destination(&library, false, Some(folder)), Ok(Visibility::Public));
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        assert_eq!(import_destination(&library, true, Some(folder)), Ok(Visibility::Private));
+        assert_eq!(import_destination(&library, false, Some(folder)).unwrap_err().0, ErrorCode::Locked);
+        assert!(finish_import_destination(&library, true, Some(folder), Visibility::Private).is_ok());
+        assert_eq!(
+            finish_import_destination(&library, false, Some(folder), Visibility::Private).unwrap_err().0,
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            finish_import_destination(&library, true, Some(folder), Visibility::Public).unwrap_err().0,
+            ErrorCode::Invalid
+        );
+        library.set_folder_flags(folder, Some(false), None);
+        assert_eq!(
+            finish_import_destination(&library, true, Some(folder), Visibility::Private).unwrap_err().0,
+            ErrorCode::Invalid
+        );
+        library.folders.clear();
+        assert_eq!(
+            finish_import_destination(&library, true, Some(folder), Visibility::Public).unwrap_err().0,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn rejected_ordinary_import_cleanup_never_deletes_existing_library_media_or_other_visibility() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::at(dir.path().to_path_buf());
+        let visibility = Visibility::Private;
+        let media = paths.dir_for(DirKind::Wallpapers, visibility);
+        let thumbs = paths.dir_for(DirKind::Thumbs, visibility);
+        let public_thumbs = paths.thumbs_dir();
+        for path in [&media, &thumbs, &public_thumbs] {
+            std::fs::create_dir_all(path).expect("folder");
+        }
+        let id = Uuid::new_v4();
+        let path = media.join(format!("{id}.png"));
+        let private_thumb = thumb::file(&thumbs, id);
+        let public_thumb = thumb::file(&public_thumbs, id);
+        for file in [&path, &private_thumb, &public_thumb] {
+            std::fs::write(file, "fixture").expect("fixture");
+        }
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "image", "path": path, "title": "test", "added_at": "2026-01-01T00:00:00Z"
+        }))
+        .expect("item");
+        let mut library = Library::default();
+        library.items.push(item.clone());
+        discard_new_import(&paths, &library, &item, visibility);
+        assert!(path.exists() && private_thumb.exists() && public_thumb.exists(), "preserve existing media");
+        library.items.clear();
+        discard_new_import(&paths, &library, &item, visibility);
+        assert!(!path.exists() && !private_thumb.exists());
+        assert!(public_thumb.exists(), "only clean the visibility owned by this import");
+    }
+
+    #[test]
+    fn workshop_destination_must_still_exist_and_remain_public() {
+        let mut library = Library::default();
+        let folder = library.create_folder("destination".into());
+        assert!(workshop_destination(&library, Some(folder)).is_ok());
+        assert!(workshop_destination(&library, None).is_ok());
+        assert_eq!(workshop_destination(&library, Some(Uuid::new_v4())).unwrap_err().0, ErrorCode::NotFound);
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        assert_eq!(workshop_destination(&library, Some(folder)).unwrap_err().0, ErrorCode::Locked);
+        library.folders.clear();
+        assert_eq!(workshop_destination(&library, Some(folder)).unwrap_err().0, ErrorCode::NotFound);
     }
 
     #[test]

@@ -47,9 +47,6 @@ impl Ui {
             workshop.sync(&self.library.steam);
             workshop.open();
         }
-        if page != Page::Library || self.selected.is_some_and(|i| !self.filter.visible(&self.library).contains(&i)) {
-            self.selected = None;
-        }
         self.refresh(mtm);
         self.focus_page();
     }
@@ -68,7 +65,7 @@ impl Ui {
     }
 
     pub(super) fn stage(&mut self, mtm: MainThreadMarker, index: usize) {
-        if !self.filter.visible(&self.library).contains(&index) {
+        if self.visible_selection(Some(index)).is_none() {
             return;
         }
         self.selected = Some(index);

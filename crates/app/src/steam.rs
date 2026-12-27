@@ -1,3 +1,5 @@
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +17,8 @@ use crate::app::{self, Event, engine_root};
 use crate::http;
 use crate::import::{self, Transfer};
 use crate::jobs::{ESCALATION, Lifecycle, Registry};
-use crate::media::probe;
-use crate::model::Item;
+use crate::media::{probe, thumb};
+use crate::model::{FolderId, Item};
 use crate::process::Process;
 use crate::tools::{self, ToolKind};
 
@@ -33,6 +35,7 @@ pub const NOT_FOUND: &str = "Steam doesn’t offer this wallpaper for download. 
 pub const NOT_SIGNED_IN: &str = "Couldn’t sign in to Steam. Try again.";
 pub const OFFLINE: &str = "Couldn’t connect to Steam. Check the internet connection.";
 pub const NOTHING_CAME: &str = "Steam sent no files.";
+pub const FOLDER_CONFLICT: &str = "Workshop download already queued for a different folder.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
@@ -88,8 +91,7 @@ pub struct Spec {
     pub title: String,
     pub tools: PathBuf,
     pub incoming: PathBuf,
-    pub wallpapers: PathBuf,
-    pub thumbs: PathBuf,
+    pub folder: Option<FolderId>,
     pub files: PathBuf,
     pub policy: probe::Policy,
 }
@@ -99,6 +101,7 @@ struct Record {
     state: JobState,
     title: String,
     work: Work,
+    folder: Option<FolderId>,
 }
 
 #[derive(Clone)]
@@ -111,6 +114,85 @@ struct Shared {
 pub struct Queue {
     shared: Shared,
     handle: Handle,
+    enqueue_lock: Mutex<()>,
+}
+
+/// Job-owned import scratch space. Dropping this value (including a cancelled or
+/// discarded completion event) removes the unpublished media and previews.
+pub struct StagedImport {
+    directory: tempfile::TempDir,
+    folder: Option<FolderId>,
+    items: Vec<Item>,
+}
+
+impl StagedImport {
+    fn new(incoming: &Path, folder: Option<FolderId>) -> io::Result<Self> {
+        let directory = tempfile::Builder::new().prefix("workshop-import-").tempdir_in(incoming)?;
+        fs::create_dir(directory.path().join("media"))?;
+        fs::create_dir(directory.path().join("thumbs"))?;
+        return Ok(Self { directory, folder, items: Vec::new() });
+    }
+
+    fn media(&self) -> PathBuf {
+        return self.directory.path().join("media");
+    }
+
+    fn thumbs(&self) -> PathBuf {
+        return self.directory.path().join("thumbs");
+    }
+
+    pub fn folder(&self) -> Option<FolderId> {
+        return self.folder;
+    }
+
+    /// The caller validates the immutable destination on the app's main thread
+    /// immediately before publishing. The library never sees an unfiled copy.
+    pub fn publish(mut self, wallpapers: &Path, thumbs: &Path) -> io::Result<Vec<Item>> {
+        let media = self.media();
+        let previews = self.thumbs();
+        let mut moves = Vec::new();
+        for item in &mut self.items {
+            let from = PathBuf::from(&item.path);
+            if from.parent() != Some(media.as_path()) {
+                return Err(io::Error::other("invalid staged wallpaper path"));
+            }
+            let name = from.file_name().ok_or_else(|| io::Error::other("missing staged wallpaper name"))?;
+            let to = wallpapers.join(name);
+            moves.push((from, to.clone()));
+            let preview = thumb::file(&previews, item.id);
+            if preview.try_exists()? {
+                moves.push((preview, thumb::file(thumbs, item.id)));
+            }
+            item.path = to.to_string_lossy().into_owned();
+            item.folder = self.folder;
+        }
+        // Never overwrite another item, even if an unexpected generated name collides.
+        for (_, to) in &moves {
+            match fs::symlink_metadata(to) {
+                Ok(_) => return Err(io::Error::other("wallpaper destination already exists")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (index, (from, to)) in moves.iter().enumerate() {
+            if let Err(error) = fs::rename(from, to) {
+                // All earlier moves belong to this job; roll them back to its
+                // scratch directory before it is deleted. Nothing was added to the library.
+                for (source, published) in moves[..index].iter().rev() {
+                    if let Err(rollback) = fs::rename(published, source) {
+                        tracing::warn!(%rollback, "cannot roll back staged Workshop file");
+                        let cleaned =
+                            if published.is_dir() { fs::remove_dir_all(published) } else { fs::remove_file(published) };
+                        if let Err(cleanup) = cleaned {
+                            tracing::warn!(%cleanup, "cannot clean up unpublished Workshop file");
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        }
+        return Ok(std::mem::take(&mut self.items));
+    }
 }
 
 enum Trouble {
@@ -142,7 +224,7 @@ impl Phase {
 
 impl Lifecycle for Record {
     fn queued() -> Self {
-        return Self { state: JobState::Queued, title: String::new(), work: Work::Files };
+        return Self { state: JobState::Queued, title: String::new(), work: Work::Files, folder: None };
     }
 
     fn cancelled() -> Self {
@@ -183,25 +265,34 @@ impl Queue {
             account: Arc::new(Mutex::new(account)),
             turn: Arc::new(tokio::sync::Mutex::new(())),
         };
-        return Self { shared, handle };
+        return Self { shared, handle, enqueue_lock: Mutex::new(()) };
     }
 
-    pub fn enqueue(&self, spec: Spec) -> String {
-        if let Some(running) = self.running(&spec.work) {
+    pub fn enqueue(&self, spec: Spec) -> Result<String, &'static str> {
+        // Concurrent details lookups must not race past deduplication: the first
+        // queued job owns its immutable destination, same-target requests reuse it.
+        let _guard = self.enqueue_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(running) = self.running(&spec.work, spec.folder) {
             return running;
         }
         let id = uuid::Uuid::new_v4().to_string();
         self.shared.jobs.insert(id.clone());
-        let (title, work) = (spec.title.clone(), spec.work.clone());
-        self.shared.jobs.update(&id, |record| (record.title, record.work) = (title, work));
+        let (title, work, folder) = (spec.title.clone(), spec.work.clone(), spec.folder);
+        self.shared.jobs.update(&id, |record| (record.title, record.work, record.folder) = (title, work, folder));
         let (shared, task) = (self.shared.clone(), id.clone());
         self.handle.spawn(async move { run_job(&task, &spec, &shared).await });
-        return id;
+        return Ok(id);
     }
 
-    fn running(&self, work: &Work) -> Option<String> {
+    fn running(&self, work: &Work, folder: Option<FolderId>) -> Option<Result<String, &'static str>> {
         let same = |(_, record): &(String, Record)| record.work == *work && record.state.phase().is_active();
-        return self.shared.jobs.snapshot().into_iter().find(same).map(|(id, _)| id);
+        return self
+            .shared
+            .jobs
+            .snapshot()
+            .into_iter()
+            .find(same)
+            .map(|(id, record)| if record.folder == folder { Ok(id) } else { Err(FOLDER_CONFLICT) });
     }
 
     pub fn status(&self, id: &str) -> Option<JobReport> {
@@ -219,6 +310,20 @@ impl Queue {
 
     pub fn cancel(&self, id: &str) {
         self.shared.jobs.cancel(&id.to_string());
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        return self.shared.jobs.is_cancelled(&id.to_string());
+    }
+
+    pub fn finish_cancelled(&self, id: &str) {
+        self.shared.set(id, JobState::Cancelled);
+        self.shared.jobs.evict(&id.to_string());
+    }
+
+    pub fn fail(&self, id: &str, reason: String) {
+        self.shared.set(id, JobState::Failed { reason });
+        self.shared.jobs.evict(&id.to_string());
     }
 
     pub fn sign_out(&self) -> Option<String> {
@@ -297,14 +402,23 @@ async fn run_job(id: &str, spec: &Spec, shared: &Shared) {
     }
     let notify = Arc::new(Notify::new());
     shared.jobs.register_cancel(&key, Arc::clone(&notify));
+    let work = work(id, spec, shared);
+    tokio::pin!(work);
     let result = tokio::select! {
-        result = work(id, spec, shared) => Some(result),
-        () = notify.notified() => None,
+        result = &mut work => if shared.jobs.is_cancelled(&key) { None } else { Some(result) },
+        () = notify.notified() => {
+            if shared.jobs.status(&key).is_some_and(|record| record.state == JobState::Importing) {
+                // Spawn-blocking media preparation cannot be interrupted. Let
+                // the worker finish writing before its staged files are dropped.
+                let _ = work.await;
+            }
+            None
+        }
     };
     let _ = std::fs::remove_dir_all(spec.incoming.join(id));
     match result {
-        Some(Ok(items)) if items.is_empty() => shared.set(id, JobState::Done { item: None }),
-        Some(Ok(items)) => return app::post(Event::WorkshopImported { job: key, items }),
+        Some(Ok(None)) => shared.set(id, JobState::Done { item: None }),
+        Some(Ok(Some(staged))) => return app::post(Event::WorkshopImported { job: key, staged }),
         Some(Err(reason)) => {
             tracing::warn!(%reason, title = %spec.title, "Workshop download failed");
             shared.set(id, JobState::Failed { reason: reason.clone() });
@@ -315,7 +429,7 @@ async fn run_job(id: &str, spec: &Spec, shared: &Shared) {
     shared.jobs.evict(&key);
 }
 
-async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Vec<Item>, String> {
+async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImport>, String> {
     // Steam accepts one session per saved login, so downloads take turns.
     let _turn = shared.turn.lock().await;
     let folder = spec.incoming.join(id);
@@ -334,7 +448,7 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Vec<Item>, Strin
         let root = engine_root(&target).ok_or(NOTHING_CAME)?;
         replace(&root, &spec.files.join(ASSETS)).map_err(|error| error.to_string())?;
         app::post(Event::SceneFilesReady);
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let own = folder.join(item.to_string());
     run.fetch(Target::Item(item), &own).await?;
@@ -343,16 +457,17 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Vec<Item>, Strin
     }
     shared.set(id, JobState::Importing);
     let inputs = [own.to_string_lossy().into_owned()];
-    let report = import::run(&inputs, &spec.wallpapers, &spec.thumbs, spec.policy, Transfer::Move).await;
-    let mut items: Vec<Item> = report.imported.into_iter().map(|imported| imported.item).collect();
-    if items.is_empty() {
+    let mut staged = StagedImport::new(&spec.incoming, spec.folder).map_err(|error| error.to_string())?;
+    let report = import::run(&inputs, &staged.media(), &staged.thumbs(), spec.policy, Transfer::Move).await;
+    staged.items = report.imported.into_iter().map(|imported| imported.item).collect();
+    if staged.items.is_empty() {
         let reason = report.results.into_iter().find_map(|result| result.reason);
         return Err(reason.unwrap_or_else(|| "import failed".to_string()));
     }
-    for entry in &mut items {
+    for entry in &mut staged.items {
         entry.workshop = Some(item);
     }
-    return Ok(items);
+    return Ok(Some(staged));
 }
 
 fn arrived(folder: &Path) -> bool {
@@ -477,9 +592,96 @@ pub async fn details(ids: &[u64]) -> Result<Vec<Entry>, String> {
 mod tests {
     use super::*;
 
+    fn staged_item(staged: &mut StagedImport) -> Item {
+        let id = uuid::Uuid::new_v4();
+        let path = staged.media().join(format!("{id}.png"));
+        fs::write(&path, "media").expect("media");
+        fs::write(thumb::file(&staged.thumbs(), id), "preview").expect("preview");
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "image", "path": path, "title": "test", "added_at": "2026-01-01T00:00:00Z",
+            "needs_optimize": true, "workshop": 123
+        }))
+        .expect("item");
+        staged.items.push(item.clone());
+        return item;
+    }
+
+    #[test]
+    fn staged_workshop_item_carries_destination_before_publication() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = uuid::Uuid::new_v4();
+        let mut staged = StagedImport::new(dir.path(), Some(folder)).expect("stage");
+        let item = staged_item(&mut staged);
+        let stage = staged.directory.path().to_path_buf();
+        let (media, previews) = (dir.path().join("public-media"), dir.path().join("public-thumbs"));
+        fs::create_dir(&media).expect("media dir");
+        fs::create_dir(&previews).expect("thumb dir");
+        assert_eq!(fs::read_dir(&media).expect("dir").count(), 0, "not public yet");
+        assert_eq!(staged.folder(), Some(folder));
+        let published = staged.publish(&media, &previews).expect("publish");
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].folder, Some(folder));
+        assert!(published[0].needs_optimize);
+        assert_eq!(fs::read(&published[0].path).expect("media"), b"media");
+        assert_eq!(fs::read(thumb::file(&previews, item.id)).expect("thumb"), b"preview");
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn dropping_cancelled_or_rejected_work_never_publishes_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut staged = StagedImport::new(dir.path(), Some(uuid::Uuid::new_v4())).expect("stage");
+        let _ = staged_item(&mut staged);
+        let stage = staged.directory.path().to_path_buf();
+        drop(staged);
+        assert!(!stage.exists());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn failed_staged_publication_rolls_back_without_overwriting_other_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut staged = StagedImport::new(dir.path(), None).expect("stage");
+        let _ = staged_item(&mut staged);
+        let media = dir.path().join("public-media");
+        fs::create_dir(&media).expect("media dir");
+        fs::write(media.join("unrelated"), "keep").expect("other item");
+        let missing_thumb_dir = dir.path().join("missing-thumbs");
+        assert!(staged.publish(&media, &missing_thumb_dir).is_err());
+        assert_eq!(fs::read_dir(&media).expect("dir").count(), 1);
+        assert_eq!(fs::read(media.join("unrelated")).expect("unrelated"), b"keep");
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1, "failed stage removed");
+    }
+
+    #[tokio::test]
+    async fn active_duplicate_keeps_its_original_destination_and_cancelled_job_does_not_bind_retry() {
+        let queue = Queue::new(Handle::current(), None);
+        let id = "first".to_string();
+        let folder = uuid::Uuid::new_v4();
+        assert!(queue.shared.jobs.insert(id.clone()));
+        queue.shared.jobs.update(&id, |record| {
+            record.work = Work::Item(123);
+            record.folder = Some(folder);
+        });
+        assert_eq!(queue.running(&Work::Item(123), Some(folder)), Some(Ok(id.clone())));
+        assert_eq!(queue.running(&Work::Item(123), None), Some(Err(FOLDER_CONFLICT)));
+        queue.cancel(&id);
+        assert!(queue.is_cancelled(&id));
+        assert!(queue.running(&Work::Item(123), None).is_none());
+        let next = "second".to_string();
+        assert!(queue.shared.jobs.insert(next.clone()));
+        queue.shared.jobs.update(&next, |record| {
+            record.work = Work::Item(123);
+            record.state = JobState::Importing;
+        });
+        assert!(!queue.is_cancelled(&next));
+        queue.cancel(&next);
+        assert!(queue.is_cancelled(&next), "main-thread publication must honor late cancellation");
+    }
+
     #[test]
     fn reports_carry_what_each_phase_needs() {
-        let record = |state: JobState| Record { state, title: "Lake".into(), work: Work::Item(7) };
+        let record = |state: JobState| Record { state, title: "Lake".into(), work: Work::Item(7), folder: None };
         let code = Code { size: 1, rows: vec!["1".into()] };
         let waiting = record(JobState::SignIn(code.clone())).report("a");
         assert_eq!((waiting.state, waiting.workshop, waiting.code), (Phase::SignIn, Some(7), Some(code)));

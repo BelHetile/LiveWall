@@ -178,6 +178,8 @@ enum WorkshopCommand {
         item: String,
         #[arg(long)]
         consent: bool,
+        #[arg(long, help = "Destination public folder ID; omit to keep unfiled")]
+        folder: Option<String>,
         #[arg(long, help = "Submit and exit without streaming progress")]
         no_wait: bool,
     },
@@ -495,7 +497,9 @@ fn build_request(command: Command) -> Result<Request, String> {
             WorkshopCommand::Search { text, kind, category, sort, mature, page } => {
                 Request::WorkshopSearch { text: text.join(" "), kind, category, sort, mature, page }
             }
-            WorkshopCommand::Download { item, consent, .. } => Request::WorkshopDownload { item, consent },
+            WorkshopCommand::Download { item, consent, folder, .. } => {
+                Request::WorkshopDownload { item, consent, folder }
+            }
             WorkshopCommand::Files { folder, consent, .. } => {
                 let folder = folder.map(|folder| std::path::absolute(&folder).unwrap_or(folder));
                 Request::WorkshopFiles { folder: folder.map(|folder| folder.to_string_lossy().into_owned()), consent }
@@ -680,7 +684,11 @@ mod tests {
         assert!(
             matches!(tagged, Request::WorkshopSearch { category, sort: WorkshopSort::Updated, .. } if category == "Pixel art")
         );
-        let download = Request::WorkshopDownload { item: "3263183365".into(), consent: true };
+        let download = Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None };
+        assert_eq!(
+            request(&["workshop", "download", "3263183365", "--folder", "folder"]),
+            Request::WorkshopDownload { item: "3263183365".into(), consent: false, folder: Some("folder".into()) }
+        );
         assert_eq!(request(&["workshop", "download", "3263183365", "--consent"]), download);
         assert_eq!(request(&["workshop", "sign-out"]), Request::WorkshopSignOut);
     }

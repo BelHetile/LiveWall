@@ -1,13 +1,14 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use livewall::proto::MAX_LINE;
+use livewall::proto::{ErrorCode, MAX_LINE, Request, ResponseBody};
 
 use support::{Guard, POLL, RESTORE_TIMEOUT, Sandbox, TAKEOVER_TIMEOUT, await_pictures, current_pictures};
 
@@ -36,6 +37,100 @@ fn ipc_end_to_end() {
     settle(&guard);
     drop(guard);
     println!("e2e_ipc: ok");
+}
+
+/// Runs only read-only IPC checks in fresh empty-library profiles. No wallpaper
+/// assignment, login-item mutation, injected hotkeys, Steam account or forced kill.
+#[test]
+#[ignore = "launches the native app; use a disposable profile with no other LiveWall running"]
+fn ipc_empty_library_server_lifecycle() {
+    second_instance_exits();
+    concurrent_clients();
+    oversize_line_rejected();
+}
+
+/// An invalid destination must be rejected before starting a Workshop job.
+/// Use an empty library and a no-op stand-in for the Steam helper so a
+/// regression cannot launch the machine's installed `DepotDownloader`.
+#[test]
+#[ignore = "launches the native app; use a disposable profile with no other LiveWall running"]
+fn ipc_workshop_rejects_nonpublic_destinations_before_downloading() {
+    let sandbox = Sandbox::new("workshop-preflight");
+    let tools = sandbox.data_dir().join("Tools");
+    std::fs::create_dir_all(&tools).expect("tools directory");
+    let helper = tools.join("DepotDownloader");
+    std::fs::write(&helper, "#!/bin/sh\nexit 93\n").expect("fake helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("helper permissions");
+    sandbox.launch();
+    let make_folder = |name: &str| {
+        sandbox.ok(Request::FolderCreate { name: name.into() })["id"].as_str().expect("folder id").to_owned()
+    };
+    let rejected = |folder: String, expected: ErrorCode| {
+        let response = sandbox.request(Request::WorkshopDownload {
+            item: "3263183365".into(),
+            consent: false,
+            folder: Some(folder),
+        });
+        let ResponseBody::Err(body) = response.body else { panic!("Workshop request was not rejected") };
+        assert_eq!(body.code, expected);
+    };
+    rejected(MISSING.into(), ErrorCode::NotFound);
+    let deleted = make_folder("Disposable deleted destination");
+    sandbox.ok(Request::FolderDelete { id: deleted.clone() });
+    rejected(deleted, ErrorCode::NotFound);
+    let private = make_folder("Disposable private destination");
+    sandbox.ok(Request::FolderLock { id: private.clone(), locked: Some(true), hidden: None });
+    rejected(private, ErrorCode::Locked);
+    assert_eq!(sandbox.ok(Request::Downloads), serde_json::json!([]));
+    assert_eq!(sandbox.ok(Request::LibraryList)["items"], serde_json::json!([]));
+    sandbox.quit();
+}
+
+/// Import a synthetic image into an empty, test-only unlocked private folder.
+/// No wallpaper is assigned, and the original source must stay unchanged.
+#[test]
+#[ignore = "launches the native app; use a disposable profile with no other LiveWall running"]
+fn ipc_library_import_to_private_folder_never_uses_public_storage() {
+    let sandbox = Sandbox::new("private-import");
+    let source = sandbox.write_png_named("disposable.png");
+    let original = std::fs::read(&source).expect("source");
+    sandbox.launch();
+    let folder = sandbox.ok(Request::FolderCreate { name: "Disposable vault".into() })["id"]
+        .as_str()
+        .expect("folder id")
+        .to_owned();
+    sandbox.ok(Request::FolderLock { id: folder.clone(), locked: Some(true), hidden: None });
+    let import =
+        || Request::LibraryAdd { paths: vec![source.to_string_lossy().into_owned()], folder: Some(folder.clone()) };
+    let ResponseBody::Err(body) = sandbox.request(import()).body else { panic!("locked destination accepted") };
+    assert_eq!(body.code, ErrorCode::Locked);
+    sandbox.quit();
+
+    sandbox.launch_unlocked();
+    let report = sandbox.ok(import());
+    assert_eq!(report["added"], 1);
+    let id = report["results"][0]["id"].as_str().expect("imported id");
+    let items = sandbox.ok(Request::LibraryList);
+    let item = &items["items"][0];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["folder"], folder);
+    let private = sandbox.data_dir().join("private");
+    let wallpaper = Path::new(item["path"].as_str().expect("item path"));
+    assert!(wallpaper.is_file());
+    assert!(wallpaper.canonicalize().unwrap().starts_with(private.join("Wallpapers").canonicalize().unwrap()));
+    assert!(private.join("Thumbs").join(format!("{id}.jpg")).is_file());
+    for name in ["Wallpapers", "Thumbs"] {
+        assert_eq!(
+            std::fs::read_dir(sandbox.data_dir().join(name)).unwrap().count(),
+            0,
+            "public {name} has a private asset"
+        );
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    sandbox.quit();
+    sandbox.launch();
+    assert_eq!(sandbox.ok(Request::LibraryList)["items"], serde_json::json!([]));
+    sandbox.quit();
 }
 
 fn wallpaper_transitions() {

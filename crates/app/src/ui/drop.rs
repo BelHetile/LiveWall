@@ -128,7 +128,7 @@ fn add(load: Load) -> bool {
 
 fn add_link(link: String) {
     let request = if workshop::link::identifier(&link).is_some() {
-        Request::WorkshopDownload { item: link, consent: false }
+        Request::WorkshopDownload { item: link, consent: false, folder: None }
     } else {
         Request::Download { url: link, consent: false }
     };

@@ -15,9 +15,16 @@ esac
 }
 (( $(sw_vers -productVersion | cut -d. -f1) >= 15 )) || { echo "Requires macOS 15+" >&2; exit 1; }
 [[ "$(stat -f %Su /dev/console)" == "$(id -un)" ]] || { echo "Run inside the logged-in desktop session." >&2; exit 1; }
-if pgrep -u "$(id -u)" -x LiveWall >/dev/null; then
-  echo "Quit your existing LiveWall first. This test will not stop it." >&2; exit 1
-fi
+assert_no_livewall() {
+  local status=0
+  pgrep -u "$(id -u)" -x LiveWall >/dev/null || status=$?
+  case "$status" in
+    0) echo "Quit your existing LiveWall first. This test will not stop it." >&2; return 1 ;;
+    1) return 0 ;;
+    *) echo "Cannot establish that LiveWall is stopped (pgrep=$status)." >&2; return 1 ;;
+  esac
+}
+assert_no_livewall
 if [[ $interactive == 1 && ! -t 0 ]]; then echo "--interactive needs a terminal." >&2; exit 1; fi
 
 cd "$(dirname "$0")/.."
@@ -30,7 +37,29 @@ profile=$(mktemp -d /tmp/lwqa.XXXXXXXX)
 export LIVEWALL_DATA_DIR="$profile/data" LIVEWALL_SOCKET="$profile/ipc.sock" LW_UI_WINDOW_FILE="$profile/window-id"
 unset LW_UI_SETTINGS LW_UI_SCOPE LW_UI_FOLDER LW_UI_SEARCH LW_UI_SELECT LW_UI_SIZE LIVEWALL_TEST_UNLOCKED
 pid=''
+# A read-only independent fingerprint, not a desktop setter. This touches no
+# wallpaper bytes, records only active-display URLs, and needs no Apple Events.
+desktop_fingerprint() {
+  /usr/bin/osascript -l JavaScript <<'JXA' | /usr/bin/shasum -a 256
+ObjC.import('AppKit');
+var screens = $.NSScreen.screens, result = [];
+for (var i = 0; i < screens.count; i++) {
+  var screen = screens.objectAtIndex(i);
+  var id = ObjC.unwrap(screen.deviceDescription.objectForKey('NSScreenNumber').stringValue);
+  var url = $.NSWorkspace.sharedWorkspace.desktopImageURLForScreen(screen);
+  result.push([id, url.isNil() ? null : ObjC.unwrap(url.absoluteString)]);
+}
+if (!result.length || result.some(function (item) { return !item[1]; })) {
+  throw Error('Could not read all active wallpaper URLs');
+}
+JSON.stringify(result.sort());
+JXA
+}
+before_desktop=''
+before_login=''
 ctl() { "$bin/lwctl" --json "$@"; }
+login_status() { ctl login-item get | plutil -extract data.status raw -o - -; }
+
 stop_app() {
   [[ -n "$pid" ]] || return 0
   if kill -0 "$pid" 2>/dev/null; then
@@ -48,7 +77,24 @@ stop_app() {
 finish() {
   result=$?
   trap - EXIT INT TERM
+  # Read the login item before shutdown; no script step changes it.
+  if [[ -n "$pid" && -n "$before_login" ]] && kill -0 "$pid" 2>/dev/null; then
+    if ! after_login=$(login_status) || [[ "$before_login" != "$after_login" ]]; then
+      echo "Could not verify unchanged login-item status." >&2
+      result=1
+    fi
+  fi
   stop_app || exit 1
+  if [[ -n "$before_desktop" ]]; then
+    if ! after_desktop=$(desktop_fingerprint) || [[ "$before_desktop" != "$after_desktop" ]]; then
+      echo "Active-display wallpaper URLs changed or could not be verified; retaining QA profile." >&2
+      result=1
+    fi
+  fi
+  if [[ -e "$LIVEWALL_DATA_DIR/swap-state.json" ]]; then
+    echo "QA desktop restoration reported outstanding state; retaining QA profile." >&2
+    result=1
+  fi
   if [[ $result == 0 && "$profile" == /tmp/lwqa.???????? ]]; then
     rm -rf -- "$profile"
   else
@@ -61,6 +107,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 start_app() {
   local expect_visible_window=${1:-1}
+  assert_no_livewall
   rm -f -- "$LW_UI_WINDOW_FILE"
   "$bin/LiveWall" >>"$profile/app.log" 2>&1 & pid=$!
   for _ in {1..200}; do
@@ -82,7 +129,9 @@ assert_start_setting() {
 }
 
 echo "Temporary profile: $profile"
+before_desktop=$(desktop_fingerprint) || { echo "Unable to capture active-display wallpaper baseline." >&2; exit 1; }
 start_app
+before_login=$(login_status)
 assert_start_setting true
 ctl library list >"$profile/library.json"
 [[ "$(plutil -extract data.items raw -o - "$profile/library.json")" == 0 ]] || {
@@ -98,6 +147,7 @@ if [[ $interactive == 1 ]]; then
   start_app 0 # Library intentionally hidden on relaunch.
   assert_start_setting false
   echo "PASS: the click changed settings, and the change survived a full restart."
-  echo "Use the menu bar item to open the library again. Walk through .github/QA_USER.md now."
+  echo "Use the menu bar item to reopen the library. See .github/QA_USER.md."
+  echo "Never change login items or real Steam subscriptions in this profile. Use disposable fixtures."
   IFS= read -r -p "When finished, press Return here to quit only the QA instance: " _
 fi

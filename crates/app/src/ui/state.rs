@@ -102,6 +102,17 @@ impl Filter {
             && (query.is_empty() || item.title.to_lowercase().contains(query));
     }
 
+    fn matches(&self, item: &Item, query: &str) -> bool {
+        return self.admits(item, query) && self.kind.is_none_or(|kind| item.kind == kind);
+    }
+
+    // Selection belongs to the filtered library, never just to an item that still exists.
+    pub fn visible_selection(&self, items: &[Item], selected: Option<usize>) -> Option<usize> {
+        let index = selected?;
+        let item = items.get(index)?;
+        return self.matches(item, &self.query.trim().to_lowercase()).then_some(index);
+    }
+
     // How many wallpapers of every kind the folder and the search leave, whatever kind is chosen now.
     pub fn counts(&self, library: &Library) -> Vec<(Option<ItemKind>, usize)> {
         let query = self.query.trim().to_lowercase();
@@ -116,8 +127,7 @@ impl Filter {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.admits(item, &query))
-            .filter(|(_, item)| self.kind.is_none_or(|kind| item.kind == kind))
+            .filter(|(_, item)| self.matches(item, &query))
             .map(|(index, _)| index)
             .collect();
         let items = &library.items;
@@ -210,6 +220,89 @@ mod tests {
         let counted = tally(&kinds, Some(ItemKind::Gif));
         assert!(counted.contains(&(Some(ItemKind::Gif), 0)), "the chosen kind stays in sight");
         assert_eq!(tally(&[], None), [(None, 0)]);
+    }
+
+    fn item(title: &str, kind: ItemKind, folder: Option<usize>) -> Item {
+        Item {
+            id: uuid::Uuid::nil(),
+            title: title.into(),
+            path: std::path::PathBuf::new(),
+            kind,
+            folder,
+            image: None,
+            added: jiff::Timestamp::UNIX_EPOCH,
+            settings: crate::ui::view::Settings {
+                volume: 1.0,
+                muted: false,
+                speed: 1.0,
+                mode: proto::FillMode::default(),
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+            modes: std::collections::BTreeMap::new(),
+            changed: false,
+            playable: true,
+            optimizable: false,
+            progress: None,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            codec: None,
+            duration: 0.0,
+            bytes: 0,
+            modified: None,
+            hotkey: None,
+            hotkey_scope: proto::HotkeyScope::default(),
+            hotkey_problem: None,
+            sound: false,
+            properties: std::collections::BTreeMap::new(),
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn selection_survives_only_while_matching_the_library_filter() {
+        let items = [item("Video fixture", ItemKind::Video, Some(0)), item("Image fixture", ItemKind::Image, Some(1))];
+        let mut filter = Filter {
+            scope: Scope::All,
+            folder: None,
+            sort: Sort::NameAscending,
+            kind: None,
+            query: String::new(),
+            list: false,
+        };
+        assert_eq!(filter.visible_selection(&items, Some(0)), Some(0));
+        // Presentation/sort and the wallpaper destination do not hide an item.
+        filter.list = true;
+        filter.sort = Sort::Newest;
+        filter.scope = Scope::Space(0);
+        assert_eq!(filter.visible_selection(&items, Some(0)), Some(0));
+        filter.kind = Some(ItemKind::Image);
+        let selected = filter.visible_selection(&items, Some(0));
+        assert_eq!(selected, None);
+        filter.kind = None;
+        assert_eq!(
+            filter.visible_selection(&items, selected),
+            None,
+            "clearing a filter does not reselect the old item"
+        );
+        filter.kind = Some(ItemKind::Image);
+        assert_eq!(filter.visible_selection(&items, Some(1)), Some(1));
+        filter.query = "  IMAGE ".into();
+        assert_eq!(filter.visible_selection(&items, Some(1)), Some(1));
+        filter.query = "video".into();
+        assert_eq!(filter.visible_selection(&items, Some(1)), None);
+        filter.query.clear();
+        filter.folder = Some(0);
+        assert_eq!(filter.visible_selection(&items, Some(1)), None);
+        filter.kind = None;
+        assert_eq!(filter.visible_selection(&items, Some(0)), Some(0));
+        assert_eq!(filter.visible_selection(&items, Some(2)), None);
+        assert_eq!(filter.visible_selection(&items, None), None);
+        // A selected item can be moved by an external library operation while the folder stays selected.
+        let moved = [item("Video fixture", ItemKind::Video, Some(1))];
+        assert_eq!(filter.visible_selection(&moved, Some(0)), None);
     }
 
     #[test]

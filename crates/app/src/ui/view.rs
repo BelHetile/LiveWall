@@ -58,7 +58,6 @@ pub struct Item {
     pub sound: bool,
     pub properties: BTreeMap<String, Value>,
     pub problem: Option<Problem>,
-    pub workshop: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -391,7 +390,6 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 sound: item.has_sound(),
                 properties: item.properties.clone(),
                 problem,
-                workshop: item.workshop,
             };
         })
         .collect();

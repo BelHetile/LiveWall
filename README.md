@@ -106,7 +106,9 @@ Search by words or item link, then narrow the results by wallpaper type, categor
 match, weekly trend, total subscribers, newest publication or last update. A preview shows the metadata Steam
 provides, including author, dates, tags and description. Type, category and age filters also apply to pasted links.
 
-**Download** imports a copy into the LiveWall library; it does not subscribe your Steam account.
+**Download** imports a copy into the LiveWall library; it does not subscribe your Steam account. Choose an unfiled
+or public destination before downloading. If that folder is deleted or becomes private before the download finishes,
+the import is rejected instead of placing the wallpaper somewhere else.
 To subscribe or unsubscribe, open the item's subscription controls on Steam and confirm the change there.
 Unsubscribing on Steam does not delete your LiveWall copy.
 
@@ -188,7 +190,7 @@ set-item ID [--volume N --speed N --muted BOOL --still-time N]
 properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)
 workshop search [TEXT] [--kind any|scene|video|web] [--category "Pixel art"]
                [--sort relevance|trending|popular|newest|updated] [--mature] [--page N]
-workshop download ID|LINK [--consent] [--no-wait]
+workshop download ID|LINK [--folder PUBLIC_FOLDER_ID] [--consent] [--no-wait]
 workshop files [--folder DIR] [--consent] [--no-wait]  workshop sign-out
 settings {get,set JSON}
 hotkeys {get,set ACTION [COMBO]}

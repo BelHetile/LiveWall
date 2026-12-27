@@ -1,4 +1,6 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -29,9 +31,50 @@ const GAP: CGFloat = 10.0;
 const RADIUS: CGFloat = 20.0;
 const TEXT: CGFloat = 28.0;
 
+fn same_image(a: Option<&Retained<NSImage>>, b: Option<&Retained<NSImage>>) -> bool {
+    a.map(Retained::as_ptr) == b.map(Retained::as_ptr)
+}
+
+// A stable item ID is not a content revision. Rotation, optimization and late thumbnails
+// can change the media behind an already-open stage.
+struct PreviewRevision {
+    id: ItemId,
+    kind: ItemKind,
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    bytes: u64,
+    playable: bool,
+    thumbnail: Option<Retained<NSImage>>,
+}
+
+impl PreviewRevision {
+    fn capture(item: &Item) -> Self {
+        return Self {
+            id: item.id,
+            kind: item.kind,
+            path: item.path.clone(),
+            modified: item.modified,
+            bytes: item.bytes,
+            playable: item.playable,
+            thumbnail: if item.kind == ItemKind::Video { None } else { item.image.clone() },
+        };
+    }
+
+    fn matches(&self, item: &Item) -> bool {
+        return self.id == item.id
+            && self.kind == item.kind
+            && self.path == item.path
+            && self.modified == item.modified
+            && self.bytes == item.bytes
+            && self.playable == item.playable
+            && (item.kind == ItemKind::Video || same_image(self.thumbnail.as_ref(), item.image.as_ref()));
+    }
+}
+
 pub struct ThumbIvars {
-    index: Cell<usize>,
     ident: ItemId,
+    image: RefCell<Option<Retained<NSImage>>>,
+    title: RefCell<String>,
 }
 
 define_class!(
@@ -43,15 +86,24 @@ define_class!(
     impl ThumbView {
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            let index = self.ivars().index.get();
-            later(move |ui, mtm| ui.stage(mtm, index));
+            let id = self.ivars().ident;
+            later(move |ui, mtm| {
+                // The library may have changed before this queued click is handled.
+                if let Some(index) = ui.library.position(id) {
+                    ui.stage(mtm, index);
+                }
+            });
         }
     }
 );
 
 impl ThumbView {
-    fn new(mtm: MainThreadMarker, index: usize, item: &Item) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ThumbIvars { index: Cell::new(index), ident: item.id });
+    fn new(mtm: MainThreadMarker, item: &Item) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ThumbIvars {
+            ident: item.id,
+            image: RefCell::new(None),
+            title: RefCell::new(String::new()),
+        });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
@@ -60,12 +112,32 @@ impl ThumbView {
             layer.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
             layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
             layer.setBorderColor(Some(&widgets::cg(mtm, &NSColor::whiteColor())));
-            if let Some(image) = &item.image {
-                unsafe { layer.setContents(Some(image)) };
-            }
         }
-        this.setToolTip(Some(&widgets::raw(&item.title)));
+        this.content(item);
         return this;
+    }
+
+    fn content(&self, item: &Item) {
+        let ivars = self.ivars();
+        let mut known = ivars.image.borrow_mut();
+        if !same_image(known.as_ref(), item.image.as_ref()) {
+            if let Some(layer) = self.layer() {
+                unsafe {
+                    if let Some(image) = &item.image {
+                        layer.setContents(Some(image));
+                    } else {
+                        layer.setContents(None);
+                    }
+                }
+            }
+            known.clone_from(&item.image);
+        }
+        drop(known);
+        let mut title = ivars.title.borrow_mut();
+        if *title != item.title {
+            self.setToolTip(Some(&widgets::raw(&item.title)));
+            title.clone_from(&item.title);
+        }
     }
 
     fn mark(&self, on: bool) {
@@ -140,7 +212,7 @@ pub struct Stage {
     document: Retained<NSView>,
     thumbs: RefCell<Vec<Retained<ThumbView>>>,
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
-    pub shown: Option<ItemId>,
+    shown: Option<PreviewRevision>,
 }
 
 fn over(mtm: MainThreadMarker, size: CGFloat, weight: &Weight) -> Retained<NSTextField> {
@@ -148,7 +220,7 @@ fn over(mtm: MainThreadMarker, size: CGFloat, weight: &Weight) -> Retained<NSTex
 }
 
 impl Stage {
-    pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Self {
+    pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject, parent: &NSView) -> Self {
         let host = CALayer::new();
         host.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::blackColor())));
         host.setMasksToBounds(true);
@@ -164,6 +236,8 @@ impl Stage {
         unsafe { shade.setColors(Some(&NSArray::from_slice(&objects))) };
         let view = StageView::alloc(mtm).set_ivars(StageIvars { host, shade });
         let view: Retained<StageView> = unsafe { msg_send![super(view), init] };
+        parent.addSubview(&view);
+        widgets::pin(&view, parent, 0.0);
         view.setWantsLayer(true);
         if let Some(layer) = view.layer() {
             layer.addSublayer(&view.ivars().host);
@@ -200,14 +274,17 @@ impl Stage {
             view.addSubview(part);
             part.setTranslatesAutoresizingMaskIntoConstraints(false);
         }
-        strip.leadingAnchor().constraintEqualToAnchor_constant(&view.leadingAnchor(), MARGIN).setActive(true);
-        strip.trailingAnchor().constraintEqualToAnchor_constant(&view.trailingAnchor(), -MARGIN).setActive(true);
+        // The wallpaper bleeds under the floating sidebar/inspector, but the controls
+        // must remain clickable in the unobscured content area of the split item.
+        let safe = parent.safeAreaLayoutGuide();
+        strip.leadingAnchor().constraintEqualToAnchor_constant(&safe.leadingAnchor(), MARGIN).setActive(true);
+        strip.trailingAnchor().constraintEqualToAnchor_constant(&safe.trailingAnchor(), -MARGIN).setActive(true);
         strip.bottomAnchor().constraintEqualToAnchor_constant(&view.bottomAnchor(), -MARGIN).setActive(true);
         strip.heightAnchor().constraintEqualToConstant(STRIP).setActive(true);
-        words.leadingAnchor().constraintEqualToAnchor_constant(&view.leadingAnchor(), TEXT).setActive(true);
+        words.leadingAnchor().constraintEqualToAnchor_constant(&safe.leadingAnchor(), TEXT).setActive(true);
         words
             .trailingAnchor()
-            .constraintLessThanOrEqualToAnchor_constant(&view.trailingAnchor(), -TEXT)
+            .constraintLessThanOrEqualToAnchor_constant(&safe.trailingAnchor(), -TEXT)
             .setActive(true);
         words.bottomAnchor().constraintEqualToAnchor_constant(&strip.topAnchor(), -20.0).setActive(true);
         return Self {
@@ -230,15 +307,16 @@ impl Stage {
 
     pub fn show(&mut self, library: &Library, visible: &[usize], index: usize) {
         let Some(item) = library.items.get(index) else { return };
-        if self.shown != Some(item.id) {
-            self.shown = Some(item.id);
+        let selected_changed = self.shown.as_ref().is_none_or(|revision| revision.id != item.id);
+        if self.shown.as_ref().is_none_or(|revision| !revision.matches(item)) {
+            self.shown = Some(PreviewRevision::capture(item));
             widgets::fade(&self.view);
             self.play(item);
         }
         self.title.setStringValue(&widgets::raw(&item.title));
         self.meta.setStringValue(&widgets::raw(&meta_line(item)));
         self.apply.setEnabled(item.playable);
-        self.line_up(library, visible, index);
+        self.line_up(library, visible, index, selected_changed);
     }
 
     pub fn clear(&mut self) {
@@ -310,7 +388,7 @@ impl Stage {
         self.player = Some((player, looper));
     }
 
-    fn line_up(&self, library: &Library, visible: &[usize], index: usize) {
+    fn line_up(&self, library: &Library, visible: &[usize], index: usize, selected_changed: bool) {
         let wanted: Vec<ItemId> = visible.iter().map(|index| library.items[*index].id).collect();
         let fits = self.thumbs.borrow().iter().map(|thumb| thumb.ivars().ident).eq(wanted.iter().copied());
         let height = THUMB * TILE_ASPECT;
@@ -320,7 +398,7 @@ impl Stage {
             }
             let mut left = 16.0;
             for index in visible {
-                let thumb = ThumbView::new(self.view.mtm(), *index, &library.items[*index]);
+                let thumb = ThumbView::new(self.view.mtm(), &library.items[*index]);
                 let origin = CGPoint::new(left, (STRIP - height) / 2.0);
                 thumb.setFrame(CGRect::new(origin, CGSize::new(THUMB, height)));
                 self.document.addSubview(&thumb);
@@ -330,9 +408,9 @@ impl Stage {
             self.document.setFrameSize(CGSize::new(left + 16.0 - GAP, STRIP));
         }
         for (thumb, position) in self.thumbs.borrow().iter().zip(visible) {
-            thumb.ivars().index.set(*position);
+            thumb.content(&library.items[*position]);
             thumb.mark(*position == index);
-            if *position == index {
+            if *position == index && (selected_changed || !fits) {
                 let frame = thumb.frame();
                 let margin = THUMB + GAP;
                 self.document.scrollRectToVisible(CGRect::new(
@@ -341,5 +419,79 @@ impl Stage {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: ItemKind) -> Item {
+        Item {
+            id: uuid::Uuid::nil(),
+            title: "Test wallpaper".into(),
+            path: PathBuf::from("first"),
+            kind,
+            folder: None,
+            image: None,
+            added: jiff::Timestamp::UNIX_EPOCH,
+            settings: crate::ui::view::Settings {
+                volume: 1.0,
+                muted: true,
+                speed: 1.0,
+                mode: proto::FillMode::default(),
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+            modes: std::collections::BTreeMap::new(),
+            changed: false,
+            playable: true,
+            optimizable: false,
+            progress: None,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            codec: None,
+            duration: 0.0,
+            bytes: 42,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            hotkey: None,
+            hotkey_scope: proto::HotkeyScope::default(),
+            hotkey_problem: None,
+            sound: false,
+            properties: std::collections::BTreeMap::new(),
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn preview_reloads_changed_media_but_not_unchanged_video_on_progress() {
+        let mut video = item(ItemKind::Video);
+        let original = PreviewRevision::capture(&video);
+        assert!(original.matches(&video));
+        video.progress = Some(0.5);
+        // A late thumbnail must not interrupt a playing video.
+        video.image = Some(NSImage::initWithSize(NSImage::alloc(), CGSize::new(1.0, 1.0)));
+        assert!(original.matches(&video));
+        video.path = PathBuf::from("optimized");
+        assert!(!original.matches(&video));
+        let optimized = PreviewRevision::capture(&video);
+        video.modified = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        assert!(!optimized.matches(&video));
+    }
+
+    #[test]
+    fn preview_reloads_static_content_when_thumbnail_arrives_or_changes() {
+        let mut scene = item(ItemKind::Scene);
+        let before = PreviewRevision::capture(&scene);
+        scene.image = Some(NSImage::initWithSize(NSImage::alloc(), CGSize::new(1.0, 1.0)));
+        assert!(!before.matches(&scene));
+        let arrived = PreviewRevision::capture(&scene);
+        assert!(arrived.matches(&scene));
+        scene.image = Some(NSImage::initWithSize(NSImage::alloc(), CGSize::new(1.0, 1.0)));
+        assert!(!arrived.matches(&scene));
+        scene.image = None;
+        assert!(!arrived.matches(&scene));
     }
 }
