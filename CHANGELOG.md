@@ -4,7 +4,7 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.2.0] - 2026-12-27
 
 ### Added
 - Wallpaper Engine scenes play natively: layers and effects, particles, puppet animation and physics, text and clocks,
