@@ -6,7 +6,7 @@ use objc2::{ClassType, msg_send, sel};
 use objc2_foundation::{
     NSArray, NSBundle, NSByteCountFormatter, NSByteCountFormatterCountStyle, NSDate,
     NSDateFormatter, NSDateFormatterStyle, NSLocale, NSNumber, NSNumberFormatter,
-    NSNumberFormatterStyle, NSString,
+    NSNumberFormatterStyle, NSString, NSTimeZone,
 };
 
 const SUPPORTED: [&str; 2] = ["en", "ru"];
@@ -120,6 +120,27 @@ pub fn date(timestamp: jiff::Timestamp) -> String {
         let date =
             NSDate::dateWithTimeIntervalSince1970(timestamp.as_millisecond() as f64 / 1000.0);
         return formatter.stringFromDate(&date).to_string();
+    });
+}
+
+pub fn clock(minutes: u16) -> String {
+    return autoreleasepool(|_| {
+        let formatter = NSDateFormatter::new();
+        formatter.setDateStyle(NSDateFormatterStyle::NoStyle);
+        formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
+        formatter.setTimeZone(Some(&NSTimeZone::timeZoneForSecondsFromGMT(0)));
+        let date = NSDate::dateWithTimeIntervalSince1970(f64::from(minutes) * 60.0);
+        return formatter.stringFromDate(&date).to_string();
+    });
+}
+
+pub fn weekdays() -> Vec<String> {
+    return autoreleasepool(|_| {
+        return NSDateFormatter::new()
+            .shortStandaloneWeekdaySymbols()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
     });
 }
 

@@ -4,7 +4,8 @@ use objc2_core_graphics::{
     CGError, CGEventSource, CGEventSourceStateID, CGEventType, CGGetOnlineDisplayList,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState, NSString,
+    NSActivityOptions, NSCalendar, NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState,
+    NSString, NSTimeZone,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -32,6 +33,22 @@ pub fn idle_seconds() -> f64 {
         CGEventSourceStateID::HIDSystemState,
         CGEventType(u32::MAX),
     );
+}
+
+pub fn time_zone() -> jiff::tz::TimeZone {
+    NSTimeZone::resetSystemTimeZone();
+    let name = NSTimeZone::systemTimeZone().name().to_string();
+    return match jiff::tz::TimeZone::get(&name) {
+        Ok(zone) => zone,
+        Err(error) => {
+            tracing::warn!(%error, %name, "cannot resolve system time zone");
+            jiff::tz::TimeZone::system()
+        }
+    };
+}
+
+pub fn first_weekday() -> u8 {
+    return u8::try_from(NSCalendar::currentCalendar().firstWeekday()).unwrap_or(1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

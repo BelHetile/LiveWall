@@ -15,6 +15,7 @@ mod menu;
 mod model;
 mod paths;
 mod platform;
+mod playlist;
 mod process;
 mod random;
 mod rules;

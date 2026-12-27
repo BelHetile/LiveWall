@@ -19,11 +19,11 @@ use crate::ui::controls::{self, dragging};
 use crate::ui::recorder::Recorder;
 use crate::ui::{submit, windows};
 
-mod form;
+pub(super) mod form;
 mod pages;
 mod sync;
 
-pub(super) use self::sync::sync;
+pub(super) use self::sync::{pick, sync};
 
 const INSET: CGFloat = 20.0;
 const SECTION_GAP: CGFloat = 14.0;
@@ -43,9 +43,6 @@ const VOLUME: isize = 11;
 const TRANSITION: isize = 12;
 const STYLE: isize = 13;
 const DURATION: isize = 14;
-const ROTATE: isize = 15;
-const EVERY: isize = 16;
-const SHUFFLE: isize = 17;
 const LOCK_SCREEN: isize = 18;
 const LOCK_IDLE: isize = 19;
 const IDLE_AFTER: isize = 20;
@@ -65,17 +62,11 @@ const RELEASES: [(&str, u32); 5] = [
     (i18n::key("After 1 Minute"), 60),
     (i18n::key("After 5 Minutes"), 300),
 ];
-const STYLES: [(&str, &str); 4] = [
+pub(super) const STYLES: [(&str, &str); 4] = [
     (i18n::key("Fade"), "fade"),
     (i18n::key("Wipe"), "wipe"),
     (i18n::key("Grow"), "grow"),
     (i18n::key("Wave"), "wave"),
-];
-const INTERVALS: [(&str, u32); 4] = [
-    (i18n::key("5 Minutes"), 5),
-    (i18n::key("15 Minutes"), 15),
-    (i18n::key("1 Hour"), 60),
-    (i18n::key("Daily"), 1440),
 ];
 const IDLE_MINUTES: [(&str, u32); 5] = [
     (i18n::key("1 Minute"), 1),
@@ -89,15 +80,13 @@ const PAUSE_KEYS: [&str; 3] = [
     "pause_when_maximized",
     "pause_when_hot",
 ];
-const CHECKS: [(isize, &[&str], bool); 11] = [
+const CHECKS: [(isize, &[&str], bool); 9] = [
     (OPEN_LIBRARY, &["open_library_at_launch"], false),
     (FULLSCREEN, &["pause_when_fullscreen"], false),
     (COVERED, &["pause_when_maximized"], false),
     (HOT, &["pause_when_hot"], false),
     (OPTIMIZE, &["optimize_on_import"], false),
     (SOUND, &["muted"], true),
-    (SHUFFLE, &["shuffle"], false),
-    (ROTATE, &["auto_rotate"], false),
     (LOCK_SCREEN, &["privacy", "lock_on_screen_lock"], false),
     (LOCK_IDLE, &["privacy", "lock_on_idle"], false),
     (HIDE_DESKTOP, &["privacy", "hide_desktop"], false),
@@ -256,9 +245,6 @@ fn choose(mtm: MainThreadMarker, tag: isize, index: usize) {
         STYLE => STYLES
             .get(index)
             .map(|(_, kind)| json!({ "transition": { "kind": kind } })),
-        EVERY => INTERVALS
-            .get(index)
-            .map(|(_, minutes)| json!({ "rotate_minutes": minutes })),
         IDLE_AFTER => IDLE_MINUTES
             .get(index)
             .map(|(_, minutes)| json!({ "privacy": { "idle_minutes": minutes } })),

@@ -5,6 +5,7 @@ use crate::i18n;
 use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, Privacy};
 use crate::paths::Visibility;
 use crate::platform::{auth, cancel_timer, schedule_timer, system};
+use crate::playlist::{EntryId, PlaylistId};
 
 use super::{App, Event};
 
@@ -132,11 +133,16 @@ pub fn reveals_desktop(unlocked: bool, privacy: &Privacy) -> bool {
     return unlocked || !privacy.hide_desktop;
 }
 
-pub fn holds_private(library: &Library, unlocked: bool, privacy: &Privacy) -> bool {
+pub fn holds_private(
+    library: &Library,
+    space: Option<&str>,
+    unlocked: bool,
+    privacy: &Privacy,
+) -> bool {
     return !unlocked
         && reveals_desktop(unlocked, privacy)
         && library
-            .resolve(None, true)
+            .resolve(space, true)
             .is_some_and(|id| library.is_private_id(id));
 }
 
@@ -180,7 +186,24 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         id.parse::<FolderId>()
             .is_ok_and(|id| library.is_locked_folder(Some(id)))
     };
+    let entry = |playlist: &String, entry: &String| {
+        let (Ok(playlist), Ok(entry)) = (playlist.parse::<PlaylistId>(), entry.parse::<EntryId>())
+        else {
+            return false;
+        };
+        return library
+            .playlist(playlist)
+            .and_then(|playlist| playlist.item_of(entry))
+            .is_some_and(|id| library.is_private_id(id));
+    };
     return match request {
+        Request::PlaylistCreate { items, .. } | Request::PlaylistAdd { items, .. } => {
+            items.iter().any(item)
+        }
+        Request::PlaylistRemove { id, entries } | Request::PlaylistMove { id, entries, .. } => {
+            entries.iter().any(|one| entry(id, one))
+        }
+        Request::PlaylistSlot { id, entry: one, .. } => entry(id, one),
         Request::LibraryRemove { ids } => ids.iter().any(item),
         Request::LibraryMove {
             ids,
@@ -245,6 +268,7 @@ impl App {
         }
         self.unlocked = false;
         self.refresh_visibility();
+        self.sync_playlists();
         self.sync_idle_timer();
         self.sync_menu();
         crate::ui::changed();
@@ -269,6 +293,7 @@ impl App {
         }
         self.unlocked = true;
         self.reapply();
+        self.sync_playlists();
         self.sync_idle_timer();
         self.sync_menu();
         crate::ui::changed();
@@ -374,10 +399,40 @@ mod tests {
 
     #[test]
     fn locked_session_denies_mutations_on_private_items_and_locked_folders() {
-        let (library, open, private) = vault();
+        let (mut library, open, private) = vault();
+        let mut playlist = crate::playlist::Playlist::new("P".into());
+        let entries = playlist
+            .insert(&[open.id, private.id], None)
+            .expect("insert");
+        let list = playlist.id.to_string();
+        let (open_entry, private_entry) = (entries[0].to_string(), entries[1].to_string());
+        library.playlists.push(playlist);
         let folder = library.folders[0].id.to_string();
         let (open, private) = (open.id.to_string(), private.id.to_string());
         let denied = [
+            Request::PlaylistCreate {
+                name: "x".into(),
+                items: vec![open.clone(), private.clone()],
+            },
+            Request::PlaylistAdd {
+                id: list.clone(),
+                items: vec![private.clone()],
+                at: None,
+            },
+            Request::PlaylistRemove {
+                id: list.clone(),
+                entries: vec![open_entry.clone(), private_entry.clone()],
+            },
+            Request::PlaylistMove {
+                id: list.clone(),
+                entries: vec![private_entry.clone()],
+                to: 0,
+            },
+            Request::PlaylistSlot {
+                id: list.clone(),
+                entry: private_entry,
+                ends: Some(60),
+            },
             Request::LibraryRemove {
                 ids: vec![open.clone(), private.clone()],
             },
@@ -433,6 +488,35 @@ mod tests {
             assert!(denies(&library, &request), "{request:?}");
         }
         let allowed = [
+            Request::PlaylistCreate {
+                name: "x".into(),
+                items: vec![open.clone()],
+            },
+            Request::PlaylistAdd {
+                id: list.clone(),
+                items: vec![open.clone()],
+                at: Some(0),
+            },
+            Request::PlaylistRemove {
+                id: list.clone(),
+                entries: vec![open_entry.clone()],
+            },
+            Request::PlaylistMove {
+                id: list.clone(),
+                entries: vec![open_entry.clone()],
+                to: 1,
+            },
+            Request::PlaylistSlot {
+                id: list.clone(),
+                entry: open_entry,
+                ends: None,
+            },
+            Request::PlaylistPlay {
+                id: list,
+                target: ApplyTarget::Default,
+                transition: None,
+            },
+            Request::PlaylistList,
             Request::LibraryRemove {
                 ids: vec![open.clone()],
             },
@@ -624,13 +708,13 @@ mod tests {
     fn automatic_change_holds_while_a_private_wallpaper_is_shown() {
         let (mut library, _, hidden, _) = private_library();
         library.placement.default.item = Some(hidden);
-        assert!(holds_private(&library, false, &hiding(false)));
-        assert!(!holds_private(&library, true, &hiding(false)));
-        assert!(!holds_private(&library, false, &hiding(true)));
+        assert!(holds_private(&library, None, false, &hiding(false)));
+        assert!(!holds_private(&library, None, true, &hiding(false)));
+        assert!(!holds_private(&library, None, false, &hiding(true)));
         let (library, open, _, _) = private_library();
         let mut library = library;
         library.placement.default.item = Some(open);
-        assert!(!holds_private(&library, false, &hiding(false)));
+        assert!(!holds_private(&library, None, false, &hiding(false)));
     }
 
     #[test]

@@ -48,6 +48,7 @@ struct Cell {
     progress: Option<f64>,
     image: Option<Retained<NSImage>>,
     markers: Vec<Mark>,
+    ticked: bool,
 }
 
 #[derive(Clone)]
@@ -85,6 +86,7 @@ impl Cell {
             && self.added == other.added
             && self.image == other.image
             && self.markers == other.markers
+            && self.ticked == other.ticked
             && self.progress.is_some() == other.progress.is_some();
     }
 }
@@ -152,6 +154,7 @@ fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
             tint: folders::tint(library, index),
         })
         .collect();
+    let playlist = library.playlist(filter.playlist);
     return visible
         .iter()
         .map(|index| {
@@ -173,6 +176,7 @@ fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
                         active: marker.active,
                     })
                     .collect(),
+                ticked: playlist.is_some_and(|playlist| playlist.holds(*index)),
             };
         })
         .collect();
@@ -193,7 +197,10 @@ impl Grid {
         list.setHasVerticalScroller(true);
         list.setDocumentView(Some(&table));
         list.setHidden(true);
-        table.setDraggingSourceOperationMask_forLocal(NSDragOperation::Move, true);
+        table.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Move | NSDragOperation::Copy,
+            true,
+        );
         table.setDraggingSourceOperationMask_forLocal(NSDragOperation::None, false);
         let root: Retained<Drop> = unsafe { msg_send![Drop::alloc(mtm), init] };
         root.registerForDraggedTypes(&NSArray::from_retained_slice(&[unsafe {

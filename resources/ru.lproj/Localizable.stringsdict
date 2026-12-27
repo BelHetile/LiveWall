@@ -22,5 +22,25 @@
 			<string>Обои (%ld) внутри перейдут в «Без папки».</string>
 		</dict>
 	</dict>
+	<key>%ld wallpapers</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>few</key>
+			<string>Обои: %ld</string>
+			<key>many</key>
+			<string>Обои: %ld</string>
+			<key>one</key>
+			<string>Обои: %ld</string>
+			<key>other</key>
+			<string>Обои: %ld</string>
+		</dict>
+	</dict>
 </dict>
 </plist>

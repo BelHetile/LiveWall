@@ -56,6 +56,7 @@ impl App {
         self.engine.refresh_playback(&self.library, &playback);
         self.refresh_power();
         self.publish_status();
+        self.sync_playlists();
     }
 
     pub(super) fn refresh_power(&mut self) {

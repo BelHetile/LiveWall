@@ -3,10 +3,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSButton, NSCompositingOperation, NSControl, NSControlSize,
-    NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSEventType, NSFont,
-    NSFontWeightRegular, NSImage, NSLayoutAttribute, NSMenuItem, NSStackView, NSTextAlignment,
-    NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSApplication, NSBezierPath, NSButton, NSColor, NSCompositingOperation, NSControl,
+    NSControlSize, NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSEventType,
+    NSFont, NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSLayoutAttribute,
+    NSMenuItem, NSStackView, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSNumberFormatter, NSNumberFormatterStyle};
@@ -61,6 +62,16 @@ pub fn label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
 
 pub fn symbol(name: &str) -> Option<Retained<NSImage>> {
     return NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None);
+}
+
+pub fn glyph(name: &str, size: CGFloat, colors: &[&NSColor]) -> Option<Retained<NSImage>> {
+    let sized = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe {
+        NSFontWeightRegular
+    });
+    let painted =
+        NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(colors));
+    return symbol(name)?
+        .imageWithSymbolConfiguration(&sized.configurationByApplyingConfiguration(&painted));
 }
 
 pub fn filled(image: Retained<NSImage>, size: CGSize, radius: CGFloat) -> Retained<NSImage> {

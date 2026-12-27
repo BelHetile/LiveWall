@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::NSImage;
-use proto::{FillMode, Geometry, HotkeyScope};
+use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope};
 use uuid::Uuid;
 
 use crate::app::{self, App};
@@ -15,6 +15,7 @@ use crate::engine::still;
 use crate::media::thumb;
 use crate::model::{self, ItemId, ItemKind};
 use crate::paths::DirKind;
+use crate::playlist::{self, EntryId, PlaylistId};
 use crate::ui::ns;
 use crate::ui::state::Scope;
 
@@ -116,6 +117,31 @@ pub struct FolderLock {
     pub hidden: bool,
 }
 
+pub struct Entry {
+    pub id: EntryId,
+    pub item: usize,
+    pub at: usize,
+}
+
+pub struct Playlist {
+    pub model: playlist::Playlist,
+    pub entries: Vec<Entry>,
+    pub playable: usize,
+    pub hotkey_problem: Option<String>,
+}
+
+impl Playlist {
+    pub fn holds(&self, item: usize) -> bool {
+        return self.entries.iter().any(|entry| entry.item == item);
+    }
+}
+
+pub struct Run {
+    pub target: ApplyTarget,
+    pub playlist: PlaylistId,
+    pub entry: EntryId,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct Library {
     pub items: Vec<Item>,
@@ -133,6 +159,9 @@ pub struct Library {
     pub spaces: Vec<String>,
     pub desktops: usize,
     pub assignments: Vec<(Target, usize)>,
+    pub playlists: Vec<Playlist>,
+    pub runs: Vec<Run>,
+    pub running: Vec<Option<usize>>,
     pub downloads: Vec<Download>,
     pub status: Option<Status>,
 }
@@ -200,6 +229,43 @@ impl Library {
 
     pub fn position(&self, id: ItemId) -> Option<usize> {
         return self.items.iter().position(|item| item.id == id);
+    }
+
+    pub fn playlist(&self, id: Option<PlaylistId>) -> Option<&Playlist> {
+        let id = id?;
+        return self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.model.id == id);
+    }
+
+    pub fn runs(&self, scope: Scope) -> Vec<&Run> {
+        return match scope {
+            Scope::All => self.runs.iter().collect(),
+            Scope::Space(space) => self
+                .running
+                .get(space)
+                .copied()
+                .flatten()
+                .and_then(|index| self.runs.get(index))
+                .into_iter()
+                .collect(),
+        };
+    }
+
+    pub fn playing(&self, scope: Scope, playlist: PlaylistId) -> Vec<&Run> {
+        let mut runs = self.runs(scope);
+        runs.retain(|run| run.playlist == playlist);
+        return runs;
+    }
+
+    pub fn target(&self, scope: Scope) -> Option<ApplyTarget> {
+        return match scope {
+            Scope::All => Some(ApplyTarget::Default),
+            Scope::Space(space) => self.spaces.get(space).map(|space| ApplyTarget::Space {
+                space: space.clone(),
+            }),
+        };
     }
 
     pub fn sealed(&self, folder: usize) -> bool {
@@ -273,6 +339,75 @@ pub fn icon_file(file: &Path) -> Option<Retained<NSImage>> {
     let image = load(file)?;
     IMAGES.with_borrow_mut(|cache| cache.insert(file.to_path_buf(), (modified, image.clone())));
     return Some(image);
+}
+
+fn playlists(app: &App, items: &[Item]) -> Vec<Playlist> {
+    let places: HashMap<ItemId, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.id, index))
+        .collect();
+    return app
+        .library()
+        .playlists
+        .iter()
+        .map(|playlist| {
+            let entries: Vec<Entry> = playlist
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(at, entry)| {
+                    let item = places.get(&entry.item).copied()?;
+                    return Some(Entry {
+                        id: entry.id,
+                        item,
+                        at,
+                    });
+                })
+                .collect();
+            return Playlist {
+                playable: entries
+                    .iter()
+                    .filter(|entry| items[entry.item].playable)
+                    .count(),
+                entries,
+                hotkey_problem: app
+                    .playlist_hotkey_failure(playlist.id)
+                    .map(ToString::to_string),
+                model: playlist.clone(),
+            };
+        })
+        .collect();
+}
+
+fn runs(app: &App, spaces: &[String]) -> (Vec<Run>, Vec<Option<usize>>) {
+    let placement = &app.library().placement;
+    let own = spaces.iter().filter_map(|space| {
+        let run = placement.runs.get(space)?;
+        let target = ApplyTarget::Space {
+            space: space.clone(),
+        };
+        return Some((target, run));
+    });
+    let runs: Vec<Run> = placement
+        .run
+        .iter()
+        .map(|run| (ApplyTarget::Default, run))
+        .chain(own)
+        .map(|(target, run)| Run {
+            target,
+            playlist: run.playlist,
+            entry: run.entry,
+        })
+        .collect();
+    let running = spaces
+        .iter()
+        .map(|space| {
+            let target = app.run_target(Some(space))?;
+            return runs.iter().position(|run| run.target == target);
+        })
+        .collect();
+    return (runs, running);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -385,7 +520,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         sound: status.sound,
     });
 
+    let (runs, running) = runs(app, &spaces);
+
     return Library {
+        playlists: playlists(app, &items),
+        runs,
+        running,
         lock,
         linked: placement.lock.is_none(),
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),

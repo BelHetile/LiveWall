@@ -11,7 +11,7 @@ use proto::HotkeyAction;
 use crate::app::{self, Parts};
 use crate::i18n::{key, tr};
 use crate::model::ItemKind;
-use crate::ui::state::{Layout, Scope, privacy_title, wallpaper_title};
+use crate::ui::state::{Layout, Scope, playlist_title, privacy_title, wallpaper_title};
 use crate::ui::{
     UI, Ui, context, controls, dialogs, inspector, later, ns, settings, submit, update,
 };
@@ -126,6 +126,15 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
         return selected.is_some_and(|item| item.playable);
     }
     if action == sel!(setLock:) {
+        return selected.is_some();
+    }
+    if action == sel!(togglePlaylist:) {
+        let ticked = ui
+            .library
+            .playlist(ui.filter.playlist)
+            .zip(ui.selected_index())
+            .is_some_and(|(playlist, index)| playlist.holds(index));
+        menu_item.setTitle(&ns(&tr(playlist_title(ticked))));
         return selected.is_some();
     }
     if action == sel!(lockFrame:) {
@@ -255,6 +264,11 @@ define_class!(
         #[unsafe(method(lockFrame:))]
         fn lock_frame(&self, _sender: Option<&AnyObject>) {
             inspector::lock(true);
+        }
+
+        #[unsafe(method(togglePlaylist:))]
+        fn toggle_playlist(&self, _sender: Option<&AnyObject>) {
+            context::toggle_playlist();
         }
 
         #[unsafe(method(resetSettings:))]
@@ -595,6 +609,14 @@ impl Menus {
                     mtm,
                     &tr("Link Wallpaper and Lock Screen"),
                     Some(sel!(toggleLink:)),
+                    Some(object),
+                    None,
+                ),
+                separator(mtm),
+                item(
+                    mtm,
+                    &tr(playlist_title(false)),
+                    Some(sel!(togglePlaylist:)),
                     Some(object),
                     None,
                 ),

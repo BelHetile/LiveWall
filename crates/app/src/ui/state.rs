@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::i18n::{Arg, key, tr, trf};
 use crate::model::ItemKind;
+use crate::playlist::PlaylistId;
 use crate::ui::inspector::kind_name;
 use crate::ui::view::{Item, Library, Target};
 
@@ -40,6 +41,14 @@ pub fn wallpaper_title(both: bool) -> &'static str {
         key("Set as Wallpaper and Lock Screen")
     } else {
         key("Set as Wallpaper")
+    };
+}
+
+pub fn playlist_title(ticked: bool) -> &'static str {
+    return if ticked {
+        key("Remove from Playlist")
+    } else {
+        key("Add to Playlist")
     };
 }
 
@@ -241,6 +250,7 @@ pub struct Filter {
     pub kind: Option<ItemKind>,
     pub query: String,
     pub layout: Layout,
+    pub playlist: Option<PlaylistId>,
 }
 
 impl Filter {

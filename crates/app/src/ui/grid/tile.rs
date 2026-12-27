@@ -1,24 +1,30 @@
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSCollectionViewItem, NSColor, NSControlSize, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSFont, NSImage, NSImageView, NSLayoutConstraintOrientation,
-    NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSStackView,
-    NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
+    NSAccessibility, NSButton, NSCollectionViewItem, NSColor, NSControlSize,
+    NSDraggingImageComponent, NSFont, NSImage, NSImageView, NSIndexPathNSCollectionViewAdditions,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSResponder, NSShadow, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewController,
 };
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol};
-use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
-use crate::ui::controls;
-use crate::ui::{layout, motion, ns};
+use crate::i18n::tr;
+use crate::ui::corner::Corner;
+use crate::ui::state::playlist_title;
+use crate::ui::thumb::Thumb;
+use crate::ui::{controls, layout, motion, ns};
 
+use super::source::tick;
 use super::{Cell, GAP, INSET, Mark};
 
 const ASPECT: CGFloat = 10.0 / 16.0;
 const RADIUS: CGFloat = 8.0;
 const RING: CGFloat = 3.0;
-const RING_KEY: &str = "ring";
+const TICK: CGFloat = 19.0;
+const TICK_INSET: CGFloat = 6.0;
 const TEXT_GAP: CGFloat = 6.0;
 const BAR_INSET: CGFloat = 8.0;
 const BAR: usize = 4;
@@ -43,67 +49,24 @@ define_class!(
             self.paint(changed);
         }
 
+        #[unsafe(method(tick:))]
+        fn tick(&self, _sender: Option<&AnyObject>) {
+            let index = self
+                .collectionView()
+                .and_then(|view| view.indexPathForItem(self))
+                .map(|path| path.item());
+            if let Some(index) = index {
+                tick(index);
+            }
+        }
+
         #[unsafe(method_id(draggingImageComponents))]
         fn components(&self) -> Retained<NSArray<NSDraggingImageComponent>> {
             let base = unsafe { msg_send![super(self), draggingImageComponents] };
-            with_thumbnail(&self.view(), base, RADIUS)
-        }
-    }
-);
-
-pub(super) fn with_thumbnail(
-    view: &NSView,
-    base: Retained<NSArray<NSDraggingImageComponent>>,
-    radius: CGFloat,
-) -> Retained<NSArray<NSDraggingImageComponent>> {
-    let Some(thumb) = view
-        .subviews()
-        .iter()
-        .find_map(|sub| sub.downcast::<Thumb>().ok())
-    else {
-        return base;
-    };
-    let image = thumb
-        .layer()
-        .and_then(|host| unsafe { host.sublayers() })
-        .and_then(|layers| layers.firstObject())
-        .and_then(|picture| unsafe { picture.contents() })
-        .and_then(|contents| contents.downcast::<NSImage>().ok());
-    let Some(image) = image else {
-        return base;
-    };
-    let frame = thumb.frame();
-    let component = NSDraggingImageComponent::draggingImageComponentWithKey(unsafe {
-        NSDraggingImageComponentIconKey
-    });
-    unsafe { component.setContents(Some(&controls::filled(image, frame.size, radius))) };
-    component.setFrame(frame);
-    let mut all: Vec<Retained<NSDraggingImageComponent>> = vec![component];
-    all.extend(base.iter());
-    return NSArray::from_retained_slice(&all);
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    pub(super) struct Thumb;
-
-    unsafe impl NSObjectProtocol for Thumb {}
-
-    impl Thumb {
-        #[unsafe(method(layout))]
-        fn layout(&self) {
-            let _: () = unsafe { msg_send![super(self), layout] };
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            if let Some(host) = self.layer()
-                && let Some(layers) = unsafe { host.sublayers() }
-            {
-                for layer in &layers {
-                    layer.setFrame(host.bounds());
-                }
+            match Thumb::within(&self.view()) {
+                Some(thumb) => thumb.drag_image(base, RADIUS),
+                None => base,
             }
-            CATransaction::commit();
         }
     }
 );
@@ -171,18 +134,8 @@ pub(super) fn mark_view(mtm: MainThreadMarker, mark: &Mark) -> Option<Retained<N
 impl Tile {
     fn build(&self) {
         let mtm = self.mtm();
-        let root = NSView::new(mtm);
-        let thumb: Retained<Thumb> = unsafe { msg_send![Thumb::alloc(mtm), init] };
-        thumb.setWantsLayer(true);
-        if let Some(host) = thumb.layer() {
-            host.setCornerRadius(RADIUS);
-            host.setMasksToBounds(true);
-            host.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
-            let picture = CALayer::new();
-            picture.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-            host.addSublayer(&picture);
-        }
-        thumb.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let root = Corner::new(mtm);
+        let thumb = Thumb::new(mtm, RADIUS);
         let title = label(mtm, &title_font(), &NSColor::labelColor());
         let meta = label(mtm, &meta_font(), &NSColor::secondaryLabelColor());
         let marks = NSStackView::new(mtm);
@@ -241,6 +194,17 @@ impl Tile {
         bar.bottomAnchor()
             .constraintEqualToAnchor_constant(&thumb.bottomAnchor(), -BAR_INSET)
             .setActive(true);
+        let tick = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &NSImage::new(),
+                Some(self),
+                Some(sel!(tick:)),
+                mtm,
+            )
+        };
+        tick.setBordered(false);
+        tick.setWantsLayer(true);
+        root.attach(&tick, &thumb, TICK_INSET);
         self.setView(&root);
         self.setTextField(Some(&title));
     }
@@ -275,21 +239,8 @@ impl Tile {
         {
             meta.setStringValue(&ns(&cell.meta));
         }
-        if let Some(thumb) = self.part(0)
-            && let Some(host) = thumb.layer()
-            && let Some(layers) = unsafe { host.sublayers() }
-            && let Some(picture) = layers.firstObject()
-        {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            unsafe {
-                picture.setContents(
-                    cell.image
-                        .as_deref()
-                        .map(|image| image as &objc2::runtime::AnyObject),
-                );
-            };
-            CATransaction::commit();
+        if let Some(thumb) = self.thumb() {
+            thumb.show(cell.image.as_deref());
         }
         if let Some(marks) = self
             .part(3)
@@ -307,6 +258,7 @@ impl Tile {
             );
         }
         self.show_progress(cell.progress);
+        self.show_tick(cell.ticked);
         self.paint(false);
     }
 
@@ -320,29 +272,37 @@ impl Tile {
         }
     }
 
-    fn paint(&self, animated: bool) {
-        if let Some(thumb) = self.part(0)
-            && let Some(host) = thumb.layer()
-        {
-            let accent = NSColor::controlAccentColor();
-            let color = if self.isSelected() {
-                accent.CGColor()
+    fn thumb(&self) -> Option<Retained<Thumb>> {
+        return self.part(0).and_then(|view| view.downcast().ok());
+    }
+
+    fn show_tick(&self, ticked: bool) {
+        let Ok(corner) = self.view().downcast::<Corner>() else {
+            return;
+        };
+        if let Some(button) = corner.button() {
+            let white = NSColor::whiteColor();
+            let glyph = if ticked {
+                let accent = NSColor::controlAccentColor();
+                controls::glyph("checkmark.square.fill", TICK, &[&white, &accent])
             } else {
-                accent.colorWithAlphaComponent(0.0).CGColor()
+                controls::glyph("square", TICK, &[&white])
             };
-            let before = unsafe { host.presentationLayer() }.and_then(|shown| shown.borderColor());
-            host.removeAnimationForKey(&ns(RING_KEY));
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            host.setBorderWidth(RING);
-            host.setBorderColor(Some(&color));
-            CATransaction::commit();
-            if animated
-                && motion::live(&thumb)
-                && let Some(before) = before
-            {
-                motion::from(&host, "borderColor", RING_KEY, before.as_ref());
-            }
+            let title = ns(&tr(playlist_title(ticked)));
+            button.setImage(glyph.as_deref());
+            button.setToolTip(Some(&title));
+            button.setAccessibilityLabel(Some(&title));
+            let shadow = NSShadow::new();
+            shadow.setShadowBlurRadius(2.0);
+            shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.6)));
+            button.setShadow((!ticked).then_some(&*shadow));
+        }
+        corner.pin(ticked);
+    }
+
+    fn paint(&self, animated: bool) {
+        if let Some(thumb) = self.thumb() {
+            thumb.ring(RING, self.isSelected(), animated);
         }
     }
 }

@@ -1,21 +1,21 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSDraggingImageComponent, NSEvent, NSFont, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSMenu, NSResponder, NSStackView, NSTableCellView, NSTableColumn, NSTableView,
-    NSTableViewColumnAutoresizingStyle, NSTableViewStyle, NSView,
+    NSAccessibility, NSButton, NSColor, NSDraggingImageComponent, NSEvent, NSFont, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSResponder, NSStackView, NSTableCellView, NSTableColumn,
+    NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewStyle, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSSortDescriptor};
-use objc2_quartz_core::{CALayer, kCAGravityResizeAspectFill};
 
 use crate::i18n::tr;
-use crate::ui::state::Column;
-use crate::ui::{layout, ns};
+use crate::ui::state::{Column, playlist_title};
+use crate::ui::thumb::Thumb;
+use crate::ui::{controls, layout, ns};
 
 use super::source::{context_menu, handle_key};
-use super::tile::{Thumb, label, mark_view, progress_bar, with_thumbnail};
+use super::tile::{label, mark_view, progress_bar};
 use super::{Cell, Folder};
 
 const ROW_HEIGHT: CGFloat = 36.0;
@@ -43,7 +43,10 @@ define_class!(
         #[unsafe(method_id(draggingImageComponents))]
         fn components(&self) -> Retained<NSArray<NSDraggingImageComponent>> {
             let base = unsafe { msg_send![super(self), draggingImageComponents] };
-            with_thumbnail(self, base, ROW_RADIUS)
+            match Thumb::within(self) {
+                Some(thumb) => thumb.drag_image(base, ROW_RADIUS),
+                None => base,
+            }
         }
     }
 );
@@ -116,7 +119,12 @@ fn folder_icon(
     return icon;
 }
 
-pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, column: Column) -> Retained<NSView> {
+pub(super) fn list_cell(
+    mtm: MainThreadMarker,
+    cell: &Cell,
+    column: Column,
+    target: &AnyObject,
+) -> Retained<NSView> {
     let view: Retained<NSTableCellView> = if column == Column::Name {
         let named: Retained<NameCell> = unsafe { msg_send![NameCell::alloc(mtm), init] };
         Retained::into_super(named)
@@ -170,24 +178,17 @@ pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, column: Column) -> R
         unsafe { view.setTextField(Some(&field)) };
         return Retained::into_super(view);
     }
-    let thumb: Retained<Thumb> = unsafe { msg_send![Thumb::alloc(mtm), init] };
-    thumb.setWantsLayer(true);
-    if let Some(host) = thumb.layer() {
-        host.setCornerRadius(ROW_RADIUS);
-        host.setMasksToBounds(true);
-        host.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
-        let picture = CALayer::new();
-        picture.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-        unsafe {
-            picture.setContents(
-                cell.image
-                    .as_deref()
-                    .map(|image| image as &objc2::runtime::AnyObject),
-            );
-        };
-        host.addSublayer(&picture);
-    }
-    thumb.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let tick = unsafe {
+        NSButton::checkboxWithTitle_target_action(&ns(""), Some(target), Some(sel!(tick:)), mtm)
+    };
+    let hint = ns(&tr(playlist_title(cell.ticked)));
+    tick.setState(controls::state(cell.ticked));
+    tick.setToolTip(Some(&hint));
+    tick.setAccessibilityLabel(Some(&hint));
+    tick.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.addSubview(&tick);
+    let thumb = Thumb::new(mtm, ROW_RADIUS);
+    thumb.show(cell.image.as_deref());
     view.addSubview(&thumb);
     let title = text(&cell.title, &NSColor::labelColor());
     title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
@@ -211,9 +212,15 @@ pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, column: Column) -> R
         layout::fixed_width(&bar, BAR_WIDTH);
         return bar;
     });
+    tick.leadingAnchor()
+        .constraintEqualToAnchor(&view.leadingAnchor())
+        .setActive(true);
+    tick.centerYAnchor()
+        .constraintEqualToAnchor(&view.centerYAnchor())
+        .setActive(true);
     thumb
         .leadingAnchor()
-        .constraintEqualToAnchor(&view.leadingAnchor())
+        .constraintEqualToAnchor_constant(&tick.trailingAnchor(), 8.0)
         .setActive(true);
     thumb
         .centerYAnchor()

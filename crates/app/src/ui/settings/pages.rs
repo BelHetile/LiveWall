@@ -10,12 +10,12 @@ use objc2_core_foundation::{CGFloat, CGSize};
 
 use proto::HotkeyAction;
 
-use super::form::{Builder, Form, row, titles};
+use super::form::{self, Form, row, titles};
 use super::{
-    APPEARANCE, CHECKBOX_INDENT, COVERED, DURATION, EVERY, FRAME_RATE, FRAME_RATES, FULLSCREEN,
-    HIDE_DESKTOP, HOT, IDLE_AFTER, IDLE_MINUTES, INTERVALS, LOCK_IDLE, LOCK_SCREEN, LOGIN, MODES,
-    NOTE_WIDTH, OPEN_LIBRARY, OPTIMIZE, PAUSE, Panel, RELEASE, RELEASES, ROTATE, SHUFFLE, SOUND,
-    STYLE, STYLES, TRANSITION, VOLUME, target,
+    APPEARANCE, CHECKBOX_INDENT, COVERED, DURATION, FRAME_RATE, FRAME_RATES, FULLSCREEN,
+    HIDE_DESKTOP, HOT, IDLE_AFTER, IDLE_MINUTES, LOCK_IDLE, LOCK_SCREEN, LOGIN, MODES, NOTE_WIDTH,
+    OPEN_LIBRARY, OPTIMIZE, PAUSE, Panel, RELEASE, RELEASES, SOUND, STYLE, STYLES, SettingsTarget,
+    TRANSITION, VOLUME, target,
 };
 use crate::app;
 use crate::hotkey;
@@ -23,6 +23,8 @@ use crate::i18n::tr;
 use crate::ui::controls::{self, control, view};
 use crate::ui::recorder::{Bind, Recorder};
 use crate::ui::{ns, windows};
+
+type Builder = form::Builder<SettingsTarget>;
 
 fn general(build: &mut Builder, location: &str) -> Retained<NSTabViewItem> {
     let mtm = build.mtm;
@@ -109,16 +111,6 @@ fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
     form.line(&tr("Duration"), &length);
     controls.push(control(&style));
     build.group(TRANSITION, controls);
-    form.section(
-        &tr("Rotation"),
-        &build.check(&tr("Change Wallpaper"), ROTATE),
-    );
-    form.note(&tr("Cycles through the current folder"), CHECKBOX_INDENT);
-    let every = build.choice(&titles(&INTERVALS), EVERY);
-    form.line(&tr("Every"), &every);
-    let shuffle = build.check(&tr("Shuffle"), SHUFFLE);
-    form.row(&shuffle);
-    build.group(ROTATE, vec![control(&every), control(&shuffle)]);
     return form.page(&tr("Playback"), "play.rectangle");
 }
 
@@ -199,15 +191,7 @@ fn location() -> String {
 }
 
 pub(super) fn build(mtm: MainThreadMarker) -> Panel {
-    let mut build = Builder {
-        mtm,
-        target: target(mtm),
-        checks: Vec::new(),
-        popups: Vec::new(),
-        knobs: Vec::new(),
-        groups: Vec::new(),
-        recorders: Vec::new(),
-    };
+    let mut build = Builder::new(mtm, target(mtm));
     let items = [
         general(&mut build, &location()),
         playback(&mut build),

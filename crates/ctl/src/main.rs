@@ -54,6 +54,8 @@ enum Command {
     #[command(subcommand)]
     Folder(FolderCommand),
     #[command(subcommand)]
+    Playlist(PlaylistCommand),
+    #[command(subcommand)]
     Icon(IconCommand),
     #[command(subcommand)]
     LockScreen(LockScreenCommand),
@@ -185,6 +187,74 @@ enum FolderCommand {
             help = "#RRGGBB, a tag color (red, orange, yellow, green, blue, purple, pink, gray) or none"
         )]
         color: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaylistCommand {
+    List,
+    Create {
+        name: String,
+        items: Vec<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+    },
+    Add {
+        id: String,
+        #[arg(required = true)]
+        items: Vec<String>,
+        #[arg(long)]
+        at: Option<usize>,
+    },
+    Remove {
+        id: String,
+        #[arg(required = true)]
+        entries: Vec<String>,
+    },
+    Move {
+        id: String,
+        #[arg(required = true)]
+        entries: Vec<String>,
+        #[arg(long)]
+        to: usize,
+    },
+    Set {
+        id: String,
+        #[arg(
+            help = "JSON object of playlist fields to patch, such as {\"change\":\"timer\",\"minutes\":15,\"shuffle\":true}"
+        )]
+        patch: String,
+    },
+    Slot {
+        id: String,
+        entry: String,
+        #[arg(
+            long,
+            value_name = "HH:MM",
+            help = "End of a wallpaper's slot in a time-of-day playlist; omit to share the time equally"
+        )]
+        ends: Option<String>,
+    },
+    Play {
+        id: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        transition: TransitionArgs,
+    },
+    Stop {
+        #[command(flatten)]
+        target: TargetArgs,
+    },
+    Hotkey {
+        id: String,
+        #[arg(help = "Combo such as ctrl+opt+cmd+right; omit to clear the binding")]
+        combo: Option<String>,
     },
 }
 
@@ -373,6 +443,29 @@ fn cleared(value: String) -> String {
     };
 }
 
+fn parse_clock(value: &str) -> Result<u16, String> {
+    let invalid =
+        || format!("--ends must be a 24-hour HH:MM time from 00:01 to 23:59, got {value}");
+    let (hours, minutes) = value.split_once(':').ok_or_else(invalid)?;
+    if hours.len() != 2
+        || minutes.len() != 2
+        || !hours.bytes().all(|byte| byte.is_ascii_digit())
+        || !minutes.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let hours: u16 = hours.parse().map_err(|_| invalid())?;
+    let minutes: u16 = minutes.parse().map_err(|_| invalid())?;
+    if hours > 23 || minutes > 59 {
+        return Err(invalid());
+    }
+    let total = hours * 60 + minutes;
+    if total == 0 {
+        return Err(invalid());
+    }
+    return Ok(total);
+}
+
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
         Command::Pause => Request::Pause,
@@ -416,6 +509,38 @@ fn build_request(command: Command) -> Result<Request, String> {
                 icon: icon.map(cleared),
                 color: color.map(cleared),
             },
+        },
+        Command::Playlist(command) => match command {
+            PlaylistCommand::List => Request::PlaylistList,
+            PlaylistCommand::Create { name, items } => Request::PlaylistCreate { name, items },
+            PlaylistCommand::Rename { id, name } => Request::PlaylistRename { id, name },
+            PlaylistCommand::Delete { id } => Request::PlaylistDelete { id },
+            PlaylistCommand::Add { id, items, at } => Request::PlaylistAdd { id, items, at },
+            PlaylistCommand::Remove { id, entries } => Request::PlaylistRemove { id, entries },
+            PlaylistCommand::Move { id, entries, to } => Request::PlaylistMove { id, entries, to },
+            PlaylistCommand::Set { id, patch } => {
+                let patch: Value =
+                    serde_json::from_str(&patch).map_err(|error| error.to_string())?;
+                Request::PlaylistSet { id, patch }
+            }
+            PlaylistCommand::Slot { id, entry, ends } => Request::PlaylistSlot {
+                id,
+                entry,
+                ends: ends.as_deref().map(parse_clock).transpose()?,
+            },
+            PlaylistCommand::Play {
+                id,
+                target,
+                transition,
+            } => Request::PlaylistPlay {
+                id,
+                target: target.build()?,
+                transition: transition.build()?,
+            },
+            PlaylistCommand::Stop { target } => Request::PlaylistStop {
+                target: target.build()?,
+            },
+            PlaylistCommand::Hotkey { id, combo } => Request::PlaylistHotkey { id, combo },
         },
         Command::Icon(command) => match command {
             IconCommand::Import { path } => Request::IconImport {
@@ -500,4 +625,28 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::Downloads => Request::Downloads,
     };
     return Ok(request);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_clock_accepts_minutes_after_midnight() {
+        assert_eq!(parse_clock("00:01"), Ok(1));
+        assert_eq!(parse_clock("09:30"), Ok(570));
+        assert_eq!(parse_clock("18:00"), Ok(1080));
+        assert_eq!(parse_clock("23:59"), Ok(1439));
+    }
+
+    #[test]
+    fn parse_clock_rejects_out_of_range_and_malformed() {
+        for value in [
+            "00:00", "24:00", "12:60", "9:30", "09:5", "0930", "", ":", "ab:cd", "+1:00",
+            "12:00:00",
+        ] {
+            let error = parse_clock(value).expect_err(value);
+            assert!(error.contains("00:01 to 23:59"), "{error}");
+        }
+    }
 }

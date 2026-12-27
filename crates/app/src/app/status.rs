@@ -1,11 +1,14 @@
-use proto::FillMode;
+use jiff::Timestamp;
+use proto::{ApplyTarget, FillMode};
 use serde::Serialize;
 
 use crate::i18n;
 use crate::model::ItemKind;
+use crate::playlist::{Change, Clock, Run};
 use crate::rules;
 
 use super::App;
+use super::playlists::local_now;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -236,8 +239,52 @@ impl App {
             paused_by: self.paused_by(),
             pause_reason: self.pause_reason().map(|reason| reason.english()),
             locked: !self.unlocked,
+            playlists: self.playlist_reports(),
         };
     }
+
+    fn playlist_reports(&self) -> Vec<PlaylistReport> {
+        let (zoned, _) = local_now();
+        let placement = &self.library.placement;
+        let runs = placement
+            .run
+            .iter()
+            .map(|run| (ApplyTarget::Default, run))
+            .chain(placement.runs.iter().map(|(space, run)| {
+                return (
+                    ApplyTarget::Space {
+                        space: space.clone(),
+                    },
+                    run,
+                );
+            }));
+        return runs
+            .filter_map(|(target, run): (ApplyTarget, &Run)| {
+                let playlist = self.library.playlist(run.playlist)?;
+                let next_change = match (playlist.change, run.clock) {
+                    (Change::Timer, Clock::Due { at }) => Some(at),
+                    (Change::TimeOfDay | Change::DayOfWeek, _) => playlist.next_change(&zoned),
+                    _ => None,
+                };
+                return Some(PlaylistReport {
+                    target,
+                    playlist: playlist.id.to_string(),
+                    name: playlist.name.clone(),
+                    entry: run.entry.to_string(),
+                    next_change,
+                });
+            })
+            .collect();
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct PlaylistReport {
+    target: ApplyTarget,
+    playlist: String,
+    name: String,
+    entry: String,
+    next_change: Option<Timestamp>,
 }
 
 #[derive(Serialize)]
@@ -254,6 +301,7 @@ pub(super) struct StatusReport {
     paused_by: Vec<String>,
     pause_reason: Option<String>,
     locked: bool,
+    playlists: Vec<PlaylistReport>,
 }
 
 #[derive(Serialize)]

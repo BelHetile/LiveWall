@@ -80,7 +80,7 @@ make install
   still frame you can pick in the inspector. Your own desktop picture comes back when LiveWall quits, even after a
   crash.
 - **Linked wallpaper and lock screen:** while the chain between the two toolbar previews is linked, the lock screen
-  follows the **All Desktops** wallpaper, including Next, Previous, Random and rotation. A wallpaper set on a single
+  follows the **All Desktops** wallpaper, including Next, Previous, Random and playlists. A wallpaper set on a single
   desktop never changes it. **Set as Lock Screen** gives the lock screen its own picture and splits the chain; click
   the chain to link them again.
 - **Locked folders:** mark a folder as locked and its wallpapers disappear from the library and the menu bar
@@ -89,7 +89,10 @@ make install
   and the lock screen while locked (the library and the menu bar still hide it). Folders lock again when the
   screen locks, the display sleeps, after an idle time or with ⌃⌥⌘X. Optionally the folder itself is hidden too.
   This keeps wallpapers away from casual glances; the files are not encrypted.
-- **Rotation:** change the wallpaper on a timer, in order or shuffled.
+- **Playlists:** tick wallpapers in the library or drag them into the strip under it, then press Play for all desktops
+  or one of them. The wallpaper changes on a timer, by the time of day, by the day of the week or only by hand, in
+  order or shuffled, and optionally when a video ends. Each playlist can have its own transition and shortcut, and the
+  menu bar can switch between them. Setting a wallpaper by hand stops the playlist on that desktop.
 - **Hotkeys, menu bar and Dock:** global hotkeys, a menu bar item, launch at login. The Dock icon shows only
   while the library or Settings window is open.
 - **Appearance:** light, dark or system.
@@ -142,6 +145,10 @@ set-item ID [--volume N --speed N --muted BOOL --still-time N]
 settings {get,set JSON}
 hotkeys {get,set ACTION [COMBO]}
 item-hotkey ID [COMBO] [--scope desktop|lock|both]
+playlist {list,create NAME [ITEM…],rename ID NAME,delete ID}
+playlist {add ID ITEM… [--at N],remove ID ENTRY…,move ID ENTRY… --to N}
+playlist {set ID JSON,slot ID ENTRY [--ends HH:MM],hotkey ID [COMBO]}
+playlist {play ID,stop} [--target default|space] [--target-id ID]
 login-item {get,set BOOL}
 menu  tools  tools-install TOOL [--consent]
 probe PATH
@@ -149,7 +156,7 @@ download URL [--consent] [--no-wait]  download-status ID  download-cancel ID  do
 optimize ID  optimize-status ID  optimize-cancel ID
 ```
 
-`apply`, `next`, `previous` and `random` take a transition:
+`apply`, `next`, `previous`, `random` and `playlist play` take a transition:
 
 ```
 -t, --transition KIND   none simple fade left right top bottom wipe wave grow center any outer random
@@ -164,6 +171,7 @@ optimize ID  optimize-status ID  optimize-cancel ID
 ```bash
 lwctl next -t wipe --angle 90 --duration 0.8
 lwctl settings set '{"transition":{"kind":"grow","pos":"bottom-left"}}'
+lwctl playlist set ID '{"change":"timer","minutes":15,"shuffle":true}'
 ```
 
 ## Data
@@ -172,7 +180,7 @@ Everything lives in `~/Library/Application Support/LiveWall/`:
 
 | Path | Contents |
 | --- | --- |
-| `library.json` | wallpapers, folders, what is shown where |
+| `library.json` | wallpapers, folders, playlists, what is shown where |
 | `settings.json` | settings and hotkeys |
 | `swap-state.json` | your original desktop pictures, while LiveWall replaces them |
 | `Wallpapers/`, `Thumbs/`, `Stills/` | media, thumbnails, still frames |

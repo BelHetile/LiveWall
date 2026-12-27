@@ -1,6 +1,6 @@
 mod support;
 
-use livewall::proto::Request;
+use livewall::proto::{ApplyTarget, Request};
 use serde_json::json;
 
 use support::{Desktop, Sandbox, fixture};
@@ -67,5 +67,43 @@ fn imported_videos_are_converted_to_playable_ones() {
             );
         }
     }
+    sandbox.quit();
+}
+
+#[test]
+#[ignore = "opens the app"]
+fn a_playlist_keeps_its_place_after_a_restart() {
+    let sandbox = Sandbox::new("playlist");
+    sandbox.launch_off_desktop();
+    let items = ["clip-hevc-1080p30.mp4", "anim.gif", "clip-h264-720p60.mp4"]
+        .map(|name| sandbox.add(&fixture(name)));
+    let created = sandbox.ok(Request::PlaylistCreate {
+        name: "Evenings".to_string(),
+        items: items.to_vec(),
+    });
+    let id = created["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no playlist id: {created}"))
+        .to_string();
+
+    sandbox.ok(Request::PlaylistPlay {
+        id: id.clone(),
+        target: ApplyTarget::Default,
+        transition: None,
+    });
+    assert_eq!(sandbox.current(), json!(items[0]));
+    sandbox.ok(Request::Next { transition: None });
+    assert_eq!(sandbox.current(), json!(items[1]));
+
+    sandbox.quit();
+    sandbox.launch_off_desktop();
+    let running = &sandbox.ok(Request::Status)["playlists"][0];
+    assert_eq!(running["playlist"], json!(id));
+    assert_eq!(sandbox.current(), json!(items[1]));
+
+    sandbox.ok(Request::Next { transition: None });
+    assert_eq!(sandbox.current(), json!(items[2]));
+    sandbox.ok(Request::Next { transition: None });
+    assert_eq!(sandbox.current(), json!(items[0]));
     sandbox.quit();
 }

@@ -3,13 +3,11 @@ use proto::{ApplyTarget, ErrorCode, HotkeyScope, Response};
 use crate::i18n;
 use crate::model::{Item, ItemId, LockAssignment};
 use crate::platform::spaces;
-use crate::platform::{cancel_timer, schedule_timer};
+use crate::playlist::Step;
 use crate::random;
-use crate::rules;
 
-use super::privacy;
 use super::route::{ok, parse_item};
-use super::{App, Event, NO_SUCH_ITEM};
+use super::{App, NO_SUCH_ITEM};
 
 impl App {
     pub fn desktops(&self) -> (Vec<String>, usize) {
@@ -53,6 +51,7 @@ impl App {
         if let Some(Err(response)) = item.map(|id| self.playable(id)) {
             return response;
         }
+        self.end_run(target);
         self.apply_target(item, target);
         self.commit(transition);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
@@ -68,14 +67,19 @@ impl App {
                 Parts::Both => self.link_lock(),
                 Parts::Desktop => self.pin_lock(),
             }
+            self.library.placement.run = None;
+            self.library.placement.runs.clear();
             self.apply_target(Some(item), &ApplyTarget::Default);
             for assignment in self.library.placement.spaces.values_mut() {
                 assignment.item = None;
             }
         }
         for space in spaces {
-            let space = space.clone();
-            self.apply_target(Some(item), &ApplyTarget::Space { space });
+            let target = ApplyTarget::Space {
+                space: space.clone(),
+            };
+            self.end_run(&target);
+            self.apply_target(Some(item), &target);
         }
         self.commit(None);
         return ok(&serde_json::json!({ "applied": item.to_string() }));
@@ -129,43 +133,6 @@ impl App {
         self.persist_settings();
     }
 
-    pub(super) fn rotation_settings(&self) -> (bool, u32, bool) {
-        return (
-            self.settings.auto_rotate,
-            self.settings.rotate_minutes,
-            self.settings.shuffle,
-        );
-    }
-
-    pub(super) fn restart_rotation(&mut self) {
-        cancel_timer(self.rotate_timer.take());
-        if self.settings.auto_rotate {
-            let interval = f64::from(self.settings.rotate_minutes) * 60.0;
-            self.rotate_timer = Some(schedule_timer(interval, true, || Event::RotateTick));
-        }
-    }
-
-    pub(super) fn rotate_tick(&mut self) {
-        let eligible = self.selectable_ids().len();
-        if !rules::should_rotate(
-            self.settings.auto_rotate,
-            self.paused,
-            &self.verdict,
-            eligible,
-        ) {
-            return;
-        }
-        if privacy::holds_private(&self.library, self.unlocked, &self.settings.privacy) {
-            return;
-        }
-        let selection = if self.settings.shuffle {
-            Selection::Random
-        } else {
-            Selection::Next
-        };
-        let _ = self.select(selection, None);
-    }
-
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
         let Some((item, time)) = lock else {
             self.link_lock();
@@ -203,11 +170,13 @@ impl App {
     pub(super) fn hotkey_target(&self, space: Option<&str>) -> ApplyTarget {
         return space
             .filter(|space| {
-                self.library
-                    .placement
-                    .spaces
-                    .get(*space)
-                    .is_some_and(|assignment| assignment.item.is_some())
+                self.library.placement.runs.contains_key(*space)
+                    || self
+                        .library
+                        .placement
+                        .spaces
+                        .get(*space)
+                        .is_some_and(|assignment| assignment.item.is_some())
             })
             .map_or(ApplyTarget::Default, |space| ApplyTarget::Space {
                 space: space.to_string(),
@@ -264,6 +233,14 @@ impl App {
         selection: Selection,
         transition: Option<&proto::Transition>,
     ) -> Response {
+        let step = match selection {
+            Selection::Next => Step::Next,
+            Selection::Previous => Step::Previous,
+            Selection::Random => Step::Random,
+        };
+        if let Some(response) = self.step_playlist(step, transition) {
+            return response;
+        }
         let ids = self.selectable_ids();
         if ids.is_empty() {
             return Response::err(ErrorCode::NotFound, i18n::key("library is empty"));

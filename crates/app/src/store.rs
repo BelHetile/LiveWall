@@ -86,7 +86,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let settings = Settings {
             volume: 0.25,
-            shuffle: true,
+            pause_when_focused: true,
             ..Settings::default()
         };
         save(&path, &settings).expect("save");

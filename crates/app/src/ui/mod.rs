@@ -1,5 +1,6 @@
 mod context;
 mod controls;
+mod corner;
 mod dialogs;
 mod filters;
 mod folders;
@@ -13,6 +14,8 @@ mod recorder;
 mod settings;
 mod sidebar;
 mod state;
+mod strip;
+mod thumb;
 mod toolbar;
 mod view;
 mod windows;
@@ -58,6 +61,7 @@ struct Ui {
     filter: Filter,
     sidebar: sidebar::Sidebar,
     grid: grid::Grid,
+    strip: strip::Strip,
     inspector: inspector::Inspector,
     selected: Option<ItemId>,
     window: Retained<NSWindow>,
@@ -111,6 +115,9 @@ impl Ui {
             && space >= self.library.desktops
         {
             self.filter.scope = Scope::Space(self.library.desktops.saturating_sub(1));
+        }
+        if self.library.playlist(self.filter.playlist).is_none() {
+            self.filter.playlist = strip::first(&self.library, self.filter.scope);
         }
         if sealed {
             motion::instantly(|| self.refresh(mtm));
@@ -167,6 +174,8 @@ impl Ui {
         self.toolbar.reload(&self.library, &self.filter);
         self.sidebar.reload(&self.library, self.filter.folder);
         self.grid.reload(&self.library, &self.filter, self.selected);
+        self.strip
+            .reload(&self.library, &self.filter, self.selected);
         self.inspector
             .show(&self.library, self.selected_index(), self.filter.scope);
     }
@@ -222,6 +231,11 @@ impl Ui {
         }
         self.selected = id;
         self.grid.select(id, reveal);
+        self.show_selected();
+    }
+
+    fn show_selected(&mut self) {
+        self.strip.select(self.selected);
         self.inspector
             .show(&self.library, self.selected_index(), self.filter.scope);
     }
@@ -315,6 +329,15 @@ fn initial_filter(library: &Library) -> Filter {
             Some("list") => Layout::List,
             _ => Layout::Large,
         },
+        playlist: env("LW_UI_PLAYLIST")
+            .and_then(|name| {
+                library
+                    .playlists
+                    .iter()
+                    .find(|playlist| playlist.model.name == name)
+            })
+            .map(|playlist| playlist.model.id)
+            .or_else(|| strip::first(library, scope)),
     };
 }
 
@@ -372,7 +395,10 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let grid = grid::Grid::new(mtm);
     grid.set_layout(filter.layout, None);
     grid.reload(&library, &filter, selected);
-    let panes = windows::panes(&sidebar.controller, &grid.controller, &inspector.controller);
+    let strip = strip::Strip::new(mtm);
+    strip.reload(&library, &filter, selected);
+    let content = windows::content(&grid.controller, &strip.view);
+    let panes = windows::panes(&sidebar.controller, &content, &inspector.controller);
     let (window, restored) = windows::main_window(mtm, &panes.split);
     let menus = menus::Menus::new(mtm);
     let toolbar = toolbar::Toolbar::new(mtm);
@@ -392,6 +418,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
             filter,
             sidebar,
             grid,
+            strip,
             inspector,
             selected,
             window,
@@ -475,6 +502,9 @@ fn set_scope(scope: Scope) {
     update(|ui, mtm| {
         if ui.filter.scope != scope {
             ui.filter.scope = scope;
+            if let Some(run) = ui.library.runs(scope).first() {
+                ui.filter.playlist = Some(run.playlist);
+            }
             ui.refresh(mtm);
         }
     });

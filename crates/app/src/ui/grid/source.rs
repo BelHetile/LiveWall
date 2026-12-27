@@ -25,7 +25,7 @@ use crate::ui::controls::{
     KEY_PERIOD, KEY_RETURN, KEY_SPACE,
 };
 use crate::ui::state::{Column, KINDS, Scope, Sort};
-use crate::ui::{Ui, context, filters, frame, ns, toggle_play, update};
+use crate::ui::{Ui, context, filters, frame, ns, strip, toggle_play, update};
 
 use super::list::list_cell;
 use super::tile::{Tile, meta_font, tile_size, title_font};
@@ -74,6 +74,11 @@ define_class!(
             if self.ivars().table.clickedRow() >= 0 {
                 place(None);
             }
+        }
+
+        #[unsafe(method(tick:))]
+        fn tick(&self, sender: &NSButton) {
+            tick(self.ivars().table.rowForView(sender));
         }
 
         #[unsafe(method(filterFolders:))]
@@ -130,7 +135,7 @@ define_class!(
         fn row_view(&self, _table: &NSTableView, column: Option<&NSTableColumn>, row: isize) -> Option<Retained<NSView>> {
             let cell = usize::try_from(row).ok().and_then(|row| self.ivars().cells.borrow().get(row).cloned());
             let column = column.and_then(|column| Column::from_id(&column.identifier().to_string()));
-            cell.zip(column).map(|(cell, column)| list_cell(self.mtm(), &cell, column))
+            cell.zip(column).map(|(cell, column)| list_cell(self.mtm(), &cell, column, self))
         }
 
         #[unsafe(method(tableViewColumnDidResize:))]
@@ -257,6 +262,14 @@ fn accepts(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
     return NSDragOperation::None;
 }
 
+pub(super) fn tick(index: isize) {
+    update(|ui, _| {
+        if let Some(id) = ui.grid.source.id(index) {
+            strip::toggle(ui, id);
+        }
+    });
+}
+
 pub(super) fn handle_key(mtm: MainThreadMarker, event: &NSEvent) -> bool {
     let blocked = NSEventModifierFlags::Command
         | NSEventModifierFlags::Control
@@ -320,8 +333,7 @@ pub(super) fn context_menu(
             && ui.selected != Some(id)
         {
             ui.selected = Some(id);
-            ui.inspector
-                .show(&ui.library, ui.selected_index(), ui.filter.scope);
+            ui.show_selected();
         }
     });
     return context::menu(mtm);
@@ -351,7 +363,10 @@ impl Collection {
         view.setCollectionViewLayout(Some(&layout));
         view.setSelectable(true);
         view.setAllowsEmptySelection(true);
-        view.setDraggingSourceOperationMask_forLocal(NSDragOperation::Move, true);
+        view.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Move | NSDragOperation::Copy,
+            true,
+        );
         view.setDraggingSourceOperationMask_forLocal(NSDragOperation::None, false);
         unsafe { view.registerClass_forItemWithIdentifier(Some(Tile::class()), &ns(TILE)) };
         return collection;
@@ -435,8 +450,7 @@ impl GridSource {
         update(move |ui, _| {
             if ui.selected != id {
                 ui.selected = id;
-                ui.inspector
-                    .show(&ui.library, ui.selected_index(), ui.filter.scope);
+                ui.show_selected();
             }
         });
     }

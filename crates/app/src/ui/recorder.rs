@@ -18,6 +18,7 @@ use crate::app;
 use crate::hotkey;
 use crate::i18n::tr;
 use crate::model::ItemId;
+use crate::playlist::PlaylistId;
 use crate::ui::controls::{self, SLIDER_WIDTH};
 use crate::ui::{changed, dialogs, ns, settings};
 
@@ -25,6 +26,7 @@ use crate::ui::{changed, dialogs, ns, settings};
 pub(crate) enum Bind {
     Action(HotkeyAction),
     Item(ItemId),
+    Playlist(PlaylistId),
 }
 
 pub(crate) struct RecorderIvars {
@@ -193,11 +195,14 @@ fn rebind(bind: Bind, scope: HotkeyScope, combo: Option<String>) -> Result<(), S
     let response = match bind {
         Bind::Action(action) => app::with(|app| app.set_hotkey(action, combo)),
         Bind::Item(item) => app::with(|app| app.set_item_hotkey(item, combo.as_deref(), scope)),
+        Bind::Playlist(playlist) => {
+            app::with(|app| app.set_playlist_hotkey(playlist, combo.as_deref()))
+        }
     }
     .ok_or_else(|| tr("LiveWall is busy"))?;
     return match response.body {
         ResponseBody::Ok { data } => {
-            if let Bind::Item(_) = bind {
+            if !matches!(bind, Bind::Action(_)) {
                 if let Some(moved) = data.get("moved").and_then(Value::as_str) {
                     let moved = moved.to_owned();
                     DispatchQueue::main().exec_async(move || dialogs::notice(&moved));

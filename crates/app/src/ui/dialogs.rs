@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::app;
 use crate::i18n::{self, Arg, tr, trf, trp};
-use crate::ui::{UI, context, controls, later, layout, ns, submit};
+use crate::playlist::PlaylistId;
+use crate::ui::{UI, context, controls, later, layout, ns, strip, submit};
 
 const NAME_WIDTH: f64 = 260.0;
 const LINK_WIDTH: f64 = 340.0;
@@ -59,10 +60,6 @@ fn input(mtm: MainThreadMarker, placeholder: &str, width: f64) -> Retained<NSTex
     return field;
 }
 
-fn name_field(mtm: MainThreadMarker) -> Retained<NSTextField> {
-    return input(mtm, &tr("Folder name"), NAME_WIDTH);
-}
-
 struct FlagsIvars {
     hidden: Retained<NSButton>,
 }
@@ -101,7 +98,7 @@ pub fn new_folder(mtm: MainThreadMarker) {
     alert.setInformativeText(&ns(&tr(
         "Locked folders keep their wallpapers hidden until you unlock them with Touch ID.",
     )));
-    let field = name_field(mtm);
+    let field = input(mtm, &tr("Folder name"), NAME_WIDTH);
     let hidden = unsafe {
         NSButton::checkboxWithTitle_target_action(&ns(&tr("Hide while locked")), None, None, mtm)
     };
@@ -189,6 +186,63 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
         if response == NSAlertFirstButtonReturn {
             let request = Request::FolderDelete { id: id.to_string() };
             submit(move |app| Some(app.dispatch(&request)));
+        }
+    });
+}
+
+pub fn new_playlist(mtm: MainThreadMarker) {
+    name_playlist(mtm, &tr("New Playlist"), &tr("Create"), "", |name| {
+        strip::create(name, Vec::new());
+    });
+}
+
+pub fn rename_playlist(mtm: MainThreadMarker, id: PlaylistId, name: &str) {
+    name_playlist(
+        mtm,
+        &tr("Rename Playlist"),
+        &tr("Rename"),
+        name,
+        move |name| {
+            submit(move |app| Some(app.rename_playlist(id, name)));
+        },
+    );
+}
+
+fn name_playlist(
+    mtm: MainThreadMarker,
+    title: &str,
+    button: &str,
+    name: &str,
+    done: impl Fn(String) + 'static,
+) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns(title));
+    let field = input(mtm, &tr("Playlist name"), NAME_WIDTH);
+    field.setStringValue(&ns(name));
+    field.setFrameSize(field.fittingSize());
+    alert.setAccessoryView(Some(&field));
+    alert.addButtonWithTitle(&ns(button));
+    alert.addButtonWithTitle(&ns(&tr("Cancel")));
+    alert.window().setInitialFirstResponder(Some(&field));
+    sheet(&alert, move |response| {
+        let name = field.stringValue().to_string().trim().to_string();
+        if response == NSAlertFirstButtonReturn && !name.is_empty() {
+            done(name);
+        }
+    });
+}
+
+pub fn delete_playlist(mtm: MainThreadMarker, id: PlaylistId, name: String) {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&ns(&trf("Delete the playlist “%@”?", &[Arg::Text(name)])));
+    alert.setInformativeText(&ns(&tr("Its wallpapers stay in the library.")));
+    let delete = alert.addButtonWithTitle(&ns(&tr("Delete")));
+    delete.setHasDestructiveAction(true);
+    alert.addButtonWithTitle(&ns(&tr("Cancel")));
+    sheet(&alert, move |response| {
+        if response == NSAlertFirstButtonReturn {
+            submit(move |app| Some(app.delete_playlist(id)));
         }
     });
 }

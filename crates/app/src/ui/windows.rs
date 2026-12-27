@@ -6,7 +6,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSBackingStoreType, NSImage, NSScreen, NSSplitViewController, NSSplitViewItem,
+    NSBackingStoreType, NSImage, NSScreen, NSSplitViewController, NSSplitViewItem, NSView,
     NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
     NSWindowToolbarStyle,
 };
@@ -14,7 +14,7 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSBundle, NSData, NSNotification, NSObject, NSObjectProtocol};
 
 use crate::model::AppearanceMode;
-use crate::ui::{Ui, env, later, ns, settings};
+use crate::ui::{Ui, env, later, layout, ns, settings};
 
 const ICON: &[u8] = include_bytes!("../../../../resources/AppIcon.iconset/icon_512x512@2x.png");
 const WINDOW_SIZE: CGSize = CGSize::new(1500.0, 860.0);
@@ -102,6 +102,31 @@ pub fn set_appearance(mtm: MainThreadMarker, mode: AppearanceMode) {
         AppearanceMode::System => None,
     };
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
+}
+
+pub fn content(grid: &NSViewController, strip: &NSView) -> Retained<NSViewController> {
+    let mtm = grid.mtm();
+    let root = NSView::new(mtm);
+    let controller = NSViewController::new(mtm);
+    controller.setView(&root);
+    controller.addChildViewController(grid);
+    let grid = grid.view();
+    for view in [&*grid, strip] {
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        root.addSubview(view);
+        layout::pin_horizontal(view, &root, 0.0);
+    }
+    grid.topAnchor()
+        .constraintEqualToAnchor(&root.topAnchor())
+        .setActive(true);
+    grid.bottomAnchor()
+        .constraintEqualToAnchor(&strip.topAnchor())
+        .setActive(true);
+    strip
+        .bottomAnchor()
+        .constraintEqualToAnchor(&root.bottomAnchor())
+        .setActive(true);
+    return controller;
 }
 
 pub fn panes(

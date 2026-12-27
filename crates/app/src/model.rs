@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use proto::{FillMode, Geometry, Hotkeys, Transition};
+use proto::{ApplyTarget, FillMode, Geometry, Hotkeys, Transition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::playlist::{Playlist, PlaylistId, Run};
 use crate::style::{Rgba, Tag};
 
 pub const LIBRARY_VERSION: u32 = 1;
@@ -229,6 +230,10 @@ pub struct Placement {
     pub shortcut_lock_back: Option<LockAssignment>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shortcut_unlinked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runs: BTreeMap<String, Run>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,7 +242,28 @@ pub struct Library {
     pub v: u32,
     pub items: Vec<Item>,
     pub folders: Vec<Folder>,
+    pub playlists: Vec<Playlist>,
     pub placement: Placement,
+}
+
+impl Placement {
+    pub fn run_target(&self, space: Option<&str>) -> Option<ApplyTarget> {
+        if let Some(space) = space {
+            if self.runs.contains_key(space) {
+                return Some(ApplyTarget::Space {
+                    space: space.to_string(),
+                });
+            }
+            if self
+                .spaces
+                .get(space)
+                .is_some_and(|assignment| assignment.item.is_some())
+            {
+                return None;
+            }
+        }
+        return self.run.as_ref().map(|_| ApplyTarget::Default);
+    }
 }
 
 impl Default for Library {
@@ -246,6 +272,7 @@ impl Default for Library {
             v: LIBRARY_VERSION,
             items: Vec::new(),
             folders: Vec::new(),
+            playlists: Vec::new(),
             placement: Placement::default(),
         };
     }
@@ -279,6 +306,14 @@ impl Library {
 
     pub fn folder_mut(&mut self, id: FolderId) -> Option<&mut Folder> {
         return self.folders.iter_mut().find(|folder| folder.id == id);
+    }
+
+    pub fn playlist(&self, id: PlaylistId) -> Option<&Playlist> {
+        return self.playlists.iter().find(|playlist| playlist.id == id);
+    }
+
+    pub fn playlist_mut(&mut self, id: PlaylistId) -> Option<&mut Playlist> {
+        return self.playlists.iter_mut().find(|playlist| playlist.id == id);
     }
 
     pub fn lock_assignment(&self, item: ItemId, time: Option<f32>) -> Option<LockAssignment> {
@@ -412,9 +447,6 @@ pub struct Settings {
     pub muted: bool,
     pub volume: f32,
     pub speed: f32,
-    pub auto_rotate: bool,
-    pub rotate_minutes: u32,
-    pub shuffle: bool,
     pub pause_when_focused: bool,
     pub pause_when_maximized: bool,
     pub pause_when_fullscreen: bool,
@@ -438,9 +470,6 @@ impl Default for Settings {
             muted: true,
             volume: 1.0,
             speed: 1.0,
-            auto_rotate: false,
-            rotate_minutes: 30,
-            shuffle: false,
             pause_when_focused: false,
             pause_when_maximized: true,
             pause_when_fullscreen: true,
@@ -465,7 +494,6 @@ impl Settings {
         self.volume = self.volume.clamp(0.0, 1.0);
         self.speed = self.speed.clamp(0.25, 4.0);
         self.optimize_fps_limit = self.optimize_fps_limit.clamp(15, 120);
-        self.rotate_minutes = self.rotate_minutes.clamp(1, 1440);
         self.privacy.idle_minutes = self.privacy.idle_minutes.clamp(1, 1440);
         self.transition.normalize();
     }
@@ -480,7 +508,7 @@ pub fn apply_patch(settings: &mut Settings, patch: &Value) -> Result<(), String>
     return Ok(());
 }
 
-fn merge_patch(target: &mut Value, patch: &Value) {
+pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
     let Some(patch_map) = patch.as_object() else {
         *target = patch.clone();
         return;
@@ -510,9 +538,6 @@ mod tests {
         assert!(settings.muted);
         assert!((settings.volume - 1.0).abs() < f32::EPSILON);
         assert!((settings.speed - 1.0).abs() < f32::EPSILON);
-        assert!(!settings.auto_rotate);
-        assert_eq!(settings.rotate_minutes, 30);
-        assert!(!settings.shuffle);
         assert!(settings.pause_when_maximized);
         assert!(settings.pause_when_fullscreen);
         assert!(settings.pause_when_hot);
@@ -526,10 +551,12 @@ mod tests {
 
     #[test]
     fn settings_partial_object_keeps_other_defaults() {
-        let settings: Settings =
-            serde_json::from_str(r#"{"volume":0.5,"shuffle":true}"#).expect("partial");
+        let settings: Settings = serde_json::from_str(
+            r#"{"volume":0.5,"pause_when_focused":true,"auto_rotate":true,"rotate_minutes":5,"shuffle":true}"#,
+        )
+        .expect("partial");
         assert!((settings.volume - 0.5).abs() < f32::EPSILON);
-        assert!(settings.shuffle);
+        assert!(settings.pause_when_focused);
         assert!(settings.muted);
         assert_eq!(settings.stop_after_seconds, 30);
     }
@@ -548,22 +575,6 @@ mod tests {
         };
         settings.normalize();
         assert_eq!(settings.optimize_fps_limit, 15);
-    }
-
-    #[test]
-    fn normalize_clamps_rotate_minutes() {
-        let mut settings = Settings {
-            rotate_minutes: 0,
-            ..Settings::default()
-        };
-        settings.normalize();
-        assert_eq!(settings.rotate_minutes, 1);
-        let mut settings = Settings {
-            rotate_minutes: 100_000,
-            ..Settings::default()
-        };
-        settings.normalize();
-        assert_eq!(settings.rotate_minutes, 1440);
     }
 
     #[test]
@@ -688,6 +699,50 @@ mod tests {
     }
 
     #[test]
+    fn run_target_finds_the_run_shown_on_a_desktop() {
+        let run = |id: Uuid| Run {
+            playlist: id,
+            entry: id,
+            round: Vec::new(),
+            clock: crate::playlist::Clock::Idle,
+        };
+        let mut placement = Placement::default();
+        assert_eq!(placement.run_target(None), None);
+        assert_eq!(placement.run_target(Some("a")), None);
+        placement.run = Some(run(Uuid::new_v4()));
+        assert_eq!(placement.run_target(None), Some(ApplyTarget::Default));
+        assert_eq!(placement.run_target(Some("a")), Some(ApplyTarget::Default));
+        placement.spaces.insert(
+            "a".into(),
+            Assignment {
+                item: Some(Uuid::new_v4()),
+                ..Assignment::default()
+            },
+        );
+        assert_eq!(placement.run_target(Some("a")), None);
+        placement.runs.insert("a".into(), run(Uuid::new_v4()));
+        assert_eq!(
+            placement.run_target(Some("a")),
+            Some(ApplyTarget::Space { space: "a".into() })
+        );
+        placement.run = None;
+        assert_eq!(placement.run_target(Some("b")), None);
+    }
+
+    #[test]
+    fn library_without_playlists_loads() {
+        let library: Library = serde_json::from_str(
+            r#"{"v":1,"items":[],"folders":[],"placement":{"default":{"item":null},"spaces":{"S":{"item":null}}}}"#,
+        )
+        .expect("old library");
+        assert!(library.playlists.is_empty());
+        assert!(library.placement.run.is_none());
+        assert!(library.placement.runs.is_empty());
+        let written = serde_json::to_string(&library.placement).expect("serialize");
+        assert!(!written.contains("run"));
+    }
+
+    #[test]
     fn folder_delete_moves_items_to_root() {
         let mut library = Library::default();
         let folder = library.create_folder("Trips".into());
@@ -784,16 +839,16 @@ mod tests {
     fn merge_patch_null_resets_fields_to_default() {
         let mut settings = Settings {
             volume: 0.25,
-            rotate_minutes: 5,
+            stop_after_seconds: 5,
             ..Settings::default()
         };
         apply_patch(
             &mut settings,
-            &serde_json::json!({ "volume": null, "rotate_minutes": null }),
+            &serde_json::json!({ "volume": null, "stop_after_seconds": null }),
         )
         .expect("patch");
         assert!((settings.volume - 1.0).abs() < f32::EPSILON);
-        assert_eq!(settings.rotate_minutes, 30);
+        assert_eq!(settings.stop_after_seconds, 30);
     }
 
     #[test]

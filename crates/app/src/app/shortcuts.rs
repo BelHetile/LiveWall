@@ -1,13 +1,15 @@
-use proto::{ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, KeyCombo, Response};
+use proto::{ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, KeyCombo, Response, ResponseBody};
 use serde::Serialize;
 
 use crate::hotkey;
 use crate::i18n;
 use crate::menu::MenuAction;
 use crate::model::{Item, ItemHotkey, ItemId, LockAssignment};
-use crate::platform::hotkeys::{Hotkeys, RegisterError};
+use crate::platform::hotkeys::{Hotkeys, Owner, RegisterError};
+use crate::playlist::PlaylistId;
 
 use super::placement::Selection;
+use super::playlists::NO_SUCH_PLAYLIST;
 use super::route::ok;
 use super::{App, NO_SUCH_ITEM};
 
@@ -78,6 +80,7 @@ impl App {
     pub(super) fn set_paused(&mut self, paused: bool) -> Response {
         self.paused = paused;
         self.reapply();
+        self.sync_playlists();
         return ok(&self.state());
     }
 
@@ -120,49 +123,68 @@ impl App {
             }
         }
         if recording {
-            for item in self.hotkeys.registered_items() {
-                self.hotkeys.unregister_item(item);
+            for owner in self.hotkeys.registered_owners() {
+                self.hotkeys.unregister_owner(owner);
             }
         } else {
-            self.register_item_hotkeys();
+            self.register_bound_hotkeys();
         }
     }
 
-    pub(super) fn register_item_hotkeys(&mut self) {
-        self.item_hotkey_failures.clear();
-        let bound: Vec<(ItemId, KeyCombo)> = self
+    fn owner_combo(&self, owner: Owner) -> Option<KeyCombo> {
+        return match owner {
+            Owner::Item(item) => self
+                .library
+                .item(item)
+                .and_then(|entry| entry.hotkey.as_ref())
+                .map(|bound| bound.combo.clone()),
+            Owner::Playlist(id) => self
+                .library
+                .playlist(id)
+                .and_then(|playlist| playlist.hotkey.clone()),
+        };
+    }
+
+    pub(super) fn register_bound_hotkeys(&mut self) {
+        self.hotkey_owner_failures.clear();
+        let owners: Vec<Owner> = self
             .library
             .items
             .iter()
-            .filter_map(|item| {
-                item.hotkey
-                    .as_ref()
-                    .map(|hotkey| (item.id, hotkey.combo.clone()))
-            })
+            .map(|item| Owner::Item(item.id))
+            .chain(
+                self.library
+                    .playlists
+                    .iter()
+                    .map(|playlist| Owner::Playlist(playlist.id)),
+            )
             .collect();
-        for (item, combo) in bound {
-            if let Err(error) = self.hotkeys.register_item(item, &combo) {
-                self.item_hotkey_failures
-                    .insert(item, register_message(error));
-            }
+        for owner in owners {
+            self.register_owner_hotkey(owner);
         }
     }
 
-    fn register_item_hotkeys_for(&mut self, item: ItemId) {
-        let bound = self
-            .library
-            .item(item)
-            .and_then(|entry| entry.hotkey.clone());
-        if let Some(bound) = bound
-            && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
+    fn register_owner_hotkey(&mut self, owner: Owner) {
+        if let Some(combo) = self.owner_combo(owner)
+            && let Err(error) = self.hotkeys.register_owner(owner, &combo)
         {
-            self.item_hotkey_failures
-                .insert(item, register_message(error));
+            self.hotkey_owner_failures
+                .insert(owner, register_message(error));
         }
     }
 
     pub fn item_hotkey_failure(&self, item: ItemId) -> Option<&str> {
-        return self.item_hotkey_failures.get(&item).map(String::as_str);
+        return self
+            .hotkey_owner_failures
+            .get(&Owner::Item(item))
+            .map(String::as_str);
+    }
+
+    pub fn playlist_hotkey_failure(&self, id: PlaylistId) -> Option<&str> {
+        return self
+            .hotkey_owner_failures
+            .get(&Owner::Playlist(id))
+            .map(String::as_str);
     }
 
     fn shown_title(&self, item: &Item) -> String {
@@ -172,26 +194,110 @@ impl App {
         return item.title.clone();
     }
 
-    fn store_item_hotkey(&mut self, item: ItemId, bound: Option<ItemHotkey>) {
-        if let Some(entry) = self.library.item_mut(item) {
-            entry.hotkey = bound;
+    fn combo_owner(&self, combo: &KeyCombo, except: Option<Owner>) -> Option<(Owner, String)> {
+        let item = self
+            .library
+            .items
+            .iter()
+            .find(|entry| {
+                Some(Owner::Item(entry.id)) != except
+                    && entry
+                        .hotkey
+                        .as_ref()
+                        .is_some_and(|bound| hotkey::same(&bound.combo, combo))
+            })
+            .map(|entry| (Owner::Item(entry.id), self.shown_title(entry)));
+        return item.or_else(|| {
+            return self
+                .library
+                .playlists
+                .iter()
+                .find(|playlist| {
+                    Some(Owner::Playlist(playlist.id)) != except
+                        && playlist
+                            .hotkey
+                            .as_ref()
+                            .is_some_and(|bound| hotkey::same(bound, combo))
+                })
+                .map(|playlist| (Owner::Playlist(playlist.id), playlist.name.clone()));
+        });
+    }
+
+    fn store_owner_hotkey(&mut self, owner: Owner, combo: Option<KeyCombo>, scope: HotkeyScope) {
+        match owner {
+            Owner::Item(item) => {
+                if let Some(entry) = self.library.item_mut(item) {
+                    entry.hotkey = combo.map(|combo| ItemHotkey { combo, scope });
+                }
+            }
+            Owner::Playlist(id) => {
+                if let Some(playlist) = self.library.playlist_mut(id) {
+                    playlist.hotkey = combo;
+                }
+            }
         }
         self.persist_library();
     }
 
-    fn item_hotkey_report(
-        item: ItemId,
-        combo: &KeyCombo,
+    fn clear_owner_hotkey(&mut self, owner: Owner) {
+        self.hotkeys.unregister_owner(owner);
+        self.hotkey_owner_failures.remove(&owner);
+        self.store_owner_hotkey(owner, None, HotkeyScope::Desktop);
+    }
+
+    fn bind_owner(
+        &mut self,
+        owner: Owner,
+        combo: Option<&str>,
         scope: HotkeyScope,
-        moved: Option<&str>,
-    ) -> Response {
-        return ok(&serde_json::json!({
-            "item": item.to_string(),
-            "combo": hotkey::format(combo),
-            "display": hotkey::display(combo),
-            "scope": scope,
-            "moved": moved,
-        }));
+    ) -> Result<Option<(KeyCombo, Option<String>)>, Response> {
+        let Some(text) = combo else {
+            self.clear_owner_hotkey(owner);
+            return Ok(None);
+        };
+        let combo = hotkey::parse(text)
+            .map_err(|error| Response::err(ErrorCode::Invalid, error.to_string()))?;
+        if let Err(error) = hotkey::validate_item(&combo, &self.settings.hotkeys) {
+            return Err(Response::err(
+                ErrorCode::Invalid,
+                validation_message(&error, &combo),
+            ));
+        }
+        let unchanged = self
+            .owner_combo(owner)
+            .is_some_and(|bound| hotkey::same(&bound, &combo));
+        if unchanged && !self.hotkey_owner_failures.contains_key(&owner) {
+            self.store_owner_hotkey(owner, Some(combo.clone()), scope);
+            return Ok(Some((combo, None)));
+        }
+        let previous = self.combo_owner(&combo, Some(owner));
+        if let Some((other, _)) = &previous {
+            self.hotkeys.unregister_owner(*other);
+        }
+        if let Err(error) = self.hotkeys.register_owner(owner, &combo) {
+            if let Some((other, _)) = &previous {
+                self.register_owner_hotkey(*other);
+            }
+            return Err(Response::err(
+                ErrorCode::Invalid,
+                register_failure(error, &combo),
+            ));
+        }
+        if let Some((other, _)) = &previous {
+            self.clear_owner_hotkey(*other);
+        }
+        self.hotkey_owner_failures.remove(&owner);
+        self.store_owner_hotkey(owner, Some(combo.clone()), scope);
+        let moved = previous.map(|(_, title)| {
+            return i18n::trf(
+                "%@ was moved from “%@”.",
+                &[
+                    i18n::Arg::Text(hotkey::display(&combo)),
+                    i18n::Arg::Text(title),
+                ],
+            );
+        });
+        return Ok(Some((combo, moved)));
     }
 
     pub fn set_item_hotkey(
@@ -203,77 +309,42 @@ impl App {
         if self.library.item(item).is_none() {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         }
-        let Some(text) = combo else {
-            self.hotkeys.unregister_item(item);
-            self.item_hotkey_failures.remove(&item);
-            self.store_item_hotkey(item, None);
-            return ok(&serde_json::json!({ "item": item.to_string(), "combo": null }));
+        return match self.bind_owner(Owner::Item(item), combo, scope) {
+            Err(response) => response,
+            Ok(None) => ok(&serde_json::json!({ "item": item.to_string(), "combo": null })),
+            Ok(Some((combo, moved))) => ok(&serde_json::json!({
+                "item": item.to_string(),
+                "combo": hotkey::format(&combo),
+                "display": hotkey::display(&combo),
+                "scope": scope,
+                "moved": moved,
+            })),
         };
-        let combo = match hotkey::parse(text) {
-            Ok(combo) => combo,
-            Err(error) => return Response::err(ErrorCode::Invalid, error.to_string()),
+    }
+
+    pub fn set_playlist_hotkey(&mut self, id: PlaylistId, combo: Option<&str>) -> Response {
+        if self.library.playlist(id).is_none() {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST);
+        }
+        return match self.bind_owner(Owner::Playlist(id), combo, HotkeyScope::Desktop) {
+            Err(response) => response,
+            Ok(None) => ok(&serde_json::json!({ "playlist": id.to_string(), "combo": null })),
+            Ok(Some((combo, moved))) => ok(&serde_json::json!({
+                "playlist": id.to_string(),
+                "combo": hotkey::format(&combo),
+                "display": hotkey::display(&combo),
+                "moved": moved,
+            })),
         };
-        if let Err(error) = hotkey::validate_item(&combo, &self.settings.hotkeys) {
-            return Response::err(ErrorCode::Invalid, validation_message(&error, &combo));
+    }
+
+    pub(super) fn play_hotkey(&mut self, id: PlaylistId) {
+        let space = self.current_space();
+        let target = self.hotkey_target(space.as_deref());
+        let response = self.play_playlist(id, &target, None);
+        if matches!(response.body, ResponseBody::Err(_)) {
+            objc2_app_kit::NSBeep();
         }
-        let unchanged = self
-            .library
-            .item(item)
-            .and_then(|entry| entry.hotkey.as_ref())
-            .is_some_and(|bound| hotkey::same(&bound.combo, &combo));
-        if unchanged && !self.item_hotkey_failures.contains_key(&item) {
-            self.store_item_hotkey(
-                item,
-                Some(ItemHotkey {
-                    combo: combo.clone(),
-                    scope,
-                }),
-            );
-            return Self::item_hotkey_report(item, &combo, scope, None);
-        }
-        let previous = self
-            .library
-            .items
-            .iter()
-            .find(|entry| {
-                entry.id != item
-                    && entry
-                        .hotkey
-                        .as_ref()
-                        .is_some_and(|bound| hotkey::same(&bound.combo, &combo))
-            })
-            .map(|entry| (entry.id, self.shown_title(entry)));
-        if let Some((other, _)) = &previous {
-            self.hotkeys.unregister_item(*other);
-        }
-        if let Err(error) = self.hotkeys.register_item(item, &combo) {
-            if let Some((other, _)) = &previous {
-                self.register_item_hotkeys_for(*other);
-            }
-            return Response::err(ErrorCode::Invalid, register_failure(error, &combo));
-        }
-        if let Some((other, _)) = &previous {
-            self.item_hotkey_failures.remove(other);
-            self.store_item_hotkey(*other, None);
-        }
-        self.item_hotkey_failures.remove(&item);
-        self.store_item_hotkey(
-            item,
-            Some(ItemHotkey {
-                combo: combo.clone(),
-                scope,
-            }),
-        );
-        let moved = previous.map(|(_, title)| {
-            return i18n::trf(
-                "%@ was moved from “%@”.",
-                &[
-                    i18n::Arg::Text(hotkey::display(&combo)),
-                    i18n::Arg::Text(title),
-                ],
-            );
-        });
-        return Self::item_hotkey_report(item, &combo, scope, moved.as_deref());
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
@@ -335,6 +406,7 @@ impl App {
 
     fn move_desktop(&mut self, item: ItemId, space: Option<&str>, step: DesktopMove) {
         let target = self.hotkey_target(space);
+        self.end_run(&target);
         match step {
             DesktopMove::Show => {
                 if let Some(space) = space {
@@ -418,17 +490,12 @@ impl App {
                 validation_message(&error, &combo),
             ));
         }
-        if let Some(entry) = self.library.items.iter().find(|entry| {
-            entry
-                .hotkey
-                .as_ref()
-                .is_some_and(|bound| hotkey::same(&bound.combo, &combo))
-        }) {
+        if let Some((_, title)) = self.combo_owner(&combo, None) {
             let message = i18n::trf(
                 "%@ is already used by %@. Press another combination.",
                 &[
                     i18n::Arg::Text(hotkey::display(&combo)),
-                    i18n::Arg::Text(self.shown_title(entry)),
+                    i18n::Arg::Text(title),
                 ],
             );
             return Err(Response::err(ErrorCode::Invalid, message));

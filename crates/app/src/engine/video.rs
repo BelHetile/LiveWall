@@ -1,13 +1,19 @@
+use std::ptr::NonNull;
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_av_foundation::{
-    AVAsynchronousKeyValueLoading, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer,
-    AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVAsynchronousKeyValueLoading, AVLayerVideoGravityResize, AVPlayerItem,
+    AVPlayerItemDidPlayToEndTimeNotification, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
+    AVURLAsset,
 };
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+};
 use objc2_quartz_core::CALayer;
 
 use crate::app::{Event, post};
@@ -30,6 +36,7 @@ pub struct VideoNode {
     player: Retained<AVQueuePlayer>,
     asset: Retained<AVURLAsset>,
     looper: Option<Retained<AVPlayerLooper>>,
+    end_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 impl VideoNode {
@@ -53,6 +60,7 @@ impl VideoNode {
             player,
             asset,
             looper: None,
+            end_observers: Vec::new(),
         };
         node.load();
         return node;
@@ -83,12 +91,43 @@ impl VideoNode {
             AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item)
         };
         self.looper = Some(looper);
+        self.observe_end(mtm);
         self.loaded = true;
         if let Some(seconds) = self.pending_seek.take() {
             unsafe {
                 self.player
                     .seekToTime(CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE));
             };
+        }
+    }
+
+    fn observe_end(&mut self, mtm: MainThreadMarker) {
+        let Some(looper) = &self.looper else {
+            return;
+        };
+        let item = self.item;
+        let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            post(Event::VideoEnded { item });
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        let queue = NSOperationQueue::mainQueue();
+        for player_item in unsafe { looper.loopingPlayerItems(mtm) } {
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(AVPlayerItemDidPlayToEndTimeNotification),
+                    Some(AsRef::<AnyObject>::as_ref(&*player_item)),
+                    Some(&queue),
+                    &block,
+                )
+            };
+            self.end_observers.push(token);
+        }
+    }
+
+    fn forget_end(&mut self) {
+        let center = NSNotificationCenter::defaultCenter();
+        for token in self.end_observers.drain(..) {
+            unsafe { center.removeObserver(AsRef::<AnyObject>::as_ref(&*token)) };
         }
     }
 
@@ -158,6 +197,7 @@ impl VideoNode {
 
     pub fn rebuild(&mut self, mtm: MainThreadMarker) {
         let time = self.current_time();
+        self.forget_end();
         if let Some(looper) = self.looper.take() {
             unsafe { looper.disableLooping() };
         }
@@ -182,6 +222,7 @@ impl VideoNode {
         self.looper = Some(unsafe {
             AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item)
         });
+        self.observe_end(mtm);
         unsafe {
             self.player
                 .seekToTime(CMTime::with_seconds(time.max(0.0), CM_TIMESCALE));
@@ -210,6 +251,12 @@ impl VideoNode {
                 .downcast_ref::<AVPlayerLayer>()
                 .is_some_and(|layer| unsafe { layer.isReadyForDisplay() })
         });
+    }
+}
+
+impl Drop for VideoNode {
+    fn drop(&mut self) {
+        self.forget_end();
     }
 }
 

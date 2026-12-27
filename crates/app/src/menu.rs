@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -10,6 +12,7 @@ use serde::Serialize;
 
 use crate::app::{Event, post};
 use crate::i18n::tr;
+use crate::playlist::PlaylistId;
 
 const STATUS_ICON: &[u8] = include_bytes!("../../../resources/status-icon@2x.png");
 const STATUS_ICON_POINTS: f64 = 18.0;
@@ -66,6 +69,22 @@ define_class!(
                 post(Event::Menu(action));
             }
         }
+
+        #[unsafe(method(playPlaylist:))]
+        fn play_playlist(&self, sender: &NSMenuItem) {
+            let id = sender
+                .representedObject()
+                .and_then(|object| object.downcast::<NSString>().ok())
+                .and_then(|id| id.to_string().parse().ok());
+            if let Some(id) = id {
+                post(Event::PlayPlaylist(id));
+            }
+        }
+
+        #[unsafe(method(stopPlaylist:))]
+        fn stop_playlist(&self, _sender: Option<&AnyObject>) {
+            post(Event::StopPlaylist);
+        }
     }
 );
 
@@ -74,6 +93,14 @@ impl MenuTarget {
         let this = Self::alloc(mtm).set_ivars(());
         return unsafe { msg_send![super(this), init] };
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuPlaylist {
+    pub id: PlaylistId,
+    pub name: String,
+    pub playing: bool,
+    pub playable: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,12 +114,13 @@ pub struct MenuState {
     pub unlocked: bool,
     pub has_private: bool,
     pub rotatable: bool,
+    pub playlists: Vec<MenuPlaylist>,
 }
 
 pub struct Menu {
     status_item: Retained<NSStatusItem>,
     root: Retained<NSMenu>,
-    _target: Retained<MenuTarget>,
+    target: Retained<MenuTarget>,
     title: Retained<NSMenuItem>,
     library: Retained<NSMenuItem>,
     settings: Retained<NSMenuItem>,
@@ -101,6 +129,8 @@ pub struct Menu {
     next: Retained<NSMenuItem>,
     previous: Retained<NSMenuItem>,
     random: Retained<NSMenuItem>,
+    playlists: Retained<NSMenuItem>,
+    listed: RefCell<Vec<MenuPlaylist>>,
     mute: Retained<NSMenuItem>,
     login: Retained<NSMenuItem>,
     quit: Retained<NSMenuItem>,
@@ -130,11 +160,16 @@ impl Menu {
         let next = make_item(mtm, "", Some(MenuAction::Next), &target);
         let previous = make_item(mtm, "", Some(MenuAction::Previous), &target);
         let random = make_item(mtm, "", Some(MenuAction::Random), &target);
+        let playlists = make_item(mtm, "", None, &target);
+        let submenu = NSMenu::new(mtm);
+        submenu.setAutoenablesItems(false);
+        playlists.setSubmenu(Some(&submenu));
         let mute = make_item(mtm, "", Some(MenuAction::ToggleMute), &target);
         root.addItem(&pause);
         root.addItem(&next);
         root.addItem(&previous);
         root.addItem(&random);
+        root.addItem(&playlists);
         root.addItem(&mute);
         root.addItem(&NSMenuItem::separatorItem(mtm));
         let login = make_item(mtm, "", Some(MenuAction::ToggleLaunchAtLogin), &target);
@@ -148,7 +183,7 @@ impl Menu {
         let menu = Self {
             status_item,
             root,
-            _target: target,
+            target,
             title,
             library,
             settings,
@@ -157,6 +192,8 @@ impl Menu {
             next,
             previous,
             random,
+            playlists,
+            listed: RefCell::new(Vec::new()),
             mute,
             login,
             quit,
@@ -192,6 +229,7 @@ impl Menu {
         self.next.setEnabled(state.rotatable);
         self.previous.setEnabled(state.rotatable);
         self.random.setEnabled(state.rotatable);
+        self.list_playlists(&state.playlists);
         self.mute.setTitle(&NSString::from_str(&if state.muted {
             tr("Unmute")
         } else {
@@ -206,6 +244,45 @@ impl Menu {
         });
         self.quit
             .setTitle(&NSString::from_str(&tr("Quit LiveWall")));
+    }
+
+    fn list_playlists(&self, playlists: &[MenuPlaylist]) {
+        self.playlists
+            .setTitle(&NSString::from_str(&tr("Playlists")));
+        self.playlists.setHidden(playlists.is_empty());
+        if *self.listed.borrow() == playlists {
+            return;
+        }
+        self.listed.replace(playlists.to_vec());
+        let Some(submenu) = self.playlists.submenu() else {
+            return;
+        };
+        let mtm = self.target.mtm();
+        let target: &AnyObject = &self.target;
+        submenu.removeAllItems();
+        for playlist in playlists {
+            let item = make_item(mtm, &playlist.name, None, &self.target);
+            item.setEnabled(playlist.playable);
+            item.setState(if playlist.playing {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            unsafe {
+                item.setRepresentedObject(Some(&NSString::from_str(&playlist.id.to_string())));
+                item.setTarget(Some(target));
+                item.setAction(Some(sel!(playPlaylist:)));
+            }
+            submenu.addItem(&item);
+        }
+        submenu.addItem(&NSMenuItem::separatorItem(mtm));
+        let stop = make_item(mtm, &tr("Stop Playlist"), None, &self.target);
+        stop.setEnabled(playlists.iter().any(|playlist| playlist.playing));
+        unsafe {
+            stop.setTarget(Some(target));
+            stop.setAction(Some(sel!(stopPlaylist:)));
+        }
+        submenu.addItem(&stop);
     }
 
     pub fn report(&self) -> MenuReport {

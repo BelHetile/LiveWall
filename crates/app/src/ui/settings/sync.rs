@@ -7,9 +7,9 @@ use crate::ui::recorder::Bind;
 use crate::ui::{controls, ns};
 
 use super::{
-    APPEARANCE, CHECKS, DURATION, EVERY, FRAME_RATE, FRAME_RATES, IDLE_AFTER, IDLE_MINUTES,
-    INTERVALS, LOCK_IDLE, LOGIN, MODES, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, ROTATE, STYLE,
-    STYLES, TRANSITION, VOLUME, with_panel,
+    APPEARANCE, CHECKS, DURATION, FRAME_RATE, FRAME_RATES, IDLE_AFTER, IDLE_MINUTES, LOCK_IDLE,
+    LOGIN, MODES, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, STYLE, STYLES, TRANSITION, VOLUME,
+    with_panel,
 };
 
 impl Panel {
@@ -33,7 +33,6 @@ impl Panel {
         let kind = get(&["transition", "kind"]).and_then(Value::as_str);
         let master = PAUSE_KEYS.iter().any(|key| on(&[key]));
         let animate = kind != Some("none");
-        let rotate = on(&["auto_rotate"]);
         let idle = on(&["privacy", "lock_on_idle"]);
         for check in &self.checks {
             let tag = check.tag();
@@ -53,7 +52,6 @@ impl Panel {
             .unwrap_or("system");
         let rate = whole(&["optimize_fps_limit"]);
         let release = whole(&["stop_after_seconds"]);
-        let interval = whole(&["rotate_minutes"]);
         let idle_minutes = whole(&["privacy", "idle_minutes"]);
         for popup in &self.popups {
             match popup.tag() {
@@ -86,12 +84,6 @@ impl Panel {
                         "",
                     );
                 }
-                EVERY => pick(
-                    popup,
-                    INTERVALS.len(),
-                    INTERVALS.iter().position(|(_, value)| *value == interval),
-                    &trf("%ld Minutes", &[Arg::Int(i64::from(interval))]),
-                ),
                 IDLE_AFTER => pick(
                     popup,
                     IDLE_MINUTES.len(),
@@ -120,7 +112,6 @@ impl Panel {
             let enabled = match *tag {
                 PAUSE => master,
                 TRANSITION => animate,
-                ROTATE => rotate,
                 LOCK_IDLE => idle,
                 _ => true,
             };
@@ -136,7 +127,7 @@ impl Panel {
     }
 }
 
-fn pick(popup: &NSPopUpButton, base: usize, index: Option<usize>, extra: &str) {
+pub(in crate::ui) fn pick(popup: &NSPopUpButton, base: usize, index: Option<usize>, extra: &str) {
     let base = isize::try_from(base).unwrap_or(0);
     while popup.numberOfItems() > base {
         popup.removeItemAtIndex(base);

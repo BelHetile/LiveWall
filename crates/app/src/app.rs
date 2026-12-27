@@ -20,10 +20,11 @@ use crate::media::optimize;
 use crate::menu::{Menu, MenuAction, MenuState};
 use crate::model::{FolderId, Item, ItemId, Library, Settings, apply_patch};
 use crate::paths::Paths;
-use crate::platform::hotkeys::Hotkeys;
+use crate::platform::hotkeys::{Hotkeys, Owner};
 use crate::platform::observe::Observers;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::system::{self, LoginItemStatus};
+use crate::playlist::PlaylistId;
 use crate::process;
 use crate::rules;
 use crate::store;
@@ -36,6 +37,7 @@ mod library;
 mod media_jobs;
 mod placement;
 mod playback;
+mod playlists;
 mod privacy;
 mod route;
 mod shortcuts;
@@ -68,12 +70,16 @@ pub enum Event {
     },
     GeometryTick,
     IdleTick,
-    RotateTick,
+    PlaylistTick,
+    ClockChanged,
     UnlockResult {
         success: bool,
         epoch: u64,
     },
     VideoLoaded {
+        item: ItemId,
+    },
+    VideoEnded {
         item: ItemId,
     },
     GifTick {
@@ -99,8 +105,10 @@ pub enum Event {
         key: SurfaceKey,
     },
     Hotkey(HotkeyAction),
-    ItemHotkey(u32),
+    BoundHotkey(u32),
     Menu(MenuAction),
+    PlayPlaylist(PlaylistId),
+    StopPlaylist,
     ImportDone {
         report: import::Report,
         folder: Option<FolderId>,
@@ -140,13 +148,13 @@ pub struct App {
     unlock_pending: Option<Retained<LAContext>>,
     unlock_epoch: u64,
     idle_timer: Option<Retained<NSTimer>>,
-    rotate_timer: Option<Retained<NSTimer>>,
+    playlist_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
     _observers: Observers,
     hotkeys: Hotkeys,
     hotkey_failures: std::collections::BTreeMap<HotkeyAction, String>,
-    item_hotkey_failures: std::collections::BTreeMap<ItemId, String>,
+    hotkey_owner_failures: std::collections::BTreeMap<Owner, String>,
     menu: Menu,
     handle: tokio::runtime::Handle,
     optimize: Arc<optimize::Queue>,
@@ -185,6 +193,7 @@ impl App {
                     .filter(|item| item.playable && !library.is_private(item))
                     .count()
                     > 1,
+                playlists: Vec::new(),
             },
         );
 
@@ -206,7 +215,7 @@ impl App {
             unlock_pending: None,
             unlock_epoch: 0,
             idle_timer: None,
-            rotate_timer: None,
+            playlist_timer: None,
             library,
             settings,
             engine: Engine::new(mtm, paths),
@@ -214,7 +223,7 @@ impl App {
             _observers: Observers::install(mtm),
             hotkeys,
             hotkey_failures,
-            item_hotkey_failures: std::collections::BTreeMap::new(),
+            hotkey_owner_failures: std::collections::BTreeMap::new(),
             menu,
             handle,
             optimize,
@@ -228,11 +237,12 @@ impl App {
             app.persist_library();
         }
         app.adopt_follow();
-        app.register_item_hotkeys();
+        app.register_bound_hotkeys();
         app.sync(false);
         app.refresh_rules();
         app.sync_idle_timer();
-        app.restart_rotation();
+        app.launch_playlists();
+        app.sync_menu();
         return (app, warnings);
     }
 
@@ -241,12 +251,14 @@ impl App {
             Event::Quit => self.shutdown(),
             Event::Request(request, reply) => self.request(request, reply),
             Event::Hotkey(action) => self.run_hotkey(action),
-            Event::ItemHotkey(id) => {
-                if let Some(item) = self.hotkeys.item_for(id) {
-                    self.toggle_item(item);
-                }
-            }
+            Event::BoundHotkey(id) => match self.hotkeys.owner_for(id) {
+                Some(Owner::Item(item)) => self.toggle_item(item),
+                Some(Owner::Playlist(playlist)) => self.play_hotkey(playlist),
+                None => {}
+            },
             Event::Menu(action) => self.run_menu(action),
+            Event::PlayPlaylist(id) => self.play_hotkey(id),
+            Event::StopPlaylist => self.stop_here(),
             Event::ImportDone {
                 report,
                 folder,
@@ -265,7 +277,8 @@ impl App {
             Event::Reply(request, response) => crate::ui::reply(&request, &response),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
-            Event::RotateTick => self.rotate_tick(),
+            Event::PlaylistTick | Event::ClockChanged => self.sync_playlists(),
+            Event::VideoEnded { item } => self.video_ended(item),
             Event::VideoLoaded { item } => {
                 let playback = self.playback();
                 self.engine.on_video_loaded(item, &self.library, &playback);
@@ -386,7 +399,10 @@ impl App {
             launch_at_login: self.settings.launch_at_login,
             unlocked: self.unlocked,
             has_private: self.library.folders.iter().any(|folder| folder.locked),
-            rotatable: self.selectable_ids().len() > 1,
+            rotatable: self
+                .steppable()
+                .unwrap_or_else(|| self.selectable_ids().len() > 1),
+            playlists: self.menu_playlists(),
         });
     }
 
@@ -394,6 +410,7 @@ impl App {
         if let Err(error) = store::save(&self.paths.library_file(), &self.library) {
             tracing::warn!(%error, "cannot save library");
         }
+        self.sync_menu();
         crate::ui::changed();
     }
 
@@ -405,7 +422,7 @@ impl App {
     fn commit(&mut self, transition: Option<&proto::Transition>) {
         self.persist_library();
         self.reapply_with(transition);
-        self.restart_rotation();
+        self.sync_playlists();
     }
 
     fn save_settings(&self) {
@@ -454,14 +471,10 @@ impl App {
     }
 
     fn update_settings(&mut self, patch: &Value) -> Result<Response, Response> {
-        let rotation = self.rotation_settings();
         if let Err(message) = apply_patch(&mut self.settings, patch) {
             return Err(Response::err(ErrorCode::Invalid, message));
         }
         self.persist_settings();
-        if self.rotation_settings() != rotation {
-            self.restart_rotation();
-        }
         self.refresh_rules();
         self.sync_idle_timer();
         return Ok(route::ok(&self.settings));

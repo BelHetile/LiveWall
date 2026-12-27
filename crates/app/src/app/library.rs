@@ -10,6 +10,7 @@ use crate::i18n;
 use crate::media::{optimize, thumb};
 use crate::model::{FolderId, IMAGE_PREFIX, Icon, Item, ItemId, LockAssignment};
 use crate::paths::{DirKind, Paths, Visibility};
+use crate::platform::hotkeys::Owner;
 
 use super::route::{ok, parse_folder, parse_item};
 use super::{App, LOCKED, NO_SUCH_FOLDER, NO_SUCH_ITEM};
@@ -285,8 +286,8 @@ impl App {
             .filter_map(|value| value.parse::<Uuid>().ok())
             .collect();
         for item in &parsed {
-            self.hotkeys.unregister_item(*item);
-            self.item_hotkey_failures.remove(item);
+            self.hotkeys.unregister_owner(Owner::Item(*item));
+            self.hotkey_owner_failures.remove(&Owner::Item(*item));
         }
         let before = self.library.items.len();
         for item in self
@@ -319,6 +320,7 @@ impl App {
             .shortcut_lock_back
             .filter(|lock| !parsed.contains(&lock.item));
         self.library.forget_safe(&parsed);
+        self.drop_playlist_items(&parsed);
         return before - self.library.items.len();
     }
 
@@ -412,6 +414,7 @@ impl App {
             self.lock();
         }
         self.refresh_visibility();
+        self.sync_playlists();
         return ok(
             &serde_json::json!({ "id": id.to_string(), "locked": locked, "hidden": hidden }),
         );

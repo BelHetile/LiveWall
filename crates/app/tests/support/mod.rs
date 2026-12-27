@@ -86,7 +86,15 @@ impl Sandbox {
     }
 
     pub fn launch(&self) {
-        let child = Command::new(env!("CARGO_BIN_EXE_LiveWall"))
+        self.spawn(&mut Command::new(env!("CARGO_BIN_EXE_LiveWall")));
+    }
+
+    pub fn launch_off_desktop(&self) {
+        self.spawn(Command::new(env!("CARGO_BIN_EXE_LiveWall")).env("LW_UI_NO_DESKTOP", "1"));
+    }
+
+    fn spawn(&self, command: &mut Command) {
+        let child = command
             .env("LIVEWALL_DATA_DIR", &self.data)
             .env("LIVEWALL_SOCKET", self.socket())
             .stdin(Stdio::null())
@@ -147,6 +155,10 @@ impl Sandbox {
             .and_then(|items| items.iter().find(|item| item["id"] == id))
             .cloned()
             .unwrap_or_else(|| panic!("{id} is not in the library: {library}"));
+    }
+
+    pub fn current(&self) -> Value {
+        return self.ok(Request::Status)["current"].clone();
     }
 
     pub fn await_takeover(&self) {

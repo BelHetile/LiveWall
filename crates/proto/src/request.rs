@@ -185,6 +185,57 @@ pub enum Request {
         #[serde(default)]
         color: Option<String>,
     },
+    PlaylistList,
+    PlaylistCreate {
+        name: String,
+        #[serde(default)]
+        items: Vec<String>,
+    },
+    PlaylistRename {
+        id: String,
+        name: String,
+    },
+    PlaylistDelete {
+        id: String,
+    },
+    PlaylistAdd {
+        id: String,
+        items: Vec<String>,
+        #[serde(default)]
+        at: Option<usize>,
+    },
+    PlaylistRemove {
+        id: String,
+        entries: Vec<String>,
+    },
+    PlaylistMove {
+        id: String,
+        entries: Vec<String>,
+        to: usize,
+    },
+    PlaylistSet {
+        id: String,
+        patch: Value,
+    },
+    PlaylistSlot {
+        id: String,
+        entry: String,
+        #[serde(default)]
+        ends: Option<u16>,
+    },
+    PlaylistPlay {
+        id: String,
+        target: ApplyTarget,
+        #[serde(default)]
+        transition: Option<Transition>,
+    },
+    PlaylistStop {
+        target: ApplyTarget,
+    },
+    PlaylistHotkey {
+        id: String,
+        combo: Option<String>,
+    },
     IconImport {
         path: String,
     },
@@ -373,6 +424,81 @@ mod tests {
                 icon: Some(String::new()),
                 color: None,
             },
+            Request::PlaylistList,
+            Request::PlaylistCreate {
+                name: "Evenings".into(),
+                items: vec!["a".into(), "b".into()],
+            },
+            Request::PlaylistCreate {
+                name: "Empty".into(),
+                items: Vec::new(),
+            },
+            Request::PlaylistRename {
+                id: "p".into(),
+                name: "Mornings".into(),
+            },
+            Request::PlaylistDelete { id: "p".into() },
+            Request::PlaylistAdd {
+                id: "p".into(),
+                items: vec!["a".into(), "a".into()],
+                at: Some(1),
+            },
+            Request::PlaylistAdd {
+                id: "p".into(),
+                items: vec!["c".into()],
+                at: None,
+            },
+            Request::PlaylistRemove {
+                id: "p".into(),
+                entries: vec!["e1".into(), "e2".into()],
+            },
+            Request::PlaylistMove {
+                id: "p".into(),
+                entries: vec!["e2".into()],
+                to: 0,
+            },
+            Request::PlaylistSet {
+                id: "p".into(),
+                patch: json!({ "change": "timer", "minutes": 15, "shuffle": true }),
+            },
+            Request::PlaylistSlot {
+                id: "p".into(),
+                entry: "e1".into(),
+                ends: Some(18 * 60 + 30),
+            },
+            Request::PlaylistSlot {
+                id: "p".into(),
+                entry: "e1".into(),
+                ends: None,
+            },
+            Request::PlaylistPlay {
+                id: "p".into(),
+                target: ApplyTarget::Default,
+                transition: None,
+            },
+            Request::PlaylistPlay {
+                id: "p".into(),
+                target: ApplyTarget::Space { space: "s".into() },
+                transition: Some(Transition {
+                    kind: Some(TransitionKind::Wipe),
+                    duration: Some(0.8),
+                    ..Transition::default()
+                }),
+            },
+            Request::PlaylistStop {
+                target: ApplyTarget::Default,
+            },
+            Request::PlaylistStop {
+                target: ApplyTarget::Space { space: "s".into() },
+            },
+            Request::PlaylistHotkey {
+                id: "p".into(),
+                combo: Some("ctrl+opt+cmd+l".into()),
+            },
+            Request::PlaylistHotkey {
+                id: "p".into(),
+                combo: None,
+            },
             Request::IconImport {
                 path: "/tmp/a.png".into(),
             },
@@ -405,6 +531,10 @@ mod tests {
         let encoded = encode(&RequestEnvelope::new(Request::TogglePause));
         let text = String::from_utf8(encoded).expect("utf8");
         assert!(text.contains("\"cmd\":\"toggle-pause\""), "{text}");
+
+        let encoded = encode(&RequestEnvelope::new(Request::PlaylistList));
+        let text = String::from_utf8(encoded).expect("utf8");
+        assert!(text.contains("\"cmd\":\"playlist-list\""), "{text}");
     }
 
     #[test]

@@ -5,13 +5,17 @@ use uuid::Uuid;
 use crate::i18n;
 use crate::model::{FolderId, ItemId};
 use crate::platform::system::{self, LoginItemStatus};
+use crate::playlist::{EntryId, PlaylistId};
 
 use super::placement::Selection;
+use super::playlists::NO_SUCH_PLAYLIST;
 use super::privacy;
-use super::{App, EMPTY_NAME, LOCKED};
+use super::{App, EMPTY_NAME, LOCKED, NO_SUCH_ITEM};
 
 const INVALID_ITEM_ID: &str = i18n::key("invalid item id");
 const INVALID_FOLDER_ID: &str = i18n::key("invalid folder id");
+const INVALID_PLAYLIST_ID: &str = i18n::key("invalid playlist id");
+const INVALID_ENTRY_ID: &str = i18n::key("invalid playlist entry id");
 const SERIALIZATION_FAILED: &str = i18n::key("serialization failed");
 
 impl App {
@@ -43,6 +47,8 @@ impl App {
             Request::LibraryRename { title: name, .. }
             | Request::FolderCreate { name }
             | Request::FolderRename { name, .. }
+            | Request::PlaylistCreate { name, .. }
+            | Request::PlaylistRename { name, .. }
                 if name.trim().is_empty() =>
             {
                 return Err(Response::err(ErrorCode::Invalid, EMPTY_NAME));
@@ -60,6 +66,44 @@ impl App {
             }
             Request::FolderStyle { id, icon, color } => {
                 self.style_folder(parse_folder(id)?, icon.as_deref(), color.as_deref())
+            }
+            Request::PlaylistList => ok(&serde_json::json!({ "playlists": self.playlists_view() })),
+            Request::PlaylistCreate { name, items } => {
+                let items = parse_items(items)?;
+                if items.iter().any(|item| self.library.item(*item).is_none()) {
+                    return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
+                }
+                let id = self.create_playlist(name.clone(), &items);
+                match self.library.playlist(id) {
+                    Some(playlist) => ok(&self.playlist_view(playlist)),
+                    None => Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST),
+                }
+            }
+            Request::PlaylistRename { id, name } => {
+                self.rename_playlist(parse_playlist(id)?, name.clone())
+            }
+            Request::PlaylistDelete { id } => self.delete_playlist(parse_playlist(id)?),
+            Request::PlaylistAdd { id, items, at } => {
+                self.add_to_playlist(parse_playlist(id)?, &parse_items(items)?, *at)
+            }
+            Request::PlaylistRemove { id, entries } => {
+                self.remove_from_playlist(parse_playlist(id)?, &parse_entries(entries)?)
+            }
+            Request::PlaylistMove { id, entries, to } => {
+                self.reorder_playlist(parse_playlist(id)?, &parse_entries(entries)?, *to)
+            }
+            Request::PlaylistSet { id, patch } => self.set_playlist(parse_playlist(id)?, patch),
+            Request::PlaylistSlot { id, entry, ends } => {
+                self.set_slot_end(parse_playlist(id)?, parse_entry(entry)?, *ends)
+            }
+            Request::PlaylistPlay {
+                id,
+                target,
+                transition,
+            } => self.play_playlist(parse_playlist(id)?, target, transition.as_ref()),
+            Request::PlaylistStop { target } => self.stop_playlist(target),
+            Request::PlaylistHotkey { id, combo } => {
+                self.set_playlist_hotkey(parse_playlist(id)?, combo.as_deref())
             }
             Request::IconImport { path } => match self.import_icon(std::path::Path::new(path)) {
                 Ok(icon) => ok(&serde_json::json!({ "icon": icon })),
@@ -168,4 +212,20 @@ pub(super) fn parse_item(value: &str) -> Result<ItemId, Response> {
 
 pub(super) fn parse_folder(value: &str) -> Result<FolderId, Response> {
     return parse_id(value, INVALID_FOLDER_ID);
+}
+
+pub(super) fn parse_playlist(value: &str) -> Result<PlaylistId, Response> {
+    return parse_id(value, INVALID_PLAYLIST_ID);
+}
+
+pub(super) fn parse_entry(value: &str) -> Result<EntryId, Response> {
+    return parse_id(value, INVALID_ENTRY_ID);
+}
+
+fn parse_items(values: &[String]) -> Result<Vec<ItemId>, Response> {
+    return values.iter().map(|value| parse_item(value)).collect();
+}
+
+fn parse_entries(values: &[String]) -> Result<Vec<EntryId>, Response> {
+    return values.iter().map(|value| parse_entry(value)).collect();
 }

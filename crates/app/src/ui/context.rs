@@ -9,15 +9,18 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSCopying, NSObject, NSObjectProtocol, NSString, NSURL};
 use proto::Request;
+use uuid::Uuid;
 
 use crate::app::{self, Parts};
 use crate::i18n::{Arg, tr, trf};
 use crate::model::ItemId;
-use crate::ui::state::{Scope, TAG_ALL, desktop_name};
+use crate::playlist::EntryId;
+use crate::ui::state::{Scope, TAG_ALL, desktop_name, playlist_title};
 use crate::ui::view::Item;
-use crate::ui::{UI, Ui, controls, dialogs, ns, submit, update};
+use crate::ui::{UI, Ui, controls, dialogs, ns, strip, submit, update};
 
 const ITEM_TYPE: &str = "app.livewall.item";
+const ENTRY_TYPE: &str = "app.livewall.playlist-entry";
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -40,6 +43,11 @@ define_class!(
         #[unsafe(method(setLock:))]
         fn set_lock(&self, _sender: Option<&AnyObject>) {
             selected(|_, id| submit(move |app| Some(app.set_lock(Some((id, None))))));
+        }
+
+        #[unsafe(method(togglePlaylist:))]
+        fn toggle_playlist(&self, _sender: Option<&AnyObject>) {
+            toggle_playlist();
         }
 
         #[unsafe(method(optimize:))]
@@ -85,6 +93,10 @@ pub fn place(scope: Scope, parts: Parts) {
         };
         submit(move |app| Some(app.place(id, &spaces, parts)));
     });
+}
+
+pub fn toggle_playlist() {
+    selected(|ui, id| strip::toggle(ui, id));
 }
 
 pub fn optimize() {
@@ -145,6 +157,17 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
             Some(target),
         );
         menu.addItem(&lock);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let ticked = ui
+            .library
+            .playlist(ui.filter.playlist)
+            .is_some_and(|playlist| playlist.holds(index));
+        menu.addItem(&controls::menu_item(
+            mtm,
+            &tr(playlist_title(ticked)),
+            Some(sel!(togglePlaylist:)),
+            Some(target),
+        ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         if item.optimizable {
             let optimize =
@@ -257,26 +280,49 @@ fn item_type() -> Retained<NSPasteboardType> {
     return NSString::from_str(ITEM_TYPE);
 }
 
+fn entry_type() -> Retained<NSPasteboardType> {
+    return NSString::from_str(ENTRY_TYPE);
+}
+
 pub fn dragged_types() -> [Retained<NSPasteboardType>; 2] {
     return [item_type(), unsafe { NSPasteboardTypeFileURL }.copy()];
 }
 
-pub fn writer(id: ItemId) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
+pub fn strip_types() -> [Retained<NSPasteboardType>; 2] {
+    return [item_type(), entry_type()];
+}
+
+fn write(id: Uuid, kind: &NSPasteboardType) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
     let item = NSPasteboardItem::new();
-    item.setString_forType(&ns(&id.to_string()), &item_type());
+    item.setString_forType(&ns(&id.to_string()), kind);
     return ProtocolObject::from_retained(item);
 }
 
-pub fn dragged_items(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<ItemId> {
-    let kind = item_type();
+pub fn writer(id: ItemId) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
+    return write(id, &item_type());
+}
+
+pub fn entry_writer(id: EntryId) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
+    return write(id, &entry_type());
+}
+
+fn dragged(info: &ProtocolObject<dyn NSDraggingInfo>, kind: &NSPasteboardType) -> Vec<Uuid> {
     let Some(items) = info.draggingPasteboard().pasteboardItems() else {
         return Vec::new();
     };
     return items
         .iter()
-        .filter_map(|item| item.stringForType(&kind))
-        .filter_map(|value| value.to_string().parse::<ItemId>().ok())
+        .filter_map(|item| item.stringForType(kind))
+        .filter_map(|value| value.to_string().parse().ok())
         .collect();
+}
+
+pub fn dragged_items(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<ItemId> {
+    return dragged(info, &item_type());
+}
+
+pub fn dragged_entries(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<EntryId> {
+    return dragged(info, &entry_type());
 }
 
 pub fn dragged_files(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String> {

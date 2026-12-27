@@ -18,5 +18,21 @@
 			<string>%ld wallpapers inside move to Unfiled.</string>
 		</dict>
 	</dict>
+	<key>%ld wallpapers</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%ld wallpaper</string>
+			<key>other</key>
+			<string>%ld wallpapers</string>
+		</dict>
+	</dict>
 </dict>
 </plist>

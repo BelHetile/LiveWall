@@ -7,6 +7,7 @@ use proto::{HotkeyAction, KeyCombo};
 use crate::app::{Event, post};
 use crate::hotkey;
 use crate::model::ItemId;
+use crate::playlist::PlaylistId;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +67,12 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Owner {
+    Item(ItemId),
+    Playlist(PlaylistId),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
     TakenByOtherApp,
@@ -104,7 +111,7 @@ unsafe extern "C" fn event_handler(
             return EVENT_NOT_HANDLED_ERR;
         }
         if id.id >= hotkey::ITEM_BASE {
-            post(Event::ItemHotkey(id.id));
+            post(Event::BoundHotkey(id.id));
         } else if let Some(action) = hotkey::action_from_id(id.id) {
             post(Event::Hotkey(action));
         }
@@ -117,7 +124,7 @@ pub struct Hotkeys {
     handler: *mut c_void,
     refs: BTreeMap<HotkeyAction, *mut c_void>,
     combos: BTreeMap<HotkeyAction, KeyCombo>,
-    items: BTreeMap<ItemId, (u32, *mut c_void, KeyCombo)>,
+    owners: BTreeMap<Owner, (u32, *mut c_void, KeyCombo)>,
     next_item: u32,
 }
 
@@ -129,7 +136,7 @@ impl Hotkeys {
                 handler: ptr::null_mut(),
                 refs: BTreeMap::new(),
                 combos: BTreeMap::new(),
-                items: BTreeMap::new(),
+                owners: BTreeMap::new(),
                 next_item: hotkey::ITEM_BASE,
             };
         }
@@ -159,7 +166,7 @@ impl Hotkeys {
             handler,
             refs: BTreeMap::new(),
             combos: BTreeMap::new(),
-            items: BTreeMap::new(),
+            owners: BTreeMap::new(),
             next_item: hotkey::ITEM_BASE,
         };
     }
@@ -217,11 +224,11 @@ impl Hotkeys {
         return self.refs.contains_key(&action);
     }
 
-    pub fn register_item(&mut self, item: ItemId, combo: &KeyCombo) -> Result<(), RegisterError> {
+    pub fn register_owner(&mut self, owner: Owner, combo: &KeyCombo) -> Result<(), RegisterError> {
         if crate::dev::isolated() {
             return Ok(());
         }
-        if let Some((_, _, current)) = self.items.get(&item)
+        if let Some((_, _, current)) = self.owners.get(&owner)
             && hotkey::same(current, combo)
         {
             return Ok(());
@@ -230,7 +237,7 @@ impl Hotkeys {
             return Err(RegisterError::Failed(PARAM_ERR));
         };
         let mask = hotkey::modifier_mask(&combo.modifiers);
-        let number = if let Some((number, _, _)) = self.items.get(&item) {
+        let number = if let Some((number, _, _)) = self.owners.get(&owner) {
             *number
         } else {
             let number = self.next_item;
@@ -255,28 +262,31 @@ impl Hotkeys {
         if status != 0 {
             return Err(RegisterError::from_status(status));
         }
-        if let Some((_, old, _)) = self.items.insert(item, (number, reference, combo.clone())) {
+        if let Some((_, old, _)) = self
+            .owners
+            .insert(owner, (number, reference, combo.clone()))
+        {
             unsafe { UnregisterEventHotKey(old) };
         }
         return Ok(());
     }
 
-    pub fn unregister_item(&mut self, item: ItemId) {
-        if let Some((_, reference, _)) = self.items.remove(&item) {
+    pub fn unregister_owner(&mut self, owner: Owner) {
+        if let Some((_, reference, _)) = self.owners.remove(&owner) {
             unsafe { UnregisterEventHotKey(reference) };
         }
     }
 
-    pub fn item_for(&self, id: u32) -> Option<ItemId> {
+    pub fn owner_for(&self, id: u32) -> Option<Owner> {
         return self
-            .items
+            .owners
             .iter()
             .find(|(_, (number, _, _))| *number == id)
-            .map(|(item, _)| *item);
+            .map(|(owner, _)| *owner);
     }
 
-    pub fn registered_items(&self) -> Vec<ItemId> {
-        return self.items.keys().copied().collect();
+    pub fn registered_owners(&self) -> Vec<Owner> {
+        return self.owners.keys().copied().collect();
     }
 }
 
@@ -285,7 +295,7 @@ impl Drop for Hotkeys {
         for reference in std::mem::take(&mut self.refs).into_values() {
             unsafe { UnregisterEventHotKey(reference) };
         }
-        for (_, reference, _) in std::mem::take(&mut self.items).into_values() {
+        for (_, reference, _) in std::mem::take(&mut self.owners).into_values() {
             unsafe { UnregisterEventHotKey(reference) };
         }
         if !self.handler.is_null() {

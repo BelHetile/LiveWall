@@ -82,8 +82,6 @@
 	<string>Отмена</string>
 	<key>Center</key>
 	<string>По центру</string>
-	<key>Change Wallpaper</key>
-	<string>Менять обои</string>
 	<key>Change…</key>
 	<string>Изменить…</string>
 	<key>Choose Image…</key>
@@ -106,10 +104,6 @@
 	<string>Вручную</string>
 	<key>Cut</key>
 	<string>Вырезать</string>
-	<key>Cycles through the current folder</key>
-	<string>По кругу в текущей папке</string>
-	<key>Daily</key>
-	<string>Каждый день</string>
 	<key>Dark</key>
 	<string>Тёмное</string>
 	<key>Date Added (Newest)</key>
@@ -150,8 +144,6 @@
 	<string>эмодзи и символы</string>
 	<key>Enter Full Screen</key>
 	<string>Перейти в полноэкранный режим</string>
-	<key>Every</key>
-	<string>Интервал</string>
 	<key>Fade</key>
 	<string>Растворение</string>
 	<key>File</key>
@@ -380,8 +372,6 @@
 	<string>Восстановить значения по умолчанию</string>
 	<key>Resume</key>
 	<string>Продолжить</string>
-	<key>Rotation</key>
-	<string>Смена обоев</string>
 	<key>Screen Locks or Sleeps</key>
 	<string>Экран блокируется или засыпает</string>
 	<key>Screen locked</key>
@@ -418,8 +408,6 @@
 	<string>Показать боковое меню</string>
 	<key>Show or hide the Dock</key>
 	<string>показать или скрыть Dock</string>
-	<key>Shuffle</key>
-	<string>Перемешивать</string>
 	<key>Sound</key>
 	<string>Звук</string>
 	<key>Space</key>
@@ -552,6 +540,10 @@
 	<string>неверный путь к изображению</string>
 	<key>invalid item id</key>
 	<string>неверный идентификатор элемента</string>
+	<key>invalid playlist entry id</key>
+	<string>неверный идентификатор записи плейлиста</string>
+	<key>invalid playlist id</key>
+	<string>неверный идентификатор плейлиста</string>
 	<key>invalid url</key>
 	<string>неверная ссылка</string>
 	<key>item does not need optimization</key>
@@ -566,6 +558,18 @@
 	<string>для этого элемента нет задачи оптимизации</string>
 	<key>no such download job</key>
 	<string>задача загрузки не найдена</string>
+	<key>a day-of-week playlist holds up to 7 wallpapers</key>
+	<string>в плейлисте по дням недели может быть не больше 7 обоев</string>
+	<key>a playlist needs at least two wallpapers</key>
+	<string>в плейлисте должно быть не меньше двух обоев</string>
+	<key>id, entries, last and hotkey cannot be set here</key>
+	<string>id, entries, last и hotkey здесь изменить нельзя</string>
+	<key>no such playlist</key>
+	<string>плейлист не найден</string>
+	<key>no such playlist entry</key>
+	<string>в плейлисте нет такой записи</string>
+	<key>this playlist follows a schedule</key>
+	<string>этот плейлист меняется по расписанию</string>
 	<key>no such folder</key>
 	<string>папка не найдена</string>
 	<key>no such icon image</key>
@@ -684,6 +688,90 @@
 	<string>Только обоями</string>
 	<key>Lock Screen Only</key>
 	<string>Только экраном блокировки</string>
+	<key>24 Hours</key>
+	<string>24 часа</string>
+	<key>3 Hours</key>
+	<string>3 часа</string>
+	<key>Add to Playlist</key>
+	<string>Добавить в плейлист</string>
+	<key>Always Begin with the First Wallpaper</key>
+	<string>Всегда начинать с первых обоев</string>
+	<key>By Day of the Week</key>
+	<string>По дням недели</string>
+	<key>By Time of Day</key>
+	<string>По времени суток</string>
+	<key>Change Wallpaper</key>
+	<string>Менять обои</string>
+	<key>Change When a Video Ends</key>
+	<string>Менять, когда видео закончится</string>
+	<key>Change While Paused</key>
+	<string>Менять на паузе</string>
+	<key>Clear</key>
+	<string>Очистить</string>
+	<key>Configure</key>
+	<string>Настроить</string>
+	<key>Custom…</key>
+	<string>Другой…</string>
+	<key>Delete Playlist…</key>
+	<string>Удалить плейлист…</string>
+	<key>Delete the playlist “%@”?</key>
+	<string>Удалить плейлист «%@»?</string>
+	<key>Every</key>
+	<string>Каждые</string>
+	<key>First Wallpaper at Startup Only</key>
+	<string>Первые обои — только при запуске</string>
+	<key>In Order</key>
+	<string>По порядку</string>
+	<key>Its wallpapers stay in the library.</key>
+	<string>Обои из него останутся в библиотеке.</string>
+	<key>Manually</key>
+	<string>Вручную</string>
+	<key>New Playlist</key>
+	<string>Новый плейлист</string>
+	<key>New Playlist…</key>
+	<string>Новый плейлист…</string>
+	<key>No Playlist</key>
+	<string>Нет плейлиста</string>
+	<key>On a Timer</key>
+	<string>По таймеру</string>
+	<key>Order</key>
+	<string>Порядок</string>
+	<key>Play</key>
+	<string>Запустить</string>
+	<key>Playlist name</key>
+	<string>Название плейлиста</string>
+	<key>Playlists</key>
+	<string>Плейлисты</string>
+	<key>Random Style</key>
+	<string>Случайный</string>
+	<key>Remove from Playlist</key>
+	<string>Убрать из плейлиста</string>
+	<key>Rename Playlist</key>
+	<string>Переименовать плейлист</string>
+	<key>Rename…</key>
+	<string>Переименовать…</string>
+	<key>Same as Settings</key>
+	<string>Как в настройках</string>
+	<key>Schedule</key>
+	<string>Расписание</string>
+	<key>Share the Day Equally</key>
+	<string>Разделить сутки поровну</string>
+	<key>Shuffled</key>
+	<string>Вперемешку</string>
+	<key>Stop</key>
+	<string>Остановить</string>
+	<key>Stop Playlist</key>
+	<string>Остановить плейлист</string>
+	<key>The wallpaper changes only with Previous, Next or Random.</key>
+	<string>Обои меняются только командами «Предыдущие», «Следующие» и «Случайные».</string>
+	<key>Tick wallpapers above or drag them here.</key>
+	<string>Отметьте обои выше или перетащите их сюда.</string>
+	<key>Transition</key>
+	<string>Переход</string>
+	<key>Up to 7 wallpapers share the week.</key>
+	<string>Неделю делят до 7 обоев.</string>
+	<key>min</key>
+	<string>мин</string>
 	<key>View, Sort &amp; Filter</key>
 	<string>Вид, сортировка и фильтр</string>
 	<key>Linked: the lock screen follows the All Desktops wallpaper. Click to unlink.</key>
