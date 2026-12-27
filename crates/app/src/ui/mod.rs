@@ -42,6 +42,7 @@ use objc2_foundation::{
     NSNotificationName, NSObjectProtocol, NSString, NSTimer,
 };
 use proto::{ErrorCode, Request, Response, ResponseBody};
+use uuid::Uuid;
 
 use crate::app::{self, App};
 use crate::i18n::{Arg, tr, trf};
@@ -59,6 +60,7 @@ struct Ui {
     library: Library,
     thumbs: Thumbs,
     filter: Filter,
+    opening: Option<Uuid>,
     sidebar: sidebar::Sidebar,
     grid: grid::Grid,
     strip: strip::Strip,
@@ -87,6 +89,11 @@ impl Ui {
             .is_some_and(|id| self.library.position(id).is_none())
         {
             self.selected = None;
+        }
+        if self.library.unlocked
+            && let Some(id) = self.opening.take()
+        {
+            self.filter.within = Within::Folder(id);
         }
         let gone = match self.filter.within {
             Within::All => false,
@@ -210,6 +217,11 @@ impl Ui {
         return index
             .and_then(|index| self.library.items.get(index))
             .map(|item| item.id);
+    }
+
+    fn enter(&mut self, within: Within) {
+        self.filter.within = within;
+        self.opening = None;
     }
 
     fn save_browse(&self) {
@@ -414,6 +426,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
             library,
             thumbs,
             filter,
+            opening: None,
             sidebar,
             grid,
             strip,
@@ -612,6 +625,7 @@ fn progress_tick() {
 }
 
 pub fn toggle_privacy() {
+    later(|ui, _| ui.opening = None);
     submit(|app| {
         if app.is_unlocked() {
             app.lock();

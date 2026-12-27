@@ -223,15 +223,15 @@ define_class!(
             let ivars = self.ivars();
             if !ivars.syncing.get() {
                 match self.row_at(ivars.table.selectedRow()) {
-                    Some(Row::All(_)) => commit(|ui| ui.filter.within = Within::All),
-                    Some(Row::Unfiled(_)) => commit(|ui| ui.filter.within = Within::Unfiled),
+                    Some(Row::All(_)) => commit(|ui| ui.enter(Within::All)),
+                    Some(Row::Unfiled(_)) => commit(|ui| ui.enter(Within::Unfiled)),
                     Some(Row::Folder(row)) if row.sealed => {
                         crate::app::with(crate::app::App::request_unlock);
-                        commit(|_| {});
+                        commit(|ui| ui.opening = ui.library.folder_ids.get(row.index).copied());
                     }
                     Some(Row::Folder(row)) => commit(|ui| {
                         if let Some(id) = ui.library.folder_ids.get(row.index) {
-                            ui.filter.within = Within::Folder(*id);
+                            ui.enter(Within::Folder(*id));
                         }
                     }),
                     _ => {}
