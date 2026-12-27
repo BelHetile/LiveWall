@@ -76,6 +76,10 @@ pub struct Item {
     pub optimize_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<ItemHotkey>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -332,6 +336,12 @@ impl Library {
         return true;
     }
 
+    pub fn mark_used(&mut self, id: ItemId) {
+        if let Some(item) = self.item_mut(id) {
+            item.used_at = Some(jiff::Timestamp::now());
+        }
+    }
+
     pub fn move_items(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> usize {
         let mut moved = 0usize;
         for item in &mut self.items {
@@ -440,6 +450,39 @@ pub struct Appearance {
     pub list: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layout {
+    #[default]
+    Large,
+    Small,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortBy {
+    #[default]
+    Added,
+    Name,
+    Size,
+    Used,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Sort {
+    pub by: SortBy,
+    pub ascending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Browse {
+    pub layout: Layout,
+    pub sort: Sort,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -461,6 +504,7 @@ pub struct Settings {
     pub tools: Tools,
     pub transition: Transition,
     pub appearance: Appearance,
+    pub browse: Browse,
     pub privacy: Privacy,
 }
 
@@ -484,6 +528,7 @@ impl Default for Settings {
             tools: Tools::default(),
             transition: Transition::default(),
             appearance: Appearance::default(),
+            browse: Browse::default(),
             privacy: Privacy::default(),
         };
     }
@@ -631,6 +676,8 @@ mod tests {
                 combo: proto::KeyCombo::new("1", vec![proto::Modifier::Control]),
                 scope: proto::HotkeyScope::Both,
             }),
+            favorite: true,
+            used_at: Some(jiff::Timestamp::UNIX_EPOCH),
         };
         let text = serde_json::to_string(&item).expect("serialize");
         let back: Item = serde_json::from_str(&text).expect("deserialize");
@@ -663,6 +710,8 @@ mod tests {
             needs_optimize: false,
             optimize_reason: None,
             hotkey: None,
+            favorite: false,
+            used_at: None,
         };
     }
 

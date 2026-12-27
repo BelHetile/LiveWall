@@ -6,7 +6,7 @@ pub mod transition;
 pub mod video;
 pub mod window;
 
-mod display;
+pub mod display;
 mod layer;
 mod node;
 mod occlusion;
@@ -567,6 +567,8 @@ mod tests {
             still_time: 0.0,
             optimized: false,
             hotkey: None,
+            favorite: false,
+            used_at: None,
             width: 0,
             height: 0,
             duration: 0.0,

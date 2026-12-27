@@ -28,8 +28,6 @@
 	<string>Добавить файлы…</string>
 	<key>Add from Video Link</key>
 	<string>Добавить по ссылке на видео</string>
-	<key>Add wallpapers, or try a different search, filter or folder.</key>
-	<string>Добавьте обои или измените поиск, фильтр или папку.</string>
 	<key>Add wallpapers from files, a folder or a video link</key>
 	<string>Добавить обои из файлов, папки или по ссылке на видео</string>
 	<key>Added %@</key>
@@ -50,8 +48,6 @@
 	<string>Все</string>
 	<key>All Desktops</key>
 	<string>Все рабочие столы</string>
-	<key>All Types</key>
-	<string>Все типы</string>
 	<key>All Wallpapers</key>
 	<string>Все обои</string>
 	<key>All wallpapers are muted from the menu bar or hotkey</key>
@@ -106,10 +102,6 @@
 	<string>Вырезать</string>
 	<key>Dark</key>
 	<string>Тёмное</string>
-	<key>Date Added (Newest)</key>
-	<string>Дата добавления (сначала новые)</string>
-	<key>Date Added (Oldest)</key>
-	<string>Дата добавления (сначала старые)</string>
 	<key>Default Volume</key>
 	<string>Громкость по умолчанию</string>
 	<key>Delete</key>
@@ -258,10 +250,6 @@
 	<string>Выключить звук</string>
 	<key>ms</key>
 	<string>мс</string>
-	<key>Name (A–Z)</key>
-	<string>Название (А–Я)</string>
-	<key>Name (Z–A)</key>
-	<string>Название (Я–А)</string>
 	<key>Needs at least one of ⌘ ⌃ ⌥, or an F-key</key>
 	<string>Нужен хотя бы один модификатор ⌘ ⌃ ⌥ или функциональная клавиша</string>
 	<key>Never</key>
@@ -616,14 +604,6 @@
 	<string>Фильтр по типу</string>
 	<key>All Folders</key>
 	<string>Все папки</string>
-	<key>Folder (A–Z)</key>
-	<string>Папка (А–Я)</string>
-	<key>Folder (Z–A)</key>
-	<string>Папка (Я–А)</string>
-	<key>Type (A–Z)</key>
-	<string>Тип (А–Я)</string>
-	<key>Type (Z–A)</key>
-	<string>Тип (Я–А)</string>
 	<key>Date Added</key>
 	<string>Дата добавления</string>
 	<key>Placement</key>
@@ -780,5 +760,43 @@
 	<string>Экран блокировки повторяет обои всех рабочих столов, а у этого стола свои. Нажмите, чтобы разъединить.</string>
 	<key>Not linked: the lock screen keeps its own picture. Click to make it follow the All Desktops wallpaper.</key>
 	<string>Не связаны: у экрана блокировки своя картинка. Нажмите, чтобы он повторял обои всех рабочих столов.</string>
+	<key>Size</key>
+	<string>Размер</string>
+	<key>File Size</key>
+	<string>Размер файла</string>
+	<key>Last Used</key>
+	<string>Последнее использование</string>
+	<key>A to Z</key>
+	<string>От А до Я</string>
+	<key>Z to A</key>
+	<string>От Я до А</string>
+	<key>Smallest First</key>
+	<string>Сначала маленькие</string>
+	<key>Largest First</key>
+	<string>Сначала большие</string>
+	<key>Oldest First</key>
+	<string>Сначала старые</string>
+	<key>Newest First</key>
+	<string>Сначала новые</string>
+	<key>Favorites</key>
+	<string>Избранное</string>
+	<key>Fits My Screen</key>
+	<string>Подходят моему экрану</string>
+	<key>Needs Optimizing</key>
+	<string>Нужна оптимизация</string>
+	<key>Clear Filters</key>
+	<string>Сбросить фильтры</string>
+	<key>Add to Favorites</key>
+	<string>Добавить в избранное</string>
+	<key>Remove from Favorites</key>
+	<string>Убрать из избранного</string>
+	<key>Nothing matches the search or filters.</key>
+	<string>Ничего не найдено по этому поиску и фильтрам.</string>
+	<key>Add wallpapers or drag files here.</key>
+	<string>Добавьте обои или перетащите сюда файлы.</string>
+	<key>Least Recent First</key>
+	<string>Сначала давние</string>
+	<key>Most Recent First</key>
+	<string>Сначала недавние</string>
 </dict>
 </plist>

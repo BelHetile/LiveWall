@@ -24,10 +24,10 @@ use objc2_foundation::{NSArray, NSCopying, NSEdgeInsets, NSObject, NSObjectProto
 
 use crate::app::{PlayState, Sound};
 use crate::i18n::{self, Arg, key, tr, trf};
-use crate::model::ItemId;
-use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, duration, showing};
+use crate::model::{ItemId, Layout, SortBy};
+use crate::ui::state::{Filter, Only, Scope, duration, showing};
 use crate::ui::view::{Download, Library, Stage, Status, Target};
-use crate::ui::{controls, dialogs, filters, motion, ns};
+use crate::ui::{controls, dialogs, motion, ns};
 
 pub struct DelegateIvars {
     items: Vec<(Retained<NSString>, Retained<NSToolbarItem>)>,
@@ -56,21 +56,19 @@ define_class!(
 
         #[unsafe(method(sort:))]
         fn sort(&self, sender: &NSMenuItem) {
-            if let Some((sort, _)) = usize::try_from(sender.tag()).ok().and_then(|index| Sort::ALL.get(index)) {
-                crate::ui::set_sort(*sort);
+            if let Some(by) = usize::try_from(sender.tag()).ok().and_then(|index| SortBy::ALL.get(index)) {
+                crate::ui::sort_by(*by);
             }
         }
 
-        #[unsafe(method(kind:))]
-        fn kind(&self, sender: &NSMenuItem) {
-            if let Some((kind, _)) = usize::try_from(sender.tag()).ok().and_then(|index| KINDS.get(index)) {
-                crate::ui::set_kind(*kind);
-            }
+        #[unsafe(method(only:))]
+        fn only(&self, sender: &NSMenuItem) {
+            crate::ui::toggle_only(sender.tag());
         }
 
-        #[unsafe(method(within:))]
-        fn within(&self, sender: &NSMenuItem) {
-            crate::ui::set_within(sender.tag());
+        #[unsafe(method(clearFilters:))]
+        fn clear_filters(&self, _sender: Option<&NSMenuItem>) {
+            crate::ui::clear_filters();
         }
 
         #[unsafe(method(search:))]
@@ -174,8 +172,8 @@ pub struct Toolbar {
     layouts: Vec<Retained<NSMenuItem>>,
     search: Retained<NSSearchToolbarItem>,
     sorts: Vec<Retained<NSMenuItem>>,
-    kinds: Vec<Retained<NSMenuItem>>,
-    folders: Retained<NSMenuItem>,
+    filters: Vec<Retained<NSMenuItem>>,
+    clear: Retained<NSMenuItem>,
     desktop: Retained<NSButton>,
     chain: Retained<NSButton>,
     link: Retained<NSMenuItem>,
@@ -184,7 +182,7 @@ pub struct Toolbar {
     desktop_shown: Shown,
     lock_shown: Shown,
     status: StatusBadge,
-    delegate: Retained<ToolbarDelegate>,
+    _delegate: Retained<ToolbarDelegate>,
 }
 
 impl Toolbar {
@@ -206,10 +204,11 @@ impl Toolbar {
         for (item, (_, icon, _)) in layouts.iter().zip(Layout::ALL) {
             item.setImage(controls::symbol(icon).as_deref());
         }
-        let sorts = choices(mtm, Sort::ALL.iter().map(|(_, title)| *title), sel!(sort:));
-        let kinds = choices(mtm, KINDS.iter().map(|(_, title)| *title), sel!(kind:));
-        let folders = controls::menu_item(mtm, &tr("Folder"), None, None);
-        view.setMenu(&view_menu(mtm, &layouts, &sorts, &kinds, &folders));
+        let sorts = choices(mtm, SortBy::ALL.iter().map(|by| by.title()), sel!(sort:));
+        let filters = choices(mtm, Only::ALL.iter().map(|(_, title)| *title), sel!(only:));
+        let clear = controls::menu_item(mtm, &tr("Clear Filters"), None, None);
+        unsafe { clear.setAction(Some(sel!(clearFilters:))) };
+        view.setMenu(&view_menu(mtm, &layouts, &sorts, &filters, &clear));
         let search = NSSearchToolbarItem::initWithItemIdentifier(
             NSSearchToolbarItem::alloc(mtm),
             &ns("search"),
@@ -288,13 +287,14 @@ impl Toolbar {
         unsafe {
             popup.setTarget(Some(&delegate));
             popup.setAction(Some(sel!(scope:)));
-            for item in layouts.iter().chain(&sorts).chain(&kinds).chain(&adds) {
+            for item in layouts.iter().chain(&sorts).chain(&filters).chain(&adds) {
                 item.setTarget(Some(&delegate));
             }
             for button in [&desktop, &chain, &lock] {
                 button.setTarget(Some(&delegate));
             }
             link.setTarget(Some(&delegate));
+            clear.setTarget(Some(&delegate));
             search.searchField().setTarget(Some(&delegate));
             search.searchField().setAction(Some(sel!(search:)));
         }
@@ -315,8 +315,8 @@ impl Toolbar {
             layouts,
             search,
             sorts,
-            kinds,
-            folders,
+            filters,
+            clear,
             desktop,
             chain,
             link,
@@ -325,18 +325,21 @@ impl Toolbar {
             desktop_shown: Cell::new(None),
             lock_shown: Cell::new(None),
             status,
-            delegate,
+            _delegate: delegate,
         };
     }
 }
 
 impl Toolbar {
-    pub fn show_layout(&self, layout: Layout) {
+    pub fn show_view(&self, filter: &Filter) {
         for (item, (candidate, icon, _)) in self.layouts.iter().zip(Layout::ALL) {
-            item.setState(controls::state(candidate == layout));
-            if candidate == layout {
+            item.setState(controls::state(candidate == filter.layout));
+            if candidate == filter.layout {
                 self.view.setImage(controls::symbol(icon).as_deref());
             }
+        }
+        if !filter.only.is_empty() {
+            self.view.setImage(filter_image().as_deref());
         }
     }
 
@@ -371,15 +374,21 @@ impl Toolbar {
         self.scope.setMenu(Some(&menu));
         self.scope.selectItemWithTag(filter.scope.tag());
         self.scope.sizeToFit();
-        for (item, (sort, _)) in self.sorts.iter().zip(Sort::ALL) {
-            item.setState(controls::state(filter.sort == sort));
+        for (item, by) in self.sorts.iter().zip(SortBy::ALL) {
+            let chosen = filter.sort.by == by;
+            let order = chosen.then(|| ns(&tr(filter.sort.order())));
+            item.setState(controls::state(chosen));
+            item.setSubtitle(order.as_deref());
         }
-        for (item, (kind, _)) in self.kinds.iter().zip(KINDS) {
-            item.setState(controls::state(filter.kind == kind));
+        for (item, (only, _)) in self.filters.iter().zip(Only::ALL) {
+            let on = filter.only.contains(&only);
+            item.setState(controls::state(on));
+            if only == Only::Optimizable {
+                item.setHidden(!on && !library.items.iter().any(|item| item.optimizable));
+            }
         }
-        let folders = filters::folder_menu(mtm, library, filter, &self.delegate, sel!(within:));
-        self.folders.setSubmenu(Some(&folders));
-        self.folders.setHidden(filter.folder.is_some());
+        self.clear.setHidden(filter.only.is_empty());
+        self.show_view(filter);
         let desktop = desktop_item(library, filter.scope);
         show_wallpaper(
             &self.desktop,
@@ -472,6 +481,7 @@ const PREVIEW_THUMBNAIL: CGSize = CGSize::new(42.0, 24.0);
 const PREVIEW_RADIUS: CGFloat = 4.0;
 const PREVIEW_PLACEHOLDER: CGFloat = 14.0;
 const CHAIN_PAD: CGFloat = 5.0;
+const FILTER_GLYPH: CGFloat = 17.0;
 const PAIR_GAP: CGFloat = 5.0;
 const PAIR_END: CGFloat = 10.0;
 const SEARCH_WIDTH: CGFloat = 180.0;
@@ -554,6 +564,15 @@ fn chain_image(link: Link) -> Option<Retained<NSImage>> {
     return Some(NSImage::imageWithSize_flipped_drawingHandler(
         size, false, &draw,
     ));
+}
+
+fn filter_image() -> Option<Retained<NSImage>> {
+    let (white, accent) = (NSColor::whiteColor(), NSColor::controlAccentColor());
+    return controls::glyph(
+        "line.3.horizontal.decrease.circle.fill",
+        FILTER_GLYPH,
+        &[&white, &accent],
+    );
 }
 
 fn preview_button(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSButton> {
@@ -872,8 +891,8 @@ fn view_menu(
     mtm: MainThreadMarker,
     layouts: &[Retained<NSMenuItem>],
     sorts: &[Retained<NSMenuItem>],
-    kinds: &[Retained<NSMenuItem>],
-    folders: &NSMenuItem,
+    filters: &[Retained<NSMenuItem>],
+    clear: &NSMenuItem,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(&tr("View")), mtm));
@@ -890,10 +909,10 @@ fn view_menu(
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(&tr("Show")), mtm));
-    for item in kinds {
+    for item in filters {
         menu.addItem(item);
     }
-    menu.addItem(folders);
+    menu.addItem(clear);
     return menu;
 }
 

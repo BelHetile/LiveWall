@@ -3,9 +3,8 @@ use std::cmp::Ordering;
 use uuid::Uuid;
 
 use crate::i18n::{Arg, key, tr, trf};
-use crate::model::ItemKind;
+use crate::model::{ItemKind, Layout, Sort, SortBy};
 use crate::playlist::PlaylistId;
-use crate::ui::inspector::kind_name;
 use crate::ui::view::{Item, Library, Target};
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -83,17 +82,25 @@ pub enum Column {
     Name,
     Folder,
     Kind,
+    Size,
     Added,
 }
 
 impl Column {
-    pub const ALL: [Column; 4] = [Column::Name, Column::Folder, Column::Kind, Column::Added];
+    pub const ALL: [Column; 5] = [
+        Column::Name,
+        Column::Folder,
+        Column::Kind,
+        Column::Size,
+        Column::Added,
+    ];
 
     pub fn id(self) -> &'static str {
         return match self {
             Column::Name => "name",
             Column::Folder => "folder",
             Column::Kind => "kind",
+            Column::Size => "size",
             Column::Added => "added",
         };
     }
@@ -107,34 +114,62 @@ impl Column {
             Column::Name => key("Name"),
             Column::Folder => key("Folder"),
             Column::Kind => key("Type"),
+            Column::Size => key("Size"),
             Column::Added => key("Date Added"),
+        };
+    }
+
+    pub fn sort(self) -> Option<SortBy> {
+        return match self {
+            Column::Name => Some(SortBy::Name),
+            Column::Size => Some(SortBy::Size),
+            Column::Added => Some(SortBy::Added),
+            Column::Folder | Column::Kind => None,
         };
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Sort {
-    pub by: Column,
-    pub ascending: bool,
+impl SortBy {
+    pub const ALL: [SortBy; 4] = [SortBy::Added, SortBy::Name, SortBy::Size, SortBy::Used];
+
+    pub fn title(self) -> &'static str {
+        return match self {
+            SortBy::Added => key("Date Added"),
+            SortBy::Name => key("Name"),
+            SortBy::Size => key("File Size"),
+            SortBy::Used => key("Last Used"),
+        };
+    }
+
+    pub fn ascends(self) -> bool {
+        return self == SortBy::Name;
+    }
 }
 
 impl Sort {
-    pub const ALL: [(Sort, &str); 8] = [
-        (Sort::new(Column::Name, true), key("Name (A–Z)")),
-        (Sort::new(Column::Name, false), key("Name (Z–A)")),
-        (Sort::new(Column::Folder, true), key("Folder (A–Z)")),
-        (Sort::new(Column::Folder, false), key("Folder (Z–A)")),
-        (Sort::new(Column::Kind, true), key("Type (A–Z)")),
-        (Sort::new(Column::Kind, false), key("Type (Z–A)")),
-        (Sort::new(Column::Added, false), key("Date Added (Newest)")),
-        (Sort::new(Column::Added, true), key("Date Added (Oldest)")),
-    ];
-
-    pub const fn new(by: Column, ascending: bool) -> Self {
+    pub fn pick(self, by: SortBy) -> Self {
+        let ascending = if self.by == by {
+            !self.ascending
+        } else {
+            by.ascends()
+        };
         return Self { by, ascending };
     }
 
-    fn compare(self, library: &Library, one: &Item, two: &Item) -> Ordering {
+    pub fn order(self) -> &'static str {
+        return match (self.by, self.ascending) {
+            (SortBy::Name, true) => key("A to Z"),
+            (SortBy::Name, false) => key("Z to A"),
+            (SortBy::Size, true) => key("Smallest First"),
+            (SortBy::Size, false) => key("Largest First"),
+            (SortBy::Added, true) => key("Oldest First"),
+            (SortBy::Added, false) => key("Newest First"),
+            (SortBy::Used, true) => key("Least Recent First"),
+            (SortBy::Used, false) => key("Most Recent First"),
+        };
+    }
+
+    fn compare(self, one: &Item, two: &Item) -> Ordering {
         let title = one.title.to_lowercase().cmp(&two.title.to_lowercase());
         let directed = |order: Ordering| {
             return if self.ascending {
@@ -143,38 +178,56 @@ impl Sort {
                 order.reverse()
             };
         };
-        let folder = |item: &Item| {
-            return item
-                .folder
-                .and_then(|folder| library.folders.get(folder))
-                .map(|name| name.to_lowercase());
-        };
         return match self.by {
-            Column::Name => directed(title),
-            Column::Folder => match (folder(one), folder(two)) {
+            SortBy::Name => directed(title),
+            SortBy::Added => directed(one.added.cmp(&two.added)).then(title),
+            SortBy::Size => directed(one.bytes.cmp(&two.bytes)).then(title),
+            SortBy::Used => match (one.used, two.used) {
                 (Some(one), Some(two)) => directed(one.cmp(&two)).then(title),
                 (one, two) => one.is_none().cmp(&two.is_none()).then(title),
             },
-            Column::Kind => {
-                directed(tr(kind_name(one.kind)).cmp(&tr(kind_name(two.kind)))).then(title)
-            }
-            Column::Added => directed(one.added.cmp(&two.added)).then(title),
         };
     }
 }
 
-pub const KINDS: [(Option<ItemKind>, &str); 4] = [
-    (None, key("All Types")),
-    (Some(ItemKind::Video), key("Videos")),
-    (Some(ItemKind::Gif), key("GIFs")),
-    (Some(ItemKind::Image), key("Images")),
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Layout {
-    Large,
-    Small,
-    List,
+pub enum Only {
+    Favorites,
+    Kind(ItemKind),
+    Fits,
+    Optimizable,
+}
+
+impl Only {
+    pub const ALL: [(Only, &str); 6] = [
+        (Only::Favorites, key("Favorites")),
+        (Only::Kind(ItemKind::Video), key("Videos")),
+        (Only::Kind(ItemKind::Gif), key("GIFs")),
+        (Only::Kind(ItemKind::Image), key("Images")),
+        (Only::Fits, key("Fits My Screen")),
+        (Only::Optimizable, key("Needs Optimizing")),
+    ];
+
+    pub fn is_kind(self) -> bool {
+        return matches!(self, Only::Kind(_));
+    }
+
+    fn holds(self, item: &Item) -> bool {
+        return match self {
+            Only::Favorites => item.favorite,
+            Only::Kind(kind) => item.kind == kind,
+            Only::Fits => item.fits,
+            Only::Optimizable => item.optimizable,
+        };
+    }
+}
+
+pub fn favorite_title(favorite: bool) -> &'static str {
+    return if favorite {
+        key("Remove from Favorites")
+    } else {
+        key("Add to Favorites")
+    };
 }
 
 impl Layout {
@@ -212,10 +265,8 @@ impl Within {
         return match self {
             Within::All => TAG_ALL,
             Within::Unfiled => TAG_UNFILED,
-            Within::Folder(id) => library
-                .folder_ids
-                .iter()
-                .position(|other| *other == id)
+            Within::Folder(_) => self
+                .folder(library)
                 .and_then(|index| isize::try_from(index).ok())
                 .unwrap_or(TAG_ALL),
         };
@@ -231,45 +282,71 @@ impl Within {
             .map_or(Within::All, |id| Within::Folder(*id));
     }
 
-    fn holds(self, library: &Library, folder: Option<usize>) -> bool {
+    pub fn folder(self, library: &Library) -> Option<usize> {
         return match self {
-            Within::All => true,
-            Within::Unfiled => folder.is_none(),
-            Within::Folder(id) => {
-                folder.and_then(|index| library.folder_ids.get(index)) == Some(&id)
-            }
+            Within::Folder(id) => library.folder_ids.iter().position(|other| *other == id),
+            Within::All | Within::Unfiled => None,
         };
     }
 }
 
 pub struct Filter {
     pub scope: Scope,
-    pub folder: Option<usize>,
     pub within: Within,
     pub sort: Sort,
-    pub kind: Option<ItemKind>,
+    pub only: Vec<Only>,
     pub query: String,
     pub layout: Layout,
     pub playlist: Option<PlaylistId>,
 }
 
 impl Filter {
+    pub fn toggle(&mut self, only: Only) {
+        if let Some(position) = self.only.iter().position(|other| *other == only) {
+            self.only.remove(position);
+            return;
+        }
+        self.only.push(only);
+        let kinds = |list: &[Only]| list.iter().filter(|only| only.is_kind()).count();
+        if kinds(&self.only) == kinds(&Only::ALL.map(|(only, _)| only)) {
+            self.only.retain(|only| !only.is_kind());
+        }
+    }
+
+    pub fn narrowed(&self) -> bool {
+        return !self.only.is_empty() || !self.query.trim().is_empty();
+    }
+
+    pub fn clear(&mut self) {
+        self.only.clear();
+        self.query.clear();
+    }
+
     pub fn visible(&self, library: &Library) -> Vec<usize> {
-        let query = self.query.trim().to_lowercase();
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let (kinds, rest): (Vec<Only>, Vec<Only>) =
+            self.only.iter().partition(|only| only.is_kind());
+        let folder = self.within.folder(library);
         let mut indices: Vec<usize> = library
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| match self.folder {
-                Some(folder) => item.folder == Some(folder),
-                None => self.within.holds(library, item.folder),
+            .filter(|(_, item)| match self.within {
+                Within::All => true,
+                Within::Unfiled => item.folder.is_none(),
+                Within::Folder(_) => folder.is_some() && item.folder == folder,
             })
-            .filter(|(_, item)| self.kind.is_none_or(|kind| item.kind == kind))
-            .filter(|(_, item)| query.is_empty() || item.title.to_lowercase().contains(&query))
+            .filter(|(_, item)| kinds.is_empty() || kinds.iter().any(|only| only.holds(item)))
+            .filter(|(_, item)| rest.iter().all(|only| only.holds(item)))
+            .filter(|(_, item)| {
+                let title = item.title.to_lowercase();
+                return words.iter().all(|word| title.contains(word));
+            })
             .map(|(index, _)| index)
             .collect();
         let items = &library.items;
-        indices.sort_by(|one, two| self.sort.compare(library, &items[*one], &items[*two]));
+        indices.sort_by(|one, two| self.sort.compare(&items[*one], &items[*two]));
         return indices;
     }
 }

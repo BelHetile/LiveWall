@@ -190,6 +190,11 @@ define_class!(
             selected(|ui, index| unbind(ui.library.items[index].id));
         }
 
+        #[unsafe(method(favorite:))]
+        fn favorite(&self, _sender: Option<&AnyObject>) {
+            context::toggle_favorite();
+        }
+
         #[unsafe(method(optimize:))]
         fn optimize_item(&self, _sender: Option<&AnyObject>) {
             context::optimize();
@@ -343,6 +348,7 @@ type Shown = (ItemId, bool, bool, usize);
 struct Controls {
     play: Retained<NSButton>,
     listen: Retained<NSButton>,
+    favorite: Retained<NSButton>,
     markers: Retained<NSStackView>,
     wallpaper: Retained<NSButton>,
     destination: Retained<NSPopUpButton>,

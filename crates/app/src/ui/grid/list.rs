@@ -25,11 +25,12 @@ const DASH: &str = "—";
 const BAR_WIDTH: CGFloat = 80.0;
 const ICON: CGFloat = 16.0;
 const ICON_GAP: CGFloat = 5.0;
-const COLUMNS: [(Column, CGFloat, CGFloat); 4] = [
-    (Column::Name, 260.0, 160.0),
-    (Column::Folder, 160.0, 100.0),
-    (Column::Kind, 100.0, 90.0),
-    (Column::Added, 130.0, 50.0),
+const COLUMNS: [(Column, CGFloat, CGFloat); 5] = [
+    (Column::Name, 260.0, 150.0),
+    (Column::Folder, 120.0, 78.0),
+    (Column::Kind, 100.0, 78.0),
+    (Column::Size, 70.0, 60.0),
+    (Column::Added, 100.0, 82.0),
 ];
 
 define_class!(
@@ -90,13 +91,14 @@ pub(super) fn list_table(mtm: MainThreadMarker) -> Retained<NSTableView> {
     );
     for (column, width, minimum) in COLUMNS {
         let id = ns(column.id());
-        let sort =
-            NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&id), column != Column::Added);
         let entry = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &id);
         entry.setTitle(&ns(&tr(column.title())));
         entry.setMinWidth(minimum);
         entry.setWidth(width);
-        entry.setSortDescriptorPrototype(Some(&sort));
+        if let Some(by) = column.sort() {
+            let sort = NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&id), by.ascends());
+            entry.setSortDescriptorPrototype(Some(&sort));
+        }
         table.addTableColumn(&entry);
     }
     return table;
@@ -145,6 +147,7 @@ pub(super) fn list_cell(
         let value = match column {
             Column::Folder => folder.map_or(DASH, |folder| &folder.name),
             Column::Kind => &cell.kind,
+            Column::Size => &cell.size,
             _ => &cell.added,
         };
         let field = text(value, &secondary);

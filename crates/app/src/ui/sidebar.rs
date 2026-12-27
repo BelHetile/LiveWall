@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::i18n::tr;
 use crate::ui::controls::{self, KEY_ENTER, KEY_RETURN};
-use crate::ui::state::privacy_title;
+use crate::ui::state::{Within, privacy_title};
 use crate::ui::view::{FolderLock, Library};
 use crate::ui::{UI, commit, context, dialogs, folders, layout, ns, picker, submit, update};
 
@@ -40,6 +40,7 @@ struct FolderRow {
 enum Row {
     Header(String),
     All(usize),
+    Unfiled(usize),
     Folder(FolderRow),
 }
 
@@ -69,7 +70,7 @@ impl DropTarget {
 impl SidebarSource {
     fn drop_target(&self, row: isize) -> Option<DropTarget> {
         return match self.row_at(row)? {
-            Row::All(_) => Some(DropTarget::Unfiled),
+            Row::All(_) | Row::Unfiled(_) => Some(DropTarget::Unfiled),
             Row::Folder(folder) if !folder.sealed => Some(DropTarget::Folder(folder.index)),
             _ => None,
         };
@@ -214,7 +215,7 @@ define_class!(
 
         #[unsafe(method(tableView:shouldSelectRow:))]
         fn should_select(&self, _table: &NSTableView, row: isize) -> Bool {
-            Bool::new(matches!(self.row_at(row), Some(Row::All(_) | Row::Folder(_))))
+            Bool::new(matches!(self.row_at(row), Some(Row::All(_) | Row::Unfiled(_) | Row::Folder(_))))
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
@@ -222,12 +223,17 @@ define_class!(
             let ivars = self.ivars();
             if !ivars.syncing.get() {
                 match self.row_at(ivars.table.selectedRow()) {
-                    Some(Row::All(_)) => commit(|ui| ui.filter.folder = None),
+                    Some(Row::All(_)) => commit(|ui| ui.filter.within = Within::All),
+                    Some(Row::Unfiled(_)) => commit(|ui| ui.filter.within = Within::Unfiled),
                     Some(Row::Folder(row)) if row.sealed => {
                         crate::app::with(crate::app::App::request_unlock);
                         commit(|_| {});
                     }
-                    Some(Row::Folder(row)) => commit(|ui| ui.filter.folder = Some(row.index)),
+                    Some(Row::Folder(row)) => commit(|ui| {
+                        if let Some(id) = ui.library.folder_ids.get(row.index) {
+                            ui.filter.within = Within::Folder(*id);
+                        }
+                    }),
                     _ => {}
                 }
             }
@@ -481,6 +487,17 @@ fn cell(mtm: MainThreadMarker, row: &Row) -> Retained<NSView> {
                 Some(*count),
             );
         }
+        Row::Unfiled(count) => {
+            let image = controls::symbol("tray");
+            item_cell(
+                mtm,
+                &cell,
+                &tr("Unfiled"),
+                image.as_deref(),
+                None,
+                Some(*count),
+            );
+        }
         Row::Folder(row) => {
             item_cell(
                 mtm,
@@ -672,10 +689,12 @@ impl Sidebar {
         };
     }
 
-    pub fn reload(&self, library: &Library, selected: Option<usize>) {
+    pub fn reload(&self, library: &Library, within: Within) {
         let ivars = self.source.ivars();
         let mut rows = vec![Row::Header(tr("Library")), Row::All(library.items.len())];
         if !library.folders.is_empty() {
+            let unfiled = library.items.iter().filter(|item| item.folder.is_none());
+            rows.push(Row::Unfiled(unfiled.count()));
             rows.push(Row::Header(tr("Folders")));
         }
         for (index, name) in library.folders.iter().enumerate() {
@@ -697,8 +716,10 @@ impl Sidebar {
                 sealed,
             }));
         }
+        let selected = within.folder(library);
         let position = rows.iter().position(|row| match row {
-            Row::All(_) => selected.is_none(),
+            Row::All(_) => within == Within::All,
+            Row::Unfiled(_) => within == Within::Unfiled,
             Row::Folder(folder) => Some(folder.index) == selected,
             Row::Header(_) => false,
         });

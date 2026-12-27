@@ -45,9 +45,9 @@ use proto::{ErrorCode, Request, Response, ResponseBody};
 
 use crate::app::{self, App};
 use crate::i18n::{Arg, tr, trf};
-use crate::model::{ItemId, ItemKind};
+use crate::model::{Browse, ItemId, Layout, Sort, SortBy};
 use crate::platform::{cancel_timer, schedule_block};
-use crate::ui::state::{Column, Filter, Layout, Scope, Sort, Within};
+use crate::ui::state::{Filter, Only, Scope, Within};
 use crate::ui::view::{Library, Thumbs};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -80,11 +80,6 @@ impl Ui {
         let Some(library) = app::with(|app| view::build(app, thumbs)) else {
             return;
         };
-        let folder = self
-            .filter
-            .folder
-            .and_then(|index| self.library.folder_ids.get(index))
-            .copied();
         let sealed = self.library.unlocked && !library.unlocked;
         self.library = library;
         if self
@@ -93,22 +88,16 @@ impl Ui {
         {
             self.selected = None;
         }
-        self.filter.folder = folder
-            .and_then(|id| {
-                self.library
-                    .folder_ids
-                    .iter()
-                    .position(|other| *other == id)
-            })
-            .filter(|index| !self.library.sealed(*index));
-        if let Within::Folder(id) = self.filter.within
-            && self
-                .library
-                .folder_ids
-                .iter()
-                .position(|other| *other == id)
-                .is_none_or(|index| self.library.sealed(index))
-        {
+        let gone = match self.filter.within {
+            Within::All => false,
+            Within::Unfiled => self.library.folders.is_empty(),
+            Within::Folder(_) => self
+                .filter
+                .within
+                .folder(&self.library)
+                .is_none_or(|index| self.library.sealed(index)),
+        };
+        if gone {
             self.filter.within = Within::All;
         }
         if let Scope::Space(space) = self.filter.scope
@@ -144,10 +133,8 @@ impl Ui {
 
     fn reveal_item(&mut self, mtm: MainThreadMarker, index: usize) {
         if !self.filter.visible(&self.library).contains(&index) {
-            self.filter.folder = None;
             self.filter.within = Within::All;
-            self.filter.kind = None;
-            self.filter.query.clear();
+            self.filter.clear();
             self.toolbar.show_query("");
             self.refresh(mtm);
         }
@@ -172,7 +159,7 @@ impl Ui {
 
     fn refresh(&mut self, _mtm: MainThreadMarker) {
         self.toolbar.reload(&self.library, &self.filter);
-        self.sidebar.reload(&self.library, self.filter.folder);
+        self.sidebar.reload(&self.library, self.filter.within);
         self.grid.reload(&self.library, &self.filter, self.selected);
         self.strip
             .reload(&self.library, &self.filter, self.selected);
@@ -223,6 +210,14 @@ impl Ui {
         return index
             .and_then(|index| self.library.items.get(index))
             .map(|item| item.id);
+    }
+
+    fn save_browse(&self) {
+        let browse = Browse {
+            layout: self.filter.layout,
+            sort: self.filter.sort,
+        };
+        app::with(|app| app.set_browse(browse));
     }
 
     fn choose(&mut self, id: Option<ItemId>, reveal: bool) {
@@ -306,7 +301,7 @@ pub fn show_in_dock(mtm: MainThreadMarker, visible: bool) {
     }
 }
 
-fn initial_filter(library: &Library) -> Filter {
+fn initial_filter(library: &Library, browse: Browse) -> Filter {
     let scope = match env("LW_UI_SCOPE")
         .and_then(|value| value.parse::<usize>().ok())
         .and_then(|number| number.checked_sub(1))
@@ -314,20 +309,23 @@ fn initial_filter(library: &Library) -> Filter {
         Some(space) if space < library.desktops => Scope::Space(space),
         _ => Scope::All,
     };
-    let folder = env("LW_UI_FOLDER")
+    let within = env("LW_UI_FOLDER")
         .and_then(|name| library.folders.iter().position(|folder| *folder == name))
-        .filter(|index| !library.sealed(*index));
+        .filter(|index| !library.sealed(*index))
+        .map_or(Within::All, |index| {
+            Within::Folder(library.folder_ids[index])
+        });
     return Filter {
         scope,
-        folder,
-        within: Within::All,
-        sort: Sort::new(Column::Name, true),
-        kind: None,
+        within,
+        sort: browse.sort,
+        only: Vec::new(),
         query: env("LW_UI_SEARCH").unwrap_or_default(),
         layout: match env("LW_UI_LAYOUT").as_deref() {
             Some("small") => Layout::Small,
             Some("list") => Layout::List,
-            _ => Layout::Large,
+            Some("large") => Layout::Large,
+            _ => browse.layout,
         },
         playlist: env("LW_UI_PLAYLIST")
             .and_then(|name| {
@@ -375,9 +373,10 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     };
     let mode = app::with(|app| app.settings().appearance.mode).unwrap_or_default();
     windows::set_appearance(mtm, mode);
-    let filter = initial_filter(&library);
+    let browse = app::with(|app| app.settings().browse).unwrap_or_default();
+    let filter = initial_filter(&library, browse);
     let sidebar = sidebar::Sidebar::new(mtm);
-    sidebar.reload(&library, filter.folder);
+    sidebar.reload(&library, filter.within);
     let mut inspector = inspector::Inspector::new(mtm);
     let selected = env("LW_UI_SELECT")
         .and_then(|title| library.items.iter().find(|item| item.title == title))
@@ -403,7 +402,6 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let menus = menus::Menus::new(mtm);
     let toolbar = toolbar::Toolbar::new(mtm);
     toolbar.reload(&library, &filter);
-    toolbar.show_layout(filter.layout);
     toolbar.show_query(&filter.query);
     window.setToolbar(Some(&toolbar.bar));
     if !restored {
@@ -515,26 +513,45 @@ fn set_layout(layout: Layout) {
         if ui.filter.layout != layout {
             ui.filter.layout = layout;
             ui.grid.set_layout(layout, ui.selected);
-            ui.toolbar.show_layout(layout);
+            ui.toolbar.show_view(&ui.filter);
+            ui.save_browse();
         }
     });
+}
+
+fn sort_by(by: SortBy) {
+    let mut sort = None;
+    update(|ui, _| sort = Some(ui.filter.sort.pick(by)));
+    if let Some(sort) = sort {
+        set_sort(sort);
+    }
 }
 
 fn set_sort(sort: Sort) {
     update(|ui, mtm| {
         if ui.filter.sort != sort {
             ui.filter.sort = sort;
+            ui.save_browse();
             ui.refresh(mtm);
         }
     });
 }
 
-fn set_kind(kind: Option<ItemKind>) {
+fn toggle_only(tag: isize) {
+    let Some((only, _)) = usize::try_from(tag).ok().and_then(|tag| Only::ALL.get(tag)) else {
+        return;
+    };
     update(|ui, mtm| {
-        if ui.filter.kind != kind {
-            ui.filter.kind = kind;
-            ui.refresh(mtm);
-        }
+        ui.filter.toggle(*only);
+        ui.refresh(mtm);
+    });
+}
+
+fn clear_filters() {
+    update(|ui, mtm| {
+        ui.filter.clear();
+        ui.toolbar.show_query("");
+        ui.refresh(mtm);
     });
 }
 

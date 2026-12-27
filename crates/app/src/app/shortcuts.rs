@@ -384,6 +384,9 @@ impl App {
             .shortcut_lock_back
             .filter(|lock| self.library.item(lock.item).is_some());
         let plan = hotkey_toggle(scope, on_desktop, on_lock, desktop_back, lock_back);
+        if plan.desktop == Some(DesktopMove::Show) || plan.lock == Some(LockMove::Show) {
+            self.library.mark_used(item);
+        }
         if let Some(step) = plan.desktop {
             self.move_desktop(item, space.as_deref(), step);
             if self.library.placement.shortcut_unlinked

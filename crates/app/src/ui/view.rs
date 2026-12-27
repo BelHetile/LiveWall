@@ -4,13 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use objc2::AnyThread;
 use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::NSImage;
 use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope};
 use uuid::Uuid;
 
 use crate::app::{self, App};
+use crate::engine::display::Display;
 use crate::engine::still;
 use crate::media::thumb;
 use crate::model::{self, ItemId, ItemKind};
@@ -18,6 +19,8 @@ use crate::paths::DirKind;
 use crate::playlist::{self, EntryId, PlaylistId};
 use crate::ui::ns;
 use crate::ui::state::Scope;
+
+const MAX_STRETCH: f64 = 1.25;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Settings {
@@ -30,6 +33,7 @@ pub struct Settings {
     pub zoom: f64,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct Item {
     pub id: ItemId,
     pub title: String,
@@ -38,6 +42,9 @@ pub struct Item {
     pub folder: Option<usize>,
     pub image: Option<Retained<NSImage>>,
     pub added: jiff::Timestamp,
+    pub used: Option<jiff::Timestamp>,
+    pub favorite: bool,
+    pub fits: bool,
     pub settings: Settings,
     pub modes: BTreeMap<FillMode, Geometry>,
     pub changed: bool,
@@ -410,12 +417,23 @@ fn runs(app: &App, spaces: &[String]) -> (Vec<Run>, Vec<Option<usize>>) {
     return (runs, running);
 }
 
+fn fits(item: &model::Item, screen: Option<&Display>) -> bool {
+    let Some(screen) = screen.filter(|_| item.width > 0 && item.height > 0) else {
+        return true;
+    };
+    let size = screen.frame.size;
+    let stretch = (size.width * screen.scale / f64::from(item.width))
+        .max(size.height * screen.scale / f64::from(item.height));
+    return stretch <= MAX_STRETCH;
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
     let model = app.library();
     let defaults = app.settings();
     let unlocked = app.is_unlocked();
     let folders = app::visible_folders(model, unlocked);
+    let screen = MainThreadMarker::new().map(Display::main);
     let folder_ids: Vec<Uuid> = folders.iter().map(|folder| folder.id).collect();
     let items: Vec<Item> = app::visible_items(model, unlocked)
         .into_iter()
@@ -439,6 +457,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                     .and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
                 image: thumbs.image(app, item),
                 added: item.added_at,
+                used: item.used_at,
+                favorite: item.favorite,
+                fits: fits(item, screen.as_ref()),
                 settings: Settings {
                     volume: f64::from(item.volume),
                     muted: item.muted,

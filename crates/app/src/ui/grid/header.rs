@@ -9,13 +9,13 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSSortDescriptor};
 
 use crate::i18n::{key, tr};
-use crate::ui::state::{Column, Filter, Within};
+use crate::ui::state::{Column, Filter, Only, Within};
 use crate::ui::{controls, ns};
 
 use super::source::GridSource;
 
 const BUTTON: CGFloat = 18.0;
-const ARROW: CGFloat = 20.0;
+const EDGE: CGFloat = 4.0;
 
 pub(super) struct HeaderIvars {
     buttons: [(Column, Retained<NSButton>); 2],
@@ -72,10 +72,7 @@ impl Header {
 
     pub(super) fn show(&self, table: &NSTableView, filter: &Filter) {
         for (column, button) in &self.ivars().buttons {
-            let active = match column {
-                Column::Folder => filter.within != Within::All,
-                _ => filter.kind.is_some(),
-            };
+            let active = *column == Column::Kind && filter.only.iter().copied().any(Only::is_kind);
             let (symbol, color) = if active {
                 (
                     "line.3.horizontal.decrease.circle.fill",
@@ -88,16 +85,21 @@ impl Header {
             button.setContentTintColor(Some(&color));
         }
         if let Some(folder) = table.tableColumnWithIdentifier(&ns(Column::Folder.id()))
-            && folder.isHidden() != filter.folder.is_some()
+            && folder.isHidden() != (filter.within != Within::All)
         {
-            folder.setHidden(filter.folder.is_some());
+            folder.setHidden(filter.within != Within::All);
             table.sizeToFit();
         }
-        let sort = NSSortDescriptor::sortDescriptorWithKey_ascending(
-            Some(&ns(filter.sort.by.id())),
-            filter.sort.ascending,
-        );
-        let sorts = NSArray::from_retained_slice(&[sort]);
+        let sorted = Column::ALL
+            .into_iter()
+            .find(|column| column.sort() == Some(filter.sort.by))
+            .map(|column| {
+                NSSortDescriptor::sortDescriptorWithKey_ascending(
+                    Some(&ns(column.id())),
+                    filter.sort.ascending,
+                )
+            });
+        let sorts = NSArray::from_retained_slice(sorted.as_slice());
         if table.sortDescriptors() != sorts {
             table.setSortDescriptors(&sorts);
         }
@@ -111,10 +113,10 @@ impl Header {
         for (column, button) in &self.ivars().buttons {
             let index = table.columnWithIdentifier(&ns(column.id()));
             let rect = self.headerRectOfColumn(index);
-            button.setHidden(rect.size.width < BUTTON + ARROW);
+            button.setHidden(rect.size.width < BUTTON + EDGE);
             button.setFrame(CGRect::new(
                 CGPoint::new(
-                    rect.origin.x + rect.size.width - ARROW - BUTTON,
+                    rect.origin.x + rect.size.width - EDGE - BUTTON,
                     rect.origin.y + (rect.size.height - BUTTON) / 2.0,
                 ),
                 CGSize::new(BUTTON, BUTTON),

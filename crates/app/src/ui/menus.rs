@@ -10,8 +10,8 @@ use proto::HotkeyAction;
 
 use crate::app::{self, Parts};
 use crate::i18n::{key, tr};
-use crate::model::ItemKind;
-use crate::ui::state::{Layout, Scope, playlist_title, privacy_title, wallpaper_title};
+use crate::model::{ItemKind, Layout};
+use crate::ui::state::{Scope, favorite_title, playlist_title, privacy_title, wallpaper_title};
 use crate::ui::{
     UI, Ui, context, controls, dialogs, inspector, later, ns, settings, submit, update,
 };
@@ -135,6 +135,11 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
             .zip(ui.selected_index())
             .is_some_and(|(playlist, index)| playlist.holds(index));
         menu_item.setTitle(&ns(&tr(playlist_title(ticked))));
+        return selected.is_some();
+    }
+    if action == sel!(toggleFavorite:) {
+        let favorite = selected.is_some_and(|item| item.favorite);
+        menu_item.setTitle(&ns(&tr(favorite_title(favorite))));
         return selected.is_some();
     }
     if action == sel!(lockFrame:) {
@@ -269,6 +274,11 @@ define_class!(
         #[unsafe(method(togglePlaylist:))]
         fn toggle_playlist(&self, _sender: Option<&AnyObject>) {
             context::toggle_playlist();
+        }
+
+        #[unsafe(method(toggleFavorite:))]
+        fn toggle_favorite(&self, _sender: Option<&AnyObject>) {
+            context::toggle_favorite();
         }
 
         #[unsafe(method(resetSettings:))]
@@ -613,6 +623,13 @@ impl Menus {
                     None,
                 ),
                 separator(mtm),
+                item(
+                    mtm,
+                    &tr(favorite_title(false)),
+                    Some(sel!(toggleFavorite:)),
+                    Some(object),
+                    None,
+                ),
                 item(
                     mtm,
                     &tr(playlist_title(false)),

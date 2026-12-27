@@ -19,12 +19,12 @@ use objc2_foundation::{
 };
 
 use crate::app::Parts;
-use crate::model::ItemId;
+use crate::model::{ItemId, Sort};
 use crate::ui::controls::{
     KEY_COMMA, KEY_DELETE, KEY_DIGITS, KEY_ENTER, KEY_ESCAPE, KEY_FORWARD_DELETE, KEY_GRAVE,
     KEY_PERIOD, KEY_RETURN, KEY_SPACE,
 };
-use crate::ui::state::{Column, KINDS, Scope, Sort};
+use crate::ui::state::{Column, Scope};
 use crate::ui::{Ui, context, filters, frame, ns, strip, toggle_play, update};
 
 use super::list::list_cell;
@@ -100,9 +100,12 @@ define_class!(
 
         #[unsafe(method(kind:))]
         fn kind(&self, sender: &NSMenuItem) {
-            if let Some((kind, _)) = usize::try_from(sender.tag()).ok().and_then(|index| KINDS.get(index)) {
-                crate::ui::set_kind(*kind);
-            }
+            crate::ui::toggle_only(sender.tag());
+        }
+
+        #[unsafe(method(clearFilters:))]
+        fn clear_filters(&self, _sender: Option<&NSButton>) {
+            crate::ui::clear_filters();
         }
     }
 
@@ -123,9 +126,9 @@ define_class!(
                 return;
             }
             if let Some(sort) = table.sortDescriptors().firstObject()
-                && let Some(column) = sort.key().and_then(|key| Column::from_id(&key.to_string()))
+                && let Some(by) = sort.key().and_then(|key| Column::from_id(&key.to_string())?.sort())
             {
-                crate::ui::set_sort(Sort::new(column, sort.ascending()));
+                crate::ui::set_sort(Sort { by, ascending: sort.ascending() });
             }
         }
     }
@@ -249,7 +252,7 @@ define_class!(
         fn perform(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             let files = context::dragged_files(info);
             let accepted = !files.is_empty();
-            update(move |ui, _| context::import(ui, files, ui.filter.folder));
+            update(move |ui, _| context::import(ui, files, ui.filter.within.folder(&ui.library)));
             accepted
         }
     }

@@ -2,14 +2,14 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSColor, NSFont, NSImageView, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton,
-    NSStackViewGravity, NSUserInterfaceLayoutOrientation, NSView,
+    NSAccessibility, NSColor, NSFont, NSImageView, NSLayoutConstraintOrientation, NSMenu,
+    NSMenuItem, NSPopUpButton, NSStackViewGravity, NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_foundation::NSArray;
 use proto::{FillMode, HotkeyScope};
 
 use crate::i18n::{Arg, tr, trf};
-use crate::ui::state::{Marker, TAG_ALL, desktop_name, markers, wallpaper_title};
+use crate::ui::state::{Marker, TAG_ALL, desktop_name, favorite_title, markers, wallpaper_title};
 use crate::ui::view::{Item, Library, Settings};
 use crate::ui::{controls, folders, ns};
 
@@ -26,6 +26,7 @@ impl Inspector {
         sync_placement(controls, item);
         self.sync_actions(controls, library, item);
         sync_library(controls, library, item);
+        sync_favorite(controls, item);
         self.sync_shortcut(controls, library, item);
         self.sync_markers(controls, library, index);
         self.sync_player(settings);
@@ -185,6 +186,21 @@ fn sync_placement(controls: &Controls, item: &Item) {
 fn sync_library(controls: &Controls, library: &Library, item: &Item) {
     controls.reset.setEnabled(item.changed);
     fill_folders(&controls.folder, library, item.folder);
+}
+
+fn sync_favorite(controls: &Controls, item: &Item) {
+    let (symbol, color) = if item.favorite {
+        ("heart.fill", NSColor::controlAccentColor())
+    } else {
+        ("heart", NSColor::secondaryLabelColor())
+    };
+    let title = ns(&tr(favorite_title(item.favorite)));
+    controls
+        .favorite
+        .setImage(controls::symbol(symbol).as_deref());
+    controls.favorite.setContentTintColor(Some(&color));
+    controls.favorite.setToolTip(Some(&title));
+    controls.favorite.setAccessibilityLabel(Some(&title));
 }
 
 fn marker_view(mtm: MainThreadMarker, marker: &Marker) -> Retained<NSView> {

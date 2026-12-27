@@ -63,7 +63,8 @@ make install
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
   New files land in the folder you are viewing. Folders live in the sidebar: created private right away if you
   like, renamed in place, given an SF Symbol or your own image and a Finder tag color (or any hex color), and filled
-  by dragging wallpapers or files onto them. Search, grid and list views; Delete removes the selected wallpaper after asking.
+  by dragging wallpapers or files onto them. Search, grid and list views, sorting, filters and
+  favorites; Delete removes the selected wallpaper after asking.
 - **Per-wallpaper settings:** **Fill, Fit, Stretch, Center** or **Custom** (position and zoom), volume, mute and
   playback speed. The inspector preview can play with sound while the desktop copy stays silent.
 - **Transitions:** fade, wipe, wave, grow, directional sweeps and more between wallpapers, rendered on the GPU.

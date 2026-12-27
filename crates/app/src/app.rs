@@ -18,7 +18,7 @@ use crate::i18n;
 use crate::import;
 use crate::media::optimize;
 use crate::menu::{Menu, MenuAction, MenuState};
-use crate::model::{FolderId, Item, ItemId, Library, Settings, apply_patch};
+use crate::model::{Browse, FolderId, Item, ItemId, Library, Settings, apply_patch};
 use crate::paths::Paths;
 use crate::platform::hotkeys::{Hotkeys, Owner};
 use crate::platform::observe::Observers;
@@ -442,6 +442,11 @@ impl App {
 
     pub fn settings(&self) -> &Settings {
         return &self.settings;
+    }
+
+    pub fn set_browse(&mut self, browse: Browse) {
+        self.settings.browse = browse;
+        self.save_settings();
     }
 
     pub fn paused(&self) -> bool {

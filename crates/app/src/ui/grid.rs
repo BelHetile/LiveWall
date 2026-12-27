@@ -5,17 +5,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
-    NSCollectionView, NSColor, NSDragOperation, NSFont, NSFontTextStyleHeadline, NSImage,
+    NSButton, NSCollectionView, NSColor, NSDragOperation, NSFont, NSFontTextStyleHeadline, NSImage,
     NSIndexPathNSCollectionViewAdditions, NSScrollView, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
 use objc2_core_foundation::{CGFloat, CGRect};
 use objc2_foundation::{NSArray, NSCopying, NSDictionary, NSIndexPath, NSIndexSet, NSSet};
-use uuid::Uuid;
 
 use crate::i18n::{self, tr};
-use crate::model::{ItemId, ItemKind};
-use crate::ui::state::{Filter, Layout, duration, markers};
+use crate::model::{ItemId, ItemKind, Layout, SortBy};
+use crate::ui::state::{Filter, Within, duration, markers};
 use crate::ui::view::{Item, Library};
 use crate::ui::{context, folders, inspector, layout, motion, ns};
 
@@ -37,12 +36,14 @@ const LINE_GAP: CGFloat = 24.0;
 const INSET: CGFloat = 20.0;
 const MOVES: usize = 300;
 const EMPTY_GAP: CGFloat = 4.0;
+const CLEAR_GAP: CGFloat = 12.0;
 
 #[derive(Clone)]
 struct Cell {
     title: String,
     meta: String,
     kind: String,
+    size: String,
     folder: Option<Folder>,
     added: String,
     progress: Option<f64>,
@@ -82,6 +83,7 @@ impl Cell {
         return self.title == other.title
             && self.meta == other.meta
             && self.kind == other.kind
+            && self.size == other.size
             && self.folder == other.folder
             && self.added == other.added
             && self.image == other.image
@@ -98,15 +100,20 @@ pub struct Grid {
     scroll: Retained<NSScrollView>,
     list: Retained<NSScrollView>,
     header: Retained<Header>,
-    empty: Retained<NSStackView>,
+    empty: Empty,
     ghosts: RefCell<Vec<Retained<NSView>>>,
-    folder: std::cell::Cell<Option<Uuid>>,
+    within: std::cell::Cell<Within>,
     actions: Retained<context::ContextActions>,
 }
 
-fn meta(item: &Item) -> String {
+fn size(item: &Item) -> String {
+    return i18n::bytes(i64::try_from(item.bytes).unwrap_or(i64::MAX));
+}
+
+fn meta(item: &Item, by: SortBy) -> String {
     let kind = tr(inspector::kind_name(item.kind));
     let detail = match item.kind {
+        _ if by == SortBy::Size => Some(size(item)),
         ItemKind::Video | ItemKind::Gif if item.duration > 0.0 => Some(duration(item.duration)),
         _ => inspector::resolution(item),
     };
@@ -116,7 +123,25 @@ fn meta(item: &Item) -> String {
     };
 }
 
-fn empty(mtm: MainThreadMarker) -> Retained<NSStackView> {
+struct Empty {
+    view: Retained<NSStackView>,
+    hint: Retained<NSTextField>,
+    clear: Retained<NSButton>,
+}
+
+impl Empty {
+    fn show(&self, empty: bool, narrowed: bool) {
+        self.view.setHidden(!empty);
+        self.clear.setHidden(!narrowed);
+        self.hint.setStringValue(&ns(&if narrowed {
+            tr("Nothing matches the search or filters.")
+        } else {
+            tr("Add wallpapers or drag files here.")
+        }));
+    }
+}
+
+fn empty(mtm: MainThreadMarker, target: &AnyObject) -> Empty {
     let headline = unsafe {
         NSFont::preferredFontForTextStyle_options(NSFontTextStyleHeadline, &NSDictionary::new())
     };
@@ -124,21 +149,30 @@ fn empty(mtm: MainThreadMarker) -> Retained<NSStackView> {
     let heading = NSTextField::labelWithString(&ns(&tr("No Wallpapers")), mtm);
     heading.setFont(Some(&headline));
     heading.setTextColor(Some(&secondary));
-    let hint = NSTextField::labelWithString(
-        &ns(&tr(
-            "Add wallpapers, or try a different search, filter or folder.",
-        )),
-        mtm,
-    );
+    let hint = NSTextField::labelWithString(&ns(""), mtm);
     hint.setTextColor(Some(&secondary));
+    let clear = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &ns(&tr("Clear Filters")),
+            Some(target),
+            Some(sel!(clearFilters:)),
+            mtm,
+        )
+    };
     let empty = NSStackView::new(mtm);
     empty.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
     empty.setSpacing(EMPTY_GAP);
     empty.addArrangedSubview(&heading);
     empty.addArrangedSubview(&hint);
+    empty.addArrangedSubview(&clear);
+    empty.setCustomSpacing_afterView(CLEAR_GAP, &hint);
     empty.setHidden(true);
     empty.setTranslatesAutoresizingMaskIntoConstraints(false);
-    return empty;
+    return Empty {
+        view: empty,
+        hint,
+        clear,
+    };
 }
 
 fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
@@ -161,20 +195,32 @@ fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
             let item = &library.items[*index];
             return Cell {
                 title: item.title.clone(),
-                meta: meta(item),
+                meta: meta(item, filter.sort.by),
                 kind: tr(inspector::kind_name(item.kind)),
+                size: size(item),
                 folder: item.folder.and_then(|index| places.get(index)).cloned(),
                 added: i18n::date(item.added),
                 progress: item.progress,
                 image: item.image.clone(),
-                markers: markers(library, *index, filter.scope)
-                    .into_iter()
-                    .map(|marker| Mark {
-                        icon: marker.icon,
-                        short: marker.short,
-                        tip: marker.tip,
-                        active: marker.active,
+                markers: item
+                    .favorite
+                    .then(|| Mark {
+                        icon: "heart.fill",
+                        short: None,
+                        tip: tr("Favorites"),
+                        active: false,
                     })
+                    .into_iter()
+                    .chain(
+                        markers(library, *index, filter.scope)
+                            .into_iter()
+                            .map(|marker| Mark {
+                                icon: marker.icon,
+                                short: marker.short,
+                                tip: marker.tip,
+                                active: marker.active,
+                            }),
+                    )
                     .collect(),
                 ticked: playlist.is_some_and(|playlist| playlist.holds(*index)),
             };
@@ -212,10 +258,10 @@ impl Grid {
             root.addSubview(pane);
             layout::pin(pane, &root, 0.0);
         }
-        let empty = empty(mtm);
-        root.addSubview(&empty);
-        layout::center(&empty, &root);
         let object: &AnyObject = &source;
+        let empty = empty(mtm, object);
+        root.addSubview(&empty.view);
+        layout::center(&empty.view, &root);
         unsafe {
             table.setTarget(Some(object));
             table.setDoubleAction(Some(sel!(open:)));
@@ -231,7 +277,7 @@ impl Grid {
             header,
             empty,
             ghosts: RefCell::new(Vec::new()),
-            folder: std::cell::Cell::new(None),
+            within: std::cell::Cell::new(Within::All),
             actions: context::ContextActions::new(mtm),
         };
     }
@@ -417,16 +463,12 @@ impl Grid {
             .collect();
         let position = selected.and_then(|id| ids.iter().position(|other| *other == id));
         let ivars = self.source.ivars();
-        let folder = filter
-            .folder
-            .and_then(|folder| library.folder_ids.get(folder))
-            .copied();
-        let switched = self.folder.replace(folder) != folder;
+        let switched = self.within.replace(filter.within) != filter.within;
         let shows = !self.list.isHidden();
         let before = self.visible_tiles();
         let old_cells = ivars.cells.replace(cells);
         let old_ids = ivars.ids.replace(ids);
-        self.empty.setHidden(!visible.is_empty());
+        self.empty.show(visible.is_empty(), filter.narrowed());
         if *ivars.ids.borrow() == old_ids {
             self.refill(&old_cells);
             self.update_progress();

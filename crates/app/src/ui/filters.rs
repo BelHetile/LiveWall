@@ -5,7 +5,7 @@ use objc2_app_kit::{NSMenu, NSMenuItem};
 
 use crate::i18n::{key, tr};
 use crate::ui::controls;
-use crate::ui::state::{Filter, KINDS, Within};
+use crate::ui::state::{Filter, Only, Within};
 use crate::ui::view::Library;
 
 pub fn folder_menu(
@@ -45,11 +45,13 @@ pub fn kind_menu(
     action: Sel,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
-    for (tag, (kind, title)) in (0..).zip(KINDS) {
-        let item = controls::menu_item(mtm, &tr(title), Some(action), Some(target));
-        item.setTag(tag);
-        item.setState(controls::state(filter.kind == kind));
-        menu.addItem(&item);
+    for (tag, (only, title)) in (0..).zip(Only::ALL) {
+        if only.is_kind() {
+            let item = controls::menu_item(mtm, &tr(title), Some(action), Some(target));
+            item.setTag(tag);
+            item.setState(controls::state(filter.only.contains(&only)));
+            menu.addItem(&item);
+        }
     }
     return menu;
 }

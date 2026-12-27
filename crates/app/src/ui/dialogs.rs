@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::app;
 use crate::i18n::{self, Arg, tr, trf, trp};
 use crate::playlist::PlaylistId;
+use crate::ui::state::Within;
 use crate::ui::{UI, context, controls, later, layout, ns, strip, submit};
 
 const NAME_WIDTH: f64 = 260.0;
@@ -139,12 +140,11 @@ pub fn new_folder(mtm: MainThreadMarker) {
                 return;
             };
             ui.reload(mtm);
-            ui.filter.folder = ui
-                .library
-                .folder_ids
-                .iter()
-                .position(|other| *other == folder)
-                .filter(|index| !ui.library.sealed(*index));
+            let within = Within::Folder(folder);
+            let open = within
+                .folder(&ui.library)
+                .is_some_and(|index| !ui.library.sealed(index));
+            ui.filter.within = if open { within } else { Within::All };
             ui.refresh(mtm);
         });
     });
@@ -267,7 +267,11 @@ pub fn add_files(mtm: MainThreadMarker) {
             .flat_map(|path| context::media_in(Path::new(&path.to_string())))
             .collect();
         later(move |ui, _| {
-            let folder = ui.filter.folder.filter(|index| !ui.library.sealed(*index));
+            let folder = ui
+                .filter
+                .within
+                .folder(&ui.library)
+                .filter(|index| !ui.library.sealed(*index));
             context::import(ui, paths, folder);
         });
     };

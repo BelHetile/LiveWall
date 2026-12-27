@@ -355,6 +355,8 @@ mod tests {
             still_time: 2.0,
             optimized: false,
             hotkey: None,
+            favorite: false,
+            used_at: None,
             width: 0,
             height: 0,
             duration: 0.0,

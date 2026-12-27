@@ -38,6 +38,7 @@ struct Transport {
 
 struct Header {
     view: Retained<NSStackView>,
+    favorite: Retained<NSButton>,
     markers: Retained<NSStackView>,
 }
 
@@ -206,7 +207,7 @@ fn wire(control: &NSControl, target: &AnyObject, action: Sel) {
     }
 }
 
-fn header(mtm: MainThreadMarker, item: &Item) -> Header {
+fn header(mtm: MainThreadMarker, item: &Item, target: &AnyObject) -> Header {
     let small_font = font(NSFont::smallSystemFontSize());
     let secondary = NSColor::secondaryLabelColor();
     let headline = unsafe {
@@ -226,15 +227,25 @@ fn header(mtm: MainThreadMarker, item: &Item) -> Header {
     primary.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     details.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    let favorite = symbol_button(mtm, "heart");
+    wire(&favorite, target, sel!(favorite:));
+    let top = controls::stack(
+        mtm,
+        &[&title, &favorite],
+        NSUserInterfaceLayoutOrientation::Horizontal,
+    );
+    title.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
     let marker_row = controls::stack(mtm, &[], NSUserInterfaceLayoutOrientation::Horizontal);
     let view = controls::stack(
         mtm,
-        &[&title, &primary, &details, &marker_row],
+        &[&top, &primary, &details, &marker_row],
         NSUserInterfaceLayoutOrientation::Vertical,
     );
     view.setCustomSpacing_afterView(8.0, &details);
+    layout::pin_horizontal(&top, &view, 0.0);
     return Header {
         view,
+        favorite,
         markers: marker_row,
     };
 }
@@ -249,7 +260,7 @@ impl Inspector {
         layout::aspect_ratio(&preview, PREVIEW_ASPECT);
 
         let transport = self.transport(mtm, item);
-        let header = header(mtm, item);
+        let header = header(mtm, item, &self.target);
         let actions = self.actions(mtm, item);
         let playback = self.playback(mtm);
         let placement = self.placement(mtm);
@@ -291,6 +302,7 @@ impl Inspector {
         self.controls = Some(Controls {
             play: transport.play,
             listen: transport.listen,
+            favorite: header.favorite,
             markers: header.markers,
             wallpaper: actions.wallpaper,
             destination: actions.destination,

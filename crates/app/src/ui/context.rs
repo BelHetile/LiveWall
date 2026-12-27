@@ -15,7 +15,7 @@ use crate::app::{self, Parts};
 use crate::i18n::{Arg, tr, trf};
 use crate::model::ItemId;
 use crate::playlist::EntryId;
-use crate::ui::state::{Scope, TAG_ALL, desktop_name, playlist_title};
+use crate::ui::state::{Scope, TAG_ALL, desktop_name, favorite_title, playlist_title};
 use crate::ui::view::Item;
 use crate::ui::{UI, Ui, controls, dialogs, ns, strip, submit, update};
 
@@ -48,6 +48,11 @@ define_class!(
         #[unsafe(method(togglePlaylist:))]
         fn toggle_playlist(&self, _sender: Option<&AnyObject>) {
             toggle_playlist();
+        }
+
+        #[unsafe(method(toggleFavorite:))]
+        fn toggle_favorite(&self, _sender: Option<&AnyObject>) {
+            toggle_favorite();
         }
 
         #[unsafe(method(optimize:))]
@@ -97,6 +102,15 @@ pub fn place(scope: Scope, parts: Parts) {
 
 pub fn toggle_playlist() {
     selected(|ui, id| strip::toggle(ui, id));
+}
+
+pub fn toggle_favorite() {
+    selected(|ui, id| {
+        let favorite = ui
+            .selected_index()
+            .is_some_and(|index| ui.library.items[index].favorite);
+        submit(move |app| Some(app.set_favorite(id, !favorite)));
+    });
 }
 
 pub fn optimize() {
@@ -158,6 +172,12 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
         );
         menu.addItem(&lock);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&controls::menu_item(
+            mtm,
+            &tr(favorite_title(item.favorite)),
+            Some(sel!(toggleFavorite:)),
+            Some(target),
+        ));
         let ticked = ui
             .library
             .playlist(ui.filter.playlist)

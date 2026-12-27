@@ -160,6 +160,8 @@ async fn import_one(
         still_time: 0.0,
         optimized: false,
         hotkey: None,
+        favorite: false,
+        used_at: None,
         width: prepared.probe.width,
         height: prepared.probe.height,
         duration: prepared.probe.duration,

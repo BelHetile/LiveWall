@@ -53,6 +53,9 @@ impl App {
         }
         self.end_run(target);
         self.apply_target(item, target);
+        if let Some(id) = item {
+            self.library.mark_used(id);
+        }
         self.commit(transition);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
     }
@@ -81,6 +84,7 @@ impl App {
             self.end_run(&target);
             self.apply_target(Some(item), &target);
         }
+        self.library.mark_used(item);
         self.commit(None);
         return ok(&serde_json::json!({ "applied": item.to_string() }));
     }
@@ -144,6 +148,7 @@ impl App {
         };
         self.library.placement.lock = Some(assignment);
         self.library.placement.shortcut_unlinked = false;
+        self.library.mark_used(item);
         self.save_and_reapply();
         return ok(&serde_json::json!({ "lock": item.to_string(), "time": assignment.time }));
     }
@@ -257,6 +262,7 @@ impl App {
         };
         self.library.placement.default.item = Some(ids[index]);
         self.library.remember(None, Some(ids[index]));
+        self.library.mark_used(ids[index]);
         self.commit(transition);
         return ok(&serde_json::json!({ "item": ids[index].to_string() }));
     }

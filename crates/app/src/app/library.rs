@@ -420,6 +420,15 @@ impl App {
         );
     }
 
+    pub fn set_favorite(&mut self, id: ItemId, favorite: bool) -> Response {
+        let Some(entry) = self.library.item_mut(id) else {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        };
+        entry.favorite = favorite;
+        self.persist_library();
+        return ok(&serde_json::json!({ "item": id.to_string(), "favorite": favorite }));
+    }
+
     pub(super) fn rename_item(&mut self, id: &str, title: &str) -> Result<Response, Response> {
         let id = parse_item(id)?;
         if !self.library.rename_item(id, title.to_string()) {
@@ -499,6 +508,8 @@ mod tests {
             still_time: 2.0,
             optimized: false,
             hotkey: None,
+            favorite: false,
+            used_at: None,
             width: 0,
             height: 0,
             duration: 0.0,
