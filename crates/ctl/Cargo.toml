@@ -2,7 +2,7 @@
 name = "lwctl"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Command-line control client for LiveWall"
 
 [[bin]]
