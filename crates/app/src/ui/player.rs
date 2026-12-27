@@ -79,6 +79,12 @@ impl ArtView {
         return this;
     }
 
+    fn release_artwork(&self) {
+        let ivars = self.ivars();
+        crate::engine::layer::without_actions(|| unsafe { ivars.image.setContents(None) });
+        ivars.shown.borrow_mut().take();
+    }
+
     pub fn show(&self, index: Option<usize>, image: Option<&NSImage>) {
         let ivars = self.ivars();
         ivars.index.set(index);
@@ -128,6 +134,12 @@ fn command(
 }
 
 impl Player {
+    pub fn release_artwork(&self) {
+        self.art.release_artwork();
+        self.desktop.release_artwork();
+        self.lock.release_artwork();
+    }
+
     pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Self {
         let art = ArtView::new(mtm, CGSize::new(ART, ART), ART / 2.0);
         let title = widgets::label(mtm, "", 13.0, &Weight::Semibold, &NSColor::labelColor());

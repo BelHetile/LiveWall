@@ -39,10 +39,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
       - name: Unit and offline integration tests
-        run: |
-          cargo test --workspace --locked --lib --bins
-          cargo test --locked -p livewall-workshop --test workshop_flow
-          cargo test --locked -p lwctl --test workshop_cli
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
+
+      - name: Installer rollback fixtures
+        run: bash scripts/test-install.sh
 
       - name: Compile desktop, media, hotkey, IPC and tint E2E tests
         # These control the active desktop. Run them in a disposable logged-in macOS session,

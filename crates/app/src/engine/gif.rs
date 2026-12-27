@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -20,6 +21,7 @@ use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 const FRAME_CACHE_BUDGET: usize = 512 * 1024 * 1024;
+static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
 
 pub struct GifNode {
     pub item: ItemId,
@@ -27,7 +29,12 @@ pub struct GifNode {
     pub playing: bool,
     pub layers: LayerSet,
     source: CFRetained<CGImageSource>,
-    delays: Vec<f64>,
+    timeline: Timeline,
+    fps_limit: Option<u32>,
+    origin: Option<Instant>,
+    elapsed: f64,
+    presented: Option<Instant>,
+    tick_token: Option<u64>,
     frames: Vec<Option<CFRetained<CGImage>>>,
     frame_bytes: Vec<usize>,
     total_bytes: usize,
@@ -50,7 +57,12 @@ impl GifNode {
             playing: false,
             layers: LayerSet::default(),
             source,
-            delays,
+            timeline: Timeline::new(&delays),
+            fps_limit: None,
+            origin: None,
+            elapsed: 0.0,
+            presented: None,
+            tick_token: None,
             frames: (0..count).map(|_| None).collect(),
             frame_bytes: vec![0; count],
             total_bytes: 0,
@@ -77,7 +89,10 @@ impl GifNode {
             return;
         }
         self.playing = true;
-        self.schedule();
+        let now = Instant::now();
+        self.origin = Some(now);
+        self.presented = Some(now);
+        self.schedule(now);
     }
 
     pub fn pause(&mut self) {
@@ -85,8 +100,11 @@ impl GifNode {
             return;
         }
         self.playing = false;
-        self.paused_since = Some(Instant::now());
-        cancel_timer(self.timer.take());
+        let now = Instant::now();
+        self.elapsed = self.phase(now);
+        self.origin = None;
+        self.paused_since = Some(now);
+        self.cancel();
     }
 
     pub fn paused_seconds(&self) -> f64 {
@@ -103,23 +121,55 @@ impl GifNode {
         self.total_bytes = 0;
     }
 
-    pub fn tick(&mut self) {
-        if !self.playing {
-            return;
+    pub fn set_fps_limit(&mut self, limit: Option<u32>) {
+        if self.fps_limit != limit {
+            self.fps_limit = limit;
+            if self.playing {
+                // Don't reset the animation phase when changing power source or disabling the cap.
+                self.schedule(Instant::now());
+            }
         }
-        let count = self.delays.len();
-        if count == 0 {
-            return;
-        }
-        self.index = (self.index + 1) % count;
-        self.show_current();
-        self.schedule();
     }
 
-    fn schedule(&mut self) {
-        let delay = self.delays.get(self.index).copied().unwrap_or(GIF_DEFAULT_DELAY);
+    pub fn tick(&mut self, token: u64) {
+        if !self.playing || self.tick_token != Some(token) {
+            return;
+        }
+        let now = Instant::now();
+        let phase = self.phase(now);
+        let index = self.timeline.frame(phase);
+        if index != self.index {
+            self.index = index;
+            self.show_current();
+            self.presented = Some(now);
+        }
+        self.schedule(Instant::now());
+    }
+
+    fn phase(&self, now: Instant) -> f64 {
+        let passed = self.origin.map_or(0.0, |origin| now.saturating_duration_since(origin).as_secs_f64());
+        self.timeline.phase(self.elapsed + passed)
+    }
+
+    fn cancel(&mut self) {
+        self.tick_token = None;
+        cancel_timer(self.timer.take());
+    }
+
+    fn schedule(&mut self, now: Instant) {
+        self.cancel();
+        if self.timeline.count() < 2 {
+            return;
+        }
+        let phase = self.phase(now);
+        let since_presentation =
+            self.presented.map_or(f64::INFINITY, |when| now.saturating_duration_since(when).as_secs_f64());
+        let next = if self.timeline.frame(phase) == self.index { self.timeline.next_boundary(phase) } else { 0.0 };
+        let delay = next_delay(next, since_presentation, self.fps_limit);
         let item = self.item;
-        self.timer = Some(schedule_timer(delay, false, move || Event::GifTick { item }));
+        let token = NEXT_TICK.fetch_add(1, Ordering::Relaxed);
+        self.tick_token = Some(token);
+        self.timer = Some(schedule_timer(delay, false, move || Event::GifTick { item, token }));
     }
 
     fn show_current(&mut self) {
@@ -168,8 +218,59 @@ impl GifNode {
     }
 }
 
+impl Drop for GifNode {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// A cumulative timeline lets the scheduler skip display frames instead of slowing an animation.
+/// Even when a timer fires late (e.g. after UI work), no burst of old frames is decoded.
+struct Timeline {
+    boundaries: Vec<f64>,
+}
+
+impl Timeline {
+    fn new(delays: &[f64]) -> Self {
+        let mut boundaries = Vec::with_capacity(delays.len() + 1);
+        boundaries.push(0.0);
+        let mut at = 0.0;
+        for delay in delays {
+            at += *delay;
+            boundaries.push(at);
+        }
+        Self { boundaries }
+    }
+
+    fn count(&self) -> usize {
+        self.boundaries.len().saturating_sub(1)
+    }
+
+    fn phase(&self, elapsed: f64) -> f64 {
+        let total = self.boundaries.last().copied().unwrap_or(0.0);
+        if total > 0.0 { elapsed.rem_euclid(total) } else { 0.0 }
+    }
+
+    fn frame(&self, phase: f64) -> usize {
+        self.boundaries
+            .partition_point(|boundary| *boundary <= phase)
+            .saturating_sub(1)
+            .min(self.count().saturating_sub(1))
+    }
+
+    fn next_boundary(&self, phase: f64) -> f64 {
+        self.boundaries.get(self.frame(phase) + 1).map_or(GIF_DEFAULT_DELAY, |end| end - phase)
+    }
+}
+
+fn next_delay(to_boundary: f64, since_presentation: f64, limit: Option<u32>) -> f64 {
+    let throttle = limit.map_or(0.0, |fps| 1.0 / f64::from(fps.max(1)) - since_presentation);
+    to_boundary.max(throttle).max(0.001)
+}
+
 fn delay_seconds(unclamped: Option<f64>, delay: Option<f64>) -> f64 {
-    let Some(raw) = unclamped.filter(|value| *value > 0.0).or(delay.filter(|value| *value > 0.0)) else {
+    let valid = |value: &f64| value.is_finite() && *value > 0.0;
+    let Some(raw) = unclamped.filter(valid).or(delay.filter(valid)) else {
         return GIF_DEFAULT_DELAY;
     };
     if raw < GIF_TINY_DELAY {
@@ -231,6 +332,31 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         return (a - b).abs() < 1e-9;
+    }
+
+    #[test]
+    fn adaptive_gif_skips_frames_without_changing_loop_time() {
+        let timeline = Timeline::new(&[0.02, 0.02, 0.02, 0.02]);
+        let step = next_delay(timeline.next_boundary(0.0), 0.0, Some(30));
+        assert!(approx(step, 1.0 / 30.0));
+        assert_eq!(timeline.frame(timeline.phase(step)), 1);
+        assert_eq!(timeline.frame(timeline.phase(step * 2.0)), 3, "one intermediate image is skipped");
+        assert_eq!(timeline.frame(timeline.phase(0.081)), 0, "source loop period is unchanged");
+        let step = next_delay(timeline.next_boundary(0.0), 0.0, Some(60));
+        assert!(approx(step, 0.02), "do not accelerate slower animations");
+        assert!(approx(next_delay(0.16, 0.0, Some(30)), 0.16), "respect variable frame durations");
+        assert!(approx(next_delay(0.02, 0.0, None), 0.02), "off restores native GIF timing");
+    }
+
+    #[test]
+    fn adaptive_gif_does_not_freeze_a_two_frame_loop_and_changes_caps_live() {
+        let timeline = Timeline::new(&[0.02, 0.02]);
+        let slower = next_delay(0.02, 0.0, Some(30));
+        assert_eq!(timeline.frame(timeline.phase(slower)), 1);
+        let phase = timeline.phase(slower + 0.01);
+        assert_eq!(timeline.frame(phase), 0, "loop remains on its original clock");
+        assert!(next_delay(0.0, 0.01, Some(60)) < next_delay(0.0, 0.01, Some(30)));
+        assert!(approx(next_delay(0.0, 0.01, None), 0.001));
     }
 
     #[test]

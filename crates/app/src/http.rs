@@ -12,12 +12,11 @@ const FORM: &str = "application/x-www-form-urlencoded";
 
 type Answer = Result<Vec<u8>, String>;
 
+mod limited;
+pub use limited::{browse, details, preview};
+
 pub async fn get(url: &str) -> Answer {
     return settle(start(url, None)).await;
-}
-
-pub async fn post(url: &str, form: &str) -> Answer {
-    return settle(start(url, Some(form))).await;
 }
 
 async fn settle(started: Result<oneshot::Receiver<Answer>, String>) -> Answer {

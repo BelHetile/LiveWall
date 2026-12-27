@@ -22,7 +22,12 @@ You need an Apple Silicon Mac with macOS 15 or newer, the Command Line Tools (`x
 ./scripts/build.sh --install   # also copy to /Applications and launch
 ```
 
-The workspace has five crates:
+Both install paths stage and validate the app before replacing the old version. If LiveWall cannot quit cleanly,
+installation stops. In a failed replacement, the old copy is restored; interruption by a power loss or SIGKILL
+during the move may leave a recovery copy in a hidden `.LiveWall.install.*` directory under Applications.
+If that occurs, inspect and recover `Previous.app` before removing the stale installer lock or retrying.
+
+The workspace has six crates:
 
 - `crates/app` — the app (`LiveWall`): wallpaper engine, library window, menu bar item, IPC server.
 - `crates/scene` — Wallpaper Engine scenes: packages, textures, the shader translator (GLSL to WGSL), particles,
@@ -31,24 +36,44 @@ The workspace has five crates:
 - `crates/workshop` — Workshop search and what LiveWall reads from DepotDownloader. No network code of its own.
 - `crates/ctl` — `lwctl`, the command-line client.
 - `crates/proto` — the IPC types shared by the app and `lwctl`.
+- `crates/qa` — portable core regression tests for app modules that do not need AppKit.
 
 ## Tests
 
+Safe, native CI checks on macOS (do not launch LiveWall or change the desktop):
+
 ```bash
-cargo test --workspace --lib                       # unit tests
-scripts/fixtures.sh                                # test media into target/fixtures (needs ffmpeg)
-LW_E2E=1 cargo test -p livewall --test e2e_desktop
-LW_E2E=1 cargo test -p livewall --test e2e_hotkeys
-LW_E2E=1 cargo test -p livewall --test e2e_ipc
-LW_E2E=1 cargo test -p livewall --test e2e_media
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
+cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
+cargo test --locked -p livewall --features test-support --tests --no-run
+bash scripts/test-install.sh                       # fake bundles and mocks; no Applications writes
 ```
 
-The end-to-end suites need a logged-in desktop session, run the app with a temporary data directory and change
-the real desktop picture (restored when they finish). Before running them:
+On Linux, use the portable protocol, parser, CLI and core suite:
 
-- run `scripts/fixtures.sh` (`e2e_desktop` and `e2e_media` skip without its videos);
-- `e2e_media` expects `ffmpeg`, `yt-dlp` and `deno` from Homebrew (`brew install ffmpeg yt-dlp deno`);
-- `e2e_hotkeys` needs the default shortcuts free, so quit your own LiveWall first.
+```bash
+cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl
+```
+
+The opt-in end-to-end suites launch the real app and may change your desktop, hotkeys or other system state.
+Run one test process at a time in a **disposable, logged-in macOS user account**, not regular CI or your
+personal session. Quit any other LiveWall first. Generate local fixtures with `bash scripts/fixtures.sh` (FFmpeg);
+the media suite also expects `yt-dlp` and `deno`. See [the native user QA matrix](QA_USER.md) for safety limits.
+
+```bash
+LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_desktop -- --test-threads=1
+LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_hotkeys -- --test-threads=1
+LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_media -- --test-threads=1
+LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_ipc -- --test-threads=1
+cargo test --locked -p livewall --features test-support --test e2e_ipc -- --ignored --test-threads=1
+cargo test --locked -p livewall --features test-support --test e2e_wallpaper_tint -- --ignored --test-threads=1
+cargo test --locked -p livewall --features test-support --test e2e_adaptive_fps -- --ignored --test-threads=1
+```
+
+Separate test data and socket paths do not isolate macOS desktop, login items, privacy settings, system audio
+or global shortcuts. Do not use personal media or a real Steam account in automated runs. A compiled or skipped
+E2E test is not a native runtime pass.
 
 The scene crate can check itself against the wallpapers you have subscribed to. The test unpacks and draws every one
 of them; it does nothing without these paths:
@@ -68,8 +93,7 @@ LIVEWALL_DATA_DIR=/tmp/lw LIVEWALL_SOCKET=/tmp/lw.sock cargo run -p livewall --b
 ## Pull requests
 
 - Keep changes focused: one feature or fix per pull request.
-- `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --lib`
-  must pass; GitHub Actions runs them on every pull request.
+- The safe native CI checks above must pass; GitHub Actions runs them on every pull request and release.
 - Rust 2024 edition, `objc2` bindings for Apple frameworks; no Swift or Objective-C sources.
 - No files from Wallpaper Engine or from Workshop wallpapers: shaders, textures, fonts and scripts are read from the
   user's own copy while the app runs.

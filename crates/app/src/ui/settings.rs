@@ -61,6 +61,7 @@ const FRAME_RATES: [u32; 6] = [24, 30, 48, 60, 90, 120];
 const SCENE_RATE: isize = 26;
 const LISTEN: isize = 27;
 const WALLPAPER_TINT: isize = 28;
+const ADAPTIVE_FPS: isize = 29;
 const TINT_OPTIONS: [(&str, &str); 3] =
     [("Original Colors", "original"), ("macOS Accent", "macos-accent"), ("LiveWall Theme", "theme")];
 const RELEASES: [(&str, u32); 5] = [
@@ -108,6 +109,7 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         (HIDE_DESKTOP, Input::Flag(on)) => patch(json!({ "privacy": { "hide_desktop": on } })),
         (ROTATE, Input::Flag(on)) => patch(json!({ "auto_rotate": on })),
         (LISTEN, Input::Flag(on)) => patch(json!({ "scenes": { "listen": on } })),
+        (ADAPTIVE_FPS, Input::Flag(on)) => patch(json!({ "adaptive_fps": on })),
         (PAUSE, Input::Flag(on)) => {
             let mut map = serde_json::Map::new();
             for key in PAUSE_KEYS {
@@ -388,9 +390,9 @@ struct Locking {
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
         let General { page: general, pause, mut switches, mut popups } = general(mtm, location, target);
-        let (scenes, steam, scene_rate, listen) = scenes(mtm, target);
+        let (scenes, steam, scene_rate, listen, adaptive) = scenes(mtm, target);
         popups.push(scene_rate);
-        switches.push(listen);
+        switches.extend([listen, adaptive]);
         let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, &scenes, target);
         switches.extend(more_switches);
         popups.extend(more_popups);
@@ -542,6 +544,7 @@ impl Settings {
                 LOCK_IDLE => locks("lock_on_idle"),
                 HIDE_DESKTOP => locks("hide_desktop"),
                 LISTEN => values.pointer("/scenes/listen").and_then(Value::as_bool).unwrap_or(false),
+                ADAPTIVE_FPS => flag("adaptive_fps"),
                 _ => continue,
             };
             switch.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -583,12 +586,15 @@ impl Settings {
                     FRAME_RATES.iter().position(|value| *value == rate),
                     &format!("{rate} fps"),
                 ),
-                SCENE_RATE => show_choice(
-                    popup,
-                    SCENE_FPS.len(),
-                    SCENE_FPS.iter().position(|value| *value == scene_rate),
-                    &format!("{scene_rate} fps"),
-                ),
+                SCENE_RATE => {
+                    popup.setEnabled(!flag("adaptive_fps"));
+                    show_choice(
+                        popup,
+                        SCENE_FPS.len(),
+                        SCENE_FPS.iter().position(|value| *value == scene_rate),
+                        &format!("{scene_rate} fps"),
+                    );
+                }
                 RELEASE => show_choice(
                     popup,
                     RELEASES.len(),
@@ -934,7 +940,7 @@ type PlaybackPage = (
     Vec<Retained<NSPopUpButton>>,
 );
 
-type ScenesCard = (Retained<NSView>, SteamRows, Retained<NSPopUpButton>, Retained<NSSwitch>);
+type ScenesCard = (Retained<NSView>, SteamRows, Retained<NSPopUpButton>, Retained<NSSwitch>, Retained<NSSwitch>);
 
 fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
     let status = || {
@@ -945,6 +951,7 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
     let rate =
         choice(mtm, &SCENE_FPS.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), SCENE_RATE, target);
     let listen = switch(mtm, LISTEN, target);
+    let adaptive = switch(mtm, ADAPTIVE_FPS, target);
     let (files, account) = (status(), status());
     let get = widgets::compact(mtm, "Download", Some(sel!(sceneFiles:)), Some(target));
     let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
@@ -955,13 +962,19 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
         mtm,
         "Wallpaper Engine Scenes",
         &[
+            line(
+                mtm,
+                "Adaptive Frame Rate",
+                Some("Scenes, web and GIF: 30 on battery, 60 on AC. Videos unchanged."),
+                &adaptive,
+            ),
             line(mtm, "Frame Rate", Some("Higher is smoother and uses more energy"), &rate),
             line(mtm, "React to Sound", Some("Visualizers move to what your Mac plays"), &listen),
             line(mtm, "Scene Files", Some("Shared shaders and textures"), &files_row),
             line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
         ],
     );
-    return (form, SteamRows { files, get, account, sign_out }, rate, listen);
+    return (form, SteamRows { files, get, account, sign_out }, rate, listen, adaptive);
 }
 
 fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> PlaybackPage {
@@ -1220,6 +1233,16 @@ fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Ret
 #[cfg(test)]
 mod tint_tests {
     use super::*;
+
+    #[test]
+    fn adaptive_frame_rate_toggle_patches_the_live_setting() {
+        for on in [true, false] {
+            let Some(Change::Patch(value)) = change(ADAPTIVE_FPS, &Input::Flag(on)) else {
+                panic!("missing adaptive FPS patch");
+            };
+            assert_eq!(value, json!({ "adaptive_fps": on }));
+        }
+    }
 
     #[test]
     fn wallpaper_picker_maps_only_real_options_to_persistent_patches() {

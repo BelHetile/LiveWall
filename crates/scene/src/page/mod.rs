@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::bundle::PROJECT;
-use crate::files::{Files, inside};
+use crate::files::{Files, contained_existing, inside, inside_existing};
 use crate::spectrum::{BANDS, Levels};
 use crate::value;
 
@@ -55,7 +55,9 @@ fn is_media(path: &Path) -> bool {
 
 fn media_in(folder: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
-    let mut files: Vec<PathBuf> = entries.filter(|path| is_media(path) && path.is_file()).collect();
+    let mut files: Vec<PathBuf> = entries
+        .filter(|path| is_media(path) && contained_existing(folder, path).is_some_and(|resolved| resolved.is_file()))
+        .collect();
     files.sort();
     files.truncate(MAX_CHOSEN);
     return files;
@@ -65,19 +67,44 @@ fn listed(folder: &Path) -> Vec<String> {
     return media_in(folder).iter().map(|path| address(path)).collect();
 }
 
+fn chosen_root(folder: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(folder).ok()?.file_type().is_dir() {
+        return None;
+    }
+    let root = folder.join(CHOSEN);
+    let kind = std::fs::symlink_metadata(&root).ok()?.file_type();
+    return (kind.is_dir() && contained_existing(folder, &root).is_some()).then_some(root);
+}
+
 // Copies a file, or the pictures and films of a folder, to the page and gives the value its setting gets.
 pub fn take(folder: &Path, source: &Path) -> io::Result<String> {
     // Another name each time: a page may remember what it has loaded from the old one.
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_nanos());
     let name = source.file_name().ok_or_else(|| io::Error::other("nothing is chosen"))?.to_string_lossy();
     let own = format!("{CHOSEN}/{stamp:x}");
-    let place = folder.join(&own);
+    std::fs::create_dir_all(folder)?;
+    if !std::fs::symlink_metadata(folder)?.file_type().is_dir() {
+        return Err(io::Error::other("invalid page media directory"));
+    }
+    match std::fs::create_dir(folder.join(CHOSEN)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let root = chosen_root(folder).ok_or_else(|| io::Error::other("invalid page media directory"))?;
+    let place = root.join(format!("{stamp:x}"));
+    // Own the new directory exclusively; do not overwrite someone else's place.
+    std::fs::create_dir(&place)?;
     let (files, target) = if source.is_dir() {
-        (media_in(source), place.join(&*name))
+        let target = place.join(&*name);
+        if let Err(error) = std::fs::create_dir(&target) {
+            let _ = std::fs::remove_dir(&place);
+            return Err(error);
+        }
+        (media_in(source), target)
     } else {
         (vec![source.to_path_buf()], place.clone())
     };
-    std::fs::create_dir_all(&target)?;
     for file in files {
         if let Err(error) = std::fs::copy(&file, target.join(file.file_name().unwrap_or_default())) {
             let _ = std::fs::remove_dir_all(place);
@@ -90,7 +117,7 @@ pub fn take(folder: &Path, source: &Path) -> io::Result<String> {
 // Deletes the copies behind a value that is no longer used.
 pub fn discard(folder: &Path, value: &Value) {
     let own = value.as_str().and_then(|value| value.strip_prefix(CHOSEN)?.strip_prefix('/')?.split('/').next());
-    let place = own.filter(|own| !own.is_empty()).and_then(|own| inside(&folder.join(CHOSEN), own));
+    let place = own.filter(|own| !own.is_empty()).and_then(|own| inside(&chosen_root(folder)?, own));
     if let Some(place) = place {
         let _ = std::fs::remove_dir_all(place);
         // These go only if nothing else is in them.
@@ -101,7 +128,7 @@ pub fn discard(folder: &Path, value: &Value) {
 
 // The page itself, as the project names it.
 pub fn file(folder: &Path, note: &Value) -> Option<PathBuf> {
-    return inside(folder, note.get("file")?.as_str()?).filter(|file| file.is_file());
+    return inside_existing(folder, note.get("file")?.as_str()?).filter(|file| file.is_file());
 }
 
 pub fn note(folder: &Path) -> Value {
@@ -271,6 +298,32 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn chosen_page_media_does_not_copy_or_delete_through_escaping_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let page = dir.path().join("page");
+        let photos = dir.path().join("photos");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&photos).unwrap();
+        std::fs::create_dir_all(outside.join("keep")).unwrap();
+        std::fs::write(photos.join("inside.png"), b"own").unwrap();
+        std::fs::write(outside.join("keep/foreign.png"), b"unrelated").unwrap();
+        std::os::unix::fs::symlink(outside.join("keep/foreign.png"), photos.join("escape.png")).unwrap();
+        let copied = take(&page, &photos).unwrap();
+        assert_eq!(std::fs::read(page.join(&copied).join("inside.png")).unwrap(), b"own");
+        assert!(!page.join(&copied).join("escape.png").exists());
+        std::fs::remove_dir_all(page.join(CHOSEN)).unwrap();
+        std::os::unix::fs::symlink(&outside, page.join(CHOSEN)).unwrap();
+        assert!(take(&page, &photos).is_err());
+        discard(&page, &Value::String(format!("{CHOSEN}/keep/foreign.png")));
+        let linked_page = dir.path().join("linked-page");
+        std::os::unix::fs::symlink(&outside, &linked_page).unwrap();
+        assert!(take(&linked_page, &photos).is_err());
+        assert!(!outside.join(CHOSEN).exists());
+        assert_eq!(std::fs::read(outside.join("keep/foreign.png")).unwrap(), b"unrelated");
+    }
+
     #[test]
     fn chosen_files_move_in_and_out() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -339,6 +392,29 @@ mod tests {
             assert_eq!(run("log.length"), "0", "a page without a listener is left alone");
             run("window.wallpaperPropertyListener = { applyUserProperties() { throw new Error('oops'); } }; settle()");
             assert_eq!(run("log.join()"), "error Error: oops", "its mistakes stay its own");
+        });
+    }
+
+    #[test]
+    fn page_frame_rate_changes_while_running() {
+        let begin =
+            start(&Start { users: Map::new(), folders: BTreeMap::new(), fps: 30, loudness: 1.0, paused: false });
+        page(|run| {
+            run(&begin);
+            run(
+                "var drawn = 0; const loop = () => { drawn++; requestAnimationFrame(loop); }; requestAnimationFrame(loop);",
+            );
+            run("for (let now = 0; now < 1000; now += 1000 / 120) paint(now);");
+            let slow: i32 = run("drawn").parse().expect("number");
+            assert!((29..=31).contains(&slow));
+            run(&rate(60));
+            run("for (let now = 1000; now < 2000; now += 1000 / 120) paint(now);");
+            let fast: i32 = run("drawn").parse::<i32>().expect("number") - slow;
+            assert!((58..=61).contains(&fast), "{fast} frames on AC");
+            run(&rate(30));
+            run("for (let now = 2000; now < 3000; now += 1000 / 120) paint(now);");
+            let again = run("drawn").parse::<i32>().expect("number") - slow - fast;
+            assert!((29..=31).contains(&again), "{again} frames on battery");
         });
     }
 

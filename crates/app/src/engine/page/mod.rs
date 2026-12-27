@@ -4,6 +4,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -40,6 +41,7 @@ const HEALTHY: Duration = Duration::from_mins(1);
 const MAX_DEATHS: u32 = 3;
 const CRASHING: &str = "the page keeps crashing";
 const NO_FILE: &str = "its page is missing";
+static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
 
 pub struct PageNode {
     pub layers: LayerSet,
@@ -62,6 +64,9 @@ pub struct PageNode {
     paused_since: Option<Instant>,
     beat: Option<u32>,
     timer: Option<Retained<NSTimer>>,
+    tick_token: Option<u64>,
+    settle: Option<Retained<NSTimer>>,
+    settle_token: Option<u64>,
     listens: bool,
     ear: Option<Ear>,
     heard: Instant,
@@ -99,6 +104,9 @@ impl PageNode {
             paused_since: Some(Instant::now()),
             beat: None,
             timer: None,
+            tick_token: None,
+            settle: None,
+            settle_token: None,
             listens: false,
             ear: None,
             heard: Instant::now(),
@@ -222,12 +230,36 @@ impl PageNode {
         self.beat = beat;
         cancel_timer(self.timer.take());
         let item = self.item;
-        self.timer = beat.map(|fps| schedule_timer(1.0 / f64::from(fps), true, move || Event::PageTick { item }));
+        self.tick_token = beat.map(|_| NEXT_TICK.fetch_add(1, Ordering::Relaxed));
+        self.timer = beat
+            .zip(self.tick_token)
+            .map(|(fps, token)| schedule_timer(1.0 / f64::from(fps), true, move || Event::PageTick { item, token }));
     }
 
-    pub fn tick(&mut self) {
-        if !self.shown {
-            self.shoot();
+    fn settle(&mut self) {
+        if self.settle_token.is_none() && self.asked.is_none() {
+            let item = self.item;
+            let token = NEXT_TICK.fetch_add(1, Ordering::Relaxed);
+            self.settle_token = Some(token);
+            self.settle = Some(schedule_timer(SETTLE_SECONDS, false, move || Event::PageTick { item, token }));
+        }
+    }
+
+    fn cancel_settle(&mut self) {
+        self.settle_token = None;
+        cancel_timer(self.settle.take());
+    }
+
+    pub fn tick(&mut self, token: u64) {
+        if self.settle_token == Some(token) {
+            self.cancel_settle();
+            if !self.shown {
+                self.shoot();
+            }
+            return;
+        }
+        // A queued event from an earlier timer/view must not act on its replacement.
+        if self.tick_token != Some(token) || !self.shown {
             return;
         }
         let Some(view) = self.view.as_ref().filter(|view| self.pace.playing && view.keeps_up()) else { return };
@@ -298,10 +330,7 @@ impl PageNode {
                         view.run(&self.greeting(!self.pace.playing));
                     }
                 }
-                News::Drawn => {
-                    let item = self.item;
-                    schedule_timer(SETTLE_SECONDS, false, move || Event::PageTick { item });
-                }
+                News::Drawn => self.settle(),
                 News::Shot(picture) => change = self.receive(picture),
                 News::Listens(on) => self.listens = on,
                 News::Grip(grip) => self.grip = grip,
@@ -331,6 +360,7 @@ impl PageNode {
     fn receive(&mut self, picture: Option<CFRetained<CGImage>>) -> Change {
         let first = self.picture.is_none();
         let opened = !std::mem::replace(&mut self.shown, true);
+        self.cancel_settle();
         self.pictured = self.asked.take().unwrap_or(self.version);
         if let Some(picture) = picture {
             without_actions(|| {
@@ -398,12 +428,60 @@ impl PageNode {
     pub fn close(&mut self) {
         self.view = None;
         self.shown = false;
+        self.waiting = false;
+        self.asked = None;
+        self.listens = false;
+        self.grip = None;
+        self.pointer = None;
+        self.heard = Instant::now();
+        self.cancel_settle();
+        // Keep the most recent valid picture and associated version for the paused surface.
         self.wind();
     }
 }
 
 impl Drop for PageNode {
     fn drop(&mut self) {
+        self.cancel_settle();
         cancel_timer(self.timer.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn closing_a_page_invalidates_old_ticks_and_snapshot_request_but_keeps_picture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let item: Item = serde_json::from_value(json!({
+            "id": ItemId::nil(), "kind": "web", "path": dir.path(),
+            "title": "test", "added_at": "2024-01-01T00:00:00Z"
+        }))
+        .expect("item");
+        let mut page = PageNode::new(&item);
+        page.picture = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]);
+        let original = page.picture.clone().expect("picture");
+        page.shown = true;
+        page.waiting = true;
+        page.asked = Some(2);
+        page.version = 2;
+        page.pictured = 1;
+        page.listens = true;
+        page.pointer = Some(CGPoint::new(2.0, 3.0));
+        page.grip = Some([0.0, 0.0, 1.0, 1.0]);
+        page.beat = Some(30);
+        page.tick_token = Some(42);
+        page.settle_token = Some(43);
+        page.close();
+        page.tick(42);
+        page.tick(43);
+        assert!(page.asked.is_none() && page.settle_token.is_none() && page.tick_token.is_none());
+        assert!(!page.shown && !page.waiting && !page.listens);
+        assert!(page.pointer.is_none() && page.grip.is_none());
+        assert_eq!(page.pictured, 1);
+        assert_eq!(page.version, 2);
+        assert_eq!(page.picture.as_deref().map(std::ptr::from_ref), Some(std::ptr::from_ref(&*original)));
     }
 }

@@ -8,12 +8,16 @@ use serde_json::Value;
 use crate::{APP, Error};
 
 pub const DETAILS_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
-const BROWSE_URL: &str = "https://steamcommunity.com/workshop/browse/";
+pub const BROWSE_URL: &str = "https://steamcommunity.com/workshop/browse/";
 const PAGE_SIZE: u32 = 30;
+const MAX_DETAIL_ITEMS: usize = 100;
 const DATA_MARK: &str = "id=\"valve-ssr-data\"";
 const BROWSE_KEY: &str = "workshop_browse";
 const EVERYONE: &str = "Everyone";
 const PREVIEW_WIDTH: u32 = 480;
+const MAX_PREVIEW_URL: usize = 4096;
+const IMAGE_HOST: &str = "images.steamusercontent.com";
+const LEGACY_IMAGE_HOSTS: [&str; 2] = ["steamuserimages-a.akamaihd.net", "steamusercontent-a.akamaihd.net"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,7 +193,7 @@ impl Listed {
             id: Some(self.publishedfileid).filter(|id| *id > 0)?,
             kind: kind_of(&tags)?,
             title: if title.is_empty() { self.publishedfileid.to_string() } else { title.to_string() },
-            preview: Some(self.preview_url).filter(|url| url.starts_with("https://")),
+            preview: Some(self.preview_url).filter(|url| is_preview_url(url)),
             bytes: self.file_size,
             subscriptions: self.subscriptions,
             mature: tags.iter().any(|tag| tag == "Mature" || tag == "Questionable"),
@@ -245,6 +249,11 @@ pub fn parse(html: &str, page: u32) -> Result<Page, Error> {
             Some(BROWSE_KEY) if found.is_none() => {
                 let data = query.pointer_mut("/state/data").ok_or(Error::Unreadable)?.take();
                 check_result(data.get("eresult"))?;
+                // The server should only send one requested page. Do not build
+                // unbounded card data even from a response within the byte cap.
+                if data.get("results").and_then(Value::as_array).is_some_and(|items| items.len() > PAGE_SIZE as usize) {
+                    return Err(Error::Unreadable);
+                }
                 found = Some(serde_json::from_value(data).map_err(|_| Error::Unreadable)?);
             }
             Some("PlayerLinkDetails") => {
@@ -284,6 +293,9 @@ pub fn parse_details(json: &[u8]) -> Result<Vec<Entry>, Error> {
     let root: Value = serde_json::from_slice(json).map_err(|_| Error::Unreadable)?;
     check_result(root.pointer("/response/result"))?;
     let list = root.pointer("/response/publishedfiledetails").and_then(Value::as_array).ok_or(Error::Unreadable)?;
+    if list.len() > MAX_DETAIL_ITEMS {
+        return Err(Error::Unreadable);
+    }
     let ours = |item: &&Value| {
         item.get("consumer_app_id").and_then(as_number) == Some(u64::from(APP))
             && item.get("result").is_none_or(|value| as_number(value) == Some(1))
@@ -292,13 +304,50 @@ pub fn parse_details(json: &[u8]) -> Result<Vec<Entry>, Error> {
     return Ok(listed.filter_map(Listed::entry).collect());
 }
 
+// Require the literal HTTPS authority; no userinfo, IP, custom port, wildcard
+// subdomain, trailing dot, backslash, whitespace or escaped host can pass this.
+fn preview_host(url: &str) -> Option<&str> {
+    if url.len() > MAX_PREVIEW_URL || !url.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
+    {
+        return None;
+    }
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if !path.starts_with("ugc/") {
+        return None;
+    }
+    let known = host.eq_ignore_ascii_case(IMAGE_HOST)
+        || LEGACY_IMAGE_HOSTS.iter().any(|known| host.eq_ignore_ascii_case(known));
+    return known.then_some(host);
+}
+
+/// Only official Valve UGC CDN URLs are suitable for native Workshop previews.
+pub fn is_preview_url(url: &str) -> bool {
+    return preview_host(url).is_some();
+}
+
 pub fn small_preview(url: &str) -> String {
-    let host = url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or_default();
-    if host != "steamusercontent.com" && !host.ends_with(".steamusercontent.com") {
+    return sized_preview(url, PREVIEW_WIDTH);
+}
+
+pub fn sized_preview(url: &str, width: u32) -> String {
+    if !preview_host(url).is_some_and(|host| host.eq_ignore_ascii_case(IMAGE_HOST)) {
         return url.to_string();
     }
-    let gap = if url.contains('?') { '&' } else { '?' };
-    return format!("{url}{gap}imw={PREVIEW_WIDTH}&ima=fit&impolicy=Letterbox&letterbox=false");
+    let width = width.clamp(128, 1024);
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    // Steam metadata sometimes includes sizing parameters already. Do not
+    // request an old dimension or pass a second ambiguous sizing parameter.
+    let mut query: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .filter(|part| {
+            let key = part.split_once('=').map_or(*part, |(key, _)| key);
+            !["imw", "imh", "ima", "impolicy", "letterbox"].iter().any(|known| key.eq_ignore_ascii_case(known))
+        })
+        .collect();
+    let resize = format!("imw={width}&ima=fit&impolicy=Letterbox&letterbox=false");
+    query.push(&resize);
+    return format!("{base}?{}", query.join("&"));
 }
 
 #[cfg(test)]
@@ -447,5 +496,60 @@ mod tests {
         assert_eq!(small_preview("https://example.com/a.png"), "https://example.com/a.png");
         let other = "https://example.com/steamusercontent.com/a.png";
         assert_eq!(small_preview(other), other);
+        assert!(
+            sized_preview("https://images.steamusercontent.com/ugc/1/?imw=4096&a=b", 768).contains("?a=b&imw=768&")
+        );
+        assert!(!sized_preview("https://images.steamusercontent.com/ugc/1/?imw=4096", 768).contains("4096"));
+        assert!(sized_preview("https://images.steamusercontent.com/ugc/1/", u32::MAX).contains("?imw=1024&"));
+    }
+
+    #[test]
+    fn preview_url_rejects_untrusted_or_ambiguous_destinations() {
+        for url in [
+            "https://images.steamusercontent.com/ugc/123/abc/",
+            "https://IMAGES.STEAMUSERCONTENT.COM/ugc/123/abc/?a=b",
+            "https://steamuserimages-a.akamaihd.net/ugc/123/abc/",
+            "https://steamusercontent-a.akamaihd.net/ugc/123/abc/",
+        ] {
+            assert!(is_preview_url(url), "{url}");
+        }
+        for url in [
+            "http://images.steamusercontent.com/ugc/a",
+            "https://images.steamusercontent.com.evil.example/ugc/a",
+            "https://evil.images.steamusercontent.com/ugc/a",
+            "https://images.steamusercontent.com@127.0.0.1/ugc/a",
+            "https://evil.example/ugc/images.steamusercontent.com",
+            "https://images.steamusercontent.com:443/ugc/a",
+            "https://images.steamusercontent.com./ugc/a",
+            "https://images.steamusercontent.com%40evil.example/ugc/a",
+            "https://user:pass@images.steamusercontent.com/ugc/a",
+            "https://images.steamusercontent.com/redirect",
+            "https://images.steamusercontent.com/ugc/a#other",
+            "https://images.steamusercontent.com/ugc/a b",
+            r"https://images.steamusercontent.com\@127.0.0.1/ugc/a",
+            "https://[::1]/ugc/a",
+            "file:///tmp/ugc/a",
+        ] {
+            assert!(!is_preview_url(url), "{url}");
+        }
+        assert!(!is_preview_url(&format!("https://images.steamusercontent.com/ugc/{}", "a".repeat(4096))));
+    }
+
+    #[test]
+    fn overfilled_pages_and_detail_batches_are_not_rendered() {
+        let single = item("721000", "Lake", &["Video", "Everyone"]);
+        let oversized_page = json!({"total_count": 31, "results": vec![single.clone(); 31]});
+        assert_eq!(parse(&html(&oversized_page), 1), Err(Error::Unreadable));
+        let oversized_details = json!({"response": {"publishedfiledetails": vec![single; MAX_DETAIL_ITEMS + 1]}});
+        assert_eq!(parse_details(oversized_details.to_string().as_bytes()), Err(Error::Unreadable));
+    }
+
+    #[test]
+    fn untrusted_preview_does_not_remove_other_workshop_metadata() {
+        let mut bad = item("721000", "Lake", &["Video", "Everyone", "Nature"]);
+        bad["preview_url"] = json!("https://evil.example/image");
+        let page = parse(&html(&json!({"total_count": 1, "results": [bad]})), 1).expect("parsed");
+        assert_eq!(page.entries[0].title, "Lake");
+        assert_eq!(page.entries[0].preview, None);
     }
 }

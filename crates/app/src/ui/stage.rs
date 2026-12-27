@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -213,6 +213,7 @@ pub struct Stage {
     thumbs: RefCell<Vec<Retained<ThumbView>>>,
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
     shown: Option<PreviewRevision>,
+    seen: Cell<bool>,
 }
 
 fn over(mtm: MainThreadMarker, size: CGFloat, weight: &Weight) -> Retained<NSTextField> {
@@ -297,6 +298,7 @@ impl Stage {
             thumbs: RefCell::new(Vec::new()),
             player: None,
             shown: None,
+            seen: Cell::new(false),
         };
     }
 
@@ -320,6 +322,7 @@ impl Stage {
     }
 
     pub fn clear(&mut self) {
+        self.seen.set(false);
         self.shown = None;
         self.set_layer(None);
         // A dismissed stage must not retain an entire strip of private images or old labels.
@@ -333,6 +336,9 @@ impl Stage {
 
     // The window is covered or closed: nobody sees the video, so it rests.
     pub fn set_seen(&self, seen: bool) {
+        if self.seen.replace(seen) == seen {
+            return;
+        }
         if let Some((player, _)) = &self.player {
             unsafe {
                 if seen {
@@ -382,7 +388,9 @@ impl Stage {
         }
         unsafe {
             player.setMuted(true);
-            player.play();
+            if self.seen.get() {
+                player.play();
+            }
         }
         self.set_layer(Some(&layer));
         self.player = Some((player, looper));

@@ -271,7 +271,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
         return;
     }
     let job_dir = spec.incoming.join(&id);
-    if let Err(error) = std::fs::create_dir_all(&job_dir) {
+    if let Err(error) = std::fs::create_dir(&job_dir) {
         fail(&jobs, &id, format!("cannot create download dir: {error}"));
         return;
     }
@@ -393,11 +393,16 @@ fn fail(jobs: &Registry<String, JobState>, id: &String, reason: impl Into<String
 }
 
 fn find_output(dir: &Path) -> Option<PathBuf> {
+    // The external helper may produce links as well as media. Never move a
+    // symlink, nor resolve files from a replacement directory outside this job.
+    if !std::fs::symlink_metadata(dir).ok()?.file_type().is_dir() {
+        return None;
+    }
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let extension = path.extension().map(|value| value.to_string_lossy().to_ascii_lowercase());
@@ -415,6 +420,24 @@ fn find_output(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloaded_output_does_not_follow_links_out_of_its_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = dir.path().join("job");
+        std::fs::create_dir(&job).expect("job");
+        let outside = dir.path().join("outside.mp4");
+        std::fs::write(&outside, [1; 100]).expect("unrelated fixture");
+        std::os::unix::fs::symlink(&outside, job.join("large.mp4")).expect("link");
+        assert!(find_output(&job).is_none());
+        let own = job.join("small.mp4");
+        std::fs::write(&own, [1; 3]).expect("owned fixture");
+        assert_eq!(find_output(&job), Some(own));
+        let linked_job = dir.path().join("linked-job");
+        std::os::unix::fs::symlink(&job, &linked_job).expect("job link");
+        assert!(find_output(&linked_job).is_none());
+        assert_eq!(std::fs::read(outside).unwrap(), [1; 100]);
+    }
 
     #[test]
     fn height_is_clamped_to_the_spec_range() {

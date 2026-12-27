@@ -1530,5 +1530,21 @@
 	<string>Место импорта изменилось. Повторите попытку.</string>
 	<key>15 Minutes</key>
 	<string>15 минут</string>
+	<key>Adaptive Frame Rate</key>
+	<string>Адаптивная частота кадров</string>
+	<key>Scenes, web and GIF: 30 on battery, 60 on AC. Videos unchanged.</key>
+	<string>Сцены, веб и GIF: 30 от батареи, 60 от сети. Видео без изменений.</string>
+	<key>Steam sent an untrusted Workshop address.</key>
+	<string>Steam передал ненадёжный адрес Мастерской.</string>
+	<key>Steam sent an unexpected Workshop response type.</key>
+	<string>Steam вернул данные Мастерской неожиданного типа.</string>
+	<key>Steam sent a Workshop response that is too large.</key>
+	<string>Steam прислал слишком большой ответ Мастерской.</string>
+	<key>The Workshop request timed out. Try again.</key>
+	<string>Время ожидания ответа Мастерской истекло. Попробуйте ещё раз.</string>
+	<key>The Workshop connection was dropped.</key>
+	<string>Соединение с Мастерской было прервано.</string>
+	<key>Steam sent an empty Workshop response.</key>
+	<string>Steam прислал пустой ответ Мастерской.</string>
 </dict>
 </plist>

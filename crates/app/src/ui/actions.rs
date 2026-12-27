@@ -342,27 +342,31 @@ define_class!(
 
         #[unsafe(method(property:))]
         fn property(&self, sender: &NSControl) {
-            let tag = sender.tag();
-            if busy() {
-                return;
-            }
-            later(move |ui, _| {
-                if let Some((item, name, value)) = ui.inspector.property(tag) {
-                    let answer = app::with(|app| app.set_property(item, &name, Some(value)));
-                    if let Some(Err(response)) = answer {
-                        report(&response);
-                    }
-                }
+            let captured = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let (item, name, value) = ui.inspector.property(sender)?;
+                same_inspector_target(inspector_target(ui), item).then_some((item, name, value))
             });
+            if let Some((item, name, value)) = captured {
+                later(move |ui, _| {
+                    if same_inspector_target(inspector_target(ui), item) {
+                        let answer = app::with(|app| app.set_property(item, &name, Some(value)));
+                        if let Some(Err(response)) = answer { report(&response); }
+                    }
+                });
+            }
         }
     }
 
     impl Actions {
         #[unsafe(method(chooseFile:))]
         fn choose_file(&self, sender: &NSButton) {
-            let wanted = UI.with_borrow(|ui| {
-                let (item, property) = ui.as_ref()?.inspector.wanted(sender.tag())?;
-                return Some((item, property.clone()));
+            let wanted = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let (item, property) = ui.inspector.wanted(sender)?;
+                same_inspector_target(inspector_target(ui), item).then(|| (item, property.clone()))
             });
             if let Some((item, property)) = wanted {
                 dialogs::choose_file(self.mtm(), item, &property);
@@ -371,12 +375,20 @@ define_class!(
 
         #[unsafe(method(clearFile:))]
         fn clear_file(&self, sender: &NSButton) {
-            let tag = sender.tag();
-            later(move |ui, _| {
-                if let Some((item, property)) = ui.inspector.wanted(tag) {
-                    let _ = app::with(|app| app.set_property(item, &property.name, None));
-                }
+            let captured = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let (item, property) = ui.inspector.wanted(sender)?;
+                same_inspector_target(inspector_target(ui), item).then(|| (item, property.name.clone()))
             });
+            if let Some((item, name)) = captured {
+                later(move |ui, _| {
+                    if same_inspector_target(inspector_target(ui), item) {
+                        let answer = app::with(|app| app.set_property(item, &name, None));
+                        if let Some(Err(response)) = answer { report(&response); }
+                    }
+                });
+            }
         }
 
         #[unsafe(method(showSettings:))]
@@ -395,7 +407,7 @@ define_class!(
 
         #[unsafe(method(hideLibrary:))]
         fn hide_library(&self, _sender: Option<&AnyObject>) {
-            later(|ui, mtm| ui.hide(mtm));
+            later(super::Ui::hide);
         }
 
         #[unsafe(method(quit:))]
@@ -587,7 +599,7 @@ define_class!(
                 return;
             }
             match sender.value() {
-                Some(value) => adjust(sender.tag(), value, false),
+                Some(value) => adjust(sender, value, false),
                 None => later(|ui, _| sync_inspector(ui)),
             }
         }
@@ -642,7 +654,7 @@ define_class!(
         #[unsafe(method(slide:))]
         fn slide(&self, sender: &NSSlider) {
             let (tag, value, live) = (sender.tag(), sender.doubleValue(), dragging(self.mtm()));
-            adjust(tag, if tag == inspector::SPEED { (value * 20.0).round() / 20.0 } else { value }, live);
+            adjust(sender, if tag == inspector::SPEED { (value * 20.0).round() / 20.0 } else { value }, live);
         }
     }
 
@@ -665,16 +677,26 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             later(|ui, mtm| {
-                if !ui.window.isVisible() {
-                    ui.inspector.stop_listening();
+                if ui.window.isVisible() {
                     ui.watch(mtm);
-                    crate::ui::show_in_dock(mtm, false);
+                } else {
+                    ui.closed(mtm);
                 }
             });
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            later(Ui::watch);
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _notification: &NSNotification) {
+            later(Ui::watch);
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
             later(Ui::watch);
         }
 
@@ -789,8 +811,32 @@ fn commit_item(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Optio
     });
 }
 
-fn adjust(tag: isize, value: f64, live: bool) {
+fn inspector_target(ui: &Ui) -> Option<ItemId> {
+    if !ui.seen || ui.pages.page != super::state::Page::Library {
+        return None;
+    }
+    let index = ui.visible_selection(ui.selected)?;
+    let selected = ui.library.items.get(index)?.id;
+    return same_inspector_target(ui.inspector.displayed_item(), selected).then_some(selected);
+}
+
+fn same_inspector_target(current: Option<ItemId>, captured: ItemId) -> bool {
+    return current == Some(captured);
+}
+
+fn adjust(sender: &NSControl, value: f64, live: bool) {
+    let captured = UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let ui = slot.as_ref()?;
+        let item = ui.inspector.adjustment_item(sender)?;
+        same_inspector_target(inspector_target(ui), item).then_some(item)
+    });
+    let Some(captured) = captured else { return };
+    let tag = sender.tag();
     later(move |ui, _| {
+        if !same_inspector_target(inspector_target(ui), captured) {
+            return;
+        }
         if tag == inspector::SCRUB {
             ui.inspector.seek(value.max(0.0));
             return;
@@ -899,4 +945,18 @@ pub fn place(item: Option<usize>, scope: Scope) {
 
 pub fn apply(index: usize) {
     update(|ui, _| assign(ui, ui.filter.scope, index));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_control_cannot_mutate_a_replacement_or_hidden_selection() {
+        let former = uuid::Uuid::new_v4();
+        let replacement = uuid::Uuid::new_v4();
+        assert!(same_inspector_target(Some(former), former));
+        assert!(!same_inspector_target(Some(replacement), former));
+        assert!(!same_inspector_target(None, former));
+    }
 }

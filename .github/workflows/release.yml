@@ -42,8 +42,26 @@ jobs:
           echo "value=$V" >> "$GITHUB_OUTPUT"
           echo "Version: $V"
 
-      - name: Unit tests
-        run: cargo test --workspace --lib --locked
+      - name: Toolchain
+        run: |
+          sw_vers
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Lint (including opt-in native test targets)
+        run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
+
+      - name: Unit and offline integration tests
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
+
+      - name: Installer rollback fixtures
+        run: bash scripts/test-install.sh
+
+      - name: Compile native E2E tests (never run against the CI desktop)
+        run: cargo test --locked -p livewall --features test-support --tests --no-run
 
       - name: Build LiveWall.app
         env:
@@ -103,10 +121,14 @@ jobs:
         run: |
           TAG="v$VERSION"
           FILES=(build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt)
+          TAG_SHA="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
+          if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+            echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to publish a different commit." >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            TAG_SHA="$(git rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
-            if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-              echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to move a published tag." >&2
+            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+              echo "Cannot verify published tag $TAG against $GITHUB_SHA; refusing to replace assets." >&2
               exit 1
             fi
             gh release upload "$TAG" "${FILES[@]}" --clobber

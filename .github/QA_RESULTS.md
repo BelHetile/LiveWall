@@ -164,3 +164,75 @@ See [the native GUI and performance report](QA_NATIVE_GUI.md) for the actual App
 The last narrowly scoped correction anchors Stage's foreground controls and thumbnail strip to the parent Pages safe-area guide, avoiding sidebar overlap while the wallpaper can still bleed behind the sidebar. Following this layout-only correction, the **complete 598-test native set was repeated on the actual latest source**: 593 ordinary tests, the hardware media test (2.03 s), and the four isolated app E2Es (tint restart 1.87 s, IPC lifecycle 2.17 s, Workshop destination preflight 1.10 s, private import 2.02 s). All passed, with zero failed tests. The same strict native Clippy, workspace fmt, git diff and linked all-E2E checks passed once again.
 
 The final non-installed release bundle was rebuilt in 35.63 s and its arm64 build and strict ad-hoc signature verification passed. Desktop and real user library/settings fingerprints matched before and after the test processes and the build; no test app process remained on handoff. No new test is counted merely for rebuilding or repeating prior tests; the final total remains 598 executed cases. The separate [native GUI report](QA_NATIVE_GUI.md) is the record for the focused visual Stage regression, which is not implied by the compile or IPC results.
+
+### Optimization and robustness pass (base `1d1a0cf`, native Apple Silicon)
+
+All performance, lifecycle, resource-bound and final security fixes were compiled and tested together on the same isolated Apple Silicon Mac checkout (macOS 27.2.1 / pinned Rust 1.97.1 / locked offline dependency cache). The working tree includes the optimization pass after the preceding 598-test baseline; these results supersede, rather than add to, the earlier totals.
+
+- Closed Library windows release retained artwork and AV preview controls. Hidden updates retain current metadata but skip thumbnail loading/generation, and the progress ticker runs only while an observable window or sign-in context needs it. Artwork and state refresh when the window opens. Repeated Stage visibility changes are idempotent.
+- Workshop preview storage is bounded by bytes and entries; requests and image decodes depend on visibility, expected size and active generation. HTTP response bodies, content/redirect policies, the helper's event queue and single output lines are bounded. IPC rejects stale/replaced socket paths, caps active connections and times out stalled frame reads/writes; long valid request processing is not subject to that frame deadline.
+- Adaptive frame-rate targets and GIF cadence, page FPS changes, paused still geometry, stale AV-load generation, stale UI callbacks and post-lock/replacement asynchronous results have focused regressions. Real-time running FPS, sustained energy usage and memory savings are separate measurements, not inferred from these tests.
+- Final review regressions cover containment of external symlinks, cancellation/reaping of child process groups, and private-path races in thumbnail publication, optimized media, Workshop import and persistent still publication.
+
+The following commands passed:
+
+```sh
+cargo fmt --all --check
+git diff --check
+cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
+cargo test --locked --workspace --features livewall/test-support --lib --bins \
+  --test portable_core --test workshop_flow --test workshop_cli \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked -p livewall --features test-support --tests --no-run
+```
+
+The initial strict lint found 11 mechanical warnings (boolean-count/style, duration, pointer, clone and documentation formatting); scoped lint-only corrections were applied, and the exact CI Clippy invocation, including all test targets, then passed (9.18 s). The native E2E link check produced all six test executables; linked-but-unexecuted global system tests do not count as passes.
+
+| Optimization-pass native test suite | Passed |
+| --- | ---: |
+| App library | 348 |
+| Shared portable core runner | 100 |
+| IPC protocol library | 21 |
+| Scene library | 143 |
+| Workshop library | 20 |
+| Workshop flow integration | 4 |
+| CLI unit tests | 3 |
+| Actual CLI/Unix socket integration | 2 |
+| **Normal subtotal** | **641** |
+| Explicitly enabled VideoToolbox/FFmpeg hardware smoke | 1 |
+| Explicitly enabled live public Workshop metadata smoke | 1 |
+| Selected native app E2Es | 5 |
+| **Final native total** | **648** |
+
+Zero failed tests. The two ignored app-library cases were both explicitly executed successfully. The normal suite includes `ui::tests::progress_poll_only_when_a_user_can_observe_it`, `ui::view::tests::closing_library_drops_artwork_but_keeps_thumbnail_job_bookkeeping`, bounded preview cache tests, `ipc::tests::an_incomplete_frame_cannot_hold_an_ipc_slot_forever`, output-limit and stale-worker regressions. The shared core runner reuses app-library modules, so the count is test executions rather than unique cases.
+
+The hardware transcode smoke passed in 2.38 s. The actual native streaming transport fetched public Steam HTML/JSON metadata successfully in 1.79 s (no preview media, authentication or account changes):
+
+```sh
+cargo test --locked -p livewall --features test-support --lib \
+  media::apple::tests::smoke_apple_transcodes -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p livewall --features test-support --lib \
+  http::limited::tests::live_workshop_metadata_uses_streaming_transport -- --ignored --test-threads=1 --nocapture
+```
+
+All five named safe native E2Es ran sequentially under isolated data/socket paths with the actual application executable and no wallpaper assignment:
+
+| Test target | Named ignored test | Time |
+| --- | --- | ---: |
+| `e2e_wallpaper_tint` | `new_user_can_change_restore_and_persist_the_wallpaper_tint` | 2.57 s |
+| `e2e_ipc` | `ipc_empty_library_server_lifecycle` (second instance, 20 concurrent read-only clients, oversized frame) | 2.72 s |
+| `e2e_ipc` | `ipc_workshop_rejects_nonpublic_destinations_before_downloading` | 1.58 s |
+| `e2e_ipc` | `ipc_library_import_to_private_folder_never_uses_public_storage` | 2.91 s |
+| `e2e_adaptive_fps` | `adaptive_frame_rate_targets_and_disable_survive_restart` | 2.33 s |
+
+Each used `cargo test --locked -p livewall --features test-support --test <target> <test> -- --ignored --test-threads=1 --nocapture`. The new adaptive test verifies requested 30 FPS on limited power or 60 FPS on unlimited power, the GIF cap, persisted settings and restoring the manual 120 FPS setting on disable. It does not measure rendered frame rates or battery drain. Before and after each app test/build, independent active-display wallpaper URL fingerprints and the hashes of the existing personal LiveWall library/settings files were unchanged, and no LiveWall process remained.
+
+#### Release installation and CI review
+
+Build and release workflows now share full native safe-test, lint, formatting and E2E-link checks; replacement of already published release assets fails closed if the local tag commit cannot be verified against the build SHA. Both workflow YAML files parsed successfully using system Ruby/Psych. GitHub Actions was not dispatched and no release was published.
+
+Both source and downloaded installers now use the same staged validation, arm64/identity/deep signature checks, graceful quit (no force kill), installer lock, temporary same-volume previous bundle and rollback path. `bash -n` on all three scripts and `bash scripts/test-install.sh` passed. The **11 separate mock fixture cases** used only temporary directories and stubbed OS/codesign actions: copy failure, incorrect bundle identity, incorrect architecture, invalid signature, graceful-quit timeout, failed replacement with rollback, successful upgrade, first install, non-bundle/symlink refusal, concurrent installer refusal, and rollback failure retaining the previous bundle. No actual installation, privilege elevation or real process quit was performed. An abrupt power loss/SIGKILL between renames can still require manual recovery from the preserved staging/Previous.app; see [Contributing](CONTRIBUTING.md#building). The normal native build does not use this installer path.
+
+**Final release bundle:** `scripts/build.sh` without `--install` compiled the optimized production binaries in 1m 10s; `codesign --verify --deep --strict build/LiveWall.app`, `plutil -lint build/LiveWall.app/Contents/Info.plist` and architecture checks for both `LiveWall` and `lwctl` passed (`arm64`). The installed app was not replaced. All five isolated app E2Es, the final build and fingerprint comparisons completed before handing the signed local bundle to the GUI/performance QA agent.
+
+Runtime battery/GPU/CPU/RSS measurement and the latest visible-window/closed-window behavior are explicitly separate from these results; see [native GUI QA](QA_NATIVE_GUI.md) and [performance QA](QA_PERFORMANCE.md). macOS 15 compatibility, long-duration battery endurance, real Steam account download/subscription mutations, multi-display/Spaces stress, and the broad desktop/hotkey/login-changing/media E2Es remain outside these safe executed automated results.

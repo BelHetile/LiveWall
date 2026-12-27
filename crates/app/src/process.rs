@@ -5,6 +5,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
 static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
@@ -100,13 +101,24 @@ impl Process {
     }
 
     pub async fn output(&self) -> io::Result<Output> {
-        let inner = self.command().spawn()?;
-        let pid = inner.id().unwrap_or(0);
-        register(pid);
-        let result = inner.wait_with_output().await;
-        deregister(pid);
-        return result;
+        let mut child = self.spawn_piped()?;
+        let pipes = (child.take_stdout(), child.take_stderr());
+        // Keep the registered group owner alive until both pipes close, even
+        // if its leader already exited. A cancelled output future then drops
+        // Child, which kills the group and removes its registration. Do not
+        // reap the leader before draining the pipes and risk a stale group ID.
+        let (stdout, stderr) = tokio::try_join!(read_pipe(pipes.0), read_pipe(pipes.1))?;
+        let status = child.wait().await?;
+        return Ok(Output { status, stdout, stderr });
     }
+}
+
+async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    return Ok(bytes);
 }
 
 pub struct Child {
@@ -247,6 +259,23 @@ mod tests {
         assert!(status.success());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!group_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn cancelling_output_reaps_its_group_registration_and_descendants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pid");
+        let mut process = stub("printf '%s' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; sleep 30 & wait");
+        process.arg("stub").arg(marker.as_os_str().to_owned());
+        let child = tokio::spawn(async move { process.output().await });
+        await_marker(&marker).await;
+        let pid: u32 = std::fs::read_to_string(&marker).expect("pid").parse().expect("number");
+        assert!(LIVE.lock().unwrap().contains(&pid));
+        child.abort();
+        assert!(child.await.unwrap_err().is_cancelled());
+        assert!(!LIVE.lock().unwrap().contains(&pid));
+        wait_gone(pid).await;
+        assert!(!group_alive(pid), "cancelled output left a process group alive");
     }
 
     #[tokio::test]

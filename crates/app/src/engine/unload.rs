@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
+use objc2_av_foundation::AVAssetImageGenerator;
 use objc2_foundation::NSTimer;
 
 use crate::app::Event;
 use crate::engine::image::ImageNode;
 use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
-use crate::engine::stills::Still;
+use crate::engine::still::{self, Frame};
 use crate::engine::video::VideoNode;
 use crate::engine::{Engine, Playback};
 use crate::model::{ItemId, Library};
@@ -19,13 +20,13 @@ const COVER_POLL: f64 = 0.05;
 const COVER_LIMIT: Duration = Duration::from_secs(3);
 
 struct Waiting {
-    path: String,
+    generation: ItemId,
     time: f64,
+    generator: Option<Retained<AVAssetImageGenerator>>,
 }
 
 pub struct Unloaded {
     pub time: f64,
-    still: String,
 }
 
 #[derive(Default)]
@@ -45,7 +46,7 @@ impl Unload {
     }
 
     fn schedule_in(&mut self, item: ItemId, seconds: f64) {
-        if self.timers.contains_key(&item) {
+        if self.timers.contains_key(&item) || self.waiting.contains_key(&item) {
             return;
         }
         let timer = schedule_timer(seconds, false, move || Event::VideoUnloadTick { item });
@@ -53,17 +54,20 @@ impl Unload {
     }
 
     fn reschedule(&mut self, item: ItemId, paused_seconds: f64, stop_after: u32) {
-        self.schedule_in(item, (f64::from(stop_after) - paused_seconds).ceil().max(1.0));
+        if stop_after > 0 {
+            self.schedule_in(item, (f64::from(stop_after) - paused_seconds).ceil().max(1.0));
+        }
     }
 
     pub fn cancel(&mut self, item: ItemId) {
         cancel_timer(self.timers.remove(&item));
-        self.waiting.remove(&item);
+        if let Some(generator) = self.waiting.remove(&item).and_then(|waiting| waiting.generator) {
+            unsafe { generator.cancelAllCGImageGeneration() };
+        }
     }
 
     pub fn forget(&mut self, item: ItemId) {
         self.cancel(item);
-        self.waiting.remove(&item);
         self.unloaded.remove(&item);
         self.uncover(item);
     }
@@ -74,12 +78,12 @@ impl Unload {
         }
     }
 
-    pub fn stills(&self) -> impl Iterator<Item = &str> {
-        return self
-            .waiting
-            .values()
-            .map(|waiting| waiting.path.as_str())
-            .chain(self.unloaded.values().map(|unloaded| unloaded.still.as_str()));
+    // A resumed/replaced/private-hidden item can no longer consume an old frame.
+    fn take_waiting(&mut self, item: ItemId, generation: ItemId) -> Option<f64> {
+        if self.waiting.get(&item).is_none_or(|waiting| waiting.generation != generation) {
+            return None;
+        }
+        return self.waiting.remove(&item).map(|waiting| waiting.time);
     }
 }
 
@@ -104,7 +108,7 @@ impl Engine {
 
     pub fn on_unload_tick(&mut self, item: ItemId, library: &Library, playback: &Playback) {
         self.unload.timers.remove(&item);
-        if self.unload.unloaded.contains_key(&item) {
+        if self.unload.unloaded.contains_key(&item) || self.unload.waiting.contains_key(&item) {
             return;
         }
         match self.nodes.get(&item) {
@@ -115,14 +119,35 @@ impl Engine {
         }
     }
 
-    pub(super) fn finish_unload_wait(&mut self, item: ItemId, path: &str, library: &Library) {
-        let Some(time) =
-            self.unload.waiting.get(&item).filter(|waiting| waiting.path == path).map(|waiting| waiting.time)
-        else {
+    pub fn on_video_frozen(
+        &mut self,
+        item: ItemId,
+        generation: ItemId,
+        frame: Option<Frame>,
+        library: &Library,
+        playback: &Playback,
+    ) {
+        let Some(time) = self.unload.take_waiting(item, generation) else { return };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        if video.is_playing() {
+            return;
+        }
+        let paused = video.paused_seconds();
+        if !should_unload(paused, playback.stop_after) {
+            self.unload.reschedule(item, paused, playback.stop_after);
+            return;
+        }
+        if !self.can_freeze(item) {
+            self.unload.schedule_in(item, 1.0);
+            return;
+        }
+        let Some(frame) = frame else {
+            // A failed decode must leave the visible paused video intact, not a black wallpaper.
+            tracing::warn!(%item, "cannot freeze paused video; keeping its current frame");
+            self.unload.schedule_in(item, f64::from(playback.stop_after).max(5.0));
             return;
         };
-        self.unload.waiting.remove(&item);
-        self.perform_unload(item, path, time, library);
+        self.perform_unload(item, frame, time, library);
     }
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
@@ -154,14 +179,29 @@ impl Engine {
             self.unload.reschedule(item, paused, stop_after);
             return;
         }
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
         let time = video.current_time();
-        match self.stills.ensure(entry, time, library.visibility(entry), self.display.max_px()) {
-            Still::Ready(path) => self.perform_unload(item, &path, time, library),
-            Still::Pending(path) => {
-                self.unload.waiting.entry(item).or_insert(Waiting { path, time });
-            }
+        if !video.is_ready() || !time.is_finite() || !self.can_freeze(item) {
+            self.unload.schedule_in(item, 1.0);
+            return;
         }
+        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
+        let generation = ItemId::new_v4();
+        let generator = still::freeze_video(item, generation, &entry.path, time);
+        self.unload.waiting.insert(item, Waiting { generation, time, generator: Some(generator) });
+    }
+
+    // Do not tear down a decoder while a transition still owns one of its
+    // layers, or while a just-resumed video is covered by the frozen picture.
+    fn can_freeze(&self, item: ItemId) -> bool {
+        return !self.unload.covers.contains_key(&item)
+            && self.waits_since(item).is_none()
+            && self.nodes.get(&item).is_some_and(|node| {
+                !node.layers().is_empty()
+                    && node.layers().keys().all(|key| {
+                        !self.transitions.contains_key(key)
+                            && self.surfaces.get(key).is_some_and(|surface| surface.item == Some(item))
+                    })
+            });
     }
 
     fn unload_gif_tick(&mut self, item: ItemId, stop_after: u32) {
@@ -200,20 +240,23 @@ impl Engine {
         tracing::info!(%item, "unloaded a paused wallpaper, its last frame stays");
     }
 
-    fn perform_unload(&mut self, item: ItemId, still_path: &str, time: f64, library: &Library) {
-        let Some(node) = self.nodes.get(&item) else { return };
-        let Some(image) = ImageNode::new(still_path, self.display.max_px()) else { return };
-        let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
+    fn perform_unload(&mut self, item: ItemId, frame: Frame, time: f64, library: &Library) {
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        let image = ImageNode::from_frame(frame.into_image(), video.size);
+        let keys: Vec<SurfaceKey> = video.layers.keys().cloned().collect();
         without_actions(|| {
             let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else { return };
             for key in &keys {
                 self.attach(item, key);
             }
             self.apply_frames(library);
+            if let Some(video) = old.video_mut() {
+                video.release();
+            }
             old.layers_mut().clear();
         });
-        self.unload.unloaded.insert(item, Unloaded { time, still: still_path.to_string() });
-        tracing::info!(%item, "unloaded paused video to a still frame");
+        self.unload.unloaded.insert(item, Unloaded { time });
+        tracing::info!(%item, "unloaded paused video to an in-memory frame");
     }
 }
 
@@ -234,6 +277,20 @@ mod tests {
         assert!(!should_unload(29.0, 30));
         assert!(should_unload(30.0, 30));
         assert!(should_unload(31.0, 30));
+    }
+
+    #[test]
+    fn a_stale_decode_never_consumes_the_newer_pause() {
+        let mut unload = Unload::default();
+        let item = ItemId::new_v4();
+        let first = ItemId::new_v4();
+        let second = ItemId::new_v4();
+        unload.waiting.insert(item, Waiting { generation: first, time: 1.0, generator: None });
+        unload.cancel(item);
+        unload.waiting.insert(item, Waiting { generation: second, time: 2.0, generator: None });
+        assert_eq!(unload.take_waiting(item, first), None);
+        assert_eq!(unload.take_waiting(item, second), Some(2.0));
+        assert_eq!(unload.take_waiting(item, second), None);
     }
 
     #[test]

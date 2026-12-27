@@ -54,6 +54,16 @@ use crate::ui::widgets::ns;
 
 const PROGRESS_TICK: f64 = 0.5;
 
+fn progress_poll_needed(busy: bool, visible: [bool; 3]) -> bool {
+    return busy && visible.contains(&true);
+}
+
+fn window_seen(window: &NSWindow) -> bool {
+    return window.isVisible()
+        && !window.isMiniaturized()
+        && window.occlusionState().contains(NSWindowOcclusionState::Visible);
+}
+
 struct Ui {
     library: Library,
     thumbs: Thumbs,
@@ -75,6 +85,7 @@ struct Ui {
     hotkeys: proto::Hotkeys,
     location: String,
     awaiting: bool,
+    pending_reveal: Option<ItemId>,
     // Nothing is drawn for a library that is closed or covered; it catches up when it is seen again.
     seen: bool,
     stale: bool,
@@ -85,11 +96,12 @@ struct Ui {
 
 impl Ui {
     fn reload(&mut self, mtm: MainThreadMarker) {
+        let artwork = self.seen;
         let thumbs = &mut self.thumbs;
         let Some((library, values, hotkeys, appearance)) = app::with(|app| {
             let settings = app.settings();
             return (
-                view::build(app, thumbs),
+                view::build(app, thumbs, artwork),
                 serde_json::to_value(settings).unwrap_or(Value::Null),
                 settings.hotkeys.clone(),
                 settings.appearance.clone(),
@@ -99,7 +111,8 @@ impl Ui {
         };
         let selected = self.selected.and_then(|index| self.library.items.get(index)).map(|item| item.id);
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
-        let known: HashSet<ItemId> = self.library.items.iter().map(|item| item.id).collect();
+        let known: Option<HashSet<ItemId>> =
+            self.awaiting.then(|| self.library.items.iter().map(|item| item.id).collect());
         let locked_now = self.library.unlocked && !library.unlocked;
         self.library = library;
         self.values = values;
@@ -115,8 +128,7 @@ impl Ui {
         {
             self.filter.scope = Scope::Space(self.library.desktops.saturating_sub(1));
         }
-        let fresh =
-            if self.awaiting { self.library.items.iter().position(|item| !known.contains(&item.id)) } else { None };
+        let fresh = known.and_then(|known| self.library.items.iter().position(|item| !known.contains(&item.id)));
         if let Some(index) = fresh {
             self.awaiting = false;
             if self.library.items[index].folder != self.filter.folder {
@@ -127,6 +139,7 @@ impl Ui {
             self.filter.kind = None;
             self.pages.show(Page::Library);
             self.selected = Some(index);
+            self.pending_reveal = Some(self.library.items[index].id);
         }
         self.selected = self.visible_selection(self.selected);
         let selection_lost = selected.is_some() && self.selected.is_none();
@@ -141,18 +154,25 @@ impl Ui {
                 later(move |ui, mtm| ui.show_settings(mtm, Some(tab)));
             }
         }
+        if !self.seen && locked_now {
+            // Relocking must immediately discard old private artwork/previews, even
+            // when the app is covered. This rare refresh uses metadata only.
+            self.release_artwork();
+            self.wall.reload(&self.library, &self.filter, &[], None, &self.look.colors);
+            self.sidebar.sync(&self.library, &self.filter, self.pages.page);
+        } else if !self.seen && selection_lost {
+            self.inspector.release_preview();
+            self.pages.stage.clear();
+        }
         if restyle {
             self.look = look;
             self.restyle(mtm);
-        } else if self.seen || fresh.is_some() || locked_now || selection_lost {
+        } else if self.seen {
             self.refresh(mtm);
         } else {
             self.stale = true;
+            self.sync_workshop_activity();
         }
-        if let Some(index) = fresh {
-            self.wall.reveal(index);
-        }
-        self.fit_inspector();
         if self.settings.as_ref().is_some_and(|settings| settings.window.isVisible()) {
             self.sync_settings();
         }
@@ -168,9 +188,24 @@ impl Ui {
         settings.sync_shortcuts(&self.hotkeys);
     }
 
-    fn sync_steam(&mut self, mtm: MainThreadMarker) {
-        let steam = &self.library.steam;
+    fn sync_workshop_activity(&mut self) {
         if let Some(workshop) = &mut self.workshop {
+            workshop.set_active(self.seen && self.pages.page == Page::Workshop);
+        }
+    }
+
+    fn settings_seen(&self) -> bool {
+        return self.settings.as_ref().is_some_and(|settings| window_seen(&settings.window));
+    }
+
+    fn sync_steam(&mut self, mtm: MainThreadMarker) {
+        self.sync_workshop_activity();
+        let show = self.seen || self.settings_seen();
+        let steam = &self.library.steam;
+        if self.seen
+            && self.pages.page == Page::Workshop
+            && let Some(workshop) = &mut self.workshop
+        {
             workshop.sync(steam);
             workshop.sync_folders(&self.library);
         }
@@ -179,7 +214,8 @@ impl Ui {
         match (code, &mut self.sign_in) {
             (Some(code), Some(sheet)) => sheet.show(code),
             (Some(code), None) => {
-                self.sign_in = self.front().map(|parent| signin::SignIn::open(mtm, &parent, code, &self.actions));
+                self.sign_in =
+                    self.front().filter(|_| show).map(|parent| signin::SignIn::open(mtm, &parent, code, &self.actions));
             }
             (None, Some(sheet)) => sheet.close(),
             (None, None) => {}
@@ -215,7 +251,9 @@ impl Ui {
 
     fn tick(&mut self) {
         let busy = self.library.items.iter().any(|item| item.progress.is_some()) || !self.library.downloads.is_empty();
-        match (busy, self.ticker.is_some()) {
+        let signing_in = self.window.isVisible() && self.sign_in.as_ref().is_some_and(signin::SignIn::is_open);
+        let poll = progress_poll_needed(busy, [self.seen, self.settings_seen(), signing_in]);
+        match (poll, self.ticker.is_some()) {
             (true, false) => self.ticker = Some(schedule_block(PROGRESS_TICK, true, changed)),
             (false, true) => cancel_timer(self.ticker.take()),
             _ => {}
@@ -230,6 +268,11 @@ impl Ui {
     }
 
     fn refresh(&mut self, mtm: MainThreadMarker) {
+        self.sync_workshop_activity();
+        if !self.seen {
+            self.stale = true;
+            return;
+        }
         self.stale = false;
         let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
             self.filter.visible(&self.library)
@@ -265,6 +308,13 @@ impl Ui {
         self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
         self.inspector.set_seen(self.seen && page == Page::Library);
         self.fit_inspector();
+        if let Some(id) = self.pending_reveal.take()
+            && page == Page::Library
+            && let Some(index) = self.library.position(id)
+            && self.selected == Some(index)
+        {
+            self.wall.reveal(index);
+        }
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -301,7 +351,7 @@ impl Ui {
         });
         let done = RcBlock::new(|| {
             later(|ui, _| {
-                if ui.selected.is_none() {
+                if ui.seen && ui.selected.is_none() {
                     ui.inspector.refresh(&ui.library, &ui.filter, &ui.look.colors, None, &ui.actions);
                 }
             });
@@ -317,11 +367,26 @@ impl Ui {
         });
     }
 
-    fn hide(&self, mtm: MainThreadMarker) {
+    fn hide(&mut self, mtm: MainThreadMarker) {
         self.end_sheets();
         self.close_workshop();
         self.window.close();
+        self.closed(mtm);
+    }
+
+    fn release_artwork(&mut self) {
+        self.inspector.release_preview();
+        self.pages.release_artwork();
+        self.thumbs.release_artwork();
+        self.library.release_artwork();
+        self.stale = true;
+    }
+
+    fn closed(&mut self, mtm: MainThreadMarker) {
+        self.set_seen(mtm, false);
+        self.release_artwork();
         show_in_dock(mtm, false);
+        self.tick();
     }
 
     fn close_workshop(&self) {
@@ -349,6 +414,7 @@ impl Ui {
         self.sync_settings();
         let window = self.window.clone();
         self.settings(mtm).show(&window, tab);
+        self.tick();
     }
 
     fn restyle(&mut self, mtm: MainThreadMarker) {
@@ -360,18 +426,28 @@ impl Ui {
     }
 
     fn watch(&mut self, mtm: MainThreadMarker) {
-        let visible = NSWindowOcclusionState::Visible;
-        self.set_seen(mtm, self.window.isVisible() && self.window.occlusionState().contains(visible));
+        self.set_seen(mtm, window_seen(&self.window));
     }
 
     fn set_seen(&mut self, mtm: MainThreadMarker, seen: bool) {
-        self.seen = seen;
-        if seen && self.stale {
-            self.refresh(mtm);
+        let changed = std::mem::replace(&mut self.seen, seen) != seen;
+        self.sync_workshop_activity();
+        if seen && (changed || self.stale) {
+            // Fetch fresh art and state before any visible drawing. The hidden
+            // snapshot has no media; it is only for commands and privacy.
+            self.reload(mtm);
+            if self.pages.page == Page::Workshop
+                && let Some(workshop) = &mut self.workshop
+            {
+                workshop.open_once();
+            }
         }
         self.inspector.set_seen(seen && self.pages.page == Page::Library);
         self.pages.stage.set_seen(seen && self.pages.page == Page::Stage);
-        sync_inspector(self);
+        if seen {
+            sync_inspector(self);
+        }
+        self.tick();
     }
 
     #[allow(deprecated)]
@@ -382,8 +458,16 @@ impl Ui {
             self.window.deminiaturize(None);
         }
         self.window.makeKeyAndOrderFront(None);
+        self.sync_steam(mtm);
         self.focus_page();
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        cancel_timer(self.ticker.take());
+        self.pages.stage.set_seen(false);
     }
 }
 
@@ -729,7 +813,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
             })
             .unwrap_or_default();
         return (
-            view::build(app, &mut thumbs),
+            view::build(app, &mut thumbs, false),
             serde_json::to_value(settings).unwrap_or(Value::Null),
             settings.hotkeys.clone(),
             settings.appearance.clone(),
@@ -787,6 +871,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         hotkeys,
         location,
         awaiting: false,
+        pending_reveal: None,
         seen: false,
         stale: true,
         ticker: None,
@@ -840,7 +925,7 @@ pub fn relocalize() {
         if let Some(settings) = &old.settings {
             settings.window.orderOut(None);
         }
-        old.inspector.stop_listening();
+        old.inspector.release_preview();
         old.window.orderOut(None);
         drop(old);
         if let Err(error) = install(mtm) {
@@ -882,6 +967,23 @@ pub fn reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_poll_only_when_a_user_can_observe_it() {
+        for busy in [false, true] {
+            for library in [false, true] {
+                for settings in [false, true] {
+                    for sign_in in [false, true] {
+                        assert_eq!(
+                            progress_poll_needed(busy, [library, settings, sign_in]),
+                            busy && (library || settings || sign_in)
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!progress_poll_needed(true, [false; 3]), "menu-bar jobs continue without refreshing hidden UI");
+    }
 
     #[test]
     fn dock_icon_only_while_the_library_is_open_and_allowed() {

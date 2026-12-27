@@ -18,11 +18,32 @@ use crate::media::av::CM_TIMESCALE;
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 
+// Loading callbacks outlive removed nodes. A wallpaper UUID identifies the
+// library entry, not a particular AVAsset/AVQueuePlayer instance.
+struct Loading {
+    generation: ItemId,
+    ready: bool,
+}
+
+impl Loading {
+    fn new() -> Self {
+        return Self { generation: ItemId::new_v4(), ready: false };
+    }
+
+    fn complete(&mut self, generation: ItemId) -> bool {
+        if self.ready || self.generation != generation {
+            return false;
+        }
+        self.ready = true;
+        return true;
+    }
+}
+
 pub struct VideoNode {
     pub item: ItemId,
     pub size: Size,
-    pub loaded: bool,
     pub layers: LayerSet,
+    loading: Loading,
     playing: bool,
     paused_since: Option<Instant>,
     speed: f32,
@@ -44,8 +65,8 @@ impl VideoNode {
         let node = Self {
             item,
             size: Size::new(0.0, 0.0),
-            loaded: false,
             layers: LayerSet::default(),
+            loading: Loading::new(),
             playing: false,
             paused_since: Some(Instant::now()),
             speed: 1.0,
@@ -60,25 +81,37 @@ impl VideoNode {
 
     fn load(&self) {
         let item = self.item;
+        let generation = self.loading.generation;
         let keys = NSArray::from_retained_slice(&[NSString::from_str("duration"), NSString::from_str("tracks")]);
         let block = block2::RcBlock::new(move || {
-            post(Event::VideoLoaded { item });
+            post(Event::VideoLoaded { item, generation });
         });
         unsafe { self.asset.loadValuesAsynchronouslyForKeys_completionHandler(&keys, Some(&block)) };
     }
 
-    pub fn on_loaded(&mut self, mtm: MainThreadMarker) {
-        if self.loaded {
-            return;
+    pub fn on_loaded(&mut self, mtm: MainThreadMarker, generation: ItemId) -> bool {
+        if !self.loading.complete(generation) {
+            return false;
         }
         self.size = video_size(&self.asset);
         let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) };
         self.looper = Some(looper);
-        self.loaded = true;
         if let Some(seconds) = self.pending_seek.take() {
-            unsafe { self.player.seekToTime(CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE)) };
+            let zero = unsafe { kCMTimeZero };
+            unsafe {
+                self.player.seekToTime_toleranceBefore_toleranceAfter(
+                    CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE),
+                    zero,
+                    zero,
+                );
+            }
         }
+        return true;
+    }
+
+    pub fn loaded(&self) -> bool {
+        return self.loading.ready;
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
@@ -175,6 +208,19 @@ impl VideoNode {
         }
     }
 
+    // Once a paused frame covers the video, disconnect all layer and looper
+    // references to the decoder before dropping the old node.
+    pub(super) fn release(&mut self) {
+        if let Some(looper) = self.looper.take() {
+            unsafe { looper.disableLooping() };
+        }
+        unsafe { self.player.pause() };
+        for layer in self.layers.iter().filter_map(|layer| layer.downcast_ref::<AVPlayerLayer>()) {
+            unsafe { layer.setPlayer(None) };
+        }
+        unsafe { self.player.removeAllItems() };
+    }
+
     pub fn set_pending_seek(&mut self, seconds: f64) {
         self.pending_seek = Some(seconds);
     }
@@ -184,7 +230,7 @@ impl VideoNode {
     }
 
     pub fn is_ready(&self) -> bool {
-        return self.loaded && self.looper.is_some();
+        return self.loaded() && self.looper.is_some();
     }
 
     pub fn shows_frame(&self, key: &SurfaceKey) -> bool {
@@ -210,4 +256,22 @@ fn video_size(asset: &AVURLAsset) -> Size {
         return Size::new(size.height, size.width);
     }
     return Size::new(size.width, size.height);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_or_duplicate_asset_load_cannot_initialize_new_video() {
+        let first = Loading::new();
+        let mut replacement = Loading::new();
+        assert_ne!(replacement.generation, first.generation);
+        assert!(!replacement.complete(first.generation));
+        assert!(!replacement.ready);
+        let current = replacement.generation;
+        assert!(replacement.complete(current));
+        assert!(replacement.ready);
+        assert!(!replacement.complete(current), "only initialize the asset once");
+    }
 }

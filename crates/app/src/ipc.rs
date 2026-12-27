@@ -1,45 +1,119 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use proto::{Error, ErrorCode, Request, RequestEnvelope, Response};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
+use tokio::time::timeout;
 
 use crate::app::{Event, post};
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SOCKET_MODE: u32 = 0o600;
+const MAX_CONNECTIONS: usize = 64;
+const IO_DEADLINE: Duration = Duration::from_mins(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
+// Only the process which actually bound a socket may remove it at exit.
+// This also makes the AppKit termination callback and the post-run cleanup idempotent.
+static OWNED: Mutex<BTreeMap<PathBuf, SocketIdentity>> = Mutex::new(BTreeMap::new());
 
 pub enum BindOutcome {
     Bound(std::os::unix::net::UnixListener),
     AlreadyRunning,
 }
 
-pub fn prepare(path: &Path) -> io::Result<BindOutcome> {
-    if std::os::unix::net::UnixStream::connect(path).is_ok() {
-        return Ok(BindOutcome::AlreadyRunning);
+fn socket_identity(path: &Path) -> io::Result<Option<SocketIdentity>> {
+    // Never follow a symlink or treat an arbitrary file as a stale socket.
+    return match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            Ok(Some(SocketIdentity { device: metadata.dev(), inode: metadata.ino() }))
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "socket path is not a Unix socket")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+}
+
+fn unlink_same_socket(path: &Path, expected: SocketIdentity) -> io::Result<bool> {
+    if socket_identity(path)? != Some(expected) {
+        return Ok(false);
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    return match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+}
+
+pub fn prepare(path: &Path) -> io::Result<BindOutcome> {
+    if let Some(stale) = socket_identity(path)? {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => return Ok(BindOutcome::AlreadyRunning),
+            // A permission error, full listen backlog, or other failure is not
+            // proof that nobody owns the socket. Only replace a refused endpoint.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                if !unlink_same_socket(path, stale)? && socket_identity(path)?.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket changed during startup"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     let listener = std::os::unix::net::UnixListener::bind(path)?;
-    listener.set_nonblocking(true)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))?;
+    let owned = socket_identity(path)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "socket disappeared"))?;
+    let configured = listener.set_nonblocking(true).and_then(|()| {
+        if socket_identity(path)? != Some(owned) {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket changed during startup"));
+        }
+        return fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE));
+    });
+    if let Err(error) = configured {
+        let _ = unlink_same_socket(path, owned);
+        return Err(error);
+    }
+    OWNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_path_buf(), owned);
     return Ok(BindOutcome::Bound(listener));
 }
 
 pub fn cleanup(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    let owned = OWNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
+    if let Some(owned) = owned {
+        let _ = unlink_same_socket(path, owned);
+    }
 }
 
 pub async fn serve(listener: UnixListener) {
+    serve_limited(listener, MAX_CONNECTIONS, IO_DEADLINE).await;
+}
+
+async fn serve_limited(listener: UnixListener, limit: usize, deadline: Duration) {
+    let slots = Arc::new(Semaphore::new(limit));
     loop {
         match listener.accept().await {
             Ok((stream, _address)) => {
-                tokio::spawn(handle(stream));
+                if let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        handle(stream, deadline).await;
+                    });
+                } else {
+                    // Best effort: never spawn unbounded tasks to tell slow clients the server is busy.
+                    let response = Response::err(ErrorCode::Busy, "too many IPC connections");
+                    let _ = stream.try_write(&proto::encode(&response));
+                }
             }
             Err(_) => {
                 tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
@@ -48,14 +122,17 @@ pub async fn serve(listener: UnixListener) {
     }
 }
 
-async fn handle(stream: UnixStream) {
+async fn handle(stream: UnixStream, deadline: Duration) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     loop {
-        match read_frame(&mut reader).await {
-            Ok(Some(frame)) => {
+        // Bound each complete frame, not each byte: an idle or slowly dripping
+        // client must eventually free its slot. Real imports/requests may take
+        // arbitrarily longer, so handle_frame itself has no such deadline.
+        match timeout(deadline, read_frame(&mut reader)).await {
+            Ok(Ok(Some(frame))) => {
                 let (response, is_quit) = handle_frame(&frame).await;
-                if write_half.write_all(&proto::encode(&response)).await.is_err() {
+                if !matches!(timeout(deadline, write_half.write_all(&proto::encode(&response))).await, Ok(Ok(()))) {
                     break;
                 }
                 if is_quit {
@@ -63,10 +140,10 @@ async fn handle(stream: UnixStream) {
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(_) => {
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(_)) => {
                 let response = Response::err(ErrorCode::Malformed, "frame exceeds the line limit");
-                let _ = write_half.write_all(&proto::encode(&response)).await;
+                let _ = timeout(deadline, write_half.write_all(&proto::encode(&response))).await;
                 break;
             }
         }
@@ -109,6 +186,109 @@ async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Optio
 mod tests {
     use super::*;
     use proto::{Request, ResponseBody, encode};
+
+    fn socket_fixture() -> tempfile::TempDir {
+        return tempfile::Builder::new().prefix("lw-ipc-").tempdir_in("/tmp").expect("short socket path");
+    }
+
+    #[test]
+    fn prepare_never_unlinks_a_regular_file_or_symlink() {
+        let fixture = socket_fixture();
+        let file = fixture.path().join("data");
+        fs::write(&file, b"keep me").expect("fixture");
+        assert!(prepare(&file).is_err());
+        cleanup(&file);
+        assert_eq!(fs::read(&file).expect("data kept"), b"keep me");
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        assert!(prepare(&link).is_err());
+        cleanup(&link);
+        assert!(fs::symlink_metadata(&link).expect("link kept").file_type().is_symlink());
+        assert_eq!(fs::read(&file).expect("target kept"), b"keep me");
+    }
+
+    #[test]
+    fn prepare_reclaims_a_stale_socket_but_not_a_listener() {
+        let fixture = socket_fixture();
+        let path = fixture.path().join("ipc.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("stale socket"));
+        let BindOutcome::Bound(listener) = prepare(&path).expect("reclaim") else { panic!("expected stale socket") };
+        assert!(matches!(prepare(&path).expect("second bind"), BindOutcome::AlreadyRunning));
+        cleanup(&path);
+        assert!(!path.exists());
+        drop(listener);
+    }
+
+    #[test]
+    fn cleanup_preserves_a_replaced_path_and_is_idempotent() {
+        let fixture = socket_fixture();
+        let path = fixture.path().join("ipc.sock");
+        let old_path = fixture.path().join("old.sock");
+        let BindOutcome::Bound(listener) = prepare(&path).expect("bind") else { panic!("expected socket") };
+        fs::rename(&path, &old_path).expect("keep old inode distinct");
+        let replacement = std::os::unix::net::UnixListener::bind(&path).expect("replacement");
+        cleanup(&path);
+        assert!(fs::symlink_metadata(&path).expect("replacement kept").file_type().is_socket());
+        cleanup(&path);
+        assert!(path.exists());
+        drop((listener, replacement));
+    }
+
+    #[test]
+    fn cleanup_preserves_a_regular_file_replacing_our_socket() {
+        let fixture = socket_fixture();
+        let path = fixture.path().join("ipc.sock");
+        let old_path = fixture.path().join("old.sock");
+        let BindOutcome::Bound(listener) = prepare(&path).expect("bind") else { panic!("expected socket") };
+        fs::rename(&path, &old_path).expect("move socket");
+        fs::write(&path, b"replacement data").expect("fixture");
+        cleanup(&path);
+        assert_eq!(fs::read(&path).expect("replacement kept"), b"replacement data");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn excess_connections_cannot_starve_the_accepted_client() {
+        let fixture = socket_fixture();
+        let path = fixture.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path).expect("socket");
+        let server = tokio::spawn(serve_limited(listener, 1, Duration::from_secs(10)));
+        let client = UnixStream::connect(&path).await.expect("accepted client");
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response = Vec::new();
+        writer.write_all(b"bad request\n").await.expect("request");
+        assert!(
+            timeout(Duration::from_secs(2), reader.read_until(b'\n', &mut response))
+                .await
+                .expect("reply")
+                .expect("read")
+                > 0
+        );
+        // The first reply proves its permit is held before connecting the excess client.
+        let mut excess = UnixStream::connect(&path).await.expect("connect excess");
+        let mut rejected = Vec::new();
+        let _ =
+            timeout(Duration::from_secs(2), excess.read_to_end(&mut rejected)).await.expect("excess closed promptly");
+        response.clear();
+        writer.write_all(b"bad request\n").await.expect("still connected");
+        assert!(
+            timeout(Duration::from_secs(2), reader.read_until(b'\n', &mut response))
+                .await
+                .expect("second reply")
+                .expect("read")
+                > 0
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_frame_cannot_hold_an_ipc_slot_forever() {
+        let (server, mut client) = UnixStream::pair().expect("socket pair");
+        let handler = tokio::spawn(handle(server, Duration::from_millis(25)));
+        client.write_all(b"partial frame").await.expect("incomplete request");
+        timeout(Duration::from_secs(2), handler).await.expect("read timed out").expect("handler");
+    }
 
     #[tokio::test]
     async fn rejects_malformed_frame() {

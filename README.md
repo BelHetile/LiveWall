@@ -134,8 +134,13 @@ You can also drop a wallpaper folder, its `project.json` or a `scene.pkg` on the
 | Left out | images you would pick yourself in a scene's settings |
 | Not supported | application wallpapers: they are Windows programs |
 
-Scenes and web wallpapers run at 30 frames per second (**Settings → Playback** has 15 to 120), pause and unload like
-videos, and the lock screen gets a still of them.
+Scenes and web animations target 30 frames per second by default (**Settings → Playback** has 15 to 120), pause and
+unload like videos, and the lock screen gets a still of them. Optional **Adaptive Frame Rate** switches the scene and
+web animation callback target to 30 FPS on battery or UPS and 60 FPS on external unlimited power. GIFs skip
+intermediate presentation frames above that cap while keeping their original animation timing. Turning it off
+restores the saved manual rate and unrestricted GIF timing. Video and browser-native video/CSS animation timing
+remain unchanged; the app does not re-encode media for this feature. macOS Low Power Mode and normal pause rules
+continue to take precedence. `lwctl rules` reports effective requested targets (not measured rendered FPS).
 
 **Sound.** The first wallpaper that moves to sound makes macOS ask whether LiveWall may record system audio. LiveWall
 measures how loud the sound is and keeps nothing. Turn it off with **Settings → Playback → React to Sound**.

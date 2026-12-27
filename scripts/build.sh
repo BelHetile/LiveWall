@@ -61,19 +61,9 @@ echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 
 [[ "$INSTALL" == 1 ]] || exit 0
 
-if pgrep -x -u "$USER" LiveWall >/dev/null 2>&1; then
-  osascript -e 'tell application id "io.github.belhetile.livewall" to quit' >/dev/null 2>&1 || true
-  for _ in {1..20}; do
-    pgrep -x -u "$USER" LiveWall >/dev/null 2>&1 || break
-    sleep 0.5
-  done
-fi
-if pgrep -x -u "$USER" LiveWall >/dev/null 2>&1; then
-  echo "LiveWall is still running; quit it and run the script again." >&2
-  exit 1
-fi
-rm -rf /Applications/LiveWall.app
-ditto "$APP" /Applications/LiveWall.app
+# Use the same staged validation and rollback path as the release installer.
+source scripts/install.sh
+install_bundle "$APP" /Applications/LiveWall.app
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/LiveWall.app >/dev/null 2>&1 || true
 open /Applications/LiveWall.app
 echo "==> Installed to /Applications and launched."

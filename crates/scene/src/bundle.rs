@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::document::{Content, Document};
-use crate::files::{Files, inside};
+use crate::files::{Files, contained_existing, inside, inside_existing};
 use crate::package::{self, Package};
 use crate::project::{Kind, Project};
 use crate::render::gpu::Gpu;
@@ -75,36 +75,46 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
         return packed(Package::open(path)?, path.parent().unwrap_or(Path::new(""))).map(Bundle::Scene);
     }
     let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
-    let note = std::fs::read(folder.join(PROJECT)).map_err(|_| Error::Missing(PROJECT.to_string()))?;
+    let project_file = inside_existing(folder, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
+    let note = std::fs::read(project_file).map_err(|_| Error::Missing(PROJECT.to_string()))?;
     let project = Project::parse(&note).ok_or(Error::Format("project.json is damaged"))?;
     if let Some(base) = &project.base {
-        let near = folder.parent().and_then(|parent| inside(parent, base)).filter(|base| is_project(base));
+        let near = folder.parent().and_then(|parent| inside_existing(parent, base)).filter(|base| is_project(base));
         return near.map_or_else(|| Ok(Bundle::Preset(project.clone())), |base| preset(&project, folder, &base));
     }
     return match project.kind {
         Kind::Web => {
-            let page = inside(folder, &project.file).filter(|file| file.is_file());
+            let page = inside_existing(folder, &project.file).filter(|file| file.is_file());
             page.ok_or_else(|| Error::Missing(project.file.clone()))?;
             let (folder, chosen) = (folder.to_path_buf(), BTreeMap::new());
             Ok(Bundle::Page(Page { folder, project, chosen, preview: None }))
         }
         Kind::Application => Err(Error::Unsupported("an application wallpaper".to_string())),
         Kind::Video => {
-            let file = inside(folder, &project.file).filter(|file| file.is_file());
+            let file = inside_existing(folder, &project.file).filter(|file| file.is_file());
             let file = file.ok_or_else(|| Error::Missing(project.file.clone()))?;
             Ok(Bundle::Film { file, project })
         }
         Kind::Scene => {
             let file = inside(folder, &project.file).ok_or_else(|| Error::Missing(project.file.clone()))?;
             let ready = file.with_extension(PACKAGE);
-            let package = if ready.is_file() { Package::open(&ready)? } else { gather(folder)? };
+            // A packaged scene may declare a scene.json that exists only
+            // inside scene.pkg, so validate the companion if it exists rather
+            // than requiring the loose project.file to exist first.
+            let package = if ready.is_file() {
+                let ready = contained_existing(folder, &ready)
+                    .ok_or_else(|| Error::Format("project file escapes its folder"))?;
+                Package::open(&ready)?
+            } else {
+                gather(folder)?
+            };
             packed(package, folder).map(Bundle::Scene)
         }
     };
 }
 
 fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error> {
-    let note = std::fs::read(base.join(PROJECT))?;
+    let note = std::fs::read(inside_existing(base, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?)?;
     if Project::parse(&note).is_some_and(|base| base.base.is_some()) {
         return Err(Error::Format("a preset of another preset"));
     }
@@ -112,7 +122,7 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
         Bundle::Scene(packed) => packed,
         Bundle::Page(mut page) => {
             page.chosen = page.project.chosen(&project.preset);
-            page.preview = project.preview.as_deref().and_then(|name| inside(folder, name));
+            page.preview = project.preview.as_deref().and_then(|name| inside_existing(folder, name));
             page.project.title.clone_from(&project.title);
             page.project.workshop.clone_from(&project.workshop);
             return Ok(Bundle::Page(page));
@@ -120,7 +130,7 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
         _ => return Err(Error::Unsupported("a preset without a scene".to_string())),
     };
     packed.chosen = packed.project.chosen(&project.preset);
-    let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside(folder, name)?).ok());
+    let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside_existing(folder, name)?).ok());
     if let (Some(name), Some(preview)) = (&packed.project.preview, preview) {
         packed.bytes = Package::parse(packed.bytes)?.extended(&[(name, &preview)])?;
     }
@@ -172,8 +182,9 @@ pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
 
 pub fn cover(path: &Path) -> Result<Cover, Error> {
     if path.is_dir() {
-        let project = Project::parse(&std::fs::read(path.join(PROJECT))?).unwrap_or_default();
-        let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside(path, name)?).ok());
+        let note = inside_existing(path, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
+        let project = Project::parse(&std::fs::read(note)?).unwrap_or_default();
+        let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside_existing(path, name)?).ok());
         return Ok(Cover { project, preview });
     }
     let project = match package::read_one(path, PROJECT) {
@@ -216,7 +227,7 @@ fn read(package: &Package, project: &Project) -> Result<(String, Document), Erro
 
 fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
     let own = package.get(PROJECT).map(<[u8]>::to_vec);
-    let note = own.clone().or_else(|| std::fs::read(folder.join(PROJECT)).ok()).unwrap_or_default();
+    let note = own.clone().or_else(|| std::fs::read(inside_existing(folder, PROJECT)?).ok()).unwrap_or_default();
     let mut project = Project::parse(&note).unwrap_or_default();
     let (file, document) = read(&package, &project)?;
     if own.is_none() && !project.file.is_empty() && !project.file.eq_ignore_ascii_case(&file) {
@@ -231,7 +242,7 @@ fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
     let pixels = |length: f32| length.clamp(1.0, 65_536.0).round() as u32;
     let size = document.general.size.to_array().map(pixels).into();
     let preview = project.preview.clone().and_then(|name| {
-        let bytes = std::fs::read(inside(folder, &name)?).ok()?;
+        let bytes = std::fs::read(inside_existing(folder, &name)?).ok()?;
         return Some((name, bytes));
     });
     let mut extra: Vec<(&str, &[u8])> = Vec::new();
@@ -281,6 +292,46 @@ mod tests {
     fn opened(path: &Path) -> Packed {
         let Bundle::Scene(packed) = open(path).expect("bundle") else { panic!("a scene") };
         return packed;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_project_does_not_move_a_linked_file_outside_its_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        write(&outside, "clip.mp4", b"unrelated fixture");
+        write(&folder, PROJECT, json!({"title":"test","type":"video","file":"linked/clip.mp4"}).to_string());
+        std::os::unix::fs::symlink(&outside, folder.join("linked")).unwrap();
+        assert!(open(&folder).is_err());
+        write(&folder, "media/clip.mp4", b"selected fixture");
+        write(&folder, PROJECT, json!({"title":"test","type":"video","file":"safe/clip.mp4"}).to_string());
+        std::os::unix::fs::symlink(folder.join("media"), folder.join("safe")).unwrap();
+        let Bundle::Film { file, .. } = open(&folder).expect("contained alias") else { panic!("film") };
+        assert_eq!(file, folder.join("media/clip.mp4").canonicalize().unwrap());
+        assert_eq!(std::fs::read(outside.join("clip.mp4")).unwrap(), b"unrelated fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_metadata_preview_and_companion_cannot_escape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (folder, outside) = (dir.path().join("project"), dir.path().join("outside"));
+        write(&outside, "foreign.pkg", pack(&[("scene.json", scene().as_bytes())]).unwrap());
+        write(&outside, "preview.gif", b"foreign image");
+        write(&outside, PROJECT, note("scene.json"));
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(outside.join(PROJECT), folder.join(PROJECT)).unwrap();
+        assert!(open(&folder).is_err());
+        std::fs::remove_file(folder.join(PROJECT)).unwrap();
+        write(&folder, PROJECT, note("scene.json"));
+        std::os::unix::fs::symlink(outside.join("foreign.pkg"), folder.join("scene.pkg")).unwrap();
+        std::os::unix::fs::symlink(outside.join("preview.gif"), folder.join("preview.gif")).unwrap();
+        assert!(open(&folder).is_err());
+        assert!(cover(&folder).unwrap().preview.is_none());
+        std::fs::remove_file(folder.join("scene.pkg")).unwrap();
+        write(&folder, "scene.pkg", pack(&[("scene.json", scene().as_bytes())]).unwrap());
+        assert!(open(&folder).is_ok(), "packed scene with no loose scene.json remains supported");
     }
 
     #[test]

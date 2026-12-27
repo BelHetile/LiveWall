@@ -28,6 +28,8 @@ const ENGINE: &str = "engine";
 const ASSETS: &str = "assets";
 const STORES: [&str; 2] = ["Library/Application Support/IsolatedStorage", ".local/share/IsolatedStorage"];
 const STORE_DEPTH: usize = 6;
+const EVENT_BUFFER: usize = 64;
+const MAX_TOOL_LINE: usize = 64 * 1024;
 
 pub const NOT_OWNED: &str =
     "This Steam account doesn’t own Wallpaper Engine, so Steam doesn’t let it download wallpapers.";
@@ -400,6 +402,16 @@ async fn run_job(id: &str, spec: &Spec, shared: &Shared) {
     if shared.jobs.take_cancelled(&key) {
         return;
     }
+    // Own the job directory exclusively before any helper is invoked. Never
+    // clean a directory that we failed to create.
+    let folder = spec.incoming.join(id);
+    if let Err(error) = fs::create_dir(&folder) {
+        let reason = format!("cannot create download dir: {error}");
+        shared.set(id, JobState::Failed { reason: reason.clone() });
+        app::post(Event::WorkshopFailed { reason });
+        shared.jobs.evict(&key);
+        return;
+    }
     let notify = Arc::new(Notify::new());
     shared.jobs.register_cancel(&key, Arc::clone(&notify));
     let work = work(id, spec, shared);
@@ -415,7 +427,7 @@ async fn run_job(id: &str, spec: &Spec, shared: &Shared) {
             None
         }
     };
-    let _ = std::fs::remove_dir_all(spec.incoming.join(id));
+    let _ = std::fs::remove_dir_all(&folder);
     match result {
         Some(Ok(None)) => shared.set(id, JobState::Done { item: None }),
         Some(Ok(Some(staged))) => return app::post(Event::WorkshopImported { job: key, staged }),
@@ -433,7 +445,6 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     // Steam accepts one session per saved login, so downloads take turns.
     let _turn = shared.turn.lock().await;
     let folder = spec.incoming.join(id);
-    std::fs::create_dir_all(&folder).map_err(|error| format!("cannot create download dir: {error}"))?;
     let tool = if let Some(tool) = tools::locate(ToolKind::DepotDownloader, &spec.tools) {
         tool
     } else {
@@ -445,7 +456,7 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
         let (list, target) = (folder.join(LIST), folder.join(ENGINE));
         std::fs::write(&list, depot::ENGINE_FILES).map_err(|error| error.to_string())?;
         run.fetch(Target::Engine { list: &list }, &target).await?;
-        let root = engine_root(&target).ok_or(NOTHING_CAME)?;
+        let root = engine_root(&target).filter(|root| real_directory(root)).ok_or(NOTHING_CAME)?;
         replace(&root, &spec.files.join(ASSETS)).map_err(|error| error.to_string())?;
         app::post(Event::SceneFilesReady);
         return Ok(None);
@@ -470,13 +481,28 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     return Ok(Some(staged));
 }
 
+fn real_directory(folder: &Path) -> bool {
+    return fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.file_type().is_dir());
+}
+
 fn arrived(folder: &Path) -> bool {
+    if !real_directory(folder) {
+        return false;
+    }
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     return entries.map(|entry| entry.file_name()).any(|name| !name.to_string_lossy().starts_with('.'));
 }
 
 fn base_of(folder: &Path) -> Option<u64> {
-    let project = Project::parse(&std::fs::read(folder.join(bundle::PROJECT)).ok()?)?;
+    if !real_directory(folder) {
+        return None;
+    }
+    let root = folder.canonicalize().ok()?;
+    let note = folder.join(bundle::PROJECT).canonicalize().ok()?;
+    if !note.starts_with(root) || !note.is_file() {
+        return None;
+    }
+    let project = Project::parse(&std::fs::read(note).ok()?)?;
     return link::identifier(&project.base?);
 }
 
@@ -524,7 +550,7 @@ impl Run<'_> {
         let mut process = Process::new(self.tool.as_os_str().to_owned());
         process.args(depot::arguments(target, login, folder)).env("LANG", LOCALE);
         let mut child = process.spawn_piped().map_err(|error| Trouble::Failed(error.to_string()))?;
-        let (sender, mut events) = mpsc::unbounded_channel();
+        let (sender, mut events) = mpsc::channel(EVENT_BUFFER);
         if let Some(stdout) = child.take_stdout() {
             tokio::spawn(follow(stdout, sender.clone()));
         }
@@ -560,15 +586,39 @@ impl Run<'_> {
     }
 }
 
-async fn follow(stream: impl AsyncRead + Unpin, events: mpsc::UnboundedSender<depot::Event>) {
+async fn follow(stream: impl AsyncRead + Unpin, events: mpsc::Sender<depot::Event>) {
     let (mut reader, mut output, mut line) = (BufReader::new(stream), Output::default(), Vec::new());
-    while reader.read_until(b'\n', &mut line).await.is_ok_and(|length| length > 0) {
-        if let Some(event) = output.read(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']))
-            && events.send(event).is_err()
-        {
+    let mut discarding = false;
+    loop {
+        let Ok(chunk) = reader.fill_buf().await else { return };
+        let eof = chunk.is_empty();
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let length = newline.unwrap_or(chunk.len());
+        // A helper can emit a single arbitrary-length line. Drain it without retaining or parsing
+        // a truncated prefix/suffix as a progress event, and reset any partial QR code.
+        if !discarding {
+            if line.len() + length <= MAX_TOOL_LINE {
+                line.extend_from_slice(&chunk[..length]);
+            } else {
+                line.clear();
+                output = Output::default();
+                discarding = true;
+            }
+        }
+        reader.consume(length + usize::from(newline.is_some()));
+        if eof || newline.is_some() {
+            if !discarding
+                && let Some(event) = output.read(String::from_utf8_lossy(&line).trim_end_matches('\r'))
+                && events.send(event).await.is_err()
+            {
+                return;
+            }
+            line.clear();
+            discarding = false;
+        }
+        if eof {
             return;
         }
-        line.clear();
     }
 }
 
@@ -579,12 +629,12 @@ pub async fn find(query: &Query) -> Result<Page, String> {
         let total = entries.len() as u64;
         return Ok(Page { entries, page: 1, pages: u32::from(total > 0), total });
     }
-    let html = http::get(&query.url()).await?;
+    let html = http::browse(&query.url()).await?;
     return search::parse(&String::from_utf8_lossy(&html), query.page).map_err(|error| error.to_string());
 }
 
 pub async fn details(ids: &[u64]) -> Result<Vec<Entry>, String> {
-    let answer = http::post(search::DETAILS_URL, &search::details_body(ids)).await?;
+    let answer = http::details(&search::details_body(ids)).await?;
     return search::parse_details(&answer).map_err(|error| error.to_string());
 }
 
@@ -693,6 +743,25 @@ mod tests {
     }
 
     #[test]
+    fn downloaded_root_and_dependency_note_cannot_follow_escaping_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (own, outside) = (dir.path().join("own"), dir.path().join("outside"));
+        fs::create_dir(&own).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(bundle::PROJECT), r#"{"dependency":"3122339805"}"#).unwrap();
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        std::os::unix::fs::symlink(outside.join(bundle::PROJECT), own.join(bundle::PROJECT)).unwrap();
+        assert!(!arrived(&link));
+        assert!(base_of(&link).is_none());
+        assert!(base_of(&own).is_none());
+        fs::write(own.join("actual.json"), r#"{"dependency":"3122339805"}"#).unwrap();
+        fs::remove_file(own.join(bundle::PROJECT)).unwrap();
+        std::os::unix::fs::symlink(own.join("actual.json"), own.join(bundle::PROJECT)).unwrap();
+        assert_eq!(base_of(&own), Some(3_122_339_805));
+    }
+
+    #[test]
     fn presets_ask_for_their_scene() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(base_of(dir.path()), None);
@@ -724,9 +793,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_helper_line_is_discarded_and_next_line_is_parsed() {
+        let mut text = b"10.00% ".to_vec();
+        text.resize(MAX_TOOL_LINE * 3, b'x');
+        text.extend_from_slice(b"99.00% false suffix\n25.00% actual\n");
+        let (sender, mut events) = mpsc::channel(2);
+        follow(&text[..], sender).await;
+        assert_eq!(events.recv().await, Some(depot::Event::Progress(0.25)));
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn helper_event_output_waits_for_bounded_channel_capacity() {
+        let text = b"10.00% a\n20.00% b\n30.00% c\n";
+        let (sender, mut events) = mpsc::channel(1);
+        let task = tokio::spawn(follow(&text[..], sender));
+        assert_eq!(events.recv().await, Some(depot::Event::Progress(0.1)));
+        assert_eq!(events.recv().await, Some(depot::Event::Progress(0.2)));
+        assert_eq!(events.recv().await, Some(depot::Event::Progress(0.3)));
+        assert_eq!(events.recv().await, None);
+        task.await.expect("helper output task");
+    }
+
+    #[tokio::test]
     async fn output_of_the_tool_becomes_events() {
         let text = b"Connecting to Steam3... Done!\r\nGot 3 licenses for account!\n 50.00% /tmp/scene.pkg\n\xff\xfe\n100.00% x";
-        let (sender, mut events) = mpsc::unbounded_channel();
+        let (sender, mut events) = mpsc::channel(EVENT_BUFFER);
         follow(&text[..], sender).await;
         assert_eq!(events.recv().await, Some(depot::Event::SignedIn));
         assert_eq!(events.recv().await, Some(depot::Event::Progress(0.5)));

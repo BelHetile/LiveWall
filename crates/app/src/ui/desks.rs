@@ -229,6 +229,12 @@ impl DeskView {
         CATransaction::commit();
     }
 
+    fn release_artwork(&self) {
+        let ivars = self.ivars();
+        crate::engine::layer::without_actions(|| unsafe { ivars.art.setContents(None) });
+        ivars.shown.borrow_mut().take();
+    }
+
     fn sync(&self, library: &Library) {
         let ivars = self.ivars();
         let picture = library.picture(ivars.target);
@@ -290,6 +296,12 @@ define_class!(
 
 // The page with everything that is on the screens now.
 impl DeskGrid {
+    pub fn release_artwork(&self) {
+        for card in self.ivars().cards.borrow().iter() {
+            card.release_artwork();
+        }
+    }
+
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let scroll = NSScrollView::new(mtm);
         scroll.setDrawsBackground(false);
@@ -361,6 +373,12 @@ pub struct Shelf {
 }
 
 impl Shelf {
+    pub fn release_artwork(&self) {
+        for card in self.cards.borrow().iter() {
+            card.release_artwork();
+        }
+    }
+
     pub fn new(mtm: MainThreadMarker, theme: &Theme) -> Self {
         let row = widgets::stack(mtm, &[], false, 6.0);
         row.setEdgeInsets(widgets::insets(8.0, 12.0, 6.0, 12.0));

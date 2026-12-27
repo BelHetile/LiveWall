@@ -494,9 +494,14 @@ impl TileView {
         let item = &library.items[index];
         ivars.ready.set(item.playable);
         let known = ivars.thumb.borrow().as_ref().map(Retained::as_ptr);
-        if let Some(thumb) = item.image.as_ref().filter(|thumb| known != Some(Retained::as_ptr(thumb))) {
-            unsafe { ivars.image.setContents(Some(thumb)) };
-            *ivars.thumb.borrow_mut() = Some(thumb.clone());
+        if item.image.as_ref().map(Retained::as_ptr) != known {
+            unsafe {
+                match &item.image {
+                    Some(thumb) => ivars.image.setContents(Some(thumb)),
+                    None => ivars.image.setContents(None),
+                }
+            }
+            ivars.thumb.borrow_mut().clone_from(&item.image);
         }
         let texts = (item.title.clone(), meta_line(item));
         if *ivars.texts.borrow() != texts {
@@ -1082,6 +1087,16 @@ impl WallView {
     pub fn kind_at(&self, segment: isize) -> Option<ItemKind> {
         let counted = self.ivars().counted.borrow();
         return usize::try_from(segment).ok().and_then(|segment| counted.get(segment)).and_then(|(kind, _)| *kind);
+    }
+
+    pub fn release_artwork(&self) {
+        crate::engine::layer::without_actions(|| {
+            for tile in self.ivars().tiles.borrow().iter() {
+                let ivars = tile.ivars();
+                unsafe { ivars.image.setContents(None) };
+                ivars.thumb.borrow_mut().take();
+            }
+        });
     }
 
     pub fn reload(

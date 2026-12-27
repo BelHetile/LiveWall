@@ -502,6 +502,7 @@ pub struct Settings {
     pub optimize_on_import: bool,
     pub optimize_fps_limit: u32,
     pub stop_after_seconds: u32,
+    pub adaptive_fps: bool,
     pub launch_at_login: bool,
     pub open_library_at_launch: bool,
     pub dock_icon: bool,
@@ -531,6 +532,7 @@ impl Default for Settings {
             optimize_on_import: true,
             optimize_fps_limit: 30,
             stop_after_seconds: 30,
+            adaptive_fps: false,
             launch_at_login: false,
             open_library_at_launch: true,
             dock_icon: true,
@@ -546,6 +548,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Runtime rate, independent of the import/encode limit and the saved manual scene rate.
+    pub fn scene_fps(&self, limited_power: bool) -> u32 {
+        return self.adaptive_cap(limited_power).unwrap_or(self.scenes.fps_limit);
+    }
+
+    pub fn adaptive_cap(&self, limited_power: bool) -> Option<u32> {
+        return self.adaptive_fps.then_some(if limited_power { 30 } else { 60 });
+    }
+
     pub fn normalize(&mut self) {
         self.volume = self.volume.clamp(0.0, 1.0);
         self.speed = self.speed.clamp(*SPEEDS.start(), *SPEEDS.end());
@@ -618,6 +629,26 @@ mod tests {
         assert!(settings.shuffle);
         assert!(settings.muted);
         assert_eq!(settings.stop_after_seconds, 30);
+    }
+
+    #[test]
+    fn adaptive_frame_rate_migrates_and_keeps_the_manual_rate() {
+        let mut settings: Settings = serde_json::from_str(r#"{"scenes":{"fps_limit":120}}"#).expect("old settings");
+        assert!(!settings.adaptive_fps);
+        assert_eq!(settings.scene_fps(true), 120);
+        assert_eq!(settings.adaptive_cap(true), None);
+        apply_patch(&mut settings, &serde_json::json!({ "adaptive_fps": true })).expect("enable");
+        assert_eq!(settings.scene_fps(true), 30);
+        assert_eq!(settings.scene_fps(false), 60);
+        assert_eq!(settings.adaptive_cap(true), Some(30));
+        settings = serde_json::from_value(serde_json::to_value(&settings).expect("save")).expect("reload");
+        assert!(settings.adaptive_fps);
+        assert_eq!(settings.scenes.fps_limit, 120);
+        assert_eq!(settings.optimize_fps_limit, 30, "import policy is independent");
+        apply_patch(&mut settings, &serde_json::json!({ "adaptive_fps": false })).expect("disable");
+        assert_eq!(settings.scene_fps(true), 120);
+        assert_eq!(settings.scene_fps(false), 120);
+        assert_eq!(settings.adaptive_cap(false), None);
     }
 
     #[test]

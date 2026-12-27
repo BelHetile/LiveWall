@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -102,12 +103,57 @@ pub struct Job {
     pub fallback: Source,
 }
 
+struct Flight {
+    generation: Arc<()>,
+    started: bool,
+}
+
+struct Queued {
+    job: Job,
+    generation: Arc<()>,
+}
+
 struct Shared {
     jobs: Registry<ItemId, JobState>,
     hevc: OnceCell<bool>,
+    // Until App has installed the result into the library, the item still refers to its old path.
+    // Terminal progress in the worker is not permission to move or start another conversion.
+    flights: Mutex<BTreeMap<ItemId, Flight>>,
 }
 
 impl Shared {
+    fn new(handle: &Handle) -> Self {
+        Self { jobs: Registry::new(handle.clone()), hevc: OnceCell::new(), flights: Mutex::default() }
+    }
+
+    fn claim(&self, queued: &Queued) -> Option<Arc<Notify>> {
+        let mut flights = self.flights.lock().ok()?;
+        let item = &queued.job.item;
+        let slot = flights.get_mut(item)?;
+        if slot.started || !Arc::ptr_eq(&slot.generation, &queued.generation) {
+            return None;
+        }
+        let notify = Arc::new(Notify::new());
+        // Coordinate start/cancel with the same lock as the flight guard.
+        slot.started = true;
+        self.jobs.set_state(item, JobState::Running { percent: 0.0, speed: None });
+        self.jobs.register_cancel(item, Arc::clone(&notify));
+        Some(notify)
+    }
+
+    fn cancelled(&self, item: ItemId) {
+        if let Ok(mut flights) = self.flights.lock() {
+            self.jobs.finish(&item, JobState::Cancelled);
+            flights.remove(&item);
+        }
+    }
+
+    fn reconcile(&self, item: ItemId) {
+        if let Ok(mut flights) = self.flights.lock() {
+            flights.remove(&item);
+        }
+    }
+
     fn set_progress(&self, item: ItemId, percent: f64, speed: Option<f64>) {
         self.jobs.update(&item, |state| {
             if matches!(state, JobState::Running { .. }) {
@@ -118,14 +164,14 @@ impl Shared {
 }
 
 pub struct Queue {
-    tx: mpsc::UnboundedSender<Job>,
+    tx: mpsc::UnboundedSender<Queued>,
     shared: Arc<Shared>,
 }
 
 impl Queue {
     pub fn new(handle: &Handle) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared { jobs: Registry::new(handle.clone()), hevc: OnceCell::new() });
+        let shared = Arc::new(Shared::new(handle));
         let mut worker = Worker { shared: Arc::clone(&shared) };
         handle.spawn(async move {
             worker.run(rx).await;
@@ -134,10 +180,27 @@ impl Queue {
     }
 
     pub fn enqueue(&self, job: Job) -> bool {
-        if !self.shared.jobs.insert(job.item) {
+        let Ok(mut flights) = self.shared.flights.lock() else { return false };
+        let item = job.item;
+        if flights.contains_key(&item) || !self.shared.jobs.insert(item) {
             return false;
         }
-        return self.tx.send(job).is_ok();
+        let generation = Arc::new(());
+        flights.insert(item, Flight { generation: Arc::clone(&generation), started: false });
+        if self.tx.send(Queued { job, generation }).is_err() {
+            self.shared.jobs.finish(&item, JobState::Failed { reason: "optimizer queue is closed".into() });
+            flights.remove(&item);
+            return false;
+        }
+        true
+    }
+
+    pub fn busy(&self, item: ItemId) -> bool {
+        return self.shared.flights.lock().map_or(true, |flights| flights.contains_key(&item));
+    }
+
+    pub fn reconcile(&self, item: ItemId) {
+        self.shared.reconcile(item);
     }
 
     pub fn status(&self, item: ItemId) -> Option<JobState> {
@@ -145,7 +208,14 @@ impl Queue {
     }
 
     pub fn cancel(&self, item: ItemId) {
+        let Ok(mut flights) = self.shared.flights.lock() else { return };
+        let Some(slot) = flights.get(&item) else { return };
         self.shared.jobs.cancel(&item);
+        if !slot.started {
+            // The queued message may still be waiting behind another job, but its generation
+            // can never claim a replacement slot or touch this item's files.
+            flights.remove(&item);
+        }
     }
 }
 
@@ -154,20 +224,16 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<Job>) {
-        while let Some(job) = rx.recv().await {
-            let item = job.item;
+    async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<Queued>) {
+        while let Some(queued) = rx.recv().await {
+            let item = queued.job.item;
+            let Some(notify) = self.shared.claim(&queued) else { continue };
             let worker = Worker { shared: Arc::clone(&self.shared) };
-            if let Err(error) = tokio::spawn(async move { worker.run_job(job).await }).await {
+            if let Err(error) = tokio::spawn(async move { worker.run_job(queued.job, notify).await }).await {
                 tracing::warn!(%item, %error, "optimize job failed unexpectedly");
                 self.fail(item, format!("optimize failed: {error}"));
             }
         }
-    }
-
-    fn set_running(&self, item: ItemId, notify: Arc<Notify>) {
-        self.shared.jobs.set_state(&item, JobState::Running { percent: 0.0, speed: None });
-        self.shared.jobs.register_cancel(&item, notify);
     }
 
     fn apple_progress(&self, item: ItemId, duration: f64) -> apple::Progress {
@@ -185,13 +251,8 @@ impl Worker {
         return Arc::new(move |percent, speed| shared.set_progress(item, percent, speed));
     }
 
-    async fn run_job(&self, job: Job) {
+    async fn run_job(&self, job: Job, notify: Arc<Notify>) {
         let item = job.item;
-        if self.shared.jobs.take_cancelled(&item) {
-            return;
-        }
-        let notify = Arc::new(Notify::new());
-        self.set_running(item, Arc::clone(&notify));
 
         let temp = temp_path(&job.input, item);
         let _ = std::fs::remove_file(&temp);
@@ -199,7 +260,7 @@ impl Worker {
         let result = match self.transcode(&job, &temp, &notify).await {
             Err(TranscodeError::Cancelled) => {
                 let _ = std::fs::remove_file(&temp);
-                self.shared.jobs.finish(&item, JobState::Cancelled);
+                self.shared.cancelled(item);
                 return;
             }
             Err(error) => Err(error.to_string()),
@@ -396,6 +457,87 @@ mod tests {
             }
             return None;
         });
+    }
+
+    fn test_queue(runtime: &tokio::runtime::Runtime) -> (Queue, mpsc::UnboundedReceiver<Queued>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Queue { tx, shared: Arc::new(Shared::new(runtime.handle())) }, rx)
+    }
+
+    fn test_job(item: ItemId, input: PathBuf, dir: &Path) -> Job {
+        Job {
+            item,
+            kind: ItemKind::Video,
+            input,
+            thumbs_dir: dir.to_path_buf(),
+            ffmpeg: None,
+            fps_limit: 30,
+            max_pixels: 2560,
+            duration: 1.0,
+            fallback: Source {
+                width: 640,
+                height: 360,
+                fps: 30.0,
+                bit_depth: None,
+                hdr: false,
+                transfer: None,
+                audio: Audio::Drop,
+            },
+        }
+    }
+
+    #[test]
+    fn completed_optimize_blocks_privacy_relocation_until_main_thread_reconciles_new_extension() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (queue, mut rx) = test_queue(&runtime);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = uuid::Uuid::new_v4();
+        let old = dir.path().join("wallpaper.mov");
+        let new = old.with_extension("mp4");
+        std::fs::write(&old, b"source").expect("old path");
+        assert!(queue.enqueue(test_job(id, old.clone(), dir.path())));
+        let queued = rx.try_recv().expect("queued");
+        let _notify = queue.shared.claim(&queued).expect("start");
+        // The worker has replaced/renamed the media, but App has not processed OptimizeDone.
+        std::fs::rename(&old, &new).expect("install optimized output");
+        queue.shared.jobs.finish(&id, JobState::Done { path: new.to_string_lossy().into_owned() });
+        assert!(!old.exists() && new.exists());
+        assert!(matches!(queue.status(id), Some(JobState::Done { .. })));
+        assert!(queue.busy(id), "App's privacy/rotation guard must remain true even though worker is Done");
+        assert!(!queue.enqueue(test_job(id, old, dir.path())), "a stale library path cannot start another job");
+        queue.reconcile(id);
+        assert!(!queue.busy(id));
+        assert!(queue.enqueue(test_job(id, new, dir.path())), "next request can use the reconciled path");
+    }
+
+    #[test]
+    fn cancellation_and_failure_release_guard_without_reusing_stale_queued_jobs() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (queue, mut rx) = test_queue(&runtime);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = uuid::Uuid::new_v4();
+        let source = dir.path().join("video.mov");
+        let job = || test_job(id, source.clone(), dir.path());
+        assert!(queue.enqueue(job()));
+        queue.cancel(id);
+        assert!(!queue.busy(id), "queued cancellation cannot leave lock permanently held");
+        assert!(queue.enqueue(job()));
+        let stale = rx.try_recv().expect("cancelled queued message");
+        assert!(queue.shared.claim(&stale).is_none());
+        let current = rx.try_recv().expect("replacement queued message");
+        let _notify = queue.shared.claim(&current).expect("start replacement");
+        queue.cancel(id);
+        assert!(queue.busy(id), "running conversion may still be touching files");
+        queue.shared.cancelled(id);
+        assert!(!queue.busy(id), "worker's completed cancellation releases guard");
+        assert!(queue.enqueue(job()));
+        let current = rx.try_recv().expect("next queued message");
+        let _notify = queue.shared.claim(&current).expect("start");
+        queue.shared.jobs.finish(&id, JobState::Failed { reason: "failure".into() });
+        assert!(queue.busy(id), "failure waits for App's cleanup, too");
+        queue.reconcile(id);
+        assert!(!queue.busy(id));
+        assert!(queue.enqueue(job()));
     }
 
     #[test]

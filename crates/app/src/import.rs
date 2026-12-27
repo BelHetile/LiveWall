@@ -81,8 +81,14 @@ pub fn collect(path: &Path) -> Vec<String> {
     if !path.is_dir() || accepts(path) {
         return vec![text(path)];
     }
+    let Ok(root) = path.canonicalize() else { return Vec::new() };
     let entries = std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path());
-    let mut found: Vec<String> = entries.filter(|entry| accepts(entry)).map(|entry| text(&entry)).collect();
+    let mut found: Vec<String> = entries
+        .filter(|entry| {
+            entry.canonicalize().is_ok_and(|resolved| resolved != root && resolved.starts_with(&root)) && accepts(entry)
+        })
+        .map(|entry| text(&entry))
+        .collect();
     found.sort();
     return found;
 }
@@ -327,6 +333,9 @@ fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()>
             Ok(())
         }
         Transfer::Move => {
+            if !std::fs::symlink_metadata(input)?.file_type().is_file() {
+                return Err(std::io::Error::other("not a regular downloaded file"));
+            }
             if std::fs::rename(input, target).is_ok() {
                 Ok(())
             } else {
@@ -363,6 +372,24 @@ mod tests {
 
     fn policy() -> probe::Policy {
         return probe::Policy { fps_limit: 30, max_pixels: 2560 };
+    }
+
+    #[test]
+    fn folder_scan_and_download_move_do_not_follow_escaping_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own = dir.path().join("selected");
+        std::fs::create_dir(&own).expect("folder");
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, b"unrelated fixture").expect("write");
+        let link = own.join("escape.png");
+        std::os::unix::fs::symlink(&outside, &link).expect("link");
+        let regular = own.join("own.png");
+        std::fs::write(&regular, b"own fixture").expect("write");
+        assert_eq!(collect(&own), [regular.to_string_lossy().into_owned()]);
+        let target = dir.path().join("moved.png");
+        assert!(place(&link, &target, Transfer::Move).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(outside).unwrap(), b"unrelated fixture");
     }
 
     #[test]

@@ -40,7 +40,9 @@ impl Ui {
             self.workshop = Some(workshop);
         }
         self.pages.show(page);
-        if page == Page::Workshop
+        self.sync_workshop_activity();
+        if self.seen
+            && page == Page::Workshop
             && let Some(workshop) = &mut self.workshop
         {
             workshop.sync_folders(&self.library);

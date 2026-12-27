@@ -221,6 +221,8 @@ impl Stage {
                 if pace.playing && !self.pace.playing {
                     self.last = Instant::now();
                     self.due = self.last;
+                } else if pace.playing && pace.manner.fps != self.pace.manner.fps {
+                    self.due = self.last + frame_interval(pace.manner.fps);
                 }
                 if !pace.playing || pace.volume <= 0.0 {
                     self.voices.pause();
@@ -251,7 +253,7 @@ impl Stage {
         let now = Instant::now();
         let passed = now.duration_since(self.last).min(LONGEST_STEP);
         self.last = now;
-        self.due = (self.due + Duration::from_secs_f64(1.0 / f64::from(self.pace.manner.fps.max(1)))).max(now);
+        self.due = now + frame_interval(self.pace.manner.fps);
         if self.fresh && !self.pace.playing {
             (0..WARM_STEPS).for_each(|_| self.renderer.advance(WARM_STEP));
         }
@@ -294,6 +296,10 @@ impl Stage {
         let regripped = exchange.regrip(if self.pace.playing { self.renderer.grip() } else { None });
         return Ok(frame.is_some_and(|frame| exchange.offer(frame)) || regripped);
     }
+}
+
+fn frame_interval(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(fps.max(1)))
 }
 
 #[cfg(test)]

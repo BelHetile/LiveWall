@@ -120,6 +120,18 @@ impl Pages {
         self.player.view.setHidden(self.page == Page::Stage);
     }
 
+    pub fn release_artwork(&mut self) {
+        self.wall.release_artwork();
+        self.desks.release_artwork();
+        self.player.release_artwork();
+        self.shelf.release_artwork();
+        self.stage.clear();
+        if let Some(layer) = self.wash.layer() {
+            crate::engine::layer::without_actions(|| unsafe { layer.setContents(None) });
+        }
+        self.tinted.borrow_mut().take();
+    }
+
     pub fn paint(&self, theme: &Theme) {
         self.canvas.setFillColor(&theme.canvas);
         self.wall.paint(theme);

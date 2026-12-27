@@ -1,22 +1,28 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use dispatch2::DispatchQueue;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSEvent,
-    NSImage, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution,
-    NSTextAlignment, NSTextField, NSView, NSWorkspace,
+    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSClipView, NSColor, NSControlSize,
+    NSControlStateValueOn, NSEvent, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment,
+    NSTextField, NSView, NSWorkspace,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 use proto::{Request, Response, ResponseBody};
+use tokio::task::AbortHandle;
 use workshop::link;
-use workshop::search::{Entry, Kind, Page, Query, Sort, small_preview};
+use workshop::search::{Entry, Kind, Page, Query, Sort, sized_preview};
 
 use uuid::Uuid;
 
@@ -30,6 +36,9 @@ use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{later, submit};
 
+mod preview;
+use preview::{Cache, Key};
+
 const PADDING: CGFloat = 18.0;
 const GAP: CGFloat = 16.0;
 const MIN_CARD: CGFloat = 220.0;
@@ -38,7 +47,11 @@ const BUTTON: CGFloat = 104.0;
 const RADIUS: CGFloat = 12.0;
 const SEARCH_WIDTH: CGFloat = 180.0;
 const MIN_BROWSER: CGFloat = 200.0;
-const PREVIEW_REQUESTS: usize = 6;
+const PREVIEW_REQUESTS: usize = 4;
+const PREFETCH_MARGIN: CGFloat = 110.0;
+const DETAIL_SIZE: CGSize = CGSize::new(380.0, 164.0);
+static VIEWPORT_PENDING: AtomicBool = AtomicBool::new(false);
+static PREVIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 const HUG: f32 = 999.0;
 const KINDS: [(Kind, &str); 4] =
     [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos"), (Kind::Web, "Web Pages")];
@@ -74,9 +87,8 @@ const SORTS: [(Sort, &str); 5] = [
 pub struct CardIvars {
     entry: Entry,
     details: Retained<NSButton>,
-    enlarged: Retained<NSImageView>,
     image_note: Retained<NSTextField>,
-    enlarged_note: RefCell<Option<Retained<NSTextField>>>,
+    shown_pixels: Cell<Option<u32>>,
     clip: Retained<CALayer>,
     image: Retained<CALayer>,
     bar: Retained<CALayer>,
@@ -118,8 +130,37 @@ fn open_page(id: u64) {
     }
 }
 
+fn viewport_changed() {
+    if VIEWPORT_PENDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    DispatchQueue::main().exec_async(|| {
+        VIEWPORT_PENDING.store(false, Ordering::Relaxed);
+        super::update(|ui, _| {
+            if let Some(workshop) = &mut ui.workshop {
+                workshop.reconcile_previews();
+            }
+        });
+    });
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct PreviewScroll;
+
+    impl PreviewScroll {
+        #[unsafe(method(reflectScrolledClipView:))]
+        fn reflect_scrolled_clip_view(&self, clip: &NSClipView) {
+            let () = unsafe { msg_send![super(self), reflectScrolledClipView: clip] };
+            viewport_changed();
+        }
+    }
+);
+
 pub struct BrowserIvars {
-    scroll: Retained<NSScrollView>,
+    scroll: Retained<PreviewScroll>,
     document: Retained<widgets::Flipped>,
     cards: RefCell<Vec<Retained<CardView>>>,
     width: Cell<CGFloat>,
@@ -136,6 +177,7 @@ define_class!(
         fn layout(&self) {
             let () = unsafe { msg_send![super(self), layout] };
             self.arrange(false);
+            viewport_changed();
         }
     }
 );
@@ -161,9 +203,12 @@ pub struct Workshop {
     browser: Retained<BrowserView>,
     query: Query,
     page: Page,
-    images: HashMap<u64, (String, Retained<NSImage>)>,
-    pending_images: HashSet<(u64, String)>,
-    image_queue: VecDeque<(u64, String)>,
+    active: bool,
+    images: Cache<CFRetained<CGImage>>,
+    desired: Vec<Key>,
+    pending_images: HashMap<Key, Pending>,
+    failed_images: HashSet<Key>,
+    detail: Option<DetailPreview>,
     asked: HashSet<u64>,
 }
 
@@ -283,8 +328,6 @@ impl CardView {
         button.setTag(isize::try_from(entry.id).unwrap_or(-1));
         let details = widgets::compact(mtm, "Preview", Some(sel!(previewWallpaper:)), None);
         details.setToolTip(Some(&widgets::ns("Preview wallpaper details")));
-        let enlarged = NSImageView::new(mtm);
-        enlarged.setFrameSize(CGSize::new(380.0, 164.0));
         let message = if entry.preview.is_some() { "Loading preview…" } else { "Preview unavailable" };
         let image_note = widgets::label(mtm, message, 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         image_note.setAlignment(NSTextAlignment::Center);
@@ -292,9 +335,8 @@ impl CardView {
         let ivars = CardIvars {
             entry: entry.clone(),
             details,
-            enlarged,
             image_note,
-            enlarged_note: RefCell::new(None),
+            shown_pixels: Cell::new(None),
             clip: CALayer::new(),
             image: CALayer::new(),
             bar: CALayer::new(),
@@ -354,61 +396,40 @@ impl CardView {
         CATransaction::commit();
     }
 
-    fn show_image(&self, image: Option<&NSImage>) {
+    fn show_image(&self, image: &CGImage, pixels: u32) {
         let ivars = self.ivars();
-        if let Some(image) = image {
-            unsafe { ivars.image.setContents(Some(image)) };
+        if ivars.shown_pixels.replace(Some(pixels)) == Some(pixels) {
+            return;
         }
-        ivars.enlarged.setImage(image);
-        let patch_note = |label: &NSTextField| {
-            if image.is_none() {
-                label.setStringValue(&widgets::ns("Preview unavailable"));
-            }
-            label.setHidden(image.is_some());
-        };
-        patch_note(&ivars.image_note);
-        if let Some(label) = ivars.enlarged_note.borrow().as_ref() {
-            patch_note(label);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        unsafe { ivars.image.setContents(Some(crate::cf::object(image))) };
+        CATransaction::commit();
+        ivars.image_note.setHidden(true);
+    }
+
+    fn placeholder(&self, failed: bool) {
+        let ivars = self.ivars();
+        if ivars.shown_pixels.take().is_some() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            unsafe { ivars.image.setContents(None) };
+            CATransaction::commit();
         }
+        let message =
+            if failed || ivars.entry.preview.is_none() { "Preview unavailable" } else { "Loading preview…" };
+        ivars.image_note.setStringValue(&widgets::ns(message));
+        ivars.image_note.setHidden(false);
     }
 
     fn preview(&self) {
-        let Some(window) = self.window() else { return };
-        if window.attachedSheet().is_some() {
-            return;
-        }
-        let ivars = self.ivars();
-        let entry = &ivars.entry;
-        let alert = NSAlert::new(self.mtm());
-        alert.setAlertStyle(NSAlertStyle::Informational);
-        alert.setMessageText(&widgets::raw(&clipped(&entry.title, 100)));
-        alert.setInformativeText(&widgets::raw(&detail_text(entry)));
-        // A sheet opened before the thumbnail arrives must update too, including on failure.
-        if ivars.enlarged_note.borrow().is_none() {
-            let note = widgets::raw_label(
-                self.mtm(),
-                &ivars.image_note.stringValue().to_string(),
-                12.0,
-                &Weight::Regular,
-                &NSColor::secondaryLabelColor(),
-            );
-            note.setAlignment(NSTextAlignment::Center);
-            note.setFrame(CGRect::new(CGPoint::new(0.0, 73.0), CGSize::new(380.0, 18.0)));
-            note.setHidden(ivars.image_note.isHidden());
-            ivars.enlarged.addSubview(&note);
-            *ivars.enlarged_note.borrow_mut() = Some(note);
-        }
-        alert.setAccessoryView(Some(&ivars.enlarged));
-        alert.addButtonWithTitle(&widgets::ns("Close"));
-        let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
-        manage.setToolTip(Some(&widgets::ns("Opens this item in Steam Workshop. Downloads in LiveWall are separate.")));
-        let id = entry.id;
-        let done = RcBlock::new(move |response| {
-            if response == NSAlertSecondButtonReturn {
-                open_page(id);
+        let id = self.ivars().entry.id;
+        // The sheet owns only one on-demand detail image, not one image view per search result.
+        later(move |ui, _| {
+            if let Some(workshop) = &mut ui.workshop {
+                workshop.open_detail(id);
             }
         });
-        alert.beginSheetModalForWindow_completionHandler(&window, Some(&done));
     }
 
     fn sync(&self, entry: &Entry, steam: &Steam, asked: bool) {
@@ -434,7 +455,8 @@ impl CardView {
 
 impl BrowserView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let scroll = NSScrollView::new(mtm);
+        let scroll = PreviewScroll::alloc(mtm).set_ivars(());
+        let scroll: Retained<PreviewScroll> = unsafe { msg_send![super(scroll), init] };
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
@@ -451,6 +473,7 @@ impl BrowserView {
     fn fill(&self, cards: Vec<Retained<CardView>>) {
         let ivars = self.ivars();
         for card in ivars.cards.borrow_mut().drain(..) {
+            card.placeholder(false);
             card.removeFromSuperview();
         }
         for card in &cards {
@@ -459,6 +482,41 @@ impl BrowserView {
         *ivars.cards.borrow_mut() = cards;
         self.arrange(true);
         ivars.document.scrollPoint(CGPoint::ZERO);
+        viewport_changed();
+    }
+
+    fn card(&self, id: u64) -> Option<Retained<CardView>> {
+        return self.ivars().cards.borrow().iter().find(|card| card.ivars().entry.id == id).cloned();
+    }
+
+    fn preview_keys(&self) -> Vec<Key> {
+        let ivars = self.ivars();
+        let visible = ivars.scroll.documentVisibleRect();
+        if visible.size.width <= 1.0 || visible.size.height <= 1.0 {
+            return Vec::new();
+        }
+        let near = CGRect::new(
+            CGPoint::new(visible.origin.x, visible.origin.y - PREFETCH_MARGIN),
+            CGSize::new(visible.size.width, visible.size.height + PREFETCH_MARGIN * 2.0),
+        );
+        let cards = ivars.cards.borrow();
+        let ordered =
+            cards.iter().filter(|card| preview::intersects(near, card.frame()) && card.ivars().entry.preview.is_some());
+        let count = ordered.clone().count();
+        let scale = self.window().map_or(2.0, |window| window.backingScaleFactor());
+        // Actual visible rows get priority over neighbors. The neighborhood is small and byte-budgeted.
+        let mut keys: Vec<_> = ordered
+            .filter_map(|card| {
+                let entry = &card.ivars().entry;
+                let pixels = preview::card_pixels(card.frame().size.width, scale, count);
+                Some((
+                    !preview::intersects(visible, card.frame()),
+                    Key { id: entry.id, url: entry.preview.clone()?, pixels },
+                ))
+            })
+            .collect();
+        keys.sort_by_key(|(near, _)| *near);
+        return keys.into_iter().map(|(_, key)| key).collect();
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -679,9 +737,12 @@ impl Workshop {
             browser,
             query: Query { page: 1, ..Query::default() },
             page: Page::default(),
-            images: HashMap::new(),
-            pending_images: HashSet::new(),
-            image_queue: VecDeque::new(),
+            active: false,
+            images: Cache::new(preview::CACHE_BYTES, preview::CACHE_ENTRIES),
+            desired: Vec::new(),
+            pending_images: HashMap::new(),
+            failed_images: HashSet::new(),
+            detail: None,
             asked: HashSet::new(),
         };
     }
@@ -689,6 +750,12 @@ impl Workshop {
     pub fn open(&mut self) {
         if !std::mem::replace(&mut self.opened, true) || self.page.entries.is_empty() {
             self.find();
+        }
+    }
+
+    pub fn open_once(&mut self) {
+        if !self.opened {
+            self.open();
         }
     }
 
@@ -792,19 +859,12 @@ impl Workshop {
         self.note.setStringValue(&widgets::raw(&message));
         self.page = answer.unwrap_or_default();
         let cards: Vec<_> = self.page.entries.iter().map(|entry| CardView::new(mtm, entry, theme, target)).collect();
-        self.images.retain(|id, (url, _)| {
-            self.page.entries.iter().any(|entry| entry.id == *id && entry.preview.as_ref() == Some(url))
-        });
-        self.image_queue.clear();
-        for (entry, card) in self.page.entries.iter().zip(&cards) {
-            if let Some((_, image)) = self.images.get(&entry.id) {
-                card.show_image(Some(image));
-            } else if let Some(url) = &entry.preview {
-                self.image_queue.push_back((entry.id, url.clone()));
-            }
-        }
+        // A new result set invalidates queued or in-flight previews, even if an item ID is repeated.
+        self.pending_images.clear();
+        self.failed_images.clear();
+        self.desired.clear();
         self.browser.fill(cards);
-        self.pump_images();
+        self.reconcile_previews();
         self.show_pages();
         self.sync(steam);
     }
@@ -822,28 +882,193 @@ impl Workshop {
         self.turns[1].setEnabled(self.page.page < self.page.pages);
     }
 
-    fn pump_images(&mut self) {
-        while self.pending_images.len() < PREVIEW_REQUESTS {
-            let Some((id, url)) = self.image_queue.pop_front() else { break };
-            if !self.images.contains_key(&id) && self.pending_images.insert((id, url.clone())) {
-                fetch(id, url);
+    pub fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.reconcile_previews();
+            self.prepare_detail();
+        } else {
+            self.pending_images.clear();
+            self.failed_images.clear();
+            self.desired.clear();
+            // Release every layer reference as well as the cache. Hiding an NSView alone retains its contents.
+            for card in self.browser.ivars().cards.borrow().iter() {
+                card.placeholder(false);
+            }
+            self.images.clear();
+            if let Some(detail) = &mut self.detail {
+                detail.reset();
             }
         }
     }
 
-    fn picture(&mut self, id: u64, url: String, bytes: Option<&[u8]>) {
-        self.pending_images.remove(&(id, url.clone()));
-        // Don't decode removed results, or show an old thumbnail after a creator replaced it.
-        let position =
-            self.page.entries.iter().position(|entry| entry.id == id && entry.preview.as_ref() == Some(&url));
-        if let Some(card) = position.and_then(|index| self.browser.ivars().cards.borrow().get(index).cloned()) {
-            let image = bytes.and_then(|bytes| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)));
-            card.show_image(image.as_deref());
-            if let Some(image) = image {
-                self.images.insert(id, (url, image));
+    fn reconcile_previews(&mut self) {
+        if !self.active {
+            return;
+        }
+        let next = self.browser.preview_keys();
+        if next == self.desired {
+            return;
+        }
+        let visible: HashSet<_> = next.iter().cloned().collect();
+        self.pending_images.retain(|key, _| visible.contains(key));
+        self.failed_images.retain(|key| visible.contains(key));
+        self.desired = next;
+        for card in self.browser.ivars().cards.borrow().iter() {
+            let id = card.ivars().entry.id;
+            if let Some(key) = self.desired.iter().find(|key| key.id == id) {
+                if let Some(image) = self.images.get(key) {
+                    card.show_image(image, key.pixels);
+                    continue;
+                }
+                card.placeholder(self.failed_images.contains(key));
+            } else {
+                card.placeholder(false);
             }
         }
         self.pump_images();
+    }
+
+    fn pump_images(&mut self) {
+        while self.active && self.pending_images.len() < PREVIEW_REQUESTS {
+            let next = self.desired.iter().find(|key| {
+                !self.images.contains(key)
+                    && !self.pending_images.contains_key(key)
+                    && !self.failed_images.contains(key)
+            });
+            let Some(key) = next.cloned() else { break };
+            if let Some(pending) = fetch_preview(&key, false) {
+                self.pending_images.insert(key, pending);
+            } else {
+                self.mark_failed(key);
+            }
+        }
+    }
+
+    fn mark_failed(&mut self, key: Key) {
+        if let Some(card) = self.browser.card(key.id) {
+            card.placeholder(true);
+        }
+        self.failed_images.insert(key);
+    }
+
+    fn picture(&mut self, serial: u64, key: Key, bytes: Option<&[u8]>) {
+        // A cancelled or superseded request cannot resurrect hidden or changed content.
+        if !self.active || !pending_matches(self.pending_images.get(&key).map(|pending| pending.serial), serial) {
+            return;
+        }
+        self.pending_images.remove(&key);
+        if self.desired.contains(&key) {
+            let visible: HashSet<_> = self.desired.iter().cloned().collect();
+            let saved = bytes
+                .and_then(|bytes| preview::decode(bytes, key.pixels))
+                .is_some_and(|(image, cost)| self.images.insert(key.clone(), image, cost, &visible));
+            if saved {
+                if let Some(image) = self.images.get(&key) {
+                    if let Some(card) = self.browser.card(key.id) {
+                        card.show_image(image, key.pixels);
+                    }
+                    if let Some(detail) = &mut self.detail
+                        && !detail.has_image
+                        && detail.key.as_ref().is_some_and(|wanted| wanted.id == key.id && wanted.url == key.url)
+                    {
+                        detail.show_image(image);
+                    }
+                }
+            } else {
+                self.mark_failed(key);
+            }
+        }
+        self.pump_images();
+    }
+
+    fn open_detail(&mut self, id: u64) {
+        if !self.active {
+            return;
+        }
+        let Some(window) = self.view.window() else { return };
+        if window.attachedSheet().is_some() {
+            return;
+        }
+        let Some(entry) = self.page.entries.iter().find(|entry| entry.id == id) else { return };
+        let mtm = self.view.mtm();
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&widgets::raw(&clipped(&entry.title, 100)));
+        alert.setInformativeText(&widgets::raw(&detail_text(entry)));
+        let sheet = next_preview_serial();
+        let pixels = preview::detail_pixels(DETAIL_SIZE.width, window.backingScaleFactor());
+        let key = entry.preview.as_ref().map(|url| Key { id, url: url.clone(), pixels });
+        let detail = DetailPreview::new(mtm, sheet, key);
+        alert.setAccessoryView(Some(&detail.view));
+        alert.addButtonWithTitle(&widgets::ns("Close"));
+        let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
+        manage.setToolTip(Some(&widgets::ns("Opens this item in Steam Workshop. Downloads in LiveWall are separate.")));
+        let done = RcBlock::new(move |response| {
+            later(move |ui, _| {
+                if let Some(workshop) = &mut ui.workshop {
+                    workshop.close_detail(sheet);
+                }
+            });
+            if response == NSAlertSecondButtonReturn {
+                open_page(id);
+            }
+        });
+        self.detail = Some(detail);
+        self.prepare_detail();
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&done));
+    }
+
+    fn prepare_detail(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Some(detail) = &mut self.detail else { return };
+        if detail.finished || detail.pending.is_some() {
+            return;
+        }
+        let Some(key) = detail.key.clone() else { return };
+        // Show the existing card pixels immediately, then fetch only this larger detail if necessary.
+        if let Some(card) = self.desired.iter().find(|card| card.id == key.id && card.url == key.url)
+            && let Some(image) = self.images.get(card)
+        {
+            detail.show_image(image);
+            if card.pixels >= key.pixels {
+                detail.finished = true;
+                return;
+            }
+        }
+        detail.pending = fetch_preview(&key, true);
+        if detail.pending.is_none() {
+            detail.failed();
+        }
+    }
+
+    fn detail_picture(&mut self, serial: u64, key: &Key, bytes: Option<&[u8]>) {
+        let Some(detail) = &mut self.detail else { return };
+        if !self.active
+            || detail.key.as_ref() != Some(key)
+            || !pending_matches(detail.pending.as_ref().map(|pending| pending.serial), serial)
+        {
+            return;
+        }
+        detail.pending = None;
+        detail.finished = true;
+        match bytes.and_then(|bytes| preview::decode(bytes, key.pixels)) {
+            Some((image, cost)) if cost <= 8 * 1_048_576 => detail.show_image(&image),
+            _ => detail.failed(),
+        }
+    }
+
+    fn close_detail(&mut self, sheet: u64) {
+        if self.detail.as_ref().is_some_and(|detail| detail.sheet == sheet)
+            && let Some(mut detail) = self.detail.take()
+        {
+            detail.reset();
+        }
     }
 
     pub fn sync(&self, steam: &Steam) {
@@ -895,22 +1120,108 @@ impl Workshop {
     }
 }
 
-fn fetch(id: u64, url: String) {
-    submit(move |app| {
-        app.fetch(small_preview(&url), move |bytes| {
+struct Pending {
+    serial: u64,
+    abort: AbortHandle,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+fn next_preview_serial() -> u64 {
+    return PREVIEW_SERIAL.fetch_add(1, Ordering::Relaxed);
+}
+
+fn pending_matches(pending: Option<u64>, returned: u64) -> bool {
+    return pending == Some(returned);
+}
+
+fn fetch_preview(key: &Key, detail: bool) -> Option<Pending> {
+    let serial = next_preview_serial();
+    let key = key.clone();
+    let url = sized_preview(&key.url, key.pixels);
+    let task = app::with(|app| {
+        app.fetch(url, move |bytes| {
             later(move |ui, _| {
                 if let Some(workshop) = &mut ui.workshop {
-                    workshop.picture(id, url, bytes.as_deref());
+                    if detail {
+                        workshop.detail_picture(serial, &key, bytes.as_deref());
+                    } else {
+                        workshop.picture(serial, key, bytes.as_deref());
+                    }
                 }
             });
-        });
-        return None;
-    });
+        })
+    })?;
+    return Some(Pending { serial, abort: task.abort_handle() });
+}
+
+struct DetailPreview {
+    sheet: u64,
+    key: Option<Key>,
+    view: Retained<NSImageView>,
+    note: Retained<NSTextField>,
+    has_image: bool,
+    finished: bool,
+    pending: Option<Pending>,
+}
+
+impl DetailPreview {
+    fn new(mtm: MainThreadMarker, sheet: u64, key: Option<Key>) -> Self {
+        let view = NSImageView::new(mtm);
+        view.setFrameSize(DETAIL_SIZE);
+        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        let note = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        note.setAlignment(NSTextAlignment::Center);
+        note.setFrame(CGRect::new(
+            CGPoint::new(0.0, (DETAIL_SIZE.height - 18.0) / 2.0),
+            CGSize::new(DETAIL_SIZE.width, 18.0),
+        ));
+        view.addSubview(&note);
+        let mut detail = Self { sheet, key, view, note, has_image: false, finished: false, pending: None };
+        detail.reset();
+        return detail;
+    }
+
+    fn show_image(&mut self, image: &CGImage) {
+        let image = NSImage::initWithCGImage_size(NSImage::alloc(), image, CGSize::ZERO);
+        self.view.setImage(Some(&image));
+        self.note.setHidden(true);
+        self.has_image = true;
+    }
+
+    fn failed(&mut self) {
+        self.finished = true;
+        if !self.has_image {
+            self.note.setStringValue(&widgets::ns("Preview unavailable"));
+            self.note.setHidden(false);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.view.setImage(None);
+        self.has_image = false;
+        self.finished = self.key.is_none();
+        let message = if self.finished { "Preview unavailable" } else { "Loading preview…" };
+        self.note.setStringValue(&widgets::ns(message));
+        self.note.setHidden(false);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_thumbnail_completion_cannot_replace_the_new_attempt() {
+        assert!(!pending_matches(None, 1));
+        assert!(!pending_matches(Some(2), 1));
+        assert!(pending_matches(Some(2), 2));
+    }
 
     #[test]
     fn only_known_public_folders_are_available_to_workshop_downloads() {

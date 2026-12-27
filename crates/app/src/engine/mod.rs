@@ -89,6 +89,7 @@ pub struct Playback {
     pub reveal: bool,
     pub silenced: Option<ItemId>,
     pub scenes: Manner,
+    pub gif_fps_limit: Option<u32>,
 }
 
 impl Engine {
@@ -232,9 +233,9 @@ impl Engine {
         return change;
     }
 
-    pub fn on_page_tick(&mut self, item: ItemId) {
+    pub fn on_page_tick(&mut self, item: ItemId, token: u64) {
         if let Some(page) = self.nodes.get_mut(&item).and_then(Node::page_mut) {
-            page.tick();
+            page.tick(token);
         }
     }
 
@@ -287,17 +288,29 @@ impl Engine {
         self.prune_orphans();
     }
 
-    pub fn on_video_loaded(&mut self, item: ItemId, library: &Library, playback: &Playback) {
-        if let Some(video) = self.nodes.get_mut(&item).and_then(Node::video_mut) {
-            video.on_loaded(self.mtm);
+    pub fn on_video_loaded(
+        &mut self,
+        item: ItemId,
+        generation: ItemId,
+        library: &Library,
+        playback: &Playback,
+    ) -> bool {
+        if !self
+            .nodes
+            .get_mut(&item)
+            .and_then(Node::video_mut)
+            .is_some_and(|video| video.on_loaded(self.mtm, generation))
+        {
+            return false;
         }
         self.reapply(library, playback, None);
         self.check_cover(item);
+        return true;
     }
 
-    pub fn on_gif_tick(&mut self, item: ItemId) {
+    pub fn on_gif_tick(&mut self, item: ItemId, token: u64) {
         if let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) {
-            gif.tick();
+            gif.tick(token);
         }
     }
 
@@ -510,7 +523,7 @@ impl Engine {
                 Node::Video(video) => {
                     let (volume, speed, muted) = levels(library, playback, *item);
                     let was = video.is_playing();
-                    if video.loaded {
+                    if video.loaded() {
                         video.apply_playback(playing, muted, volume, speed);
                     }
                     if video.is_playing() {
@@ -523,6 +536,7 @@ impl Engine {
                 }
                 Node::Gif(gif) => {
                     let was = gif.playing;
+                    gif.set_fps_limit(playback.gif_fps_limit);
                     if playing {
                         gif.resume();
                     } else {

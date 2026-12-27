@@ -1,6 +1,8 @@
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::SystemTime;
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
 use objc2_core_foundation::{CFDictionary, CFMutableData, CFRetained, CFString, CGSize};
@@ -9,16 +11,19 @@ use objc2_core_media::{CMTime, kCMTimePositiveInfinity};
 use objc2_foundation::NSError;
 use objc2_image_io::{CGImageDestination, CGImageSource};
 use tempfile::NamedTempFile;
+use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 use crate::cf::{cf_file_url, file_url};
 use crate::media::av::{CM_TIMESCALE, thumbnail_options};
 use crate::media::limiter;
-use crate::model::ItemKind;
+use crate::model::{Item, ItemKind, Library};
+use crate::paths::{DirKind, Paths};
 
 const MAX_PX: u16 = 480;
 const VIDEO_FRACTION: f64 = 0.1;
 const JPEG_TYPE: &str = "public.jpeg";
+const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn file(thumbs_dir: &Path, id: Uuid) -> PathBuf {
     return thumbs_dir.join(format!("{id}.jpg"));
@@ -44,14 +49,123 @@ pub async fn ensure(id: Uuid, kind: ItemKind, path: PathBuf, duration: f64, thum
     return task.await.ok().flatten();
 }
 
+/// Lazy thumbnails are rendered without writing anything to a public (or private) thumbnail directory.
+/// Their final destination is picked from the current library on the main thread.
+#[derive(Clone, Debug)]
+pub struct RenderRequest {
+    pub id: Uuid,
+    kind: ItemKind,
+    path: PathBuf,
+    duration: f64,
+    stamp: Option<Stamp>,
+    retry: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: SystemTime,
+    length: u64,
+    device: u64,
+    inode: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    return Some(Stamp { modified: meta.modified().ok()?, length: meta.len(), device: meta.dev(), inode: meta.ino() });
+}
+
+impl RenderRequest {
+    pub fn new(item: &Item, retry: u8) -> Self {
+        let path = PathBuf::from(&item.path);
+        let stamp = stamp(&path);
+        Self { id: item.id, kind: item.kind, path, duration: item.duration, stamp, retry }
+    }
+
+    pub fn next_retry(&self) -> Option<u8> {
+        (self.retry < 2).then_some(self.retry + 1)
+    }
+
+    fn matches(&self, item: &Item) -> bool {
+        self.id == item.id
+            && self.kind == item.kind
+            && self.path == Path::new(&item.path)
+            && self.duration.to_bits() == item.duration.to_bits()
+            && self.stamp.is_some()
+            && self.stamp == stamp(&self.path)
+    }
+}
+
+pub struct Rendered {
+    pub request: RenderRequest,
+    bytes: Option<Vec<u8>>,
+    // Keep at most MEDIA_CONCURRENCY JPEG buffers awaiting the main thread, even if it is busy.
+    _permit: Option<SemaphorePermit<'static>>,
+}
+
+pub async fn render(request: RenderRequest) -> Rendered {
+    let Ok(permit) = limiter().acquire().await else {
+        return Rendered { request, bytes: None, _permit: None };
+    };
+    let snapshot = request.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let image = image(snapshot.kind, &snapshot.path, snapshot.duration).ok()?;
+        return jpeg_bytes(&image).ok();
+    })
+    .await
+    .ok()
+    .flatten();
+    Rendered { request, bytes, _permit: Some(permit) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    Ready,
+    Retry,
+    Discard,
+}
+
+impl Rendered {
+    pub fn publish(&self, paths: &Paths, library: &Library) -> Publication {
+        let Some(item) = library.items.iter().find(|item| item.id == self.request.id) else {
+            return Publication::Discard;
+        };
+        let target = file(&paths.dir_for(DirKind::Thumbs, library.visibility(item)), item.id);
+        if target.is_file() {
+            return Publication::Ready;
+        }
+        if !self.request.matches(item) {
+            return Publication::Retry;
+        }
+        let Some(bytes) = self.bytes.as_deref() else { return Publication::Discard };
+        // A current thumbnail may have been produced concurrently by an importer/optimizer.
+        // Never overwrite that valid file: this is only a lazy fallback cache.
+        let result = (|| {
+            let directory = target.parent().ok_or_else(|| io::Error::other("thumbnail path has no parent"))?;
+            let mut temporary = NamedTempFile::new_in(directory)?;
+            temporary.write_all(bytes)?;
+            temporary.persist_noclobber(&target).map_err(|error| error.error)?;
+            Ok::<(), io::Error>(())
+        })();
+        if result.is_ok() || target.is_file() {
+            return Publication::Ready;
+        }
+        return Publication::Discard;
+    }
+}
+
 fn generate(kind: ItemKind, path: &Path, duration: f64, dest: &Path) -> io::Result<()> {
+    let image = image(kind, path, duration)?;
+    return write_jpeg(&image, dest);
+}
+
+fn image(kind: ItemKind, path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
     let image = match kind {
         ItemKind::Video => video_frame(path, duration)?,
         ItemKind::Gif | ItemKind::Image => image_frame(path)?,
         ItemKind::Scene | ItemKind::Web => crate::engine::scene::cover(path, usize::from(MAX_PX))
             .ok_or_else(|| io::Error::other("the wallpaper has no preview"))?,
     };
-    return write_jpeg(&image, dest);
+    return Ok(image);
 }
 
 fn video_frame(path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
@@ -91,7 +205,7 @@ fn image_frame(path: &Path) -> io::Result<CFRetained<CGImage>> {
         .ok_or_else(|| io::Error::other("cannot render thumbnail"));
 }
 
-fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
+fn jpeg_bytes(image: &CFRetained<CGImage>) -> io::Result<Vec<u8>> {
     let data = CFMutableData::new(None, 0).ok_or_else(|| io::Error::other("cannot allocate thumbnail data"))?;
     let kind = CFString::from_str(JPEG_TYPE);
     let destination = unsafe { CGImageDestination::with_data(&data, &kind, 1, None) }
@@ -100,10 +214,19 @@ fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
     if !unsafe { destination.finalize() } {
         return Err(io::Error::other("cannot finalize thumbnail"));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0)) };
+    let length = usize::try_from(data.length()).unwrap_or(0);
+    if length == 0 || length > MAX_JPEG_BYTES {
+        return Err(io::Error::other("thumbnail exceeds the JPEG size limit"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), length) };
+    return Ok(bytes.to_vec());
+}
+
+fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
+    let bytes = jpeg_bytes(image)?;
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
+    file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(dest).map_err(|error| error.error)?;
     return Ok(());
@@ -118,6 +241,78 @@ mod tests {
         let id = Uuid::nil();
         let path = file(Path::new("/Thumbs"), id);
         assert_eq!(path, Path::new("/Thumbs/00000000-0000-0000-0000-000000000000.jpg"));
+    }
+
+    fn test_library(paths: &Paths) -> (Library, Vec<u8>) {
+        use serde_json::json;
+        let mut library = Library::default();
+        let folder = library.create_folder("Private later".into());
+        let file = paths.wallpapers_dir().join("wallpaper.jpg");
+        let image = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]).expect("image");
+        let bytes = jpeg_bytes(&image).expect("jpeg");
+        std::fs::write(&file, &bytes).expect("wallpaper");
+        let item = serde_json::from_value(json!({
+            "id": Uuid::nil(), "kind": "image", "path": file, "title": "test",
+            "added_at": "2024-01-01T00:00:00Z", "folder": folder
+        }))
+        .expect("item");
+        library.items.push(item);
+        (library, bytes)
+    }
+
+    fn rendered(item: &Item, bytes: Vec<u8>) -> Rendered {
+        Rendered { request: RenderRequest::new(item, 0), bytes: Some(bytes), _permit: None }
+    }
+
+    #[test]
+    fn lazy_thumbnail_finishing_after_public_to_private_move_never_publishes_to_public() {
+        let dir = tempfile::tempdir().expect("folder");
+        let paths = Paths::at(dir.path().to_path_buf());
+        paths.ensure().expect("data directories");
+        let (mut library, bytes) = test_library(&paths);
+        let id = library.items[0].id;
+        // Hold the worker's already-decoded result until after the privacy transition.
+        let late = rendered(&library.items[0], bytes.clone());
+        let folder = library.items[0].folder.expect("folder");
+        let private = paths.dir_for(DirKind::Wallpapers, crate::paths::Visibility::Private).join("wallpaper.jpg");
+        std::fs::rename(&library.items[0].path, &private).expect("relocate wallpaper");
+        library.items[0].path = private.to_string_lossy().into_owned();
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        let public_thumb = file(&paths.thumbs_dir(), id);
+        let private_thumb = file(&paths.dir_for(DirKind::Thumbs, crate::paths::Visibility::Private), id);
+        assert_eq!(late.publish(&paths, &library), Publication::Retry);
+        assert!(!public_thumb.exists() && !private_thumb.exists());
+        // Retrying reads the latest source and publishes only in its present privacy directory.
+        let latest = rendered(&library.items[0], bytes.clone());
+        assert_eq!(latest.publish(&paths, &library), Publication::Ready);
+        assert!(!public_thumb.exists());
+        assert_eq!(std::fs::read(&private_thumb).expect("thumbnail"), bytes);
+        assert_eq!(late.publish(&paths, &library), Publication::Ready);
+        assert!(!public_thumb.exists());
+    }
+
+    #[test]
+    fn lazy_thumbnail_rejects_replaced_or_removed_sources_and_never_clobbers_a_cache_hit() {
+        let dir = tempfile::tempdir().expect("folder");
+        let paths = Paths::at(dir.path().to_path_buf());
+        paths.ensure().expect("data directories");
+        let (mut library, bytes) = test_library(&paths);
+        let item = &library.items[0];
+        let target = file(&paths.thumbs_dir(), item.id);
+        let late = rendered(item, bytes.clone());
+        let old = dir.path().join("old-source.jpg");
+        std::fs::rename(&item.path, old).expect("replace media");
+        std::fs::write(&item.path, &bytes).expect("new media at same path");
+        assert_eq!(late.publish(&paths, &library), Publication::Retry);
+        assert!(!target.exists());
+        let latest = rendered(&library.items[0], bytes);
+        std::fs::write(&target, b"existing importer thumbnail").expect("cache hit");
+        assert_eq!(latest.publish(&paths, &library), Publication::Ready);
+        assert_eq!(std::fs::read(&target).expect("cache"), b"existing importer thumbnail");
+        std::fs::remove_file(&target).expect("remove item thumb");
+        library.items.clear();
+        assert_eq!(latest.publish(&paths, &library), Publication::Discard);
+        assert!(!target.exists());
     }
 
     #[test]

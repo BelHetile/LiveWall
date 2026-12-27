@@ -193,6 +193,16 @@ pub struct Status {
 }
 
 impl Library {
+    /// The UI projection may be kept for actions while no one can see its artwork.
+    pub fn release_artwork(&mut self) {
+        for item in &mut self.items {
+            item.image = None;
+        }
+        if let Some(lock) = &mut self.lock {
+            lock.image = None;
+        }
+    }
+
     pub fn markers(&self, item: usize) -> Vec<Target> {
         return self.assignments.iter().filter(|(_, index)| *index == item).map(|(target, _)| *target).collect();
     }
@@ -255,6 +265,12 @@ pub struct Thumbs {
 }
 
 impl Thumbs {
+    pub fn release_artwork(&mut self) {
+        self.images.clear();
+        self.lock = None;
+        // Keep cheap request/size bookkeeping so reopening doesn't launch duplicate work.
+    }
+
     fn image(&mut self, app: &App, item: &model::Item) -> Option<Retained<NSImage>> {
         let file = thumb::file(&app.paths().dir_for(DirKind::Thumbs, app.library().visibility(item)), item.id);
         let Ok(stamp) = fs::metadata(&file).and_then(|meta| meta.modified()) else {
@@ -326,7 +342,7 @@ fn load(file: &std::path::Path) -> Option<Retained<NSImage>> {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
+pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
     let model = app.library();
     let defaults = app.settings();
     let unlocked = app.is_unlocked();
@@ -352,7 +368,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 || item.modes.values().any(|stored| *stored != Geometry::default())
                 || !item.properties.is_empty();
             let scene = item.kind == ItemKind::Scene;
-            let (modified, bytes) = thumbs.weight(item);
+            let (modified, bytes) = if artwork { thumbs.weight(item) } else { (None, 0) };
             let problem =
                 if scene && !files { Some(Problem::NoFiles) } else { app.problem(item.id).map(Problem::Failed) };
             return Item {
@@ -361,7 +377,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 path: PathBuf::from(&item.path),
                 kind: item.kind,
                 folder: item.folder.and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
-                image: thumbs.image(app, item),
+                image: artwork.then(|| thumbs.image(app, item)).flatten(),
                 added: item.added_at,
                 settings: Settings {
                     volume: f64::from(item.volume),
@@ -421,7 +437,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
-        let image = thumbs.still(app, entry, lock.time);
+        let image = artwork.then(|| thumbs.still(app, entry, lock.time)).flatten();
         return Some(Lock { time: f64::from(lock.time), image });
     });
     let downloads = app
@@ -456,4 +472,27 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         status,
         steam,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSSize;
+
+    #[test]
+    fn closing_library_drops_artwork_but_keeps_thumbnail_job_bookkeeping() {
+        let id = Uuid::new_v4();
+        let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
+        let mut thumbs = Thumbs::default();
+        thumbs.images.insert(id, (SystemTime::UNIX_EPOCH, image.clone()));
+        thumbs.lock = Some((PathBuf::from("still"), image));
+        thumbs.requested.insert(id);
+        thumbs.weights.insert(id, (Some(SystemTime::UNIX_EPOCH), 42));
+
+        thumbs.release_artwork();
+        assert!(thumbs.images.is_empty());
+        assert!(thumbs.lock.is_none());
+        assert!(thumbs.requested.contains(&id));
+        assert_eq!(thumbs.weights[&id].1, 42);
+    }
 }

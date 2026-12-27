@@ -40,7 +40,7 @@ impl Files {
         if let Some(bytes) = self.package.get(name) {
             return Some(Cow::Borrowed(bytes));
         }
-        let file = inside(self.engine.as_deref()?, name)?;
+        let file = inside_existing(self.engine.as_deref()?, name)?;
         return std::fs::read(file).ok().map(Cow::Owned);
     }
 
@@ -114,6 +114,18 @@ pub(crate) fn inside(root: &Path, name: &str) -> Option<PathBuf> {
     return (plain && !name.to_string_lossy().contains(':')).then(|| root.join(name));
 }
 
+/// Resolve a project member only if its canonical path still belongs to the
+/// selected tree. Lexical traversal checks alone do not catch symlinked parents.
+pub(crate) fn contained_existing(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = if root.as_os_str().is_empty() { Path::new(".") } else { root }.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    return (path != root && path.starts_with(root)).then_some(path);
+}
+
+pub(crate) fn inside_existing(root: &Path, name: &str) -> Option<PathBuf> {
+    return contained_existing(root, &inside(root, name)?);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +134,24 @@ mod tests {
     fn files(root: &Path) -> Files {
         let bytes = pack(&[("scene.json", b"\xef\xbb\xbf{\"a\":1}"), ("shaders/own.h", b"own")]).expect("pack");
         return Files::new(Package::parse(bytes).expect("package"), Some(root.to_path_buf()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_members_cannot_escape_through_file_or_directory_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (root, outside) = (dir.path().join("project"), dir.path().join("outside"));
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("media/inside"), "inside").unwrap();
+        std::fs::write(outside.join("file"), "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("file"), root.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(root.join("media"), root.join("safe-alias")).unwrap();
+        assert!(inside_existing(&root, "linked-dir/file").is_none());
+        assert!(inside_existing(&root, "linked-file").is_none());
+        assert!(inside_existing(&root, "../outside/file").is_none());
+        assert_eq!(inside_existing(&root, "safe-alias/inside"), root.join("media/inside").canonicalize().ok());
     }
 
     #[test]

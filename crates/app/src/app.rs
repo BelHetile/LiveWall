@@ -70,6 +70,7 @@ pub enum Event {
     FrontmostChanged,
     DisplayAsleep(bool),
     LowPowerChanged,
+    PowerSourceChanged,
     ThermalChanged,
     ScreensaverChanged(bool),
     SystemWake,
@@ -87,20 +88,24 @@ pub enum Event {
     },
     VideoLoaded {
         item: ItemId,
+        generation: ItemId,
     },
     GifTick {
         item: ItemId,
+        token: u64,
     },
     WallpaperChanged {
         item: ItemId,
     },
     PageTick {
         item: ItemId,
+        token: u64,
     },
     Pressed(bool),
     StillReady {
         item: ItemId,
         path: PathBuf,
+        staged: tempfile::NamedTempFile,
     },
     StillFailed {
         path: String,
@@ -110,6 +115,11 @@ pub enum Event {
     ScreenUnlocked,
     VideoUnloadTick {
         item: ItemId,
+    },
+    VideoFreezeReady {
+        item: ItemId,
+        generation: ItemId,
+        frame: Option<crate::engine::still::Frame>,
     },
     CoverTick {
         item: ItemId,
@@ -126,6 +136,7 @@ pub enum Event {
         visibility: Visibility,
         reply: oneshot::Sender<Response>,
     },
+    ThumbnailReady(thumb::Rendered),
     OptimizeDone {
         item: ItemId,
         result: Result<optimize::Optimized, String>,
@@ -176,6 +187,7 @@ pub struct App {
     screensaver: bool,
     displays: usize,
     low_power: bool,
+    limited_power: bool,
     thermal_hot: bool,
     snapshot: rules::Snapshot,
     verdict: rules::Verdict,
@@ -198,6 +210,7 @@ pub struct App {
     downloads: Arc<download::Queue>,
     workshop: Arc<steam::Queue>,
     preparing_downloads: usize,
+    pending_thumbnails: RefCell<std::collections::HashSet<ItemId>>,
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
@@ -377,6 +390,7 @@ impl App {
             screensaver: false,
             displays: system::online_display_count(),
             low_power: system::low_power_mode(),
+            limited_power: crate::platform::power::limited(),
             thermal_hot: system::thermal_hot(),
             snapshot: rules::Snapshot::default(),
             verdict: rules::Verdict::default(),
@@ -401,6 +415,7 @@ impl App {
             downloads,
             workshop,
             preparing_downloads: 0,
+            pending_thumbnails: RefCell::default(),
             shown_status: None,
             previewing: None,
             rotating: std::collections::HashSet::new(),
@@ -433,6 +448,10 @@ impl App {
             Event::ImportDone { report, folder, visibility, reply } => {
                 let response = self.finish_import(&report, folder, visibility);
                 let _ = reply.send(response);
+            }
+            Event::ThumbnailReady(rendered) => {
+                self.finish_thumbnail(rendered);
+                return;
             }
             Event::OptimizeDone { item, result } => self.finish_optimize(item, result),
             Event::RotateDone { item, result, reply } => {
@@ -476,19 +495,21 @@ impl App {
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
             Event::RotateTick => self.rotate_tick(),
-            Event::VideoLoaded { item } => {
+            Event::VideoLoaded { item, generation } => {
                 let playback = self.playback();
-                self.engine.on_video_loaded(item, &self.library, &playback);
+                if !self.engine.on_video_loaded(item, generation, &self.library, &playback) {
+                    return;
+                }
                 self.refresh_power();
             }
             // Frames change nothing the menu shows.
-            Event::GifTick { item } => {
-                self.engine.on_gif_tick(item);
+            Event::GifTick { item, token } => {
+                self.engine.on_gif_tick(item, token);
                 return;
             }
             Event::Pressed(down) => self.engine.press(down),
-            Event::PageTick { item } => {
-                self.engine.on_page_tick(item);
+            Event::PageTick { item, token } => {
+                self.engine.on_page_tick(item, token);
                 return;
             }
             Event::WallpaperChanged { item } => {
@@ -503,8 +524,8 @@ impl App {
                 self.publish_status();
                 crate::ui::changed();
             }
-            Event::StillReady { item, path } => {
-                self.engine.on_still_ready(item, &path.to_string_lossy(), &self.library);
+            Event::StillReady { item, path, staged } => {
+                self.engine.on_still_ready(item, &path, staged, &self.library);
                 self.publish_status();
                 crate::ui::changed();
             }
@@ -515,6 +536,12 @@ impl App {
                 let playback = self.playback();
                 self.engine.on_unload_tick(item, &self.library, &playback);
                 self.publish_status();
+            }
+            Event::VideoFreezeReady { item, generation, frame } => {
+                let playback = self.playback();
+                self.engine.on_video_frozen(item, generation, frame, &self.library, &playback);
+                self.publish_status();
+                crate::ui::changed();
             }
             Event::TransitionDone { key } => {
                 self.engine.on_transition_done(&key);
@@ -529,8 +556,15 @@ impl App {
                 self.refresh_rules();
             }
             Event::DisplayAsleep(asleep) => self.on_display_asleep(asleep),
+            Event::PowerSourceChanged => {
+                let limited = crate::platform::power::limited();
+                if std::mem::replace(&mut self.limited_power, limited) != limited {
+                    self.refresh_rules();
+                }
+            }
             Event::LowPowerChanged => {
                 self.low_power = system::low_power_mode();
+                self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
             }
             Event::ThermalChanged => {
@@ -551,6 +585,7 @@ impl App {
             Event::ScreenLocked => self.on_screen_locked(),
             Event::ScreenUnlocked => self.on_screen_unlocked(),
             Event::SystemWake => {
+                self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
                 self.engine.on_wake();
             }
@@ -865,10 +900,14 @@ impl App {
             .dispatch(&Request::SettingsSet { patch: serde_json::json!({ "scenes": { "engine_folder": folder } }) });
     }
 
-    pub fn fetch(&self, url: String, done: impl FnOnce(Option<Vec<u8>>) + Send + 'static) {
-        self.handle.spawn(async move {
+    pub fn fetch(
+        &self,
+        url: String,
+        done: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        return self.handle.spawn(async move {
             let bytes =
-                crate::http::get(&url).await.inspect_err(|error| tracing::info!(%error, "cannot load a preview"));
+                crate::http::preview(&url).await.inspect_err(|error| tracing::info!(%error, "cannot load a preview"));
             done(bytes.ok());
         });
     }
@@ -920,6 +959,8 @@ impl App {
         }
         self.persist_library();
         self.reapply();
+        // Release only after the actual optimized path and thumbnail ownership are reconciled.
+        self.optimize.reconcile(item);
     }
 
     fn start_rotate(&mut self, id: &str, turns: u8, reply: oneshot::Sender<Response>) {
@@ -994,10 +1035,7 @@ impl App {
     }
 
     fn optimizing_item(&self, item: ItemId) -> bool {
-        return matches!(
-            self.optimize.status(item),
-            Some(optimize::JobState::Queued | optimize::JobState::Running { .. })
-        );
+        return self.optimize.busy(item);
     }
 
     pub fn is_rotating(&self, item: ItemId) -> bool {
@@ -1250,7 +1288,8 @@ impl App {
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
             silenced: self.previewing,
-            scenes: Manner { fps: self.settings.scenes.fps_limit, listen: self.settings.scenes.listen },
+            scenes: Manner { fps: self.settings.scene_fps(self.limited_power), listen: self.settings.scenes.listen },
+            gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
         };
     }
 
@@ -1409,13 +1448,35 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
-        let (id, kind, path, duration) = (item.id, item.kind, PathBuf::from(&item.path), item.duration);
-        let thumbs = self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item));
+        self.queue_thumbnail(item, 0);
+    }
+
+    fn queue_thumbnail(&self, item: &Item, retry: u8) {
+        let target = thumb::file(&self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item)), item.id);
+        if target.is_file() || !self.pending_thumbnails.borrow_mut().insert(item.id) {
+            return;
+        }
+        let request = thumb::RenderRequest::new(item, retry);
         self.handle.spawn(async move {
-            if crate::media::thumb::ensure(id, kind, path, duration, thumbs).await.is_some() {
-                crate::ui::changed();
-            }
+            post(Event::ThumbnailReady(thumb::render(request).await));
         });
+    }
+
+    fn finish_thumbnail(&self, rendered: thumb::Rendered) {
+        let id = rendered.request.id;
+        self.pending_thumbnails.borrow_mut().remove(&id);
+        match rendered.publish(&self.paths, &self.library) {
+            thumb::Publication::Ready => crate::ui::changed(),
+            thumb::Publication::Retry => {
+                let retry = rendered.request.next_retry();
+                // Release the media permit before queuing the latest source.
+                drop(rendered);
+                if let (Some(retry), Some(item)) = (retry, self.library.items.iter().find(|item| item.id == id)) {
+                    self.queue_thumbnail(item, retry);
+                }
+            }
+            thumb::Publication::Discard => {}
+        }
     }
 
     fn current_item(&self) -> Option<ItemId> {
@@ -2355,6 +2416,10 @@ impl App {
         return RulesReport {
             snapshot: &self.snapshot,
             action: &self.verdict,
+            adaptive_fps: self.settings.adaptive_fps,
+            limited_power: self.limited_power,
+            scene_fps_target: self.settings.scene_fps(self.limited_power),
+            gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
             geometry_polling: self.geometry_timer.is_some(),
             app_nap_token: self.nap.active(),
         };
@@ -2587,9 +2652,15 @@ struct StatusReport {
 }
 
 #[derive(Serialize)]
+// Independent diagnostic flags are part of the serialized CLI report, not mutually exclusive states.
+#[allow(clippy::struct_excessive_bools)]
 struct RulesReport<'a> {
     snapshot: &'a rules::Snapshot,
     action: &'a rules::Verdict,
+    adaptive_fps: bool,
+    limited_power: bool,
+    scene_fps_target: u32,
+    gif_fps_limit: Option<u32>,
     geometry_polling: bool,
     app_nap_token: bool,
 }

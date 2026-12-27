@@ -4,9 +4,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControlSize, NSEvent, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
-    NSScreen, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewGravity,
-    NSTextAlignment, NSView,
+    NSButton, NSColor, NSControl, NSControlSize, NSEvent, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSPopUpButton, NSScreen, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
+    NSStackViewGravity, NSTextAlignment, NSView,
 };
 use objc2_av_foundation::{
     AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
@@ -120,6 +120,15 @@ pub struct Inspector {
     knobs: Option<Knobs>,
 }
 
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        cancel_timer(self.timer.take());
+        if let Some((player, _)) = &self.player {
+            unsafe { player.pause() };
+        }
+    }
+}
+
 impl Inspector {
     pub fn new(mtm: MainThreadMarker, theme: &Theme) -> Self {
         let scroll = NSScrollView::new(mtm);
@@ -159,7 +168,7 @@ impl Inspector {
             timer: None,
             clock: None,
             playing: true,
-            seen: true,
+            seen: false,
             listening: None,
             controls: None,
             project: None,
@@ -233,13 +242,38 @@ impl Inspector {
         return self.project.as_ref().map(|(_, project)| project).expect("loaded above");
     }
 
-    pub fn property(&self, tag: isize) -> Option<(ItemId, String, Value)> {
-        let (name, value) = self.knobs.as_ref()?.read(tag)?;
+    pub fn property(&self, sender: &NSControl) -> Option<(ItemId, String, Value)> {
+        let (name, value) = self.knobs.as_ref()?.read(sender)?;
         return Some((self.project.as_ref()?.0, name, value));
     }
 
-    pub fn wanted(&self, tag: isize) -> Option<(ItemId, &Property)> {
-        return Some((self.project.as_ref()?.0, self.knobs.as_ref()?.property(tag)?));
+    pub fn wanted(&self, sender: &NSButton) -> Option<(ItemId, &Property)> {
+        return Some((self.project.as_ref()?.0, self.knobs.as_ref()?.property(sender)?));
+    }
+
+    pub fn displayed_item(&self) -> Option<ItemId> {
+        self.controls.as_ref()?;
+        return self.shown.as_ref().map(|shown| shown.0);
+    }
+
+    pub fn adjustment_item(&self, sender: &NSControl) -> Option<ItemId> {
+        let controls = self.controls.as_ref()?;
+        let pair: (&NSControl, &NSControl) = match sender.tag() {
+            VOLUME => (&controls.volume, &controls.volume_value),
+            SPEED => (&controls.speed, &controls.speed_value),
+            HORIZONTAL => (&controls.offsets[0].0, &controls.offsets[0].1),
+            VERTICAL => (&controls.offsets[1].0, &controls.offsets[1].1),
+            ZOOM => (&controls.offsets[2].0, &controls.offsets[2].1),
+            SCRUB => {
+                let (scrub, time, _) = self.clock.as_ref()?;
+                (scrub, time)
+            }
+            _ => return None,
+        };
+        if !std::ptr::eq(sender, pair.0) && !std::ptr::eq(sender, pair.1) {
+            return None;
+        }
+        return self.displayed_item();
     }
 
     fn clear(&mut self) {
@@ -259,21 +293,18 @@ impl Inspector {
         self.set_listening(None);
     }
 
+    /// Closing the library releases the AV player, its looper and retained preview controls.
+    /// Merely covering it still permits explicitly selected Listen playback.
+    pub fn release_preview(&mut self) {
+        self.set_seen(false);
+        self.clear();
+        self.shown = None;
+        self.project = None;
+    }
+
     pub fn toggle_listen(&mut self, item: &Item) {
         self.set_listening(if self.listening.is_some() { None } else { Some(item.id) });
         self.sync(item);
-    }
-
-    pub fn stop_listening(&mut self) {
-        if let Some((player, _)) = &self.player {
-            unsafe {
-                player.setMuted(true);
-                if !self.seen {
-                    player.pause();
-                }
-            }
-        }
-        self.set_listening(None);
     }
 
     // The preview rests while its window is closed or covered, unless somebody listens to it.

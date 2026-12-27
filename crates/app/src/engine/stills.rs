@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
+use tempfile::NamedTempFile;
 
 use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
@@ -18,7 +19,7 @@ const COVER_TIME: f64 = -1.0;
 
 pub enum Still {
     Ready(String),
-    Pending(String),
+    Pending,
 }
 
 // Pages are not drawn again for a still: the one on the desktop shows how it looks.
@@ -28,10 +29,15 @@ pub enum Portrait {
     Cover,
 }
 
+struct Pending {
+    item: ItemId,
+    time: f64,
+}
+
 pub struct Stills {
     public_dir: PathBuf,
     private_dir: PathBuf,
-    pending: HashSet<String>,
+    pending: HashMap<String, Pending>,
     scene_files: Option<PathBuf>,
 }
 
@@ -40,7 +46,7 @@ impl Stills {
         return Self {
             public_dir: paths.dir_for(DirKind::Stills, Visibility::Public),
             private_dir: paths.dir_for(DirKind::Stills, Visibility::Private),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             scene_files: None,
         };
     }
@@ -60,6 +66,15 @@ impl Stills {
         return (dest, path);
     }
 
+    fn request(&mut self, item: ItemId, time: f64, dest: PathBuf, path: String) -> Option<still::Destination> {
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(slot) = self.pending.entry(path) {
+            slot.insert(Pending { item, time });
+            return Some(still::Destination::new(dest, self.private_dir.clone()));
+        }
+        return None;
+    }
+
     pub fn ensure_page(&mut self, item: &Item, visibility: Visibility, longest: u32, portrait: Portrait) -> Still {
         // The preview of the author is small, so it stands in only until there is a real picture, under a name of its own.
         let drawn = self.place(item, 0.0, visibility);
@@ -68,13 +83,16 @@ impl Stills {
         if dest.exists() {
             return Still::Ready(path);
         }
-        if !matches!(portrait, Portrait::Awaited) && self.pending.insert(path.clone()) {
+        let time = if covered { COVER_TIME } else { 0.0 };
+        if !matches!(portrait, Portrait::Awaited)
+            && let Some(dest) = self.request(item.id, time, dest, path)
+        {
             match portrait {
                 Portrait::Drawn(picture) => still::save(item.id, picture, dest),
                 _ => still::generate_cover(item.id, PathBuf::from(&item.path), longest, dest),
             }
         }
-        return Still::Pending(path);
+        return Still::Pending;
     }
 
     pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility, longest: u32) -> Still {
@@ -86,24 +104,44 @@ impl Stills {
             return Still::Ready(path);
         }
         if item.kind == ItemKind::Scene {
-            if self.scene_files.is_some() && self.pending.insert(path.clone()) {
+            if self.scene_files.is_some()
+                && let Some(dest) = self.request(item.id, time, dest, path)
+            {
                 still::generate_scene(item.id, scene::setup(item, self.scene_files.as_deref()), time, longest, dest);
             }
-            return Still::Pending(path);
+            return Still::Pending;
         }
-        if self.pending.insert(path.clone()) {
+        if let Some(dest) = self.request(item.id, time, dest, path) {
             still::generate(item.id, item.kind, &item.path, time, dest);
         }
-        return Still::Pending(path);
+        return Still::Pending;
     }
 
     pub fn settle(&mut self, path: &str) {
         self.pending.remove(path);
     }
 
+    /// Only the exact current item/cache key/visibility may publish a still.
+    /// A removed, rehomed, or edited item cannot leak an obsolete still into
+    /// public storage, even if its decode was already underway.
+    fn complete(&mut self, item: ItemId, path: &Path, staged: NamedTempFile, library: &Library) -> io::Result<bool> {
+        let key = path.to_string_lossy();
+        if self.pending.get(key.as_ref()).is_none_or(|pending| pending.item != item) {
+            return Ok(false);
+        }
+        let Some(pending) = self.pending.remove(key.as_ref()) else { return Ok(false) };
+        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return Ok(false) };
+        let (expected, _) = self.place(entry, pending.time, library.visibility(entry));
+        if expected != path {
+            return Ok(false);
+        }
+        staged.persist(&expected).map_err(|error| error.error)?;
+        return Ok(true);
+    }
+
     pub fn sweep<'a>(&'a self, in_use: impl Iterator<Item = &'a str>) {
         let keep: HashSet<OsString> = in_use
-            .chain(self.pending.iter().map(String::as_str))
+            .chain(self.pending.keys().map(String::as_str))
             .filter_map(|path| Path::new(path).file_name().map(OsString::from))
             .collect();
         for dir in [&self.public_dir, &self.private_dir] {
@@ -168,9 +206,12 @@ impl Engine {
         return targets;
     }
 
-    pub fn on_still_ready(&mut self, item: ItemId, path: &str, library: &Library) {
-        self.stills.settle(path);
-        self.finish_unload_wait(item, path, library);
+    pub fn on_still_ready(&mut self, item: ItemId, path: &Path, staged: NamedTempFile, library: &Library) {
+        if let Err(error) = self.stills.complete(item, path, staged, library) {
+            tracing::warn!(%item, %error, "cannot publish still");
+            self.sweep_stills();
+            return;
+        }
         self.refresh_desktop(library, false);
     }
 
@@ -179,7 +220,7 @@ impl Engine {
     }
 
     fn sweep_stills(&self) {
-        self.stills.sweep(self.desktop.stills_in_use().chain(self.unload.stills()));
+        self.stills.sweep(self.desktop.stills_in_use());
     }
 
     fn desktop_stills(&mut self, library: &Library) -> (Vec<Target>, BTreeMap<String, String>) {
@@ -309,6 +350,38 @@ mod tests {
         assert_eq!(still_choice(&library, "S", false), Some((open, 2.0)));
         library.items.iter_mut().for_each(|item| item.playable = item.id != open);
         assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)), "an unplayable lock screen is skipped");
+    }
+
+    #[test]
+    fn staged_still_cannot_publish_after_visibility_changes() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(dir.path().to_path_buf());
+        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Public)).expect("public stills");
+        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Private)).expect("private stills");
+        let mut stills = Stills::new(&paths);
+        let mut library = Library::default();
+        let mut wallpaper = entry("/original.mp4", 1.0);
+        let id = wallpaper.id;
+        let time = 1.0;
+        let (old, key) = stills.place(&wallpaper, time, Visibility::Public);
+        assert!(stills.request(id, time, old.clone(), key).is_some());
+        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
+        let staged_path = staged.path().to_path_buf();
+        fs::write(&staged_path, b"picture").expect("fixture");
+        let folder = library.create_folder("Vault".into());
+        library.set_folder_flags(folder, Some(true), None);
+        wallpaper.folder = Some(folder);
+        wallpaper.path = "/private/original.mp4".into();
+        library.items.push(wallpaper);
+        assert!(!stills.complete(id, &old, staged, &library).expect("rejected"));
+        assert!(!old.exists() && !staged_path.exists());
+
+        let (current, key) = stills.place(&library.items[0], time, Visibility::Private);
+        assert!(stills.request(id, time, current.clone(), key).is_some());
+        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
+        fs::write(staged.path(), b"current picture").expect("fixture");
+        assert!(stills.complete(id, &current, staged, &library).expect("published"));
+        assert_eq!(fs::read(current).expect("private still"), b"current picture");
     }
 
     #[test]

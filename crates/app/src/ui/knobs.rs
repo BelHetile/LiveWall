@@ -238,13 +238,27 @@ impl Knobs {
         }
     }
 
-    pub fn property(&self, tag: isize) -> Option<&Property> {
-        return self.rows.get(usize::try_from(tag).ok()?).map(|(property, _)| property);
+    pub fn property(&self, sender: &NSButton) -> Option<&Property> {
+        let (property, field) = self.rows.get(usize::try_from(sender.tag()).ok()?)?;
+        let Field::Files { choose, clear } = field else { return None };
+        return (std::ptr::eq(sender, &raw const **choose) || std::ptr::eq(sender, &raw const **clear))
+            .then_some(property);
     }
 
-    // What the control with this tag stands at now, as the wallpaper keeps it.
-    pub fn read(&self, tag: isize) -> Option<(String, Value)> {
-        let (property, field) = self.rows.get(usize::try_from(tag).ok()?)?;
+    // A tag may be reused after an inspector rebuild. Only accept the actual current control.
+    pub fn read(&self, sender: &NSControl) -> Option<(String, Value)> {
+        let (property, field) = self.rows.get(usize::try_from(sender.tag()).ok()?)?;
+        let control: &NSControl = match field {
+            Field::Switch(control) => control,
+            Field::Slider(control, _) => control,
+            Field::Color(control) => control,
+            Field::Choice(control) => control,
+            Field::Text(control) => control,
+            Field::Files { .. } => return None,
+        };
+        if !std::ptr::eq(sender, control) {
+            return None;
+        }
         let value = match field {
             Field::Switch(switch) => Value::from(switch.state() == NSControlStateValueOn),
             Field::Slider(slider, shown) => {

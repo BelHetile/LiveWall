@@ -76,6 +76,9 @@ objc2-foundation = { workspace = true, features = [
   "NSURLRequest",
   "NSURLResponse",
   "NSURLSession",
+  "NSHTTPCookieStorage",
+  "NSURLCache",
+  "NSURLCredentialStorage",
   "NSUUID",
   "block2",
 ] }
@@ -176,6 +179,7 @@ objc2-core-foundation = { workspace = true, features = [
   "CFString",
   "CFURL",
   "CFUUID",
+  "CFRunLoop",
   "CFData",
   "CFError",
   "CFPropertyList",

@@ -1,79 +1,157 @@
 #!/bin/bash
 set -euo pipefail
 
-REPO="BelHetile/LiveWall"
-APP="/Applications/LiveWall.app"
-ASSET="LiveWall-macOS.zip"
-BUNDLE_ID="io.github.belhetile.livewall"
-
 say() { printf '\033[1;35m==>\033[0m %s\n' "$1"; }
 fail() {
     printf '\033[1;31mError:\033[0m %s\n' "$1" >&2
     exit 1
 }
 
-running() { pgrep -x -u "$USER" LiveWall >/dev/null 2>&1; }
+running() { pgrep -x -u "${USER:-$(id -un)}" LiveWall >/dev/null 2>&1; }
 
 quit_running() {
     running || return 0
     say "Quitting the running LiveWall…"
-    osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+    osascript -e 'with timeout of 10 seconds
+        tell application id "io.github.belhetile.livewall" to quit
+    end timeout' >/dev/null 2>&1 || true
     for _ in {1..20}; do
-        running || return 0
-        sleep 0.5
-    done
-    pkill -x -u "$USER" LiveWall 2>/dev/null || true
-    for _ in {1..10}; do
         running || return 0
         sleep 0.5
     done
     fail "LiveWall did not quit. Quit it from the menu bar and run the installer again."
 }
 
-[[ "$(uname -s)" == "Darwin" ]] || fail "LiveWall runs on macOS only."
-[[ "$(uname -m)" == "arm64" ]] || fail "LiveWall needs a Mac with Apple Silicon."
-major="$(sw_vers -productVersion | cut -d. -f1)"
-((major >= 15)) || fail "LiveWall needs macOS 15 Sequoia or newer (you have $(sw_vers -productVersion))."
+# Shared with build.sh --install; the downloaded installer is still self-contained.
+# Stage on the destination volume, validate the staged copy, then move the old bundle aside.
+# A concurrent one-line/source installer is refused, and a failed replacement restores the old app.
+install_bundle() (
+    local source="$1" destination="$2" parent="${2%/*}"
+    local lock="$parent/.LiveWall.install.lock" work="" locked=0 committed=0 sudo_needed=0
+    if [[ ! -w "$parent" ]] || { [[ -e "$destination" ]] && [[ ! -w "$destination" ]]; }; then
+        sudo_needed=1
+        echo "    (your password is needed to write to $parent)"
+    fi
+    run() {
+        if [[ "$sudo_needed" == 1 ]]; then sudo "$@"; else "$@"; fi
+    }
+    exists() { run test -e "$1" || run test -L "$1"; }
+    cleanup() {
+        local result=$? preserve=0
+        trap - EXIT INT TERM
+        if [[ -n "$work" ]]; then
+            if run test -d "$work/Previous.app" && [[ "$committed" == 0 ]]; then
+                if exists "$destination"; then
+                    preserve=1
+                elif ! run mv -h "$work/Previous.app" "$destination"; then
+                    preserve=1
+                fi
+                if [[ "$preserve" == 1 ]]; then
+                    echo "Previous app preserved at $work/Previous.app; restore it manually before retrying." >&2
+                    result=1
+                fi
+            fi
+            if [[ "$preserve" == 0 ]]; then
+                run rm -rf "$work" || {
+                    echo "Could not remove installer staging directory $work." >&2
+                    result=1
+                }
+            fi
+        fi
+        if [[ "$locked" == 1 ]]; then
+            run rmdir "$lock" || {
+                echo "Could not remove installer lock $lock." >&2
+                result=1
+            }
+        fi
+        exit "$result"
+    }
+    validate() {
+        local app="$1" info="$1/Contents/Info.plist"
+        run test -d "$app" && ! run test -L "$app" &&
+            run plutil -lint -s "$info" &&
+            [[ "$(run plutil -extract CFBundleIdentifier raw -o - "$info")" == io.github.belhetile.livewall ]] &&
+            [[ "$(run plutil -extract CFBundleExecutable raw -o - "$info")" == LiveWall ]] &&
+            run test -x "$app/Contents/MacOS/LiveWall" &&
+            run test -x "$app/Contents/MacOS/lwctl" &&
+            [[ "$(run lipo -archs "$app/Contents/MacOS/LiveWall")" == arm64 ]] &&
+            [[ "$(run lipo -archs "$app/Contents/MacOS/lwctl")" == arm64 ]] &&
+            run codesign --verify --deep --strict "$app"
+    }
+    ordinary_destination() {
+        ! exists "$destination" || { run test -d "$destination" && ! run test -L "$destination"; }
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    run mkdir "$lock" || fail "An installer is already running, or its lock remains at $lock."
+    locked=1
+    ordinary_destination || fail "Refusing to replace non-bundle path $destination."
+    work="$(run mktemp -d "$parent/.LiveWall.install.XXXXXX")" || fail "Could not create staging directory."
+    run ditto "$source" "$work/LiveWall.app" || fail "Could not stage LiveWall; the previous app is unchanged."
+    validate "$work/LiveWall.app" || fail "The staged bundle failed identity, architecture or signature validation."
+    # Quarantine removal from the verified new copy only (never from the old installation).
+    run xattr -dr com.apple.quarantine "$work/LiveWall.app" 2>/dev/null || true
+    quit_running
+    ordinary_destination || fail "The installation path changed while preparing the update."
+    if exists "$destination"; then
+        run mv -h "$destination" "$work/Previous.app" || fail "Could not move the previous app aside."
+    fi
+    # Do not let mv place a new app inside an unexpectedly recreated destination.
+    ! exists "$destination" || fail "The installation path was changed by another process."
+    local staged_identity
+    staged_identity="$(run stat -f '%d:%i' "$work/LiveWall.app")" || fail "Cannot identify staged bundle."
+    run mv -h "$work/LiveWall.app" "$destination" || fail "Could not replace the app; restoring the previous copy."
+    [[ "$(run stat -f '%d:%i' "$destination")" == "$staged_identity" ]] ||
+        fail "The destination changed during replacement; retaining any previous copy."
+    committed=1
+)
 
-say "Looking up the latest LiveWall release…"
-release="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")" || true
-asset_url() {
-    printf '%s\n' "$release" |
-        grep -o "\"browser_download_url\": *\"[^\"]*/$1\"" |
-        head -1 | sed -E 's/.*"(https[^"]+)"/\1/' || true
-}
-url="$(asset_url "$ASSET")"
-sums_url="$(asset_url SHA256SUMS.txt)"
-[[ -n "$url" ]] || fail "Could not find a release to download. See https://github.com/$REPO/releases"
-[[ -n "$sums_url" ]] || fail "The release has no SHA256SUMS.txt."
+main() (
+    local REPO="BelHetile/LiveWall"
+    local APP="/Applications/LiveWall.app"
+    local ASSET="LiveWall-macOS.zip"
+    [[ "$(uname -s)" == "Darwin" ]] || fail "LiveWall runs on macOS only."
+    [[ "$(uname -m)" == "arm64" ]] || fail "LiveWall needs a Mac with Apple Silicon."
+    major="$(sw_vers -productVersion | cut -d. -f1)"
+    ((major >= 15)) || fail "LiveWall needs macOS 15 Sequoia or newer (you have $(sw_vers -productVersion))."
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+    say "Looking up the latest LiveWall release…"
+    release="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")" || true
+    asset_url() {
+        printf '%s\n' "$release" |
+            grep -o "\"browser_download_url\": *\"[^\"]*/$1\"" |
+            head -1 | sed -E 's/.*"(https[^"]+)"/\1/' || true
+    }
+    url="$(asset_url "$ASSET")"
+    sums_url="$(asset_url SHA256SUMS.txt)"
+    [[ -n "$url" ]] || fail "Could not find a release to download. See https://github.com/$REPO/releases"
+    [[ -n "$sums_url" ]] || fail "The release has no SHA256SUMS.txt."
 
-say "Downloading ${ASSET}…"
-curl -fL --progress-bar "$url" -o "$tmp/$ASSET"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
 
-say "Verifying the download…"
-curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS.txt" || fail "Could not download SHA256SUMS.txt."
-grep -F " $ASSET" "$tmp/SHA256SUMS.txt" >"$tmp/$ASSET.sha256" || fail "SHA256SUMS.txt has no entry for $ASSET."
-(cd "$tmp" && shasum -a 256 -c "$ASSET.sha256" >/dev/null) || fail "The download failed its integrity check."
+    say "Downloading ${ASSET}…"
+    curl -fL --progress-bar "$url" -o "$tmp/$ASSET"
 
-ditto -x -k "$tmp/$ASSET" "$tmp"
-[[ -d "$tmp/LiveWall.app" ]] || fail "The download does not contain LiveWall.app."
+    say "Verifying the download…"
+    curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS.txt" || fail "Could not download SHA256SUMS.txt."
+    grep -F " $ASSET" "$tmp/SHA256SUMS.txt" >"$tmp/$ASSET.sha256" || fail "SHA256SUMS.txt has no entry for $ASSET."
+    (cd "$tmp" && shasum -a 256 -c "$ASSET.sha256" >/dev/null) || fail "The download failed its integrity check."
 
-quit_running
+    ditto -x -k "$tmp/$ASSET" "$tmp"
+    [[ -d "$tmp/LiveWall.app" ]] || fail "The download does not contain LiveWall.app."
 
-say "Installing to /Applications…"
-SUDO=""
-if [[ ! -w /Applications ]] || { [[ -e "$APP" ]] && [[ ! -w "$APP" ]]; }; then
-    SUDO="sudo"
-    echo "    (your password is needed to write to /Applications)"
+    say "Installing to /Applications…"
+    install_bundle "$tmp/LiveWall.app" "$APP"
+
+    say "Launching LiveWall…"
+    open "$APP"
+    say "Done! LiveWall is in your Applications folder, the Dock and the menu bar."
+    say "Command line: $APP/Contents/MacOS/lwctl --help"
+)
+
+# `curl | bash` has no BASH_SOURCE; sourcing from build.sh only defines helpers.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
 fi
-$SUDO rm -rf "$APP"
-$SUDO ditto "$tmp/LiveWall.app" "$APP"
-$SUDO xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-
-say "Launching LiveWall…"
-open "$APP"
-say "Done! LiveWall is in your Applications folder, the Dock and the menu bar."
-say "Command line: $APP/Contents/MacOS/lwctl --help"
