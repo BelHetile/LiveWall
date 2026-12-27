@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Apple%20Silicon-only-lightgrey" alt="Apple Silicon only">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-orange" alt="PolyForm Strict 1.0.0 license"></a>
 </p>
 
 <p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
@@ -232,6 +232,8 @@ Quit LiveWall from the menu bar (this puts your desktop picture back), then dele
 
 ## License
 
-[MIT](LICENSE) © 2026 BelHetile
+[PolyForm Strict License 1.0.0](LICENSE) © 2026 BelHetile and MoguchiyDuh.
+
+LiveWall is source-available. PolyForm Strict does not grant permission to modify or redistribute the software or to use it commercially. Separate permission may be obtained from the copyright holders. Earlier MIT and GPL-3.0-or-later grants remain in effect; see [copyright and licensing scope](COPYRIGHT.md). Third-party components retain their own licenses.
 
 LiveWall is not affiliated with Wallpaper Engine or Valve. It contains none of Wallpaper Engine's files.

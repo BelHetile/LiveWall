@@ -1,6 +1,6 @@
 # Contributing to LiveWall
 
-Bug reports, ideas and pull requests are welcome.
+Bug reports and ideas are welcome. PolyForm Strict does not grant permission to modify or distribute the project; obtain separate permission from the copyright holders before preparing or submitting modifications if not already authorized under an existing license.
 
 ## Reporting a bug
 
@@ -65,7 +65,7 @@ To run a development build without touching your own library:
 LIVEWALL_DATA_DIR=/tmp/lw LIVEWALL_SOCKET=/tmp/lw.sock cargo run -p livewall --bin LiveWall
 ```
 
-## Pull requests
+## Authorized pull requests
 
 - Keep changes focused: one feature or fix per pull request.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --lib`

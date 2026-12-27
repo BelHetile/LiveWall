@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Apple%20Silicon-only-lightgrey" alt="Только Apple Silicon">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Лицензия MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-orange" alt="Лицензия PolyForm Strict 1.0.0"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
@@ -196,6 +196,8 @@ ln -s /Applications/LiveWall.app/Contents/MacOS/lwctl /usr/local/bin/lwctl
 
 ## Лицензия
 
-[MIT](LICENSE) © 2026 BelHetile
+[PolyForm Strict License 1.0.0](LICENSE) © 2026 BelHetile и MoguchiyDuh.
+
+Исходный код LiveWall доступен для ознакомления. PolyForm Strict не предоставляет разрешения на изменение, распространение или коммерческое использование программы. Отдельное разрешение можно получить у правообладателей. Ранее предоставленные права по MIT и GPL-3.0-or-later сохраняются; см. [сведения об авторских правах и области действия лицензии](COPYRIGHT.md). Сторонние компоненты сохраняют собственные лицензии.
 
 LiveWall не связан с Wallpaper Engine и Valve. Файлов Wallpaper Engine в нём нет.
