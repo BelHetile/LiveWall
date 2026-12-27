@@ -104,6 +104,13 @@ pub fn plan(topology: &Topology) -> Vec<SurfaceSpec> {
     return specs;
 }
 
+pub fn names(topology: &Topology) -> Vec<String> {
+    return plan(topology)
+        .into_iter()
+        .map(|spec| spec.key.space)
+        .collect();
+}
+
 pub fn diff(existing: &[Existing], plan: &[SurfaceSpec]) -> Vec<Action> {
     let mut actions = Vec::new();
     for spec in plan {

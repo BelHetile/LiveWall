@@ -227,6 +227,8 @@ pub struct Placement {
     pub shortcut_back: BTreeMap<String, ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_lock_back: Option<LockAssignment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shortcut_unlinked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,7 +415,6 @@ pub struct Settings {
     pub auto_rotate: bool,
     pub rotate_minutes: u32,
     pub shuffle: bool,
-    pub lock_linked: bool,
     pub pause_when_focused: bool,
     pub pause_when_maximized: bool,
     pub pause_when_fullscreen: bool,
@@ -440,7 +441,6 @@ impl Default for Settings {
             auto_rotate: false,
             rotate_minutes: 30,
             shuffle: false,
-            lock_linked: true,
             pause_when_focused: false,
             pause_when_maximized: true,
             pause_when_fullscreen: true,

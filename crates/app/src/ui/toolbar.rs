@@ -13,12 +13,11 @@ use objc2_app_kit::{
     NSMenuToolbarItem, NSPopUpButton, NSSearchField, NSSearchFieldDelegate, NSSearchToolbarItem,
     NSStackView, NSTextField, NSTextFieldDelegate, NSTextView, NSToolbar, NSToolbarDelegate,
     NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier,
-    NSToolbarInspectorTrackingSeparatorItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
-    NSToolbarItemGroupControlRepresentation, NSToolbarItemGroupSelectionMode,
-    NSToolbarItemIdentifier, NSToolbarItemStyle, NSToolbarItemVisibilityPriorityHigh,
-    NSToolbarItemVisibilityPriorityLow, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-    NSToolbarSpaceItemIdentifier, NSToolbarToggleInspectorItemIdentifier,
-    NSToolbarToggleSidebarItemIdentifier, NSUserInterfaceLayoutOrientation, NSView,
+    NSToolbarInspectorTrackingSeparatorItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier,
+    NSToolbarItemStyle, NSToolbarItemVisibilityPriorityHigh, NSToolbarItemVisibilityPriorityLow,
+    NSToolbarSidebarTrackingSeparatorItemIdentifier, NSToolbarSpaceItemIdentifier,
+    NSToolbarToggleInspectorItemIdentifier, NSToolbarToggleSidebarItemIdentifier,
+    NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCopying, NSEdgeInsets, NSObject, NSObjectProtocol, NSString};
@@ -27,7 +26,7 @@ use crate::app::{PlayState, Sound};
 use crate::i18n::{self, Arg, key, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, duration, showing};
-use crate::ui::view::{Download, Library, Stage, Status};
+use crate::ui::view::{Download, Library, Stage, Status, Target};
 use crate::ui::{controls, dialogs, filters, motion, ns};
 
 pub struct DelegateIvars {
@@ -46,8 +45,8 @@ define_class!(
 
     impl ToolbarDelegate {
         #[unsafe(method(layout:))]
-        fn layout(&self, sender: &NSToolbarItemGroup) {
-            crate::ui::set_layout(Layout::from_index(sender.selectedIndex()));
+        fn layout(&self, sender: &NSMenuItem) {
+            crate::ui::set_layout(Layout::from_index(sender.tag()));
         }
 
         #[unsafe(method(scope:))]
@@ -171,7 +170,8 @@ impl ToolbarDelegate {
 pub struct Toolbar {
     pub bar: Retained<NSToolbar>,
     scope: Retained<NSPopUpButton>,
-    layout: Retained<NSToolbarItemGroup>,
+    view: Retained<NSMenuToolbarItem>,
+    layouts: Vec<Retained<NSMenuItem>>,
     search: Retained<NSSearchToolbarItem>,
     sorts: Vec<Retained<NSMenuItem>>,
     kinds: Vec<Retained<NSMenuItem>>,
@@ -191,18 +191,25 @@ impl Toolbar {
     #[allow(clippy::too_many_lines)]
     pub fn new(mtm: MainThreadMarker) -> Self {
         let (scope, popup) = scope_item(mtm);
-        let sort =
-            NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), &ns("sort"));
-        sort.setShowsIndicator(false);
-        sort.setImage(controls::symbol("arrow.up.arrow.down").as_deref());
-        sort.setLabel(&ns(&tr("Sort & Filter")));
-        sort.setPaletteLabel(&ns(&tr("Sort & Filter")));
-        sort.setToolTip(Some(&ns(&tr("Sort & Filter"))));
+        let view =
+            NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), &ns("view"));
+        view.setShowsIndicator(true);
+        let title = ns(&tr("View, Sort & Filter"));
+        view.setLabel(&title);
+        view.setPaletteLabel(&title);
+        view.setToolTip(Some(&title));
+        let layouts = choices(
+            mtm,
+            Layout::ALL.iter().map(|(_, _, title)| *title),
+            sel!(layout:),
+        );
+        for (item, (_, icon, _)) in layouts.iter().zip(Layout::ALL) {
+            item.setImage(controls::symbol(icon).as_deref());
+        }
         let sorts = choices(mtm, Sort::ALL.iter().map(|(_, title)| *title), sel!(sort:));
         let kinds = choices(mtm, KINDS.iter().map(|(_, title)| *title), sel!(kind:));
         let folders = controls::menu_item(mtm, &tr("Folder"), None, None);
-        sort.setMenu(&sort_menu(mtm, &sorts, &kinds, &folders));
-        let layout = layout_group(mtm);
+        view.setMenu(&view_menu(mtm, &layouts, &sorts, &kinds, &folders));
         let search = NSSearchToolbarItem::initWithItemIdentifier(
             NSSearchToolbarItem::alloc(mtm),
             &ns("search"),
@@ -214,6 +221,7 @@ impl Toolbar {
             .searchField()
             .setPlaceholderString(Some(&ns(&tr("Search"))));
         search.searchField().setSendsSearchStringImmediately(true);
+        search.setPreferredWidthForSearchField(SEARCH_WIDTH);
         let add =
             NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), &ns("add"));
         add.setShowsIndicator(false);
@@ -251,8 +259,7 @@ impl Toolbar {
         );
         status.item.setVisibilityPriority(low);
         pair.setVisibilityPriority(high);
-        sort.setVisibilityPriority(high);
-        layout.setVisibilityPriority(high);
+        view.setVisibilityPriority(high);
         add.setVisibilityPriority(high);
         let order = vec![
             unsafe { NSToolbarToggleSidebarItemIdentifier }.copy(),
@@ -262,8 +269,7 @@ impl Toolbar {
             ns("status"),
             ns("pair"),
             unsafe { NSToolbarSpaceItemIdentifier }.copy(),
-            ns("sort"),
-            ns("layout"),
+            ns("view"),
             ns("search"),
             unsafe { NSToolbarSpaceItemIdentifier }.copy(),
             ns("add"),
@@ -274,18 +280,15 @@ impl Toolbar {
             scope,
             status.item.clone(),
             pair,
-            Retained::into_super(sort),
-            Retained::into_super(layout.clone()),
+            Retained::into_super(view.clone()),
             Retained::into_super(search.clone()),
             Retained::into_super(add),
         ];
         let delegate = ToolbarDelegate::new(mtm, items, order, search.clone());
         unsafe {
-            layout.setTarget(Some(&delegate));
-            layout.setAction(Some(sel!(layout:)));
             popup.setTarget(Some(&delegate));
             popup.setAction(Some(sel!(scope:)));
-            for item in sorts.iter().chain(&kinds).chain(&adds) {
+            for item in layouts.iter().chain(&sorts).chain(&kinds).chain(&adds) {
                 item.setTarget(Some(&delegate));
             }
             for button in [&desktop, &chain, &lock] {
@@ -308,7 +311,8 @@ impl Toolbar {
         return Self {
             bar: toolbar,
             scope: popup,
-            layout,
+            view,
+            layouts,
             search,
             sorts,
             kinds,
@@ -328,7 +332,12 @@ impl Toolbar {
 
 impl Toolbar {
     pub fn show_layout(&self, layout: Layout) {
-        self.layout.setSelectedIndex(layout.index());
+        for (item, (candidate, icon, _)) in self.layouts.iter().zip(Layout::ALL) {
+            item.setState(controls::state(candidate == layout));
+            if candidate == layout {
+                self.view.setImage(controls::symbol(icon).as_deref());
+            }
+        }
     }
 
     pub fn show_query(&self, query: &str) {
@@ -392,23 +401,25 @@ impl Toolbar {
             lock,
             still,
         );
-        let (link, tip) = match (library.linked, library.own_lock) {
+        let own = match filter.scope {
+            Scope::All => false,
+            Scope::Space(space) => library.find(Target::Desktop(space)).is_some(),
+        };
+        let (link, tip) = match (library.linked, own) {
             (true, false) => (
                 Link::Joined,
-                tr(
-                    "Linked: double-click a wallpaper to set the desktop and the lock screen. Click to unlink.",
-                ),
+                tr("Linked: the lock screen follows the All Desktops wallpaper. Click to unlink."),
             ),
             (true, true) => (
-                Link::OwnLock,
+                Link::Apart,
                 tr(
-                    "Linked, but the lock screen has its own picture until your next double-click. Click to unlink.",
+                    "The lock screen follows the All Desktops wallpaper; this desktop has its own. Click to unlink.",
                 ),
             ),
             (false, _) => (
                 Link::Split,
                 tr(
-                    "Not linked: double-click changes only the desktop. Click to link, and the lock screen takes the desktop’s wallpaper.",
+                    "Not linked: the lock screen keeps its own picture. Click to make it follow the All Desktops wallpaper.",
                 ),
             ),
         };
@@ -460,9 +471,10 @@ const PREVIEW_GAP: CGFloat = 6.0;
 const PREVIEW_THUMBNAIL: CGSize = CGSize::new(42.0, 24.0);
 const PREVIEW_RADIUS: CGFloat = 4.0;
 const PREVIEW_PLACEHOLDER: CGFloat = 14.0;
-const CHAIN_DOT: CGFloat = 5.0;
+const CHAIN_PAD: CGFloat = 5.0;
 const PAIR_GAP: CGFloat = 5.0;
 const PAIR_END: CGFloat = 10.0;
+const SEARCH_WIDTH: CGFloat = 180.0;
 const STATUS_TEXT_WIDTH: CGFloat = 150.0;
 
 fn glyph_and_thumbnail(
@@ -513,37 +525,29 @@ fn glyph_and_thumbnail(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Link {
     Joined,
-    OwnLock,
+    Apart,
     Split,
 }
 
 fn chain_image(link: Link) -> Option<Retained<NSImage>> {
     let color = match link {
-        Link::Joined | Link::OwnLock => NSColor::controlAccentColor(),
-        Link::Split => NSColor::secondaryLabelColor(),
+        Link::Joined => NSColor::controlAccentColor(),
+        Link::Apart | Link::Split => NSColor::secondaryLabelColor(),
     };
     let tint = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&color);
     let glyph = controls::symbol("link")?.imageWithSymbolConfiguration(&tint)?;
     let glyph_size = glyph.size();
-    let size = CGSize::new(glyph_size.width + CHAIN_DOT, glyph_size.height);
+    let size = CGSize::new(glyph_size.width + CHAIN_PAD, glyph_size.height);
     let draw = RcBlock::new(move |_bounds: CGRect| -> Bool {
-        let origin = CGPoint::new(CHAIN_DOT / 2.0, 0.0);
+        let origin = CGPoint::new(CHAIN_PAD / 2.0, 0.0);
         glyph.drawInRect(CGRect::new(origin, glyph_size));
-        color.set();
-        match link {
-            Link::Joined => {}
-            Link::OwnLock => {
-                let corner = CGPoint::new(size.width - CHAIN_DOT, 0.0);
-                let dot = CGRect::new(corner, CGSize::new(CHAIN_DOT, CHAIN_DOT));
-                NSBezierPath::bezierPathWithOvalInRect(dot).fill();
-            }
-            Link::Split => {
-                let slash = NSBezierPath::bezierPath();
-                slash.moveToPoint(CGPoint::new(origin.x, size.height - 1.0));
-                slash.lineToPoint(CGPoint::new(origin.x + glyph_size.width, 1.0));
-                slash.setLineWidth(1.5);
-                slash.stroke();
-            }
+        if link == Link::Split {
+            color.set();
+            let slash = NSBezierPath::bezierPath();
+            slash.moveToPoint(CGPoint::new(origin.x, size.height - 1.0));
+            slash.lineToPoint(CGPoint::new(origin.x + glyph_size.width, 1.0));
+            slash.setLineWidth(1.5);
+            slash.stroke();
         }
         return Bool::YES;
     });
@@ -848,31 +852,6 @@ fn download_line(download: &Download) -> String {
     };
 }
 
-fn layout_group(mtm: MainThreadMarker) -> Retained<NSToolbarItemGroup> {
-    let images: Vec<Retained<NSImage>> = Layout::ALL
-        .iter()
-        .filter_map(|(_, icon, _)| controls::symbol(icon))
-        .collect();
-    let labels: Vec<Retained<NSString>> = Layout::ALL
-        .iter()
-        .map(|(_, _, title)| ns(&tr(title)))
-        .collect();
-    let group = unsafe {
-        NSToolbarItemGroup::groupWithItemIdentifier_images_selectionMode_labels_target_action(
-            &ns("layout"),
-            &NSArray::from_retained_slice(&images),
-            NSToolbarItemGroupSelectionMode::SelectOne,
-            Some(&NSArray::from_retained_slice(&labels)),
-            None,
-            None,
-            mtm,
-        )
-    };
-    group.setControlRepresentation(NSToolbarItemGroupControlRepresentation::Collapsed);
-    group.setSelectedIndex(0);
-    return group;
-}
-
 fn choices<'a>(
     mtm: MainThreadMarker,
     titles: impl Iterator<Item = &'a str>,
@@ -889,13 +868,19 @@ fn choices<'a>(
         .collect();
 }
 
-fn sort_menu(
+fn view_menu(
     mtm: MainThreadMarker,
+    layouts: &[Retained<NSMenuItem>],
     sorts: &[Retained<NSMenuItem>],
     kinds: &[Retained<NSMenuItem>],
     folders: &NSMenuItem,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
+    menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&ns(&tr("View")), mtm));
+    for item in layouts {
+        menu.addItem(item);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
         &ns(&tr("Sort By")),
         mtm,

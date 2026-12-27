@@ -11,7 +11,7 @@ use proto::HotkeyAction;
 use crate::app::{self, Parts};
 use crate::i18n::{key, tr};
 use crate::model::ItemKind;
-use crate::ui::state::{Layout, privacy_title, wallpaper_title};
+use crate::ui::state::{Layout, Scope, privacy_title, wallpaper_title};
 use crate::ui::{
     UI, Ui, context, controls, dialogs, inspector, later, ns, settings, submit, update,
 };
@@ -121,7 +121,8 @@ fn validate(ui: &Ui, mtm: MainThreadMarker, menu_item: &NSMenuItem) -> bool {
         return true;
     }
     if action == sel!(setWallpaper:) {
-        menu_item.setTitle(&ns(&tr(wallpaper_title(ui.library.linked))));
+        let both = ui.library.linked && ui.filter.scope == Scope::All;
+        menu_item.setTitle(&ns(&tr(wallpaper_title(both))));
         return selected.is_some_and(|item| item.playable);
     }
     if action == sel!(setLock:) {

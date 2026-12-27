@@ -7,6 +7,7 @@ use crate::engine::desktop::{self, Target};
 use crate::engine::{Engine, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
+use crate::platform::spaces;
 
 const STILL_EXTENSION: &str = "png";
 
@@ -166,10 +167,12 @@ impl Engine {
         library: &Library,
         targets: &[Target],
     ) -> (BTreeMap<String, String>, Vec<String>) {
+        let spaces = spaces::names(&self.topology);
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
-            let Some((item_id, time)) = still_choice(library, &target.space, self.reveal) else {
+            let Some((item_id, time)) = still_choice(library, &spaces, &target.space, self.reveal)
+            else {
                 if library.blanked(&target.space) {
                     blanked.push(target.space.clone());
                 }
@@ -189,16 +192,21 @@ impl Engine {
     }
 }
 
-pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
+pub fn still_choice(
+    library: &Library,
+    spaces: &[String],
+    space: &str,
+    reveal: bool,
+) -> Option<(ItemId, f32)> {
     let shown = |id: &ItemId| reveal || !library.is_private_id(*id);
     if let Some(lock) = library.placement.lock
         && let Some(item) = library.playable_item(Some(lock.item).filter(shown))
     {
         return Some((item, lock.time));
     }
-    let item = library.playable_item(library.resolve(Some(space), reveal))?;
-    let time = library.item(item)?.still_time;
-    return Some((item, time));
+    library.playable_item(library.resolve(Some(space), reveal))?;
+    let lock = library.followed(spaces, reveal)?;
+    return Some((lock.item, lock.time));
 }
 
 #[cfg(test)]
@@ -241,6 +249,10 @@ mod tests {
         };
     }
 
+    fn desktops() -> Vec<String> {
+        return vec!["S".into(), "T".into()];
+    }
+
     fn private_desktop() -> (Library, ItemId, ItemId) {
         let mut library = Library::default();
         let vault = library.create_folder("Vault".into());
@@ -258,9 +270,12 @@ mod tests {
     #[test]
     fn the_desktop_picture_follows_what_the_desktop_shows() {
         let (library, open, hidden) = private_desktop();
-        assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)));
         assert_eq!(
-            still_choice(&library, "S", false),
+            still_choice(&library, &desktops(), "S", true),
+            Some((hidden, 4.0))
+        );
+        assert_eq!(
+            still_choice(&library, &desktops(), "S", false),
             Some((open, 1.0)),
             "hidden from the desktop: public stand-in"
         );
@@ -273,13 +288,22 @@ mod tests {
             item: hidden,
             time: 7.0,
         });
-        assert_eq!(still_choice(&library, "S", true), Some((hidden, 7.0)));
-        assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
+        assert_eq!(
+            still_choice(&library, &desktops(), "S", true),
+            Some((hidden, 7.0))
+        );
+        assert_eq!(
+            still_choice(&library, &desktops(), "S", false),
+            Some((open, 1.0))
+        );
         library.placement.lock = Some(LockAssignment {
             item: open,
             time: 2.0,
         });
-        assert_eq!(still_choice(&library, "S", false), Some((open, 2.0)));
+        assert_eq!(
+            still_choice(&library, &desktops(), "S", false),
+            Some((open, 2.0))
+        );
     }
 
     #[test]
@@ -292,23 +316,29 @@ mod tests {
         let id = hidden.id;
         library.items.push(hidden);
         library.placement.default.item = Some(id);
-        assert_eq!(still_choice(&library, "S", false), None);
-        assert_eq!(still_choice(&library, "S", true), Some((id, 4.0)));
+        assert_eq!(still_choice(&library, &desktops(), "S", false), None);
+        assert_eq!(
+            still_choice(&library, &desktops(), "S", true),
+            Some((id, 4.0))
+        );
     }
 
     #[test]
-    fn a_space_assignment_wins_over_the_default() {
+    fn every_desktop_gets_the_same_lock_screen() {
         let (mut library, open, hidden) = private_desktop();
-        library.placement.spaces.insert(
-            "S".into(),
-            Assignment {
-                item: Some(open),
-                geometry_override: None,
-            },
-        );
-        assert_eq!(still_choice(&library, "S", true), Some((open, 1.0)));
-        assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
-        let _ = hidden;
+        let own = |item| Assignment {
+            item: Some(item),
+            geometry_override: None,
+        };
+        let picture = |library: &Library| {
+            return ["S", "T"].map(|space| still_choice(library, &desktops(), space, true));
+        };
+        library.placement.spaces.insert("S".into(), own(open));
+        assert_eq!(picture(&library), [Some((hidden, 4.0)); 2]);
+        library.placement.default.item = None;
+        assert_eq!(picture(&library), [Some((open, 1.0)), None]);
+        library.placement.spaces.insert("T".into(), own(hidden));
+        assert_eq!(picture(&library), [Some((open, 1.0)); 2]);
     }
 
     #[test]

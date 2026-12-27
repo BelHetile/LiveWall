@@ -35,8 +35,8 @@ pub fn privacy_title(unlocked: bool) -> &'static str {
     };
 }
 
-pub fn wallpaper_title(linked: bool) -> &'static str {
-    return if linked {
+pub fn wallpaper_title(both: bool) -> &'static str {
+    return if both {
         key("Set as Wallpaper and Lock Screen")
     } else {
         key("Set as Wallpaper")
@@ -269,6 +269,11 @@ pub struct Showing {
 }
 
 pub fn showing(library: &Library, scope: Scope) -> Showing {
+    if scope == Scope::All
+        && let Some(item) = library.find(Target::All)
+    {
+        return Showing { main: Some(item) };
+    }
     let desktops = library.desktops(scope);
     let mut counts: Vec<(usize, usize)> = Vec::new();
     for item in desktops.iter().filter_map(|(_, item)| *item) {

@@ -30,7 +30,7 @@ mod list;
 mod source;
 mod tile;
 
-const LARGE: CGFloat = 240.0;
+const LARGE: CGFloat = 190.0;
 const SMALL: CGFloat = 140.0;
 const GAP: CGFloat = 20.0;
 const LINE_GAP: CGFloat = 24.0;

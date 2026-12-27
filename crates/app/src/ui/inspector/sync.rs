@@ -9,7 +9,6 @@ use objc2_foundation::NSArray;
 use proto::{FillMode, HotkeyScope};
 
 use crate::i18n::{Arg, tr, trf};
-use crate::model::ItemKind;
 use crate::ui::state::{Marker, TAG_ALL, desktop_name, markers, wallpaper_title};
 use crate::ui::view::{Item, Library, Settings};
 use crate::ui::{controls, folders, ns};
@@ -63,11 +62,9 @@ impl Inspector {
             &self.target,
         );
         if item.playable {
-            controls
-                .wallpaper
-                .setTitle(&ns(&tr(wallpaper_title(library.linked))));
+            let both = library.linked && self.desktops.is_empty();
+            controls.wallpaper.setTitle(&ns(&tr(wallpaper_title(both))));
         }
-        controls.frame.setEnabled(item.kind == ItemKind::Video);
     }
 
     fn sync_shortcut(&self, controls: &Controls, library: &Library, item: &Item) {
@@ -151,16 +148,17 @@ fn sync_playback(controls: &Controls, settings: &Settings) {
 
 fn sync_placement(controls: &Controls, item: &Item) {
     let settings = &item.settings;
-    controls.mode.setSelectedSegment(fill_index(settings.mode));
+    controls.mode.selectItemAtIndex(fill_index(settings.mode));
     let shifts = matches!(
         settings.mode,
         FillMode::Fill | FillMode::Center | FillMode::Custom
     );
+    let custom = settings.mode == FillMode::Custom;
     let (width, height) = reach(item);
     let values = [
         (settings.x * width, width, shifts && width > 0.0),
         (settings.y * height, height, shifts && height > 0.0),
-        (settings.zoom, 0.0, settings.mode == FillMode::Custom),
+        (settings.zoom, 0.0, custom),
     ];
     for (position, ((control, field), (value, span, enabled))) in
         controls.offsets.iter().zip(values).enumerate()
@@ -174,7 +172,14 @@ fn sync_placement(controls: &Controls, item: &Item) {
         control.setEnabled(enabled);
         field.setDoubleValue(value);
         field.setEnabled(enabled);
+        controls
+            .offset_rows
+            .rowAtIndex(isize::try_from(position).unwrap_or(0))
+            .setHidden(!enabled && !custom);
     }
+    controls
+        .offset_rows
+        .setHidden(!custom && values.iter().all(|(_, _, enabled)| !enabled));
 }
 
 fn sync_library(controls: &Controls, library: &Library, item: &Item) {

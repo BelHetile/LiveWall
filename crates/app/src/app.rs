@@ -227,7 +227,7 @@ impl App {
         if app.library.migrate_colors() {
             app.persist_library();
         }
-        app.adopt_link();
+        app.adopt_follow();
         app.register_item_hotkeys();
         app.sync(false);
         app.refresh_rules();
@@ -455,14 +455,10 @@ impl App {
 
     fn update_settings(&mut self, patch: &Value) -> Result<Response, Response> {
         let rotation = self.rotation_settings();
-        let linked = self.settings.lock_linked;
         if let Err(message) = apply_patch(&mut self.settings, patch) {
             return Err(Response::err(ErrorCode::Invalid, message));
         }
         self.persist_settings();
-        if self.settings.lock_linked != linked {
-            self.relink();
-        }
         if self.rotation_settings() != rotation {
             self.restart_rotation();
         }

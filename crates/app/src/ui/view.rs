@@ -121,7 +121,6 @@ pub struct Library {
     pub items: Vec<Item>,
     pub lock: Option<Lock>,
     pub linked: bool,
-    pub own_lock: bool,
     pub folders: Vec<String>,
     pub folder_ids: Vec<Uuid>,
     pub icons: Vec<Option<String>>,
@@ -154,7 +153,7 @@ impl Library {
             .collect();
     }
 
-    fn find(&self, target: Target) -> Option<usize> {
+    pub fn find(&self, target: Target) -> Option<usize> {
         return self
             .assignments
             .iter()
@@ -361,12 +360,8 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
             assignments.push((Target::Desktop(space), index));
         }
     }
-    let following = || {
-        let item = app.showing_item()?;
-        let time = model.item(item)?.still_time;
-        return Some(model::LockAssignment { item, time });
-    };
-    let lock = placement.lock.or_else(following).and_then(|lock| {
+    let followed = || model.followed(&spaces, unlocked);
+    let lock = placement.lock.or_else(followed).and_then(|lock| {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.item(lock.item)?;
@@ -392,8 +387,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
 
     return Library {
         lock,
-        linked: defaults.lock_linked,
-        own_lock: placement.lock.is_some(),
+        linked: placement.lock.is_none(),
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         counts: (0..folder_ids.len())
             .map(|folder| {

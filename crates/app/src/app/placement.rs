@@ -14,10 +14,7 @@ use super::{App, Event, NO_SUCH_ITEM};
 impl App {
     pub fn desktops(&self) -> (Vec<String>, usize) {
         let topology = self.engine.spaces();
-        let spaces: Vec<String> = spaces::plan(topology)
-            .into_iter()
-            .map(|spec| spec.key.space)
-            .collect();
+        let spaces = spaces::names(topology);
         let current = spaces
             .iter()
             .position(|space| *space == topology.current)
@@ -56,9 +53,6 @@ impl App {
         if let Some(Err(response)) = item.map(|id| self.playable(id)) {
             return response;
         }
-        if !self.settings.lock_linked {
-            self.pin_lock();
-        }
         self.apply_target(item, target);
         self.commit(transition);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
@@ -68,12 +62,12 @@ impl App {
         if let Err(response) = self.playable(item) {
             return response;
         }
-        let linked = self.settings.lock_linked;
-        let both = parts == Parts::Both || (parts == Parts::Linked && linked);
-        if !both {
-            self.pin_lock();
-        }
         if spaces.is_empty() {
+            match parts {
+                Parts::Linked => {}
+                Parts::Both => self.link_lock(),
+                Parts::Desktop => self.pin_lock(),
+            }
             self.apply_target(Some(item), &ApplyTarget::Default);
             for assignment in self.library.placement.spaces.values_mut() {
                 assignment.item = None;
@@ -83,64 +77,55 @@ impl App {
             let space = space.clone();
             self.apply_target(Some(item), &ApplyTarget::Space { space });
         }
-        if both {
-            self.library.placement.lock = if linked {
-                None
-            } else {
-                self.library.lock_assignment(item, None)
-            };
-        }
         self.commit(None);
         return ok(&serde_json::json!({ "applied": item.to_string() }));
     }
 
-    pub(super) fn shown_still(&self) -> Option<LockAssignment> {
-        let space = self.current_space();
-        let shown = self
-            .library
-            .resolve(space.as_deref(), self.reveals_desktop());
-        let item = self.library.playable_item(shown)?;
-        return self.library.lock_assignment(item, None);
+    pub(super) fn followed(&self) -> Option<LockAssignment> {
+        let (spaces, _) = self.desktops();
+        return self.library.followed(&spaces, self.reveals_desktop());
     }
 
     pub(super) fn pin_lock(&mut self) {
         if self.library.placement.lock.is_none() {
-            self.library.placement.lock = self.shown_still();
+            self.library.placement.lock = self.followed();
         }
     }
 
-    pub(super) fn relink(&mut self) {
-        if self.settings.lock_linked {
-            self.library.placement.lock = None;
-            self.library.placement.shortcut_lock_back = None;
-        } else {
-            self.pin_lock();
+    pub(super) fn link_lock(&mut self) {
+        self.library.placement.lock = None;
+        self.library.placement.shortcut_lock_back = None;
+        self.library.placement.shortcut_unlinked = false;
+    }
+
+    pub fn toggle_link(&mut self) -> Response {
+        if self.library.placement.lock.is_some() {
+            return self.set_lock(None);
         }
+        self.pin_lock();
         self.save_and_reapply();
+        let lock = self.library.placement.lock;
+        return ok(&serde_json::json!({ "lock": lock.map(|lock| lock.item.to_string()) }));
     }
 
-    pub(super) fn adopt_link(&mut self) {
+    pub(super) fn adopt_follow(&mut self) {
         let stored = std::fs::read(self.paths.settings_file())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .unwrap_or_default();
-        if stored.get("lock_linked").is_some() {
+        if stored["lock_follows_wallpaper"] != true {
             return;
         }
-        if stored["lock_follows_wallpaper"] == true {
-            self.library.placement.lock = None;
-            self.library.placement.shortcut_lock_back = None;
-            for bound in self
-                .library
-                .items
-                .iter_mut()
-                .filter_map(|item| item.hotkey.as_mut())
-            {
-                bound.scope = HotkeyScope::Both;
-            }
-            self.persist_library();
+        self.link_lock();
+        for bound in self
+            .library
+            .items
+            .iter_mut()
+            .filter_map(|item| item.hotkey.as_mut())
+        {
+            bound.scope = HotkeyScope::Both;
         }
-        self.settings.lock_linked = self.library.placement.lock.is_none();
+        self.persist_library();
         self.persist_settings();
     }
 
@@ -183,7 +168,7 @@ impl App {
 
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
         let Some((item, time)) = lock else {
-            self.library.placement.lock = None;
+            self.link_lock();
             self.save_and_reapply();
             return ok(&serde_json::json!({ "lock": null }));
         };
@@ -191,13 +176,14 @@ impl App {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         self.library.placement.lock = Some(assignment);
+        self.library.placement.shortcut_unlinked = false;
         self.save_and_reapply();
         return ok(&serde_json::json!({ "lock": item.to_string(), "time": assignment.time }));
     }
 
     pub fn use_frame(&mut self, item: ItemId, time: f32) -> Response {
-        let follows = self.settings.lock_linked && self.library.placement.lock.is_none();
-        if follows && self.shown_still().map(|still| still.item) == Some(item) {
+        let linked = self.library.placement.lock.is_none();
+        if linked && self.followed().map(|lock| lock.item) == Some(item) {
             return self.set_item(&item.to_string(), None, None, None, Some(time));
         }
         return self.set_lock(Some((item, Some(time))));
@@ -292,9 +278,6 @@ impl App {
             }
             Selection::Random => random_index(ids.len(), current),
         };
-        if !self.settings.lock_linked {
-            self.pin_lock();
-        }
         self.library.placement.default.item = Some(ids[index]);
         self.library.remember(None, Some(ids[index]));
         self.commit(transition);

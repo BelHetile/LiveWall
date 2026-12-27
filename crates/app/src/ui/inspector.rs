@@ -4,9 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSButton, NSColor, NSFont, NSMenuItem, NSPopUpButton, NSScreen, NSScrollView,
-    NSSegmentedControl, NSSlider, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSView, NSViewController,
+    NSButton, NSColor, NSFont, NSGridView, NSMenuItem, NSPopUpButton, NSScreen, NSScrollView,
+    NSSlider, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
 use objc2_av_foundation::{AVPlayerLooper, AVQueuePlayer};
 use objc2_core_foundation::CGFloat;
@@ -33,6 +32,7 @@ mod text;
 pub use text::{kind_name, resolution};
 
 const INSET: CGFloat = 16.0;
+const SPACING: CGFloat = 12.0;
 const VOLUME_ON: f64 = 0.6;
 const VOLUME: isize = 1;
 const SPEED: isize = 2;
@@ -100,8 +100,8 @@ define_class!(
         }
 
         #[unsafe(method(fill:))]
-        fn fill(&self, sender: &NSSegmentedControl) {
-            let mode = usize::try_from(sender.selectedSegment()).ok().and_then(|index| MODES.get(index));
+        fn fill(&self, sender: &NSPopUpButton) {
+            let mode = usize::try_from(sender.indexOfSelectedItem()).ok().and_then(|index| MODES.get(index));
             let Some((mode, _)) = mode.copied() else {
                 return;
             };
@@ -137,12 +137,7 @@ define_class!(
 
         #[unsafe(method(setWallpaper:))]
         fn set_wallpaper(&self, _sender: Option<&AnyObject>) {
-            place(Parts::Linked);
-        }
-
-        #[unsafe(method(setDesktop:))]
-        fn set_desktop(&self, _sender: Option<&AnyObject>) {
-            place(Parts::Desktop);
+            place();
         }
 
         #[unsafe(method(setLock:))]
@@ -220,7 +215,7 @@ fn selected(change: impl FnOnce(&mut Ui, usize)) {
     });
 }
 
-fn place(parts: Parts) {
+fn place() {
     selected(move |ui, index| {
         let id = ui.library.items[index].id;
         let spaces: Vec<String> = ui
@@ -229,7 +224,7 @@ fn place(parts: Parts) {
             .iter()
             .filter_map(|space| ui.library.spaces.get(*space).cloned())
             .collect();
-        submit(move |app| Some(app.place(id, &spaces, parts)));
+        submit(move |app| Some(app.place(id, &spaces, Parts::Linked)));
     });
 }
 
@@ -350,7 +345,6 @@ struct Controls {
     listen: Retained<NSButton>,
     markers: Retained<NSStackView>,
     wallpaper: Retained<NSButton>,
-    frame: Retained<NSButton>,
     destination: Retained<NSPopUpButton>,
     scrub: Retained<NSSlider>,
     time: Retained<NSTextField>,
@@ -359,7 +353,8 @@ struct Controls {
     volume_value: Retained<NSTextField>,
     speed: Retained<NSSlider>,
     speed_value: Retained<NSTextField>,
-    mode: Retained<NSSegmentedControl>,
+    mode: Retained<NSPopUpButton>,
+    offset_rows: Retained<NSGridView>,
     offsets: [(Retained<NSSlider>, Retained<NSTextField>); 3],
     folder: Retained<NSPopUpButton>,
     reset: Retained<NSButton>,
@@ -411,6 +406,7 @@ impl Inspector {
             bottom: INSET,
             right: INSET,
         });
+        content.setSpacing(SPACING);
         content.setTranslatesAutoresizingMaskIntoConstraints(false);
         let document: Retained<Flipped> = unsafe { msg_send![Flipped::alloc(mtm), init] };
         document.setTranslatesAutoresizingMaskIntoConstraints(false);

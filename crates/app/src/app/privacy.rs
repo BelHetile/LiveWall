@@ -2,7 +2,7 @@ use proto::Request;
 use serde::Serialize;
 
 use crate::i18n;
-use crate::model::{Folder, FolderId, Item, ItemId, Library, Privacy};
+use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, Privacy};
 use crate::paths::Visibility;
 use crate::platform::{auth, cancel_timer, schedule_timer, system};
 
@@ -90,6 +90,12 @@ impl Library {
             return Some(assigned);
         }
         return self.replacement(key);
+    }
+
+    pub fn followed(&self, spaces: &[String], reveal: bool) -> Option<LockAssignment> {
+        let shown = |space: Option<&str>| self.playable_item(self.resolve(space, reveal));
+        let item = shown(None).or_else(|| spaces.iter().find_map(|space| shown(Some(space))))?;
+        return self.lock_assignment(item, None);
     }
 
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {

@@ -358,6 +358,11 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let mut inspector = inspector::Inspector::new(mtm);
     let selected = env("LW_UI_SELECT")
         .and_then(|title| library.items.iter().find(|item| item.title == title))
+        .or_else(|| {
+            library
+                .items
+                .get(toolbar::desktop_item(&library, filter.scope)?)
+        })
         .map(|item| item.id);
     inspector.show(
         &library,
@@ -523,12 +528,7 @@ fn set_query(query: String) {
 }
 
 fn toggle_link() {
-    update(|ui, _| {
-        let request = Request::SettingsSet {
-            patch: serde_json::json!({ "lock_linked": !ui.library.linked }),
-        };
-        submit(move |app| Some(app.dispatch(&request)));
-    });
+    submit(|app| Some(app.toggle_link()));
 }
 
 fn reveal_desktop() {

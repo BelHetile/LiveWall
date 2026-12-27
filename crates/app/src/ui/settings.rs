@@ -51,7 +51,6 @@ const LOCK_IDLE: isize = 19;
 const IDLE_AFTER: isize = 20;
 const HIDE_DESKTOP: isize = 21;
 const APPEARANCE: isize = 22;
-const LOCK_LINKED: isize = 23;
 
 const MODES: [(AppearanceMode, &str, &str); 3] = [
     (AppearanceMode::System, "system", i18n::key("System")),
@@ -90,7 +89,7 @@ const PAUSE_KEYS: [&str; 3] = [
     "pause_when_maximized",
     "pause_when_hot",
 ];
-const CHECKS: [(isize, &[&str], bool); 12] = [
+const CHECKS: [(isize, &[&str], bool); 11] = [
     (OPEN_LIBRARY, &["open_library_at_launch"], false),
     (FULLSCREEN, &["pause_when_fullscreen"], false),
     (COVERED, &["pause_when_maximized"], false),
@@ -99,7 +98,6 @@ const CHECKS: [(isize, &[&str], bool); 12] = [
     (SOUND, &["muted"], true),
     (SHUFFLE, &["shuffle"], false),
     (ROTATE, &["auto_rotate"], false),
-    (LOCK_LINKED, &["lock_linked"], false),
     (LOCK_SCREEN, &["privacy", "lock_on_screen_lock"], false),
     (LOCK_IDLE, &["privacy", "lock_on_idle"], false),
     (HIDE_DESKTOP, &["privacy", "hide_desktop"], false),

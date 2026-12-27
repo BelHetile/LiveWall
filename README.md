@@ -76,14 +76,13 @@ make install
   whether the wallpaper plays, is paused or unloaded and why, and whether sound is on, muted for this wallpaper or
   muted everywhere. A video paused long enough is unloaded and replaced by its exact paused frame. On battery
   the wallpaper keeps playing.
-- **Lock screen:** the macOS desktop picture follows the wallpaper as a still frame, so the lock screen and
-  Mission Control match. Pick the frame in the inspector. Your own desktop picture comes back when LiveWall quits,
-  even after a crash.
-- **Linked wallpaper and lock screen:** the chain between the two toolbar previews links them. While linked, a
-  double-click, Next, Previous, Random and rotation change both. Right-click a wallpaper for **Wallpaper and Lock
-  Screen**, **Wallpaper Only** or **Lock Screen Only**. A dot on the chain means the lock screen has its own picture;
-  Next and rotation leave it alone, and a double-click sets both again. Click the chain to split them: a
-  double-click then changes only the desktop.
+- **Lock screen:** there is one lock screen for all desktops. LiveWall sets it through the macOS desktop picture, as a
+  still frame you can pick in the inspector. Your own desktop picture comes back when LiveWall quits, even after a
+  crash.
+- **Linked wallpaper and lock screen:** while the chain between the two toolbar previews is linked, the lock screen
+  follows the **All Desktops** wallpaper, including Next, Previous, Random and rotation. A wallpaper set on a single
+  desktop never changes it. **Set as Lock Screen** gives the lock screen its own picture and splits the chain; click
+  the chain to link them again.
 - **Locked folders:** mark a folder as locked and its wallpapers disappear from the library and the menu bar
   until you unlock with Touch ID (or your Mac password). Locking replaces a private wallpaper on the desktop with
   a safe one; turn off **Settings → Privacy → Take Private Wallpapers off the Desktop** to keep it on the desktop

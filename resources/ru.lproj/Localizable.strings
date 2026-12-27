@@ -420,8 +420,6 @@
 	<string>показать или скрыть Dock</string>
 	<key>Shuffle</key>
 	<string>Перемешивать</string>
-	<key>Sort &amp; Filter</key>
-	<string>Сортировка и фильтр</string>
 	<key>Sound</key>
 	<string>Звук</string>
 	<key>Space</key>
@@ -478,8 +476,6 @@
 	<string>Клавиша не поддерживается</string>
 	<key>Use Optimize to convert it to HEVC.</key>
 	<string>Нажмите «Оптимизировать», чтобы конвертировать видео в HEVC.</string>
-	<key>Use This Frame</key>
-	<string>Этот кадр</string>
 	<key>Use as Icon</key>
 	<string>Использовать как значок</string>
 	<key>Uses more battery to keep track of windows</key>
@@ -678,8 +674,6 @@
 	<string>Удалить сочетание клавиш</string>
 	<key>Link Wallpaper and Lock Screen</key>
 	<string>Связать обои и экран блокировки</string>
-	<key>Double-clicking a wallpaper sets both</key>
-	<string>Двойной щелчок по обоям меняет и то, и другое</string>
 	<key>Set as Wallpaper and Lock Screen</key>
 	<string>Сделать обоями и экраном блокировки</string>
 	<key>Set as</key>
@@ -690,15 +684,13 @@
 	<string>Только обоями</string>
 	<key>Lock Screen Only</key>
 	<string>Только экраном блокировки</string>
-	<key>Change only the desktop</key>
-	<string>Изменить только рабочий стол</string>
-	<key>Change only the lock screen</key>
-	<string>Изменить только экран блокировки</string>
-	<key>Linked: double-click a wallpaper to set the desktop and the lock screen. Click to unlink.</key>
-	<string>Связаны: двойной щелчок по обоям меняет рабочий стол и экран блокировки. Нажмите, чтобы разъединить.</string>
-	<key>Linked, but the lock screen has its own picture until your next double-click. Click to unlink.</key>
-	<string>Связаны, но до следующего двойного щелчка на экране блокировки своя картинка. Нажмите, чтобы разъединить.</string>
-	<key>Not linked: double-click changes only the desktop. Click to link, and the lock screen takes the desktop’s wallpaper.</key>
-	<string>Не связаны: двойной щелчок меняет только рабочий стол. Нажмите, чтобы связать: экран блокировки возьмёт обои рабочего стола.</string>
+	<key>View, Sort &amp; Filter</key>
+	<string>Вид, сортировка и фильтр</string>
+	<key>Linked: the lock screen follows the All Desktops wallpaper. Click to unlink.</key>
+	<string>Связаны: экран блокировки повторяет обои всех рабочих столов. Нажмите, чтобы разъединить.</string>
+	<key>The lock screen follows the All Desktops wallpaper; this desktop has its own. Click to unlink.</key>
+	<string>Экран блокировки повторяет обои всех рабочих столов, а у этого стола свои. Нажмите, чтобы разъединить.</string>
+	<key>Not linked: the lock screen keeps its own picture. Click to make it follow the All Desktops wallpaper.</key>
+	<string>Не связаны: у экрана блокировки своя картинка. Нажмите, чтобы он повторял обои всех рабочих столов.</string>
 </dict>
 </plist>

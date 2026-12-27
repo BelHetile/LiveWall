@@ -33,8 +33,8 @@ define_class!(
         }
 
         #[unsafe(method(applyBoth:))]
-        fn apply_both(&self, sender: &NSMenuItem) {
-            place(Scope::from_tag(sender.tag()), Parts::Both);
+        fn apply_both(&self, _sender: Option<&AnyObject>) {
+            place(Scope::All, Parts::Both);
         }
 
         #[unsafe(method(setLock:))]
@@ -131,8 +131,8 @@ pub fn menu(mtm: MainThreadMarker) -> Option<Retained<NSMenu>> {
             Some(sel!(applyBoth:)),
             Some(target),
         );
-        both.setTag(ui.filter.scope.tag());
         both.setEnabled(item.playable);
+        both.setHidden(ui.filter.scope != Scope::All);
         menu.addItem(&both);
         let wallpaper = controls::menu_item(mtm, &tr("Wallpaper Only"), None, None);
         wallpaper.setSubmenu(Some(&destinations));

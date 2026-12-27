@@ -13,9 +13,9 @@ use proto::HotkeyAction;
 use super::form::{Builder, Form, row, titles};
 use super::{
     APPEARANCE, CHECKBOX_INDENT, COVERED, DURATION, EVERY, FRAME_RATE, FRAME_RATES, FULLSCREEN,
-    HIDE_DESKTOP, HOT, IDLE_AFTER, IDLE_MINUTES, INTERVALS, LOCK_IDLE, LOCK_LINKED, LOCK_SCREEN,
-    LOGIN, MODES, NOTE_WIDTH, OPEN_LIBRARY, OPTIMIZE, PAUSE, Panel, RELEASE, RELEASES, ROTATE,
-    SHUFFLE, SOUND, STYLE, STYLES, TRANSITION, VOLUME, target,
+    HIDE_DESKTOP, HOT, IDLE_AFTER, IDLE_MINUTES, INTERVALS, LOCK_IDLE, LOCK_SCREEN, LOGIN, MODES,
+    NOTE_WIDTH, OPEN_LIBRARY, OPTIMIZE, PAUSE, Panel, RELEASE, RELEASES, ROTATE, SHUFFLE, SOUND,
+    STYLE, STYLES, TRANSITION, VOLUME, target,
 };
 use crate::app;
 use crate::hotkey;
@@ -119,14 +119,6 @@ fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
     let shuffle = build.check(&tr("Shuffle"), SHUFFLE);
     form.row(&shuffle);
     build.group(ROTATE, vec![control(&every), control(&shuffle)]);
-    form.section(
-        &tr("Lock Screen"),
-        &build.check(&tr("Link Wallpaper and Lock Screen"), LOCK_LINKED),
-    );
-    form.note(
-        &tr("Double-clicking a wallpaper sets both"),
-        CHECKBOX_INDENT,
-    );
     return form.page(&tr("Playback"), "play.rectangle");
 }
 

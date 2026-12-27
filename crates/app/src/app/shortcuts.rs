@@ -288,15 +288,19 @@ impl App {
             .hotkey
             .as_ref()
             .map_or(HotkeyScope::Desktop, |bound| bound.scope);
-        let linked = self.settings.lock_linked;
+        let linked = self.library.placement.lock.is_none();
         let space = self.current_space();
+        let everywhere = self.hotkey_target(space.as_deref()) == ApplyTarget::Default;
         let on_desktop = self.library.resolve(space.as_deref(), true) == Some(item);
-        if !linked || scope == HotkeyScope::Desktop {
+        if linked && everywhere && scope == HotkeyScope::Desktop {
             self.pin_lock();
+            self.library.placement.shortcut_unlinked = self.library.placement.lock.is_some();
         }
         let on_lock = match self.library.placement.lock {
             Some(lock) => lock.item == item,
-            None => scope == HotkeyScope::Both && on_desktop,
+            None => {
+                scope == HotkeyScope::Both && self.followed().is_some_and(|lock| lock.item == item)
+            }
         };
         let desktop_back = self.library.playable_item(
             space
@@ -311,16 +315,16 @@ impl App {
         let plan = hotkey_toggle(scope, on_desktop, on_lock, desktop_back, lock_back);
         if let Some(step) = plan.desktop {
             self.move_desktop(item, space.as_deref(), step);
-            if linked
+            if self.library.placement.shortcut_unlinked
                 && scope == HotkeyScope::Desktop
                 && step != DesktopMove::Show
-                && self.library.placement.lock == self.shown_still()
+                && self.library.placement.lock == self.followed()
             {
-                self.library.placement.lock = None;
+                self.link_lock();
             }
         }
         match plan.lock {
-            Some(LockMove::Show) if linked && scope == HotkeyScope::Both => {
+            Some(LockMove::Show) if linked && everywhere && scope == HotkeyScope::Both => {
                 self.move_lock(item, LockMove::Restore(None));
             }
             Some(step) => self.move_lock(item, step),
@@ -369,6 +373,7 @@ impl App {
 
     fn move_lock(&mut self, item: ItemId, step: LockMove) {
         let current = self.library.placement.lock;
+        self.library.placement.shortcut_unlinked = false;
         match step {
             LockMove::Show => {
                 if current.map(|lock| lock.item) == Some(item) {
