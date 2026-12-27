@@ -47,6 +47,7 @@ use crate::paths::{DirKind, Paths, Visibility};
 use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
+use crate::tint::Tint;
 
 struct Surface {
     window: WallpaperWindow,
@@ -62,6 +63,7 @@ pub struct Engine {
     topology: spaces::Topology,
     display: Display,
     surfaces: HashMap<SurfaceKey, Surface>,
+    tint: Tint,
     nodes: HashMap<ItemId, Node>,
     desktop: Desktop,
     stills: Stills,
@@ -108,6 +110,7 @@ impl Engine {
             topology,
             display,
             surfaces: HashMap::new(),
+            tint: Tint::Original,
             nodes: HashMap::new(),
             desktop,
             stills: Stills::new(paths),
@@ -124,6 +127,15 @@ impl Engine {
             watch: None,
             held: false,
         };
+    }
+
+    pub(crate) fn set_tint(&mut self, tint: Tint) {
+        if self.tint != tint {
+            self.tint = tint;
+            for surface in self.surfaces.values().filter(|surface| surface.item.is_some()) {
+                surface.window.set_tint(tint);
+            }
+        }
     }
 
     pub fn sync(&mut self, library: &Library, playback: &Playback) {
@@ -265,6 +277,7 @@ impl Engine {
         self.finish_transitions_over(|old| old == item);
         for surface in self.surfaces.values_mut() {
             if surface.item == Some(item) {
+                surface.window.set_tint(Tint::Original);
                 surface.item = None;
             }
         }
@@ -411,6 +424,9 @@ impl Engine {
             let current = self.surfaces.get(&key).and_then(|surface| surface.item);
             if current == item {
                 continue;
+            }
+            if let Some(surface) = self.surfaces.get(&key) {
+                surface.window.set_tint(if item.is_some() { self.tint } else { Tint::Original });
             }
             let covered = self.take_waiting(&key);
             self.finish_transition(&key);

@@ -1380,5 +1380,133 @@
 	<string>«%@» добавлено без звука: macOS не умеет конвертировать его звуковую дорожку.</string>
 	<key>“%@” was converted without sound: macOS can't convert its sound track.</key>
 	<string>«%@» сконвертировано без звука: macOS не умеет конвертировать его звуковую дорожку.</string>
+	<key>All Categories</key>
+	<string>Все категории</string>
+	<key>Abstract</key>
+	<string>Абстракция</string>
+	<key>Animal</key>
+	<string>Животные</string>
+	<key>Anime</key>
+	<string>Аниме</string>
+	<key>Cartoon</key>
+	<string>Мультфильмы</string>
+	<key>CGI</key>
+	<string>Компьютерная графика</string>
+	<key>Cyberpunk</key>
+	<string>Киберпанк</string>
+	<key>Fantasy</key>
+	<string>Фэнтези</string>
+	<key>Game</key>
+	<string>Игры</string>
+	<key>Landscape</key>
+	<string>Пейзажи</string>
+	<key>Medieval</key>
+	<string>Средневековье</string>
+	<key>Nature</key>
+	<string>Природа</string>
+	<key>Pixel art</key>
+	<string>Пиксельная графика</string>
+	<key>Relaxing</key>
+	<string>Для отдыха</string>
+	<key>Retro</key>
+	<string>Ретро</string>
+	<key>Sci-Fi</key>
+	<string>Научная фантастика</string>
+	<key>Technology</key>
+	<string>Технологии</string>
+	<key>Vehicle</key>
+	<string>Транспорт</string>
+	<key>Recently Updated</key>
+	<string>Недавно обновлённые</string>
+	<key>Not provided</key>
+	<string>Не указан</string>
+	<key>Author: %@</key>
+	<string>Автор: %@</string>
+	<key>Published: %@</key>
+	<string>Опубликовано: %@</string>
+	<key>Updated: %@</key>
+	<string>Обновлено: %@</string>
+	<key>Tags: %@</key>
+	<string>Теги: %@</string>
+	<key>%@ views</key>
+	<string>Просмотры: %@</string>
+	<key>%@ favorites</key>
+	<string>В избранном: %@</string>
+	<key>Preview</key>
+	<string>Предпросмотр</string>
+	<key>Preview wallpaper details</key>
+	<string>Посмотреть обои и сведения о них</string>
+	<key>Double-click for a preview</key>
+	<string>Дважды нажмите для предпросмотра</string>
+	<key>Subscribe / Unsubscribe on Steam…</key>
+	<string>Подписка и отписка в Steam…</string>
+	<key>Opens this item in Steam Workshop. Downloads in LiveWall are separate.</key>
+	<string>Открывает страницу обоев в Мастерской Steam. Загрузки в LiveWall не изменяют подписки.</string>
+	<key>Filter by wallpaper type</key>
+	<string>Отбор по типу обоев</string>
+	<key>Filter by Workshop category</key>
+	<string>Отбор по категории Мастерской</string>
+	<key>Sort Workshop results</key>
+	<string>Сортировка результатов в Мастерской</string>
+	<key>Download to</key>
+	<string>Загружать в</string>
+	<key>The folder downloads go to</key>
+	<string>Папка для загруженных обоев</string>
+	<key>Original Colors</key>
+	<string>Исходные цвета</string>
+	<key>macOS Accent</key>
+	<string>Акцент macOS</string>
+	<key>LiveWall Theme</key>
+	<string>Тема LiveWall</string>
+	<key>Live Wallpaper Tint</key>
+	<string>Оттенок живых обоев</string>
+	<key>Applies to the desktop and stage preview only</key>
+	<string>Только для рабочего стола и предпросмотра в режиме сцены</string>
+	<key>Loading preview…</key>
+	<string>Загрузка предпросмотра…</string>
+	<key>Preview unavailable</key>
+	<string>Предпросмотр недоступен</string>
+	<key>Steam couldn't complete this Workshop request. Try again.</key>
+	<string>Steam не удалось выполнить запрос к Мастерской. Попробуйте ещё раз.</string>
+	<key>No wallpapers</key>
+	<string>Нет обоев</string>
+	<key>%@ · as on all desktops</key>
+	<string>%@ · как на всех рабочих столах</string>
+	<key>%@ · frame at %@</key>
+	<string>%@ · кадр в %@</string>
+	<key>As the Others</key>
+	<string>Как на остальных</string>
+	<key>Same as the desktop</key>
+	<string>Как на рабочем столе</string>
+	<key>On Screen Now</key>
+	<string>Сейчас на экране</string>
+	<key>Workshop</key>
+	<string>Мастерская</string>
+	<key>next in %ld min</key>
+	<string>смена через %ld мин</string>
+	<key>The lock screen follows the desktop. Click to keep the picture it has now.</key>
+	<string>Экран блокировки повторяет рабочий стол. Нажмите, чтобы закрепить текущие обои.</string>
+	<key>The lock screen has its own wallpaper. Click to follow the desktop again.</key>
+	<string>На экране блокировки отдельные обои. Нажмите, чтобы он снова повторял рабочий стол.</string>
+	<key>This wallpaper has no sound</key>
+	<string>У этих обоев нет звука</string>
+	<key>Where the wallpapers you choose go</key>
+	<string>Куда применяются выбранные обои</string>
+	<key>Add your first wallpapers</key>
+	<string>Добавьте свои первые обои</string>
+	<key>Drop files anywhere in this window, or choose where to get them.</key>
+	<string>Перетащите файлы в это окно или выберите источник обоев.</string>
+	<key>From the Workshop…</key>
+	<string>Из Мастерской…</string>
+	<key>Live scenes of Wallpaper Engine</key>
+	<string>Живые сцены Wallpaper Engine</string>
+	<key>Videos, pictures and GIFs from this Mac</key>
+	<string>Видео, изображения и GIF-файлы с этого Mac</string>
+	<key>YouTube, Vimeo and other sites</key>
+	<string>YouTube, Vimeo и другие сайты</string>
+	<key>Preview Wallpaper</key>
+	<string>Предпросмотр обоев</string>
+	<key>Desktops: %ld · Lock Screen</key>
+	<string>Рабочие столы: %ld · Экран блокировки</string>
 </dict>
 </plist>

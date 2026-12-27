@@ -564,6 +564,8 @@ pub enum Request {
         text: String,
         #[serde(default)]
         kind: WorkshopKind,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        category: String,
         #[serde(default)]
         sort: WorkshopSort,
         #[serde(default)]
@@ -603,6 +605,7 @@ pub enum WorkshopSort {
     Trending,
     Popular,
     Newest,
+    Updated,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -779,7 +782,8 @@ mod tests {
             Request::WorkshopSearch {
                 text: "lake".into(),
                 kind: WorkshopKind::Scene,
-                sort: WorkshopSort::Popular,
+                category: "Nature".into(),
+                sort: WorkshopSort::Updated,
                 mature: false,
                 page: 2,
             },

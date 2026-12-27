@@ -9,4 +9,6 @@ pub const APP: u32 = 431_960;
 pub enum Error {
     #[error("Steam sent a page LiveWall can’t read")]
     Unreadable,
+    #[error("Steam couldn't complete this Workshop request. Try again.")]
+    Unavailable,
 }

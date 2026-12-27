@@ -1,12 +1,18 @@
 mod actions;
+mod desks;
 mod dialogs;
 mod drop;
 mod inspector;
 mod knobs;
 mod menus;
-mod palette;
+mod navigation;
+mod pages;
+pub(crate) mod palette;
+mod player;
 mod settings;
+mod sidebar;
 mod signin;
+mod stage;
 mod state;
 mod toolbar;
 mod view;
@@ -40,7 +46,7 @@ use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::actions::Actions;
 use crate::ui::inspector::Inspector;
 use crate::ui::palette::Look;
-use crate::ui::state::{Filter, Scope, Sort};
+use crate::ui::state::{Filter, Page, Scope, Sort};
 use crate::ui::toolbar::Toolbar;
 use crate::ui::view::{Library, Thumbs};
 use crate::ui::wall::WallView;
@@ -56,6 +62,9 @@ struct Ui {
     selected: Option<usize>,
     actions: Retained<Actions>,
     wall: Retained<WallView>,
+    pages: pages::Pages,
+    sidebar: sidebar::Sidebar,
+    desk_choices: Option<(view::Target, Vec<ItemId>)>,
     inspector: Inspector,
     inspector_item: Retained<NSSplitViewItem>,
     toolbar: Toolbar,
@@ -91,6 +100,7 @@ impl Ui {
         let selected = self.selected.and_then(|index| self.library.items.get(index)).map(|item| item.id);
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
         let known: HashSet<ItemId> = self.library.items.iter().map(|item| item.id).collect();
+        let locked_now = self.library.unlocked && !library.unlocked;
         self.library = library;
         self.values = values;
         self.hotkeys = hotkeys;
@@ -114,6 +124,8 @@ impl Ui {
             }
             self.filter.query.clear();
             self.toolbar.search.setStringValue(&ns(""));
+            self.filter.kind = None;
+            self.pages.show(Page::Library);
             self.selected = Some(index);
         }
         let look = Look::new(&appearance);
@@ -130,7 +142,7 @@ impl Ui {
         if restyle {
             self.look = look;
             self.restyle(mtm);
-        } else if self.seen || fresh.is_some() {
+        } else if self.seen || fresh.is_some() || locked_now {
             self.refresh(mtm);
         } else {
             self.stale = true;
@@ -156,8 +168,17 @@ impl Ui {
 
     fn sync_steam(&mut self, mtm: MainThreadMarker) {
         let steam = &self.library.steam;
-        if let Some(workshop) = &self.workshop {
+        if let Some(workshop) = &mut self.workshop {
             workshop.sync(steam);
+            workshop.sync_folders(&self.library);
+            for (item, folder) in workshop.arrived(&self.library) {
+                submit(move |app| {
+                    Some(app.dispatch(&Request::LibraryMove {
+                        ids: vec![item.to_string()],
+                        folder: Some(folder.to_string()),
+                    }))
+                });
+            }
         }
         let code = steam.jobs.iter().find_map(|job| job.code.as_ref());
         self.sign_in = self.sign_in.take().filter(signin::SignIn::is_open);
@@ -172,17 +193,12 @@ impl Ui {
     }
 
     fn front(&self) -> Option<Retained<NSWindow>> {
-        let browser = self.workshop.as_ref().map(|workshop| workshop.window.clone());
-        let visible: Vec<Retained<NSWindow>> =
-            browser.into_iter().chain([self.window.clone()]).filter(|window| window.isVisible()).collect();
-        return visible.iter().find(|window| window.isKeyWindow()).or(visible.first()).cloned();
+        self.window.isVisible().then(|| self.window.clone())
     }
 
     fn show_workshop(&mut self, mtm: MainThreadMarker) {
         self.open(mtm);
-        let workshop = self.workshop.get_or_insert_with(|| workshop::Workshop::new(mtm, &self.actions));
-        workshop.sync(&self.library.steam);
-        workshop.open();
+        self.go(mtm, sidebar::Place::Page(Page::Workshop));
     }
 
     fn sync_dock(&self, mtm: MainThreadMarker) {
@@ -217,11 +233,39 @@ impl Ui {
         if self.selected.is_some_and(|index| index >= self.library.items.len()) {
             self.selected = None;
         }
-        let visible = self.filter.visible(&self.library);
+        let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
+            self.filter.visible(&self.library)
+        } else {
+            Vec::new()
+        };
         let theme = &self.look.colors;
-        self.wall.reload(&self.library, &visible, self.selected, self.filter.scope, self.filter.list, theme);
-        self.toolbar.sync(mtm, &self.library, &self.filter, &self.look, &self.actions);
-        self.inspector.refresh(&self.library, &self.filter, theme, self.selected, &self.actions);
+        if self.pages.page == Page::Stage && !self.selected.is_some_and(|index| visible.contains(&index)) {
+            self.pages.show(Page::Library);
+        }
+        let page = self.pages.page;
+        let subtitle = if page == Page::Desks { desks::summary(&self.library) } else { String::new() };
+        self.window.setSubtitle(&widgets::raw(&subtitle));
+        self.toolbar.sync(mtm, &self.filter, &self.look, &self.actions);
+        self.toolbar.enable(page == Page::Library);
+        self.sidebar.sync(&self.library, &self.filter, page);
+        self.pages.tint(&self.library, true);
+        let muted = self.values.get("muted").and_then(Value::as_bool).unwrap_or(true);
+        self.pages.player.sync(&self.library, &self.filter, theme, muted, &self.actions);
+        match page {
+            Page::Library => self.wall.reload(&self.library, &self.filter, &visible, self.selected, theme),
+            Page::Desks => self.pages.desks.sync(&self.library, theme, &self.actions),
+            Page::Stage => {
+                if let Some(index) = self.selected {
+                    self.pages.stage.show(&self.library, &visible, index);
+                    self.pages.stage.set_seen(self.seen);
+                }
+            }
+            Page::Workshop => {}
+        }
+        let inspected = self.selected.filter(|_| page == Page::Library);
+        self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
+        self.inspector.set_seen(self.seen && page == Page::Library);
+        self.fit_inspector();
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -239,7 +283,7 @@ impl Ui {
     }
 
     fn fit_inspector(&self) {
-        let collapsed = self.selected.is_none();
+        let collapsed = self.pages.page != Page::Library || self.selected.is_none();
         if self.inspector_item.isCollapsed() == collapsed {
             return;
         }
@@ -284,9 +328,6 @@ impl Ui {
         if let Some(sheet) = &self.sign_in {
             sheet.close();
         }
-        if let Some(workshop) = &self.workshop {
-            workshop.window.orderOut(None);
-        }
     }
 
     fn end_sheets(&self) {
@@ -312,7 +353,8 @@ impl Ui {
 
     fn restyle(&mut self, mtm: MainThreadMarker) {
         windows::set_appearance(mtm, self.look.mode);
-        self.wall.paint(&self.look.colors);
+        self.pages.paint(&self.look.colors);
+        self.sidebar.paint(&self.look.colors);
         self.inspector.restyle(&self.look.colors);
         self.refresh(mtm);
     }
@@ -324,10 +366,11 @@ impl Ui {
 
     fn set_seen(&mut self, mtm: MainThreadMarker, seen: bool) {
         self.seen = seen;
-        self.inspector.set_seen(seen);
         if seen && self.stale {
             self.refresh(mtm);
         }
+        self.inspector.set_seen(seen && self.pages.page == Page::Library);
+        self.pages.stage.set_seen(seen && self.pages.page == Page::Stage);
         sync_inspector(self);
     }
 
@@ -339,7 +382,7 @@ impl Ui {
             self.window.deminiaturize(None);
         }
         self.window.makeKeyAndOrderFront(None);
-        self.window.makeFirstResponder(Some(&self.wall));
+        self.focus_page();
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 }
@@ -508,6 +551,10 @@ pub fn reveal(index: usize) {
         ui.select(Some(index));
         ui.wall.reveal(index);
     });
+}
+
+pub fn find_in_library(index: usize) {
+    update(|ui, mtm| ui.find_item(mtm, index));
 }
 
 pub fn pick_theme(index: usize) {
@@ -696,16 +743,19 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let actions = Actions::new(mtm);
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&menus::main_menu(mtm, &actions)));
 
-    let wall = WallView::new(mtm, &look.colors);
+    let pages = pages::Pages::new(mtm, &look.colors, &actions);
+    let sidebar = sidebar::Sidebar::new(mtm, &look.colors, &actions);
+    let wall = pages.wall.clone();
     let inspector = Inspector::new(mtm, &look.colors);
-    let windows::Panes { split, inspector: inspector_item } = windows::panes(mtm, &wall, &inspector);
+    let windows::Panes { split, inspector: inspector_item } =
+        windows::panes(mtm, &sidebar.view, &pages.view, &inspector);
 
     let window = windows::main_window(mtm, &split);
     window.setDelegate(Some(ProtocolObject::from_ref(&*actions)));
     let toolbar = Toolbar::new(mtm, &actions);
     toolbar.search.setStringValue(&widgets::raw(&filter.query));
     window.setToolbar(Some(&toolbar.bar));
-    toolbar.keep_toggle_visible();
+    toolbar.keep_toggles_visible();
     window.center();
 
     let selected = env("LW_UI_SELECT").and_then(|title| library.items.iter().position(|item| item.title == title));
@@ -719,6 +769,9 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         selected,
         actions,
         wall,
+        pages,
+        sidebar,
+        desk_choices: None,
         inspector,
         inspector_item,
         toolbar,
@@ -777,7 +830,7 @@ pub fn relocalize() {
         let folder = old.filter.folder.and_then(|index| old.library.folder_ids.get(index)).copied();
         let (scope, sort, kind, query) = (old.filter.scope, old.filter.sort, old.filter.kind, old.filter.query.clone());
         old.end_sheets();
-        let browsing = old.workshop.as_ref().is_some_and(|workshop| workshop.window.isVisible());
+        let page = old.pages.page;
         old.close_workshop();
         if let Some(settings) = &old.settings {
             settings.window.orderOut(None);
@@ -803,8 +856,12 @@ pub fn relocalize() {
             if visible {
                 ui.open(mtm);
             }
-            if browsing {
-                ui.show_workshop(mtm);
+            if page == Page::Stage {
+                if let Some(index) = ui.selected {
+                    ui.stage(mtm, index);
+                }
+            } else if page != Page::Library {
+                ui.go(mtm, sidebar::Place::Page(page));
             }
             if let Some(tab) = tab {
                 ui.show_settings(mtm, Some(tab));

@@ -459,9 +459,10 @@ async fn follow(stream: impl AsyncRead + Unpin, events: mpsc::UnboundedSender<de
 
 pub async fn find(query: &Query) -> Result<Page, String> {
     if let Some(id) = link::identifier(&query.text) {
-        let entries = details(&[id]).await?;
+        let mut entries = details(&[id]).await?;
+        entries.retain(|entry| entry.id == id && query.accepts(entry));
         let total = entries.len() as u64;
-        return Ok(Page { entries, page: 1, pages: 1, total });
+        return Ok(Page { entries, page: 1, pages: u32::from(total > 0), total });
     }
     let html = http::get(&query.url()).await?;
     return search::parse(&String::from_utf8_lossy(&html), query.page).map_err(|error| error.to_string());

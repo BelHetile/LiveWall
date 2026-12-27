@@ -164,6 +164,8 @@ enum WorkshopCommand {
         text: Vec<String>,
         #[arg(long, value_enum, default_value_t = WorkshopKind::Any)]
         kind: WorkshopKind,
+        #[arg(long, default_value = "", help = "Required Workshop tag, e.g. Nature or Pixel art")]
+        category: String,
         #[arg(long, value_enum, default_value_t = WorkshopSort::Relevance)]
         sort: WorkshopSort,
         #[arg(long, help = "Include questionable and mature wallpapers")]
@@ -490,8 +492,8 @@ fn build_request(command: Command) -> Result<Request, String> {
             Request::SetProperty { item, name, value }
         }
         Command::Workshop(command) => match command {
-            WorkshopCommand::Search { text, kind, sort, mature, page } => {
-                Request::WorkshopSearch { text: text.join(" "), kind, sort, mature, page }
+            WorkshopCommand::Search { text, kind, category, sort, mature, page } => {
+                Request::WorkshopSearch { text: text.join(" "), kind, category, sort, mature, page }
             }
             WorkshopCommand::Download { item, consent, .. } => Request::WorkshopDownload { item, consent },
             WorkshopCommand::Files { folder, consent, .. } => {
@@ -668,11 +670,16 @@ mod tests {
         let expected = Request::WorkshopSearch {
             text: "night lake".into(),
             kind: WorkshopKind::Scene,
+            category: String::new(),
             sort: WorkshopSort::Relevance,
             mature: false,
             page: 2,
         };
         assert_eq!(search, expected);
+        let tagged = request(&["workshop", "search", "--category", "Pixel art", "--sort", "updated"]);
+        assert!(
+            matches!(tagged, Request::WorkshopSearch { category, sort: WorkshopSort::Updated, .. } if category == "Pixel art")
+        );
         let download = Request::WorkshopDownload { item: "3263183365".into(), consent: true };
         assert_eq!(request(&["workshop", "download", "3263183365", "--consent"]), download);
         assert_eq!(request(&["workshop", "sign-out"]), Request::WorkshopSignOut);

@@ -1,6 +1,6 @@
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::ItemKind;
-use crate::ui::view::{Library, Target};
+use crate::ui::view::{Item, Library, Target};
 use crate::ui::wall::duration;
 
 pub const TAG_ALL: isize = -1;
@@ -52,6 +52,15 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Library,
+    Desks,
+    Workshop,
+    Stage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
     NameAscending,
@@ -88,22 +97,34 @@ pub struct Filter {
 }
 
 impl Filter {
+    fn admits(&self, item: &Item, query: &str) -> bool {
+        return self.folder.is_none_or(|folder| item.folder == Some(folder))
+            && (query.is_empty() || item.title.to_lowercase().contains(query));
+    }
+
+    // How many wallpapers of every kind the folder and the search leave, whatever kind is chosen now.
+    pub fn counts(&self, library: &Library) -> Vec<(Option<ItemKind>, usize)> {
+        let query = self.query.trim().to_lowercase();
+        let kinds: Vec<ItemKind> =
+            library.items.iter().filter(|item| self.admits(item, &query)).map(|item| item.kind).collect();
+        return tally(&kinds, self.kind);
+    }
+
     pub fn visible(&self, library: &Library) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
         let mut indices: Vec<usize> = library
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.folder.is_none_or(|folder| item.folder == Some(folder)))
+            .filter(|(_, item)| self.admits(item, &query))
             .filter(|(_, item)| self.kind.is_none_or(|kind| item.kind == kind))
-            .filter(|(_, item)| query.is_empty() || item.title.to_lowercase().contains(&query))
             .map(|(index, _)| index)
             .collect();
         let items = &library.items;
         match self.sort {
-            Sort::NameAscending => indices.sort_by_key(|index| items[*index].title.to_lowercase()),
+            Sort::NameAscending => indices.sort_by_cached_key(|index| items[*index].title.to_lowercase()),
             Sort::NameDescending => {
-                indices.sort_by_key(|index| std::cmp::Reverse(items[*index].title.to_lowercase()));
+                indices.sort_by_cached_key(|index| std::cmp::Reverse(items[*index].title.to_lowercase()));
             }
             Sort::Newest => indices.sort_by_key(|index| std::cmp::Reverse(items[*index].added)),
             Sort::Oldest => indices.sort_by_key(|index| items[*index].added),
@@ -112,26 +133,25 @@ impl Filter {
     }
 }
 
-pub struct Showing {
-    pub main: Option<usize>,
-    pub others: usize,
-    pub desktops: Vec<(usize, Option<usize>)>,
+// Kinds nobody has are left out, except the chosen one: it must stay in sight to be switched off.
+fn tally(kinds: &[ItemKind], chosen: Option<ItemKind>) -> Vec<(Option<ItemKind>, usize)> {
+    return KINDS
+        .iter()
+        .map(|(kind, _)| (*kind, kinds.iter().filter(|other| kind.is_none_or(|kind| **other == kind)).count()))
+        .filter(|(kind, count)| kind.is_none() || *count > 0 || *kind == chosen)
+        .collect();
 }
 
-pub fn showing(library: &Library, scope: Scope) -> Showing {
-    let desktops = library.desktops(scope);
-    let mut counts: Vec<(usize, usize)> = Vec::new();
-    for item in desktops.iter().filter_map(|(_, item)| *item) {
-        match counts.iter_mut().find(|(candidate, _)| *candidate == item) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((item, 1)),
-        }
-    }
-    let main = counts.iter().fold(None::<(usize, usize)>, |best, &(item, count)| match best {
-        Some((_, top)) if top >= count => best,
-        _ => Some((item, count)),
-    });
-    return Showing { main: main.map(|(item, _)| item), others: counts.len().saturating_sub(1), desktops };
+pub fn size_text(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let megabytes = bytes as f64 / 1_048_576.0;
+    return if megabytes >= 1000.0 {
+        format!("{:.1} GB", megabytes / 1024.0)
+    } else if megabytes >= 10.0 {
+        format!("{megabytes:.0} MB")
+    } else {
+        format!("{megabytes:.1} MB")
+    };
 }
 
 pub struct Marker {
@@ -176,4 +196,26 @@ pub fn lock_tip(library: &Library) -> String {
         .as_ref()
         .filter(|lock| lock.time > 0.0)
         .map_or_else(|| tr("Lock Screen"), |lock| trf("Lock Screen · Frame at %@", &[text(duration(lock.time))]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_nobody_has_are_left_out() {
+        let kinds = [ItemKind::Video, ItemKind::Scene, ItemKind::Video];
+        let counted = tally(&kinds, None);
+        assert_eq!(counted, [(None, 3), (Some(ItemKind::Video), 2), (Some(ItemKind::Scene), 1)]);
+        let counted = tally(&kinds, Some(ItemKind::Gif));
+        assert!(counted.contains(&(Some(ItemKind::Gif), 0)), "the chosen kind stays in sight");
+        assert_eq!(tally(&[], None), [(None, 0)]);
+    }
+
+    #[test]
+    fn sizes_are_short() {
+        assert_eq!(size_text(14_892_923), "14 MB");
+        assert_eq!(size_text(1_600_000), "1.5 MB");
+        assert_eq!(size_text(15_246_000_000), "14.2 GB");
+    }
 }

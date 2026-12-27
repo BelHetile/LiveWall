@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
     NSTintProminence, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView,
 };
-use objc2_core_foundation::CGFloat;
+use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSObjectProtocol, NSSize, NSString,
@@ -41,6 +41,27 @@ define_class!(
 );
 
 impl Flipped {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        return unsafe { msg_send![super(this), init] };
+    }
+}
+
+define_class!(
+    // Lies above or below other views without catching a click.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    pub struct Passive;
+
+    impl Passive {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: CGPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+);
+
+impl Passive {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
         return unsafe { msg_send![super(this), init] };

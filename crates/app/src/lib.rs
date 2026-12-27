@@ -19,6 +19,7 @@ mod random;
 mod rules;
 mod steam;
 mod store;
+mod tint;
 mod tools;
 pub mod ui;
 

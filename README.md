@@ -94,11 +94,21 @@ cd LiveWall
 - **Menu bar and Dock:** a menu bar item and launch at login. The Dock icon shows only while the library window is
   open; turn off **Settings → General → Show in Dock** to keep LiveWall in the menu bar only.
 - **Appearance:** light, dark or system; six color themes plus a custom accent. Save your own styles, and import
-  or export them as `.livewall-style` files.
+  or export them as `.livewall-style` files. In **Settings → Appearance → Live Wallpaper Tint**, choose **macOS Accent**
+  to follow the system accent or **LiveWall Theme** to follow your palette. **Original Colors** (the default) turns
+  the tint off. Only the live desktop and stage preview are tinted; files and lock-screen stills keep their colors.
 - **Languages:** English and Russian everywhere; a new language in Settings applies at once.
 - **Command line:** `lwctl` controls the running app (see below).
 
 ## Wallpaper Engine
+
+Search by words or item link, then narrow the results by wallpaper type, category and age rating. Sort by best
+match, weekly trend, total subscribers, newest publication or last update. A preview shows the metadata Steam
+provides, including author, dates, tags and description. Type, category and age filters also apply to pasted links.
+
+**Download** imports a copy into the LiveWall library; it does not subscribe your Steam account.
+To subscribe or unsubscribe, open the item's subscription controls on Steam and confirm the change there.
+Unsubscribing on Steam does not delete your LiveWall copy.
 
 Open **File → Browse Wallpaper Engine Workshop…** (⌘B), type a few words or paste a Workshop link, and press
 **Download**. The first time LiveWall
@@ -176,7 +186,8 @@ apply [--item ID] [--target default|space] [--target-id ID]
 set-geometry ID --mode fill|fit|stretch|center|custom [--x N --y N --zoom N]
 set-item ID [--volume N --speed N --muted BOOL --still-time N]
 properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)
-workshop search [TEXT] [--kind any|scene|video|web] [--sort relevance|trending|popular|newest] [--mature] [--page N]
+workshop search [TEXT] [--kind any|scene|video|web] [--category "Pixel art"]
+               [--sort relevance|trending|popular|newest|updated] [--mature] [--page N]
 workshop download ID|LINK [--consent] [--no-wait]
 workshop files [--folder DIR] [--consent] [--no-wait]  workshop sign-out
 settings {get,set JSON}

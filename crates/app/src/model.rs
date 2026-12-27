@@ -373,10 +373,21 @@ pub struct Style {
 
 pub const STYLE_FORMAT: u32 = 1;
 
+// This controls the *rendered* live wallpaper, never the source or lock-screen still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperTint {
+    #[default]
+    Original,
+    MacosAccent,
+    Theme,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     pub mode: AppearanceMode,
+    pub wallpaper_tint: WallpaperTint,
     pub theme: String,
     pub accent: String,
     pub canvas: String,
@@ -463,6 +474,7 @@ impl Default for Appearance {
     fn default() -> Self {
         return Self {
             mode: AppearanceMode::System,
+            wallpaper_tint: WallpaperTint::Original,
             theme: "Violet".to_string(),
             accent: "#866A8C".to_string(),
             canvas: "#947C8E".to_string(),
@@ -886,6 +898,28 @@ mod tests {
         assert!(!appearance.remove_style("Mine", "Violet"));
         let settings: Settings = serde_json::from_str(r#"{"appearance":{"theme":"Ocean"}}"#).expect("older settings");
         assert!(settings.appearance.styles.is_empty());
+    }
+
+    #[test]
+    fn wallpaper_tint_migrates_and_round_trips_without_changing_the_palette() {
+        let mut settings: Settings = serde_json::from_str(r#"{"appearance":{"theme":"Ocean"}}"#).expect("old file");
+        assert_eq!(settings.appearance.wallpaper_tint, WallpaperTint::Original);
+        for (wire, expected) in [
+            ("macos-accent", WallpaperTint::MacosAccent),
+            ("theme", WallpaperTint::Theme),
+            ("original", WallpaperTint::Original),
+        ] {
+            apply_patch(&mut settings, &serde_json::json!({ "appearance": { "wallpaper_tint": wire } }))
+                .expect("patch");
+            let saved = serde_json::to_value(&settings).expect("save");
+            assert_eq!(saved["appearance"]["wallpaper_tint"], wire);
+            settings = serde_json::from_value(saved).expect("restart");
+            assert_eq!(settings.appearance.wallpaper_tint, expected);
+            assert_eq!(settings.appearance.theme, "Ocean");
+        }
+        let before = settings.clone();
+        assert!(apply_patch(&mut settings, &serde_json::json!({ "appearance": { "wallpaper_tint": "bad" } })).is_err());
+        assert_eq!(settings, before);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSColorSpace};
 use objc2_foundation::NSArray;
 
-use crate::model::{Appearance, AppearanceMode};
+use crate::model::{Appearance, AppearanceMode, WallpaperTint};
+use crate::tint::Tint;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgb {
@@ -105,6 +106,7 @@ impl Palette {
 }
 
 pub struct Theme {
+    pub(crate) wallpaper_tint: Tint,
     pub accent: Retained<NSColor>,
     pub accent_text: Retained<NSColor>,
     pub accent_fill: Retained<NSColor>,
@@ -119,6 +121,7 @@ impl Theme {
         let Palette { accent, canvas, accent_dark } = palette;
         let dark = accent_dark.unwrap_or_else(|| accent.mix(Rgb::WHITE, 0.35));
         return Self {
+            wallpaper_tint: Tint::Original,
             accent: dynamic(accent.color(1.0), dark.color(1.0)),
             accent_text: dynamic(accent.legible().color(1.0), dark.legible().color(1.0)),
             accent_fill: dynamic(accent.mix(Rgb::WHITE, 0.2).color(1.0), dark.color(1.0)),
@@ -151,7 +154,7 @@ pub struct Look {
 impl Look {
     pub const MODES: [&str; 3] = ["System", "Light", "Dark"];
 
-    pub fn new(appearance: &Appearance) -> Self {
+    fn catalog(appearance: &Appearance) -> (Vec<(String, Palette)>, usize) {
         let mut themes: Vec<(String, Palette)> =
             Palette::BUILT_IN.iter().map(|(name, palette)| ((*name).to_string(), *palette)).collect();
         for style in &appearance.styles {
@@ -163,17 +166,46 @@ impl Look {
         let canvas = Rgb::parse(&appearance.canvas).unwrap_or(Rgb::hex(0x0094_7C8E));
         themes.push((CUSTOM.to_string(), Palette::custom(accent, canvas)));
         let selected = themes.iter().position(|(name, _)| name.eq_ignore_ascii_case(&appearance.theme)).unwrap_or(0);
+        return (themes, selected);
+    }
+
+    pub(crate) fn wallpaper_tint(appearance: &Appearance) -> Tint {
+        Self::resolve_tint(appearance.wallpaper_tint, || {
+            let (themes, selected) = Self::catalog(appearance);
+            themes[selected].1
+        })
+    }
+
+    fn resolve_tint(mode: WallpaperTint, palette: impl FnOnce() -> Palette) -> Tint {
+        match mode {
+            WallpaperTint::Original => Tint::Original,
+            WallpaperTint::MacosAccent => Tint::MacosAccent,
+            WallpaperTint::Theme => Self::theme_tint(palette()),
+        }
+    }
+
+    fn theme_tint(palette: Palette) -> Tint {
+        Tint::Theme {
+            light: palette.accent.channels(),
+            dark: palette.accent_dark.unwrap_or_else(|| palette.accent.mix(Rgb::WHITE, 0.35)).channels(),
+        }
+    }
+
+    pub fn new(appearance: &Appearance) -> Self {
+        let (themes, selected) = Self::catalog(appearance);
         let mode = match appearance.mode {
             AppearanceMode::System => 0,
             AppearanceMode::Light => 1,
             AppearanceMode::Dark => 2,
         };
-        let colors = Theme::new(themes[selected].1);
+        let mut colors = Theme::new(themes[selected].1);
+        colors.wallpaper_tint = Self::resolve_tint(appearance.wallpaper_tint, || themes[selected].1);
         return Self { mode, theme: selected, themes, colors };
     }
 
     pub fn differs(&self, other: &Self) -> bool {
         return self.mode != other.mode
+            || self.colors.wallpaper_tint != other.colors.wallpaper_tint
             || self.theme != other.theme
             || self.names() != other.names()
             || self.themes.iter().map(|(_, palette)| palette).ne(other.themes.iter().map(|(_, palette)| palette));
@@ -214,6 +246,26 @@ fn dynamic(light: Retained<NSColor>, dark: Retained<NSColor>) -> Retained<NSColo
 mod tests {
     use super::*;
     use crate::model::Style;
+
+    #[test]
+    fn desktop_and_stage_share_the_selected_tint_including_named_styles() {
+        let mut appearance = Appearance::default();
+        assert_eq!(Look::wallpaper_tint(&appearance), Tint::Original);
+        appearance.wallpaper_tint = WallpaperTint::MacosAccent;
+        assert_eq!(Look::wallpaper_tint(&appearance), Tint::MacosAccent);
+        appearance.wallpaper_tint = WallpaperTint::Theme;
+        appearance.theme = "Ocean".into();
+        let ocean = Look::wallpaper_tint(&appearance);
+        assert_eq!(ocean, Look::theme_tint(Palette::BUILT_IN[2].1));
+        assert_eq!(Look::new(&appearance).colors.wallpaper_tint, ocean);
+        appearance.styles.push(Style::new("My Glass", "#102030", "#203040").expect("style"));
+        appearance.theme = "my glass".into();
+        let saved = Look::wallpaper_tint(&appearance);
+        assert_ne!(saved, ocean);
+        assert_eq!(Look::new(&appearance).colors.wallpaper_tint, saved);
+        appearance.theme = "missing style".into();
+        assert_eq!(Look::wallpaper_tint(&appearance), Look::theme_tint(Palette::BUILT_IN[0].1));
+    }
 
     #[test]
     fn saved_styles_sit_between_the_built_ins_and_custom() {

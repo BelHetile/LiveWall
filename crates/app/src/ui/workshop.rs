@@ -1,14 +1,15 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSEvent, NSImage, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask, NSWorkspace,
+    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSColor, NSControlSize, NSControlStateValueOn, NSEvent,
+    NSImage, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution,
+    NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
@@ -17,37 +18,66 @@ use proto::{Request, Response, ResponseBody};
 use workshop::link;
 use workshop::search::{Entry, Kind, Page, Query, Sort, small_preview};
 
+use uuid::Uuid;
+
 use crate::app;
 use crate::i18n::{Arg, text, tr, trf};
+use crate::model::ItemId;
 use crate::steam::{JobReport, Phase};
 use crate::ui::palette::Theme;
-use crate::ui::view::Steam;
+use crate::ui::player;
+use crate::ui::view::{Library, Steam};
 use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{later, submit};
 
-const SIZE: CGSize = CGSize::new(1040.0, 760.0);
-const MIN_SIZE: CGSize = CGSize::new(720.0, 480.0);
 const PADDING: CGFloat = 18.0;
 const GAP: CGFloat = 16.0;
 const MIN_CARD: CGFloat = 220.0;
-const CAPTION: CGFloat = 54.0;
+const CAPTION: CGFloat = 84.0;
 const BUTTON: CGFloat = 104.0;
 const RADIUS: CGFloat = 12.0;
-const SEARCH_WIDTH: CGFloat = 300.0;
-const MIN_BROWSER: CGFloat = 240.0;
+const SEARCH_WIDTH: CGFloat = 180.0;
+const MIN_BROWSER: CGFloat = 200.0;
+const PREVIEW_REQUESTS: usize = 6;
 const HUG: f32 = 999.0;
 const KINDS: [(Kind, &str); 4] =
     [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos"), (Kind::Web, "Web Pages")];
-const SORTS: [(Sort, &str); 4] = [
+// Steam uses the English tag verbatim; labels are translated only for display.
+const CATEGORIES: [&str; 18] = [
+    "All Categories",
+    "Abstract",
+    "Animal",
+    "Anime",
+    "Cartoon",
+    "CGI",
+    "Cyberpunk",
+    "Fantasy",
+    "Game",
+    "Landscape",
+    "Medieval",
+    "Nature",
+    "Pixel art",
+    "Relaxing",
+    "Retro",
+    "Sci-Fi",
+    "Technology",
+    "Vehicle",
+];
+const SORTS: [(Sort, &str); 5] = [
     (Sort::Relevance, "Best Match"),
     (Sort::Trending, "Trending This Week"),
     (Sort::Popular, "Most Popular"),
     (Sort::Newest, "Newest"),
+    (Sort::Updated, "Recently Updated"),
 ];
 
 pub struct CardIvars {
-    id: u64,
+    entry: Entry,
+    details: Retained<NSButton>,
+    enlarged: Retained<NSImageView>,
+    image_note: Retained<NSTextField>,
+    enlarged_note: RefCell<Option<Retained<NSTextField>>>,
     clip: Retained<CALayer>,
     image: Retained<CALayer>,
     bar: Retained<CALayer>,
@@ -72,8 +102,13 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if event.clickCount() == 2 {
-                open_page(self.ivars().id);
+                self.preview();
             }
+        }
+
+        #[unsafe(method(previewWallpaper:))]
+        fn preview_wallpaper(&self, _sender: Option<&AnyObject>) {
+            self.preview();
         }
     }
 );
@@ -107,9 +142,16 @@ define_class!(
 );
 
 pub struct Workshop {
-    pub window: Retained<NSWindow>,
-    search: Retained<NSSearchField>,
+    pub view: Retained<NSView>,
+    pub search: Retained<NSSearchField>,
+    folder: Retained<NSPopUpButton>,
+    // Stable destination IDs plus the visible menu contents; rebuild only when they change.
+    folders: Vec<(Uuid, String, Option<String>)>,
+    // Where each download goes once it is in the library.
+    wanted: HashMap<u64, Uuid>,
+    opened: bool,
     kind: Retained<NSPopUpButton>,
+    category: Retained<NSPopUpButton>,
     sort: Retained<NSPopUpButton>,
     mature: Retained<NSButton>,
     spinner: Retained<NSProgressIndicator>,
@@ -122,7 +164,9 @@ pub struct Workshop {
     browser: Retained<BrowserView>,
     query: Query,
     page: Page,
-    images: HashMap<u64, Retained<NSImage>>,
+    images: HashMap<u64, (String, Retained<NSImage>)>,
+    pending_images: HashSet<(u64, String)>,
+    image_queue: VecDeque<(u64, String)>,
     asked: HashSet<u64>,
 }
 
@@ -140,18 +184,76 @@ fn count_text(count: u64) -> String {
     };
 }
 
-fn about(entry: &Entry) -> String {
-    let kind = match entry.kind {
+fn kind_label(kind: Kind) -> String {
+    let key = match kind {
         Kind::Scene => "Scene",
         Kind::Video => "Video",
         Kind::Web => "Web Page",
         Kind::Any => "Wallpaper",
     };
-    let mut parts = vec![tr(kind), size_text(entry.bytes)];
+    return tr(key);
+}
+
+fn about(entry: &Entry) -> String {
+    let mut parts = vec![kind_label(entry.kind)];
+    if entry.bytes > 0 {
+        parts.push(size_text(entry.bytes));
+    }
     if entry.subscriptions > 0 {
         parts.push(trf("%@ subscribers", &[text(count_text(entry.subscriptions))]));
     }
     return parts.join(" · ");
+}
+
+fn clipped(value: &str, max: usize) -> String {
+    // A description can be long. Stop at a character boundary without allocating the whole body.
+    let mut visible = value
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()));
+    let mut result: String = visible.by_ref().take(max).collect();
+    if visible.next().is_some() {
+        result.push('…');
+    }
+    return result;
+}
+
+fn date(seconds: Option<u64>) -> Option<String> {
+    let stamp = jiff::Timestamp::from_second(i64::try_from(seconds?).ok()?).ok()?;
+    return Some(stamp.to_zoned(jiff::tz::TimeZone::system()).strftime("%-d.%m.%Y").to_string());
+}
+
+fn detail_text(entry: &Entry) -> String {
+    let author = entry
+        .author
+        .as_deref()
+        .map(|name| clipped(name, 70))
+        .filter(|name| !name.is_empty())
+        .or_else(|| entry.author_id.map(|id| id.to_string()))
+        .unwrap_or_else(|| tr("Not provided"));
+    let mut lines = vec![trf("Author: %@", &[text(author)]), about(entry)];
+    if let Some(date) = date(entry.created_at) {
+        lines.push(trf("Published: %@", &[text(date)]));
+    }
+    if let Some(date) = date(entry.updated_at) {
+        lines.push(trf("Updated: %@", &[text(date)]));
+    }
+    if !entry.tags.is_empty() {
+        let tags: Vec<_> = entry.tags.iter().take(12).map(|tag| tr(tag)).collect();
+        lines.push(trf("Tags: %@", &[text(clipped(&tags.join(", "), 140))]));
+    }
+    let stats = [(entry.views, "%@ views"), (entry.favorites, "%@ favorites")]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, key)| trf(key, &[text(count_text(count))]))
+        .collect::<Vec<_>>();
+    if !stats.is_empty() {
+        lines.push(stats.join(" · "));
+    }
+    if let Some(info) = entry.description.as_deref().map(|text| clipped(text, 220)).filter(|s| !s.is_empty()) {
+        lines.push(info);
+    }
+    return lines.join("\n");
 }
 
 fn stage(job: &JobReport) -> String {
@@ -179,12 +281,23 @@ fn layers(card: &CardIvars, theme: &Theme, mtm: MainThreadMarker) {
 }
 
 impl CardView {
-    fn new(mtm: MainThreadMarker, index: usize, entry: &Entry, theme: &Theme, target: &AnyObject) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, entry: &Entry, theme: &Theme, target: &AnyObject) -> Retained<Self> {
         let button = widgets::compact(mtm, "Download", Some(sel!(workshopGet:)), Some(target));
-        button.setTag(isize::try_from(index).unwrap_or(-1));
+        button.setTag(isize::try_from(entry.id).unwrap_or(-1));
+        let details = widgets::compact(mtm, "Preview", Some(sel!(previewWallpaper:)), None);
+        details.setToolTip(Some(&widgets::ns("Preview wallpaper details")));
+        let enlarged = NSImageView::new(mtm);
+        enlarged.setFrameSize(CGSize::new(380.0, 164.0));
+        let message = if entry.preview.is_some() { "Loading preview…" } else { "Preview unavailable" };
+        let image_note = widgets::label(mtm, message, 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        image_note.setAlignment(NSTextAlignment::Center);
         let name = widgets::raw_label(mtm, &entry.title, 13.0, &Weight::Medium, &NSColor::labelColor());
         let ivars = CardIvars {
-            id: entry.id,
+            entry: entry.clone(),
+            details,
+            enlarged,
+            image_note,
+            enlarged_note: RefCell::new(None),
             clip: CALayer::new(),
             image: CALayer::new(),
             bar: CALayer::new(),
@@ -196,15 +309,18 @@ impl CardView {
         let this = Self::alloc(mtm).set_ivars(ivars);
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
-        let tip = format!("{}\n{}", entry.title, tr("Double-click to open its page in Steam"));
+        let tip = format!("{}\n{}", entry.title, tr("Double-click for a preview"));
         this.setToolTip(Some(&widgets::raw(&tip)));
         let ivars = this.ivars();
+        unsafe { ivars.details.setTarget(Some(&this)) };
         layers(ivars, theme, mtm);
         if let Some(layer) = this.layer() {
             layer.addSublayer(&ivars.clip);
         }
+        this.addSubview(&ivars.image_note);
         this.addSubview(&ivars.name);
         this.addSubview(&ivars.meta);
+        this.addSubview(&ivars.details);
         this.addSubview(&ivars.button);
         return this;
     }
@@ -219,10 +335,15 @@ impl CardView {
         ivars.clip.setFrame(art);
         ivars.image.setFrame(art);
         CATransaction::commit();
-        let (top, room) = (art.size.height + 8.0, width - BUTTON - 8.0);
+        ivars
+            .image_note
+            .setFrame(CGRect::new(CGPoint::new(0.0, (art.size.height - 18.0) / 2.0), CGSize::new(width, 18.0)));
+        let top = art.size.height + 6.0;
         ivars.name.setFrame(CGRect::new(CGPoint::new(2.0, top), CGSize::new(width - 4.0, 18.0)));
-        ivars.meta.setFrame(CGRect::new(CGPoint::new(2.0, top + 22.0), CGSize::new(room, 15.0)));
-        ivars.button.setFrame(CGRect::new(CGPoint::new(width - BUTTON, top + 18.0), CGSize::new(BUTTON, 24.0)));
+        ivars.meta.setFrame(CGRect::new(CGPoint::new(2.0, top + 20.0), CGSize::new(width - 4.0, 16.0)));
+        let actions = top + 43.0;
+        ivars.details.setFrame(CGRect::new(CGPoint::new(0.0, actions), CGSize::new(BUTTON, 24.0)));
+        ivars.button.setFrame(CGRect::new(CGPoint::new(width - BUTTON, actions), CGSize::new(BUTTON, 24.0)));
         self.paint();
     }
 
@@ -236,8 +357,61 @@ impl CardView {
         CATransaction::commit();
     }
 
-    fn show_image(&self, image: &NSImage) {
-        unsafe { self.ivars().image.setContents(Some(image)) };
+    fn show_image(&self, image: Option<&NSImage>) {
+        let ivars = self.ivars();
+        if let Some(image) = image {
+            unsafe { ivars.image.setContents(Some(image)) };
+        }
+        ivars.enlarged.setImage(image);
+        let patch_note = |label: &NSTextField| {
+            if image.is_none() {
+                label.setStringValue(&widgets::ns("Preview unavailable"));
+            }
+            label.setHidden(image.is_some());
+        };
+        patch_note(&ivars.image_note);
+        if let Some(label) = ivars.enlarged_note.borrow().as_ref() {
+            patch_note(label);
+        }
+    }
+
+    fn preview(&self) {
+        let Some(window) = self.window() else { return };
+        if window.attachedSheet().is_some() {
+            return;
+        }
+        let ivars = self.ivars();
+        let entry = &ivars.entry;
+        let alert = NSAlert::new(self.mtm());
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&widgets::raw(&clipped(&entry.title, 100)));
+        alert.setInformativeText(&widgets::raw(&detail_text(entry)));
+        // A sheet opened before the thumbnail arrives must update too, including on failure.
+        if ivars.enlarged_note.borrow().is_none() {
+            let note = widgets::raw_label(
+                self.mtm(),
+                &ivars.image_note.stringValue().to_string(),
+                12.0,
+                &Weight::Regular,
+                &NSColor::secondaryLabelColor(),
+            );
+            note.setAlignment(NSTextAlignment::Center);
+            note.setFrame(CGRect::new(CGPoint::new(0.0, 73.0), CGSize::new(380.0, 18.0)));
+            note.setHidden(ivars.image_note.isHidden());
+            ivars.enlarged.addSubview(&note);
+            *ivars.enlarged_note.borrow_mut() = Some(note);
+        }
+        alert.setAccessoryView(Some(&ivars.enlarged));
+        alert.addButtonWithTitle(&widgets::ns("Close"));
+        let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
+        manage.setToolTip(Some(&widgets::ns("Opens this item in Steam Workshop. Downloads in LiveWall are separate.")));
+        let id = entry.id;
+        let done = RcBlock::new(move |response| {
+            if response == NSAlertSecondButtonReturn {
+                open_page(id);
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&done));
     }
 
     fn sync(&self, entry: &Entry, steam: &Steam, asked: bool) {
@@ -326,32 +500,25 @@ fn popup(mtm: MainThreadMarker, titles: &[&str], target: &AnyObject) -> Retained
     return popup;
 }
 
-fn window(mtm: MainThreadMarker, content: &NSView) -> Retained<NSWindow> {
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            CGRect::new(CGPoint::ZERO, SIZE),
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&widgets::ns("Wallpaper Engine Workshop"));
-    window.setContentMinSize(MIN_SIZE);
-    window.setContentView(Some(content));
-    window.setContentSize(SIZE);
-    window.center();
-    return window;
-}
-
 fn choice<T: Copy>(list: &[(T, &str)], popup: &NSPopUpButton) -> Option<T> {
     let index = usize::try_from(popup.indexOfSelectedItem()).ok()?;
     return list.get(index).map(|(value, _)| *value);
+}
+
+fn category_at(index: isize) -> &'static str {
+    let Some(index) = usize::try_from(index).ok().filter(|&value| value != 0) else { return "" };
+    return CATEGORIES.get(index).copied().unwrap_or("");
+}
+
+// Ignore results that return after the user changes a search, filter, sort or page.
+fn requested(query: &Query, request: &Request) -> bool {
+    let Request::WorkshopSearch { text, kind, category, sort, mature, page } = request else { return false };
+    return &query.text == text
+        && query.kind == *kind
+        && &query.category == category
+        && query.sort == *sort
+        && query.mature == *mature
+        && query.page == *page;
 }
 
 fn banner(
@@ -386,13 +553,18 @@ impl Workshop {
         let search = NSSearchField::new(mtm);
         search.setPlaceholderString(Some(&widgets::ns("Search or paste a Workshop link")));
         search.setSendsWholeSearchString(true);
-        search.widthAnchor().constraintEqualToConstant(SEARCH_WIDTH).setActive(true);
+        search.widthAnchor().constraintGreaterThanOrEqualToConstant(SEARCH_WIDTH).setActive(true);
+        search.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
         unsafe {
             search.setTarget(Some(target));
             search.setAction(Some(sel!(workshopSearch:)));
         }
         let kind = popup(mtm, &KINDS.map(|(_, title)| title), target);
+        let category = popup(mtm, &CATEGORIES, target);
+        kind.setToolTip(Some(&widgets::ns("Filter by wallpaper type")));
+        category.setToolTip(Some(&widgets::ns("Filter by Workshop category")));
         let sort = popup(mtm, &SORTS.map(|(_, title)| title), target);
+        sort.setToolTip(Some(&widgets::ns("Sort Workshop results")));
         sort.selectItemAtIndex(1);
         let mature = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -407,8 +579,18 @@ impl Workshop {
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(NSControlSize::Small);
         spinner.setDisplayedWhenStopped(false);
+        let bar = side_padded(widgets::stack(mtm, &[&search, &spinner, &mature], false, 10.0));
+        bar.setDistribution(NSStackViewDistribution::Fill);
         let gap = widgets::spacer(mtm);
-        let bar = side_padded(widgets::stack(mtm, &[&search, &kind, &sort, &mature, &gap, &spinner], false, 10.0));
+        let filters = side_padded(widgets::stack(mtm, &[&kind, &category, &sort, &gap], false, 8.0));
+        let folder = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+        folder.addItemWithTitle(&widgets::ns("Unfiled"));
+        folder.setControlSize(NSControlSize::Small);
+        folder.setToolTip(Some(&widgets::ns("The folder downloads go to")));
+        if let Some(menu) = folder.menu() {
+            menu.setAutoenablesItems(false);
+        }
+        let into = widgets::label(mtm, "Download to", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
 
         let (banner, banner_text, banner_buttons) = banner(mtm, target);
         let browser = BrowserView::new(mtm);
@@ -425,13 +607,14 @@ impl Workshop {
             return button;
         });
         let gap = widgets::spacer(mtm);
-        let footer = side_padded(widgets::stack(mtm, &[&pages, &gap, &turns[0], &turns[1]], false, 8.0));
+        let ends: [&NSView; 6] = [&into, &folder, &gap, &pages, &turns[0], &turns[1]];
+        let footer = side_padded(widgets::stack(mtm, &ends, false, 8.0));
 
-        let rows: [&NSView; 4] = [&bar, &banner, &browser, &footer];
+        let rows: [&NSView; 5] = [&bar, &filters, &banner, &browser, &footer];
         let content = widgets::stack(mtm, &rows, true, 12.0);
         content.setAlignment(NSLayoutAttribute::Leading);
         content.setDistribution(NSStackViewDistribution::Fill);
-        content.setEdgeInsets(widgets::insets(14.0, 0.0, 12.0, 0.0));
+        content.setEdgeInsets(widgets::insets(10.0, 0.0, player::ROOM, 0.0));
         for row in rows {
             row.leadingAnchor().constraintEqualToAnchor(&content.leadingAnchor()).setActive(true);
             row.trailingAnchor().constraintEqualToAnchor(&content.trailingAnchor()).setActive(true);
@@ -443,9 +626,14 @@ impl Workshop {
         note.centerYAnchor().constraintEqualToAnchor(&browser.centerYAnchor()).setActive(true);
         note.widthAnchor().constraintLessThanOrEqualToConstant(460.0).setActive(true);
         return Self {
-            window: window(mtm, &content),
+            view: widgets::view(&content),
+            folder,
+            folders: Vec::new(),
+            wanted: HashMap::new(),
+            opened: false,
             search,
             kind,
+            category,
             sort,
             mature,
             spinner,
@@ -459,29 +647,73 @@ impl Workshop {
             query: Query { page: 1, ..Query::default() },
             page: Page::default(),
             images: HashMap::new(),
+            pending_images: HashSet::new(),
+            image_queue: VecDeque::new(),
             asked: HashSet::new(),
         };
     }
 
     pub fn open(&mut self) {
-        let fresh = !self.window.isVisible();
-        self.window.makeKeyAndOrderFront(None);
-        if fresh && self.page.entries.is_empty() {
-            self.window.makeFirstResponder(Some(&self.search));
+        if !std::mem::replace(&mut self.opened, true) || self.page.entries.is_empty() {
             self.find();
         }
+    }
+
+    pub fn sync_folders(&mut self, library: &Library) {
+        let open = (0..library.folders.len()).filter(|index| !library.sealed(*index));
+        let current = open.clone().map(|index| {
+            (
+                library.folder_ids[index],
+                library.folders[index].as_str(),
+                library.icons.get(index).and_then(Option::as_deref),
+            )
+        });
+        if self.folders.iter().map(|(id, name, icon)| (*id, name.as_str(), icon.as_deref())).eq(current) {
+            return;
+        }
+        let chosen = usize::try_from(self.folder.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
+        let chosen = chosen.and_then(|index| self.folders.get(index)).map(|(id, _, _)| *id);
+        self.folder.removeAllItems();
+        self.folder.addItemWithTitle(&widgets::ns("Unfiled"));
+        for index in open.clone() {
+            let item = NSMenuItem::new(self.folder.mtm());
+            item.setTitle(&widgets::raw(&library.folders[index]));
+            item.setImage(library.folder_image(index).or_else(|| widgets::symbol("folder", 12.0)).as_deref());
+            if let Some(menu) = self.folder.menu() {
+                menu.addItem(&item);
+            }
+        }
+        self.folders = open
+            .map(|index| {
+                (library.folder_ids[index], library.folders[index].clone(), library.icons.get(index).cloned().flatten())
+            })
+            .collect();
+        let at = chosen.and_then(|id| self.folders.iter().position(|(folder, _, _)| *folder == id));
+        self.folder.selectItemAtIndex(at.and_then(|at| isize::try_from(at + 1).ok()).unwrap_or(0));
+    }
+
+    // Downloads that have arrived since and the folders they were meant for.
+    pub fn arrived(&mut self, library: &Library) -> Vec<(ItemId, Uuid)> {
+        let wanted = &mut self.wanted;
+        let items = library.items.iter().filter_map(|item| Some((item.id, wanted.remove(&item.workshop?)?)));
+        return items.collect();
     }
 
     pub fn find(&mut self) {
         let words = self.search.stringValue().to_string().trim().to_string();
         let retyped = words != self.query.text;
-        // Matching needs words, so typing them switches to the best match and clearing them back to what is popular.
-        if retyped && (words.is_empty() || self.query.text.is_empty()) {
-            self.sort.selectItemAtIndex(isize::from(words.is_empty()));
+        // Pick a useful default on the first search, but don't overwrite a user's date/popularity sort.
+        let sort = choice(&SORTS, &self.sort).unwrap_or_default();
+        if retyped && words.is_empty() && sort == Sort::Relevance {
+            self.sort.selectItemAtIndex(1);
+        } else if retyped && self.query.text.is_empty() && sort == Sort::Trending {
+            self.sort.selectItemAtIndex(0);
         }
+        let category = category_at(self.category.indexOfSelectedItem());
         self.query = Query {
             text: words,
             kind: choice(&KINDS, &self.kind).unwrap_or_default(),
+            category: category.to_string(),
             sort: choice(&SORTS, &self.sort).unwrap_or_default(),
             mature: self.mature.state() == NSControlStateValueOn,
             page: 1,
@@ -490,7 +722,7 @@ impl Workshop {
     }
 
     pub fn turn(&mut self, step: isize) {
-        let page = self.query.page.saturating_add_signed(i32::try_from(step).unwrap_or(0)).max(1);
+        let page = self.page.page.saturating_add_signed(i32::try_from(step).unwrap_or(0)).max(1);
         if page <= self.page.pages {
             self.query.page = page;
             self.request();
@@ -499,16 +731,12 @@ impl Workshop {
 
     fn request(&self) {
         unsafe { self.spinner.startAnimation(None) };
-        let Query { text, kind, sort, mature, page } = self.query.clone();
+        self.turns.iter().for_each(|button| button.setEnabled(false));
+        let Query { text, kind, category, sort, mature, page } = self.query.clone();
         submit(move |app| {
-            app.submit(Request::WorkshopSearch { text, kind, sort, mature, page });
+            app.submit(Request::WorkshopSearch { text, kind, category, sort, mature, page });
             return None;
         });
-    }
-
-    fn asked(&self, request: &Request) -> bool {
-        let Request::WorkshopSearch { text, kind, sort, mature, page } = request else { return false };
-        return self.query == Query { text: text.clone(), kind: *kind, sort: *sort, mature: *mature, page: *page };
     }
 
     pub fn answer(
@@ -520,7 +748,7 @@ impl Workshop {
         theme: &Theme,
         target: &AnyObject,
     ) {
-        if !self.asked(request) {
+        if !requested(&self.query, request) {
             return;
         }
         unsafe { self.spinner.stopAnimation(None) };
@@ -537,17 +765,20 @@ impl Workshop {
         };
         self.note.setStringValue(&widgets::raw(&message));
         self.page = answer.unwrap_or_default();
-        let cards = self.page.entries.iter().enumerate();
-        let cards: Vec<_> = cards.map(|(index, entry)| CardView::new(mtm, index, entry, theme, target)).collect();
-        self.images.retain(|id, _| self.page.entries.iter().any(|entry| entry.id == *id));
+        let cards: Vec<_> = self.page.entries.iter().map(|entry| CardView::new(mtm, entry, theme, target)).collect();
+        self.images.retain(|id, (url, _)| {
+            self.page.entries.iter().any(|entry| entry.id == *id && entry.preview.as_ref() == Some(url))
+        });
+        self.image_queue.clear();
         for (entry, card) in self.page.entries.iter().zip(&cards) {
-            match (self.images.get(&entry.id), &entry.preview) {
-                (Some(image), _) => card.show_image(image),
-                (None, Some(url)) => fetch(entry.id, small_preview(url)),
-                (None, None) => {}
+            if let Some((_, image)) = self.images.get(&entry.id) {
+                card.show_image(Some(image));
+            } else if let Some(url) = &entry.preview {
+                self.image_queue.push_back((entry.id, url.clone()));
             }
         }
         self.browser.fill(cards);
+        self.pump_images();
         self.show_pages();
         self.sync(steam);
     }
@@ -565,13 +796,28 @@ impl Workshop {
         self.turns[1].setEnabled(self.page.page < self.page.pages);
     }
 
-    pub fn picture(&mut self, id: u64, bytes: &[u8]) {
-        let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)) else { return };
-        let position = self.page.entries.iter().position(|entry| entry.id == id);
-        if let Some(card) = position.and_then(|position| self.browser.ivars().cards.borrow().get(position).cloned()) {
-            card.show_image(&image);
-            self.images.insert(id, image);
+    fn pump_images(&mut self) {
+        while self.pending_images.len() < PREVIEW_REQUESTS {
+            let Some((id, url)) = self.image_queue.pop_front() else { break };
+            if !self.images.contains_key(&id) && self.pending_images.insert((id, url.clone())) {
+                fetch(id, url);
+            }
         }
+    }
+
+    fn picture(&mut self, id: u64, url: String, bytes: Option<&[u8]>) {
+        self.pending_images.remove(&(id, url.clone()));
+        // Don't decode removed results, or show an old thumbnail after a creator replaced it.
+        let position =
+            self.page.entries.iter().position(|entry| entry.id == id && entry.preview.as_ref() == Some(&url));
+        if let Some(card) = position.and_then(|index| self.browser.ivars().cards.borrow().get(index).cloned()) {
+            let image = bytes.and_then(|bytes| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)));
+            card.show_image(image.as_deref());
+            if let Some(image) = image {
+                self.images.insert(id, (url, image));
+            }
+        }
+        self.pump_images();
     }
 
     pub fn sync(&self, steam: &Steam) {
@@ -588,15 +834,27 @@ impl Workshop {
         self.banner_buttons.iter().for_each(|button| button.setHidden(fetching.is_some()));
     }
 
-    pub fn get(&mut self, index: isize, steam: &Steam) {
-        let Some(id) = usize::try_from(index).ok().and_then(|index| self.page.entries.get(index)).map(|entry| entry.id)
-        else {
+    pub fn get(&mut self, tag: isize, steam: &Steam) {
+        // The asynchronous action must not download whatever now occupies the old card's index.
+        let Ok(id) = u64::try_from(tag) else { return };
+        if !self.page.entries.iter().any(|entry| entry.id == id) {
             return;
-        };
+        }
         let request = if let Some(job) = steam.job(id) {
+            if job.state == Phase::Importing {
+                return;
+            }
+            self.wanted.remove(&id);
             Request::DownloadCancel { id: job.id.clone() }
         } else {
-            self.asked.insert(id);
+            if steam.owned.contains(&id) || !self.asked.insert(id) {
+                return;
+            }
+            self.wanted.remove(&id);
+            let folder = usize::try_from(self.folder.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
+            if let Some((folder, _, _)) = folder.and_then(|index| self.folders.get(index)) {
+                self.wanted.insert(id, *folder);
+            }
             Request::WorkshopDownload { item: id.to_string(), consent: false }
         };
         self.sync(steam);
@@ -612,10 +870,10 @@ impl Workshop {
 
 fn fetch(id: u64, url: String) {
     submit(move |app| {
-        app.fetch(url, move |bytes| {
+        app.fetch(small_preview(&url), move |bytes| {
             later(move |ui, _| {
                 if let Some(workshop) = &mut ui.workshop {
-                    workshop.picture(id, &bytes);
+                    workshop.picture(id, url, bytes.as_deref());
                 }
             });
         });
@@ -626,6 +884,56 @@ fn fetch(id: u64, url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_indices_map_to_steam_tags_not_localized_labels() {
+        assert_eq!(category_at(-1), "");
+        assert_eq!(category_at(0), "");
+        assert_eq!(category_at(1), "Abstract");
+        assert_eq!(category_at(isize::MAX), "");
+    }
+
+    #[test]
+    fn latest_search_includes_sort_category_and_page() {
+        let q = Query { category: "Landscape".into(), sort: Sort::Updated, page: 2, ..Query::default() };
+        let request = Request::WorkshopSearch {
+            text: q.text.clone(),
+            kind: q.kind,
+            sort: q.sort,
+            category: q.category.clone(),
+            mature: q.mature,
+            page: q.page,
+        };
+        assert!(requested(&q, &request));
+        assert!(!requested(&Query { category: String::new(), ..q.clone() }, &request));
+        assert!(!requested(&Query { page: 1, ..q.clone() }, &request));
+        assert!(!requested(&Query { sort: Sort::Newest, ..q }, &request));
+    }
+
+    #[test]
+    fn preview_bounds_untrusted_text_without_breaking_unicode() {
+        assert_eq!(clipped("  夜   夜\n😊 ", 5), "夜 夜 😊");
+        assert_eq!(clipped("  夜   夜\n😊 ", 3), "夜 夜…");
+        assert!(date(None).is_none());
+        assert!(date(Some(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn preview_uses_author_name_then_profile_id_and_handles_missing_fields() {
+        let mut entry: Entry = serde_json::from_value(serde_json::json!({
+            "id": 13, "title": "Sky", "kind": "video", "preview": null,
+            "bytes": 0, "subscriptions": 0, "mature": false, "author_id": 76_561_190_123_456_789_u64,
+        }))
+        .expect("fixture");
+        let preview = detail_text(&entry);
+        assert!(preview.contains("76561190123456789"));
+        assert!(!preview.contains("0.0 MB"));
+        entry.author = Some("Sky maker".into());
+        entry.description = Some("Blue   clouds".into());
+        let preview = detail_text(&entry);
+        assert!(preview.contains("Sky maker") && preview.contains("Blue clouds"));
+        assert!(!preview.contains("76561190123456789"));
+    }
 
     #[test]
     fn sizes_and_counts_are_short() {

@@ -58,6 +58,7 @@ pub struct Item {
     pub sound: bool,
     pub properties: BTreeMap<String, Value>,
     pub problem: Option<Problem>,
+    pub workshop: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -83,11 +84,31 @@ impl Steam {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     All,
     Desktop(usize),
     Lock,
+}
+
+impl Target {
+    const LOCK: isize = -3;
+
+    pub fn tag(self) -> isize {
+        return match self {
+            Target::All => Scope::All.tag(),
+            Target::Desktop(space) => Scope::Space(space).tag(),
+            Target::Lock => Self::LOCK,
+        };
+    }
+
+    pub fn from_tag(tag: isize) -> Self {
+        return match Scope::from_tag(tag) {
+            _ if tag == Self::LOCK => Target::Lock,
+            Scope::All => Target::All,
+            Scope::Space(space) => Target::Desktop(space),
+        };
+    }
 }
 
 pub struct Lock {
@@ -158,6 +179,8 @@ pub struct Library {
     pub has_locked: bool,
     pub spaces: Vec<String>,
     pub desktops: usize,
+    pub current: usize,
+    pub next_change: Option<f64>,
     pub assignments: Vec<(Target, usize)>,
     pub downloads: Vec<Download>,
     pub status: Option<Status>,
@@ -175,7 +198,7 @@ impl Library {
         return self.assignments.iter().filter(|(_, index)| *index == item).map(|(target, _)| *target).collect();
     }
 
-    fn find(&self, target: Target) -> Option<usize> {
+    pub fn find(&self, target: Target) -> Option<usize> {
         return self.assignments.iter().find(|(candidate, _)| *candidate == target).map(|(_, index)| *index);
     }
 
@@ -196,16 +219,18 @@ impl Library {
         return self.find(Target::Desktop(space)).or_else(|| self.find(Target::All));
     }
 
-    pub fn desktops(&self, scope: Scope) -> Vec<(usize, Option<usize>)> {
-        let spaces: Vec<usize> = match scope {
-            Scope::All => (0..self.desktops).collect(),
-            Scope::Space(space) => vec![space],
+    // What a desktop or the lock screen shows; the lock screen follows the desktop until it gets its own.
+    pub fn shown(&self, target: Target) -> Option<usize> {
+        return match target {
+            Target::All => self.find(Target::All),
+            Target::Desktop(space) => self.effective(space),
+            Target::Lock => self.find(Target::Lock).or_else(|| self.effective(self.current)),
         };
-        return spaces.into_iter().map(|space| (space, self.effective(space))).collect();
     }
 
-    pub fn lock(&self) -> Option<usize> {
-        return self.find(Target::Lock);
+    pub fn picture(&self, target: Target) -> Option<&NSImage> {
+        let own = self.lock.as_ref().filter(|_| target == Target::Lock).and_then(|lock| lock.image.as_deref());
+        return own.or_else(|| self.shown(target).and_then(|index| self.items[index].image.as_deref()));
     }
 
     pub fn position(&self, id: ItemId) -> Option<usize> {
@@ -366,11 +391,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 sound: item.has_sound(),
                 properties: item.properties.clone(),
                 problem,
+                workshop: item.workshop,
             };
         })
         .collect();
 
-    let (spaces, _) = app.desktops();
+    let (spaces, current) = app.desktops();
     let placement = &model.placement;
     let position = |id: Option<ItemId>, space: Option<&str>| {
         let id = id?;
@@ -424,6 +450,8 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
         unlocked,
         has_locked: model.folders.iter().any(|folder| folder.locked),
         desktops: spaces.len(),
+        current,
+        next_change: app.next_change(),
         spaces,
         assignments,
         downloads,

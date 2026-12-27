@@ -6,10 +6,11 @@ use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send}
 use objc2_app_kit::{
     NSDragOperation, NSDraggingInfo, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL, NSView,
 };
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use proto::Request;
 
 use crate::import;
+use crate::model::ItemId;
 use crate::ui::{Ui, later, submit};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,6 +49,15 @@ impl DropView {
         register(&this);
         return this;
     }
+}
+
+// How a wallpaper of the library names itself while it is dragged inside the window.
+pub fn wallpaper() -> Retained<NSString> {
+    return NSString::from_str("io.github.belhetile.livewall.wallpaper");
+}
+
+pub fn carried(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<ItemId> {
+    return info.draggingPasteboard().stringForType(&wallpaper())?.to_string().parse().ok();
 }
 
 pub fn register(view: &NSView) {

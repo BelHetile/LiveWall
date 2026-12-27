@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub use proto::{WorkshopKind as Kind, WorkshopSort as Sort};
@@ -19,6 +20,8 @@ const PREVIEW_WIDTH: u32 = 480;
 pub struct Query {
     pub text: String,
     pub kind: Kind,
+    /// A Steam Workshop tag (not a translated display name); empty means all categories.
+    pub category: String,
     pub sort: Sort,
     pub mature: bool,
     pub page: u32,
@@ -33,6 +36,23 @@ pub struct Entry {
     pub bytes: u64,
     pub subscriptions: u64,
     pub mature: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub author_id: Option<u64>,
+    /// Unix timestamps in seconds. Missing dates are not the Unix epoch.
+    #[serde(default)]
+    pub created_at: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub favorites: u64,
+    #[serde(default)]
+    pub views: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -66,6 +86,15 @@ fn encoded(text: &str) -> String {
 }
 
 impl Query {
+    /// Direct ID lookups use Steam's details endpoint, which does not apply browse filters.
+    pub fn accepts(&self, entry: &Entry) -> bool {
+        let has_tag = |tag: &str| entry.tags.iter().any(|value| value.eq_ignore_ascii_case(tag));
+        let category = self.category.trim();
+        return (self.kind == Kind::Any || entry.kind == self.kind)
+            && (category.is_empty() || has_tag(category))
+            && (self.mature || (!entry.mature && has_tag(EVERYONE)));
+    }
+
     pub fn url(&self) -> String {
         let text = self.text.trim();
         let sort = match self.sort {
@@ -73,6 +102,7 @@ impl Query {
             Sort::Relevance | Sort::Trending => "trend",
             Sort::Popular => "totaluniquesubscribers",
             Sort::Newest => "mostrecent",
+            Sort::Updated => "lastupdated",
         };
         let mut tags = String::new();
         match self.kind {
@@ -80,6 +110,10 @@ impl Query {
             Kind::Scene => tags.push_str("&requiredtags%5B%5D=Scene"),
             Kind::Video => tags.push_str("&requiredtags%5B%5D=Video"),
             Kind::Web => tags.push_str("&requiredtags%5B%5D=Web"),
+        }
+        let category = self.category.trim();
+        if !category.is_empty() {
+            let _ = write!(tags, "&requiredtags%5B%5D={}", encoded(category));
         }
         if !self.mature {
             let _ = write!(tags, "&requiredtags%5B%5D={EVERYONE}");
@@ -120,11 +154,36 @@ struct Listed {
     subscriptions: u64,
     #[serde(default)]
     tags: Vec<Tag>,
+    #[serde(default, deserialize_with = "loose")]
+    creator: u64,
+    #[serde(default, deserialize_with = "loose")]
+    time_created: u64,
+    #[serde(default, deserialize_with = "loose")]
+    time_updated: u64,
+    #[serde(default, deserialize_with = "loose")]
+    favorited: u64,
+    #[serde(default, deserialize_with = "loose")]
+    views: u64,
+    short_description: Option<String>,
+    description: Option<String>,
 }
 
 impl Listed {
     fn entry(self) -> Option<Entry> {
-        let tags: Vec<String> = self.tags.into_iter().map(|tag| tag.tag).collect();
+        let tags: Vec<String> = self.tags.into_iter().map(|tag| tag.tag).filter(|tag| !tag.trim().is_empty()).collect();
+        let description = [self.short_description, self.description].into_iter().flatten().find_map(|value| {
+            let text = value.trim();
+            if text.is_empty() {
+                return None;
+            }
+            // Full descriptions on the details endpoint can be very long. This is a plain-text preview.
+            let mut chars = text.chars();
+            let mut excerpt: String = chars.by_ref().take(2048).collect();
+            if chars.next().is_some() {
+                excerpt.push('…');
+            }
+            return Some(excerpt);
+        });
         let title = self.title.trim();
         return Some(Entry {
             id: Some(self.publishedfileid).filter(|id| *id > 0)?,
@@ -134,37 +193,80 @@ impl Listed {
             bytes: self.file_size,
             subscriptions: self.subscriptions,
             mature: tags.iter().any(|tag| tag == "Mature" || tag == "Questionable"),
+            author: None,
+            author_id: (self.creator != 0).then_some(self.creator),
+            created_at: (self.time_created != 0).then_some(self.time_created),
+            updated_at: (self.time_updated != 0).then_some(self.time_updated),
+            tags,
+            description,
+            favorites: self.favorited,
+            views: self.views,
         });
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct Found {
-    #[serde(default)]
     total_count: u64,
+    #[serde(default)]
+    current_page: u32,
     #[serde(default)]
     total_pages: u32,
     #[serde(default)]
     results: Vec<Listed>,
 }
 
-fn embedded(html: &str) -> Option<Value> {
+fn embedded(html: &str) -> Option<Vec<Value>> {
     let start = html.find(DATA_MARK)?;
     let start = start + html[start..].find('>')? + 1;
     let end = start + html[start..].find("</script>")?;
     let data: Value = serde_json::from_str(&html[start..end]).ok()?;
-    let queries: Value = serde_json::from_str(data.pointer("/renderContext/queryData")?.as_str()?).ok()?;
-    let browse =
-        |query: &&Value| query.pointer("/queryKey/0").and_then(Value::as_str).is_some_and(|key| key == BROWSE_KEY);
-    return queries.get("queries")?.as_array()?.iter().find(browse)?.pointer("/state/data").cloned();
+    let mut queries: Value = serde_json::from_str(data.pointer("/renderContext/queryData")?.as_str()?).ok()?;
+    return Some(std::mem::take(queries.get_mut("queries")?.as_array_mut()?));
+}
+
+fn as_number(value: &Value) -> Option<u64> {
+    return value.as_u64().or_else(|| value.as_str()?.parse().ok());
+}
+
+fn check_result(code: Option<&Value>) -> Result<(), Error> {
+    return match code.map(as_number) {
+        None | Some(Some(1)) => Ok(()),
+        Some(Some(_)) => Err(Error::Unavailable),
+        Some(None) => Err(Error::Unreadable),
+    };
 }
 
 pub fn parse(html: &str, page: u32) -> Result<Page, Error> {
-    let data = embedded(html).ok_or(Error::Unreadable)?;
-    let found: Found = serde_json::from_value(data).map_err(|_| Error::Unreadable)?;
+    let mut authors = HashMap::new();
+    let mut found: Option<Found> = None;
+    for mut query in embedded(html).ok_or(Error::Unreadable)? {
+        match query.pointer("/queryKey/0").and_then(Value::as_str) {
+            Some(BROWSE_KEY) if found.is_none() => {
+                let data = query.pointer_mut("/state/data").ok_or(Error::Unreadable)?.take();
+                check_result(data.get("eresult"))?;
+                found = Some(serde_json::from_value(data).map_err(|_| Error::Unreadable)?);
+            }
+            Some("PlayerLinkDetails") => {
+                // Steam ships these public player summaries in the same page; no profile requests or API key needed.
+                let Some(player) = query.pointer("/state/data/public_data") else { continue };
+                let Some(id) = player.get("steamid").and_then(as_number) else { continue };
+                let Some(name) = player.get("persona_name").and_then(Value::as_str) else { continue };
+                if !name.trim().is_empty() {
+                    authors.insert(id, name.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let found = found.ok_or(Error::Unreadable)?;
+    let entries = found.results.into_iter().filter_map(Listed::entry).map(|mut entry| {
+        entry.author = entry.author_id.and_then(|id| authors.get(&id).cloned());
+        return entry;
+    });
     return Ok(Page {
-        entries: found.results.into_iter().filter_map(Listed::entry).collect(),
-        page: page.max(1),
+        entries: entries.collect(),
+        page: if found.current_page == 0 { page.max(1) } else { found.current_page },
         pages: found.total_pages,
         total: found.total_count,
     });
@@ -180,14 +282,19 @@ pub fn details_body(ids: &[u64]) -> String {
 
 pub fn parse_details(json: &[u8]) -> Result<Vec<Entry>, Error> {
     let root: Value = serde_json::from_slice(json).map_err(|_| Error::Unreadable)?;
+    check_result(root.pointer("/response/result"))?;
     let list = root.pointer("/response/publishedfiledetails").and_then(Value::as_array).ok_or(Error::Unreadable)?;
-    let ours = |item: &&Value| item.get("consumer_app_id").and_then(Value::as_u64) == Some(u64::from(APP));
+    let ours = |item: &&Value| {
+        item.get("consumer_app_id").and_then(as_number) == Some(u64::from(APP))
+            && item.get("result").is_none_or(|value| as_number(value) == Some(1))
+    };
     let listed = list.iter().filter(ours).filter_map(|item| serde_json::from_value::<Listed>(item.clone()).ok());
     return Ok(listed.filter_map(Listed::entry).collect());
 }
 
 pub fn small_preview(url: &str) -> String {
-    if !url.contains("steamusercontent.com") {
+    let host = url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or_default();
+    if host != "steamusercontent.com" && !host.ends_with(".steamusercontent.com") {
         return url.to_string();
     }
     let gap = if url.contains('?') { '&' } else { '?' };
@@ -211,6 +318,9 @@ mod tests {
     fn html(data: &Value) -> String {
         let queries = json!({ "queries": [
             { "queryKey": ["apphub", 1], "state": { "data": {} } },
+            { "queryKey": ["PlayerLinkDetails", "91"], "state": { "data": {
+                "public_data": { "steamid": "91", "persona_name": " First Author " }
+            } } },
             { "queryKey": ["workshop_browse", {}], "state": { "data": data } },
         ] });
         let root = json!({ "renderContext": { "queryData": queries.to_string() } });
@@ -240,6 +350,49 @@ mod tests {
     }
 
     #[test]
+    fn previews_use_the_matching_public_author_and_useful_metadata() {
+        let mut lake = item("721000", "Lake", &["Video", "Everyone", "Nature"]);
+        lake["creator"] = json!(91);
+        lake["time_created"] = json!("1600000000");
+        lake["time_updated"] = json!(1_700_000_000);
+        lake["short_description"] = json!(" A still lake ");
+        lake["favorited"] = json!("4");
+        lake["views"] = json!(12);
+        let mut other = item("721001", "Night", &["Scene"]);
+        other["creator"] = json!("92");
+        let page = parse(
+            &html(&json!({
+                "current_page": 2, "total_count": 40, "total_pages": 2, "results": [lake, other]
+            })),
+            9,
+        )
+        .expect("parsed");
+        let first = &page.entries[0];
+        assert_eq!(page.page, 2, "use the page Steam actually served");
+        assert_eq!((first.author_id, first.author.as_deref()), (Some(91), Some("First Author")));
+        assert_eq!((first.created_at, first.updated_at), (Some(1_600_000_000), Some(1_700_000_000)));
+        assert_eq!((first.description.as_deref(), first.favorites, first.views), (Some("A still lake"), 4, 12));
+        assert_eq!(first.tags, ["Video", "Everyone", "Nature"]);
+        assert_eq!((page.entries[1].author.as_deref(), page.entries[1].created_at), (None, None));
+    }
+
+    #[test]
+    fn a_direct_lookup_respects_the_same_filters_as_browsing() {
+        let data = json!({ "total_count": 3, "results": [
+            item("721000", "Lake", &["Scene", "Everyone", "Nature"]),
+            item("721001", "Storm", &["Scene", "Mature", "Nature"]),
+            item("721002", "Retro", &["Scene", "Everyone", "Retro"])
+        ] });
+        let page = parse(&html(&data), 1).expect("parsed");
+        let query = Query { category: " nature ".into(), kind: Kind::Scene, ..Query::default() };
+        assert!(query.accepts(&page.entries[0]));
+        assert!(!query.accepts(&page.entries[1]));
+        assert!(!query.accepts(&page.entries[2]));
+        assert!(Query { mature: true, ..query.clone() }.accepts(&page.entries[1]));
+        assert!(!Query { kind: Kind::Web, ..query }.accepts(&page.entries[0]));
+    }
+
+    #[test]
     fn a_changed_page_is_an_error() {
         for text in ["", "<html></html>", "<script id=\"valve-ssr-data\">{}</script>", "<script id=\"valve-ssr-data\">"]
         {
@@ -259,6 +412,9 @@ mod tests {
         assert!(all.contains("excludedtags%5B%5D=Application") && !all.contains("Everyone"), "{all}");
         assert!(all.contains("browsesort=totaluniquesubscribers") && all.contains("&p=1&"), "{all}");
         assert!(Query::default().url().contains("browsesort=trend"), "nothing to match without words");
+        let tagged = Query { category: " Pixel art&x ".into(), sort: Sort::Updated, ..Query::default() }.url();
+        assert!(tagged.contains("requiredtags%5B%5D=Pixel%20art%26x&"));
+        assert!(tagged.contains("browsesort=lastupdated"));
     }
 
     #[test]
@@ -275,9 +431,21 @@ mod tests {
     }
 
     #[test]
+    fn service_errors_are_not_empty_searches() {
+        let data = json!({ "eresult": 16, "total_count": 0, "total_pages": 0 });
+        assert_eq!(parse(&html(&data), 1), Err(Error::Unavailable));
+        let bad = br#"{"response":{"result":"16","publishedfiledetails":[]}}"#;
+        assert_eq!(parse_details(bad), Err(Error::Unavailable));
+        let ok = br#"{"response":{"result":1,"publishedfiledetails":[]}}"#;
+        assert_eq!(parse_details(ok), Ok(Vec::new()));
+    }
+
+    #[test]
     fn previews_are_asked_for_in_a_small_size() {
         assert!(small_preview("https://images.steamusercontent.com/ugc/1/").contains("?imw=480&"));
         assert!(small_preview("https://images.steamusercontent.com/ugc/1/?a=b").contains("?a=b&imw=480&"));
         assert_eq!(small_preview("https://example.com/a.png"), "https://example.com/a.png");
+        let other = "https://example.com/steamusercontent.com/a.png";
+        assert_eq!(small_preview(other), other);
     }
 }

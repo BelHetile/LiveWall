@@ -747,6 +747,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "livewall-core-tests"
+version = "2.2.0"
+dependencies = [
+ "jiff",
+ "livewall-proto",
+ "plist",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "livewall-proto"
 version = "2.2.0"
 dependencies = [
@@ -807,6 +821,7 @@ dependencies = [
  "clap",
  "livewall-proto",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

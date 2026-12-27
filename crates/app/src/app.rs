@@ -332,6 +332,7 @@ impl App {
             stopped: false,
             paths: paths.clone(),
         };
+        app.refresh_wallpaper_tint();
         app.register_item_hotkeys();
         app.refresh_scene_files();
         app.sync(false);
@@ -540,8 +541,8 @@ impl App {
             Request::ToolsInstall { tool, consent } => self.start_tools_install(&tool, consent, reply),
             Request::Download { url, consent } => self.start_download(url, consent, reply),
             Request::Rotate { id, turns } => self.start_rotate(&id, turns, reply),
-            Request::WorkshopSearch { text, kind, sort, mature, page } => {
-                let query = Query { text, kind, sort, mature, page };
+            Request::WorkshopSearch { text, kind, category, sort, mature, page } => {
+                let query = Query { text, kind, category, sort, mature, page };
                 self.reply_with(reply, async move {
                     return match steam::find(&query).await {
                         Ok(page) => ok(&page),
@@ -731,12 +732,11 @@ impl App {
             .dispatch(&Request::SettingsSet { patch: serde_json::json!({ "scenes": { "engine_folder": folder } }) });
     }
 
-    pub fn fetch(&self, url: String, done: impl FnOnce(Vec<u8>) + Send + 'static) {
+    pub fn fetch(&self, url: String, done: impl FnOnce(Option<Vec<u8>>) + Send + 'static) {
         self.handle.spawn(async move {
-            match crate::http::get(&url).await {
-                Ok(bytes) => done(bytes),
-                Err(error) => tracing::info!(%error, "cannot load a preview"),
-            }
+            let bytes =
+                crate::http::get(&url).await.inspect_err(|error| tracing::info!(%error, "cannot load a preview"));
+            done(bytes.ok());
         });
     }
 
@@ -1211,6 +1211,10 @@ impl App {
         crate::ui::changed();
     }
 
+    fn refresh_wallpaper_tint(&mut self) {
+        self.engine.set_tint(crate::ui::palette::Look::wallpaper_tint(&self.settings.appearance));
+    }
+
     fn persist_settings(&self) {
         if let Err(error) = store::save(&self.paths.settings_file(), &self.settings) {
             tracing::warn!(%error, "cannot save settings");
@@ -1402,6 +1406,12 @@ impl App {
         }
     }
 
+    // Seconds until the wallpaper changes by itself.
+    pub fn next_change(&self) -> Option<f64> {
+        let timer = self.rotate_timer.as_ref().filter(|_| self.settings.auto_rotate)?;
+        return Some(timer.fireDate().timeIntervalSinceNow().max(0.0));
+    }
+
     fn rotate_tick(&mut self) {
         let eligible = self.selectable_ids().len();
         if !rules::should_rotate(self.settings.auto_rotate, self.paused, &self.verdict, eligible) {
@@ -1458,6 +1468,7 @@ impl App {
     pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> String {
         let name = self.settings.appearance.add_style(style, reserved);
         self.settings.appearance.theme.clone_from(&name);
+        self.refresh_wallpaper_tint();
         self.persist_settings();
         return name;
     }
@@ -1472,6 +1483,7 @@ impl App {
         if let Some(last) = names.last() {
             self.settings.appearance.theme.clone_from(last);
         }
+        self.refresh_wallpaper_tint();
         self.persist_settings();
         return ok(&serde_json::json!({ "imported": names }));
     }
@@ -1479,6 +1491,7 @@ impl App {
     pub fn delete_style(&mut self, name: &str, fallback: &str) -> bool {
         let removed = self.settings.appearance.remove_style(name, fallback);
         if removed {
+            self.refresh_wallpaper_tint();
             self.persist_settings();
         }
         return removed;
@@ -1767,6 +1780,9 @@ impl App {
                 let revealed = self.reveals_desktop();
                 if let Err(message) = apply_patch(&mut self.settings, patch) {
                     return Err(Response::err(ErrorCode::Invalid, message));
+                }
+                if patch.get("appearance").is_some() {
+                    self.refresh_wallpaper_tint();
                 }
                 self.persist_settings();
                 let language = i18n::select_language(self.settings.language, &system::preferred_languages());

@@ -5,19 +5,20 @@ use objc2::runtime::NSObjectProtocol;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSApplication, NSBackingStoreType, NSImage, NSSplitViewController,
-    NSSplitViewItem, NSTitlebarSeparatorStyle, NSViewController, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
-    NSWindowToolbarStyle,
+    NSSplitViewItem, NSTitlebarSeparatorStyle, NSView, NSViewController, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSBundle, NSData};
 
 use crate::ui::inspector::Inspector;
-use crate::ui::wall::WallView;
+use crate::ui::sidebar;
 use crate::ui::widgets::{self, ns};
 
 const ICON: &[u8] = include_bytes!("../../../../resources/AppIcon.iconset/icon_512x512@2x.png");
-const WINDOW_SIZE: CGSize = CGSize::new(1320.0, 840.0);
-const MIN_SIZE: CGSize = CGSize::new(1180.0, 600.0);
+const WINDOW_SIZE: CGSize = CGSize::new(1380.0, 860.0);
+const MIN_SIZE: CGSize = CGSize::new(1120.0, 640.0);
+const MIN_PAGE: CGFloat = 520.0;
 
 pub struct Panes {
     pub split: Retained<NSSplitViewController>,
@@ -44,21 +45,29 @@ pub fn set_appearance(mtm: MainThreadMarker, mode: usize) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
-pub fn panes(mtm: MainThreadMarker, wall: &WallView, inspector: &Inspector) -> Panes {
-    let wall_controller = NSViewController::new(mtm);
-    wall_controller.setView(wall);
-    let inspector_controller = NSViewController::new(mtm);
-    inspector_controller.setView(&inspector.view);
+pub fn panes(mtm: MainThreadMarker, side: &NSView, pages: &NSView, inspector: &Inspector) -> Panes {
+    let controller = |view: &NSView| {
+        let controller = NSViewController::new(mtm);
+        controller.setView(view);
+        return controller;
+    };
     let split = NSSplitViewController::new(mtm);
-    let wall_item = NSSplitViewItem::splitViewItemWithViewController(&wall_controller);
-    if wall_item.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
-        wall_item.setAutomaticallyAdjustsSafeAreaInsets(false);
+    let sidebar_item = NSSplitViewItem::sidebarWithViewController(&controller(side));
+    sidebar_item.setMinimumThickness(sidebar::WIDTH);
+    sidebar_item.setMaximumThickness(sidebar::MAX_WIDTH);
+    sidebar_item.setCanCollapse(true);
+    let pages_item = NSSplitViewItem::splitViewItemWithViewController(&controller(pages));
+    pages_item.setMinimumThickness(MIN_PAGE);
+    // On macOS 26 the canvas goes on under the glass panels on both sides.
+    if pages_item.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
+        pages_item.setAutomaticallyAdjustsSafeAreaInsets(true);
     }
-    let inspector_item = NSSplitViewItem::inspectorWithViewController(&inspector_controller);
+    let inspector_item = NSSplitViewItem::inspectorWithViewController(&controller(&inspector.view));
     inspector_item.setMinimumThickness(Inspector::width());
     inspector_item.setMaximumThickness(Inspector::width());
     inspector_item.setCanCollapse(true);
-    split.addSplitViewItem(&wall_item);
+    split.addSplitViewItem(&sidebar_item);
+    split.addSplitViewItem(&pages_item);
     split.addSplitViewItem(&inspector_item);
     return Panes { split, inspector: inspector_item };
 }
@@ -86,7 +95,7 @@ pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> Reta
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&ns("LiveWall"));
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitleVisibility(NSWindowTitleVisibility::Visible);
     window.setToolbarStyle(NSWindowToolbarStyle::Unified);
     window.setTitlebarAppearsTransparent(true);
     window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);

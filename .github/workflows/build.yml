@@ -14,6 +14,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Portable core, Workshop, protocol and CLI integration tests
+        run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl
+
   build:
     runs-on: macos-15
     steps:
@@ -28,11 +35,19 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lint (including the opt-in native test targets)
+        run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
-      - name: Unit tests
-        run: cargo test --workspace --lib --locked
+      - name: Unit and offline integration tests
+        run: |
+          cargo test --workspace --locked --lib --bins
+          cargo test --locked -p livewall-workshop --test workshop_flow
+          cargo test --locked -p lwctl --test workshop_cli
+
+      - name: Compile desktop, media, hotkey, IPC and tint E2E tests
+        # These control the active desktop. Run them in a disposable logged-in macOS session,
+        # not as ordinary CI passes: see .github/QA_USER.md.
+        run: cargo test --locked -p livewall --features test-support --tests --no-run
 
       - name: Build LiveWall.app
         run: ./scripts/build.sh

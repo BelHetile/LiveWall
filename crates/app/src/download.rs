@@ -257,7 +257,7 @@ impl Queue {
     }
 
     pub fn complete(&self, id: &str, state: JobState) {
-        self.jobs.set_state(&id.to_string(), state);
+        self.jobs.finish(&id.to_string(), state);
     }
 
     pub fn cancel(&self, id: &str) {
@@ -346,8 +346,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
         fail(&jobs, &id, reason);
         return;
     }
-    post(Event::DownloadImported { job: id.clone(), items });
-    jobs.evict(&id);
+    post(Event::DownloadImported { job: id, items });
 }
 
 fn spawn_progress(

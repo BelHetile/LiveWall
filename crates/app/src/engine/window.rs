@@ -6,7 +6,7 @@ use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect};
@@ -15,6 +15,7 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, N
 use objc2_quartz_core::CALayer;
 
 use crate::app::{Event, post};
+use crate::tint::{Tint, TintView};
 
 pub fn desktop_icon_level() -> i64 {
     return i64::from(CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey)) - 1;
@@ -24,6 +25,7 @@ pub struct WallpaperWindow {
     window: Retained<NSWindow>,
     view: Retained<NSView>,
     root: Retained<CALayer>,
+    tint: Retained<TintView>,
     occlusion: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
@@ -58,7 +60,16 @@ impl WallpaperWindow {
         view.setWantsLayer(true);
         let root = view.layer().unwrap_or_else(CALayer::layer);
         root.setMasksToBounds(true);
-        window.setContentView(Some(&view));
+        // Keep the tint outside the media subtree: transitions and WKWebView replacement
+        // can reorder its children, but must never move them above the tint.
+        let container = NSView::initWithFrame(NSView::alloc(mtm), view.frame());
+        container.setWantsLayer(true);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        container.addSubview(&view);
+        let tint = TintView::attach(mtm, &container);
+        window.setContentView(Some(&container));
         window.orderFrontRegardless();
 
         let block = RcBlock::new(|_notification: NonNull<NSNotification>| {
@@ -73,7 +84,11 @@ impl WallpaperWindow {
             )
         };
 
-        return Self { window, view, root, occlusion };
+        return Self { window, view, root, tint, occlusion };
+    }
+
+    pub fn set_tint(&self, style: Tint) {
+        self.tint.set_style(style);
     }
 
     pub fn view(&self) -> &NSView {

@@ -60,6 +60,9 @@ const LANGUAGES: [(&str, Option<&str>); 3] = [("System", None), ("English", Some
 const FRAME_RATES: [u32; 6] = [24, 30, 48, 60, 90, 120];
 const SCENE_RATE: isize = 26;
 const LISTEN: isize = 27;
+const WALLPAPER_TINT: isize = 28;
+const TINT_OPTIONS: [(&str, &str); 3] =
+    [("Original Colors", "original"), ("macOS Accent", "macos-accent"), ("LiveWall Theme", "theme")];
 const RELEASES: [(&str, u32); 5] = [
     ("Never", 0),
     ("After 15 Seconds", 15),
@@ -120,6 +123,9 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         }),
         (FRAME_RATE, Input::Index(index)) => {
             FRAME_RATES.get(*index).and_then(|rate| patch(json!({ "optimize_fps_limit": rate })))
+        }
+        (WALLPAPER_TINT, Input::Index(index)) => {
+            TINT_OPTIONS.get(*index).and_then(|(_, mode)| patch(json!({ "appearance": { "wallpaper_tint": mode } })))
         }
         (SCENE_RATE, Input::Index(index)) => {
             SCENE_FPS.get(*index).and_then(|rate| patch(json!({ "scenes": { "fps_limit": rate } })))
@@ -388,7 +394,8 @@ impl Settings {
         let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, &scenes, target);
         switches.extend(more_switches);
         popups.extend(more_popups);
-        let (appearance, mode, swatches, accent, canvas, delete_style) = appearance(mtm, look, target);
+        let (appearance, mode, swatches, accent, canvas, delete_style, tint) = appearance(mtm, look, target);
+        popups.push(tint);
         let (shortcuts, recorders) = shortcuts(mtm, target);
         let Locking { page: privacy, idle, switches: lock_switches, popups: lock_popups } = locking(mtm, target);
         switches.extend(lock_switches);
@@ -556,6 +563,11 @@ impl Settings {
             .unwrap_or(0);
         for popup in &self.popups {
             match popup.tag() {
+                WALLPAPER_TINT => {
+                    let stored = values.pointer("/appearance/wallpaper_tint").and_then(Value::as_str);
+                    let index = TINT_OPTIONS.iter().position(|(_, key)| Some(*key) == stored).unwrap_or(0);
+                    popup.selectItemAtIndex(isize::try_from(index).unwrap_or(0));
+                }
                 IDLE_AFTER => show_choice(
                     popup,
                     IDLE_MINUTES.len(),
@@ -1075,6 +1087,7 @@ type AppearancePage = (
     Retained<NSColorWell>,
     Retained<NSColorWell>,
     Retained<objc2_app_kit::NSButton>,
+    Retained<NSPopUpButton>,
 );
 
 const STYLES_PER_ROW: usize = 7;
@@ -1144,7 +1157,15 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
     };
     let accent = well(ACCENT);
     let canvas = well(CANVAS);
-    let window = form(mtm, "Appearance", &[line(mtm, "Mode", None, &mode)]);
+    let tint = choice(mtm, &TINT_OPTIONS.map(|(title, _)| title), WALLPAPER_TINT, target);
+    let window = form(
+        mtm,
+        "Appearance",
+        &[
+            line(mtm, "Mode", None, &mode),
+            line(mtm, "Live Wallpaper Tint", Some("Applies to the desktop and stage preview only"), &tint),
+        ],
+    );
     let theme = form(
         mtm,
         "Theme",
@@ -1155,7 +1176,7 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
         ],
     );
     let mine = form(mtm, "My Styles", &style_rows);
-    return (page(mtm, &[&window, &theme, &mine]), mode, swatches, accent, canvas, delete);
+    return (page(mtm, &[&window, &theme, &mine]), mode, swatches, accent, canvas, delete, tint);
 }
 
 fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Retained<SwatchView> {
@@ -1194,4 +1215,20 @@ fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Ret
     caption.bottomAnchor().constraintEqualToAnchor(&this.bottomAnchor()).setActive(true);
     this.widthAnchor().constraintEqualToConstant(54.0).setActive(true);
     return this;
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_picker_maps_only_real_options_to_persistent_patches() {
+        for (index, (_, key)) in TINT_OPTIONS.iter().enumerate() {
+            let Some(Change::Patch(value)) = change(WALLPAPER_TINT, &Input::Index(index)) else {
+                panic!("missing tint patch for {index}");
+            };
+            assert_eq!(value, json!({ "appearance": { "wallpaper_tint": key } }));
+        }
+        assert!(change(WALLPAPER_TINT, &Input::Index(TINT_OPTIONS.len())).is_none());
+    }
 }

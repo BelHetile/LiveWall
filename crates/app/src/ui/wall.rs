@@ -4,16 +4,17 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSColor, NSDragOperation, NSDraggingInfo, NSEvent,
-    NSEventModifierFlags, NSImage, NSMenu, NSScrollView, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSImage,
+    NSImageView, NSLayoutAttribute, NSMenu, NSPasteboardItem, NSScrollView, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSArray, NSNumber};
+use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSPoint, NSString};
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction, CATransform3D,
     CATransform3DIdentity, CATransition, kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseIn,
@@ -23,10 +24,10 @@ use objc2_quartz_core::{
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, ItemKind};
 use crate::ui::palette::{Theme, is_dark};
-use crate::ui::state::{Marker, Scope, markers};
+use crate::ui::state::{Filter, KINDS, Marker, Scope, markers};
 use crate::ui::view::{Download, Item, Library, Stage};
-use crate::ui::widgets::{self, Weight};
-use crate::ui::{actions, drop, menus};
+use crate::ui::widgets::{self, Passive, Weight};
+use crate::ui::{actions, drop, later, menus, player};
 
 pub const TILE_ASPECT: CGFloat = 10.0 / 16.0;
 const PADDING: CGFloat = 16.0;
@@ -49,6 +50,13 @@ const SCROLL_MIN: f64 = 0.16;
 const SCROLL_MAX: f64 = 0.35;
 const TARGET_INSET: CGFloat = 10.0;
 const TARGET_BORDER: CGFloat = 3.0;
+const TOP: CGFloat = 14.0;
+const CHIPS_TOP: CGFloat = 10.0;
+const CHIPS_ROOM: CGFloat = 52.0;
+const DRAG_START: CGFloat = 5.0;
+const LIFTED: CGFloat = 170.0;
+const PUT: CGSize = CGSize::new(86.0, 26.0);
+const WAY: CGFloat = 226.0;
 
 fn ease_out() -> Retained<CAMediaTimingFunction> {
     return CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
@@ -127,6 +135,9 @@ pub struct TileIvars {
     list: Cell<bool>,
     fresh: Cell<bool>,
     stale: Cell<bool>,
+    ready: Cell<bool>,
+    put: RefCell<Option<Retained<NSButton>>>,
+    pressed: Cell<Option<CGPoint>>,
 }
 
 define_class!(
@@ -144,11 +155,22 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let index = self.ivars().index.get();
+            self.ivars().pressed.set(Some(event.locationInWindow()));
             crate::ui::focus();
             crate::ui::select(Some(index));
             if event.clickCount() >= 2 {
                 actions::apply(index);
             }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.lift(event);
+        }
+
+        #[unsafe(method(put:))]
+        fn put(&self, _sender: Option<&AnyObject>) {
+            actions::apply(self.ivars().index.get());
         }
 
         #[unsafe(method_id(menuForEvent:))]
@@ -168,9 +190,70 @@ define_class!(
             self.hover(false);
         }
     }
+
+    unsafe impl NSObjectProtocol for TileView {}
+
+    unsafe impl NSDraggingSource for TileView {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn allowed(&self, _session: &NSDraggingSession, context: NSDraggingContext) -> NSDragOperation {
+            if context == NSDraggingContext::WithinApplication { NSDragOperation::Copy } else { NSDragOperation::None }
+        }
+
+        #[unsafe(method(draggingSession:willBeginAtPoint:))]
+        fn began(&self, _session: &NSDraggingSession, _point: NSPoint) {
+            later(|ui, _| ui.lifted(true));
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn ended(&self, _session: &NSDraggingSession, _point: NSPoint, _operation: NSDragOperation) {
+            later(|ui, _| ui.lifted(false));
+        }
+    }
 );
 
 impl TileView {
+    // Picks the wallpaper up, to be dropped on a desktop, the lock screen or a folder.
+    fn lift(&self, event: &NSEvent) {
+        let ivars = self.ivars();
+        let Some(origin) = ivars.pressed.get() else { return };
+        let now = event.locationInWindow();
+        if (now.x - origin.x).hypot(now.y - origin.y) < DRAG_START {
+            return;
+        }
+        ivars.pressed.set(None);
+        let note = NSPasteboardItem::new();
+        note.setString_forType(&widgets::raw(&ivars.ident.to_string()), &drop::wallpaper());
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&*note));
+        let thumb = ivars.thumb.borrow().clone();
+        let shape = thumb.as_ref().map(|image| image.size()).filter(|size| size.width > 0.0 && size.height > 0.0);
+        let aspect = shape.map_or(TILE_ASPECT, |size| size.height / size.width);
+        let size = CGSize::new(LIFTED, LIFTED * aspect);
+        let point = self.convertPoint_fromView(now, None);
+        let origin = CGPoint::new(point.x - size.width / 2.0, point.y - size.height / 2.0);
+        let contents = thumb.as_deref().map(AsRef::<AnyObject>::as_ref);
+        unsafe { item.setDraggingFrame_contents(CGRect::new(origin, size), contents) };
+        let items = NSArray::from_retained_slice(&[item]);
+        self.beginDraggingSessionWithItems_event_source(&items, event, ProtocolObject::from_ref(self));
+    }
+
+    // The quickest way to a wallpaper: one click on the button that shows under the pointer.
+    fn offer(&self, on: bool) {
+        let ivars = self.ivars();
+        let on = on && ivars.ready.get() && !ivars.list.get();
+        if on && ivars.put.borrow().is_none() {
+            let button = widgets::compact(self.mtm(), "Set", Some(sel!(put:)), Some(self));
+            button.setControlSize(objc2_app_kit::NSControlSize::Regular);
+            button.setHidden(true);
+            button.setAlphaValue(0.0);
+            self.addSubview(&button);
+            *ivars.put.borrow_mut() = Some(button);
+        }
+        let Some(button) = ivars.put.borrow().clone() else { return };
+        let bottom = ivars.plate.frame().size.height;
+        button.setFrame(CGRect::new(CGPoint::new(10.0, bottom - PUT.height - 10.0), PUT));
+        widgets::reveal(&button, on);
+    }
+
     fn new(mtm: MainThreadMarker, index: usize, library: &Library, scope: Scope, theme: &Theme) -> Retained<Self> {
         let item = &library.items[index];
         let dark = is_dark(&objc2_app_kit::NSApplication::sharedApplication(mtm).effectiveAppearance());
@@ -240,6 +323,9 @@ impl TileView {
             list: Cell::new(false),
             fresh: Cell::new(true),
             stale: Cell::new(false),
+            ready: Cell::new(item.playable),
+            put: RefCell::new(None),
+            pressed: Cell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
@@ -371,6 +457,7 @@ impl TileView {
     fn hover(&self, on: bool) {
         let ivars = self.ivars();
         ivars.hovered.set(on);
+        self.offer(on);
         let scale = if on && !ivars.list.get() { 1.03 } else { 1.0 };
         CATransaction::begin();
         CATransaction::setAnimationDuration(0.22);
@@ -405,6 +492,7 @@ impl TileView {
         let ivars = self.ivars();
         ivars.index.set(index);
         let item = &library.items[index];
+        ivars.ready.set(item.playable);
         let known = ivars.thumb.borrow().as_ref().map(Retained::as_ptr);
         if let Some(thumb) = item.image.as_ref().filter(|thumb| known != Some(Retained::as_ptr(thumb))) {
             unsafe { ivars.image.setContents(Some(thumb)) };
@@ -536,6 +624,9 @@ pub fn kind_name(kind: ItemKind) -> &'static str {
 pub fn meta_line(item: &Item) -> String {
     let mut parts = vec![tr(kind_name(item.kind))];
     parts.extend(resolution(item));
+    if item.bytes > 0 {
+        parts.push(super::state::size_text(item.bytes));
+    }
     if item.kind == ItemKind::Video && item.duration > 0.0 {
         parts.push(duration(item.duration));
     }
@@ -567,30 +658,19 @@ define_class!(
     }
 );
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    struct ShadeView;
-
-    impl ShadeView {
-        #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, _point: CGPoint) -> Option<Retained<NSView>> {
-            None
-        }
-    }
-);
-
 pub struct WallIvars {
-    canvas: Retained<objc2_app_kit::NSBox>,
-    shade: Retained<ShadeView>,
+    shade: Retained<Passive>,
     fade: Retained<CAGradientLayer>,
     scroll: Retained<NSScrollView>,
     document: Retained<DocumentView>,
+    kinds: Retained<NSSegmentedControl>,
+    counted: RefCell<Vec<(Option<ItemKind>, usize)>>,
+    welcome: Retained<NSView>,
     empty: Retained<NSView>,
     status: Retained<NSView>,
     status_text: Retained<NSTextField>,
     status_fill: Retained<CALayer>,
-    target: Retained<ShadeView>,
+    target: Retained<Passive>,
     tiles: RefCell<Vec<Retained<TileView>>>,
     shown: RefCell<(Vec<ItemId>, bool)>,
     unlocked: Cell<bool>,
@@ -701,8 +781,73 @@ fn download_pill(mtm: MainThreadMarker, theme: &Theme) -> (Retained<NSView>, Ret
     return (status, status_text, status_fill);
 }
 
-fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<ShadeView> {
-    let target: Retained<ShadeView> = unsafe { msg_send![ShadeView::alloc(mtm), init] };
+fn way(
+    mtm: MainThreadMarker,
+    icon: &str,
+    title: &str,
+    note: &str,
+    action: Sel,
+    target: &AnyObject,
+) -> Retained<NSView> {
+    let glyph = widgets::symbol_view(mtm, icon, 26.0, &NSColor::controlAccentColor());
+    let button = widgets::button(mtm, title, None, action, target);
+    let note = widgets::label(mtm, note, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+    let stack = widgets::stack(mtm, &[&glyph, &button, &note], true, 12.0);
+    stack.setEdgeInsets(widgets::insets(20.0, 12.0, 16.0, 12.0));
+    let card = widgets::surface(mtm, &stack, 20.0, &NSColor::quaternarySystemFillColor(), None);
+    card.widthAnchor().constraintEqualToConstant(WAY).setActive(true);
+    return card;
+}
+
+// What an empty library shows: the three places wallpapers come from.
+fn welcome(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSStackView> {
+    let icon = NSImageView::new(mtm);
+    icon.setImage(objc2_app_kit::NSApplication::sharedApplication(mtm).applicationIconImage().as_deref());
+    icon.widthAnchor().constraintEqualToConstant(104.0).setActive(true);
+    icon.heightAnchor().constraintEqualToConstant(104.0).setActive(true);
+    let title = widgets::label(mtm, "Add your first wallpapers", 26.0, &Weight::Semibold, &NSColor::labelColor());
+    let hint = widgets::label(
+        mtm,
+        "Drop files anywhere in this window, or choose where to get them.",
+        14.0,
+        &Weight::Regular,
+        &NSColor::secondaryLabelColor(),
+    );
+    let ways = [
+        ("doc.badge.plus", "From Files…", "Videos, pictures and GIFs from this Mac", sel!(addFiles:)),
+        ("link.badge.plus", "From Video Link…", "YouTube, Vimeo and other sites", sel!(download:)),
+        (
+            "square.grid.3x3.topleft.filled",
+            "From the Workshop…",
+            "Live scenes of Wallpaper Engine",
+            sel!(showWorkshop:),
+        ),
+    ]
+    .map(|(icon, title, note, action)| way(mtm, icon, title, note, action, target));
+    let row = widgets::stack(mtm, &[&ways[0], &ways[1], &ways[2]], false, 14.0);
+    let stack = widgets::stack(mtm, &[&icon, &title, &hint, &row], true, 8.0);
+    stack.setAlignment(NSLayoutAttribute::CenterX);
+    stack.setCustomSpacing_afterView(28.0, &hint);
+    return stack;
+}
+
+fn kinds_control(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Retained<NSSegmentedControl> {
+    let labels: [Retained<NSString>; 1] = [widgets::ns("All")];
+    let control = unsafe {
+        NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_retained_slice(&labels),
+            NSSegmentSwitchTracking::SelectOne,
+            Some(target),
+            Some(sel!(kindChip:)),
+            mtm,
+        )
+    };
+    control.setSelectedSegmentBezelColor(Some(&theme.accent));
+    return control;
+}
+
+fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<Passive> {
+    let target = Passive::new(mtm);
     target.setWantsLayer(true);
     if let Some(layer) = target.layer() {
         layer.setCornerRadius(RADIUS);
@@ -724,8 +869,8 @@ fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<ShadeView> {
 }
 
 impl WallView {
-    pub fn new(mtm: MainThreadMarker, theme: &Theme) -> Retained<Self> {
-        let canvas = widgets::card(mtm, &theme.canvas, 0.0);
+    #[allow(clippy::too_many_lines)]
+    pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Retained<Self> {
         let scroll = NSScrollView::new(mtm);
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
@@ -734,6 +879,11 @@ impl WallView {
         let document: Retained<DocumentView> = unsafe { msg_send![DocumentView::alloc(mtm), init] };
         document.setWantsLayer(true);
         scroll.setDocumentView(Some(&document));
+        let kinds = kinds_control(mtm, theme, target);
+        document.addSubview(&kinds);
+        let welcome = welcome(mtm, target);
+        welcome.setHidden(true);
+        welcome.setAlphaValue(0.0);
         let icon = widgets::symbol_view(mtm, "photo.on.rectangle.angled", 34.0, &NSColor::tertiaryLabelColor());
         let title = widgets::label(mtm, "No Wallpapers", 17.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
         let hint = widgets::label(
@@ -748,18 +898,20 @@ impl WallView {
         empty.setHidden(true);
         empty.setAlphaValue(0.0);
         let (status, status_text, status_fill) = download_pill(mtm, theme);
-        let shade: Retained<ShadeView> = unsafe { msg_send![ShadeView::alloc(mtm), init] };
+        let shade = Passive::new(mtm);
         let fade = CAGradientLayer::new();
         fade.setStartPoint(CGPoint::new(0.5, 1.0));
         fade.setEndPoint(CGPoint::new(0.5, 0.0));
         shade.setLayer(Some(&fade));
         shade.setWantsLayer(true);
         let this = Self::alloc(mtm).set_ivars(WallIvars {
-            canvas: canvas.clone(),
             shade,
             fade,
             scroll,
             document,
+            kinds,
+            counted: RefCell::new(Vec::new()),
+            welcome: widgets::view(&welcome),
             empty: widgets::view(&empty),
             status,
             status_text,
@@ -775,9 +927,9 @@ impl WallView {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
-        this.addSubview(&canvas);
         this.addSubview(&ivars.scroll);
         this.addSubview(&ivars.empty);
+        this.addSubview(&ivars.welcome);
         this.addSubview(&ivars.shade);
         this.addSubview(&ivars.status);
         this.addSubview(&ivars.target);
@@ -786,12 +938,14 @@ impl WallView {
         this.paint(theme);
         ivars.status.setTranslatesAutoresizingMaskIntoConstraints(false);
         ivars.status.centerXAnchor().constraintEqualToAnchor(&this.centerXAnchor()).setActive(true);
-        ivars.status.bottomAnchor().constraintEqualToAnchor_constant(&this.bottomAnchor(), -18.0).setActive(true);
-        widgets::pin(&canvas, &this, 0.0);
+        let above = -(player::ROOM + 2.0);
+        ivars.status.bottomAnchor().constraintEqualToAnchor_constant(&this.bottomAnchor(), above).setActive(true);
         widgets::pin(&ivars.scroll, &this, 0.0);
-        ivars.empty.setTranslatesAutoresizingMaskIntoConstraints(false);
-        ivars.empty.centerXAnchor().constraintEqualToAnchor(&this.centerXAnchor()).setActive(true);
-        ivars.empty.centerYAnchor().constraintEqualToAnchor(&this.centerYAnchor()).setActive(true);
+        for note in [&ivars.empty, &ivars.welcome] {
+            note.setTranslatesAutoresizingMaskIntoConstraints(false);
+            note.centerXAnchor().constraintEqualToAnchor(&this.centerXAnchor()).setActive(true);
+            note.centerYAnchor().constraintEqualToAnchor(&this.centerYAnchor()).setActive(true);
+        }
         let options = NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::ActiveInKeyWindow
             | NSTrackingAreaOptions::InVisibleRect;
@@ -868,7 +1022,7 @@ impl WallView {
 
     pub fn paint(&self, theme: &Theme) {
         let ivars = self.ivars();
-        ivars.canvas.setFillColor(&theme.canvas);
+        ivars.kinds.setSelectedSegmentBezelColor(Some(&theme.accent));
         ivars.status_fill.setBackgroundColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
         if let Some(layer) = ivars.target.layer() {
             layer.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
@@ -902,17 +1056,46 @@ impl WallView {
         ));
     }
 
+    // Returns whether the row of kinds came or went, which moves everything below it.
+    fn show_kinds(&self, counts: Vec<(Option<ItemKind>, usize)>, chosen: Option<ItemKind>) -> bool {
+        let ivars = self.ivars();
+        let control = &ivars.kinds;
+        let shown = counts.len() > 2;
+        if *ivars.counted.borrow() != counts {
+            control.setSegmentCount(isize::try_from(counts.len()).unwrap_or(0));
+            for (segment, (kind, count)) in (0..).zip(&counts) {
+                let title = KINDS.iter().find(|(other, _)| other == kind).map_or("All", |(_, title)| *title);
+                let title = if kind.is_none() { "All" } else { title };
+                control.setLabel_forSegment(&widgets::raw(&format!("{} {count}", tr(title))), segment);
+            }
+            *ivars.counted.borrow_mut() = counts;
+            let size = control.fittingSize();
+            control.setFrame(CGRect::new(CGPoint::new(PADDING, CHIPS_TOP), size));
+        }
+        let at = ivars.counted.borrow().iter().position(|(kind, _)| *kind == chosen);
+        control.setSelectedSegment(at.and_then(|at| isize::try_from(at).ok()).unwrap_or(0));
+        let moved = control.isHidden() == shown;
+        control.setHidden(!shown);
+        return moved;
+    }
+
+    pub fn kind_at(&self, segment: isize) -> Option<ItemKind> {
+        let counted = self.ivars().counted.borrow();
+        return usize::try_from(segment).ok().and_then(|segment| counted.get(segment)).and_then(|(kind, _)| *kind);
+    }
+
     pub fn reload(
         &self,
         library: &Library,
+        filter: &Filter,
         visible: &[usize],
         selected: Option<usize>,
-        scope: Scope,
-        list: bool,
         theme: &Theme,
     ) {
         let mtm = self.mtm();
         let ivars = self.ivars();
+        let (scope, list) = (filter.scope, filter.list);
+        let moved = self.show_kinds(filter.counts(library), filter.kind);
         let key = (visible.iter().map(|index| library.items[*index].id).collect::<Vec<_>>(), list);
         let morph = *ivars.shown.borrow() != key;
         let sealing = ivars.unlocked.replace(library.unlocked) && !library.unlocked;
@@ -950,9 +1133,11 @@ impl WallView {
         }
         *ivars.tiles.borrow_mut() = tiles;
         ivars.list.set(list);
-        self.show_empty(visible.is_empty());
+        let bare = library.items.is_empty();
+        self.appear(&ivars.welcome, bare);
+        self.appear(&ivars.empty, visible.is_empty() && !bare);
         self.set_selected(selected);
-        self.relayout(morph, morph);
+        self.relayout(morph || moved, morph);
         for tile in entering {
             tile.fade(true);
         }
@@ -980,8 +1165,9 @@ impl WallView {
         }
     }
 
-    fn show_empty(&self, show: bool) {
-        let empty = self.ivars().empty.clone();
+    #[allow(clippy::unused_self)]
+    fn appear(&self, view: &Retained<NSView>, show: bool) {
+        let empty = view.clone();
         if show {
             if !empty.isHidden() && empty.alphaValue() >= 1.0 {
                 return;
@@ -1045,7 +1231,7 @@ impl WallView {
             let visible = clip.bounds();
             let rect = CGRect::new(
                 CGPoint::new(frame.origin.x, frame.origin.y - PADDING),
-                CGSize::new(frame.size.width, frame.size.height + PADDING * 2.0),
+                CGSize::new(frame.size.width, frame.size.height + PADDING * 2.0 + player::ROOM),
             );
             if rect.origin.y < visible.origin.y
                 || rect.origin.y + rect.size.height > visible.origin.y + visible.size.height
@@ -1096,7 +1282,7 @@ impl WallView {
             (columns as usize, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
         };
         ivars.columns.set(columns);
-        let top = 14.0;
+        let top = if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
         for (position, view) in tiles.iter().enumerate() {
             let column = (position % columns) as CGFloat;
             let row = (position / columns) as CGFloat;
@@ -1110,7 +1296,7 @@ impl WallView {
             );
         }
         let rows = tiles.len().div_ceil(columns) as CGFloat;
-        let total = top + rows * (height + gap) + PADDING;
+        let total = top + rows * (height + gap) + PADDING + player::ROOM;
         let visible = ivars.scroll.contentSize().height;
         ivars.document.setFrameSize(CGSize::new(width, total.max(visible)));
     }

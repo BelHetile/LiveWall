@@ -1,0 +1,195 @@
+//! Actions shared by the library, the full-size preview, and the desktop overview.
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
+use proto::{ApplyTarget, Request};
+
+use super::sidebar::Place;
+use super::state::{Page, Scope};
+use super::view::Target;
+use super::{Ui, submit, widgets};
+use crate::model::ItemId;
+
+impl Ui {
+    pub(super) fn go(&mut self, mtm: MainThreadMarker, place: Place) {
+        let page = match place {
+            Place::Page(Page::Library) => {
+                self.filter.folder = None;
+                Page::Library
+            }
+            Place::Page(Page::Desks) => Page::Desks,
+            Place::Page(Page::Workshop) => Page::Workshop,
+            Place::Folder(index) if self.library.folder_ids.get(index).is_some() => {
+                if self.library.sealed(index) {
+                    submit(|app| {
+                        app.request_unlock();
+                        None
+                    });
+                    self.sidebar.sync(&self.library, &self.filter, self.pages.page);
+                    return;
+                }
+                self.filter.folder = Some(index);
+                Page::Library
+            }
+            _ => return,
+        };
+        if page == Page::Workshop && self.workshop.is_none() {
+            let workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            self.pages.workshop.addSubview(&workshop.view);
+            widgets::pin(&workshop.view, &self.pages.workshop, 0.0);
+            self.workshop = Some(workshop);
+        }
+        self.pages.show(page);
+        if page == Page::Workshop
+            && let Some(workshop) = &mut self.workshop
+        {
+            workshop.sync_folders(&self.library);
+            workshop.sync(&self.library.steam);
+            workshop.open();
+        }
+        if page != Page::Library || self.selected.is_some_and(|i| !self.filter.visible(&self.library).contains(&i)) {
+            self.selected = None;
+        }
+        self.refresh(mtm);
+        self.focus_page();
+    }
+
+    pub(super) fn focus_page(&self) {
+        let view: &NSView = match self.pages.page {
+            Page::Library => &self.wall,
+            Page::Desks => &self.pages.desks,
+            Page::Stage => &self.pages.stage.view,
+            Page::Workshop => {
+                let Some(workshop) = &self.workshop else { return };
+                &workshop.search
+            }
+        };
+        self.window.makeFirstResponder(Some(view));
+    }
+
+    pub(super) fn stage(&mut self, mtm: MainThreadMarker, index: usize) {
+        if !self.filter.visible(&self.library).contains(&index) {
+            return;
+        }
+        self.selected = Some(index);
+        self.pages.show(Page::Stage);
+        self.refresh(mtm);
+        self.focus_page();
+    }
+
+    pub(super) fn stage_step(&mut self, mtm: MainThreadMarker, delta: isize) {
+        let visible = self.filter.visible(&self.library);
+        let Some(at) = self.selected.and_then(|selected| visible.iter().position(|i| *i == selected)) else { return };
+        let next = if delta < 0 { if at == 0 { visible.len() - 1 } else { at - 1 } } else { (at + 1) % visible.len() };
+        self.stage(mtm, visible[next]);
+    }
+
+    pub(super) fn leave_stage(&mut self, mtm: MainThreadMarker) {
+        self.pages.show(Page::Library);
+        self.refresh(mtm);
+        self.focus_page();
+        if let Some(index) = self.selected {
+            self.wall.reveal(index);
+        }
+    }
+
+    pub(super) fn file_away(&self, item: ItemId, place: Place) {
+        if self.library.position(item).is_none() {
+            return;
+        }
+        let folder = match place {
+            Place::Page(Page::Library) => None,
+            Place::Folder(index) if !self.library.sealed(index) => {
+                let Some(id) = self.library.folder_ids.get(index) else { return };
+                Some(id.to_string())
+            }
+            _ => return,
+        };
+        submit(move |app| Some(app.dispatch(&Request::LibraryMove { ids: vec![item.to_string()], folder })));
+    }
+
+    pub(super) fn lifted(&self, on: bool) {
+        self.pages.shelf.show(on, &self.library, &self.look.colors, &self.actions);
+        self.pages.player.view.setHidden(on || self.pages.page == Page::Stage);
+    }
+
+    pub(super) fn find_item(&mut self, mtm: MainThreadMarker, index: usize) {
+        if self.library.items.get(index).is_none() {
+            return;
+        }
+        self.filter.folder = None;
+        self.filter.kind = None;
+        self.filter.query.clear();
+        self.toolbar.search.setStringValue(&widgets::raw(""));
+        self.pages.show(Page::Library);
+        self.selected = Some(index);
+        self.refresh(mtm);
+        self.focus_page();
+        self.wall.reveal(index);
+    }
+
+    pub(super) fn choose_desk(&mut self, mtm: MainThreadMarker, target: Target) {
+        if let Target::Desktop(space) = target {
+            self.filter.scope = Scope::Space(space);
+        }
+        if let Some(index) = self.library.shown(target) {
+            self.find_item(mtm, index);
+        } else {
+            self.go(mtm, Place::Page(Page::Library));
+        }
+    }
+
+    pub(super) fn put(&self, item: ItemId, target: Target) {
+        self.change_desk(Some(item), target);
+    }
+
+    pub(super) fn change_desk(&self, item: Option<ItemId>, target: Target) {
+        if item.is_some_and(|id| self.library.position(id).is_none()) {
+            return;
+        }
+        if target == Target::Lock {
+            submit(move |app| Some(app.set_lock(item.map(|id| (id, None)))));
+            return;
+        }
+        let everywhere = target == Target::All;
+        let target = match target {
+            Target::All => ApplyTarget::Default,
+            Target::Desktop(space) => {
+                let Some(space) = self.library.spaces.get(space).cloned() else { return };
+                ApplyTarget::Space { space }
+            }
+            Target::Lock => return,
+        };
+        submit(move |app| Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None)));
+    }
+
+    pub(super) fn lock_follow(&self) {
+        if self.library.find(Target::Lock).is_some() {
+            self.change_desk(None, Target::Lock);
+        } else if let Some(index) = self.library.effective(self.library.current) {
+            self.put(self.library.items[index].id, Target::Lock);
+        }
+    }
+
+    pub(super) fn desk_menu(&mut self, mtm: MainThreadMarker, target: Target) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let mut choices = Vec::new();
+        for item in &self.library.items {
+            let Ok(tag) = isize::try_from(choices.len()) else { break };
+            let entry = widgets::menu_item(mtm, "", objc2::sel!(assignDesk:), Some(&self.actions), tag, None);
+            entry.setTitle(&widgets::raw(&item.title));
+            entry.setEnabled(item.playable);
+            choices.push(item.id);
+            menu.addItem(&entry);
+        }
+        if choices.is_empty() {
+            let entry = NSMenuItem::new(mtm);
+            entry.setTitle(&widgets::ns("No wallpapers"));
+            entry.setEnabled(false);
+            menu.addItem(&entry);
+        }
+        self.desk_choices = Some((target, choices));
+        menu
+    }
+}

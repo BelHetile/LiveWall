@@ -124,18 +124,105 @@ define_class!(
 
         #[unsafe(method(find:))]
         fn find(&self, _sender: Option<&AnyObject>) {
-            update(|ui, _| {
-                ui.window.makeFirstResponder(Some(&ui.toolbar.search));
+            update(|ui, mtm| {
+                if ui.pages.page == super::state::Page::Workshop {
+                    ui.focus_page();
+                } else {
+                    if ui.pages.page != super::state::Page::Library {
+                        ui.go(mtm, super::sidebar::Place::Page(super::state::Page::Library));
+                    }
+                    ui.window.makeFirstResponder(Some(&ui.toolbar.search));
+                }
             });
         }
 
         #[unsafe(method(deselect:))]
         fn deselect(&self, _sender: Option<&AnyObject>) {
-            update(|ui, _| ui.select(None));
+            update(|ui, mtm| {
+                if ui.pages.page == super::state::Page::Stage { ui.leave_stage(mtm); } else { ui.select(None); }
+            });
         }
     }
 
     impl Actions {
+        #[unsafe(method(kindChip:))]
+        fn kind_chip(&self, sender: &NSSegmentedControl) {
+            let at = sender.selectedSegment();
+            commit(|ui| ui.filter.kind = ui.wall.kind_at(at));
+        }
+
+        #[unsafe(method(command:))]
+        fn player_command(&self, sender: &NSButton) {
+            if let Some(action) = usize::try_from(sender.tag()).ok().and_then(|i| HotkeyAction::ALL.get(i)).copied() {
+                post(Event::Hotkey(action));
+            }
+        }
+
+        #[unsafe(method(lockFollow:))]
+        fn lock_follow(&self, _sender: Option<&AnyObject>) {
+            update(|ui, _| ui.lock_follow());
+        }
+
+        #[unsafe(method(leaveStage:))]
+        fn leave_stage(&self, _sender: Option<&AnyObject>) {
+            later(Ui::leave_stage);
+        }
+
+        #[unsafe(method(previewWallpaper:))]
+        fn preview_wallpaper(&self, _sender: Option<&AnyObject>) {
+            update(|ui, mtm| {
+                if let Some(index) = ui.selected { ui.stage(mtm, index); }
+            });
+        }
+
+        #[unsafe(method(deskChange:))]
+        fn desk_change(&self, sender: &NSButton) {
+            use super::view::Target;
+            let target = Target::from_tag(sender.tag());
+            let mut menu = None;
+            update(|ui, mtm| menu = Some(ui.desk_menu(mtm, target)));
+            if let Some(menu) = menu {
+                toolbar::drop_down(sender, &menu);
+                update(|ui, _| ui.desk_choices = None);
+            }
+        }
+
+        #[unsafe(method(assignDesk:))]
+        fn assign_desk(&self, sender: &NSMenuItem) {
+            let Ok(index) = usize::try_from(sender.tag()) else { return };
+            update(|ui, _| {
+                if let Some((target, choices)) = &ui.desk_choices && let Some(id) = choices.get(index) {
+                    ui.put(*id, *target);
+                }
+            });
+        }
+
+        #[unsafe(method(deskReset:))]
+        fn desk_reset(&self, sender: &NSButton) {
+            let target = view::Target::from_tag(sender.tag());
+            update(|ui, _| ui.change_desk(None, target));
+        }
+
+        #[unsafe(method(folderAt:))]
+        fn folder_at(&self, sender: &NSMenuItem) {
+            let Some((index, tag)) = super::sidebar::from_folder_tag(sender.tag()) else { return };
+            let Some((id, lock)) = UI.with_borrow(|slot| {
+                let ui = slot.as_ref()?;
+                Some((*ui.library.folder_ids.get(index)?, *ui.library.locks.get(index)?))
+            }) else { return };
+            if sealed(index) { unlock(); return; }
+            let (locked, hidden) = match tag {
+                TAG_RENAME_FOLDER => return dialogs::rename_folder(self.mtm(), id),
+                TAG_DELETE_FOLDER => return dialogs::delete_folder(self.mtm(), id),
+                TAG_ICON_FOLDER => return dialogs::icon_picker(self.mtm(), id),
+                TAG_LOCK_FOLDER => (Some(true), None),
+                TAG_UNLOCK_FOLDER => (Some(false), None),
+                super::state::TAG_HIDE_FOLDER => (None, Some(!lock.hidden)),
+                _ => return,
+            };
+            submit(move |app| Some(app.set_folder_lock(id, locked, hidden)));
+        }
+
         #[unsafe(method(addFiles:))]
         fn add_files(&self, sender: &NSMenuItem) {
             dialogs::add_files(self.mtm(), sender.tag() == 1);
@@ -622,9 +709,11 @@ fn validate(item: &NSMenuItem) -> bool {
     if action != Some(sel!(togglePrivacy:)) {
         return true;
     }
-    if let Some((unlocked, guarded)) =
-        app::with(|app| (app.is_unlocked(), app.library().folders.iter().any(|folder| folder.locked)))
-    {
+    if let Some((unlocked, guarded)) = UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let library = &slot.as_ref()?.library;
+        Some((library.unlocked, library.has_locked))
+    }) {
         item.setTitle(&ns(privacy_title(unlocked)));
         item.setKeyEquivalent(&ns(if unlocked { PRIVACY_KEY } else { "" }));
         item.setHidden(!guarded);

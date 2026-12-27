@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::ChildStderr;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -20,6 +20,7 @@ pub trait Lifecycle: Clone + Send + 'static {
 
 struct Record<S> {
     state: S,
+    generation: Arc<()>,
     cancel: Option<Arc<Notify>>,
     cancelled: bool,
 }
@@ -47,7 +48,7 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
         if records.get(&key).is_some_and(|record| !record.state.is_terminal()) {
             return false;
         }
-        records.insert(key, Record { state: S::queued(), cancel: None, cancelled: false });
+        records.insert(key, Record { state: S::queued(), generation: Arc::new(()), cancel: None, cancelled: false });
         return true;
     }
 
@@ -83,6 +84,11 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
         if let Ok(mut records) = self.records.lock()
             && let Some(record) = records.get_mut(key)
         {
+            // Cancellation can arrive after the queue check but before the worker hands
+            // us its Notify. Preserve it as a permit for the worker's first wait.
+            if record.cancelled {
+                notify.notify_one();
+            }
             record.cancel = Some(notify);
         }
     }
@@ -115,33 +121,60 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
         }
         if record.state.is_queued() {
             record.state = S::cancelled();
-            self.evict(key);
+            self.schedule_eviction(key.clone(), Arc::clone(&record.generation));
         }
     }
 
     pub fn evict(&self, key: &K) {
-        let records = Arc::clone(&self.records);
-        let key = key.clone();
+        if let Ok(records) = self.records.lock()
+            && let Some(record) = records.get(key).filter(|record| record.state.is_terminal())
+        {
+            self.schedule_eviction(key.clone(), Arc::clone(&record.generation));
+        }
+    }
+
+    fn schedule_eviction(&self, key: K, generation: Arc<()>) {
+        let jobs = self.clone();
         self.handle.spawn(async move {
             tokio::time::sleep(EVICT_AFTER).await;
-            if let Ok(mut records) = records.lock()
-                && records.get(&key).is_none_or(|record| record.state.is_terminal())
-            {
-                records.remove(&key);
-            }
+            jobs.evict_generation(&key, &generation);
         });
+    }
+
+    fn evict_generation(&self, key: &K, generation: &Arc<()>) {
+        if let Ok(mut records) = self.records.lock()
+            && records
+                .get(key)
+                .is_some_and(|record| Arc::ptr_eq(&record.generation, generation) && record.state.is_terminal())
+        {
+            records.remove(key);
+        }
     }
 }
 
+// Helpers may write diagnostics for hours. Drain the pipe to prevent stalls, but keep
+// only its tail: failure_reason needs the last useful line, not the whole job log.
+const STDERR_TAIL: usize = 64 * 1024;
+
+async fn stderr_tail(mut reader: impl AsyncRead + Unpin) -> String {
+    let mut tail = VecDeque::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let discard = (tail.len() + n).saturating_sub(STDERR_TAIL);
+        tail.drain(..discard);
+        tail.extend(&chunk[..n]);
+    }
+    String::from_utf8_lossy(tail.make_contiguous()).into_owned()
+}
+
 pub fn drain_stderr(handle: &Handle, stderr: Option<ChildStderr>) -> Option<JoinHandle<String>> {
-    return stderr.map(|stderr| {
-        handle.spawn(async move {
-            let mut text = String::new();
-            let mut reader = BufReader::new(stderr);
-            let _ = reader.read_to_string(&mut text).await;
-            return text;
-        })
-    });
+    stderr.map(|stderr| handle.spawn(stderr_tail(stderr)))
 }
 
 pub async fn join_stderr(task: Option<JoinHandle<String>>) -> String {
@@ -159,4 +192,70 @@ pub fn failure_reason(stderr: &str, tool: &str) -> String {
         }
     }
     return format!("{tool} failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum State {
+        Queued,
+        Running,
+        Cancelled,
+    }
+
+    impl Lifecycle for State {
+        fn queued() -> Self {
+            Self::Queued
+        }
+        fn cancelled() -> Self {
+            Self::Cancelled
+        }
+        fn is_queued(&self) -> bool {
+            *self == Self::Queued
+        }
+        fn is_terminal(&self) -> bool {
+            *self == Self::Cancelled
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_between_queue_check_and_registration_reaches_worker() {
+        let jobs = Registry::<u8, State>::new(Handle::current());
+        assert!(jobs.insert(1));
+        assert!(!jobs.take_cancelled(&1));
+        jobs.set_state(&1, State::Running);
+        jobs.cancel(&1);
+        let notify = Arc::new(Notify::new());
+        jobs.register_cancel(&1, Arc::clone(&notify));
+        tokio::time::timeout(Duration::from_secs(1), notify.notified()).await.expect("stored cancellation");
+    }
+
+    #[tokio::test]
+    async fn previous_eviction_does_not_remove_a_finished_retry() {
+        let jobs = Registry::<u8, State>::new(Handle::current());
+        let generation = || Arc::clone(&jobs.records.lock().expect("lock").get(&1).expect("record").generation);
+        assert!(jobs.insert(1));
+        let original = generation();
+        jobs.finish(&1, State::Cancelled);
+        assert!(jobs.insert(1));
+        let retry = generation();
+        jobs.finish(&1, State::Cancelled);
+        // Run both timers' callbacks explicitly; no waiting or timing assumptions.
+        jobs.evict_generation(&1, &original);
+        assert!(matches!(jobs.status(&1), Some(State::Cancelled)));
+        jobs.evict_generation(&1, &retry);
+        assert!(jobs.status(&1).is_none());
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_last_failure_even_after_large_or_non_utf8_output() {
+        let mut bytes = vec![b'x'; 3 * STDERR_TAIL];
+        bytes.extend_from_slice(b"\nprogress\xff\nlast error\n");
+        let text = stderr_tail(bytes.as_slice()).await;
+        assert!(text.len() <= STDERR_TAIL + 2, "one invalid byte expands to a replacement character");
+        assert_eq!(failure_reason(&text, "helper"), "last error");
+        assert!(text.contains("progress\u{fffd}"));
+    }
 }
