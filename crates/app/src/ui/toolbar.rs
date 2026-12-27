@@ -28,7 +28,7 @@ use crate::i18n::{self, Arg, key, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Filter, KINDS, Layout, Scope, Sort, duration, showing};
 use crate::ui::view::{Download, Library, Stage, Status};
-use crate::ui::{controls, dialogs, motion, ns};
+use crate::ui::{controls, dialogs, filters, motion, ns};
 
 pub struct DelegateIvars {
     items: Vec<(Retained<NSString>, Retained<NSToolbarItem>)>,
@@ -67,6 +67,11 @@ define_class!(
             if let Some((kind, _)) = usize::try_from(sender.tag()).ok().and_then(|index| KINDS.get(index)) {
                 crate::ui::set_kind(*kind);
             }
+        }
+
+        #[unsafe(method(within:))]
+        fn within(&self, sender: &NSMenuItem) {
+            crate::ui::set_within(sender.tag());
         }
 
         #[unsafe(method(search:))]
@@ -170,6 +175,7 @@ pub struct Toolbar {
     search: Retained<NSSearchToolbarItem>,
     sorts: Vec<Retained<NSMenuItem>>,
     kinds: Vec<Retained<NSMenuItem>>,
+    folders: Retained<NSMenuItem>,
     desktop: Retained<NSButton>,
     chain: Retained<NSButton>,
     link: Retained<NSMenuItem>,
@@ -178,7 +184,7 @@ pub struct Toolbar {
     desktop_shown: Shown,
     lock_shown: Shown,
     status: StatusBadge,
-    _delegate: Retained<ToolbarDelegate>,
+    delegate: Retained<ToolbarDelegate>,
 }
 
 impl Toolbar {
@@ -194,7 +200,8 @@ impl Toolbar {
         sort.setToolTip(Some(&ns(&tr("Sort & Filter"))));
         let sorts = choices(mtm, Sort::ALL.iter().map(|(_, title)| *title), sel!(sort:));
         let kinds = choices(mtm, KINDS.iter().map(|(_, title)| *title), sel!(kind:));
-        sort.setMenu(&sort_menu(mtm, &sorts, &kinds));
+        let folders = controls::menu_item(mtm, &tr("Folder"), None, None);
+        sort.setMenu(&sort_menu(mtm, &sorts, &kinds, &folders));
         let layout = layout_group(mtm);
         let search = NSSearchToolbarItem::initWithItemIdentifier(
             NSSearchToolbarItem::alloc(mtm),
@@ -305,6 +312,7 @@ impl Toolbar {
             search,
             sorts,
             kinds,
+            folders,
             desktop,
             chain,
             link,
@@ -313,7 +321,7 @@ impl Toolbar {
             desktop_shown: Cell::new(None),
             lock_shown: Cell::new(None),
             status,
-            _delegate: delegate,
+            delegate,
         };
     }
 }
@@ -360,6 +368,9 @@ impl Toolbar {
         for (item, (kind, _)) in self.kinds.iter().zip(KINDS) {
             item.setState(controls::state(filter.kind == kind));
         }
+        let folders = filters::folder_menu(mtm, library, filter, &self.delegate, sel!(within:));
+        self.folders.setSubmenu(Some(&folders));
+        self.folders.setHidden(filter.folder.is_some());
         let desktop = desktop_item(library, filter.scope);
         show_wallpaper(
             &self.desktop,
@@ -882,6 +893,7 @@ fn sort_menu(
     mtm: MainThreadMarker,
     sorts: &[Retained<NSMenuItem>],
     kinds: &[Retained<NSMenuItem>],
+    folders: &NSMenuItem,
 ) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
@@ -896,6 +908,7 @@ fn sort_menu(
     for item in kinds {
         menu.addItem(item);
     }
+    menu.addItem(folders);
     return menu;
 }
 

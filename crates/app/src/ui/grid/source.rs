@@ -2,17 +2,20 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSBeep, NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
+    NSBeep, NSButton, NSCollectionView, NSCollectionViewDataSource, NSCollectionViewDelegate,
     NSCollectionViewFlowLayout, NSCollectionViewItem, NSControlTextEditingDelegate,
     NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont,
-    NSIndexPathNSCollectionViewAdditions, NSMenu, NSPasteboardWriting, NSResponder, NSTableColumn,
-    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView,
+    NSIndexPathNSCollectionViewAdditions, NSMenu, NSMenuItem, NSPasteboardWriting, NSResponder,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView,
 };
-use objc2_core_foundation::{CGFloat, CGSize};
+use objc2_core_foundation::{CGFloat, CGPoint, CGSize};
 use objc2_foundation::{
-    NSEdgeInsets, NSIndexPath, NSNotification, NSObject, NSObjectProtocol, NSSet,
+    NSArray, NSEdgeInsets, NSIndexPath, NSNotification, NSObject, NSObjectProtocol, NSSet,
+    NSSortDescriptor,
 };
 
 use crate::app::Parts;
@@ -21,8 +24,8 @@ use crate::ui::controls::{
     KEY_COMMA, KEY_DELETE, KEY_DIGITS, KEY_ENTER, KEY_ESCAPE, KEY_FORWARD_DELETE, KEY_GRAVE,
     KEY_PERIOD, KEY_RETURN, KEY_SPACE,
 };
-use crate::ui::state::Scope;
-use crate::ui::{context, frame, ns, toggle_play, update};
+use crate::ui::state::{Column, KINDS, Scope, Sort};
+use crate::ui::{Ui, context, filters, frame, ns, toggle_play, update};
 
 use super::list::list_cell;
 use super::tile::{Tile, meta_font, tile_size, title_font};
@@ -72,6 +75,30 @@ define_class!(
                 place(None);
             }
         }
+
+        #[unsafe(method(filterFolders:))]
+        fn filter_folders(&self, sender: &NSButton) {
+            self.pop_up(sender, |ui, mtm, target| {
+                filters::folder_menu(mtm, &ui.library, &ui.filter, target, sel!(within:))
+            });
+        }
+
+        #[unsafe(method(filterKinds:))]
+        fn filter_kinds(&self, sender: &NSButton) {
+            self.pop_up(sender, |ui, mtm, target| filters::kind_menu(mtm, &ui.filter, target, sel!(kind:)));
+        }
+
+        #[unsafe(method(within:))]
+        fn within(&self, sender: &NSMenuItem) {
+            crate::ui::set_within(sender.tag());
+        }
+
+        #[unsafe(method(kind:))]
+        fn kind(&self, sender: &NSMenuItem) {
+            if let Some((kind, _)) = usize::try_from(sender.tag()).ok().and_then(|index| KINDS.get(index)) {
+                crate::ui::set_kind(*kind);
+            }
+        }
     }
 
     unsafe impl NSTableViewDataSource for GridSource {
@@ -84,14 +111,36 @@ define_class!(
         fn list_writer(&self, _table: &NSTableView, row: isize) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
             self.writer(row)
         }
+
+        #[unsafe(method(tableView:sortDescriptorsDidChange:))]
+        fn sorted(&self, table: &NSTableView, _old: &NSArray<NSSortDescriptor>) {
+            if self.ivars().syncing.get() {
+                return;
+            }
+            if let Some(sort) = table.sortDescriptors().firstObject()
+                && let Some(column) = sort.key().and_then(|key| Column::from_id(&key.to_string()))
+            {
+                crate::ui::set_sort(Sort::new(column, sort.ascending()));
+            }
+        }
     }
 
     unsafe impl NSTableViewDelegate for GridSource {
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
         fn row_view(&self, _table: &NSTableView, column: Option<&NSTableColumn>, row: isize) -> Option<Retained<NSView>> {
             let cell = usize::try_from(row).ok().and_then(|row| self.ivars().cells.borrow().get(row).cloned());
-            let identifier = column.map(|column| column.identifier().to_string()).unwrap_or_default();
-            cell.map(|cell| list_cell(self.mtm(), &cell, &identifier))
+            let column = column.and_then(|column| Column::from_id(&column.identifier().to_string()));
+            cell.zip(column).map(|(cell, column)| list_cell(self.mtm(), &cell, column))
+        }
+
+        #[unsafe(method(tableViewColumnDidResize:))]
+        fn column_resized(&self, _notification: &NSNotification) {
+            self.place_filters();
+        }
+
+        #[unsafe(method(tableViewColumnDidMove:))]
+        fn column_moved(&self, _notification: &NSNotification) {
+            self.place_filters();
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
@@ -348,6 +397,25 @@ impl GridSource {
         return usize::try_from(index)
             .ok()
             .and_then(|index| self.ivars().ids.borrow().get(index).copied());
+    }
+
+    fn place_filters(&self) {
+        if let Some(header) = self.ivars().table.headerView() {
+            header.setNeedsLayout(true);
+        }
+    }
+
+    fn pop_up(
+        &self,
+        button: &NSButton,
+        build: impl FnOnce(&Ui, MainThreadMarker, &AnyObject) -> Retained<NSMenu>,
+    ) {
+        let mut menu = None;
+        update(|ui, mtm| menu = Some(build(ui, mtm, self)));
+        if let Some(menu) = menu {
+            let below = CGPoint::new(0.0, button.bounds().size.height);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(button));
+        }
     }
 
     fn writer(&self, index: isize) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {

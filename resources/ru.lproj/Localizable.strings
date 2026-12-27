@@ -50,7 +50,7 @@
 	<string>Все</string>
 	<key>All Desktops</key>
 	<string>Все рабочие столы</string>
-	<key>All Kinds</key>
+	<key>All Types</key>
 	<string>Все типы</string>
 	<key>All Wallpapers</key>
 	<string>Все обои</string>
@@ -606,12 +606,24 @@
 	<string>Мелкими значками</string>
 	<key>Name</key>
 	<string>Название</string>
-	<key>Kind</key>
+	<key>Type</key>
 	<string>Тип</string>
-	<key>Resolution</key>
-	<string>Разрешение</string>
-	<key>Size</key>
-	<string>Размер</string>
+	<key>Folder</key>
+	<string>Папка</string>
+	<key>Filter by Folder</key>
+	<string>Фильтр по папке</string>
+	<key>Filter by Type</key>
+	<string>Фильтр по типу</string>
+	<key>All Folders</key>
+	<string>Все папки</string>
+	<key>Folder (A–Z)</key>
+	<string>Папка (А–Я)</string>
+	<key>Folder (Z–A)</key>
+	<string>Папка (Я–А)</string>
+	<key>Type (A–Z)</key>
+	<string>Тип (А–Я)</string>
+	<key>Type (Z–A)</key>
+	<string>Тип (Я–А)</string>
 	<key>Date Added</key>
 	<string>Дата добавления</string>
 	<key>Placement</key>

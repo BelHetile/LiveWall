@@ -2,32 +2,34 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSColor, NSDraggingImageComponent, NSEvent, NSFont, NSLineBreakMode, NSMenu, NSResponder,
-    NSStackView, NSTableCellView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewStyle, NSView,
+    NSColor, NSDraggingImageComponent, NSEvent, NSFont, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSMenu, NSResponder, NSStackView, NSTableCellView, NSTableColumn, NSTableView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewStyle, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSSortDescriptor};
 use objc2_quartz_core::{CALayer, kCAGravityResizeAspectFill};
 
-use crate::i18n::{self, tr};
+use crate::i18n::tr;
+use crate::ui::state::Column;
 use crate::ui::{layout, ns};
 
-use super::Cell;
 use super::source::{context_menu, handle_key};
 use super::tile::{Thumb, label, mark_view, progress_bar, with_thumbnail};
+use super::{Cell, Folder};
 
 const ROW_HEIGHT: CGFloat = 36.0;
 const ROW_THUMB: CGSize = CGSize::new(48.0, 30.0);
 const ROW_RADIUS: CGFloat = 4.0;
-const NAME: &str = "name";
+const DASH: &str = "—";
 const BAR_WIDTH: CGFloat = 80.0;
-const COLUMNS: [(&str, &str, CGFloat); 5] = [
-    ("kind", i18n::key("Kind"), 100.0),
-    ("length", i18n::key("Duration"), 100.0),
-    ("resolution", i18n::key("Resolution"), 100.0),
-    ("size", i18n::key("Size"), 80.0),
-    ("added", i18n::key("Date Added"), 130.0),
+const ICON: CGFloat = 16.0;
+const ICON_GAP: CGFloat = 5.0;
+const COLUMNS: [(Column, CGFloat, CGFloat); 4] = [
+    (Column::Name, 260.0, 160.0),
+    (Column::Folder, 160.0, 100.0),
+    (Column::Kind, 100.0, 90.0),
+    (Column::Added, 130.0, 50.0),
 ];
 
 define_class!(
@@ -83,23 +85,39 @@ pub(super) fn list_table(mtm: MainThreadMarker) -> Retained<NSTableView> {
     table.setColumnAutoresizingStyle(
         NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle,
     );
-    let name = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(NAME));
-    name.setTitle(&ns(&tr("Name")));
-    name.setMinWidth(160.0);
-    name.setWidth(260.0);
-    table.addTableColumn(&name);
-    for (identifier, title, width) in COLUMNS {
-        let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(identifier));
-        column.setTitle(&ns(&tr(title)));
-        column.setWidth(width);
-        column.setMinWidth(50.0);
-        table.addTableColumn(&column);
+    for (column, width, minimum) in COLUMNS {
+        let id = ns(column.id());
+        let sort =
+            NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&id), column != Column::Added);
+        let entry = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &id);
+        entry.setTitle(&ns(&tr(column.title())));
+        entry.setMinWidth(minimum);
+        entry.setWidth(width);
+        entry.setSortDescriptorPrototype(Some(&sort));
+        table.addTableColumn(&entry);
     }
     return table;
 }
 
-pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) -> Retained<NSView> {
-    let view: Retained<NSTableCellView> = if identifier == NAME {
+fn folder_icon(
+    mtm: MainThreadMarker,
+    folder: &Folder,
+    fallback: &NSColor,
+) -> Retained<NSImageView> {
+    let icon = NSImageView::new(mtm);
+    icon.setTranslatesAutoresizingMaskIntoConstraints(false);
+    icon.setImage(folder.image.as_deref());
+    icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    icon.setContentTintColor(Some(folder.tint.as_deref().unwrap_or(fallback)));
+    layout::fixed_width(&icon, ICON);
+    icon.heightAnchor()
+        .constraintEqualToConstant(ICON)
+        .setActive(true);
+    return icon;
+}
+
+pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, column: Column) -> Retained<NSView> {
+    let view: Retained<NSTableCellView> = if column == Column::Name {
         let named: Retained<NameCell> = unsafe { msg_send![NameCell::alloc(mtm), init] };
         Retained::into_super(named)
     } else {
@@ -114,19 +132,33 @@ pub(super) fn list_cell(mtm: MainThreadMarker, cell: &Cell, identifier: &str) ->
         view.addSubview(&text);
         return text;
     };
-    if identifier != NAME {
-        let value = match identifier {
-            "kind" => &cell.kind,
-            "length" => &cell.length,
-            "resolution" => &cell.resolution,
-            "size" => &cell.size,
+    if column != Column::Name {
+        let folder = cell.folder.as_ref().filter(|_| column == Column::Folder);
+        let value = match column {
+            Column::Folder => folder.map_or(DASH, |folder| &folder.name),
+            Column::Kind => &cell.kind,
             _ => &cell.added,
         };
         let field = text(value, &secondary);
-        field
-            .leadingAnchor()
-            .constraintEqualToAnchor(&view.leadingAnchor())
-            .setActive(true);
+        if let Some(folder) = folder {
+            let icon = folder_icon(mtm, folder, &secondary);
+            view.addSubview(&icon);
+            icon.leadingAnchor()
+                .constraintEqualToAnchor(&view.leadingAnchor())
+                .setActive(true);
+            icon.centerYAnchor()
+                .constraintEqualToAnchor(&view.centerYAnchor())
+                .setActive(true);
+            field
+                .leadingAnchor()
+                .constraintEqualToAnchor_constant(&icon.trailingAnchor(), ICON_GAP)
+                .setActive(true);
+        } else {
+            field
+                .leadingAnchor()
+                .constraintEqualToAnchor(&view.leadingAnchor())
+                .setActive(true);
+        }
         field
             .trailingAnchor()
             .constraintLessThanOrEqualToAnchor(&view.trailingAnchor())

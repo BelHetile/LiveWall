@@ -45,6 +45,7 @@ objc2-foundation = { workspace = true, features = [
   "NSIndexSet",
   "NSIndexPath",
   "NSSet",
+  "NSSortDescriptor",
   "NSOperation",
   "NSTimer",
   "NSDate",

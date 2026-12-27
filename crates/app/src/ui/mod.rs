@@ -1,6 +1,7 @@
 mod context;
 mod controls;
 mod dialogs;
+mod filters;
 mod folders;
 mod grid;
 mod inspector;
@@ -43,7 +44,7 @@ use crate::app::{self, App};
 use crate::i18n::{Arg, tr, trf};
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
-use crate::ui::state::{Filter, Layout, Scope, Sort};
+use crate::ui::state::{Column, Filter, Layout, Scope, Sort, Within};
 use crate::ui::view::{Library, Thumbs};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -96,6 +97,16 @@ impl Ui {
                     .position(|other| *other == id)
             })
             .filter(|index| !self.library.sealed(*index));
+        if let Within::Folder(id) = self.filter.within
+            && self
+                .library
+                .folder_ids
+                .iter()
+                .position(|other| *other == id)
+                .is_none_or(|index| self.library.sealed(index))
+        {
+            self.filter.within = Within::All;
+        }
         if let Scope::Space(space) = self.filter.scope
             && space >= self.library.desktops
         {
@@ -127,6 +138,7 @@ impl Ui {
     fn reveal_item(&mut self, mtm: MainThreadMarker, index: usize) {
         if !self.filter.visible(&self.library).contains(&index) {
             self.filter.folder = None;
+            self.filter.within = Within::All;
             self.filter.kind = None;
             self.filter.query.clear();
             self.toolbar.show_query("");
@@ -294,7 +306,8 @@ fn initial_filter(library: &Library) -> Filter {
     return Filter {
         scope,
         folder,
-        sort: Sort::NameAscending,
+        within: Within::All,
+        sort: Sort::new(Column::Name, true),
         kind: None,
         query: env("LW_UI_SEARCH").unwrap_or_default(),
         layout: match env("LW_UI_LAYOUT").as_deref() {
@@ -485,6 +498,16 @@ fn set_kind(kind: Option<ItemKind>) {
     update(|ui, mtm| {
         if ui.filter.kind != kind {
             ui.filter.kind = kind;
+            ui.refresh(mtm);
+        }
+    });
+}
+
+fn set_within(tag: isize) {
+    update(|ui, mtm| {
+        let within = Within::from_tag(tag, &ui.library);
+        if ui.filter.within != within {
+            ui.filter.within = within;
             ui.refresh(mtm);
         }
     });

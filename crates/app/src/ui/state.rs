@@ -1,6 +1,11 @@
+use std::cmp::Ordering;
+
+use uuid::Uuid;
+
 use crate::i18n::{Arg, key, tr, trf};
 use crate::model::ItemKind;
-use crate::ui::view::{Library, Target};
+use crate::ui::inspector::kind_name;
+use crate::ui::view::{Item, Library, Target};
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn duration(seconds: f64) -> String {
@@ -13,6 +18,7 @@ pub fn duration(seconds: f64) -> String {
 }
 
 pub const TAG_ALL: isize = -1;
+const TAG_UNFILED: isize = -2;
 
 pub fn desktop_name(space: usize) -> String {
     return trf(
@@ -64,24 +70,92 @@ impl Scope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Sort {
-    NameAscending,
-    NameDescending,
-    Newest,
-    Oldest,
+pub enum Column {
+    Name,
+    Folder,
+    Kind,
+    Added,
+}
+
+impl Column {
+    pub const ALL: [Column; 4] = [Column::Name, Column::Folder, Column::Kind, Column::Added];
+
+    pub fn id(self) -> &'static str {
+        return match self {
+            Column::Name => "name",
+            Column::Folder => "folder",
+            Column::Kind => "kind",
+            Column::Added => "added",
+        };
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        return Self::ALL.into_iter().find(|column| column.id() == id);
+    }
+
+    pub fn title(self) -> &'static str {
+        return match self {
+            Column::Name => key("Name"),
+            Column::Folder => key("Folder"),
+            Column::Kind => key("Type"),
+            Column::Added => key("Date Added"),
+        };
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Sort {
+    pub by: Column,
+    pub ascending: bool,
 }
 
 impl Sort {
-    pub const ALL: [(Sort, &str); 4] = [
-        (Sort::NameAscending, key("Name (A–Z)")),
-        (Sort::NameDescending, key("Name (Z–A)")),
-        (Sort::Newest, key("Date Added (Newest)")),
-        (Sort::Oldest, key("Date Added (Oldest)")),
+    pub const ALL: [(Sort, &str); 8] = [
+        (Sort::new(Column::Name, true), key("Name (A–Z)")),
+        (Sort::new(Column::Name, false), key("Name (Z–A)")),
+        (Sort::new(Column::Folder, true), key("Folder (A–Z)")),
+        (Sort::new(Column::Folder, false), key("Folder (Z–A)")),
+        (Sort::new(Column::Kind, true), key("Type (A–Z)")),
+        (Sort::new(Column::Kind, false), key("Type (Z–A)")),
+        (Sort::new(Column::Added, false), key("Date Added (Newest)")),
+        (Sort::new(Column::Added, true), key("Date Added (Oldest)")),
     ];
+
+    pub const fn new(by: Column, ascending: bool) -> Self {
+        return Self { by, ascending };
+    }
+
+    fn compare(self, library: &Library, one: &Item, two: &Item) -> Ordering {
+        let title = one.title.to_lowercase().cmp(&two.title.to_lowercase());
+        let directed = |order: Ordering| {
+            return if self.ascending {
+                order
+            } else {
+                order.reverse()
+            };
+        };
+        let folder = |item: &Item| {
+            return item
+                .folder
+                .and_then(|folder| library.folders.get(folder))
+                .map(|name| name.to_lowercase());
+        };
+        return match self.by {
+            Column::Name => directed(title),
+            Column::Folder => match (folder(one), folder(two)) {
+                (Some(one), Some(two)) => directed(one.cmp(&two)).then(title),
+                (one, two) => one.is_none().cmp(&two.is_none()).then(title),
+            },
+            Column::Kind => {
+                directed(tr(kind_name(one.kind)).cmp(&tr(kind_name(two.kind)))).then(title)
+            }
+            Column::Added => directed(one.added.cmp(&two.added)).then(title),
+        };
+    }
 }
 
 pub const KINDS: [(Option<ItemKind>, &str); 4] = [
-    (None, key("All Kinds")),
+    (None, key("All Types")),
     (Some(ItemKind::Video), key("Videos")),
     (Some(ItemKind::Gif), key("GIFs")),
     (Some(ItemKind::Image), key("Images")),
@@ -117,9 +191,52 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Within {
+    All,
+    Unfiled,
+    Folder(Uuid),
+}
+
+impl Within {
+    pub fn tag(self, library: &Library) -> isize {
+        return match self {
+            Within::All => TAG_ALL,
+            Within::Unfiled => TAG_UNFILED,
+            Within::Folder(id) => library
+                .folder_ids
+                .iter()
+                .position(|other| *other == id)
+                .and_then(|index| isize::try_from(index).ok())
+                .unwrap_or(TAG_ALL),
+        };
+    }
+
+    pub fn from_tag(tag: isize, library: &Library) -> Self {
+        if tag == TAG_UNFILED {
+            return Within::Unfiled;
+        }
+        return usize::try_from(tag)
+            .ok()
+            .and_then(|index| library.folder_ids.get(index))
+            .map_or(Within::All, |id| Within::Folder(*id));
+    }
+
+    fn holds(self, library: &Library, folder: Option<usize>) -> bool {
+        return match self {
+            Within::All => true,
+            Within::Unfiled => folder.is_none(),
+            Within::Folder(id) => {
+                folder.and_then(|index| library.folder_ids.get(index)) == Some(&id)
+            }
+        };
+    }
+}
+
 pub struct Filter {
     pub scope: Scope,
     pub folder: Option<usize>,
+    pub within: Within,
     pub sort: Sort,
     pub kind: Option<ItemKind>,
     pub query: String,
@@ -133,20 +250,16 @@ impl Filter {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.folder.is_none_or(|folder| item.folder == Some(folder)))
+            .filter(|(_, item)| match self.folder {
+                Some(folder) => item.folder == Some(folder),
+                None => self.within.holds(library, item.folder),
+            })
             .filter(|(_, item)| self.kind.is_none_or(|kind| item.kind == kind))
             .filter(|(_, item)| query.is_empty() || item.title.to_lowercase().contains(&query))
             .map(|(index, _)| index)
             .collect();
         let items = &library.items;
-        match self.sort {
-            Sort::NameAscending => indices.sort_by_key(|index| items[*index].title.to_lowercase()),
-            Sort::NameDescending => {
-                indices.sort_by_key(|index| std::cmp::Reverse(items[*index].title.to_lowercase()));
-            }
-            Sort::Newest => indices.sort_by_key(|index| std::cmp::Reverse(items[*index].added)),
-            Sort::Oldest => indices.sort_by_key(|index| items[*index].added),
-        }
+        indices.sort_by(|one, two| self.sort.compare(library, &items[*one], &items[*two]));
         return indices;
     }
 }

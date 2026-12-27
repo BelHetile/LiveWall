@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
-    NSCollectionView, NSColor, NSDragOperation, NSFont, NSFontTextStyleHeadline,
+    NSCollectionView, NSColor, NSDragOperation, NSFont, NSFontTextStyleHeadline, NSImage,
     NSIndexPathNSCollectionViewAdditions, NSScrollView, NSStackView, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView, NSViewController,
 };
@@ -17,13 +17,15 @@ use crate::i18n::{self, tr};
 use crate::model::{ItemId, ItemKind};
 use crate::ui::state::{Filter, Layout, duration, markers};
 use crate::ui::view::{Item, Library};
-use crate::ui::{context, inspector, layout, motion, ns};
+use crate::ui::{context, folders, inspector, layout, motion, ns};
 
 use self::changes::Plan;
+use self::header::Header;
 use self::list::list_table;
 use self::source::{Collection, Drop, GridSource};
 
 mod changes;
+mod header;
 mod list;
 mod source;
 mod tile;
@@ -33,7 +35,6 @@ const SMALL: CGFloat = 140.0;
 const GAP: CGFloat = 20.0;
 const LINE_GAP: CGFloat = 24.0;
 const INSET: CGFloat = 20.0;
-const DASH: &str = "—";
 const MOVES: usize = 300;
 const EMPTY_GAP: CGFloat = 4.0;
 
@@ -42,13 +43,29 @@ struct Cell {
     title: String,
     meta: String,
     kind: String,
-    length: String,
-    resolution: String,
-    size: String,
+    folder: Option<Folder>,
     added: String,
     progress: Option<f64>,
-    image: Option<Retained<objc2_app_kit::NSImage>>,
+    image: Option<Retained<NSImage>>,
     markers: Vec<Mark>,
+}
+
+#[derive(Clone)]
+struct Folder {
+    name: String,
+    icon: Option<String>,
+    glyph: &'static str,
+    image: Option<Retained<NSImage>>,
+    tint: Option<Retained<NSColor>>,
+}
+
+impl PartialEq for Folder {
+    fn eq(&self, other: &Self) -> bool {
+        return self.name == other.name
+            && self.icon == other.icon
+            && self.glyph == other.glyph
+            && self.tint == other.tint;
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -64,9 +81,7 @@ impl Cell {
         return self.title == other.title
             && self.meta == other.meta
             && self.kind == other.kind
-            && self.length == other.length
-            && self.resolution == other.resolution
-            && self.size == other.size
+            && self.folder == other.folder
             && self.added == other.added
             && self.image == other.image
             && self.markers == other.markers
@@ -80,6 +95,7 @@ pub struct Grid {
     collection: Retained<Collection>,
     scroll: Retained<NSScrollView>,
     list: Retained<NSScrollView>,
+    header: Retained<Header>,
     empty: Retained<NSStackView>,
     ghosts: RefCell<Vec<Retained<NSView>>>,
     folder: std::cell::Cell<Option<Uuid>>,
@@ -124,6 +140,18 @@ fn empty(mtm: MainThreadMarker) -> Retained<NSStackView> {
 }
 
 fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
+    let places: Vec<Folder> = library
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Folder {
+            name: name.clone(),
+            icon: library.icons.get(index).cloned().flatten(),
+            glyph: folders::default_glyph(library, index),
+            image: folders::image(library, index),
+            tint: folders::tint(library, index),
+        })
+        .collect();
     return visible
         .iter()
         .map(|index| {
@@ -132,17 +160,7 @@ fn cells(library: &Library, filter: &Filter, visible: &[usize]) -> Vec<Cell> {
                 title: item.title.clone(),
                 meta: meta(item),
                 kind: tr(inspector::kind_name(item.kind)),
-                length: if item.duration > 0.0 {
-                    duration(item.duration)
-                } else {
-                    DASH.to_string()
-                },
-                resolution: if item.width > 0 {
-                    format!("{} × {}", item.width, item.height)
-                } else {
-                    DASH.to_string()
-                },
-                size: i18n::bytes(i64::try_from(item.bytes).unwrap_or(i64::MAX)),
+                folder: item.folder.and_then(|index| places.get(index)).cloned(),
                 added: i18n::date(item.added),
                 progress: item.progress,
                 image: item.image.clone(),
@@ -166,6 +184,7 @@ impl Grid {
         let view: Retained<NSCollectionView> = Retained::into_super(collection.clone());
         let table = list_table(mtm);
         let source = GridSource::new(mtm, &view, &table);
+        let header = Header::new(mtm, &table, &source);
         let scroll = NSScrollView::new(mtm);
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
@@ -202,6 +221,7 @@ impl Grid {
             collection,
             scroll,
             list,
+            header,
             empty,
             ghosts: RefCell::new(Vec::new()),
             folder: std::cell::Cell::new(None),
@@ -293,6 +313,9 @@ impl Grid {
         self.collection.ivars().set((text, minimum));
         self.collection.resize(self.collection.frame().size.width);
         self.controller.view().layoutSubtreeIfNeeded();
+        if list {
+            self.source.ivars().table.sizeToFit();
+        }
         if let Some(anchor) = anchor {
             self.restore(&anchor);
         }
@@ -307,6 +330,13 @@ impl Grid {
                 .collect();
             self.slide(&before, &cells);
         }
+    }
+
+    fn show_filter(&self, filter: &Filter) {
+        let ivars = self.source.ivars();
+        ivars.syncing.set(true);
+        self.header.show(&ivars.table, filter);
+        ivars.syncing.set(false);
     }
 
     fn pane(&self) -> &NSScrollView {
@@ -371,6 +401,7 @@ impl Grid {
     }
 
     pub fn reload(&self, library: &Library, filter: &Filter, selected: Option<ItemId>) {
+        self.show_filter(filter);
         let visible = filter.visible(library);
         let cells = cells(library, filter, &visible);
         let ids: Vec<ItemId> = visible
