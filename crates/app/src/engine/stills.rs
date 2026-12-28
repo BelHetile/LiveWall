@@ -10,7 +10,6 @@ use tempfile::NamedTempFile;
 
 use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
-use crate::engine::page::PageNode;
 use crate::engine::source::Source;
 use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
@@ -376,16 +375,15 @@ impl Engine {
         let (stills, mut blanked) = self.resolve_stills(library, &targets);
         // Cancel/restore a previous private takeover even if the chosen public fallback is
         // still rendering. Screen-mode wallpaper updates stop once the screen locks.
-        if !self.reveal
-            && let Some(root) = self.stills.private_dir.parent()
-        {
+        if !self.reveal {
             let mut protected: Vec<String> = targets
                 .iter()
                 .filter(|target| protected_space(library, &target.space, self.reveal))
-                .map(|target| target.space.clone())
+                .map(|target| self.desktop.surface_key(target))
                 .collect();
-            // The assignment may already have changed while an older private takeover was in flight.
-            protected.extend(self.desktop.private_spaces(root).cloned());
+            // The assignment may already have changed while an older private takeover was in flight,
+            // including a native image under a separately relocated private media root.
+            protected.extend(self.desktop.private_surfaces().cloned());
             protected.sort_unstable();
             protected.dedup();
             if !protected.is_empty() {
@@ -396,25 +394,36 @@ impl Engine {
                         targets: &targets,
                         spaces: &protected,
                         safe: &stills,
-                        private_root: root,
                         neutral: neutral.as_deref(),
                     },
                 );
                 // The privacy path decided whether to restore a foreign original or use the neutral hold.
-                blanked.retain(|space| !protected.contains(space));
+                blanked.retain(|space| {
+                    !targets
+                        .iter()
+                        .any(|target| &target.space == space && protected.contains(&self.desktop.surface_key(target)))
+                });
             }
         }
-        self.desktop.revert(self.mtm, &blanked);
+        let blanked_keys: Vec<_> = targets
+            .iter()
+            .filter(|target| blanked.contains(&target.space))
+            .map(|target| self.desktop.surface_key(target))
+            .collect();
+        self.desktop.revert(self.mtm, &blanked_keys);
         return (targets, stills);
     }
 
     fn portrait(&mut self, item: ItemId) -> Portrait {
         let page = self.nodes.get_mut(&item).and_then(Node::page_mut).filter(|page| page.problem().is_none());
-        return match page.map(PageNode::portrait) {
-            Some(Some(picture)) => Portrait::Drawn(picture),
-            Some(None) => Portrait::Awaited,
+        match page {
+            Some(page) => match page.portrait() {
+                Some(picture) => Portrait::Drawn(picture),
+                None if page.portrait_unavailable() => Portrait::Cover,
+                None => Portrait::Awaited,
+            },
             None => Portrait::Cover,
-        };
+        }
     }
 
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
@@ -520,6 +529,7 @@ mod tests {
             kind: ItemKind::Video,
             path: path.to_string(),
             storage: crate::model::MediaStorage::Managed,
+            media_revision: None,
             availability: Availability::Unknown,
             title: path.to_string(),
             added_at: jiff::Timestamp::UNIX_EPOCH,

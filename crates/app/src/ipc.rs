@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proto::{Error, ErrorCode, Request, RequestEnvelope, Response};
+use proto::{Error, ErrorCode, Request, RequestEnvelope, Response, ResponseBody};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::timeout;
 
 use crate::app::{Event, post};
@@ -17,6 +18,7 @@ use crate::app::{Event, post};
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SOCKET_MODE: u32 = 0o600;
 const MAX_CONNECTIONS: usize = 64;
+const EXPENSIVE_REQUESTS: usize = 2;
 const IO_DEADLINE: Duration = Duration::from_mins(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,19 +97,81 @@ pub fn cleanup(path: &Path) {
     }
 }
 
+// Keep large projections and expensive preparation from multiplying with the
+// full connection count. Status, cancellation, and quit never need these
+// permits; reject excess work promptly instead of queueing it behind imports.
+struct Admission {
+    large: Arc<Semaphore>,
+    work: Arc<Semaphore>,
+}
+
+impl Admission {
+    fn new(limit: usize) -> Self {
+        return Self { large: Arc::new(Semaphore::new(limit)), work: Arc::new(Semaphore::new(limit)) };
+    }
+
+    fn take(&self, request: &Request) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        let pool = match request {
+            Request::LibraryList
+            | Request::PlaylistList
+            | Request::SettingsGet
+            | Request::Properties { .. }
+            | Request::Downloads
+            | Request::Rules => &self.large,
+            Request::LibraryAdd { .. }
+            | Request::LibraryMakeManaged { .. }
+            | Request::LibraryRelink { .. }
+            | Request::StoragePlan { .. }
+            | Request::Probe { .. }
+            | Request::Rotate { .. }
+            | Request::Tools
+            | Request::ToolsInstall { .. }
+            | Request::Download { .. }
+            | Request::WorkshopSearch { .. }
+            | Request::WorkshopDownload { .. }
+            | Request::WorkshopFiles { .. } => &self.work,
+            _ => return Ok(None),
+        };
+        return Arc::clone(pool).try_acquire_owned().map(Some).map_err(|_| {
+            Response::err(ErrorCode::Busy, "Too many concurrent IPC operations of this kind; retry after they finish.")
+        });
+    }
+}
+
+fn response_bytes(response: &Response) -> Vec<u8> {
+    return response_bytes_with(response, proto::encode_response);
+}
+
+fn response_bytes_with(response: &Response, encode: impl FnOnce(&Response) -> Result<Vec<u8>, Error>) -> Vec<u8> {
+    match encode(response) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let message = if matches!(error, Error::ResponseTooLong) {
+                "IPC response exceeds the 256 MiB limit; reduce the result size. Nothing was truncated."
+            } else {
+                "Cannot encode IPC response."
+            };
+            // Fixed, small fallback after the capped writer refused the frame.
+            proto::encode(&Response::err(ErrorCode::Internal, message))
+        }
+    }
+}
+
 pub async fn serve(listener: UnixListener) {
     serve_limited(listener, MAX_CONNECTIONS, IO_DEADLINE).await;
 }
 
 async fn serve_limited(listener: UnixListener, limit: usize, deadline: Duration) {
     let slots = Arc::new(Semaphore::new(limit));
+    let admission = Arc::new(Admission::new(EXPENSIVE_REQUESTS));
     loop {
         match listener.accept().await {
             Ok((stream, _address)) => {
                 if let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
+                    let admission = Arc::clone(&admission);
                     tokio::spawn(async move {
                         let _slot = slot;
-                        handle(stream, deadline).await;
+                        handle(stream, deadline, &admission, app_response).await;
                     });
                 } else {
                     // Best effort: never spawn unbounded tasks to tell slow clients the server is busy.
@@ -122,17 +186,44 @@ async fn serve_limited(listener: UnixListener, limit: usize, deadline: Duration)
     }
 }
 
-async fn handle(stream: UnixStream, deadline: Duration) {
+async fn app_response(request: Request) -> Response {
+    let (sender, receiver) = oneshot::channel();
+    post(Event::Request(request, sender));
+    return match receiver.await {
+        Ok(response) => response,
+        Err(_) => Response::err(ErrorCode::Internal, "request dropped"),
+    };
+}
+
+async fn handle<F, Fut>(stream: UnixStream, deadline: Duration, admission: &Admission, dispatch: F)
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     loop {
         // Bound each complete frame, not each byte: an idle or slowly dripping
         // client must eventually free its slot. Real imports/requests may take
-        // arbitrarily longer, so handle_frame itself has no such deadline.
+        // longer; keep their permit until the result (or disconnect on write).
         match timeout(deadline, read_frame(&mut reader)).await {
             Ok(Ok(Some(frame))) => {
-                let (response, is_quit) = handle_frame(&frame).await;
-                if !matches!(timeout(deadline, write_half.write_all(&proto::encode(&response))).await, Ok(Ok(()))) {
+                let (response, is_quit, permit) = handle_frame(&frame, admission, &dispatch).await;
+                let bytes = if permit.is_some() {
+                    // A large JSON serialization must not occupy a Tokio I/O
+                    // worker needed for other clients. The permit remains held
+                    // until this blocking task and socket write both finish.
+                    match tokio::task::spawn_blocking(move || response_bytes(&response)).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => proto::encode(&Response::err(ErrorCode::Internal, "Cannot encode IPC response.")),
+                    }
+                } else {
+                    response_bytes(&response)
+                };
+                let sent = matches!(timeout(deadline, write_half.write_all(&bytes)).await, Ok(Ok(())));
+                drop(bytes);
+                drop(permit);
+                if !sent {
                     break;
                 }
                 if is_quit {
@@ -142,7 +233,7 @@ async fn handle(stream: UnixStream, deadline: Duration) {
             }
             Ok(Ok(None)) | Err(_) => break,
             Ok(Err(_)) => {
-                let response = Response::err(ErrorCode::Malformed, "frame exceeds the line limit");
+                let response = Response::err(ErrorCode::Malformed, "frame exceeds the line limit or is incomplete");
                 let _ = timeout(deadline, write_half.write_all(&proto::encode(&response))).await;
                 break;
             }
@@ -150,24 +241,34 @@ async fn handle(stream: UnixStream, deadline: Duration) {
     }
 }
 
-async fn handle_frame(frame: &[u8]) -> (Response, bool) {
-    match proto::decode::<RequestEnvelope>(frame) {
-        Ok(envelope) => {
-            if envelope.v != proto::PROTOCOL_VERSION {
-                return (Response::err(ErrorCode::Invalid, "unsupported protocol version"), false);
-            }
-            let is_quit = matches!(envelope.request, Request::Quit);
-            let (sender, receiver) = oneshot::channel();
-            post(Event::Request(envelope.request, sender));
-            let response = match receiver.await {
-                Ok(response) => response,
-                Err(_) => Response::err(ErrorCode::Internal, "request dropped"),
-            };
-            return (response, is_quit);
+async fn handle_frame<F, Fut>(
+    frame: &[u8],
+    admission: &Admission,
+    dispatch: &F,
+) -> (Response, bool, Option<OwnedSemaphorePermit>)
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let request = match proto::decode::<RequestEnvelope>(frame) {
+        Ok(envelope) if envelope.v == proto::PROTOCOL_VERSION => envelope.request,
+        Ok(_) => return (Response::err(ErrorCode::Invalid, "unsupported protocol version"), false, None),
+        Err(Error::TooLong | Error::ResponseTooLong) => {
+            return (Response::err(ErrorCode::Malformed, "line too long"), false, None);
         }
-        Err(Error::TooLong) => return (Response::err(ErrorCode::Malformed, "line too long"), false),
-        Err(Error::Malformed(_)) => return (Response::err(ErrorCode::Malformed, "malformed request"), false),
+        Err(Error::Malformed(_)) => return (Response::err(ErrorCode::Malformed, "malformed request"), false, None),
+    };
+    if let Err(message) = request.validate_ipc() {
+        return (Response::err(ErrorCode::Invalid, message), false, None);
     }
+    let permit = match admission.take(&request) {
+        Ok(permit) => permit,
+        Err(response) => return (response, false, None),
+    };
+    let wants_quit = matches!(request, Request::Quit);
+    let response = dispatch(request).await;
+    let is_quit = wants_quit && matches!(&response.body, ResponseBody::Ok { .. });
+    return (response, is_quit, permit);
 }
 
 async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -185,7 +286,17 @@ async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::{Request, ResponseBody, encode};
+    use proto::{Request, encode};
+
+    async fn test_handler(stream: UnixStream, deadline: Duration) {
+        let admission = Admission::new(EXPENSIVE_REQUESTS);
+        handle(stream, deadline, &admission, app_response).await;
+    }
+
+    async fn test_frame(frame: &[u8]) -> (Response, bool, Option<OwnedSemaphorePermit>) {
+        let admission = Admission::new(EXPENSIVE_REQUESTS);
+        return handle_frame(frame, &admission, &app_response).await;
+    }
 
     fn socket_fixture() -> tempfile::TempDir {
         return tempfile::Builder::new().prefix("lw-ipc-").tempdir_in("/tmp").expect("short socket path");
@@ -285,14 +396,14 @@ mod tests {
     #[tokio::test]
     async fn an_incomplete_frame_cannot_hold_an_ipc_slot_forever() {
         let (server, mut client) = UnixStream::pair().expect("socket pair");
-        let handler = tokio::spawn(handle(server, Duration::from_millis(25)));
+        let handler = tokio::spawn(test_handler(server, Duration::from_millis(25)));
         client.write_all(b"partial frame").await.expect("incomplete request");
         timeout(Duration::from_secs(2), handler).await.expect("read timed out").expect("handler");
     }
 
     #[tokio::test]
     async fn rejects_malformed_frame() {
-        let (response, _) = handle_frame(b"garbage\n").await;
+        let (response, _, _) = test_frame(b"garbage\n").await;
         match response.body {
             ResponseBody::Err(body) => assert_eq!(body.code, ErrorCode::Malformed),
             ResponseBody::Ok { .. } => panic!("expected error"),
@@ -304,7 +415,7 @@ mod tests {
         let mut frame = encode(&RequestEnvelope::new(Request::Status));
         let text = String::from_utf8(frame.clone()).expect("utf8");
         frame = text.replace("\"v\":1", "\"v\":99").into_bytes();
-        let (response, _) = handle_frame(&frame).await;
+        let (response, _, _) = test_frame(&frame).await;
         match response.body {
             ResponseBody::Err(body) => assert_eq!(body.code, ErrorCode::Invalid),
             ResponseBody::Ok { .. } => panic!("expected error"),
@@ -359,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn rapid_bad_and_wrong_version_frames_do_not_poison_the_next_request() {
         let (server, client) = UnixStream::pair().expect("socket pair");
-        let handler = tokio::spawn(handle(server, Duration::from_secs(2)));
+        let handler = tokio::spawn(test_handler(server, Duration::from_secs(2)));
         let (reader, mut writer) = client.into_split();
         let mut reader = BufReader::new(reader);
         let sending = async {
@@ -401,6 +512,110 @@ mod tests {
         let mut reader = BufReader::new(next);
         assert_eq!(timeout(Duration::from_secs(2), response_code(&mut reader)).await.unwrap(), ErrorCode::Malformed);
         server.abort();
+    }
+
+    #[test]
+    fn response_cap_sends_one_complete_error_frame_without_payload_or_truncation() {
+        let response = Response::ok(serde_json::json!({"private-fixture":"must-not-leak"}));
+        let bytes = response_bytes_with(&response, |_| Err(Error::ResponseTooLong));
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert!(!String::from_utf8_lossy(&bytes).contains("must-not-leak"));
+        assert!(
+            matches!(proto::decode_response(&bytes).unwrap().body, ResponseBody::Err(body) if body.code==ErrorCode::Internal && body.message.contains("256 MiB"))
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_workload_and_failed_quit_never_reach_unintended_dispatch() {
+        let admission = Admission::new(1);
+        let refuse_dispatch =
+            |_: Request| -> std::future::Ready<Response> { panic!("invalid workload was dispatched") };
+        let frame = encode(&RequestEnvelope::new(Request::LibraryAdd {
+            paths: vec!["a.png".into(); proto::MAX_IMPORT_PATHS + 1],
+            folder: None,
+        }));
+        let (response, quit, permit) = handle_frame(&frame, &admission, &refuse_dispatch).await;
+        assert!(matches!(response.body, ResponseBody::Err(body) if body.code == ErrorCode::Invalid));
+        assert!(!quit && permit.is_none());
+        let refuse_quit = |_: Request| async { Response::err(ErrorCode::Busy, "not ready") };
+        let (response, quit, permit) =
+            handle_frame(&encode(&RequestEnvelope::new(Request::Quit)), &admission, &refuse_quit).await;
+        assert!(matches!(response.body, ResponseBody::Err(body) if body.code == ErrorCode::Busy));
+        assert!(!quit && permit.is_none());
+    }
+
+    #[tokio::test]
+    async fn expensive_admission_is_shared_and_kept_until_response_send_completion() {
+        let admission = Admission::new(1);
+        let accept = |_: Request| async { Response::ok(serde_json::json!({"fixture":true})) };
+        let deny_dispatch = |_: Request| -> std::future::Ready<Response> { panic!("saturated request was dispatched") };
+        let frame = encode(&RequestEnvelope::new(Request::LibraryList));
+        let (response, _, large) = handle_frame(&frame, &admission, &accept).await;
+        assert!(matches!(response.body, ResponseBody::Ok { .. }));
+        assert!(large.is_some());
+        let (response, _, rejected) = handle_frame(&frame, &admission, &deny_dispatch).await;
+        assert!(matches!(response.body, ResponseBody::Err(body) if body.code == ErrorCode::Busy));
+        assert!(rejected.is_none());
+        let add = encode(&RequestEnvelope::new(Request::LibraryAdd { paths: vec!["a.png".into()], folder: None }));
+        let (_, _, work) = handle_frame(&add, &admission, &accept).await;
+        assert!(work.is_some());
+        assert!(
+            matches!(handle_frame(&add, &admission, &deny_dispatch).await.0.body, ResponseBody::Err(body) if body.code == ErrorCode::Busy)
+        );
+        for request in [Request::Status, Request::DownloadCancel { id: "job".into() }, Request::Quit] {
+            let (response, _, permit) =
+                handle_frame(&encode(&RequestEnvelope::new(request)), &admission, &accept).await;
+            assert!(matches!(response.body, ResponseBody::Ok { .. }));
+            assert!(permit.is_none());
+        }
+        drop((large, work));
+        assert!(handle_frame(&frame, &admission, &accept).await.2.is_some());
+        assert!(handle_frame(&add, &admission, &accept).await.2.is_some());
+    }
+
+    #[tokio::test]
+    async fn slow_large_reply_does_not_block_status_and_disconnect_releases_admission() {
+        let admission = Arc::new(Admission::new(1));
+        let (large_server, mut stalled) = UnixStream::pair().unwrap();
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let large_handler = {
+            let admission = Arc::clone(&admission);
+            let dispatched = Arc::clone(&dispatched);
+            tokio::spawn(async move {
+                handle(large_server, Duration::from_secs(5), &admission, move |_| {
+                    dispatched.notify_one();
+                    std::future::ready(Response::ok(serde_json::json!({"fixture":"x".repeat(4 * proto::MAX_LINE)})))
+                })
+                .await;
+            })
+        };
+        stalled.write_all(&encode(&RequestEnvelope::new(Request::LibraryList))).await.unwrap();
+        timeout(Duration::from_secs(2), dispatched.notified()).await.unwrap();
+        assert_eq!(admission.large.available_permits(), 0);
+        let (small_server, client) = UnixStream::pair().unwrap();
+        let small_handler = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                handle(small_server, Duration::from_secs(5), &admission, |request| {
+                    assert!(matches!(request, Request::Status));
+                    std::future::ready(Response::ok(serde_json::json!({"ready":true})))
+                })
+                .await;
+            })
+        };
+        let mut reader = BufReader::new(client);
+        reader.get_mut().write_all(&encode(&RequestEnvelope::new(Request::LibraryList))).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), response_code(&mut reader)).await.unwrap(), ErrorCode::Busy);
+        reader.get_mut().write_all(&encode(&RequestEnvelope::new(Request::Status))).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), read_frame(&mut reader)).await.unwrap().unwrap().unwrap();
+        assert!(
+            matches!(proto::decode_response(&reply).unwrap().body, ResponseBody::Ok { data } if data["ready"]==true)
+        );
+        drop(stalled);
+        timeout(Duration::from_secs(2), large_handler).await.unwrap().unwrap();
+        assert_eq!(admission.large.available_permits(), 1);
+        drop(reader);
+        timeout(Duration::from_secs(2), small_handler).await.unwrap().unwrap();
     }
 
     #[tokio::test]

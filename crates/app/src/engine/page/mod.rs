@@ -24,6 +24,7 @@ use crate::engine::layer::{LayerSet, set_image, without_actions};
 pub use crate::engine::page::view::forget;
 use crate::engine::page::view::{Location, News, PageView};
 use crate::engine::scene::{self as scenes, Change, Pace};
+use crate::engine::source::Source;
 use crate::engine::window::WallpaperWindow;
 use crate::model::{Item, ItemId};
 use crate::platform::pointer;
@@ -41,12 +42,15 @@ const HEALTHY: Duration = Duration::from_mins(1);
 const MAX_DEATHS: u32 = 3;
 const CRASHING: &str = "the page keeps crashing";
 const NO_FILE: &str = "its page is missing";
+const SOURCE_CHANGED: &str = "the owned page source changed or is unavailable";
+const MAX_SNAPSHOT_FAILURES: u8 = 2;
 static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
 
 pub struct PageNode {
     pub layers: LayerSet,
     item: ItemId,
     folder: PathBuf,
+    source: Source,
     note: Value,
     properties: BTreeMap<String, Value>,
     view: Option<PageView>,
@@ -60,6 +64,7 @@ pub struct PageNode {
     version: u32,
     pictured: u32,
     asked: Option<u32>,
+    snapshot_failures: Option<(u32, u8)>,
     pace: Pace,
     paused_since: Option<Instant>,
     beat: Option<u32>,
@@ -82,24 +87,27 @@ fn paint(layer: &CALayer, image: &CFRetained<CGImage>, gravity: &CALayerContents
 }
 
 impl PageNode {
-    pub fn new(item: &Item) -> Self {
-        let folder = PathBuf::from(&item.path);
+    pub(super) fn new(item: &Item, source: Source) -> Self {
+        let folder = source.path.clone();
+        let verified = source.current_for_open();
         return Self {
             layers: LayerSet::default(),
             item: item.id,
-            note: page::note(&folder),
+            note: if verified { page::note(&folder) } else { Value::Null },
             folder,
+            source,
             properties: item.properties.clone(),
             view: None,
             waiting: false,
             place: None,
             shown: false,
-            problem: None,
+            problem: (!verified).then(|| SOURCE_CHANGED.to_owned()),
             picture: None,
             cover: OnceCell::new(),
             version: 0,
             pictured: 0,
             asked: None,
+            snapshot_failures: None,
             pace: Pace::default(),
             paused_since: Some(Instant::now()),
             beat: None,
@@ -138,19 +146,35 @@ impl PageNode {
         }
     }
 
+    fn verify_open_source(&mut self) -> bool {
+        if !self.source.current_for_open() {
+            self.problem = Some(SOURCE_CHANGED.into());
+            return false;
+        }
+        if self.problem.as_deref() == Some(SOURCE_CHANGED) {
+            self.note = page::note(&self.folder);
+            self.problem = None;
+        }
+        true
+    }
+
     fn start(&mut self, mtm: MainThreadMarker) {
-        if self.view.is_some() || self.problem.is_some() {
+        if self.view.is_some() || !self.verify_open_source() || self.problem.is_some() {
             return;
         }
-        let Some(host) = self.place.as_ref().and_then(|place| self.layers.view(place)) else { return };
         let Some(location) = Location::resolve(&self.folder, &self.note) else {
             self.problem = Some(NO_FILE.to_string());
             return;
         };
         // It may rest only after it has drawn itself once.
         let greeting = self.greeting(location.folder(), false);
+        if !self.verify_open_source() {
+            return;
+        }
+        let Some(host) = self.place.as_ref().and_then(|place| self.layers.view(place)) else { return };
         self.view = Some(PageView::open(mtm, self.item, host, location, &greeting));
         self.born = Instant::now();
+        self.snapshot_failures = None;
         (self.shown, self.asked, self.listens, self.grip, self.pointer) = (false, None, false, None, None);
     }
 
@@ -211,8 +235,13 @@ impl PageNode {
         }
     }
 
+    fn failed_current_snapshot(&self) -> bool {
+        self.snapshot_failures
+            .is_some_and(|(version, failures)| version == self.version && failures >= MAX_SNAPSHOT_FAILURES)
+    }
+
     fn shoot(&mut self) {
-        if let Some(view) = self.view.as_ref().filter(|_| self.asked.is_none()) {
+        if let Some(view) = self.view.as_ref().filter(|_| self.asked.is_none() && !self.failed_current_snapshot()) {
             self.asked = Some(self.version);
             view.shoot();
         }
@@ -310,10 +339,13 @@ impl PageNode {
     }
 
     // The files have moved, and an open page would go on looking for them in the old place.
-    pub fn set_path(&mut self, path: &str) {
-        if self.folder != Path::new(path) {
-            self.folder = PathBuf::from(path);
+    pub(super) fn set_source(&mut self, source: Source) {
+        if self.source != source {
             self.close();
+            self.folder.clone_from(&source.path);
+            self.source = source;
+            self.problem = Some(SOURCE_CHANGED.into());
+            self.verify_open_source();
         }
     }
 
@@ -361,17 +393,28 @@ impl PageNode {
         let first = self.picture.is_none();
         let opened = !std::mem::replace(&mut self.shown, true);
         self.cancel_settle();
-        self.pictured = self.asked.take().unwrap_or(self.version);
+        let requested = self.asked.take().unwrap_or(self.version);
         if let Some(picture) = picture {
+            self.pictured = requested;
+            self.snapshot_failures = None;
             without_actions(|| {
                 self.layers.iter().for_each(|layer| paint(layer, &picture, unsafe { kCAGravityResize }));
             });
             self.picture = Some(picture);
+        } else {
+            // A failed screenshot must not mark the previous image as the new
+            // property revision. The old frame can stay on screen, but never
+            // publish it under a new still cache key. Bound retries per view/revision.
+            let failures = self
+                .snapshot_failures
+                .filter(|(version, _)| *version == requested)
+                .map_or(1, |(_, attempts)| attempts.saturating_add(1));
+            self.snapshot_failures = Some((requested, failures));
         }
         if let Some(view) = &self.view {
             if opened {
                 view.reveal();
-            } else if !self.pace.playing {
+            } else if !self.pace.playing && self.picture.is_some() {
                 view.hide(true);
             }
         }
@@ -384,15 +427,21 @@ impl PageNode {
 
     // The page as it looks with its present settings, once there is such a picture.
     pub fn portrait(&mut self) -> Option<CFRetained<CGImage>> {
-        if self.pictured != self.version {
+        if self.picture.is_none() || self.pictured != self.version {
             self.shoot();
             return None;
         }
         return self.picture.clone();
     }
 
+    // An unloaded page cannot generate a new portrait until it is opened;
+    // after bounded snapshot failures fall back to the separately keyed author cover.
+    pub(super) fn portrait_unavailable(&self) -> bool {
+        self.view.is_none() || self.failed_current_snapshot()
+    }
+
     pub fn show_cover(&self, key: &SurfaceKey, max_px: usize) {
-        if self.picture.is_some() {
+        if self.picture.is_some() || (self.cover.get().is_none() && !self.source.current_for_open()) {
             return;
         }
         let image = self.cover.get_or_init(|| scenes::cover(&self.folder, max_px));
@@ -430,6 +479,7 @@ impl PageNode {
         self.shown = false;
         self.waiting = false;
         self.asked = None;
+        self.snapshot_failures = None;
         self.listens = false;
         self.grip = None;
         self.pointer = None;
@@ -452,15 +502,69 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn closing_a_page_invalidates_old_ticks_and_snapshot_request_but_keeps_picture() {
+    fn fixture() -> (tempfile::TempDir, PageNode) {
         let dir = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().expect("owned root");
+        let id = ItemId::new_v4();
+        let folder = paths.wallpapers_dir().join(id.to_string());
+        std::fs::create_dir(&folder).expect("owned page");
+        std::fs::write(folder.join("project.json"), br#"{"type":"web","file":"index.html"}"#).unwrap();
+        std::fs::write(folder.join("index.html"), b"<html></html>").unwrap();
         let item: Item = serde_json::from_value(json!({
-            "id": ItemId::nil(), "kind": "web", "path": dir.path(),
+            "id": id, "kind": "web", "path": folder,
             "title": "test", "added_at": "2024-01-01T00:00:00Z"
         }))
         .expect("item");
-        let mut page = PageNode::new(&item);
+        let source = Source::capture(&paths, &item, crate::paths::Visibility::Public).expect("owned page source");
+        let node = PageNode::new(&item, source);
+        (dir, node)
+    }
+
+    #[test]
+    fn unloaded_page_rejects_replaced_root_but_allows_owned_property_asset_changes() {
+        let (dir, mut page) = fixture();
+        std::fs::write(page.folder.join("asset.png"), b"copied property asset").unwrap();
+        assert!(page.verify_open_source());
+        page.close();
+        let owned = dir.path().join("parked");
+        let foreign = dir.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("index.html"), b"foreign sentinel").unwrap();
+        std::fs::rename(&page.folder, &owned).unwrap();
+        std::os::unix::fs::symlink(&foreign, &page.folder).unwrap();
+        assert!(!page.verify_open_source());
+        assert_eq!(page.problem(), Some(SOURCE_CHANGED));
+        std::fs::remove_file(&page.folder).unwrap();
+        std::fs::rename(owned, &page.folder).unwrap();
+        assert!(page.verify_open_source());
+        assert!(page.problem().is_none());
+        assert_eq!(std::fs::read(foreign.join("index.html")).unwrap(), b"foreign sentinel");
+    }
+
+    #[test]
+    fn failed_snapshots_do_not_publish_old_pixels_as_new_properties() {
+        let (_dir, mut page) = fixture();
+        page.picture = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]);
+        page.shown = true;
+        page.pictured = 1;
+        page.version = 2;
+        for _ in 0..MAX_SNAPSHOT_FAILURES {
+            page.asked = Some(2);
+            page.receive(None);
+        }
+        assert_eq!(page.pictured, 1);
+        assert!(page.picture.is_some());
+        assert!(page.failed_current_snapshot());
+        assert!(page.portrait().is_none());
+        assert!(page.portrait_unavailable());
+        page.version = 3;
+        assert!(!page.failed_current_snapshot(), "an intentional new setting can request a fresh snapshot");
+    }
+
+    #[test]
+    fn closing_a_page_invalidates_old_ticks_and_snapshot_request_but_keeps_picture() {
+        let (_dir, mut page) = fixture();
         page.picture = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]);
         let original = page.picture.clone().expect("picture");
         page.shown = true;

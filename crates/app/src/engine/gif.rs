@@ -92,7 +92,16 @@ impl GifNode {
         self.layers.add(key, layer, root);
     }
 
+    pub(super) fn is_static(&self) -> bool {
+        self.timeline.count() < 2
+    }
+
     pub fn resume(&mut self) {
+        // A one-frame GIF is still an image, not active animation. Do not
+        // claim playback or arm an animation timer for it.
+        if self.is_static() {
+            return;
+        }
         self.paused_since = None;
         if self.playing {
             return;
@@ -407,6 +416,28 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         return (a - b).abs() < 1e-9;
+    }
+
+    #[test]
+    fn single_frame_gif_stays_static_when_resume_requested() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let path = dir.path().join("single.gif");
+        let bytes = [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x21, 0xf9, 4, 0, 5, 0,
+            0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b,
+        ];
+        std::fs::write(&path, bytes).expect("gif");
+        let mut node = GifNode::new(ItemId::new_v4(), &path.to_string_lossy(), 480).expect("native GIF");
+        assert_eq!(node.timeline.count(), 1);
+        assert!(node.is_static());
+        node.resume();
+        node.set_fps_limit(Some(30));
+        assert!(!node.playing);
+        assert!(node.timer.is_none() && node.tick_token.is_none());
+        assert!(node.frame_image(0).is_some());
+        node.pause();
+        node.resume();
+        assert!(!node.playing && node.timer.is_none());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -7,11 +8,20 @@ pub const PROTOCOL_VERSION: u32 = 1;
 // Maximum wire bytes of a request frame, including its terminating newline.
 // Hundreds of files can be added with one.
 pub const MAX_LINE: usize = 1024 * 1024;
+// Large library responses can legitimately exceed the request limit. This
+// separate bound matches the durable library manifest scale; never truncate.
+pub const MAX_RESPONSE_LINE: usize = 256 * 1024 * 1024;
+pub const MAX_IMPORT_PATHS: usize = 2048;
+pub const MAX_BULK_IDS: usize = 10_000;
+pub const MAX_WORKSHOP_SEARCH_BYTES: usize = 2048;
+pub const MAX_WORKSHOP_CATEGORY_BYTES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("frame exceeds {MAX_LINE} bytes")]
     TooLong,
+    #[error("IPC response exceeds the {MAX_RESPONSE_LINE}-byte limit")]
+    ResponseTooLong,
     #[error("malformed frame: {0}")]
     Malformed(#[from] serde_json::Error),
 }
@@ -850,6 +860,56 @@ pub enum WorkshopSort {
     Updated,
 }
 
+impl Request {
+    /// Resource/number preflight shared by the external IPC client and server.
+    /// The app still authoritatively validates IDs, ownership, privacy and
+    /// product semantics. This is separate from the JSON shape decoder.
+    pub fn validate_ipc(&self) -> Result<(), &'static str> {
+        match self {
+            Self::LibraryAdd { paths, .. } if paths.len() > MAX_IMPORT_PATHS => {
+                return Err("IPC import supports at most 2048 paths per request; split the batch.");
+            }
+            Self::LibraryAdd { paths, .. } if paths.iter().any(|path| path.len() > 4096) => {
+                return Err("An import path exceeds the 4096-byte limit.");
+            }
+            Self::LibraryRemove { ids } | Self::LibraryMove { ids, .. } if ids.len() > MAX_BULK_IDS => {
+                return Err("IPC library operation supports at most 10000 item IDs per request; split the batch.");
+            }
+            Self::PlaylistCreate { items, .. } | Self::PlaylistUpdate { items: Some(items), .. }
+                if items.len() > MAX_BULK_IDS =>
+            {
+                return Err("A playlist supports at most 10000 items.");
+            }
+            Self::PlaylistCreate { schedule: PlaylistSchedule::Daily { slots }, .. }
+            | Self::PlaylistUpdate { schedule: Some(PlaylistSchedule::Daily { slots }), .. }
+                if slots.len() > PlaylistSchedule::MAX_DAILY_SLOTS =>
+            {
+                return Err("A daily schedule supports at most 1440 slots.");
+            }
+            Self::WorkshopSearch { text, category, .. }
+                if text.len() > MAX_WORKSHOP_SEARCH_BYTES || category.len() > MAX_WORKSHOP_CATEGORY_BYTES =>
+            {
+                return Err("Workshop search text/category exceeds its 2048/256-byte limit.");
+            }
+            Self::SetGeometry { geometry, .. }
+                if ![geometry.x, geometry.y, geometry.zoom].into_iter().all(f64::is_finite) =>
+            {
+                return Err("Geometry numbers must be finite.");
+            }
+            Self::SetItem { volume, speed, still_time, .. }
+                if [*volume, *speed, *still_time].into_iter().flatten().any(|value| !value.is_finite()) =>
+            {
+                return Err("Item numbers must be finite.");
+            }
+            Self::ApplyBoth { time: Some(time), .. } if !time.is_finite() || *time < 0.0 => {
+                return Err("Lock Screen sample time must be finite and nonnegative.");
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
     pub v: u32,
@@ -900,9 +960,63 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     return Ok(serde_json::from_slice(trim(bytes))?);
 }
 
-// Answers come from LiveWall itself and have no limit: the list of a big library is a long one.
 pub fn decode_response(bytes: &[u8]) -> Result<Response, Error> {
+    return decode_response_limited(bytes, MAX_RESPONSE_LINE);
+}
+
+fn decode_response_limited(bytes: &[u8], limit: usize) -> Result<Response, Error> {
+    if bytes.len() > limit {
+        return Err(Error::ResponseTooLong);
+    }
     return Ok(serde_json::from_slice(trim(bytes))?);
+}
+
+// Stop serialization as soon as the wire cap would be crossed, rather than
+// first constructing an unbounded Vec and then checking it. Account for the
+// newline and grow capacity only up to the exact limit.
+struct LimitedFrame {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for LimitedFrame {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let Some(needed) = self.bytes.len().checked_add(data.len()).filter(|size| *size <= self.limit) else {
+            self.exceeded = true;
+            return Err(io::Error::other("IPC frame exceeds its limit"));
+        };
+        if needed > self.bytes.capacity() {
+            let capacity = needed.max(self.bytes.capacity().saturating_mul(2)).min(self.limit);
+            self.bytes.try_reserve_exact(capacity - self.bytes.len()).map_err(io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(data);
+        return Ok(data.len());
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        return Ok(());
+    }
+}
+
+fn encode_limited<T: Serialize>(value: &T, limit: usize, overflow: Error) -> Result<Vec<u8>, Error> {
+    let mut frame = LimitedFrame { bytes: Vec::new(), limit, exceeded: false };
+    if let Err(error) = serde_json::to_writer(&mut frame, value) {
+        return Err(if frame.exceeded { overflow } else { Error::Malformed(error) });
+    }
+    if frame.bytes.len() == limit {
+        return Err(overflow);
+    }
+    frame.write_all(b"\n").map_err(|error| Error::Malformed(serde_json::Error::io(error)))?;
+    return Ok(frame.bytes);
+}
+
+pub fn encode_request(request: &RequestEnvelope) -> Result<Vec<u8>, Error> {
+    return encode_limited(request, MAX_LINE, Error::TooLong);
+}
+
+pub fn encode_response(response: &Response) -> Result<Vec<u8>, Error> {
+    return encode_limited(response, MAX_RESPONSE_LINE, Error::ResponseTooLong);
 }
 
 pub fn socket_path() -> PathBuf {
@@ -1378,6 +1492,66 @@ mod tests {
             assert_eq!(decoded, envelope);
             assert_eq!(decoded.request, request);
         }
+    }
+
+    #[test]
+    fn exact_serialization_limit_includes_newline_and_never_returns_partial_frame() {
+        let value = json!({"text":"ü\n\t"});
+        let expected = encode(&value);
+        assert_eq!(encode_limited(&value, expected.len(), Error::TooLong).unwrap(), expected);
+        assert!(matches!(encode_limited(&value, expected.len() - 1, Error::TooLong), Err(Error::TooLong)));
+        assert!(matches!(encode_limited(&value, 1, Error::ResponseTooLong), Err(Error::ResponseTooLong)));
+        let small = Response::ok(value);
+        let small_frame = encode(&small);
+        assert_eq!(decode_response_limited(&small_frame, small_frame.len()).unwrap(), small);
+        assert!(matches!(decode_response_limited(&small_frame, small_frame.len() - 1), Err(Error::ResponseTooLong)));
+        let large = Response::ok(json!({"text":"x".repeat(MAX_LINE + 64)}));
+        let frame = encode_response(&large).unwrap();
+        assert!(frame.len() > MAX_LINE);
+        assert_eq!(decode_response(&frame).unwrap(), large);
+    }
+
+    #[test]
+    fn ipc_workload_caps_preserve_boundary_and_reject_nonfinite_numbers() {
+        let add = |count, path: String| Request::LibraryAdd { paths: vec![path; count], folder: None };
+        assert!(add(MAX_IMPORT_PATHS, "a.png".into()).validate_ipc().is_ok());
+        assert!(add(MAX_IMPORT_PATHS + 1, "a.png".into()).validate_ipc().is_err());
+        assert!(add(1, "a".repeat(4096)).validate_ipc().is_ok());
+        assert!(add(1, "a".repeat(4097)).validate_ipc().is_err());
+        let remove = |count| Request::LibraryRemove { ids: vec!["a".into(); count] };
+        assert!(remove(MAX_BULK_IDS).validate_ipc().is_ok());
+        assert!(remove(MAX_BULK_IDS + 1).validate_ipc().is_err());
+        let move_items = |count| Request::LibraryMove { ids: vec!["a".into(); count], folder: None };
+        assert!(move_items(MAX_BULK_IDS).validate_ipc().is_ok());
+        assert!(move_items(MAX_BULK_IDS + 1).validate_ipc().is_err());
+        let playlist = |count| {
+            serde_json::from_value::<Request>(json!({"cmd":"playlist-create","name":"Rain","items":vec!["a";count]}))
+                .unwrap()
+        };
+        assert!(playlist(MAX_BULK_IDS).validate_ipc().is_ok());
+        assert!(playlist(MAX_BULK_IDS + 1).validate_ipc().is_err());
+        let daily = |count| {
+            serde_json::from_value::<Request>(json!({"cmd":"playlist-create","name":"Rain","schedule":{"kind":"daily","slots":vec![json!({"id":"a","start-minute":0,"item":"a"});count]}})).unwrap()
+        };
+        // The transport guards cardinality; model separately checks IDs and order.
+        assert!(daily(PlaylistSchedule::MAX_DAILY_SLOTS).validate_ipc().is_ok());
+        assert!(daily(PlaylistSchedule::MAX_DAILY_SLOTS + 1).validate_ipc().is_err());
+        let search = |text, category| Request::WorkshopSearch {
+            text,
+            category,
+            kind: WorkshopKind::Any,
+            sort: WorkshopSort::Relevance,
+            mature: false,
+            page: 1,
+        };
+        assert!(search("ü".repeat(1024), "c".repeat(MAX_WORKSHOP_CATEGORY_BYTES)).validate_ipc().is_ok());
+        assert!(search("ü".repeat(1025), String::new()).validate_ipc().is_err());
+        assert!(search(String::new(), "c".repeat(MAX_WORKSHOP_CATEGORY_BYTES + 1)).validate_ipc().is_err());
+        let level = |volume| Request::SetItem { item: "a".into(), volume, speed: None, muted: None, still_time: None };
+        assert!(level(Some(0.5)).validate_ipc().is_ok());
+        assert!(level(Some(f32::NAN)).validate_ipc().is_err());
+        assert!(level(Some(f32::INFINITY)).validate_ipc().is_err());
+        assert!(level(None).validate_ipc().is_ok());
     }
 
     #[test]

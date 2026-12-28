@@ -107,11 +107,15 @@ impl Engine {
         let topology = cgs.topology(&display.uuid);
         let api = crate::platform::desktop::DesktopApi::load();
         let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
-        let owned = vec![
+        let private =
+            vec![paths.control_dir().join("private"), paths.dir_for(DirKind::Wallpapers, Visibility::Private)];
+        let mut owned = private.clone();
+        owned.extend([
             paths.dir_for(DirKind::Stills, Visibility::Public),
-            paths.dir_for(DirKind::Stills, Visibility::Private),
-        ];
-        let mut desktop = Desktop::new(paths.swap_state_file(), mode, owned);
+            paths.dir_for(DirKind::Wallpapers, Visibility::Public),
+            paths.control_dir().join("Wallpapers"),
+        ]);
+        let mut desktop = Desktop::new(paths.swap_state_file(), mode, owned, private);
         desktop.recover(mtm);
         return Self {
             mtm,
@@ -231,6 +235,10 @@ impl Engine {
             (!self.nodes.contains_key(&item) && self.surfaces.values().any(|surface| surface.item == Some(item)))
                 .then_some("The wallpaper media could not be loaded.")
         });
+    }
+
+    pub fn is_static_gif(&self, item: ItemId) -> bool {
+        matches!(self.nodes.get(&item), Some(Node::Gif(gif)) if gif.is_static())
     }
 
     pub fn shows_cover(&self, item: ItemId) -> bool {
@@ -617,6 +625,9 @@ impl Engine {
         }
     }
 
+    // Keep per-node playback, resume and idle accounting in a single pass so
+    // the decoder-specific states are reconciled consistently.
+    #[allow(clippy::too_many_lines)]
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
         let states: HashMap<SurfaceKey, bool> =
             self.surfaces.iter().map(|(key, surface)| (key.clone(), surface.active)).collect();
@@ -629,7 +640,9 @@ impl Engine {
         let mut idle: Vec<ItemId> = Vec::new();
         for (item, node) in &mut self.nodes {
             let playing = node.layers().keys().any(&should);
-            if playing && !matches!(node, Node::Image(_)) && node.problem().is_none() {
+            // Video and Web startup can still be preparing their first frame.
+            // GIF/Scene count only after their actual resume/start below.
+            if playing && matches!(node, Node::Video(_) | Node::Page(_)) && node.problem().is_none() {
                 playing_count += 1;
             }
             match node {
@@ -656,9 +669,13 @@ impl Engine {
                         gif.pause();
                     }
                     if gif.playing {
+                        playing_count += 1;
                         if !was {
                             resumed.push(*item);
                         }
+                    } else if playing {
+                        // A single-frame GIF stays static even on the active desktop.
+                        resumed.push(*item);
                     } else if gif.cached_bytes() > 0 {
                         idle.push(*item);
                     }
@@ -669,6 +686,7 @@ impl Engine {
                     let volume = if muted { 0.0 } else { volume };
                     scene.apply(Pace { playing, speed, volume, manner: playback.scenes });
                     if scene.is_playing() {
+                        playing_count += 1;
                         if !was {
                             resumed.push(*item);
                         }
@@ -748,9 +766,9 @@ impl Engine {
                 let mut canonical = entry.clone();
                 path.clone_into(&mut canonical.path);
                 if entry.kind == ItemKind::Scene {
-                    Some(Node::Scene(Box::new(SceneNode::new(&canonical, self.scene_files.as_deref()))))
+                    Some(Node::Scene(Box::new(SceneNode::new(&canonical, self.scene_files.as_deref(), source))))
                 } else {
-                    Some(Node::Page(Box::new(PageNode::new(&canonical))))
+                    Some(Node::Page(Box::new(PageNode::new(&canonical, source))))
                 }
             }
         }
@@ -758,10 +776,6 @@ impl Engine {
 
     pub fn rehome(&mut self, item: ItemId, library: &Library) {
         let Some(source) = self.media_source(library, item) else {
-            self.forget(item);
-            return;
-        };
-        let Some(path) = source.path_str() else {
             self.forget(item);
             return;
         };
@@ -779,8 +793,8 @@ impl Engine {
         }
         if matches!(node, Node::Scene(_) | Node::Page(_)) {
             match node {
-                Node::Scene(scene) => scene.set_path(path),
-                Node::Page(page) => page.set_path(path),
+                Node::Scene(scene) => scene.set_source(source),
+                Node::Page(page) => page.set_source(source),
                 _ => {}
             }
             return;
@@ -830,6 +844,7 @@ mod tests {
             kind: ItemKind::Video,
             path: "/a.mp4".into(),
             storage: crate::model::MediaStorage::Managed,
+            media_revision: None,
             availability: crate::model::Availability::Unknown,
             title: "a".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,

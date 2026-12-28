@@ -211,6 +211,7 @@ define_class!(
                     let selected = ui.selected.and_then(|index| ui.library.items.get(index)).map(|item| item.id);
                     ui.pages.stage.reflow(&ui.library, selected);
                     ui.check_visible_references();
+                    ui.update_artwork_demand();
                 }
             });
         }
@@ -532,13 +533,58 @@ impl Stage {
         result
     }
 
+    pub fn artwork_ids(&self, margin: bool) -> Vec<ItemId> {
+        let order = self.order.borrow();
+        let viewport = self.scroll.contentView().bounds();
+        strip_window(order.len(), viewport.origin.x, viewport.size.width)
+            .filter(|at| {
+                let frame = thumb_frame(*at);
+                margin
+                    || (frame.origin.x < viewport.origin.x + viewport.size.width
+                        && frame.origin.x + frame.size.width > viewport.origin.x)
+            })
+            .map(|at| order[at])
+            .collect()
+    }
+
+    pub fn sync_artwork(
+        &mut self,
+        library: &Library,
+        selected: Option<usize>,
+        changed: &std::collections::HashSet<ItemId>,
+    ) {
+        let selected = selected.and_then(|index| library.items.get(index));
+        if let Some(item) = selected
+            && changed.contains(&item.id)
+            && self.shown.as_ref().is_some_and(|revision| revision.id == item.id)
+            && source_matches(item)
+        {
+            // Actual still/GIF preview already owns its bounded frame, and
+            // a looping video never restarts merely because art arrived.
+            if self.player.is_none()
+                && let Some(layer) = self.view.ivars().media.borrow().as_ref()
+                && (matches!(item.kind, ItemKind::Scene | ItemKind::Web | ItemKind::Video)
+                    || unsafe { layer.contents().is_none() })
+            {
+                unsafe {
+                    match item.image.as_deref() {
+                        Some(image) => layer.setContents(Some(image)),
+                        None => layer.setContents(None),
+                    }
+                }
+            }
+            self.shown = Some(PreviewRevision::capture(item));
+        }
+        self.reflow(library, selected.map(|item| item.id));
+    }
+
     pub fn reflow(&self, library: &Library, selected: Option<ItemId>) {
         let order = self.order.borrow();
         let viewport = self.scroll.contentView().bounds();
         let range = strip_window(order.len(), viewport.origin.x, viewport.size.width);
         let mut thumbs = self.thumbs.borrow_mut();
         let mut previous = std::mem::take(&mut *thumbs);
-        for at in range {
+        for at in range.clone() {
             let id = order[at];
             let Some(item) = library.position(id).and_then(|index| library.items.get(index)) else { continue };
             let thumb = previous.remove(&id).unwrap_or_else(|| {
@@ -556,7 +602,8 @@ impl Stage {
         }
         // Keep accessibility traversal aligned with visual order, including
         // after filtering or moving the selected wallpaper.
-        let ordered: Vec<_> = order.iter().filter_map(|id| thumbs.get(id)).map(|thumb| widgets::view(thumb)).collect();
+        let ordered: Vec<_> =
+            order[range].iter().filter_map(|id| thumbs.get(id)).map(|thumb| widgets::view(thumb)).collect();
         self.document.setSubviews(&NSArray::from_retained_slice(&ordered));
     }
 }

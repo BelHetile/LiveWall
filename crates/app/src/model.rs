@@ -122,6 +122,9 @@ pub struct Item {
     pub path: String,
     #[serde(default)]
     pub storage: MediaStorage,
+    /// A converted managed file has a new owned generation; the wallpaper UUID stays stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_revision: Option<Uuid>,
     #[serde(skip)]
     pub availability: Availability,
     pub title: String,
@@ -1544,6 +1547,7 @@ mod tests {
             kind: ItemKind::Video,
             path: "/tmp/a.mp4".into(),
             storage: MediaStorage::Managed,
+            media_revision: None,
             availability: Availability::Unknown,
             title: "A".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
@@ -1580,6 +1584,7 @@ mod tests {
             kind: ItemKind::Video,
             path: "/tmp/a.mp4".into(),
             storage: MediaStorage::Managed,
+            media_revision: None,
             availability: Availability::Unknown,
             title: "A".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,

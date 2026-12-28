@@ -465,6 +465,23 @@ impl Inspector {
         self.project = None;
     }
 
+    pub fn release_thumbnail_artwork(&self) {
+        if let Some(view) = &self.preview_view
+            && !view.ivars().video
+        {
+            unsafe { view.ivars().media.setContents(None) };
+        }
+    }
+
+    pub fn sync_thumbnail(&self, item: &Item) {
+        if self.seen
+            && self.displayed_item() == Some(item.id)
+            && let Some(view) = &self.preview_view
+        {
+            view.sync(item);
+        }
+    }
+
     pub fn toggle_listen(&mut self, item: &Item) {
         if self.tab == Tab::Lock || !self.seen || self.displayed_item() != Some(item.id) || self.player.is_none() {
             return;

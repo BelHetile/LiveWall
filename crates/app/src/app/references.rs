@@ -85,7 +85,7 @@ impl ReferenceKey {
     }
 }
 
-fn normalized_sample_time(kind: ItemKind, duration: f64, time: f32) -> f32 {
+pub(super) fn normalized_sample_time(kind: ItemKind, duration: f64, time: f32) -> f32 {
     if matches!(kind, ItemKind::Video | ItemKind::Gif)
         && duration.is_finite()
         && duration > 0.0
@@ -99,7 +99,7 @@ fn normalized_sample_time(kind: ItemKind, duration: f64, time: f32) -> f32 {
     }
 }
 
-fn normalize_assignment_samples(placement: &mut crate::model::Placement, item: &Item) {
+pub(super) fn normalize_assignment_samples(placement: &mut crate::model::Placement, item: &Item) {
     for lock in [&mut placement.lock, &mut placement.shortcut_lock_back].into_iter().flatten() {
         if lock.item == item.id {
             lock.time = normalized_sample_time(item.kind, item.duration, lock.time);

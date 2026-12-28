@@ -153,6 +153,16 @@ impl App {
     }
 
     fn save_document<T: Serialize>(&self, document: Document, path: &Path, value: &T) -> Result<(), CommitFailure> {
+        self.save_document_checked(document, path, value, || Ok(()))
+    }
+
+    fn save_document_checked<T: Serialize>(
+        &self,
+        document: Document,
+        path: &Path,
+        value: &T,
+        extra: impl Fn() -> io::Result<()>,
+    ) -> Result<(), CommitFailure> {
         if !self.verify_persistence_owner() {
             return Err(CommitFailure { cause: io::Error::other(RECOVERY_REQUIRED), replaced: false });
         }
@@ -164,7 +174,7 @@ impl App {
         if fault == Some(Fault::Before) {
             return Err(CommitFailure { cause: io::Error::other("injected pre-rename save failure"), replaced: false });
         }
-        let result = self.storage.commit_owned(path, value);
+        let result = self.storage.commit_owned_checked(path, value, extra);
         if result.is_err() && self.storage.verify_owner(self.paths.control_dir()).is_err() {
             self.enter_persistence_recovery();
         }
@@ -222,7 +232,14 @@ impl App {
     // Before-rename failure leaves memory and media untouched. On ambiguity
     // never allow the old manifest to overwrite the possibly committed one.
     pub(super) fn commit_candidate(&self, next: &Library) -> Result<(), CommitFailure> {
-        let result = self.save_document(Document::Library, &self.paths.library_file(), next);
+        self.commit_candidate_checked(next, || Ok(()))
+    }
+    pub(super) fn commit_candidate_checked(
+        &self,
+        next: &Library,
+        extra: impl Fn() -> io::Result<()>,
+    ) -> Result<(), CommitFailure> {
+        let result = self.save_document_checked(Document::Library, &self.paths.library_file(), next, extra);
         match &result {
             Ok(()) => self.persistence.set_dirty(Document::Library, false),
             Err(error) => {

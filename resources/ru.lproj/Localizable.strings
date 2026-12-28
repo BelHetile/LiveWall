@@ -2314,5 +2314,17 @@
 	<string>Обои: %ld · Размер медиафайлов недоступен</string>
 	<key>Wallpapers: %ld · Media: %@</key>
 	<string>Обои: %ld · Объём медиафайлов: %@</string>
+	<key>Wallpaper changed during conversion; original media retained.</key>
+	<string>Обои изменились во время преобразования. Исходный медиафайл сохранён.</string>
+	<key>Media conversion owner lock is unavailable.</key>
+	<string>Не удалось получить блокировку хранилища для преобразования медиафайла.</string>
+	<key>Cannot verify conversion destination.</key>
+	<string>Не удалось проверить место сохранения преобразованного файла.</string>
+	<key>Invalid conversion destination.</key>
+	<string>Некорректное место сохранения преобразованного файла.</string>
+	<key>Cannot publish converted wallpaper; original media retained.</key>
+	<string>Не удалось записать преобразованные обои. Исходный медиафайл сохранён.</string>
+	<key>Cannot save converted wallpaper; original media retained.</key>
+	<string>Не удалось сохранить преобразованные обои. Исходный медиафайл сохранён.</string>
 </dict>
 </plist>

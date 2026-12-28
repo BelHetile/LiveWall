@@ -791,16 +791,7 @@ impl TileView {
         ivars.index.set(index);
         let item = &library.items[index];
         ivars.ready.set(item.playable);
-        let known = ivars.thumb.borrow().as_ref().map(Retained::as_ptr);
-        if item.image.as_ref().map(Retained::as_ptr) != known {
-            unsafe {
-                match &item.image {
-                    Some(thumb) => ivars.image.setContents(Some(thumb)),
-                    None => ivars.image.setContents(None),
-                }
-            }
-            ivars.thumb.borrow_mut().clone_from(&item.image);
-        }
+        self.sync_artwork(item.image.as_ref());
         let texts = (item.title.clone(), meta_line(item));
         if *ivars.texts.borrow() != texts {
             ivars.name.setStringValue(&widgets::raw(&texts.0));
@@ -838,6 +829,20 @@ impl TileView {
             ivars.chip_views.borrow_mut().push(chip);
         }
         self.paint_selection();
+    }
+
+    fn sync_artwork(&self, image: Option<&Retained<NSImage>>) {
+        let ivars = self.ivars();
+        let known = ivars.thumb.borrow().as_ref().map(Retained::as_ptr);
+        if image.map(Retained::as_ptr) != known {
+            unsafe {
+                match image {
+                    Some(thumb) => ivars.image.setContents(Some(thumb)),
+                    None => ivars.image.setContents(None),
+                }
+            }
+            *ivars.thumb.borrow_mut() = image.cloned();
+        }
     }
 
     fn fade(&self, entering: bool) {
@@ -964,6 +969,17 @@ define_class!(
 const MAX_VIEWPORT_REFERENCES: usize = 48;
 static VIEWPORT_PENDING: AtomicBool = AtomicBool::new(false);
 
+fn viewport_changed() {
+    if VIEWPORT_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    later(|ui, _| {
+        VIEWPORT_PENDING.store(false, Ordering::SeqCst);
+        ui.check_visible_references();
+        ui.update_artwork_demand();
+    });
+}
+
 fn visible_tile_range(
     count: usize,
     columns: usize,
@@ -1002,11 +1018,7 @@ define_class!(
         #[unsafe(method(reflectScrolledClipView:))]
         fn reflect(&self, clip: &NSClipView) {
             let () = unsafe { msg_send![super(self), reflectScrolledClipView: clip] };
-            if VIEWPORT_PENDING.swap(true, Ordering::SeqCst) { return }
-            later(|ui, _| {
-                VIEWPORT_PENDING.store(false, Ordering::SeqCst);
-                ui.check_visible_references();
-            });
+            viewport_changed();
         }
     }
 );
@@ -1053,6 +1065,7 @@ define_class!(
             let () = unsafe { msg_send![super(self), layout] };
             self.place_shade();
             self.relayout(false, false);
+            viewport_changed();
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -1518,6 +1531,93 @@ impl WallView {
         result
     }
 
+    pub fn tile_count(&self) -> usize {
+        self.ivars().tiles.borrow().len()
+    }
+
+    pub fn artwork_ids(&self, library: &Library, margin: bool) -> Vec<ItemId> {
+        let ivars = self.ivars();
+        let tiles = ivars.tiles.borrow();
+        let Some(first) = tiles.first() else { return Vec::new() };
+        let frame = first.frame();
+        let mut viewport = ivars.scroll.contentView().bounds();
+        let stride = frame.size.height + if ivars.list.get() { 2.0 } else { ROW_GAP };
+        if margin {
+            viewport.origin.y -= stride;
+            viewport.size.height += stride * 2.0;
+        }
+        let range = visible_tile_range(
+            tiles.len(),
+            ivars.columns.get(),
+            frame.origin.y,
+            stride,
+            viewport.origin.y,
+            viewport.size.height,
+        );
+        tiles[range]
+            .iter()
+            .filter_map(|tile| {
+                let ivars = tile.ivars();
+                library
+                    .items
+                    .get(ivars.index.get())
+                    .filter(|item| item.id == ivars.ident && intersects(tile.frame(), viewport))
+                    .map(|item| item.id)
+            })
+            .take(super::artwork::MAX_ARTWORK)
+            .collect()
+    }
+
+    pub fn playlist_artwork_ids(&self, library: &Library, filter: &Filter) -> Vec<ItemId> {
+        let Some(list) = filter.playlist.and_then(|id| library.playlist(id)) else { return Vec::new() };
+        let ivars = self.ivars();
+        let viewport = ivars.scroll.contentView().bounds();
+        let mut ids = Vec::new();
+        if !ivars.playlist.view.isHidden() && intersects(ivars.playlist.view.frame(), viewport) {
+            ids.extend(list.items.iter().copied().take(4));
+        }
+        if !ivars.overview.view.isHidden() && intersects(ivars.overview.view.frame(), viewport) {
+            ids.extend(super::calendar::artwork_ids(list));
+        }
+        ids
+    }
+
+    pub fn sync_artwork(&self, library: &Library, filter: &Filter, changed: &HashSet<ItemId>) {
+        let ivars = self.ivars();
+        let mut remaining = changed.clone();
+        for tile in ivars.tiles.borrow().iter() {
+            let id = tile.ivars().ident;
+            if !remaining.remove(&id) {
+                continue;
+            }
+            let image = library
+                .items
+                .get(tile.ivars().index.get())
+                .filter(|item| item.id == id)
+                .and_then(|item| item.image.as_ref());
+            tile.sync_artwork(image);
+        }
+        // Ordinary scrolling needs no AppKit subview-array allocation. Clear
+        // a departing animation only when an evicted ID is no longer active.
+        if !remaining.is_empty() {
+            for view in ivars.document.subviews() {
+                if let Some(tile) = view.downcast_ref::<TileView>()
+                    && remaining.contains(&tile.ivars().ident)
+                {
+                    tile.sync_artwork(None);
+                }
+            }
+        }
+        let Some(list) = filter.playlist.and_then(|id| library.playlist(id)) else { return };
+        if list.items.iter().take(4).any(|id| changed.contains(id)) {
+            let assigned = library.playlist_bindings.iter().any(|(_, id)| *id == Some(list.id));
+            ivars.playlist.sync(library, Some(list), assigned);
+        }
+        if super::calendar::artwork_ids(list).iter().any(|id| changed.contains(id)) {
+            ivars.overview.sync(library, Some(list));
+        }
+    }
+
     pub fn header_column(&self, sender: &NSButton) -> Option<isize> {
         self.ivars().list_header.column(sender)
     }
@@ -1605,10 +1705,10 @@ impl WallView {
         self.ivars().playlist.release_artwork();
         self.clear_calendar();
         crate::engine::layer::without_actions(|| {
-            for tile in self.ivars().tiles.borrow().iter() {
-                let ivars = tile.ivars();
-                unsafe { ivars.image.setContents(None) };
-                ivars.thumb.borrow_mut().take();
+            for view in self.ivars().document.subviews() {
+                if let Some(tile) = view.downcast_ref::<TileView>() {
+                    tile.sync_artwork(None);
+                }
             }
         });
     }

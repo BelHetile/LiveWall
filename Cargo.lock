@@ -821,8 +821,10 @@ name = "lwctl"
 version = "2.3.0"
 dependencies = [
  "clap",
+ "libc",
  "livewall-proto",
  "serde_json",
+ "socket2",
  "tempfile",
 ]
 

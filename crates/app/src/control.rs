@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::model::{Library, Settings};
@@ -17,6 +17,8 @@ use crate::store::Warning;
 const OWNER_FILE: &str = "control-owner.json";
 const READY_FILE: &str = "manifest.initialized";
 const MANIFEST: &str = "library.json";
+const MEDIA_JOURNAL: &str = "media-conversion.json";
+const MEDIA_JOURNAL_LIMIT: u64 = 128 * 1024;
 const MODE: u32 = 0o600;
 const ROOT_MODE: u32 = 0o700;
 const OWNER_LIMIT: u64 = 4096;
@@ -144,20 +146,59 @@ impl ControlLock {
         let (library, owner) = self.load()?;
         let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
         paths.ensure()?;
+        crate::media::transaction::recover(self, &paths, &library, owner)?;
         self.verify()?;
         Ok(Startup { paths, library, owner })
     }
 
     /// Durable app writes use the same verified canonical directory that owns the lock.
     pub(crate) fn commit<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), CommitFailure> {
+        self.commit_checked(path, value, || Ok(()))
+    }
+
+    pub(crate) fn commit_checked<T: Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+        extra: impl Fn() -> io::Result<()>,
+    ) -> Result<(), CommitFailure> {
         let verify = || {
             self.verify()?;
             if path.parent() != Some(self.root()) {
                 return Err(invalid("LiveWall control write escaped the locked directory."));
             }
-            Ok(())
+            extra()
         };
         commit_guarded(path, value, verify)
+    }
+
+    pub(crate) fn transaction_manifest(&self) -> io::Result<Library> {
+        self.verify()?;
+        let bytes = read_owned(&self.root.join(MANIFEST), MANIFEST_LIMIT)?
+            .ok_or_else(|| invalid("missing authoritative media transaction manifest"))?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid authoritative media transaction manifest"))
+    }
+
+    pub(crate) fn media_journal<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        self.verify()?;
+        read_owned(&self.root.join(MEDIA_JOURNAL), MEDIA_JOURNAL_LIMIT)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| invalid("invalid media conversion journal")))
+            .transpose()
+    }
+
+    pub(crate) fn record_media_journal<T: Serialize>(&self, journal: &T) -> Result<(), CommitFailure> {
+        // Never replace an unreconciled journal, including a malformed leaf.
+        commit_guarded_mode(&self.root.join(MEDIA_JOURNAL), journal, || self.verify(), true)
+    }
+
+    pub(crate) fn clear_media_journal<T: DeserializeOwned + PartialEq>(&self, expected: &T) -> io::Result<()> {
+        self.verify()?;
+        if self.media_journal::<T>()?.as_ref() != Some(expected) {
+            return Err(invalid("media conversion journal changed"));
+        }
+        fs::remove_file(self.root.join(MEDIA_JOURNAL))?;
+        open_directory(&self.root)?.sync_all()?;
+        self.verify()
     }
 
     pub(crate) fn load_settings(&self, path: &Path) -> (Settings, Option<Warning>) {
@@ -316,20 +357,70 @@ fn commit_guarded<T: Serialize>(
     value: &T,
     verify: impl Fn() -> io::Result<()>,
 ) -> Result<(), CommitFailure> {
+    commit_guarded_mode(path, value, verify, false)
+}
+
+fn commit_guarded_mode<T: Serialize>(
+    path: &Path,
+    value: &T,
+    verify: impl Fn() -> io::Result<()>,
+    exclusive: bool,
+) -> Result<(), CommitFailure> {
+    let limit = match path.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("settings.json") => SETTINGS_LIMIT,
+        Some(MEDIA_JOURNAL) => MEDIA_JOURNAL_LIMIT,
+        Some(OWNER_FILE | READY_FILE) => OWNER_LIMIT,
+        _ => MANIFEST_LIMIT,
+    };
+    commit_guarded_limit(path, value, verify, exclusive, limit)
+}
+
+struct BoundedWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if u64::try_from(bytes.len()).map_or(true, |len| len > self.remaining) {
+            return Err(invalid("LiveWall control file exceeds its recovery size limit."));
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= u64::try_from(written).map_err(io::Error::other)?;
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn commit_guarded_limit<T: Serialize>(
+    path: &Path,
+    value: &T,
+    verify: impl Fn() -> io::Result<()>,
+    exclusive: bool,
+    limit: u64,
+) -> Result<(), CommitFailure> {
     let before = |cause| CommitFailure { cause, replaced: false };
     let after = |cause| CommitFailure { cause, replaced: true };
     let parent = path.parent().ok_or_else(|| before(invalid("Invalid LiveWall control path.")))?;
     verify().map_err(before)?;
     let directory = open_directory(parent).map_err(before)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
-    serde_json::to_writer_pretty(&mut temporary, value).map_err(io::Error::other).map_err(before)?;
-    temporary.write_all(b"\n").map_err(before)?;
+    {
+        let mut writer = BoundedWriter { inner: &mut temporary, remaining: limit };
+        serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other).map_err(before)?;
+        writer.write_all(b"\n").map_err(before)?;
+    }
     temporary.as_file_mut().sync_all().map_err(before)?;
     verify().map_err(before)?;
     if identity(&directory.metadata().map_err(before)?) != identity(&fs::symlink_metadata(parent).map_err(before)?) {
         return Err(before(invalid("LiveWall control directory changed during save.")));
     }
-    temporary.persist(path).map_err(|error| before(error.error))?;
+    if exclusive {
+        temporary.persist_noclobber(path).map_err(|error| before(error.error))?;
+    } else {
+        temporary.persist(path).map_err(|error| before(error.error))?;
+    }
     directory.sync_all().map_err(after)?;
     verify().map_err(after)
 }
@@ -337,6 +428,18 @@ fn commit_guarded<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_writer_refuses_snapshot_over_its_own_read_limit_without_replacing_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        fs::write(&path, b"old authoritative bytes").unwrap();
+        let error = commit_guarded_limit(&path, &"oversized fixture", || Ok(()), false, 5).unwrap_err();
+        assert!(!error.replaced);
+        assert_eq!(fs::read(&path).unwrap(), b"old authoritative bytes");
+        commit_guarded_limit(&path, &"ok", || Ok(()), false, 5).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\"ok\"\n");
+    }
 
     #[test]
     fn canonical_control_root_is_not_retargeted_by_a_parent_alias() {

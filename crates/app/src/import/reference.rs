@@ -150,6 +150,7 @@ fn inspect_reference(
         kind: found.kind,
         path: source.path,
         storage: MediaStorage::ExternalReference { fingerprint: source.fingerprint },
+        media_revision: None,
         availability: Availability::Available,
         title,
         added_at: jiff::Timestamp::now(),

@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
@@ -21,10 +24,127 @@ use crate::media::limiter;
 use crate::model::{Availability, Item, ItemKind, Library, SourceFingerprint};
 use crate::paths::{DirKind, Paths, Visibility};
 
-const MAX_PX: u16 = 480;
+pub(crate) const MAX_PX: u16 = 480;
 const VIDEO_FRACTION: f64 = 0.1;
 const JPEG_TYPE: &str = "public.jpeg";
 const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
+
+// Limit queued work as well as the shared render semaphore. Reserve two
+// admissions for current-menu/conversion work independent of the window.
+pub(crate) const MAX_PENDING: usize = 12;
+const LAZY_PENDING: usize = MAX_PENDING - 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Pending,
+    Deferred,
+    Unavailable,
+}
+
+pub(crate) type CancelToken = Arc<AtomicBool>;
+
+struct Job {
+    cancel: CancelToken,
+    essential: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    wanted: HashSet<Uuid>,
+    pending: HashMap<Uuid, Job>,
+    pub peak: usize,
+    pub completed: usize,
+    pub cancelled: usize,
+}
+
+impl Queue {
+    pub fn demand(&mut self, ids: &[Uuid]) {
+        self.wanted = ids.iter().copied().collect();
+        for (id, job) in &self.pending {
+            if !job.essential && !self.wanted.contains(id) {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn wants(&self, id: Uuid) -> bool {
+        self.wanted.contains(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub fn admit(&mut self, id: Uuid, essential: bool) -> Result<CancelToken, Admission> {
+        if !essential && !self.wants(id) {
+            return Err(Admission::Unavailable);
+        }
+        if let Some(job) = self.pending.get_mut(&id) {
+            job.essential |= essential;
+            return Err(Admission::Pending);
+        }
+        let limit = if essential { MAX_PENDING } else { LAZY_PENDING };
+        if self.pending.len() >= limit {
+            return Err(Admission::Deferred);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pending.insert(id, Job { cancel: cancel.clone(), essential });
+        self.peak = self.peak.max(self.pending.len());
+        Ok(cancel)
+    }
+
+    pub fn finish(&mut self, id: Uuid, token: &CancelToken) -> Option<(bool, bool)> {
+        if !self.pending.get(&id).is_some_and(|job| Arc::ptr_eq(&job.cancel, token)) {
+            return None;
+        }
+        let job = self.pending.remove(&id)?;
+        let cancelled = job.cancel.load(Ordering::Acquire);
+        self.completed = self.completed.saturating_add(1);
+        if cancelled {
+            self.cancelled = self.cancelled.saturating_add(1);
+        }
+        Some((cancelled, job.essential))
+    }
+}
+
+// Counters are for a deliberately isolated QA profile, not a feature of
+// the installed user's library or its private history. Validate once at
+// startup; a Status request itself neither reads the filesystem nor probes.
+pub(crate) fn counter_profile(paths: &Paths) -> bool {
+    if !std::env::var("LW_QA_LIBRARY_COUNTERS").is_ok_and(|value| value == "1") || paths.media_root().is_some() {
+        return false;
+    }
+    let (Some(data), Some(socket)) = (std::env::var_os("LIVEWALL_DATA_DIR"), std::env::var_os("LIVEWALL_SOCKET"))
+    else {
+        return false;
+    };
+    isolated_counter_profile(paths.control_dir(), Path::new(&data), Path::new(&socket))
+}
+
+fn isolated_counter_profile(base: &Path, data: &Path, socket: &Path) -> bool {
+    let (Ok(base), Ok(data)) = (base.canonicalize(), data.canonicalize()) else { return false };
+    let Some(parent) = base.parent() else { return false };
+    let prefix = parent.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+    let dir = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700)
+    };
+    base == data
+        && base.file_name().is_some_and(|name| name == "data")
+        && parent.parent() == Some(Path::new("/private/tmp"))
+        && (prefix.starts_with("lwscale.") || prefix.starts_with("livewall-e2e-"))
+        && dir(parent)
+        && dir(&base)
+        && socket.parent().and_then(|path| path.canonicalize().ok()).as_deref() == Some(parent)
+        && socket.file_name().is_some_and(|name| name == "ipc.sock" || name == "control.sock")
+        && std::fs::symlink_metadata(socket).is_ok_and(|meta| {
+            meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600
+        })
+}
 
 pub fn file(thumbs_dir: &Path, id: Uuid) -> PathBuf {
     return thumbs_dir.join(format!("{id}.jpg"));
@@ -187,18 +307,24 @@ pub struct Rendered {
     _permit: Option<SemaphorePermit<'static>>,
 }
 
-pub async fn render(request: RenderRequest) -> Rendered {
+pub async fn render(request: RenderRequest, cancel: CancelToken) -> Rendered {
+    if cancel.load(Ordering::Acquire) {
+        return Rendered { request, bytes: None, _permit: None };
+    }
     let Ok(permit) = limiter().acquire().await else {
         return Rendered { request, bytes: None, _permit: None };
     };
+    if cancel.load(Ordering::Acquire) {
+        return Rendered { request, bytes: None, _permit: None };
+    }
     let snapshot = request.clone();
     let bytes = tokio::task::spawn_blocking(move || {
-        if !snapshot.current_source() {
+        if cancel.load(Ordering::Acquire) || !snapshot.current_source() {
             return None;
         }
         let image = image(snapshot.kind, &snapshot.path, snapshot.duration).ok()?;
         let bytes = jpeg_bytes(&image).ok()?;
-        snapshot.current_source().then_some(bytes)
+        (!cancel.load(Ordering::Acquire) && snapshot.current_source()).then_some(bytes)
     })
     .await
     .ok()
@@ -538,5 +664,63 @@ mod tests {
     fn concurrency_matches_the_spec() {
         assert_eq!(crate::media::MEDIA_CONCURRENCY, 3);
         assert_eq!(MAX_PX, 480);
+    }
+}
+
+#[cfg(test)]
+#[path = "thumb_queue_stress.rs"]
+mod thumb_queue_stress;
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_profile_requires_owner_only_temporary_data_and_socket() {
+        use std::os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        };
+        let fixture = tempfile::Builder::new()
+            .prefix("livewall-e2e-artwork-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let data = root.join("data");
+        std::fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+        let socket = root.join("ipc.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(isolated_counter_profile(&data, &data, &socket));
+        assert!(!isolated_counter_profile(&data, &root, &socket));
+        assert!(!isolated_counter_profile(&data, &data, &root.join("other.sock")));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!isolated_counter_profile(&data, &data, &socket));
+    }
+
+    #[test]
+    fn lazy_admission_reserves_essential_slots_and_old_token_cannot_consume_reopened_id() {
+        let ids: Vec<_> = (1..=16).map(Uuid::from_u128).collect();
+        let mut queue = Queue::default();
+        queue.demand(&ids);
+        let tokens: Vec<_> = ids[..LAZY_PENDING].iter().map(|id| queue.admit(*id, false).unwrap()).collect();
+        assert_eq!(queue.admit(ids[LAZY_PENDING], false).unwrap_err(), Admission::Deferred);
+        let _menu = queue.admit(ids[LAZY_PENDING], true).unwrap();
+        let _conversion = queue.admit(ids[LAZY_PENDING + 1], true).unwrap();
+        assert_eq!(queue.len(), MAX_PENDING);
+        assert_eq!(queue.admit(ids[LAZY_PENDING + 2], true).unwrap_err(), Admission::Deferred);
+        queue.demand(&[]);
+        assert!(tokens.iter().all(|token| token.load(Ordering::Acquire)));
+        assert_eq!(queue.finish(ids[0], &tokens[0]), Some((true, false)));
+        queue.demand(&[ids[0]]);
+        for (id, token) in ids[1..3].iter().zip(&tokens[1..3]) {
+            assert_eq!(queue.finish(*id, token), Some((true, false)));
+        }
+        let fresh = queue.admit(ids[0], false).unwrap();
+        assert_eq!(queue.finish(ids[0], &tokens[0]), None);
+        assert_eq!(queue.finish(ids[0], &fresh), Some((false, false)));
+        assert_eq!(queue.peak, MAX_PENDING);
+        assert_eq!(queue.cancelled, 3);
     }
 }

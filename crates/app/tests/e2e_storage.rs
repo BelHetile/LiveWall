@@ -844,3 +844,44 @@ fn control_parent_alias_retarget_cannot_redirect_running_writer_to_another_manif
     inactive(&app);
     app.quit();
 }
+
+#[test]
+#[ignore = "native disposable malformed bulk UUID move rejects every member, including private target; no wallpaper apply"]
+fn malformed_bulk_move_cannot_partially_move_valid_member_or_privately_relocate_bytes() {
+    let app = Sandbox::new("bulk-move-invalid");
+    app.prepare_no_playback_profile();
+    app.launch();
+    let source = app.write_png_named("move-fixture.png");
+    let id = import(&app, &source, None);
+    let initial = row(&app, &id);
+    let owned = path_from(&initial);
+    let public = app.ok(Request::FolderCreate { name: "Public fixture".into() })["id"].as_str().unwrap().to_owned();
+    let baseline = fs::read(manifest_file(&app)).unwrap();
+    let request =
+        |target: String| Request::LibraryMove { ids: vec![id.clone(), "not-a-uuid".into()], folder: Some(target) };
+    assert_eq!(refused(&app, request(public.clone())), ErrorCode::Invalid);
+    assert_eq!(fs::read(manifest_file(&app)).unwrap(), baseline);
+    assert_eq!(row(&app, &id)["folder"], initial["folder"]);
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
+
+    app.ok(Request::LibraryMove { ids: vec![id.clone()], folder: Some(public.clone()) });
+    assert_eq!(row(&app, &id)["folder"], public);
+    let private = app.ok(Request::FolderCreate { name: "Private fixture".into() })["id"].as_str().unwrap().to_owned();
+    app.ok(Request::FolderLock { id: private.clone(), locked: Some(true), hidden: None });
+    // The global app privacy latch deliberately relocks on new folder lock.
+    // Reopen only this synthetic profile with the existing test-only unlock.
+    app.quit();
+    app.launch_unlocked();
+
+    let before = fs::read(manifest_file(&app)).unwrap();
+    assert_eq!(refused(&app, request(private)), ErrorCode::Invalid);
+    assert_eq!(fs::read(manifest_file(&app)).unwrap(), before);
+    let row = row(&app, &id);
+    assert_eq!(row["folder"], public);
+    assert_eq!(path_from(&row), owned);
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
+    assert_eq!(fs::read(&source).unwrap(), support::PNG);
+    assert!(fs::read_dir(app.data_dir().join("private/Wallpapers")).unwrap().next().is_none());
+    inactive(&app);
+    app.quit();
+}

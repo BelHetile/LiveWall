@@ -284,6 +284,15 @@ impl Player {
         }
     }
 
+    pub fn sync_artwork(&self, library: &Library) {
+        let here = Target::Desktop(library.current);
+        let index = library.shown(here);
+        self.art.show(index, library.picture(here));
+        self.desktop.show(index, library.picture(here));
+        self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
+        self.sync_next(library);
+    }
+
     pub fn sync(&self, library: &Library, filter: &Filter, theme: &Theme, muted: bool, target: &AnyObject) {
         let mtm = self.view.mtm();
         let here = Target::Desktop(library.current);

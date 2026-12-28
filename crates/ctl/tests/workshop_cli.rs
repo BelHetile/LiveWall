@@ -293,6 +293,9 @@ fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
         (vec!["apply-both", "i", "--time", "NaN"], 64),
         (vec!["apply-both", "i", "--time=-1.0"], 64),
         (vec!["apply-both", "i", "--time", "inf"], 64),
+        (vec!["set-item", "i", "--volume", "NaN"], 64),
+        (vec!["set-item", "i", "--speed", "inf"], 64),
+        (vec!["set-geometry", "i", "--mode", "custom", "--zoom", "NaN"], 64),
         (vec!["workshop", "search", "rain"], 2),
     ] {
         let out =

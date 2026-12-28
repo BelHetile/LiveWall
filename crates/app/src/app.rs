@@ -24,7 +24,7 @@ use crate::hotkey;
 use crate::i18n::{self, Strings};
 use crate::import;
 use crate::media::probe;
-use crate::media::{optimize, plan, thumb};
+use crate::media::{optimize, plan, thumb, transaction};
 use crate::menu::{Menu, MenuAction, MenuState};
 use crate::model::{FolderId, Item, ItemId, ItemKind, Library, LockAssignment, SPEEDS, Settings, apply_patch};
 use crate::paths::{DirKind, Paths, Visibility};
@@ -191,14 +191,14 @@ pub enum Event {
         visibility: Visibility,
         reply: oneshot::Sender<Response>,
     },
-    ThumbnailReady(thumb::Rendered),
+    ThumbnailReady(thumb::Rendered, thumb::CancelToken),
     OptimizeDone {
         item: ItemId,
-        result: Result<optimize::Optimized, String>,
+        result: Result<transaction::Staged, String>,
     },
     RotateDone {
         item: ItemId,
-        result: Result<(String, probe::Probe), String>,
+        result: Result<transaction::Staged, String>,
         reply: oneshot::Sender<Response>,
     },
     DownloadImported {
@@ -274,7 +274,8 @@ pub struct App {
     downloads: Arc<download::Queue>,
     workshop: Arc<steam::Queue>,
     preparing_downloads: usize,
-    pending_thumbnails: RefCell<std::collections::HashSet<ItemId>>,
+    pending_thumbnails: RefCell<thumb::Queue>,
+    artwork_counters_enabled: bool,
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
@@ -580,6 +581,7 @@ impl App {
             workshop,
             preparing_downloads: 0,
             pending_thumbnails: RefCell::default(),
+            artwork_counters_enabled: thumb::counter_profile(paths),
             shown_status: None,
             previewing: None,
             rotating: std::collections::HashSet::new(),
@@ -648,8 +650,8 @@ impl App {
                 };
                 let _ = reply.send(response);
             }
-            Event::ThumbnailReady(rendered) => {
-                self.finish_thumbnail(rendered);
+            Event::ThumbnailReady(rendered, token) => {
+                self.finish_thumbnail(rendered, &token);
                 return;
             }
             Event::OptimizeDone { item, result } => self.finish_optimize(item, result),
@@ -1308,58 +1310,137 @@ impl App {
         return self.workshop.reports();
     }
 
-    fn finish_optimize(&mut self, item: ItemId, result: Result<optimize::Optimized, String>) {
-        if self.storage_guard().is_some() {
-            self.optimize.publication_failed(item, persistence::RECOVERY_REQUIRED);
-            self.optimize.reconcile(item);
-            return;
+    // Publication is serialized on the App queue. The worker has only created
+    // a verified private staged output, never touched the original path.
+    fn commit_conversion(&mut self, staged: &transaction::Staged, optimized: bool) -> Result<String, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
         }
-        let mut refreshed = None;
-        match result {
-            Ok(optimized) => {
-                if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
-                    entry.path = optimized.path;
-                    entry.kind = optimized.probe.kind;
-                    entry.width = optimized.probe.width;
-                    entry.height = optimized.probe.height;
-                    entry.fps = optimized.probe.fps;
-                    entry.codec = optimized.probe.codec;
-                    entry.audio_codec = optimized.probe.audio_codec;
-                    entry.hdr = optimized.probe.hdr;
-                    entry.duration = optimized.probe.duration;
-                    entry.playable = true;
-                    entry.needs_optimize = false;
-                    entry.optimize_reason = None;
-                    entry.optimized = true;
-                    refreshed = Some(entry.clone());
-                } else {
-                    remove_quietly(std::path::Path::new(&optimized.path));
-                    discard_thumbnails(&self.paths, item);
-                }
-                self.engine.forget(item);
-                tracing::info!(%item, "optimize complete");
-            }
-            Err(reason) => {
-                // A failed conversion is not consent to discard an only managed
-                // original. Keep it for retry/export or explicit transactional remove.
-                tracing::warn!(%item, %reason, "optimize failed; keeping original");
-                if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
-                    entry.optimize_reason = Some(reason);
-                }
-            }
+        let id = staged.intent().item();
+        if !staged.intent().authorized(&self.paths, &self.library, self.unlocked, self.unlock_epoch) {
+            return Err(Response::err(
+                ErrorCode::Invalid,
+                "Wallpaper changed during conversion; original media retained.",
+            ));
         }
-        self.repair_playlist_assignments();
-        if !self.persist_library_checked() {
-            self.optimize.publication_failed(item, persistence::UNSAVED);
+        let Some((control, owner)) = self.storage.conversion_owner() else {
+            return Err(Response::err(ErrorCode::Internal, "Media conversion owner lock is unavailable."));
+        };
+        // Flush any earlier legitimate debounced metadata edits before binding
+        // the transaction to the exact old authoritative manifest.
+        if self.persistence_status().library_dirty && !self.persist_library_checked() {
+            return Err(Response::err(ErrorCode::Internal, persistence::UNSAVED));
+        }
+        let target = staged
+            .destination()
+            .map_err(|_| Response::err(ErrorCode::Media, "Cannot verify conversion destination."))?;
+        let path = target
+            .to_str()
+            .ok_or_else(|| Response::err(ErrorCode::Invalid, "Invalid conversion destination."))?
+            .to_owned();
+        let mut next = self.library.clone();
+        let entry = next
+            .items
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+        let probe = &staged.probe;
+        entry.path.clone_from(&path);
+        entry.media_revision = Some(staged.revision());
+        entry.kind = probe.kind;
+        entry.width = probe.width;
+        entry.height = probe.height;
+        entry.fps = probe.fps;
+        entry.codec.clone_from(&probe.codec);
+        entry.audio_codec.clone_from(&probe.audio_codec);
+        entry.hdr = probe.hdr;
+        entry.duration = probe.duration;
+        entry.playable = true;
+        entry.availability = crate::model::Availability::Available;
+        entry.still_time = references::normalized_sample_time(entry.kind, entry.duration, entry.still_time);
+        if optimized {
+            entry.optimized = true;
+            entry.needs_optimize = false;
+            entry.optimize_reason = None;
+        }
+        references::normalize_assignment_samples(&mut next.placement, entry);
+        playlists::repair_assignments(&mut next, self.unlocked);
+        let published = match staged.publish(&control, owner, &self.library, &next) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error.cause,"conversion publication refused");
+                if error.recovery {
+                    self.enter_persistence_recovery();
+                    return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+                }
+                return Err(Response::err(
+                    ErrorCode::Media,
+                    "Cannot publish converted wallpaper; original media retained.",
+                ));
+            }
+        };
+        if let Err(error) = self
+            .commit_candidate_checked(&next, || published.verify(&control, &self.paths, &self.library, &next, owner))
+        {
+            if error.replaced || self.persistence.recovery_required() {
+                return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+            }
+            if transaction::recover(&control, &self.paths, &self.library, owner).is_err() {
+                self.enter_persistence_recovery();
+                return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+            }
+            return Err(Response::err(
+                ErrorCode::Internal,
+                "Cannot save converted wallpaper; original media retained.",
+            ));
+        }
+        self.library = next;
+        self.engine.forget(id);
+        // Old bytes can be removed only when the verified next manifest is
+        // authoritative. A failed cleanup retains the journal and freezes.
+        if transaction::recover(&control, &self.paths, &self.library, owner).is_err() {
+            self.enter_persistence_recovery();
+            return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
         }
         self.reapply();
         self.restart_rotation();
-        if let Some(snapshot) = refreshed {
-            discard_thumbnails(&self.paths, item);
-            self.ensure_thumbnail(&snapshot);
+        if let Some(snapshot) = self.library.items.iter().find(|entry| entry.id == id) {
+            self.ensure_thumbnail(snapshot);
         }
-        // Release only after the actual optimized path and thumbnail ownership are reconciled.
+        crate::ui::changed();
+        Ok(path)
+    }
+
+    fn finish_optimize(&mut self, item: ItemId, result: Result<transaction::Staged, String>) {
+        if self.optimize.is_cancelled(item) {
+            self.optimize.publication_cancelled(item);
+            self.optimize.reconcile(item);
+            crate::ui::changed();
+            return;
+        }
+        match result {
+            Ok(staged) => match self.commit_conversion(&staged, true) {
+                Ok(path) => self.optimize.publication_done(item, path),
+                Err(response) => {
+                    if let proto::ResponseBody::Err(error) = response.body {
+                        self.optimize.publication_failed(item, &error.message);
+                    }
+                }
+            },
+            Err(reason) => {
+                tracing::warn!(%item,%reason,"optimize failed; keeping original");
+                self.optimize.publication_failed(item, &reason);
+                // A failed conversion is not consent to remove an only original.
+                if self.storage_guard().is_none() {
+                    if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
+                        entry.optimize_reason = Some(reason);
+                    }
+                    self.persist_library();
+                }
+            }
+        }
         self.optimize.reconcile(item);
+        crate::ui::changed();
     }
 
     fn start_rotate(&mut self, id: &str, turns: u8, reply: oneshot::Sender<Response>) {
@@ -1388,7 +1469,9 @@ impl App {
                 reply.send(Response::err(ErrorCode::Invalid, "Make a managed copy before rotating this wallpaper."));
             return;
         }
-        let Ok(input) = self.paths.managed_item_path(entry, self.library.visibility(entry)) else {
+        let visibility = self.library.visibility(entry);
+        let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
+        let Ok(intent) = transaction::Intent::capture(&self.paths, entry, visibility, epoch) else {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."));
             return;
         };
@@ -1404,45 +1487,27 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::Busy, BEING_CONVERTED));
             return;
         }
-        let kind = entry.kind;
         self.handle.spawn(async move {
-            let task = tokio::task::spawn_blocking(move || {
-                let target = crate::media::orient::rotate_file(&input, kind, turns)?;
-                let probed = probe::inspect(&target, kind);
-                return Ok((target.to_string_lossy().into_owned(), probed));
-            });
+            let task = tokio::task::spawn_blocking(move || crate::media::orient::stage_rotate(intent, turns));
             let result = task.await.unwrap_or_else(|_| Err("rotation failed".to_string()));
             post(Event::RotateDone { item, result, reply });
         });
     }
 
-    fn finish_rotate(&mut self, item: ItemId, result: Result<(String, probe::Probe), String>) -> Response {
-        self.rotating.remove(&item);
-        if let Some(error) = self.storage_guard() {
-            return error;
-        }
-        let epoch = self.persistence_epoch();
-        let (path, probed) = match result {
-            Ok(done) => done,
+    fn finish_rotate(&mut self, item: ItemId, result: Result<transaction::Staged, String>) -> Response {
+        let response = match result {
+            Ok(staged) => match self.commit_conversion(&staged, false) {
+                Ok(path) => ok(&serde_json::json!({"item":item,"path":path})),
+                Err(error) => error,
+            },
             Err(reason) => {
-                tracing::warn!(%item, %reason, "rotate failed");
-                return Response::err(ErrorCode::Media, reason);
+                tracing::warn!(%item,%reason,"rotate failed");
+                Response::err(ErrorCode::Media, reason)
             }
         };
-        let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) else {
-            remove_quietly(std::path::Path::new(&path));
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        };
-        entry.path.clone_from(&path);
-        entry.width = probed.width;
-        entry.height = probed.height;
-        let snapshot = entry.clone();
-        discard_thumbnails(&self.paths, item);
-        self.engine.forget(item);
-        self.persist_library();
-        self.reapply();
-        self.ensure_thumbnail(&snapshot);
-        return self.persistence_reply_since(epoch, ok(&serde_json::json!({ "item": item.to_string(), "path": path })));
+        self.rotating.remove(&item);
+        crate::ui::changed();
+        response
     }
 
     fn optimizing_item(&self, item: ItemId) -> bool {
@@ -1512,10 +1577,14 @@ impl App {
         if entry.is_external() {
             return Err((ErrorCode::Invalid, "Make a managed copy before optimizing this wallpaper.".into()));
         }
-        let input = self
-            .paths
-            .managed_item_path(entry, self.library.visibility(entry))
+        let visibility = self.library.visibility(entry);
+        if visibility == Visibility::Private && !self.unlocked {
+            return Err((ErrorCode::Locked, LOCKED.into()));
+        }
+        let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
+        let intent = transaction::Intent::capture(&self.paths, entry, visibility, epoch)
             .map_err(|_| (ErrorCode::Invalid, "Wallpaper is not at its verified managed path.".into()))?;
+        let input = intent.source().to_path_buf();
 
         if !entry.needs_optimize {
             return Err((ErrorCode::Media, "item does not need optimization".to_string()));
@@ -1551,6 +1620,7 @@ impl App {
             item,
             kind: entry.kind,
             input,
+            intent,
             ffmpeg,
             fps_limit: self.settings.optimize_fps_limit,
             max_pixels: self.max_display_px(),
@@ -2230,61 +2300,108 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
-        if self.storage_busy() || (item.is_external() && !item.is_playable()) {
-            return;
-        }
-        self.queue_thumbnail(item, 0);
+        let _ = self.queue_thumbnail(item, 0, true);
     }
 
-    fn queue_thumbnail(&self, item: &Item, retry: u8) {
+    pub fn thumbnail_demand(&self, ids: &[ItemId]) {
+        self.pending_thumbnails.borrow_mut().demand(ids);
+    }
+
+    pub(crate) fn request_thumbnail(&self, item: &Item) -> thumb::Admission {
+        self.queue_thumbnail(item, 0, false)
+    }
+
+    fn queue_thumbnail(&self, item: &Item, retry: u8, essential: bool) -> thumb::Admission {
+        use thumb::Admission;
         if self.storage_busy()
             || item.availability == crate::model::Availability::Unavailable
             || !self.source_path_available(item.id)
         {
-            return;
+            return Admission::Unavailable;
         }
-        let Ok(directory) = self.paths.owned_cache_dir(DirKind::Thumbs, self.library.visibility(item)) else { return };
+        let Ok(directory) = self.paths.owned_cache_dir(DirKind::Thumbs, self.library.visibility(item)) else {
+            return Admission::Unavailable;
+        };
         let target = thumb::item_file(&directory, item);
         // Never follow a substituted cache leaf or retry an occupied invalid path.
-        if !std::fs::symlink_metadata(&target).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            || !self.pending_thumbnails.borrow_mut().insert(item.id)
-        {
-            return;
+        if !std::fs::symlink_metadata(&target).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Admission::Unavailable;
         }
+        let cancel = match self.pending_thumbnails.borrow_mut().admit(item.id, essential) {
+            Ok(cancel) => cancel,
+            Err(admission) => return admission,
+        };
         let request = thumb::RenderRequest::new(item, retry);
         self.handle.spawn(async move {
-            post(Event::ThumbnailReady(thumb::render(request).await));
+            let rendered = thumb::render(request, cancel.clone()).await;
+            post(Event::ThumbnailReady(rendered, cancel));
         });
+        Admission::Pending
     }
 
-    fn finish_thumbnail(&self, rendered: thumb::Rendered) {
+    fn finish_thumbnail(&self, rendered: thumb::Rendered, token: &thumb::CancelToken) {
         let id = rendered.request.id;
-        self.pending_thumbnails.borrow_mut().remove(&id);
-        if !self.verify_persistence_owner() || self.storage_busy() {
+        let Some((cancelled, essential)) = self.pending_thumbnails.borrow_mut().finish(id, token) else { return };
+        if cancelled {
+            // A departed window request never publishes art. A promoted
+            // essential request can use the newly released queue slot.
+            drop(rendered);
+            if essential && let Some(item) = self.library.items.iter().find(|item| item.id == id) {
+                let _ = self.queue_thumbnail(item, 0, true);
+            }
+            crate::ui::thumbnail_finished(id, true);
             return;
         }
-        match rendered.publish(&self.paths, &self.library) {
+        if !self.verify_persistence_owner() {
+            crate::ui::thumbnail_finished(id, false);
+            return;
+        }
+        if self.storage_busy() {
+            crate::ui::thumbnail_finished(id, true);
+            return;
+        }
+        let retry = match rendered.publish(&self.paths, &self.library) {
             thumb::Publication::Ready => {
-                crate::ui::changed();
                 if self.menu.popover_visible() {
                     self.menu.update_popover(&self.status_popover_state(false));
                 }
+                true
             }
-
             thumb::Publication::Retry => {
                 let retry = rendered.request.next_retry();
-                // Release the media permit before queuing the latest source.
                 drop(rendered);
-                if let (Some(retry), Some(item)) = (retry, self.library.items.iter().find(|item| item.id == id)) {
-                    self.queue_thumbnail(item, retry);
+                let wanted = essential || self.pending_thumbnails.borrow().wants(id);
+                if wanted
+                    && let (Some(retry), Some(item)) = (retry, self.library.items.iter().find(|item| item.id == id))
+                {
+                    let _ = self.queue_thumbnail(item, retry, essential);
+                    true
+                } else {
+                    false
                 }
             }
-            thumb::Publication::Discard => {}
-        }
+            thumb::Publication::Discard => false,
+        };
+        // Thumbnail completion only affects bounded artwork, not a full
+        // library projection or every unrelated row's metadata.
+        crate::ui::thumbnail_finished(id, retry);
     }
 
     fn current_item(&self) -> Option<ItemId> {
         return self.library.effective_wallpaper(self.current_space().as_deref(), self.unlocked, self.unlocked);
+    }
+
+    fn artwork_metrics(&self) -> Option<crate::ui::ArtworkMetrics> {
+        if !self.artwork_counters_enabled {
+            return None;
+        }
+        let mut metrics = crate::ui::artwork_metrics();
+        let queue = self.pending_thumbnails.borrow();
+        metrics.pending = queue.len();
+        metrics.peak_pending = queue.peak;
+        metrics.completed = queue.completed;
+        metrics.cancelled = queue.cancelled;
+        Some(metrics)
     }
 
     fn state(&self) -> StateReport {
@@ -2917,6 +3034,7 @@ impl App {
                 paused_by: self.paused_by(),
                 pause_reason: self.pause_reason().map(|reason| reason.english()),
                 locked: !self.unlocked,
+                artwork: self.artwork_metrics(),
             }),
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
@@ -2960,7 +3078,7 @@ impl App {
                     }
                     None => None,
                 };
-                let ids: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
+                let ids: Vec<Uuid> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
                 self.move_to_folder(&ids, folder)
             }
             Request::FolderCreate { name } => {
@@ -3139,8 +3257,15 @@ impl App {
             Request::Optimize { id } => self.start_optimize(id)?,
             Request::OptimizeStatus { id } => self.optimize_status(id)?,
             Request::OptimizeCancel { id } => {
-                self.optimize.cancel(parse_item(id)?);
-                ok(&serde_json::json!({ "id": id, "state": "cancelled" }))
+                let item = parse_item(id)?;
+                if self.optimize.busy(item) {
+                    self.optimize.cancel(item);
+                    ok(&serde_json::json!({"id":id,"state":if self.optimize.busy(item){"cancelling"}else{"cancelled"}}))
+                } else if let Some(state) = self.optimize.status(item) {
+                    ok(&state.report(item))
+                } else {
+                    ok(&serde_json::json!({"id":id,"state":"cancelled"}))
+                }
             }
             Request::DownloadStatus { id } => self.download_status(id),
             Request::DownloadCancel { id } => {
@@ -3532,7 +3657,7 @@ impl App {
         let animated = self
             .showing_item()
             .and_then(|id| self.library.items.iter().find(|item| item.id == id))
-            .is_some_and(|item| item.kind != ItemKind::Image);
+            .is_some_and(|item| item.kind != ItemKind::Image && !self.engine.is_static_gif(item.id));
         if !animated {
             return None;
         }
@@ -3549,7 +3674,7 @@ impl App {
         let id = self.showing_item()?;
         let item = self.library.items.iter().find(|item| item.id == id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
-        if item.kind == ItemKind::Image || self.engine.shows_cover(id) {
+        if item.kind == ItemKind::Image || self.engine.is_static_gif(id) || self.engine.shows_cover(id) {
             return Some(WallpaperStatus { state: PlayState::Still, reason: None, sound: preview });
         }
         let reason = self.pause_reason();
@@ -3862,6 +3987,8 @@ struct StatusReport {
     paused_by: Vec<String>,
     pause_reason: Option<String>,
     locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork: Option<crate::ui::ArtworkMetrics>,
 }
 
 #[derive(Serialize)]

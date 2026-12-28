@@ -335,6 +335,12 @@ impl DeskGrid {
         return this;
     }
 
+    pub fn sync_artwork(&self, library: &Library) {
+        for card in self.ivars().cards.borrow().iter() {
+            card.sync(library);
+        }
+    }
+
     pub fn sync(&self, library: &Library, theme: &Theme, actions: &AnyObject) {
         let ivars = self.ivars();
         let wanted = targets(library, false);
@@ -393,6 +399,14 @@ impl Shelf {
     pub fn release_artwork(&self) {
         for card in self.cards.borrow().iter() {
             card.release_artwork();
+        }
+    }
+
+    pub fn sync_artwork(&self, library: &Library) {
+        if !self.view.isHidden() {
+            for card in self.cards.borrow().iter() {
+                card.sync(library);
+            }
         }
     }
 

@@ -74,6 +74,31 @@ impl Sandbox {
         self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1")]);
     }
 
+    /// Opt in only for new no-playback conversion/bulk-move fixtures; do
+    /// not inherit startup UI, default shortcuts or automatic media work.
+    pub fn prepare_no_playback_profile(&self) {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        assert!(self.child.borrow().is_none());
+        let data = self.data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(data.join("settings.json"))
+            .expect("new disposable settings");
+        let value = serde_json::json!({
+            "open_library_at_launch":false,"dock_icon":false,"auto_rotate":false,"optimize_on_import":false,
+            "copy_added_files":true,"muted":true,"scenes":{"listen":false},
+            "hotkeys":{"next":null,"previous":null,"pause":null,"mute":null,"random":null,
+                       "volume_up":null,"volume_down":null,"lock":null}
+        });
+        serde_json::to_writer(&mut file, &value).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
     pub fn launch_save_faults(&self) {
         // The fault hook requires the explicit control root to be beneath
         // this process's temporary directory. Give only this child our

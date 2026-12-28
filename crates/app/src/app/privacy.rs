@@ -2,7 +2,6 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use proto::{ErrorCode, Request, Response};
@@ -242,13 +241,8 @@ fn relocation_paths(paths: &Paths, item: &Item, to: Visibility) -> io::Result<(P
         paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
         paths.owned_cache_dir(DirKind::Stills, visibility)?;
     }
-    let root = paths.dir_for(DirKind::Wallpapers, to);
-    let metadata = fs::symlink_metadata(&root)?;
-    if !metadata.is_dir() || metadata.mode() & 0o777 != 0o700 || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::other("Invalid managed destination directory."));
-    }
-    let target =
-        root.canonicalize()?.join(from.file_name().ok_or_else(|| io::Error::other("Wallpaper has no filename."))?);
+    let root = paths.owned_media_dir(to)?;
+    let target = root.join(from.file_name().ok_or_else(|| io::Error::other("Wallpaper has no filename."))?);
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((from, target)),
         Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "Managed destination already exists.")),
@@ -475,6 +469,7 @@ mod tests {
             kind: ItemKind::Image,
             path: path.to_string(),
             storage: crate::model::MediaStorage::Managed,
+            media_revision: None,
             availability: crate::model::Availability::Unknown,
             title: "t".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,

@@ -1,4 +1,6 @@
 mod actions;
+mod artwork;
+pub(crate) use artwork::Metrics as ArtworkMetrics;
 mod calendar;
 mod desks;
 mod dialogs;
@@ -72,9 +74,15 @@ fn window_seen(window: &NSWindow) -> bool {
         && window.occlusionState().contains(NSWindowOcclusionState::Visible);
 }
 
+// Import-awaiting, window visibility, stale projection and drag-shelf demand
+// are independent native UI lifecycle flags, not alternative modes.
+#[allow(clippy::struct_excessive_bools)]
 struct Ui {
     library: Library,
     thumbs: Thumbs,
+    artwork: artwork::Demand,
+    artwork_viewport: usize,
+    artwork_lifted: bool,
     filter: Filter,
     look: Look,
     selected: Option<usize>,
@@ -134,6 +142,27 @@ impl Ui {
         (locked_now, playlist_lost)
     }
 
+    fn prepare_artwork_projection(&mut self, library: &Library) {
+        // Preserve negative results across unrelated redraws; actual source
+        // changes can retry. Already validated retained images need no decode.
+        for id in self.artwork.ids().to_vec() {
+            let old = self.library.position(id).map(|index| &self.library.items[index]);
+            let new = library.position(id).map(|index| &library.items[index]);
+            if old.zip(new).is_none_or(|(old, new)| {
+                old.path != new.path
+                    || old.modified != new.modified
+                    || old.source_fingerprint != new.source_fingerprint
+                    || old.availability != new.availability
+            }) {
+                self.artwork.source_changed(id);
+            }
+        }
+        self.artwork.revisit();
+        for item in library.items.iter().filter(|item| item.image.is_some()) {
+            self.artwork.satisfied(item.id);
+        }
+    }
+
     fn reload(&mut self, mtm: MainThreadMarker) {
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
@@ -156,6 +185,7 @@ impl Ui {
         library_actions::cancel_hidden_sheet(self, &library);
         storage_ui::cancel_hidden_sheets(&library);
         cancel_timer(self.countdown_ticker.take());
+        self.prepare_artwork_projection(&library);
         self.library = library;
         self.values = values;
         self.hotkeys = hotkeys;
@@ -400,7 +430,9 @@ impl Ui {
             self.values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true),
         );
         let muted = self.values.get("muted").and_then(Value::as_bool).unwrap_or(true);
-        self.pages.player.sync(&self.library, &self.filter, theme, muted, &self.actions);
+        if page != Page::Stage {
+            self.pages.player.sync(&self.library, &self.filter, theme, muted, &self.actions);
+        }
         // Release the outgoing preview before constructing the Stage player.
         if page == Page::Stage && self.inspector.displayed_item().is_some() {
             self.inspector.release_preview();
@@ -428,6 +460,7 @@ impl Ui {
         {
             self.wall.reveal(index);
         }
+        self.update_artwork_demand();
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -444,6 +477,7 @@ impl Ui {
         }
         self.fit_inspector();
         self.check_visible_references();
+        self.update_artwork_demand();
     }
 
     fn check_visible_references(&self) {
@@ -468,6 +502,201 @@ impl Ui {
                 }
             });
         }
+    }
+
+    fn artwork_plan(&self) -> (Vec<ItemId>, usize) {
+        let page = self.pages.page;
+        let item_id = |index: usize| self.library.items.get(index).map(|item| item.id);
+        let desktop = self.library.effective(self.library.current).and_then(item_id);
+        let tint = self.values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true);
+        let selected = self.selected.filter(|_| matches!(page, Page::Library | Page::Stage)).and_then(item_id);
+        let mut ids = Vec::new();
+        ids.extend(selected);
+        if page != Page::Stage || tint {
+            ids.extend(desktop);
+        }
+        if page != Page::Stage {
+            ids.extend(self.library.next_playlist_item);
+        }
+        let viewport = match page {
+            Page::Library => self.wall.artwork_ids(&self.library, false),
+            Page::Stage => self.pages.stage.artwork_ids(false),
+            Page::Desks | Page::Workshop => Vec::new(),
+        };
+        let count = viewport.len();
+        ids.extend(viewport);
+        match page {
+            Page::Library => {
+                ids.extend(self.wall.playlist_artwork_ids(&self.library, &self.filter));
+                ids.extend(self.wall.artwork_ids(&self.library, true));
+            }
+            Page::Stage => ids.extend(self.pages.stage.artwork_ids(true)),
+            Page::Desks | Page::Workshop => {}
+        }
+        if page == Page::Desks || self.artwork_lifted {
+            ids.extend(self.library.assignments.iter().filter_map(|(_, index)| item_id(*index)));
+        }
+        let available: HashSet<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| {
+                item.availability != crate::model::Availability::Unavailable
+                    && (!item.reference || item.availability == crate::model::Availability::Available)
+            })
+            .map(|item| item.id)
+            .collect();
+        (artwork::prioritize(ids, |id| available.contains(&id)), count)
+    }
+
+    fn update_artwork_demand(&mut self) {
+        if !self.seen {
+            return;
+        }
+        let (ids, count) = self.artwork_plan();
+        self.artwork_viewport = count;
+        if self.artwork.set(ids) {
+            self.publish_artwork_demand();
+            self.thumbs.retain_demand(&self.artwork);
+            let mut changed = HashSet::new();
+            for item in &mut self.library.items {
+                if !self.artwork.wants(item.id) && item.image.take().is_some() {
+                    changed.insert(item.id);
+                }
+            }
+            self.sync_artwork_views(&changed);
+        }
+        self.schedule_artwork();
+    }
+
+    fn publish_artwork_demand(&self) {
+        if app::with(|app| app.thumbnail_demand(self.artwork.ids())).is_none() {
+            // A native callback may enter during an App borrow. Re-read the
+            // current UI, never publish an old captured viewport afterwards.
+            later(|ui, _| {
+                app::with(|app| app.thumbnail_demand(ui.artwork.ids()));
+            });
+        }
+    }
+
+    fn schedule_artwork(&self) {
+        if !self.seen || !self.artwork.ready() || ARTWORK_PENDING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        DispatchQueue::main().exec_async(artwork_tick);
+    }
+
+    fn hydrate_artwork(&mut self) {
+        if !self.seen {
+            return;
+        }
+        let batch = self.artwork.take_batch();
+        if batch.is_empty() {
+            return;
+        }
+        let mut changed = HashSet::new();
+        let hydrated = app::with(|app| {
+            if app.storage_busy() {
+                for id in &batch {
+                    self.artwork.defer(*id);
+                }
+                return;
+            }
+            for id in &batch {
+                if !self.artwork.wants(*id) {
+                    continue;
+                }
+                let Some(index) = self.library.position(*id) else { continue };
+                let projected = &mut self.library.items[index];
+                // Recheck the live visible model and source revision before
+                // reading a cache, even if a stale viewport callback survived.
+                let item = app
+                    .library()
+                    .items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .filter(|item| app.is_unlocked() || !app.library().is_private(item))
+                    .filter(|item| {
+                        projected.path == std::path::Path::new(&item.path)
+                            && projected.availability == item.availability
+                            && projected.source_fingerprint.as_ref() == item.source_fingerprint()
+                    });
+                let read = if let Some(item) = item {
+                    self.thumbs.read(app, item)
+                } else {
+                    self.thumbs.remove(*id);
+                    view::ThumbRead::Unavailable
+                };
+                let image = match read {
+                    view::ThumbRead::Image(image) => Some(image),
+                    view::ThumbRead::Pending => None,
+                    view::ThumbRead::Deferred => {
+                        self.artwork.defer(*id);
+                        None
+                    }
+                    view::ThumbRead::Unavailable => {
+                        self.artwork.failed(*id);
+                        None
+                    }
+                };
+                if projected.image.as_ref().map(Retained::as_ptr) != image.as_ref().map(Retained::as_ptr) {
+                    projected.image = image;
+                    changed.insert(*id);
+                }
+            }
+        });
+        if hydrated.is_none() {
+            // A nested native modal can temporarily hold the App borrow. A
+            // single coalesced delayed retry avoids spinning its dispatch queue.
+            self.artwork.revisit();
+            if !ARTWORK_PENDING.swap(true, Ordering::SeqCst) {
+                let _ = schedule_block(0.08, false, artwork_tick);
+            }
+            return;
+        }
+        self.sync_artwork_views(&changed);
+        self.schedule_artwork();
+    }
+
+    fn sync_artwork_views(&mut self, changed: &HashSet<ItemId>) {
+        if changed.is_empty() || !self.seen {
+            return;
+        }
+        self.pages.tint(
+            &self.library,
+            self.values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true),
+        );
+        if self.pages.page != Page::Stage {
+            self.pages.player.sync_artwork(&self.library);
+        }
+        match self.pages.page {
+            Page::Library => {
+                self.wall.sync_artwork(&self.library, &self.filter, changed);
+                if let Some(item) = self
+                    .selected
+                    .and_then(|index| self.library.items.get(index))
+                    .filter(|item| changed.contains(&item.id))
+                {
+                    self.inspector.sync_thumbnail(item);
+                }
+            }
+            Page::Stage => self.pages.stage.sync_artwork(&self.library, self.selected, changed),
+            Page::Desks => self.pages.desks.sync_artwork(&self.library),
+            Page::Workshop => {}
+        }
+        self.pages.shelf.sync_artwork(&self.library);
+    }
+
+    fn clear_artwork_demand(&mut self) {
+        self.artwork.clear();
+        self.artwork_viewport = 0;
+        self.artwork_lifted = false;
+        self.publish_artwork_demand();
+        self.pages.release_artwork();
+        self.thumbs.release_artwork();
+        self.library.release_artwork();
+        self.inspector.release_thumbnail_artwork();
+        self.stale = true;
     }
 
     fn fit_inspector(&self) {
@@ -514,10 +743,7 @@ impl Ui {
 
     fn release_artwork(&mut self) {
         self.inspector.release_preview();
-        self.pages.release_artwork();
-        self.thumbs.release_artwork();
-        self.library.release_artwork();
-        self.stale = true;
+        self.clear_artwork_demand();
     }
 
     fn closed(&mut self, mtm: MainThreadMarker) {
@@ -583,8 +809,10 @@ impl Ui {
         }
         self.inspector.set_seen(seen && self.pages.page == Page::Library);
         self.pages.stage.set_seen(seen && self.pages.page == Page::Stage);
-        if !seen {
-            self.wall.clear_calendar();
+        if !seen && changed {
+            // Cover/minimize releases thumbnail layers and pending lazy work.
+            // The inspector keeps explicitly requested Listen playback.
+            self.clear_artwork_demand();
         }
         if seen {
             sync_inspector(self);
@@ -619,6 +847,7 @@ thread_local! {
 }
 
 static PENDING: AtomicBool = AtomicBool::new(false);
+static ARTWORK_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn update(change: impl FnOnce(&mut Ui, MainThreadMarker)) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -771,10 +1000,45 @@ fn refresh_countdown() {
                 // A calendar boundary may leave the current wallpaper unchanged.
                 // Update only the next artwork, not the entire Library.
                 ui.pages.player.sync_next(&ui.library);
+                ui.update_artwork_demand();
             }
         }
         ui.tick();
     });
+}
+
+fn artwork_tick() {
+    if busy() {
+        let _ = schedule_block(0.08, false, artwork_tick);
+        return;
+    }
+    ARTWORK_PENDING.store(false, Ordering::SeqCst);
+    update(|ui, _| ui.hydrate_artwork());
+}
+
+pub(crate) fn thumbnail_finished(id: ItemId, retry: bool) {
+    later(move |ui, _| {
+        if ui.seen {
+            ui.artwork.completed(id, retry);
+            ui.schedule_artwork();
+        }
+    });
+}
+
+pub(crate) fn artwork_metrics() -> ArtworkMetrics {
+    UI.with(|slot| {
+        let Ok(ui) = slot.try_borrow() else { return ArtworkMetrics::default() };
+        let Some(ui) = ui.as_ref() else { return ArtworkMetrics::default() };
+        let mut metrics = ArtworkMetrics {
+            visible: ui.seen,
+            tiles: ui.wall.tile_count(),
+            viewport: ui.artwork_viewport,
+            demanded: ui.artwork.ids().len(),
+            ..ArtworkMetrics::default()
+        };
+        ui.thumbs.metrics(&mut metrics);
+        metrics
+    })
 }
 
 pub fn changed() {
@@ -1081,6 +1345,9 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let mut ui = Ui {
         library,
         thumbs,
+        artwork: artwork::Demand::default(),
+        artwork_viewport: 0,
+        artwork_lifted: false,
         filter,
         look,
         selected,
@@ -1161,6 +1428,7 @@ pub fn relocalize() {
             settings.window.orderOut(None);
         }
         old.inspector.release_preview();
+        old.clear_artwork_demand();
         old.window.orderOut(None);
         drop(old);
         if let Err(error) = install(mtm) {

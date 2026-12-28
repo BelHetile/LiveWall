@@ -165,8 +165,14 @@ impl Pages {
         if self.page == page {
             return;
         }
-        if self.page == Page::Stage {
-            self.stage.clear();
+        match self.page {
+            Page::Stage => self.stage.clear(),
+            Page::Library => self.wall.release_artwork(),
+            Page::Desks => self.desks.release_artwork(),
+            Page::Workshop => {}
+        }
+        if page == Page::Stage {
+            self.player.release_artwork();
         }
         self.page = page;
         widgets::fade(&self.view);

@@ -1,7 +1,8 @@
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
@@ -16,6 +17,8 @@ const EXIT_NOT_RUNNING: u8 = 2;
 const EXIT_USAGE: u8 = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_mins(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_CHUNK: usize = 8192;
 
 #[derive(Parser)]
 #[command(name = "lwctl", version, about = "Control the running LiveWall app")]
@@ -562,17 +565,24 @@ fn main() -> ExitCode {
         }
     };
 
+    let frame = match request_frame(request) {
+        Ok(frame) => frame,
+        Err(message) => {
+            eprintln!("lwctl: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     let mut stream = match connect() {
         Ok(stream) => stream,
         Err(code) => return ExitCode::from(code),
     };
 
     if streams {
-        let code = run_download(&mut stream, request, cli.json);
+        let code = run_download(&mut stream, &frame, cli.json);
         return ExitCode::from(code);
     }
 
-    let code = match exchange(&mut stream, request) {
+    let code = match exchange_frame(&mut stream, &frame) {
         Ok((response, raw)) => print_response(&response, &raw, cli.json),
         Err(error) => {
             eprintln!("lwctl: {error}");
@@ -584,7 +594,7 @@ fn main() -> ExitCode {
 
 fn connect() -> Result<UnixStream, u8> {
     let path = proto::socket_path();
-    let stream = match UnixStream::connect(&path) {
+    let stream = match connect_until(&path, CONNECT_TIMEOUT) {
         Ok(stream) => stream,
         Err(error) => {
             match error.kind() {
@@ -598,10 +608,18 @@ fn connect() -> Result<UnixStream, u8> {
             return Err(EXIT_NOT_RUNNING);
         }
     };
-    if stream.set_read_timeout(Some(TIMEOUT)).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() {
-        eprintln!("lwctl: cannot configure socket timeouts");
-        return Err(EXIT_NOT_RUNNING);
-    }
+    return Ok(stream);
+}
+
+fn connect_until(path: &std::path::Path, timeout: Duration) -> io::Result<UnixStream> {
+    // connect_timeout starts a nonblocking connection and bounds the wait even
+    // when an existing server's listen backlog is full (socket2 is already in
+    // the workspace lockfile via Tokio).
+    let address = socket2::SockAddr::unix(path)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.connect_timeout(&address, timeout)?;
+    let stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
+    stream.peer_addr()?;
     return Ok(stream);
 }
 
@@ -834,43 +852,140 @@ fn build_request(command: Command) -> Result<Request, String> {
     return Ok(request);
 }
 
+fn request_frame(request: Request) -> Result<Vec<u8>, String> {
+    request.validate_ipc().map_err(str::to_string)?;
+    return proto::encode_request(&RequestEnvelope::new(request)).map_err(|error| error.to_string());
+}
+
 fn exchange(stream: &mut UnixStream, request: Request) -> Result<(Response, String), String> {
-    let frame = proto::encode(&RequestEnvelope::new(request));
-    stream.write_all(&frame).map_err(|error| error.to_string())?;
-    stream.flush().map_err(|error| error.to_string())?;
-    let (response, raw) = read_response(stream)?;
-    return Ok((response, raw));
+    return exchange_frame(stream, &request_frame(request)?);
+}
+
+fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<(Response, String), String> {
+    write_frame(stream, frame, TIMEOUT)?;
+    return read_response(stream);
+}
+
+fn remaining(started: Instant, timeout: Duration) -> Result<Duration, String> {
+    return timeout
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| "IPC frame deadline exceeded".into());
+}
+
+fn wait_ready(stream: &UnixStream, events: libc::c_short, started: Instant, timeout: Duration) -> Result<(), String> {
+    // Darwin may reject changing a socket timeout after its peer has closed,
+    // even while a valid response remains buffered. Nonblocking I/O + poll
+    // uses one absolute deadline and still reads those bytes/EOF correctly.
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events, revents: 0 };
+    loop {
+        let millis = i32::try_from(remaining(started, timeout)?.as_millis()).unwrap_or(i32::MAX).max(1);
+        // SAFETY: fd is an initialized single pollfd and the stream is live.
+        let ready = unsafe { libc::poll(&raw mut fd, 1, millis) };
+        if ready > 0 {
+            if fd.revents & libc::POLLNVAL != 0 {
+                return Err("invalid IPC socket".into());
+            }
+            // POLLHUP/POLLERR are also readiness: let the next actual I/O
+            // return EOF or a concrete socket error, not a fabricated timeout.
+            return Ok(());
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
+fn write_frame(stream: &mut UnixStream, mut frame: &[u8], timeout: Duration) -> Result<(), String> {
+    if frame.len() > proto::MAX_LINE || frame.last() != Some(&b'\n') {
+        return Err("invalid or oversized IPC request frame".into());
+    }
+    stream.set_nonblocking(true).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    while !frame.is_empty() {
+        remaining(started, timeout)?;
+        match stream.write(frame) {
+            Ok(0) => return Err("app closed the connection while writing".into()),
+            Ok(written) => frame = &frame[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => wait_ready(stream, libc::POLLOUT, started, timeout)?,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    return Ok(());
+}
+
+fn read_response_frame(stream: &mut UnixStream, limit: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    stream.set_nonblocking(true).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut frame = Vec::new();
+    let mut chunk = [0; FRAME_CHUNK];
+    loop {
+        let room = limit.saturating_sub(frame.len()).min(FRAME_CHUNK);
+        if room == 0 {
+            return Err(format!("IPC response exceeds the {limit}-byte limit"));
+        }
+        remaining(started, timeout)?;
+        let count = match stream.read(&mut chunk[..room]) {
+            Ok(0) if frame.is_empty() => return Err("app closed the connection".into()),
+            Ok(0) => return Err("app sent an incomplete response frame".into()),
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                wait_ready(stream, libc::POLLIN, started, timeout)?;
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        // Request/response is strictly sequential; a server must not send an
+        // unsolicited second frame in the same response. Never drop extra
+        // buffered bytes and then accept an unrelated later reply.
+        let newline = chunk[..count].iter().position(|byte| *byte == b'\n');
+        if newline.is_some_and(|offset| offset + 1 != count) {
+            return Err("app sent unexpected data after a response frame".into());
+        }
+        let needed = frame.len() + count;
+        if needed > frame.capacity() {
+            let capacity = needed.max(frame.capacity().saturating_mul(2)).min(limit);
+            frame.try_reserve_exact(capacity - frame.len()).map_err(|error| error.to_string())?;
+        }
+        frame.extend_from_slice(&chunk[..count]);
+        if newline.is_some() {
+            return Ok(frame);
+        }
+    }
 }
 
 fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).map_err(|error| error.to_string())?;
-    if line.is_empty() {
-        return Err("app closed the connection".into());
-    }
-    if line.last() != Some(&b'\n') {
-        return Err("app sent an incomplete response frame".into());
-    }
-
+    let line = read_response_frame(stream, proto::MAX_RESPONSE_LINE, TIMEOUT)?;
     let response = proto::decode_response(&line).map_err(|error| error.to_string())?;
     if response.v != proto::PROTOCOL_VERSION {
         return Err(format!("unsupported response protocol version {}", response.v));
     }
-    let raw = String::from_utf8_lossy(&line).trim_end().to_string();
+    // The UTF-8 bytes already belong to this client. Reuse their allocation
+    // instead of duplicating a potentially large library frame for --json.
+    let mut raw = String::from_utf8(line).map_err(|error| error.to_string())?;
+    raw.truncate(raw.trim_end().len());
     return Ok((response, raw));
 }
 
 fn print_response(response: &Response, raw: &str, json: bool) -> u8 {
     match &response.body {
         ResponseBody::Ok { data } => {
-            if json {
-                println!("{raw}");
+            let mut out = io::stdout().lock();
+            let result = if json {
+                writeln!(out, "{raw}")
             } else {
-                match serde_json::to_string_pretty(data) {
-                    Ok(text) => println!("{text}"),
-                    Err(_) => println!("{data}"),
-                }
+                serde_json::to_writer_pretty(&mut out, data)
+                    .map_err(io::Error::other)
+                    .and_then(|()| out.write_all(b"\n"))
+            };
+            if let Err(error) = result {
+                eprintln!("lwctl: cannot write response: {error}");
+                return EXIT_ERROR;
             }
             return EXIT_OK;
         }
@@ -881,8 +996,8 @@ fn print_response(response: &Response, raw: &str, json: bool) -> u8 {
     }
 }
 
-fn run_download(stream: &mut UnixStream, request: Request, json: bool) -> u8 {
-    let (response, raw) = match exchange(stream, request) {
+fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
+    let (response, raw) = match exchange_frame(stream, frame) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("lwctl: {error}");
@@ -1224,6 +1339,60 @@ mod tests {
                 })
             }
         );
+    }
+
+    #[test]
+    fn request_bound_and_nonfinite_parameters_fail_before_connect() {
+        let oversized = Request::LibraryAdd { paths: vec!["x".repeat(4096); 300], folder: None };
+        assert!(request_frame(oversized).unwrap_err().contains("frame exceeds"));
+        let oversized = Request::LibraryAdd { paths: vec!["a.png".into(); proto::MAX_IMPORT_PATHS + 1], folder: None };
+        assert!(request_frame(oversized).unwrap_err().contains("2048"));
+        assert!(request_frame(request(&["set-item", "i", "--volume", "NaN"])).is_err());
+        assert!(request_frame(request(&["set-geometry", "i", "--mode", "custom", "--zoom", "inf"])).is_err());
+    }
+
+    #[test]
+    fn response_frame_exact_limit_and_overflow_are_bounded_without_truncation() {
+        let pair = || UnixStream::pair().unwrap();
+        let (mut client, mut server) = pair();
+        server.write_all(b"1234567\n").unwrap();
+        assert_eq!(read_response_frame(&mut client, 8, Duration::from_secs(1)).unwrap(), b"1234567\n");
+        let (mut client, mut server) = pair();
+        server.write_all(b"12345678\n").unwrap();
+        assert!(read_response_frame(&mut client, 8, Duration::from_secs(1)).unwrap_err().contains("8-byte limit"));
+        let (mut client, mut server) = pair();
+        server.write_all(b"a\nb\n").unwrap();
+        assert!(read_response_frame(&mut client, 8, Duration::from_secs(1)).unwrap_err().contains("unexpected data"));
+    }
+
+    #[test]
+    fn slowly_dripping_socket_cannot_extend_the_absolute_response_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..50 {
+                if server.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        let result = read_response_frame(&mut client, 1024, Duration::from_millis(80));
+        assert!(result.unwrap_err().contains("deadline"));
+        assert!(start.elapsed() < Duration::from_millis(400));
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn unread_socket_cannot_extend_the_absolute_request_write_deadline() {
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
+        let mut frame = vec![b'x'; proto::MAX_LINE];
+        *frame.last_mut().unwrap() = b'\n';
+        let started = Instant::now();
+        assert!(write_frame(&mut client, &frame, Duration::from_millis(80)).unwrap_err().contains("deadline"));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

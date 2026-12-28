@@ -114,8 +114,22 @@ impl StorageControl {
         if let Some(lock) = &self.control { lock.load_settings(path) } else { crate::store::load(path) }
     }
 
-    pub(super) fn commit_owned<T: Serialize>(&self, path: &std::path::Path, value: &T) -> Result<(), CommitFailure> {
-        if let Some(lock) = &self.control { lock.commit(path, value) } else { commit_manifest(path, value) }
+    pub(super) fn conversion_owner(&self) -> Option<(Arc<ControlLock>, Uuid)> {
+        self.control.as_ref().map(|lock| (Arc::clone(lock), self.owner))
+    }
+
+    pub(super) fn commit_owned_checked<T: Serialize>(
+        &self,
+        path: &std::path::Path,
+        value: &T,
+        extra: impl Fn() -> std::io::Result<()>,
+    ) -> Result<(), CommitFailure> {
+        if let Some(lock) = &self.control {
+            lock.commit_checked(path, value, extra)
+        } else {
+            extra().map_err(|cause| CommitFailure { cause, replaced: false })?;
+            commit_manifest(path, value)
+        }
     }
 
     pub(super) fn freeze_recovery(&mut self, reason: &str) {

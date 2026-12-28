@@ -29,6 +29,14 @@ const WEEK_HEIGHT: f64 = 158.0;
 const TRACK_HEIGHT: f64 = 70.0;
 const TRACK_TOP: f64 = 24.0;
 const MAX_IMAGES: usize = 64;
+
+pub(super) fn artwork_ids(list: &Playlist) -> Vec<ItemId> {
+    match &list.schedule {
+        PlaylistSchedule::Daily { slots } if slots.len() <= MAX_IMAGES => slots.iter().map(|slot| slot.item).collect(),
+        PlaylistSchedule::Weekly { days } => days.iter().flatten().copied().collect(),
+        _ => Vec::new(),
+    }
+}
 const VISUAL_COLUMNS: usize = 240;
 const DAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const DAY_NAMES: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];

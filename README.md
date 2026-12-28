@@ -201,6 +201,16 @@ ln -s /Applications/LiveWall.app/Contents/MacOS/lwctl /usr/local/bin/lwctl
 `lwctl [--json] <command>` talks to the running LiveWall. Exit codes: 0 ok, 1 error, 2 LiveWall not running,
 64 usage error.
 
+The local IPC request limit is 1 MiB per newline-terminated frame, and the separate reply limit is 256 MiB
+so large libraries can still be listed. Oversized results return an error rather than a partial list. Split
+CLI imports of over 2,048 paths (maximum 4,096 UTF-8 bytes per path) or bulk library moves/removals of over
+10,000 IDs into smaller requests. Workshop search text/category limits are 2,048/256 UTF-8 bytes. At most
+two costly IPC requests per admission group (large projections or preparation work) run concurrently; extra
+requests return `BUSY`, so ordinary status/cancel/quit requests are not queued behind that work. The CLI has
+a five-second connection deadline and a one-minute complete request-write/reply-read deadline each; a timeout
+does not cancel an already accepted operation. These transport limits do not change native file-picker batching
+or claim to bound all background download jobs.
+
 ```
 pause  resume  toggle-pause  mute  unmute  next  previous  random  lock
 status  current  quit  spaces  windows  desktop  rules

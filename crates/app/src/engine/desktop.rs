@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,12 +30,27 @@ pub struct Target {
     pub display_id: u32,
 }
 
+impl Target {
+    fn key(&self, mode: Mode) -> String {
+        surface_key(mode, self.display_id, &self.space)
+    }
+}
+
+// The screen fallback uses the same logical Space (often `*`) on different
+// physical displays. Never let a change of primary display reuse its saved
+// original or pending takeover. Per-Space UUID keys are unchanged.
+fn surface_key(mode: Mode, display: u32, space: &str) -> String {
+    match mode {
+        Mode::PerSpace => space.to_owned(),
+        Mode::Screen => format!("screen:{display}:{space}"),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Protection<'a> {
     pub targets: &'a [Target],
     pub spaces: &'a [String],
     pub safe: &'a BTreeMap<String, String>,
-    pub private_root: &'a Path,
     pub neutral: Option<&'a str>,
 }
 
@@ -61,11 +76,18 @@ impl Default for SwapState {
     }
 }
 
-pub fn capture_targets(recorded: &BTreeMap<String, Original>, targets: &[Target]) -> Vec<Target> {
-    return targets.iter().filter(|target| !recorded.contains_key(&target.space)).cloned().collect();
+fn rekey_recorded(mode: Mode, recorded: BTreeMap<String, Original>) -> BTreeMap<String, Original> {
+    // Legacy version 1 stored only the logical Space as its map key. The
+    // original already records its actual display ID, so no restore target is lost.
+    recorded.into_values().map(|original| (surface_key(mode, original.display_id, &original.space), original)).collect()
 }
 
-pub fn apply_targets(
+fn capture_targets(mode: Mode, recorded: &BTreeMap<String, Original>, targets: &[Target]) -> Vec<Target> {
+    return targets.iter().filter(|target| !recorded.contains_key(&target.key(mode))).cloned().collect();
+}
+
+fn apply_targets(
+    mode: Mode,
     recorded: &BTreeMap<String, Original>,
     applied: &BTreeMap<String, String>,
     stills: &BTreeMap<String, String>,
@@ -73,11 +95,11 @@ pub fn apply_targets(
 ) -> Vec<(Target, String)> {
     let mut plan = Vec::new();
     for target in targets {
-        let surface = target.space.clone();
+        let surface = target.key(mode);
         if !recorded.contains_key(&surface) {
             continue;
         }
-        let Some(still) = stills.get(&surface) else { continue };
+        let Some(still) = stills.get(&target.space) else { continue };
         if applied.get(&surface) == Some(still) {
             continue;
         }
@@ -86,8 +108,26 @@ pub fn apply_targets(
     return plan;
 }
 
+fn root_paths(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    // Keep the lexical path even when a media volume is offline. Also record
+    // canonical spellings so a /tmp-style alias cannot hide private artwork.
+    let mut paths = BTreeSet::new();
+    for root in roots {
+        if let Ok(canonical) = root.canonicalize() {
+            paths.insert(canonical);
+        }
+        paths.insert(root);
+    }
+    paths.into_iter().collect()
+}
+
+fn under_roots(path: &str, roots: &[PathBuf]) -> bool {
+    let path = Path::new(path);
+    roots.iter().any(|root| path.starts_with(root))
+}
+
 pub fn is_owned(original: &Original, owned: &[PathBuf]) -> bool {
-    return original.url.as_deref().is_some_and(|url| owned.iter().any(|dir| Path::new(url).starts_with(dir)));
+    return original.url.as_deref().is_some_and(|url| under_roots(url, owned));
 }
 
 pub fn adopt_foreign(original: Original, recorded: &BTreeMap<String, Original>, owned: &[PathBuf]) -> Original {
@@ -122,6 +162,7 @@ pub struct Desktop {
     mode: Mode,
     swap_path: PathBuf,
     owned: Vec<PathBuf>,
+    private: Vec<PathBuf>,
     recorded: BTreeMap<String, Original>,
     applied: BTreeMap<String, String>,
     pending: BTreeMap<String, Pending>,
@@ -133,12 +174,13 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(swap_path: PathBuf, mode: Mode, owned: Vec<PathBuf>) -> Self {
+    pub fn new(swap_path: PathBuf, mode: Mode, owned: Vec<PathBuf>, private: Vec<PathBuf>) -> Self {
         return Self {
             api: ffi::DesktopApi::load(),
             mode,
             swap_path,
-            owned,
+            owned: root_paths(owned),
+            private: root_paths(private),
             recorded: BTreeMap::new(),
             applied: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -161,8 +203,8 @@ impl Desktop {
         }
         tracing::info!(surfaces = state.surfaces.len(), "restoring desktop pictures from a previous run");
         self.mode = state.mode;
-        self.recorded = state.surfaces;
-        self.send_originals(mtm);
+        self.recorded = rekey_recorded(state.mode, state.surfaces);
+        let _ = self.send_originals(mtm);
     }
 
     pub fn update(
@@ -175,7 +217,10 @@ impl Desktop {
         if force {
             self.recheck(targets);
         }
-        self.capture(mtm, targets);
+        // Do not record or later restore an unrelated desktop which has no
+        // actual still to apply.
+        let requested: Vec<_> = targets.iter().filter(|target| stills.contains_key(&target.space)).cloned().collect();
+        self.capture(mtm, &requested);
         self.apply(mtm, targets, stills);
         self.schedule();
     }
@@ -183,8 +228,11 @@ impl Desktop {
     // A picture that is set again is loaded again by the system, so only one that is no longer ours is.
     fn recheck(&mut self, targets: &[Target]) {
         if self.mode == Mode::Screen {
-            // The picture of a screen is another one on every space.
-            self.applied.clear();
+            // Only refresh the current targets. Keep takeovers on a previously
+            // primary display tracked for privacy restoration and final quit.
+            for target in targets {
+                self.applied.remove(&target.key(self.mode));
+            }
             return;
         }
         let api = self.api;
@@ -219,13 +267,14 @@ impl Desktop {
     }
 
     fn capture(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
-        let needed = capture_targets(&self.recorded, targets);
+        let needed = capture_targets(self.mode, &self.recorded, targets);
         if needed.is_empty() {
             return;
         }
         let mut leftovers = Vec::new();
+        let before = self.recorded.clone();
         for target in needed {
-            let surface = target.space.clone();
+            let surface = target.key(self.mode);
             let original = match self.mode {
                 Mode::PerSpace => match self.api.copy(target.display_id, &target.space) {
                     Some(config) => Original {
@@ -238,18 +287,22 @@ impl Desktop {
                     None => continue,
                 },
                 Mode::Screen => {
-                    let url = ffi::screen_path(mtm, target.display_id);
+                    let Some(url) = ffi::screen_path(mtm, target.display_id) else { continue };
                     Original {
                         space: target.space.clone(),
                         display_id: target.display_id,
-                        url: url.clone(),
+                        url: Some(url),
                         config: None,
                         taken_at: jiff::Timestamp::now(),
                     }
                 }
             };
             if is_owned(&original, &self.owned) {
-                leftovers.push(original);
+                // A fallback screen has no trustworthy foreign original here.
+                // Never borrow another display's wallpaper or overwrite it blindly.
+                if self.mode == Mode::PerSpace {
+                    leftovers.push(original);
+                }
                 continue;
             }
             self.recorded.insert(surface, original);
@@ -258,16 +311,22 @@ impl Desktop {
             let adopted = adopt_foreign(original, &self.recorded, &self.owned);
             self.recorded.insert(adopted.space.clone(), adopted);
         }
-        self.persist();
+        if !self.persist() {
+            // No new desktop writes until the matching original is durable.
+            self.recorded = before;
+        }
     }
 
     fn apply(&mut self, mtm: MainThreadMarker, targets: &[Target], stills: &BTreeMap<String, String>) {
         if self.locked && self.mode == Mode::Screen {
             return;
         }
-        self.deferred.retain(|surface, (_, still)| stills.get(surface) == Some(still));
-        for (target, still) in apply_targets(&self.recorded, &self.applied, stills, targets) {
-            let surface = target.space.clone();
+        let mode = self.mode;
+        self.deferred.retain(|surface, (target, still)| {
+            targets.iter().any(|current| current.key(mode) == *surface) && stills.get(&target.space) == Some(still)
+        });
+        for (target, still) in apply_targets(mode, &self.recorded, &self.applied, stills, targets) {
+            let surface = target.key(mode);
             if self.pending.contains_key(&surface) {
                 self.deferred.insert(surface, (target, still));
                 continue;
@@ -277,6 +336,10 @@ impl Desktop {
     }
 
     fn send(&mut self, mtm: MainThreadMarker, target: &Target, still: String) {
+        let surface = target.key(self.mode);
+        if !self.recorded.contains_key(&surface) {
+            return;
+        }
         match self.mode {
             Mode::PerSpace => {
                 let config = ffi::still_config(&still);
@@ -289,7 +352,6 @@ impl Desktop {
                 }
             }
         }
-        let surface = target.space.clone();
         self.applied.insert(surface.clone(), still.clone());
         self.pending.insert(surface, Pending { display_id: target.display_id, space: target.space.clone(), still });
         self.verify_started = Some(Instant::now());
@@ -343,7 +405,19 @@ impl Desktop {
 
     pub fn restore(&mut self, mtm: MainThreadMarker) {
         self.stop_verify();
-        self.send_originals(mtm);
+        let restored = self.send_originals(mtm);
+        if self.mode == Mode::Screen {
+            // A disconnected screen cannot be restored by NSScreen. Keep its
+            // exact original in the existing recovery manifest for a later
+            // run instead of claiming restoration or discarding it on quit.
+            self.recorded.retain(|key, original| !restored.contains(key) && !is_owned(original, &self.owned));
+            if !self.recorded.is_empty() {
+                tracing::warn!(pending = self.recorded.len(), "screen originals await restoration");
+                self.persist();
+                self.applied.clear();
+                return;
+            }
+        }
         if let Err(error) = std::fs::remove_file(&self.swap_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -353,8 +427,12 @@ impl Desktop {
         self.applied.clear();
     }
 
-    pub fn private_spaces(&self, root: &Path) -> impl Iterator<Item = &String> {
-        let private = move |path: &str| Path::new(path).starts_with(root);
+    pub(super) fn surface_key(&self, target: &Target) -> String {
+        target.key(self.mode)
+    }
+
+    pub(super) fn private_surfaces(&self) -> impl Iterator<Item = &String> {
+        let private = move |path: &str| under_roots(path, &self.private);
         return self
             .applied
             .iter()
@@ -365,9 +443,17 @@ impl Desktop {
     }
 
     pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
-        let Protection { targets, spaces, safe, private_root, neutral } = protection;
+        let Protection { targets, spaces, safe, neutral } = protection;
         for space in spaces {
-            let allowed = safe.get(space).map(String::as_str);
+            let target = targets.iter().find(|target| target.key(self.mode) == *space);
+            let allowed = target.and_then(|target| safe.get(&target.space)).map(String::as_str);
+            // Older primary displays can still be connected. Use their own
+            // recorded identity for restoration/neutral fallback, never the
+            // current display's public replacement.
+            let captured = self
+                .recorded
+                .get(space)
+                .map(|original| Target { space: original.space.clone(), display_id: original.display_id });
             // Never let a queued private takeover run after privacy has closed.
             if self.deferred.get(space).is_some_and(|(_, still)| Some(still.as_str()) != allowed) {
                 self.deferred.remove(space);
@@ -382,7 +468,6 @@ impl Desktop {
 
             // Immediately replace an unsafe in-flight request instead of deferring behind
             // it. Prefer a ready public replacement; otherwise restore the original.
-            let target = targets.iter().find(|target| target.space == *space);
             if let Some((path, target)) = allowed.zip(target)
                 && self.send_protected(mtm, target, path)
             {
@@ -394,7 +479,7 @@ impl Desktop {
                 .get(space)
                 .filter(|original| {
                     !is_owned(original, &self.owned)
-                        && original.url.as_deref().is_none_or(|url| !Path::new(url).starts_with(private_root))
+                        && original.url.as_deref().is_none_or(|url| !under_roots(url, &self.private))
                         && (self.mode == Mode::PerSpace
                             || original.url.as_deref().is_some_and(|url| Path::new(url).is_file()))
                 })
@@ -405,7 +490,7 @@ impl Desktop {
                 self.deferred.remove(space);
                 continue;
             }
-            if let Some((path, target)) = neutral.zip(target)
+            if let Some((path, target)) = neutral.zip(target.or(captured.as_ref()))
                 && self.send_protected(mtm, target, path)
             {
                 continue;
@@ -421,11 +506,12 @@ impl Desktop {
     }
 
     fn send_protected(&mut self, mtm: MainThreadMarker, target: &Target, path: &str) -> bool {
-        if let Some(pending) = self.pending.remove(&target.space) {
-            self.applied.entry(target.space.clone()).or_insert(pending.still);
+        let key = target.key(self.mode);
+        if let Some(pending) = self.pending.remove(&key) {
+            self.applied.entry(key.clone()).or_insert(pending.still);
         }
         self.send(mtm, target, path.to_string());
-        self.applied.get(&target.space).is_some_and(|actual| actual == path)
+        self.applied.get(&key).is_some_and(|actual| actual == path)
     }
 
     pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
@@ -452,12 +538,28 @@ impl Desktop {
         }
     }
 
-    fn send_originals(&self, mtm: MainThreadMarker) {
+    fn send_originals(&self, mtm: MainThreadMarker) -> BTreeSet<String> {
         let originals = restore_list(&self.recorded, &self.owned);
-        for original in &originals {
-            self.send_original(mtm, original);
+        let mut attempted = Vec::new();
+        let mut restored = BTreeSet::new();
+        for original in originals {
+            let key = surface_key(self.mode, original.display_id, &original.space);
+            // Screen readback is current for this exact display. Don't rewrite
+            // it when the original is already there. Per-Space uses the existing
+            // best-effort restoration including complete config (not just URL).
+            if self.mode == Mode::Screen && self.restored(mtm, &original) {
+                restored.insert(key);
+            } else if self.send_original(mtm, &original) {
+                attempted.push(original);
+            }
         }
-        self.await_restore(mtm, &originals);
+        self.await_restore(mtm, &attempted);
+        for original in attempted {
+            if self.restored(mtm, &original) {
+                restored.insert(surface_key(self.mode, original.display_id, &original.space));
+            }
+        }
+        restored
     }
 
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
@@ -490,7 +592,7 @@ impl Desktop {
     }
 
     fn restored(&self, mtm: MainThreadMarker, original: &Original) -> bool {
-        let Some(url) = &original.url else { return true };
+        let Some(url) = &original.url else { return self.mode == Mode::PerSpace };
         return match self.mode {
             Mode::PerSpace => self
                 .api
@@ -503,17 +605,19 @@ impl Desktop {
         };
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         let state = SwapState { v: SWAP_VERSION, mode: self.mode, surfaces: self.recorded.clone() };
         if let Err(error) = store::save(&self.swap_path, &state) {
             tracing::warn!(%error, "cannot save swap state");
+            return false;
         }
+        true
     }
 
     pub fn report(&self, mtm: MainThreadMarker, targets: &[Target]) -> DesktopReport {
         let mut surfaces = Vec::new();
         for target in targets {
-            let surface = target.space.clone();
+            let surface = target.key(self.mode);
             let original = self.recorded.get(&surface);
             let current = match self.mode {
                 Mode::PerSpace => {
@@ -572,6 +676,10 @@ fn needs_protected_revert(applied: Option<&str>, pending: Option<&str>, safe: Op
 }
 
 #[cfg(test)]
+#[path = "desktop_stress.rs"]
+mod desktop_stress;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -628,10 +736,57 @@ mod tests {
     }
 
     #[test]
+    fn fallback_screen_capture_apply_and_legacy_recovery_are_display_specific() {
+        let first = Target { space: "*".into(), display_id: 17 };
+        let second = Target { space: "*".into(), display_id: 42 };
+        let first_original = Original { display_id: 17, url: Some("/first.jpg".into()), ..original("*") };
+        let second_original = Original { display_id: 42, url: Some("/second.jpg".into()), ..original("*") };
+        let mode = Mode::Screen;
+        let mut recorded = rekey_recorded(mode, BTreeMap::from([(String::from("*"), first_original.clone())]));
+        assert_eq!(recorded.get(&first.key(mode)), Some(&first_original));
+        assert_ne!(first.key(mode), second.key(mode));
+        assert_eq!(capture_targets(mode, &recorded, &[first.clone(), second.clone()]), vec![second.clone()]);
+        let stills = BTreeMap::from([(String::from("*"), String::from("/still.png"))]);
+        let applied = BTreeMap::from([(first.key(mode), String::from("/still.png"))]);
+        assert!(apply_targets(mode, &recorded, &applied, &stills, std::slice::from_ref(&second)).is_empty());
+        recorded.insert(second.key(mode), second_original.clone());
+        assert_eq!(
+            apply_targets(mode, &recorded, &applied, &stills, &[first, second.clone()]),
+            vec![(second, "/still.png".into())]
+        );
+        let originals = restore_list(&recorded, &[]);
+        assert_eq!(originals.len(), 2);
+        assert!(originals.contains(&first_original));
+        assert!(originals.contains(&second_original));
+        assert_eq!(rekey_recorded(mode, recorded.clone()), recorded);
+    }
+
+    #[test]
+    fn private_root_policy_covers_relocated_native_stills_and_rejects_foreign_siblings() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let control = dir.path().join("control/private");
+        let custom = dir.path().join("custom/private/Wallpapers");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let roots = root_paths(vec![control.clone(), custom.clone()]);
+        let private = custom.join("native.png");
+        assert!(under_roots(&private.to_string_lossy(), &roots));
+        assert!(under_roots(&control.join("Stills/abc.png").to_string_lossy(), &roots));
+        assert!(!under_roots(&dir.path().join("custom/private/Wallpapers-other/native.png").to_string_lossy(), &roots));
+        let direct = Original { url: Some(private.to_string_lossy().into_owned()), ..original("*") };
+        assert!(is_owned(&direct, &roots), "a direct private managed image is not a foreign restore original");
+        assert!(restore_list(&BTreeMap::from([(String::from("*"), direct)]), &roots).is_empty());
+        assert!(
+            needs_protected_revert(Some(&private.to_string_lossy()), None, None),
+            "public replacement is still pending"
+        );
+    }
+
+    #[test]
     fn capture_only_targets_not_already_recorded() {
         let recorded = BTreeMap::from([("S1".to_string(), original("S1"))]);
         let targets = [target("S1"), target("S2")];
-        let needed = capture_targets(&recorded, &targets);
+        let needed = capture_targets(Mode::PerSpace, &recorded, &targets);
         assert_eq!(needed, vec![target("S2")]);
     }
 
@@ -645,7 +800,7 @@ mod tests {
             ("S3".to_string(), "/still3.png".to_string()),
         ]);
         let targets = [target("S1"), target("S2"), target("S3")];
-        let plan = apply_targets(&recorded, &applied, &stills, &targets);
+        let plan = apply_targets(Mode::PerSpace, &recorded, &applied, &stills, &targets);
         assert_eq!(plan, vec![(target("S2"), "/still2.png".to_string())]);
     }
 
@@ -654,7 +809,7 @@ mod tests {
         let recorded = BTreeMap::from([("S1".to_string(), original("S1"))]);
         let applied = BTreeMap::from([("S1".to_string(), "/old.png".to_string())]);
         let stills = BTreeMap::from([("S1".to_string(), "/new.png".to_string())]);
-        let plan = apply_targets(&recorded, &applied, &stills, &[target("S1")]);
+        let plan = apply_targets(Mode::PerSpace, &recorded, &applied, &stills, &[target("S1")]);
         assert_eq!(plan, vec![(target("S1"), "/new.png".to_string())]);
     }
 

@@ -72,6 +72,18 @@ impl Source {
         }
     }
 
+    /// Web projects can legitimately gain or lose copied author-property
+    /// assets while paused. A fresh `WebKit` open needs the same owned real
+    /// directory identity, not an unchanged directory modification time.
+    /// Packed scenes and regular files still require the exact accepted stamp.
+    pub(super) fn current_for_open(&self) -> bool {
+        if self.kind == ItemKind::Web && !self.external {
+            return managed_fingerprint(&self.path, self.kind)
+                .is_some_and(|stamp| stamp.identity == self.fingerprint.identity);
+        }
+        self.current()
+    }
+
     pub fn path_str(&self) -> Option<&str> {
         self.path.to_str()
     }

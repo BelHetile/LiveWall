@@ -158,9 +158,14 @@ impl Ui {
         submit(move |app| Some(app.dispatch(&Request::LibraryMove { ids: vec![item.to_string()], folder })));
     }
 
-    pub(super) fn lifted(&self, on: bool) {
+    pub(super) fn lifted(&mut self, on: bool) {
+        self.artwork_lifted = on;
         self.pages.shelf.show(on, &self.library, &self.look.colors, &self.actions);
         self.pages.player.view.setHidden(on || self.pages.page == Page::Stage);
+        if !on {
+            self.pages.shelf.release_artwork();
+        }
+        self.update_artwork_demand();
     }
 
     pub(super) fn find_item(&mut self, mtm: MainThreadMarker, index: usize) {

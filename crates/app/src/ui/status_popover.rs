@@ -3,16 +3,15 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSPopUpButton, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSSlider, NSStackView, NSStatusBarButton, NSSwitch,
-    NSTextField, NSView, NSViewController,
+    NSEventType, NSImageScaling, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
+    NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSSlider, NSStackView, NSStatusBarButton, NSSwitch, NSTextField,
+    NSView, NSViewController,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRectEdge, NSString};
@@ -28,21 +27,17 @@ use crate::ui::widgets::{self, Weight};
 const WIDTH: f64 = 440.0;
 const HEIGHT: f64 = 400.0;
 const WARNING_HEIGHT: f64 = 485.0;
-const MAX_THUMB_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Thumbnail {
     path: PathBuf,
-    stamp: SystemTime,
+    stamp: super::view::CacheIdentity,
 }
 
 impl Thumbnail {
     pub(crate) fn existing(path: PathBuf) -> Option<Self> {
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_BYTES {
-            return None;
-        }
-        Some(Self { path, stamp: meta.modified().ok()? })
+        let stamp = super::view::cache_identity(&path).ok()?;
+        Some(Self { path, stamp })
     }
 }
 
@@ -462,8 +457,10 @@ impl Content {
                 .thumbnail
                 .as_ref()
                 .filter(|thumb| Thumbnail::existing(thumb.path.clone()).as_ref() == Some(*thumb))
-                .and_then(|thumb| thumb.path.to_str())
-                .and_then(|path| NSImage::initWithContentsOfFile(NSImage::alloc(), &widgets::raw(path)));
+                .and_then(|thumb| {
+                    let (image, _) = super::view::load_thumbnail(&thumb.path)?;
+                    (Thumbnail::existing(thumb.path.clone()).as_ref() == Some(thumb)).then_some(image)
+                });
             let artwork = image.or_else(|| widgets::symbol("photo.on.rectangle", 22.0));
             self.art.setImage(artwork.as_deref());
         }

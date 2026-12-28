@@ -173,24 +173,71 @@ impl Paths {
     /// A legacy absolute path is never, by itself, authority to mutate media.
     /// Reject external references, aliases, a stale owner marker, unexpected
     /// filename, kind or multiply-linked file before destructive operations.
+    pub(crate) fn managed_stem(item: &Item) -> io::Result<String> {
+        if item.is_external() {
+            return Err(io::Error::other("external reference is not managed media"));
+        }
+        match item.media_revision {
+            None => Ok(item.id.to_string()),
+            Some(revision) if !revision.is_nil() && item.kind.supports_reference() => {
+                Ok(format!("{}--{revision}", item.id))
+            }
+            Some(_) => Err(io::Error::other("invalid managed media revision")),
+        }
+    }
+
+    /// Canonical existing owned media/scratch leaf. Refuse an alias at any
+    /// media-private ancestor; configured generations must still validate.
+    fn owned_media_leaf(&self, name: &str, visibility: Visibility) -> io::Result<PathBuf> {
+        if let Some(media) = &self.media {
+            crate::storage::validate_root(media)?;
+        }
+        let base = self.media_base().canonicalize()?;
+        let named = self.media_base();
+        let root = open_real_directory(named)?;
+        let opened = open_real_directory(&base)?;
+        if directory_identity(&root.metadata()?) != directory_identity(&opened.metadata()?)
+            || root.metadata()?.mode() & 0o777 != DIR_MODE
+        {
+            return Err(io::Error::other("managed media base changed"));
+        }
+        let parent = match visibility {
+            Visibility::Public => base,
+            Visibility::Private => {
+                let private = base.join("private");
+                let fd = open_real_directory(&private)?;
+                if fd.metadata()?.mode() & 0o777 != DIR_MODE || private.canonicalize()? != private {
+                    return Err(io::Error::other("invalid private media root"));
+                }
+                private
+            }
+        };
+        let path = parent.join(name);
+        let leaf = open_real_directory(&path)?;
+        if leaf.metadata()?.mode() & 0o777 != DIR_MODE || path.canonicalize()? != path {
+            return Err(io::Error::other("invalid owned media directory"));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn owned_media_dir(&self, visibility: Visibility) -> io::Result<PathBuf> {
+        self.owned_media_leaf("Wallpapers", visibility)
+    }
+
+    pub(crate) fn owned_media_scratch(&self) -> io::Result<PathBuf> {
+        self.owned_media_leaf("Incoming", Visibility::Private)
+    }
+
     pub fn managed_item_path(&self, item: &Item, visibility: Visibility) -> io::Result<PathBuf> {
         if item.is_external() {
             return Err(io::Error::other("external reference is not managed media"));
         }
-        if let Some(media) = &self.media {
-            crate::storage::validate_root(media)?;
-        }
-        let root = self.dir_for(DirKind::Wallpapers, visibility);
-        let root_meta = fs::symlink_metadata(&root)?;
+        let root = self.owned_media_dir(visibility)?;
         // SAFETY: no parameters or side effects.
         let owner = unsafe { libc::geteuid() };
-        if !root_meta.is_dir() || root_meta.uid() != owner || root_meta.mode() & 0o777 != DIR_MODE {
-            return Err(io::Error::other("managed media root is not an owned real directory"));
-        }
-        let root = root.canonicalize()?;
         let path = Path::new(&item.path);
         let name = path.file_name().ok_or_else(|| io::Error::other("managed wallpaper has no name"))?;
-        let id = item.id.to_string();
+        let id = Self::managed_stem(item)?;
         if !path.is_absolute()
             || path.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
             || path.parent().and_then(|parent| parent.canonicalize().ok()).as_ref() != Some(&root)
@@ -319,10 +366,18 @@ impl Paths {
     // Left when LiveWall stopped in the middle of converting or turning a wallpaper.
     pub fn discard_unfinished(&self) {
         for visibility in [Visibility::Public, Visibility::Private] {
-            for entry in fs::read_dir(self.dir_for(DirKind::Wallpapers, visibility)).into_iter().flatten().flatten() {
+            let Ok(root) = self.owned_media_dir(visibility) else {
+                continue;
+            };
+            for entry in fs::read_dir(root).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if UNFINISHED.iter().any(|mark| name.contains(mark))
-                    && let Err(error) = fs::remove_file(entry.path())
+                if UNFINISHED.iter().any(|mark| {
+                    name.split_once(mark).is_some_and(|(stem, ext)| {
+                        uuid::Uuid::parse_str(stem).is_ok_and(|id| id.to_string() == stem)
+                            && !ext.is_empty()
+                            && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                }) && let Err(error) = fs::remove_file(entry.path())
                 {
                     tracing::warn!(%error, %name, "cannot remove an unfinished file");
                 }
@@ -597,13 +652,16 @@ mod tests {
         let (_guard, paths) = paths();
         paths.ensure().expect("ensure");
         let place = |name: &str| paths.dir_for(DirKind::Wallpapers, Visibility::Private).join(name);
-        for name in ["a.optimize.mp4", "a.rotating.mov", "a.mp4", "b.web/x.rotating.png"] {
+        let id = uuid::Uuid::new_v4();
+        let optimize = format!("{id}.optimize.mp4");
+        let rotate = format!("{id}.rotating.mov");
+        for name in [&optimize, &rotate, "a.optimize.mp4", "a.mp4", "b.web/x.rotating.png"] {
             fs::create_dir_all(place(name).parent().expect("parent")).expect("folder");
             fs::write(place(name), b"x").expect("write");
         }
         paths.discard_unfinished();
-        assert!(!place("a.optimize.mp4").exists() && !place("a.rotating.mov").exists());
-        assert!(place("a.mp4").exists() && place("b.web/x.rotating.png").exists());
+        assert!(!place(&optimize).exists() && !place(&rotate).exists());
+        assert!(place("a.optimize.mp4").exists() && place("a.mp4").exists() && place("b.web/x.rotating.png").exists());
     }
 
     #[test]
@@ -625,3 +683,7 @@ mod tests {
         assert_eq!(Visibility::Private.opposite(), Visibility::Public);
     }
 }
+
+#[cfg(test)]
+#[path = "paths_stress.rs"]
+mod paths_stress;

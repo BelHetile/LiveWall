@@ -184,6 +184,7 @@ async fn import_one(
         kind: prepared.probe.kind,
         path: prepared.path.to_string_lossy().into_owned(),
         storage: MediaStorage::Managed,
+        media_revision: None,
         availability: Availability::Available,
         title: prepared.title,
         added_at: jiff::Timestamp::now(),

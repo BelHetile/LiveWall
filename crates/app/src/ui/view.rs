@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::NSImage;
+use objc2_core_foundation::{CFDictionary, CGSize};
+use objc2_core_graphics::CGImage;
+use objc2_image_io::CGImageSource;
 use proto::{FillMode, Geometry};
 use serde_json::Value;
 use uuid::Uuid;
@@ -324,52 +328,138 @@ impl Library {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ThumbStamp {
+    file: PathBuf,
+    source: String,
+    fingerprint: Option<model::SourceFingerprint>,
+    identity: CacheIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CacheIdentity {
+    modified: SystemTime,
+    length: u64,
+    device: u64,
+    inode: u64,
+}
+
+struct ThumbImage {
+    stamp: ThumbStamp,
+    image: Retained<NSImage>,
+    bytes: usize,
+}
+
+pub(super) enum ThumbRead {
+    Image(Retained<NSImage>),
+    Pending,
+    Deferred,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct Thumbs {
-    images: HashMap<ItemId, (PathBuf, SystemTime, Retained<NSImage>)>,
+    images: HashMap<ItemId, ThumbImage>,
     lock: Option<(PathBuf, Retained<NSImage>)>,
-    requested: HashMap<ItemId, PathBuf>,
     weights: HashMap<ItemId, (Option<SystemTime>, u64)>,
+    peak: usize,
+    peak_bytes: usize,
+    evicted: usize,
 }
 
 impl Thumbs {
     pub fn release_artwork(&mut self) {
+        self.evicted = self.evicted.saturating_add(self.images.len());
         self.images.clear();
         self.lock = None;
-        // Keep cheap request/size bookkeeping so reopening doesn't launch duplicate work.
     }
 
-    fn image(&mut self, app: &App, item: &model::Item) -> Option<Retained<NSImage>> {
-        if !source_available(item.is_external(), item.availability) {
-            self.images.remove(&item.id);
-            self.requested.remove(&item.id);
+    pub(super) fn remove(&mut self, id: ItemId) {
+        if self.images.remove(&id).is_some() {
+            self.evicted = self.evicted.saturating_add(1);
+        }
+    }
+
+    pub fn retain_demand(&mut self, wanted: &super::artwork::Demand) {
+        let before = self.images.len();
+        self.images.retain(|id, _| wanted.wants(*id));
+        self.evicted = self.evicted.saturating_add(before - self.images.len());
+    }
+
+    pub fn metrics(&self, metrics: &mut super::artwork::Metrics) {
+        metrics.retained = self.images.len();
+        metrics.estimated_bytes = self.images.values().map(|cached| cached.bytes).sum();
+        metrics.peak_retained = self.peak;
+        metrics.peak_estimated_bytes = self.peak_bytes;
+        metrics.evicted = self.evicted;
+    }
+
+    fn directory(app: &App, item: &model::Item) -> Option<PathBuf> {
+        if !source_available(item.is_external(), item.availability) || !app.source_path_available(item.id) {
             return None;
         }
-        let Ok(directory) = app.paths().owned_cache_dir(DirKind::Thumbs, app.library().visibility(item)) else {
-            self.images.remove(&item.id);
-            self.requested.remove(&item.id);
+        app.paths().owned_cache_dir(DirKind::Thumbs, app.library().visibility(item)).ok()
+    }
+
+    fn cached(&mut self, app: &App, item: &model::Item) -> Option<Retained<NSImage>> {
+        if !self.images.contains_key(&item.id) {
             return None;
-        };
-        let file = thumb::item_file(&directory, item);
-        let Ok(stamp) = fs::symlink_metadata(&file).and_then(|meta| {
-            if meta.is_file() { meta.modified() } else { Err(std::io::Error::other("not a regular thumbnail")) }
-        }) else {
-            self.images.remove(&item.id);
-            if self.requested.get(&item.id) != Some(&file) {
-                self.requested.insert(item.id, file);
-                app.ensure_thumbnail(item);
-            }
-            return None;
-        };
-        if let Some((cached, seen, image)) = self.images.get(&item.id)
-            && *cached == file
-            && *seen == stamp
+        }
+        let stamp = Self::directory(app, item).and_then(|directory| thumbnail_stamp(&directory, item).ok());
+        if let Some(cached) = self.images.get(&item.id)
+            && stamp.as_ref() == Some(&cached.stamp)
         {
-            return Some(image.clone());
+            return Some(cached.image.clone());
         }
-        let image = load(&file)?;
-        self.images.insert(item.id, (file, stamp, image.clone()));
-        Some(image)
+        self.remove(item.id);
+        None
+    }
+
+    pub fn read(&mut self, app: &App, item: &model::Item) -> ThumbRead {
+        let Some(directory) = Self::directory(app, item) else {
+            self.remove(item.id);
+            return ThumbRead::Unavailable;
+        };
+        let stamp = match thumbnail_stamp(&directory, item) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                self.remove(item.id);
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return ThumbRead::Unavailable;
+                }
+                match app.request_thumbnail(item) {
+                    thumb::Admission::Pending => return ThumbRead::Pending,
+                    thumb::Admission::Deferred => return ThumbRead::Deferred,
+                    // The importer may have published between our stat and
+                    // admission. Recheck that exact bounded owned leaf once.
+                    thumb::Admission::Unavailable => {
+                        let Ok(stamp) = thumbnail_stamp(&directory, item) else { return ThumbRead::Unavailable };
+                        stamp
+                    }
+                }
+            }
+        };
+        if let Some(cached) = self.images.get(&item.id)
+            && cached.stamp == stamp
+        {
+            return ThumbRead::Image(cached.image.clone());
+        }
+        self.remove(item.id);
+        if self.images.len() >= super::artwork::MAX_ARTWORK {
+            return ThumbRead::Unavailable;
+        }
+        let Some((image, bytes)) = load_thumbnail(&stamp.file) else { return ThumbRead::Unavailable };
+        // A replaced cache directory/leaf or source must not become visible
+        // merely because its previous file was valid at the start of decode.
+        if Self::directory(app, item).as_ref() != Some(&directory)
+            || thumbnail_stamp(&directory, item).ok().as_ref() != Some(&stamp)
+        {
+            return ThumbRead::Unavailable;
+        }
+        self.images.insert(item.id, ThumbImage { stamp, image: image.clone(), bytes });
+        self.peak = self.peak.max(self.images.len());
+        self.peak_bytes = self.peak_bytes.max(self.images.values().map(|cached| cached.bytes).sum());
+        ThumbRead::Image(image)
     }
 
     // Counting the files of a folder takes a while, so it is done once per change.
@@ -415,6 +505,7 @@ impl Thumbs {
         if let Some((_, image)) = self.lock.as_ref().filter(|(known, _)| *known == file) {
             return Some(image.clone());
         }
+        self.lock = None;
         let image = load(&file)?;
         self.lock = Some((file, image.clone()));
         return Some(image);
@@ -422,10 +513,47 @@ impl Thumbs {
 
     fn keep(&mut self, shown: &[&model::Item]) {
         let known: HashSet<ItemId> = shown.iter().map(|item| item.id).collect();
+        let before = self.images.len();
         self.images.retain(|id, _| known.contains(id));
+        self.evicted = self.evicted.saturating_add(before - self.images.len());
         self.weights.retain(|id, _| known.contains(id));
-        self.requested.retain(|id, _| known.contains(id));
     }
+}
+
+fn thumbnail_stamp(directory: &Path, item: &model::Item) -> std::io::Result<ThumbStamp> {
+    let file = thumb::item_file(directory, item);
+    let identity = cache_identity(&file)?;
+    Ok(ThumbStamp { file, source: item.path.clone(), fingerprint: item.source_fingerprint().copied(), identity })
+}
+
+pub(super) fn cache_identity(file: &Path) -> std::io::Result<CacheIdentity> {
+    let meta = fs::symlink_metadata(file)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.len() == 0
+        || meta.len() > 8 * 1024 * 1024
+        || file.canonicalize()? != file
+    {
+        return Err(std::io::Error::other("not an owned, bounded thumbnail"));
+    }
+    Ok(CacheIdentity { modified: meta.modified()?, length: meta.len(), device: meta.dev(), inode: meta.ino() })
+}
+
+pub(super) fn load_thumbnail(file: &Path) -> Option<(Retained<NSImage>, usize)> {
+    let url = crate::cf::cf_file_url(file)?;
+    let source = unsafe { CGImageSource::with_url(&url, None) }?;
+    let max = usize::from(thumb::MAX_PX);
+    let options = crate::media::av::thumbnail_options(max);
+    let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
+    let pixels = unsafe { source.thumbnail_at_index(0, Some(options)) }?;
+    let (width, height) = (CGImage::width(Some(&pixels)), CGImage::height(Some(&pixels)));
+    let bytes =
+        CGImage::bytes_per_row(Some(&pixels)).checked_mul(height)?.max(width.checked_mul(height)?.checked_mul(4)?);
+    if width == 0 || height == 0 || width > max || height > max || bytes > max * max * 4 {
+        return None;
+    }
+    Some((NSImage::initWithCGImage_size(NSImage::alloc(), &pixels, CGSize::ZERO), bytes))
 }
 
 fn source_available(external: bool, availability: model::Availability) -> bool {
@@ -517,7 +645,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 path: PathBuf::from(&item.path),
                 kind: item.kind,
                 folder: item.folder.and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
-                image: artwork.then(|| thumbs.image(app, item)).flatten(),
+                image: artwork.then(|| thumbs.cached(app, item)).flatten(),
                 added: item.added_at,
                 settings: Settings {
                     volume: f64::from(item.volume),
@@ -610,6 +738,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         let image = artwork.then(|| thumbs.still(app, entry, lock.time)).flatten();
         return Some(Lock { time: f64::from(lock.time), image });
     });
+    if lock.is_none() || !artwork {
+        thumbs.lock = None;
+    }
     let downloads = app
         .download_progress()
         .iter()
@@ -680,19 +811,62 @@ mod tests {
     }
 
     #[test]
-    fn closing_library_drops_artwork_but_keeps_thumbnail_job_bookkeeping() {
+    fn bounded_cache_load_rejects_aliases_and_downsamples_real_pixels() {
+        use objc2_core_foundation::{CFMutableData, CFString};
+        use objc2_image_io::CGImageDestination;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let file = root.join("cache.jpg");
+        let source = crate::media::orient::image_from_pixels(960, 480, &vec![128u8; 960 * 480 * 4]).unwrap();
+        let data = CFMutableData::new(None, 0).unwrap();
+        let png = CFString::from_str("public.png");
+        let dest = unsafe { CGImageDestination::with_data(&data, &png, 1, None) }.unwrap();
+        unsafe { dest.add_image(&source, None) };
+        assert!(unsafe { dest.finalize() });
+        let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap()) };
+        fs::write(&file, bytes).unwrap();
+        let first = cache_identity(&file).unwrap();
+        let (image, cost) = load_thumbnail(&file).unwrap();
+        let size = image.size();
+        assert!((size.width - 480.0).abs() < 0.01 && (size.height - 240.0).abs() < 0.01);
+        assert!((480 * 240 * 4..=480 * 480 * 4).contains(&cost));
+        assert_eq!(cache_identity(&file).unwrap(), first);
+        let hard = root.join("hard.jpg");
+        fs::hard_link(&file, &hard).unwrap();
+        assert!(cache_identity(&file).is_err() && cache_identity(&hard).is_err());
+        fs::remove_file(hard).unwrap();
+        let alias = root.join("alias.jpg");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(cache_identity(&alias).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::File::create(&file).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+        assert!(cache_identity(&file).is_err());
+    }
+
+    #[test]
+    fn closing_library_drops_artwork_but_keeps_cheap_size_metadata() {
         let id = Uuid::new_v4();
         let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
         let mut thumbs = Thumbs::default();
-        thumbs.images.insert(id, (PathBuf::from("thumb"), SystemTime::UNIX_EPOCH, image.clone()));
+        thumbs.images.insert(
+            id,
+            ThumbImage {
+                stamp: ThumbStamp {
+                    file: PathBuf::from("thumb"),
+                    source: "source".into(),
+                    fingerprint: None,
+                    identity: CacheIdentity { modified: SystemTime::UNIX_EPOCH, length: 1, device: 1, inode: 1 },
+                },
+                image: image.clone(),
+                bytes: 4,
+            },
+        );
         thumbs.lock = Some((PathBuf::from("still"), image));
-        thumbs.requested.insert(id, PathBuf::from("thumb"));
         thumbs.weights.insert(id, (Some(SystemTime::UNIX_EPOCH), 42));
-
         thumbs.release_artwork();
         assert!(thumbs.images.is_empty());
         assert!(thumbs.lock.is_none());
-        assert!(thumbs.requested.contains_key(&id));
         assert_eq!(thumbs.weights[&id].1, 42);
+        assert_eq!(thumbs.evicted, 1);
     }
 }

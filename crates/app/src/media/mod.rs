@@ -6,6 +6,7 @@ pub mod orient;
 pub mod plan;
 pub mod probe;
 pub mod thumb;
+pub(crate) mod transaction;
 
 use std::sync::OnceLock;
 

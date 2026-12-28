@@ -19,6 +19,10 @@ pub mod rules;
 #[path = "../app/src/store.rs"]
 pub mod store;
 
+// The production artwork planner is deliberately pure: exercise the exact
+// same bounded demand code and nested stress tests without AppKit.
+#[path = "../app/src/ui/artwork.rs"]
+mod artwork;
 mod calendar_stress;
 mod reference_stress;
 
@@ -225,4 +229,32 @@ fn persistent_settings_reject_mixed_invalid_patches_without_losing_valid_state()
     assert!(settings.privacy.hide_desktop && settings.muted);
     store::save(&path, &settings).unwrap();
     assert_eq!(store::load::<Settings>(&path), (settings, None));
+}
+
+#[test]
+fn artwork_metrics_wire_contains_only_bounded_numeric_counts_and_visibility() {
+    // Keep diagnostic measurements path/UUID-free on portable CI too.
+    let metrics = artwork::Metrics {
+        visible: true,
+        tiles: 24,
+        viewport: 16,
+        demanded: 20,
+        retained: 12,
+        estimated_bytes: 4096,
+        peak_retained: 19,
+        peak_estimated_bytes: 8192,
+        evicted: 7,
+        pending: 5,
+        peak_pending: 12,
+        completed: 42,
+        cancelled: 3,
+    };
+    assert_eq!(
+        serde_json::to_value(metrics).unwrap(),
+        json!({
+            "visible":true,"tiles":24,"viewport":16,"demanded":20,"retained":12,
+            "estimated-bytes":4096,"peak-retained":19,"peak-estimated-bytes":8192,
+            "evicted":7,"pending":5,"peak-pending":12,"completed":42,"cancelled":3
+        })
+    );
 }
