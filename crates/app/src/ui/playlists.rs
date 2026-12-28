@@ -7,10 +7,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSButton, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse,
-    NSModalResponseCancel, NSSwitch, NSTextField, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSButton, NSColor, NSImageScaling, NSImageView,
+    NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseCancel, NSPopUpButton,
+    NSTextField, NSView, NSWindow,
 };
+use objc2_core_foundation::CGRect;
 use objc2_foundation::NSString;
 use proto::{ApplyTarget, ErrorCode, Request, Response, ResponseBody};
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,14 @@ fn update_request(list: &Playlist, items: Option<Vec<ItemId>>) -> Request {
         interval_minutes: None,
         shuffle: None,
         auto_rotate: None,
+        schedule: None,
+        wait_video_end: None,
+        change_while_paused: None,
+        start_first: None,
+        transition: None,
+        clear_transition: false,
+        hotkey: None,
+        clear_hotkey: false,
         expected_revision: Some(list.revision),
     }
 }
@@ -262,6 +271,81 @@ pub fn show_menu(button: &NSButton) {
     toolbar::drop_down(button, &menu);
 }
 
+fn selected_list() -> Option<Playlist> {
+    UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
+        let id = ui.filter.playlist.filter(|_| ui.playlist_page())?;
+        ui.library.playlist(id).cloned()
+    })
+}
+
+pub fn show_assignments(button: &NSButton) {
+    let Some(list) = selected_list() else { return };
+    let menu = UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
+        Some(assignment_menu(button.mtm(), &ui.library, &list, &ui.actions))
+    });
+    if let Some(menu) = menu {
+        toolbar::drop_down(button, &menu);
+    }
+}
+
+pub fn stop_selected() {
+    if let Some(list) = selected_list() {
+        let id = list.id;
+        submit(move |app| Some(app.stop_playlist(id)));
+    }
+}
+
+pub fn edit_selected(mtm: MainThreadMarker) {
+    if let Some(list) = selected_list() {
+        settings_sheet(mtm, Some(list), None);
+    }
+}
+
+pub fn add_wallpaper(mtm: MainThreadMarker) {
+    let Some(list) = selected_list() else { return };
+    let available: Vec<_> = UI.with_borrow(|slot| {
+        let Some(ui) = slot.as_ref() else { return Vec::new() };
+        let members: std::collections::HashSet<_> = list.items.iter().copied().collect();
+        ui.library
+            .items
+            .iter()
+            .filter(|item| !members.contains(&item.id))
+            .map(|item| (item.id, item.title.clone()))
+            .collect()
+    });
+    if available.is_empty() {
+        dialogs::notice("There are no other visible wallpapers to add.");
+        return;
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&widgets::ns("Add Wallpaper to Playlist"));
+    alert.setInformativeText(&widgets::ns("Choose an existing wallpaper from your library."));
+    let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    for (id, name) in available {
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&widgets::raw(&name));
+        widgets::bind_menu_id(&item, id);
+        menu.addItem(&item);
+    }
+    popup.setMenu(Some(&menu));
+    popup.selectItemAtIndex(0);
+    popup.setFrameSize(objc2_core_foundation::CGSize::new(340.0, 30.0));
+    alert.setAccessoryView(Some(&popup));
+    alert.addButtonWithTitle(&widgets::ns("Add"));
+    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    sheet(&alert, move |response| {
+        if response == NSAlertFirstButtonReturn
+            && let Some(id) = popup.selectedItem().and_then(|item| widgets::menu_id(&item))
+        {
+            submit_member(&list, id, MemberEdit::Add);
+        }
+    });
+}
+
 pub fn member_menu(mtm: MainThreadMarker, ui: &Ui, wallpaper: ItemId) -> Vec<Retained<NSMenuItem>> {
     let actions: &AnyObject = &ui.actions;
     let mut items = Vec::new();
@@ -366,28 +450,22 @@ pub fn create(mtm: MainThreadMarker, wallpaper: Option<ItemId>) {
     settings_sheet(mtm, None, wallpaper);
 }
 
-fn toggle(mtm: MainThreadMarker, on: bool) -> Retained<NSSwitch> {
-    let toggle = NSSwitch::new(mtm);
-    toggle.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-    toggle
-}
-
 fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Option<ItemId>) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns(if list.is_some() { "Edit Playlist" } else { "New Playlist" }));
-    let name = widgets::input(mtm, "Playlist name", 260.0);
+    let name = widgets::input(mtm, "Playlist name", 400.0);
     if let Some(list) = &list {
         name.setStringValue(&widgets::raw(&list.name));
     }
-    let interval = widgets::input(mtm, "Minutes", 90.0);
-    interval.setStringValue(&widgets::raw(&list.as_ref().map_or(30, |list| list.interval_minutes).to_string()));
-    let automatic = toggle(mtm, list.as_ref().is_none_or(|list| list.auto_rotate));
-    let shuffle = toggle(mtm, list.as_ref().is_some_and(|list| list.shuffle));
-    let label = |title| widgets::label(mtm, title, 13.0, &Weight::Regular, &NSColor::labelColor());
-    let interval_row = widgets::stack(mtm, &[&label("Rotation Interval (minutes)"), &interval], false, 8.0);
-    let auto_row = widgets::stack(mtm, &[&label("Rotate Automatically"), &automatic], false, 8.0);
-    let shuffle_row = widgets::stack(mtm, &[&label("Shuffle"), &shuffle], false, 8.0);
-    let box_view = widgets::stack(mtm, &[&name, &interval_row, &auto_row, &shuffle_row], true, 10.0);
+    let ids = list.as_ref().map_or_else(|| wallpaper.into_iter().collect(), |list| list.items.clone());
+    let members = UI.with_borrow(|slot| {
+        let Some(ui) = slot.as_ref() else { return Vec::new() };
+        ids.iter()
+            .filter_map(|id| ui.library.position(*id).map(|index| (*id, ui.library.items[index].title.clone())))
+            .collect()
+    });
+    let editor = super::playlist_editor::Editor::new(mtm, list.as_ref(), members);
+    let box_view = widgets::stack(mtm, &[&name, &editor.view], true, 10.0);
     box_view.setAlignment(NSLayoutAttribute::Leading);
     box_view.setFrameSize(box_view.fittingSize());
     alert.setAccessoryView(Some(&box_view));
@@ -399,34 +477,48 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
             return;
         }
         let name = name.stringValue().to_string().trim().to_string();
-        let interval_minutes = interval.stringValue().to_string().trim().parse::<u32>().ok();
-        let Some(interval_minutes) = interval_minutes.filter(|n| (1..=1440).contains(n)) else {
-            dialogs::notice("Choose an interval from 1 to 1440 minutes.");
-            return;
-        };
         if name.is_empty() || name.chars().count() > 128 {
             dialogs::notice("Enter a playlist name of 1 to 128 characters.");
             return;
         }
-        let auto_rotate = automatic.state() == NSControlStateValueOn;
-        let shuffle = shuffle.state() == NSControlStateValueOn;
+        let values = match editor.values() {
+            Ok(values) => values,
+            Err(error) => {
+                dialogs::notice(error);
+                return;
+            }
+        };
         let request = if let Some(list) = &list {
             Request::PlaylistUpdate {
                 id: list.id.to_string(),
                 name: Some(name),
                 items: None,
-                interval_minutes: Some(interval_minutes),
-                shuffle: Some(shuffle),
-                auto_rotate: Some(auto_rotate),
+                interval_minutes: Some(values.interval),
+                shuffle: Some(values.shuffle),
+                auto_rotate: Some(values.auto_rotate),
+                schedule: Some(values.schedule),
+                wait_video_end: Some(values.wait_video_end),
+                change_while_paused: Some(values.change_while_paused),
+                start_first: Some(values.start_first),
+                clear_transition: values.transition.is_none(),
+                transition: values.transition,
+                clear_hotkey: values.hotkey.is_none(),
+                hotkey: values.hotkey,
                 expected_revision: Some(list.revision),
             }
         } else {
             Request::PlaylistCreate {
                 name,
                 items: wallpaper.map(|id| id.to_string()).into_iter().collect(),
-                interval_minutes,
-                shuffle,
-                auto_rotate,
+                interval_minutes: values.interval,
+                shuffle: values.shuffle,
+                auto_rotate: values.auto_rotate,
+                schedule: values.schedule,
+                wait_video_end: values.wait_video_end,
+                change_while_paused: values.change_while_paused,
+                start_first: values.start_first,
+                transition: values.transition,
+                hotkey: values.hotkey,
             }
         };
         let creating = list.is_none();
@@ -464,54 +556,123 @@ pub struct Header {
     pub view: Retained<NSView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
+    art: [Retained<NSImageView>; 4],
+    stop: Retained<NSButton>,
     key: RefCell<Option<(PlaylistId, u64, bool)>>,
+}
+
+fn summary(list: &Playlist) -> String {
+    use crate::model::PlaylistSchedule;
+    match &list.schedule {
+        PlaylistSchedule::Timer if list.auto_rotate => {
+            if list.interval_minutes == 1 {
+                tr("Every Minute")
+            } else {
+                trf("Every %ld Minutes", &[Arg::Int(i64::from(list.interval_minutes))])
+            }
+        }
+        PlaylistSchedule::Timer => tr("Automatic Rotation Paused"),
+        PlaylistSchedule::Manual => tr("Manual"),
+        PlaylistSchedule::Daily { slots } => {
+            trf("Time of Day · %ld segments", &[Arg::Int(i64::try_from(slots.len()).unwrap_or_default())])
+        }
+        PlaylistSchedule::Weekly { days } => trf(
+            "Days of Week · %ld assigned",
+            &[Arg::Int(i64::try_from(days.iter().flatten().count()).unwrap_or_default())],
+        ),
+    }
 }
 
 impl Header {
     pub fn new(mtm: MainThreadMarker, actions: &AnyObject) -> Self {
-        let title = widgets::raw_label(mtm, "", 17.0, &Weight::Semibold, &NSColor::labelColor());
+        let title = widgets::raw_label(mtm, "", 21.0, &Weight::Semibold, &NSColor::labelColor());
         let subtitle = widgets::raw_label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         subtitle.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let labels = widgets::stack(mtm, &[&title, &subtitle], true, 3.0);
         labels.setAlignment(NSLayoutAttribute::Leading);
-        let button = widgets::compact(mtm, "Playlist Actions…", Some(sel!(showPlaylistActions:)), Some(actions));
-        let row = widgets::stack(mtm, &[&labels, &widgets::spacer(mtm), &button], false, 8.0);
+        let art: [Retained<NSImageView>; 4] = std::array::from_fn(|_| {
+            let image = NSImageView::new(mtm);
+            image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            image.widthAnchor().constraintEqualToConstant(38.0).setActive(true);
+            image.heightAnchor().constraintEqualToConstant(25.0).setActive(true);
+            image
+        });
+        let top = widgets::stack(mtm, &[&art[0], &art[1]], false, 1.0);
+        let bottom = widgets::stack(mtm, &[&art[2], &art[3]], false, 1.0);
+        let mosaic = widgets::stack(mtm, &[&top, &bottom], true, 1.0);
+        let head = widgets::stack(mtm, &[&mosaic, &labels, &widgets::spacer(mtm)], false, 12.0);
+        let button = |label, action| widgets::compact(mtm, label, Some(action), Some(actions));
+        let add = button("Add Wallpapers…", sel!(addPlaylistMember:));
+        let assign = button("Assign…", sel!(assignPlaylistMenu:));
+        let stop = button("Stop Playlist", sel!(stopPlaylist:));
+        let edit = button("Edit Playlist…", sel!(editPlaylist:));
+        let more = widgets::icon_button(mtm, "ellipsis", sel!(showPlaylistActions:), actions);
+        let tools = widgets::stack(mtm, &[&add, &assign, &stop, &edit, &widgets::spacer(mtm), &more], false, 6.0);
+        let row = widgets::stack(mtm, &[&head, &tools], true, 8.0);
+        row.setAlignment(NSLayoutAttribute::Leading);
         row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
-        let view = widgets::glass(mtm, &row, 12.0, None);
-        view.setToolTip(Some(&widgets::ns(IMPORT_FIRST)));
+        let view = widgets::glass(mtm, &row, 16.0, None);
         view.setHidden(true);
-        Self { view, title, subtitle, key: RefCell::new(None) }
+        view.setToolTip(Some(&widgets::ns(IMPORT_FIRST)));
+        Self { view, title, subtitle, art, stop, key: RefCell::new(None) }
     }
 
-    pub fn sync(&self, list: Option<&Playlist>, assigned: bool) -> bool {
-        let key = list.map(|list| (list.id, list.revision, assigned));
-        if *self.key.borrow() == key {
-            return false;
+    pub fn release_artwork(&self) {
+        for view in &self.art {
+            view.setImage(None);
         }
-        *self.key.borrow_mut() = key;
-        let changed = self.view.isHidden() == list.is_some();
-        self.view.setHidden(list.is_none());
-        if let Some(list) = list {
+    }
+
+    pub fn clear(&self) -> bool {
+        let visible = !self.view.isHidden();
+        self.view.setHidden(true);
+        self.key.borrow_mut().take();
+        self.title.setStringValue(&widgets::raw(""));
+        self.subtitle.setStringValue(&widgets::raw(""));
+        self.release_artwork();
+        visible
+    }
+
+    pub fn sync(&self, library: &Library, list: Option<&Playlist>, assigned: bool) -> bool {
+        let Some(list) = list else { return self.clear() };
+        let key = Some((list.id, list.revision, assigned));
+        let changed = self.view.isHidden();
+        if *self.key.borrow() != key {
+            *self.key.borrow_mut() = key;
+            self.view.setHidden(false);
+            let mode = summary(list);
+            let order = if matches!(list.schedule, crate::model::PlaylistSchedule::Timer) && list.shuffle {
+                tr("Shuffle")
+            } else if list.auto_rotate {
+                tr("Automatic")
+            } else {
+                tr("Manual")
+            };
             let label = trf(
                 "%ld wallpapers · %@ · %@ · %@",
                 &[
                     Arg::Int(i64::try_from(list.items.len()).unwrap_or(i64::MAX)),
-                    text(if list.auto_rotate {
-                        trf("Every %ld Minutes", &[Arg::Int(i64::from(list.interval_minutes))])
-                    } else {
-                        tr("Manual")
-                    }),
-                    text(if list.shuffle { tr("Shuffle") } else { tr("In Order") }),
+                    text(mode),
+                    text(order),
                     text(if assigned { tr("Assigned") } else { tr("Not Assigned") }),
                 ],
             );
             self.title.setStringValue(&widgets::raw(&list.name));
             self.subtitle.setStringValue(&widgets::raw(&label));
-        } else {
-            self.title.setStringValue(&widgets::raw(""));
-            self.subtitle.setStringValue(&widgets::raw(""));
+            self.stop.setEnabled(assigned);
         }
+        for (index, view) in self.art.iter().enumerate() {
+            let image = list
+                .items
+                .get(index)
+                .and_then(|id| library.position(*id))
+                .and_then(|index| library.items[index].image.as_deref());
+            view.setImage(image);
+        }
+        self.subtitle.setToolTip(
+            library.playlist_hotkey_failures.get(&list.id).map(|failure| widgets::raw(&tr(failure))).as_deref(),
+        );
         changed
     }
 }

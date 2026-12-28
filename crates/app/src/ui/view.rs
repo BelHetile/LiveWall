@@ -191,6 +191,9 @@ pub struct Library {
     pub desktops: usize,
     pub current: usize,
     pub next_change: Option<f64>,
+    pub next_playlist_item: Option<ItemId>,
+    pub waiting_playlist_video: bool,
+    pub playlist_hotkey_failures: HashMap<PlaylistId, String>,
     pub assignments: Vec<(Target, usize)>,
     pub downloads: Vec<Download>,
     pub status: Option<Status>,
@@ -251,6 +254,13 @@ impl Library {
             .iter()
             .find(|(candidate, _)| *candidate == target)
             .map_or(PlaylistBinding::Unbound, |(_, id)| id.map_or(PlaylistBinding::Sealed, PlaylistBinding::Visible))
+    }
+
+    pub fn effective_binding(&self, target: Target) -> PlaylistBinding {
+        match target {
+            Target::Desktop(space) if !self.explicit_spaces.contains(&space) => self.playlist_for(Target::All),
+            other => self.playlist_for(other),
+        }
     }
 
     pub fn effective_playlist(&self, space: usize) -> Option<PlaylistId> {
@@ -526,6 +536,11 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         sound: status.sound,
     });
 
+    let next_playlist_item = app.playlist_next_preview().filter(|id| items.iter().any(|item| item.id == *id));
+    let playlist_hotkey_failures = playlists
+        .iter()
+        .filter_map(|list| app.playlist_hotkey_failure(list.id).map(|error| (list.id, error.to_owned())))
+        .collect();
     return Library {
         items,
         lock,
@@ -542,6 +557,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         desktops: spaces.len(),
         current,
         next_change: app.next_change(),
+        next_playlist_item,
+        waiting_playlist_video: app.playlist_waiting_video(),
+        playlist_hotkey_failures,
         spaces,
         assignments,
         downloads,

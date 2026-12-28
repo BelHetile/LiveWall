@@ -50,6 +50,7 @@ use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 use crate::tint::Tint;
+pub(crate) use video::{VideoEndState, VideoEndWatch};
 
 struct Surface {
     window: WallpaperWindow,
@@ -158,12 +159,22 @@ impl Engine {
         playback: &Playback,
         transition: Option<&transition::ResolvedTransition>,
     ) {
+        self.reapply_scoped(library, playback, transition, &HashMap::new());
+    }
+
+    pub(crate) fn reapply_scoped(
+        &mut self,
+        library: &Library,
+        playback: &Playback,
+        transition: Option<&transition::ResolvedTransition>,
+        scoped: &HashMap<String, transition::ResolvedTransition>,
+    ) {
         self.reveal = playback.reveal;
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
-            self.apply_assignments(library, transition.is_some(), playback.reveal);
+            self.apply_assignments(library, transition.is_some() || !scoped.is_empty(), playback.reveal);
             self.apply_frames(library);
-            self.begin_transitions(transition);
+            self.begin_transitions(transition, scoped);
         });
         self.update_playback(library, playback);
     }
@@ -177,6 +188,27 @@ impl Engine {
 
     pub fn refresh_playback(&mut self, library: &Library, playback: &Playback) {
         self.update_playback(library, playback);
+    }
+
+    /// Only the currently visible desktop video is eligible for a loop-end wait.
+    /// A preview, invisible Space or the outgoing transition player cannot delay it.
+    pub(crate) fn watch_video_end(&self, item: ItemId, token: ItemId) -> Option<video::VideoEndWatch> {
+        let (key, _) = self.surfaces.iter().find(|(_, surface)| surface.active && surface.item == Some(item))?;
+        let node = self.nodes.get(&item)?.video()?;
+        if !node.shows_frame(key) {
+            return None;
+        }
+        node.watch_end(token)
+    }
+
+    pub(crate) fn video_end_state(&self, watch: &video::VideoEndWatch) -> video::VideoEndState {
+        if !self.surfaces.values().any(|surface| surface.active && surface.item == Some(watch.item)) {
+            return video::VideoEndState::Invalid;
+        }
+        self.nodes
+            .get(&watch.item)
+            .and_then(Node::video)
+            .map_or(video::VideoEndState::Invalid, |node| node.end_state(watch))
     }
 
     pub fn any_playing(&self) -> bool {

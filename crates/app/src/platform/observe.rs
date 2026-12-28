@@ -13,7 +13,8 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject,
     NSObjectProtocol, NSOperationQueue, NSProcessInfoPowerStateDidChangeNotification,
-    NSProcessInfoThermalStateDidChangeNotification, NSString,
+    NSProcessInfoThermalStateDidChangeNotification, NSString, NSSystemClockDidChangeNotification,
+    NSSystemTimeZoneDidChangeNotification,
 };
 
 use crate::app::{Event, post};
@@ -171,6 +172,15 @@ impl Observers {
             )
         };
         subscriptions.push((center, thermal));
+
+        let clock_block = RcBlock::new(|_notification: NonNull<NSNotification>| post(Event::CalendarClockChanged));
+        let center = NSNotificationCenter::defaultCenter();
+        for name in [unsafe { NSSystemClockDidChangeNotification }, unsafe { NSSystemTimeZoneDidChangeNotification }] {
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&queue), &clock_block)
+            };
+            subscriptions.push((center.clone(), token));
+        }
 
         let wake_system_block = RcBlock::new(|_notification: NonNull<NSNotification>| {
             post(Event::SystemWake);

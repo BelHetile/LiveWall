@@ -28,8 +28,15 @@ fn rev(item: &Value) -> u64 {
     item["revision"].as_u64().expect("playlist revision")
 }
 
+// Keep the original v1 request shape here so the native regression also tests
+// compatibility with clients that predate calendar modes and per-playlist options.
 fn create_request(name: &str, items: Vec<String>, interval: u32) -> Request {
-    Request::PlaylistCreate { name: name.into(), items, interval_minutes: interval, shuffle: false, auto_rotate: true }
+    let items = serde_json::to_value(items).unwrap();
+    serde_json::from_value(json!({
+        "cmd": "playlist-create", "name": name, "items": items,
+        "interval-minutes": interval, "shuffle": false, "auto-rotate": true
+    }))
+    .unwrap()
 }
 
 fn create(app: &Sandbox, name: &str, items: Vec<String>) -> String {
@@ -37,15 +44,10 @@ fn create(app: &Sandbox, name: &str, items: Vec<String>) -> String {
 }
 
 fn rename(id: &str, name: &str, revision: u64) -> Request {
-    Request::PlaylistUpdate {
-        id: id.into(),
-        name: Some(name.into()),
-        items: None,
-        interval_minutes: None,
-        shuffle: None,
-        auto_rotate: None,
-        expected_revision: Some(revision),
-    }
+    serde_json::from_value(json!({
+        "cmd": "playlist-update", "id": id, "name": name, "expected-revision": revision
+    }))
+    .unwrap()
 }
 
 fn refused(app: &Sandbox, request: Request) -> ErrorCode {
@@ -146,15 +148,12 @@ fn playlist_order_revision_and_member_deletion_survive_restart() {
     }
     assert_eq!(list(&app)["playlists"].as_array().unwrap().len(), 1);
     let order = vec![ids[2].clone(), ids[0].clone(), ids[1].clone()];
-    app.ok(Request::PlaylistUpdate {
-        id: id.clone(),
-        name: Some("Night".into()),
-        items: Some(order.clone()),
-        interval_minutes: Some(5),
-        shuffle: Some(true),
-        auto_rotate: Some(false),
-        expected_revision: Some(rev(&initial)),
-    });
+    app.ok(serde_json::from_value(json!({
+        "cmd": "playlist-update", "id": id, "name": "Night", "items": order,
+        "interval-minutes": 5, "shuffle": true, "auto-rotate": false,
+        "expected-revision": rev(&initial)
+    }))
+    .unwrap());
     let edited = playlist(&app, &id);
     assert_eq!(edited["items"], json!(order));
     assert_eq!(edited["interval_minutes"], 5);

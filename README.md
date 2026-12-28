@@ -75,7 +75,10 @@ cd LiveWall
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
   New files land in the folder you are viewing. Folders (created private right away if you like, renamed,
   deleted and given an SF Symbol or your own image as icon from the folder menu), search, grid and list views;
-  Delete removes the wallpaper under the pointer.
+  Delete removes the wallpaper under the pointer. Rename changes its library title, not the original filename;
+  Show in Finder reveals the currently accessible copy. Paste uses the selected import destination.
+  Files already inside LiveWall's managed storage (including aliases) cannot be imported again; use the existing
+  wallpaper or Move to Folder. External originals can still be imported again.
 - **Per-wallpaper settings:** **Fill, Fit, Stretch, Center** or **Custom** (position and zoom), volume, mute and
   playback speed. The inspector preview can play with sound while the desktop copy stays silent. A video or image
   stored on its side can be turned by 90° (inspector or context menu); videos are not re-encoded for it.
@@ -97,13 +100,15 @@ cd LiveWall
   LiveWall quits, unless **Settings → Privacy → Take Private Wallpapers off the Desktop** is on. Folders lock again when the screen
   locks, the display sleeps, after an idle time or with ⌃⌥⌘X, and can be hidden entirely while locked. This keeps
   wallpapers away from casual glances; the files are not encrypted.
-- **Automatic change and playlists:** wallpapers can change on a timer, in order or shuffled. Use **New Playlist…**
-  in the sidebar or File menu, drag existing library wallpapers onto a playlist or use **Add to Playlist** from a
-  wallpaper's context menu. Playlist Actions lets you edit its interval (1–1440 minutes), shuffle and automatic
-  rotation and assign it to the default or a specific desktop. The list retains its member order; use Move
-  Earlier/Later in Playlist to reorder. Removing a member or deleting a playlist does not delete media.
-  Import new files into the library first. A playlist with private members is hidden and its rotation and Next/Previous/Random actions are paused while
-  they are locked. Unlocking resumes its rotation on a fresh interval; public-only lists continue.
+- **Automatic change and playlists:** use a timer (1–1440 minutes, ordered or shuffled), a daily schedule in local
+  time, a weekly schedule (Monday through Sunday), or manual selection. Daily schedules begin at midnight; an
+  unassigned weekly day leaves the current wallpaper in place. Use **New Playlist…** in the sidebar or File menu,
+  drag existing wallpapers onto a playlist or use **Add to Playlist** in their context menus. Each playlist can
+  have its own transition and shortcut; waiting for a video to end and shuffle apply in Timer mode, starting with
+  the first member applies in Timer/Manual modes, and changing while paused applies to automatic modes. These
+  preferences are retained when changing modes. Assign a list to the default desktop or a specific Space. Removing
+  a member or deleting a playlist does not delete media. Import new files into the library first. A playlist with
+  private members is hidden and its actions are paused while locked; public-only lists continue.
 - **Menu bar and Dock:** a menu bar item and launch at login. The Dock icon shows only while the library window is
   open; turn off **Settings → General → Show in Dock** to keep LiveWall in the menu bar only.
 - **Appearance:** light, dark or system; six color themes plus a custom accent. Save your own styles, and import
@@ -200,6 +205,7 @@ ln -s /Applications/LiveWall.app/Contents/MacOS/lwctl /usr/local/bin/lwctl
 pause  resume  toggle-pause  mute  unmute  next  previous  random  lock
 status  current  quit  spaces  windows  desktop  rules
 library {list,add [--folder ID],remove,rename,move}
+playlist {list,create,update,delete,assign,unassign}
 folder {create,rename,delete,lock,icon ID [symbol:NAME|image:FILE]}
 rotate ID [--turns 1|2|3]
 item-hotkey ID [COMBO] [--scope desktop|lock|both]
@@ -220,7 +226,17 @@ download URL [--consent] [--no-wait]  download-status ID  download-cancel ID  do
 optimize ID  optimize-status ID  optimize-cancel ID
 ```
 
-`apply`, `next`, `previous` and `random` take a transition:
+`lwctl playlist create NAME` and `lwctl playlist update ID` accept repeated `--item UUID`,
+`--interval-minutes N`, `--schedule timer|manual|JSON`, `--wait-video-end BOOL`,
+`--change-while-paused BOOL`, `--start-first BOOL`, `--auto-rotate BOOL`, and `--hotkey ctrl+opt+1`.
+On create `--shuffle` enables shuffle; on update `--shuffle BOOL` changes it. Update accepts `--expected-revision N`,
+`--clear-items`, `--clear-hotkey`, and `--clear-transition` for explicit clears. List real IDs with `lwctl library list`
+and `lwctl playlist list`. For daily JSON, use `{"kind":"daily","slots":[{"id":"SLOT_UUID","start-minute":0,"item":"ITEM_UUID"}]}`
+with unique slot UUIDs and increasing start minutes (0–1439). For weekly JSON, use `{"kind":"weekly","days":["ITEM_UUID",null,null,null,null,null,null]}`
+with exactly seven entries starting on Monday; scheduled wallpaper IDs must be members of the list.
+`workshop search --mature` requires the enabled `workshop_show_mature_results` browsing preference.
+
+`apply`, `next`, `previous`, `random`, and playlist create/update take a transition:
 
 ```
 -t, --transition KIND   none simple fade left right top bottom wipe wave grow center any outer random
@@ -252,6 +268,7 @@ Everything lives in `~/Library/Application Support/LiveWall/`:
 | `Wallpaper Engine/` | shaders and textures scenes share, from your copy of Wallpaper Engine |
 | `Tools/` | DepotDownloader, and your own ffmpeg, yt-dlp or deno, used before Homebrew's |
 | `Incoming/` | downloads in progress |
+| `private/Incoming/` | temporary ordinary imports, published only after validation |
 
 What web wallpapers remember is kept by WebKit in `~/Library/WebKit/io.github.belhetile.livewall/`, apart for each one,
 and goes when you remove the wallpaper.

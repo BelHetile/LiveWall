@@ -1,0 +1,84 @@
+name: Scheduled regression
+
+on:
+  schedule:
+    - cron: '17 4 * * 1-6'
+    - cron: '17 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: 'Also run bounded native macOS offline-safe regression'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Keep hosted-runner disk usage and runtime bounded; no shipping artifacts,
+# signing credentials, update checks, installer actions, or active desktop tests.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+concurrency:
+  group: scheduled-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1-6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Pinned Rust and reproducible stress seed
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version
+          seed=$(( (GITHUB_RUN_ID % 4294967294) + 1 ))
+          echo "LIVEWALL_QA_SEED=$seed" >> "$GITHUB_ENV"
+          echo "Calendar property seed=$seed"
+          echo "Reproduce: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_calendar_edits_and_restarts_match_the_minute_oracle -- --nocapture"
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Strict portable lint
+        run: cargo clippy --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --all-targets -- -D warnings
+
+      - name: Portable offline-safe regression and seeded stress
+        run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --no-fail-fast -- --test-threads=1
+
+  native:
+    if: github.event.schedule == '17 4 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.run_macos)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Pinned Rust and reproducible stress seed
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version
+          seed=$(( (GITHUB_RUN_ID % 4294967294) + 1 ))
+          echo "LIVEWALL_QA_SEED=$seed" >> "$GITHUB_ENV"
+          echo "Calendar property seed=$seed"
+          echo "Reproduce: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_calendar_edits_and_restarts_match_the_minute_oracle -- --nocapture"
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Strict native lint (typechecks opt-in targets, not execution)
+        run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
+
+      - name: Native safe regression, no desktop E2Es or ignored tests
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1
+
+      - name: Installer rollback fixtures (temporary fake bundles only)
+        run: bash scripts/test-install.sh

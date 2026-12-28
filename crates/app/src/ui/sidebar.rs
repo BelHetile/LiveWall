@@ -101,13 +101,18 @@ define_class!(
         #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
         fn validate(
             &self,
-            _table: &NSTableView,
+            table: &NSTableView,
             info: &ProtocolObject<dyn NSDraggingInfo>,
             row: NSInteger,
-            operation: NSTableViewDropOperation,
+            _operation: NSTableViewDropOperation,
         ) -> NSDragOperation {
-            let onto = operation == NSTableViewDropOperation::On && self.taker(row).is_some();
-            if onto && drop::carried(info).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
+            if self.taker(row).is_some() && drop::carried(info).is_some() {
+                // Sidebar destinations are rows, never insertion positions.
+                table.setDropRow_dropOperation(row, NSTableViewDropOperation::On);
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
         }
 
         #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
@@ -121,6 +126,7 @@ define_class!(
             match (self.taker(row), drop::carried(info)) {
                 (Some((take, place)), Some(item)) => {
                     take(place, item);
+                    later(|ui, _| ui.lifted(false));
                     true
                 }
                 _ => false,
@@ -175,6 +181,11 @@ define_class!(
         fn new_folder(&self, _sender: Option<&AnyObject>) {
             crate::ui::dialogs::new_folder(self.mtm(), None);
         }
+
+        #[unsafe(method(newPlaylist:))]
+        fn new_playlist(&self, _sender: Option<&AnyObject>) {
+            super::playlists::create(self.mtm(), None);
+        }
     }
 );
 
@@ -205,8 +216,13 @@ impl ListSource {
         title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let gap = widgets::spacer(mtm);
         let end: Retained<NSView> = if heading {
-            let add = widgets::icon_button(mtm, "plus", sel!(newFolder:), self);
-            add.setToolTip(Some(&widgets::ns("New Folder")));
+            let (action, help) = if entry.place == Place::Playlists {
+                (sel!(newPlaylist:), "New Playlist")
+            } else {
+                (sel!(newFolder:), "New Folder")
+            };
+            let add = widgets::icon_button(mtm, "plus", action, self);
+            add.setToolTip(Some(&widgets::ns(help)));
             Retained::into_super(Retained::into_super(add))
         } else {
             let note = widgets::raw_label(mtm, &entry.note, 11.0, &Weight::Regular, &NSColor::tertiaryLabelColor());
@@ -436,7 +452,10 @@ fn choose(place: Place) {
             }
         });
     } else {
-        later(move |ui, mtm| ui.go(mtm, place));
+        later(move |ui, mtm| {
+            ui.lifted(false);
+            ui.go(mtm, place);
+        });
     }
 }
 

@@ -1,9 +1,8 @@
-use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const DIR_MODE: u32 = 0o700;
@@ -102,6 +101,12 @@ impl Paths {
         return self.join("Incoming");
     }
 
+    /// User-selected imports are staged under the hidden, unindexed private
+    /// tree until their source and exact destination are revalidated.
+    pub fn private_incoming_dir(&self) -> PathBuf {
+        return self.private_dir().join("Incoming");
+    }
+
     pub fn tools_dir(&self) -> PathBuf {
         return self.join("Tools");
     }
@@ -115,6 +120,12 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> io::Result<()> {
+        // Preflight exact private/scratch leaves before *any* chmod or create.
+        // An existing symlink is never treated as application-owned storage.
+        let guarded = [self.private_dir(), self.incoming_dir(), self.private_incoming_dir()];
+        for dir in &guarded {
+            check_real_directory(dir)?;
+        }
         for dir in [
             self.base.clone(),
             self.wallpapers_dir(),
@@ -125,10 +136,15 @@ impl Paths {
             self.dir_for(DirKind::Thumbs, Visibility::Private),
             self.dir_for(DirKind::Stills, Visibility::Private),
             self.incoming_dir(),
+            self.private_incoming_dir(),
             self.tools_dir(),
             self.icons_dir(),
         ] {
-            create_private_dir(&dir)?;
+            if guarded.contains(&dir) {
+                create_owned_leaf(&dir)?;
+            } else {
+                create_private_dir(&dir)?;
+            }
         }
         hide(&self.private_dir())?;
         let marker = self.private_dir().join(".metadata_never_index");
@@ -153,11 +169,20 @@ impl Paths {
     }
 
     pub fn reset_incoming(&self) -> io::Result<()> {
-        let dir = self.incoming_dir();
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        // Validate *both* scratch leaves and their private parent before any
+        // cleanup. Never reset a directory alias or traverse a private alias.
+        check_real_directory(&self.private_dir())?;
+        let scratch = [self.incoming_dir(), self.private_incoming_dir()];
+        for dir in &scratch {
+            check_real_directory(dir)?;
         }
-        return create_private_dir(&dir);
+        for dir in scratch {
+            if check_real_directory(&dir)? {
+                fs::remove_dir_all(&dir)?;
+            }
+            create_owned_leaf(&dir)?;
+        }
+        return Ok(());
     }
 }
 
@@ -176,13 +201,35 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     return Ok(());
 }
 
+fn check_real_directory(dir: &Path) -> io::Result<bool> {
+    return match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other("private or scratch storage is not a real directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+}
+
+fn open_real_directory(dir: &Path) -> io::Result<fs::File> {
+    return fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir);
+}
+
+fn create_owned_leaf(dir: &Path) -> io::Result<()> {
+    if !check_real_directory(dir)? {
+        fs::create_dir(dir)?;
+    }
+    // Set permissions on the opened no-follow directory, not an alias path.
+    return open_real_directory(dir)?.set_permissions(fs::Permissions::from_mode(DIR_MODE));
+}
+
 fn hide(dir: &Path) -> io::Result<()> {
-    let flags = fs::metadata(dir)?.st_flags();
+    let directory = open_real_directory(dir)?;
+    let flags = directory.metadata()?.st_flags();
     if flags & libc::UF_HIDDEN != 0 {
         return Ok(());
     }
-    let path = CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    if unsafe { libc::chflags(path.as_ptr(), flags | libc::UF_HIDDEN) } != 0 {
+    // SAFETY: the live directory descriptor belongs to this function.
+    if unsafe { libc::fchflags(directory.as_raw_fd(), flags | libc::UF_HIDDEN) } != 0 {
         return Err(io::Error::last_os_error());
     }
     return Ok(());
@@ -223,6 +270,43 @@ mod tests {
         paths.ensure().expect("second");
         assert!(kept.exists());
         assert_ne!(fs::metadata(paths.private_dir()).expect("metadata").st_flags() & libc::UF_HIDDEN, 0);
+    }
+
+    #[test]
+    fn startup_resets_only_dedicated_scratch_and_keeps_private_media() {
+        let (_guard, paths) = paths();
+        paths.ensure().unwrap();
+        let kept = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("kept.png");
+        fs::write(&kept, b"owned wallpaper").unwrap();
+        fs::write(paths.incoming_dir().join("unfinished"), b"temporary").unwrap();
+        fs::write(paths.private_incoming_dir().join("unfinished"), b"temporary private").unwrap();
+        paths.reset_incoming().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"owned wallpaper");
+        for scratch in [paths.incoming_dir(), paths.private_incoming_dir()] {
+            assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+            assert_eq!(fs::metadata(scratch).unwrap().permissions().mode() & 0o777, DIR_MODE);
+        }
+    }
+
+    #[test]
+    fn private_and_scratch_aliases_fail_before_chmod_or_cleanup() {
+        for leaf in ["private", "Incoming", "private/Incoming"] {
+            let (temp, paths) = paths();
+            // Construct a preexisting alias to an unrelated, disposable folder.
+            let alias = paths.base.join(leaf);
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            let unrelated = temp.path().join("unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+            let sentinel = unrelated.join("keep.txt");
+            fs::write(&sentinel, b"unrelated").unwrap();
+            std::os::unix::fs::symlink(&unrelated, &alias).unwrap();
+            assert!(paths.ensure().is_err());
+            assert!(paths.reset_incoming().is_err());
+            assert!(fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+            assert_eq!(fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777, 0o755);
+        }
     }
 
     #[test]

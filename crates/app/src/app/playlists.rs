@@ -5,15 +5,19 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
-use proto::{ApplyTarget, ErrorCode, Response, Transition};
+use proto::{ApplyTarget, ErrorCode, KeyCombo, Response, Transition};
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::{App, Event, LOCKED, Selection, ok, parse_item, privacy};
-use crate::model::{Assignment, ItemId, Library, Playlist, PlaylistEdit, PlaylistError, PlaylistId};
+use crate::engine::{VideoEndState, VideoEndWatch};
+use crate::model::{
+    Assignment, CalendarKey, DailySlot, ItemId, Library, Playlist, PlaylistEdit, PlaylistError, PlaylistId,
+    PlaylistSchedule,
+};
 use crate::platform::{cancel_timer, schedule_timer, spaces};
 use crate::playlist::{self, Direction, ShuffleCycle};
-use crate::{random, rules};
+use crate::{hotkey, random, rules};
 
 const NO_PLAYABLE: &str = "No playable wallpapers are available.";
 const NO_SUCH_PLAYLIST: &str = "No such playlist.";
@@ -73,28 +77,183 @@ enum Source {
     Playlist(PlaylistId),
 }
 
+// These independent policy flags mirror the stored playlist options.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     source: Source,
     interval: Duration,
     shuffle: bool,
+    calendar: bool,
+    wait_video_end: bool,
+    change_while_paused: bool,
 }
 
 impl Plan {
     fn new(source: Source, minutes: u32, shuffle: bool) -> Self {
-        Self { source, interval: Duration::from_secs(u64::from(minutes.clamp(1, 1440)) * 60), shuffle }
+        Self {
+            source,
+            interval: Duration::from_mins(u64::from(minutes.clamp(1, 1440))),
+            shuffle,
+            calendar: false,
+            wait_video_end: false,
+            change_while_paused: false,
+        }
     }
+
+    fn for_playlist(list: &Playlist) -> Self {
+        let mut plan = Self::new(Source::Playlist(list.id), list.interval_minutes, list.shuffle);
+        plan.calendar = matches!(list.schedule, PlaylistSchedule::Daily { .. } | PlaylistSchedule::Weekly { .. });
+        if plan.calendar {
+            plan.interval = Duration::from_mins(1);
+        }
+        plan.wait_video_end = !plan.calendar && list.wait_video_end;
+        plan.change_while_paused = list.change_while_paused;
+        plan
+    }
+}
+
+/// Civil time is the source of truth for calendar playlists. No history of
+/// missed wall-clock events is retained across a sleep, DST jump or restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Occurrence {
+    date: jiff::civil::Date,
+    key: CalendarKey,
+}
+
+struct CivilNow {
+    zoned: jiff::Zoned,
+    weekday: usize,
+    minute: u16,
+}
+
+impl CivilNow {
+    fn current() -> Self {
+        Self::at(jiff::Timestamp::now(), jiff::tz::TimeZone::system())
+    }
+
+    fn at(timestamp: jiff::Timestamp, zone: jiff::tz::TimeZone) -> Self {
+        let zoned = timestamp.to_zoned(zone);
+        let weekday = usize::try_from(zoned.weekday().to_monday_zero_offset()).unwrap_or(0);
+        let minute = u16::try_from(i16::from(zoned.hour()) * 60 + i16::from(zoned.minute())).unwrap_or(0);
+        Self { zoned, weekday, minute }
+    }
+
+    fn occurrence(&self, schedule: &PlaylistSchedule) -> Option<(Occurrence, Option<ItemId>)> {
+        let slot = schedule.calendar_slot(self.weekday, self.minute)?;
+        Some((Occurrence { date: self.zoned.date(), key: slot.key }, slot.item))
+    }
+
+    fn next_minute(&self) -> Duration {
+        let second = f64::from(self.zoned.second()) + f64::from(self.zoned.subsec_nanosecond()) / 1e9;
+        Duration::from_secs_f64((60.0 - second).max(0.001))
+    }
+
+    // Countdown to a real local boundary (or an offset change first). The
+    // scheduler itself also checks each next minute to survive clock changes.
+    fn next_boundary_timestamp(&self, schedule: &PlaylistSchedule) -> Option<jiff::Timestamp> {
+        let next = match schedule {
+            PlaylistSchedule::Daily { slots } if !slots.is_empty() => {
+                slots.iter().find(|slot| slot.start_minute > self.minute).map_or(1440, |slot| slot.start_minute)
+            }
+            PlaylistSchedule::Weekly { .. } => 1440,
+            _ => return None,
+        };
+        let date = if next == 1440 { self.zoned.date().tomorrow().ok()? } else { self.zoned.date() };
+        let minute = next % 1440;
+        let hour = i8::try_from(minute / 60).ok()?;
+        let minute = i8::try_from(minute % 60).ok()?;
+        let civil = date.at(hour, minute, 0, 0);
+        let zone = self.zoned.time_zone();
+        let current = self.zoned.timestamp();
+        let boundary = zone.to_ambiguous_timestamp(civil);
+        let transition = zone.following(current).next().map(|change| change.timestamp());
+        [boundary.earlier().ok(), boundary.later().ok()]
+            .into_iter()
+            .flatten()
+            // Jiff resolves a nonexistent civil minute by shifting it into a
+            // different hour. Such a timestamp is not a timeline boundary.
+            // The real offset transition still triggers a current-state check.
+            .filter(|timestamp| timestamp.to_zoned(zone.clone()).datetime() == civil)
+            .chain(transition)
+            .filter(|timestamp| *timestamp > current)
+            .min()
+    }
+
+    fn next_boundary(&self, schedule: &PlaylistSchedule) -> Option<f64> {
+        self.next_boundary_timestamp(schedule)
+            .map(|timestamp| self.zoned.timestamp().duration_until(timestamp).as_secs_f64())
+    }
+}
+
+struct Wait {
+    watch: VideoEndWatch,
+    expires: Instant,
+    hard_deadline: Instant,
+    last_remaining: f64,
+}
+
+fn watchdog_delay(remaining: f64) -> Duration {
+    // Notification is exact; slow/wedged decoders cannot leave a permanent wait.
+    Duration::from_secs_f64((remaining + 1.0).clamp(0.25, 60.0))
+}
+
+fn wait_expiry(remaining: f64) -> Duration {
+    Duration::from_secs_f64((remaining + 30.0).clamp(30.0, 24.0 * 60.0 * 60.0))
+}
+
+fn refreshed_wait_expiry(
+    now: Instant,
+    previous: Instant,
+    hard: Instant,
+    last_remaining: f64,
+    remaining: f64,
+) -> Instant {
+    // Real progress, playback-rate changes or seeks can alter the predicted
+    // end. A stalled item with unchanged remaining time cannot perpetually
+    // renew its watchdog, and no wait can exceed the hard 24-hour bound.
+    if now < hard && (last_remaining - remaining).abs() > 0.05 {
+        return (now + wait_expiry(remaining)).min(hard);
+    }
+    previous
+}
+
+fn continuation(
+    state: VideoEndState,
+    signaled: bool,
+    same_target: bool,
+    now: Instant,
+    expires: Instant,
+) -> Option<Instant> {
+    if !signaled
+        && same_target
+        && now < expires
+        && let VideoEndState::Pending(remaining) = state
+    {
+        return Some((now + watchdog_delay(remaining)).min(expires));
+    }
+    None
 }
 
 struct Slot {
     plan: Plan,
     deadline: Instant,
     cycle: ShuffleCycle,
+    suspended: bool,
+    manual_override: Option<Occurrence>,
+    wait: Option<Wait>,
 }
 
 impl Slot {
     fn new(plan: Plan, now: Instant) -> Self {
-        Self { plan, deadline: now + plan.interval, cycle: ShuffleCycle::default() }
+        Self {
+            plan,
+            deadline: if plan.calendar { now } else { now + plan.interval },
+            cycle: ShuffleCycle::default(),
+            suspended: false,
+            manual_override: None,
+            wait: None,
+        }
     }
 }
 
@@ -121,7 +280,7 @@ impl Rotation {
     }
 
     fn earliest(&self) -> Option<Instant> {
-        self.slots.values().map(|slot| slot.deadline).min()
+        self.slots.values().filter(|slot| !slot.suspended).map(|slot| slot.deadline).min()
     }
 
     fn cancel(&mut self) {
@@ -143,6 +302,15 @@ impl Rotation {
             let token = Uuid::new_v4();
             let seconds = deadline.saturating_duration_since(now).as_secs_f64().max(0.001);
             let timer = schedule_timer(seconds, false, move || Event::RotateTick { generation: token });
+            // Minute boundary and video waits should not receive a multi-second
+            // tolerance inherited from the ordinary long interval timers.
+            if self
+                .slots
+                .values()
+                .any(|slot| !slot.suspended && slot.deadline == deadline && (slot.plan.calendar || slot.wait.is_some()))
+            {
+                timer.setTolerance((seconds * 0.1).min(1.0));
+            }
             self.armed = Some(Armed { token, deadline, timer: Some(timer) });
         }
     }
@@ -155,13 +323,24 @@ impl Rotation {
         self.cancel();
         let mut due = Vec::new();
         for (target, slot) in &mut self.slots {
-            if slot.deadline <= now {
+            if !slot.suspended && slot.deadline <= now {
                 due.push(target.clone());
                 // No catch-up storm after sleep or an overdue main-loop callback.
-                slot.deadline = now + slot.plan.interval;
+                if slot.wait.is_none() {
+                    slot.deadline = now + slot.plan.interval;
+                }
             }
         }
         Some(due)
+    }
+}
+
+fn calendar_has_eligible(schedule: &PlaylistSchedule, eligible: &[ItemId]) -> bool {
+    let eligible: HashSet<_> = eligible.iter().copied().collect();
+    match schedule {
+        PlaylistSchedule::Daily { slots } => slots.iter().any(|slot| eligible.contains(&slot.item)),
+        PlaylistSchedule::Weekly { days } => days.iter().flatten().any(|id| eligible.contains(id)),
+        _ => false,
     }
 }
 
@@ -181,15 +360,19 @@ fn rotation_plans(
         if let Some(id) = assignment.playlist {
             if let Some(list) = library.playlist(id)
                 && list.auto_rotate
-                && *eligible.entry(id).or_insert_with(|| {
-                    if !unlocked && library.playlist_private(id) {
-                        0
-                    } else {
-                        library.playlist_eligible(id, unlocked).len()
-                    }
-                }) >= 2
+                && !matches!(list.schedule, PlaylistSchedule::Manual)
+                && (unlocked || !library.playlist_private(id))
             {
-                plans.insert(target, Plan::new(Source::Playlist(id), list.interval_minutes, list.shuffle));
+                let plan = Plan::for_playlist(list);
+                let count = *eligible.entry(id).or_insert_with(|| {
+                    let ids = library.playlist_eligible(id, unlocked);
+                    if plan.calendar { usize::from(calendar_has_eligible(&list.schedule, &ids)) } else { ids.len() }
+                });
+                // Calendar state is meaningful with one member too (a manual
+                // override or unavailable day); a timer needs two candidates.
+                if count >= if plan.calendar { 1 } else { 2 } {
+                    plans.insert(target, plan);
+                }
             }
             // A bound playlist never falls through to whole-library rotation, even while empty or disabled.
         } else if target == Target::Default
@@ -219,7 +402,9 @@ fn repair_assignments(library: &mut Library, unlocked: bool) -> bool {
         let current = assignment.item.filter(|item| list.items.contains(item) && playable.contains(item));
         let next = current.or_else(|| {
             *first.entry(id).or_insert_with(|| {
-                if !unlocked && library.playlist_private(id) {
+                if (!unlocked && library.playlist_private(id))
+                    || matches!(list.schedule, PlaylistSchedule::Daily { .. } | PlaylistSchedule::Weekly { .. })
+                {
                     None
                 } else {
                     library.playlist_eligible(id, unlocked).first().copied()
@@ -244,6 +429,29 @@ fn sealed_playlist(library: &Library, unlocked: bool, target: &Target) -> bool {
             .assignment(library)
             .and_then(|assignment| assignment.playlist)
             .is_some_and(|id| library.playlist_private(id))
+}
+
+fn merge_transition(list: Option<&Transition>, explicit: Option<&Transition>) -> Transition {
+    let pick = |f: fn(&Transition) -> Option<proto::TransitionKind>| explicit.and_then(f).or_else(|| list.and_then(f));
+    let mut merged = Transition {
+        kind: pick(|value| value.kind),
+        duration: explicit.and_then(|value| value.duration).or_else(|| list.and_then(|value| value.duration)),
+        bezier: explicit.and_then(|value| value.bezier).or_else(|| list.and_then(|value| value.bezier)),
+        angle: explicit.and_then(|value| value.angle).or_else(|| list.and_then(|value| value.angle)),
+        pos: explicit.and_then(|value| value.pos).or_else(|| list.and_then(|value| value.pos)),
+        invert_y: explicit.and_then(|value| value.invert_y).or_else(|| list.and_then(|value| value.invert_y)),
+        wave: explicit.and_then(|value| value.wave).or_else(|| list.and_then(|value| value.wave)),
+    };
+    merged.normalize();
+    merged
+}
+
+fn can_advance(plan: Plan, paused: bool, verdict: &rules::Verdict) -> bool {
+    verdict.action.keeps_running() && (!paused || plan.change_while_paused)
+}
+
+fn calendar_choice(current: Option<ItemId>, eligible: &[ItemId], scheduled: Option<ItemId>) -> Option<ItemId> {
+    scheduled.filter(|id| eligible.contains(id)).or_else(|| current.filter(|id| eligible.contains(id)))
 }
 
 fn parse_playlist(id: &str) -> Result<PlaylistId, Response> {
@@ -310,14 +518,18 @@ impl App {
         rotation_plans(&self.library, self.unlocked, &self.settings, &self.desktops().0)
     }
 
-    fn sync_rotations(&mut self, reset: &[Target]) {
+    fn sync_rotations(&mut self, reset: &[Target]) -> bool {
         if self.stopped {
-            return;
+            return false;
         }
         let plans = self.rotation_plans();
         let now = Instant::now();
         self.rotation.reconcile(plans, reset, now);
-        self.rotation.arm(now);
+        self.sync_wait_policy(now);
+        let changed = self.refresh_calendars(now);
+        self.publish_rotation_changes(&changed);
+        self.rotation.arm(Instant::now());
+        !changed.is_empty()
     }
 
     pub(super) fn restart_rotation(&mut self) {
@@ -328,16 +540,139 @@ impl App {
         self.sync_rotations(&[Target::from_apply(target)]);
     }
 
-    pub fn next_change(&self) -> Option<f64> {
-        if self.paused || !self.verdict.action.keeps_running() {
-            return None;
+    pub(super) fn calendar_clock_changed(&mut self) {
+        // Force recomputation and replace the old wall-minute arm, but leave
+        // independent monotonic intervals and their shuffle bags untouched.
+        self.restart_rotation();
+    }
+
+    fn sync_wait_policy(&mut self, now: Instant) {
+        let visible = Target::from_apply(&self.current_target());
+        for (target, slot) in &mut self.rotation.slots {
+            if slot.wait.is_some()
+                && (*target != visible || self.paused || !can_advance(slot.plan, self.paused, &self.verdict))
+            {
+                slot.wait.take();
+                slot.deadline =
+                    if can_advance(slot.plan, self.paused, &self.verdict) { now } else { now + slot.plan.interval };
+            }
         }
+    }
+
+    fn refresh_calendars(&mut self, now: Instant) -> Vec<Target> {
+        if !self.rotation.slots.values().any(|slot| slot.plan.calendar) {
+            return Vec::new();
+        }
+        let civil = CivilNow::current();
+        let keys: Vec<_> = self
+            .rotation
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.plan.calendar)
+            .map(|(target, _)| target.clone())
+            .collect();
+        let mut changed = Vec::new();
+        for target in keys {
+            let Some(slot) = self.rotation.slots.get_mut(&target) else { continue };
+            let Source::Playlist(id) = slot.plan.source else { continue };
+            slot.suspended = !can_advance(slot.plan, self.paused, &self.verdict);
+            if slot.suspended {
+                continue;
+            }
+            slot.deadline = now + civil.next_minute();
+            let Some(list) = self.library.playlist(id) else { continue };
+            let occurrence = civil.occurrence(&list.schedule);
+            if slot.manual_override.is_some() && occurrence.is_some_and(|(key, _)| slot.manual_override == Some(key)) {
+                continue;
+            }
+            slot.manual_override = None;
+            let current = target.assignment(&self.library).and_then(|assignment| assignment.item);
+            let eligible = self.library.playlist_eligible(id, self.unlocked);
+            let next = calendar_choice(current, &eligible, occurrence.and_then(|(_, item)| item));
+            if current != next {
+                self.set_rotation_cursor(next, &target.apply(), false);
+                changed.push(target);
+            }
+        }
+        changed
+    }
+
+    pub fn next_change(&self) -> Option<f64> {
         let target = Target::from_apply(&self.current_target());
         if sealed_playlist(&self.library, self.unlocked, &target) {
             return None;
         }
         let slot = self.rotation.slots.get(&target)?;
+        if !can_advance(slot.plan, self.paused, &self.verdict) || slot.suspended {
+            return None;
+        }
+        if slot.plan.calendar {
+            let Source::Playlist(id) = slot.plan.source else { return None };
+            return CivilNow::current().next_boundary(&self.library.playlist(id)?.schedule);
+        }
+        if slot.wait.is_some() {
+            return None;
+        }
         Some(slot.deadline.saturating_duration_since(Instant::now()).as_secs_f64())
+    }
+
+    /// Honest preview of the next effective list member, without consuming
+    /// shuffle state or disclosing sealed private metadata.
+    pub fn playlist_next_preview(&self) -> Option<ItemId> {
+        let target = Target::from_apply(&self.current_target());
+        if sealed_playlist(&self.library, self.unlocked, &target) {
+            return None;
+        }
+        let id = target.assignment(&self.library)?.playlist?;
+        let list = self.library.playlist(id)?;
+        let eligible = self.library.playlist_eligible(id, self.unlocked);
+        let current = target.assignment(&self.library).and_then(|entry| entry.item);
+        match &list.schedule {
+            PlaylistSchedule::Daily { .. } | PlaylistSchedule::Weekly { .. } if list.auto_rotate => {
+                let civil = CivilNow::current();
+                let next = civil.next_boundary_timestamp(&list.schedule)?;
+                let after = CivilNow::at(next, civil.zoned.time_zone().clone());
+                after.occurrence(&list.schedule).and_then(|(_, item)| item).filter(|item| eligible.contains(item))
+            }
+            PlaylistSchedule::Timer if list.auto_rotate && list.shuffle => None,
+            _ => playlist::ordered(&eligible, current, Direction::Next),
+        }
+    }
+
+    pub fn playlist_waiting_video(&self) -> bool {
+        let target = Target::from_apply(&self.current_target());
+        !sealed_playlist(&self.library, self.unlocked, &target)
+            && self.rotation.slots.get(&target).is_some_and(|slot| slot.wait.is_some())
+    }
+
+    fn playlist_transition(&self, target: &Target, request: Option<&Transition>) -> Transition {
+        let list = target
+            .assignment(&self.library)
+            .and_then(|assignment| assignment.playlist)
+            .and_then(|id| self.library.playlist(id));
+        merge_transition(list.and_then(|list| list.transition.as_ref()), request)
+    }
+
+    fn publish_rotation_changes(&mut self, changed: &[Target]) {
+        if changed.is_empty() {
+            return;
+        }
+        // Only a changed, visible target gets its own transition. Offscreen
+        // Spaces update their stills/assignment in the same batched refresh.
+        let target = Target::from_apply(&self.current_target());
+        let mut scoped = std::collections::HashMap::new();
+        if changed.contains(&target)
+            && let Some(space) = self.current_space()
+        {
+            let preferred = self.playlist_transition(&target, None);
+            scoped.insert(space, crate::engine::transition::resolve(&self.settings.transition, Some(&preferred)));
+        }
+        self.persist_library();
+        let playback = self.playback();
+        self.engine.reapply_scoped(&self.library, &playback, None, &scoped);
+        self.engine.refresh_desktop(&self.library, false);
+        self.refresh_power();
+        self.publish_status();
     }
 
     fn rotation_ids(&self, target: &Target) -> Vec<ItemId> {
@@ -362,20 +697,105 @@ impl App {
         if self.stopped {
             return;
         }
+        self.advance_rotations(due, now, None);
+    }
+
+    pub(super) fn playlist_video_ended(&mut self, token: ItemId) {
+        let target = self
+            .rotation
+            .slots
+            .iter()
+            .find(|(_, slot)| slot.wait.as_ref().is_some_and(|wait| wait.watch.token == token))
+            .map(|(target, _)| target.clone());
+        let Some(target) = target else { return };
+        let valid = target == Target::from_apply(&self.current_target())
+            && self
+                .rotation
+                .slots
+                .get(&target)
+                .and_then(|slot| slot.wait.as_ref())
+                .is_some_and(|wait| self.engine.video_end_state(&wait.watch) != VideoEndState::Invalid);
+        if !valid || self.stopped {
+            return;
+        }
+        self.advance_rotations(vec![target], Instant::now(), Some(token));
+    }
+
+    fn advance_rotations(&mut self, due: Vec<Target>, now: Instant, completed: Option<ItemId>) {
         let plans = self.rotation_plans();
-        let mut changed = false;
+        let mut changed = Vec::new();
+        // Reconcile current privacy, membership, policy, and target before any
+        // late callback can consume the pending wait or advance a new list.
+        let waiting_before = self.rotation.slots.values().filter(|slot| slot.wait.is_some()).count();
         for target in due {
             let Some(plan) = plans.get(&target).copied() else { continue };
-            if self.rotation.slots.get(&target).is_none_or(|slot| slot.plan != plan)
+            if self.rotation.slots.get(&target).is_none_or(|slot| {
+                slot.plan != plan
+                    || completed.is_some_and(|token| slot.wait.as_ref().is_none_or(|wait| wait.watch.token != token))
+            }) || plan.calendar
                 || self.holds_private_target(&target)
             {
                 continue;
             }
             let ids = self.rotation_ids(&target);
-            if !rules::should_rotate(true, self.paused, &self.verdict, ids.len()) {
+            if ids.len() < 2 || !can_advance(plan, self.paused, &self.verdict) {
+                if let Some(slot) = self.rotation.slots.get_mut(&target) {
+                    slot.wait.take();
+                    slot.deadline = now + plan.interval;
+                }
                 continue;
             }
             let current = self.library.resolve(target.space(), self.unlocked);
+            let visible = target == Target::from_apply(&self.current_target());
+            let waiting = self.rotation.slots.get_mut(&target).and_then(|slot| slot.wait.take());
+            if let Some(mut wait) = waiting {
+                let signaled = completed == Some(wait.watch.token);
+                let state = self.engine.video_end_state(&wait.watch);
+                if !signaled
+                    && visible
+                    && current == Some(wait.watch.item)
+                    && let VideoEndState::Pending(remaining) = state
+                {
+                    wait.expires =
+                        refreshed_wait_expiry(now, wait.expires, wait.hard_deadline, wait.last_remaining, remaining);
+                    wait.last_remaining = remaining;
+                }
+                // Only an exact matching callback or actual clone advance
+                // completes the wait. Watchdog checks no more than once/minute.
+                if let Some(deadline) =
+                    continuation(state, signaled, visible && current == Some(wait.watch.item), now, wait.expires)
+                {
+                    if let Some(slot) = self.rotation.slots.get_mut(&target) {
+                        slot.deadline = deadline;
+                        slot.wait = Some(wait);
+                    }
+                    continue;
+                }
+                // Changed node/Space, stopped renderer or hard watchdog: the
+                // elapsed interval may advance without holding a dead decoder.
+            } else if plan.wait_video_end
+                && visible
+                && !self.paused
+                && let Some(item) = current
+            {
+                let token = ItemId::new_v4();
+                if let Some(watch) = self.engine.watch_video_end(item, token) {
+                    if let Some(slot) = self.rotation.slots.get_mut(&target) {
+                        let remaining = watch.initial_remaining;
+                        slot.deadline = now + watchdog_delay(remaining);
+                        slot.wait = Some(Wait {
+                            watch,
+                            expires: now + wait_expiry(remaining),
+                            hard_deadline: now + Duration::from_hours(24),
+                            last_remaining: remaining,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if let Some(slot) = self.rotation.slots.get_mut(&target) {
+                slot.deadline = now + plan.interval;
+            }
             let next = if plan.shuffle {
                 match plan.source {
                     Source::Legacy => {
@@ -393,16 +813,20 @@ impl App {
             };
             if let Some(item) = next.filter(|item| Some(*item) != current) {
                 self.set_rotation_cursor(Some(item), &target.apply(), false);
-                changed = true;
+                changed.push(target);
             }
         }
-        // Multiple due targets publish one consistent state and share one render refresh.
-        if changed {
-            self.persist_library();
-            self.reapply();
-        }
         self.rotation.reconcile(plans, &[], now);
+        changed.extend(self.refresh_calendars(now));
+        self.publish_rotation_changes(&changed);
         self.rotation.arm(Instant::now());
+        // Updating the header after beginning or ending a video wait doesn't
+        // need an extra render, but must be visible to the library UI.
+        if changed.is_empty()
+            && waiting_before != self.rotation.slots.values().filter(|slot| slot.wait.is_some()).count()
+        {
+            crate::ui::changed();
+        }
     }
 
     pub(super) fn set_rotation_cursor(&mut self, item: Option<ItemId>, target: &ApplyTarget, clear_playlist: bool) {
@@ -442,9 +866,19 @@ impl App {
             return Response::err(ErrorCode::NotFound, reason);
         };
         self.set_rotation_cursor(Some(item), target, false);
+        let preferred = self.playlist_transition(&key, transition);
         self.persist_library();
-        self.reapply_with(transition);
-        self.restart_rotation_for(target);
+        self.reapply_with(Some(&preferred));
+        if let Some(slot) = self.rotation.slots.get_mut(&key).filter(|slot| slot.plan.calendar) {
+            if let Source::Playlist(id) = slot.plan.source
+                && let Some(list) = self.library.playlist(id)
+            {
+                slot.manual_override = CivilNow::current().occurrence(&list.schedule).map(|(key, _)| key);
+            }
+            self.rotation.arm(Instant::now());
+        } else {
+            self.restart_rotation_for(target);
+        }
         ok(&serde_json::json!({"item":item.to_string()}))
     }
 
@@ -452,22 +886,12 @@ impl App {
         ok(&report(&self.library, self.unlocked))
     }
 
-    pub(super) fn playlist_create(
-        &mut self,
-        name: String,
-        items: &[String],
-        interval_minutes: u32,
-        shuffle: bool,
-        auto_rotate: bool,
-    ) -> Result<Response, Response> {
-        let edit = PlaylistEdit {
-            name: Some(name),
-            items: Some(parse_members(items)?),
-            interval_minutes: Some(interval_minutes),
-            shuffle: Some(shuffle),
-            auto_rotate: Some(auto_rotate),
-        };
+    pub(super) fn playlist_create(&mut self, edit: PlaylistEdit) -> Result<Response, Response> {
         let id = self.library.create_playlist(edit).map_err(model_error)?;
+        if let Err(response) = self.register_playlist_binding(id) {
+            self.library.playlists.retain(|list| list.id != id);
+            return Err(response);
+        }
         self.persist_library();
         Ok(ok(&self.library.playlist(id)))
     }
@@ -479,34 +903,148 @@ impl App {
         edit: PlaylistEdit,
     ) -> Result<Response, Response> {
         let id = parse_playlist(id)?;
-        let revision = self.library.playlist(id).map(|list| list.revision);
+        let previous =
+            self.library.playlist(id).cloned().ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
+        let placement = self.library.placement.clone();
         let reset: Vec<_> = assigned_targets(&self.library)
             .filter(|(_, assignment)| assignment.playlist == Some(id))
             .map(|(target, _)| target)
             .collect();
         self.library.edit_playlist(id, expected_revision, edit).map_err(model_error)?;
-        if self.library.playlist(id).map(|list| list.revision) == revision {
-            return Ok(ok(&self.library.playlist(id)));
+        let updated = self.library.playlist(id).expect("edited playlist still exists");
+        if updated.revision == previous.revision {
+            return Ok(ok(updated));
+        }
+        if updated.hotkey != previous.hotkey
+            && let Err(response) = self.register_playlist_binding(id)
+        {
+            // Failed OS registration must not publish the other simultaneous
+            // changes, invalidate the old shortcut or move a current cursor.
+            if let Some(list) = self.library.playlist_mut(id) {
+                *list = previous;
+            }
+            self.library.placement = placement;
+            return Err(response);
         }
         self.repair_playlist_assignments();
         self.persist_library();
-        if !reset.is_empty() {
+        if !self.sync_rotations(&reset) && !reset.is_empty() {
             self.reapply();
         }
-        self.sync_rotations(&reset);
         Ok(ok(&self.library.playlist(id)))
+    }
+
+    fn validate_playlist_binding(&self, id: PlaylistId, combo: &KeyCombo) -> Result<(), Response> {
+        if let Err(err) = hotkey::validate_item(combo, &self.settings.hotkeys) {
+            return Err(Response::err(ErrorCode::Invalid, super::validation_message(&self.strings, &err, combo)));
+        }
+        // Never name a private playlist/item in a collision response. A hidden
+        // assignment still reserves its configured shortcut against duplicates.
+        if self
+            .library
+            .items
+            .iter()
+            .any(|entry| entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, combo)))
+            || self
+                .library
+                .playlists
+                .iter()
+                .any(|list| list.id != id && list.hotkey.as_ref().is_some_and(|bound| hotkey::same(bound, combo)))
+        {
+            return Err(Response::err(ErrorCode::Invalid, "This shortcut is already assigned. Choose another."));
+        }
+        Ok(())
+    }
+
+    fn register_playlist_binding(&mut self, id: PlaylistId) -> Result<(), Response> {
+        let combo = self.library.playlist(id).and_then(|list| list.hotkey.clone());
+        if let Some(combo) = combo {
+            self.validate_playlist_binding(id, &combo)?;
+            if self.shortcut_recording {
+                return Err(Response::err(ErrorCode::Busy, "Finish recording the shortcut before saving."));
+            }
+            if self.unlocked || !self.library.playlist_private(id) {
+                self.hotkeys
+                    .register_playlist(id, &combo)
+                    .map_err(|error| Response::err(ErrorCode::Invalid, super::register_message(error)))?;
+            } else {
+                self.hotkeys.unregister_playlist(id);
+            }
+        } else {
+            self.hotkeys.unregister_playlist(id);
+        }
+        self.playlist_hotkey_failures.remove(&id);
+        Ok(())
+    }
+
+    pub(super) fn sync_playlist_hotkeys(&mut self) {
+        let visible: HashSet<_> = visible_playlists(&self.library, self.unlocked)
+            .into_iter()
+            .filter(|list| list.hotkey.is_some())
+            .map(|list| list.id)
+            .collect();
+        for id in self.hotkeys.registered_playlists() {
+            if self.shortcut_recording || !visible.contains(&id) {
+                self.hotkeys.unregister_playlist(id);
+            }
+        }
+        self.playlist_hotkey_failures.retain(|id, _| visible.contains(id));
+        if self.shortcut_recording {
+            return;
+        }
+        for id in visible {
+            if let Err(response) = self.register_playlist_binding(id)
+                && let proto::ResponseBody::Err(error) = response.body
+            {
+                self.playlist_hotkey_failures.insert(id, error.message);
+            }
+        }
+    }
+
+    pub fn playlist_hotkey_failure(&self, id: PlaylistId) -> Option<&str> {
+        self.playlist_hotkey_failures.get(&id).map(String::as_str)
+    }
+
+    pub(super) fn run_playlist_hotkey(&mut self, id: PlaylistId) {
+        if self.shortcut_recording || (!self.unlocked && self.library.playlist_private(id)) {
+            return;
+        }
+        let target = self.current_target();
+        if Target::from_apply(&target).assignment(&self.library).is_some_and(|entry| entry.playlist == Some(id)) {
+            return;
+        }
+        let _ = self.playlist_assign(Some(&id.to_string()), &target, false);
     }
 
     pub(super) fn playlist_delete(&mut self, id: &str, expected_revision: Option<u64>) -> Result<Response, Response> {
         let id = parse_playlist(id)?;
         let bound = assigned_targets(&self.library).any(|(_, assignment)| assignment.playlist == Some(id));
         self.library.delete_playlist(id, expected_revision).map_err(model_error)?;
+        self.hotkeys.unregister_playlist(id);
+        self.playlist_hotkey_failures.remove(&id);
         self.persist_library();
         if bound {
             self.reapply();
             self.restart_rotation();
         }
         Ok(ok(&serde_json::json!({"deleted":true})))
+    }
+
+    /// Stop exactly this playlist at every bound target; unrelated list/legacy
+    /// placements are untouched, and each target retains its current wallpaper.
+    pub fn stop_playlist(&mut self, id: PlaylistId) -> Response {
+        if self.library.playlist(id).is_none() {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST);
+        }
+        if !self.unlocked && self.library.playlist_private(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        if self.library.clear_playlist_assignments(id) {
+            self.persist_library();
+            self.restart_rotation();
+            self.reapply();
+        }
+        ok(&serde_json::json!({"stopped":true}))
     }
 
     pub(super) fn playlist_assign(
@@ -526,15 +1064,28 @@ impl App {
         }
         let id = playlist.map(parse_playlist).transpose()?;
         if let Some(id) = id {
-            self.library.playlist(id).ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
+            let list = self.library.playlist(id).ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
+            if !self.unlocked && self.library.playlist_private(id) {
+                return Err(Response::err(ErrorCode::Locked, LOCKED));
+            }
             let eligible = self.library.playlist_eligible(id, self.unlocked);
+            if eligible.is_empty() {
+                return Err(Response::err(ErrorCode::NotFound, NO_PLAYABLE));
+            }
             let current = self.library.resolve(key.space(), self.unlocked);
-            let item = current
-                .filter(|item| eligible.contains(item))
-                .or_else(|| eligible.first().copied())
-                .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_PLAYABLE))?;
+            let item = if matches!(list.schedule, PlaylistSchedule::Daily { .. } | PlaylistSchedule::Weekly { .. }) {
+                calendar_choice(
+                    current,
+                    &eligible,
+                    CivilNow::current().occurrence(&list.schedule).and_then(|(_, item)| item),
+                )
+            } else if list.start_first {
+                eligible.first().copied()
+            } else {
+                current.filter(|item| eligible.contains(item)).or_else(|| eligible.first().copied())
+            };
             key.assignment_mut(&mut self.library).playlist = Some(id);
-            self.set_rotation_cursor(Some(item), target, false);
+            self.set_rotation_cursor(item, target, false);
             if everywhere {
                 for assignment in self.library.placement.spaces.values_mut() {
                     assignment.playlist = None;
@@ -550,21 +1101,51 @@ impl App {
                 }
             }
         }
+        let preferred = self.playlist_transition(&key, None);
         self.persist_library();
-        self.reapply();
+        self.reapply_with(Some(&preferred));
         self.restart_rotation_for(target);
         Ok(ok(&serde_json::json!({"playlist":id,"target":target,"everywhere":everywhere})))
     }
 }
 
 pub(super) fn playlist_edit_fields(
-    name: Option<String>,
+    mut edit: PlaylistEdit,
     items: Option<&[String]>,
-    interval_minutes: Option<u32>,
-    shuffle: Option<bool>,
-    auto_rotate: Option<bool>,
+    schedule: Option<&proto::PlaylistSchedule>,
 ) -> Result<PlaylistEdit, Response> {
-    Ok(PlaylistEdit { name, items: items.map(parse_members).transpose()?, interval_minutes, shuffle, auto_rotate })
+    edit.items = items.map(parse_members).transpose()?;
+    edit.schedule = schedule.map(schedule_from_wire).transpose()?;
+    Ok(edit)
+}
+
+fn schedule_from_wire(schedule: &proto::PlaylistSchedule) -> Result<PlaylistSchedule, Response> {
+    Ok(match schedule {
+        proto::PlaylistSchedule::Timer => PlaylistSchedule::Timer,
+        proto::PlaylistSchedule::Manual => PlaylistSchedule::Manual,
+        proto::PlaylistSchedule::Daily { slots } => PlaylistSchedule::Daily {
+            slots: slots
+                .iter()
+                .map(|slot| {
+                    Ok(DailySlot {
+                        id: slot
+                            .id
+                            .parse()
+                            .map_err(|_| Response::err(ErrorCode::Invalid, "Invalid schedule slot ID."))?,
+                        start_minute: slot.start_minute,
+                        item: parse_item(&slot.item)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Response>>()?,
+        },
+        proto::PlaylistSchedule::Weekly { days } => {
+            let mut parsed = [None; 7];
+            for (slot, item) in parsed.iter_mut().zip(days) {
+                *slot = item.as_deref().map(parse_item).transpose()?;
+            }
+            PlaylistSchedule::Weekly { days: parsed }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -727,5 +1308,141 @@ mod tests {
         assert!(!repair_assignments(&mut library, false));
         assert_eq!(library.placement.default.item, Some(Uuid::from_u128(1)));
         assert_eq!(library.resolve(None, false), Some(Uuid::from_u128(2)));
+    }
+
+    #[test]
+    fn empty_or_unplayable_calendar_does_not_arm_minute_wake() {
+        let mut library = Library { items: vec![item(1), item(2)], ..Library::default() };
+        let ids = vec![Uuid::from_u128(1), Uuid::from_u128(2)];
+        let id = library
+            .create_playlist(PlaylistEdit {
+                name: Some("calendar".into()),
+                items: Some(ids.clone()),
+                schedule: Some(PlaylistSchedule::Weekly { days: [None; 7] }),
+                ..PlaylistEdit::default()
+            })
+            .unwrap();
+        library.placement.default.playlist = Some(id);
+        let settings = crate::model::Settings { auto_rotate: true, ..Default::default() };
+        assert!(rotation_plans(&library, true, &settings, &[]).is_empty());
+        library.playlist_mut(id).unwrap().schedule = PlaylistSchedule::Weekly { days: [Some(ids[0]); 7] };
+        assert!(rotation_plans(&library, true, &settings, &[])[&Target::Default].calendar);
+        library.items[0].playable = false;
+        assert!(rotation_plans(&library, true, &settings, &[]).is_empty());
+    }
+
+    #[test]
+    fn calendar_local_time_handles_spring_gap_fall_fold_and_zone_jump() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let daily = PlaylistSchedule::Daily {
+            slots: vec![
+                DailySlot { id: Uuid::from_u128(101), start_minute: 0, item: a },
+                DailySlot { id: Uuid::from_u128(102), start_minute: 120, item: b },
+                DailySlot { id: Uuid::from_u128(103), start_minute: 180, item: c },
+            ],
+        };
+        let zone = jiff::tz::db().get("America/New_York").unwrap();
+        let get = |text: &str| CivilNow::at(text.parse().unwrap(), zone.clone());
+        assert_eq!(get("2026-03-08T06:59:59Z").occurrence(&daily).unwrap().1, Some(a));
+        assert_eq!(get("2026-03-08T07:00:00Z").occurrence(&daily).unwrap().1, Some(c));
+        // If a segment spans the gap, the current civil minute still belongs to it.
+        let mut spans = daily.clone();
+        if let PlaylistSchedule::Daily { slots } = &mut spans {
+            slots[2].start_minute = 210;
+        }
+        assert_eq!(get("2026-03-08T07:15:00Z").occurrence(&spans).unwrap().1, Some(b));
+        assert_eq!(get("2026-11-01T05:30:00Z").occurrence(&daily), get("2026-11-01T06:30:00Z").occurrence(&daily));
+        let pacific = jiff::tz::db().get("America/Los_Angeles").unwrap();
+        // At 07:00 UTC, Pacific is still PST on the previous civil date.
+        let previous_day = CivilNow::at("2026-03-08T07:00:00Z".parse().unwrap(), pacific.clone());
+        assert_eq!(previous_day.zoned.date().to_string(), "2026-03-07");
+        assert_eq!(previous_day.minute, 23 * 60);
+        assert_eq!(previous_day.occurrence(&daily).unwrap().1, Some(c));
+        // At 08:30 UTC, Pacific is 00:30, so the same absolute instant
+        // genuinely selects different daily segments in the two zones.
+        let same: jiff::Timestamp = "2026-03-08T08:30:00Z".parse().unwrap();
+        let utc = CivilNow::at(same, jiff::tz::TimeZone::UTC);
+        let la = CivilNow::at(same, pacific);
+        assert_eq!(utc.occurrence(&daily).unwrap().1, Some(c));
+        assert_eq!(la.occurrence(&daily).unwrap().1, Some(a));
+        assert_eq!(get("2026-03-08T06:59:59Z").next_boundary(&daily), Some(1.0));
+        // 02:30 is nonexistent; do not predict Jiff's shifted 01:30/03:30
+        // as if it were the user's chosen actual boundary.
+        if let PlaylistSchedule::Daily { slots } = &mut spans {
+            slots[1].start_minute = 150;
+        }
+        let before_gap = get("2026-03-08T06:00:00Z");
+        assert_eq!(before_gap.next_boundary(&spans), Some(3600.0));
+        let actual = CivilNow::at(before_gap.next_boundary_timestamp(&spans).unwrap(), zone);
+        assert_eq!(actual.occurrence(&spans).unwrap().1, Some(b));
+    }
+
+    #[test]
+    fn weekly_occurrence_expires_at_midnight_even_when_item_repeats() {
+        let item = Uuid::from_u128(1);
+        let week = PlaylistSchedule::Weekly { days: [Some(item), Some(item), None, None, None, None, None] };
+        let get = |text: &str| CivilNow::at(text.parse().unwrap(), jiff::tz::TimeZone::UTC);
+        let monday = get("2026-03-02T23:59:00Z");
+        let tuesday = get("2026-03-03T00:00:00Z");
+        let wed = get("2026-03-04T00:00:00Z");
+        assert_ne!(monday.occurrence(&week).unwrap().0, tuesday.occurrence(&week).unwrap().0);
+        assert_eq!(monday.occurrence(&week).unwrap().1, tuesday.occurrence(&week).unwrap().1);
+        assert_eq!(monday.next_boundary(&week), Some(60.0));
+        assert_eq!(wed.occurrence(&week).unwrap().1, None);
+        assert_eq!(calendar_choice(Some(item), &[item], None), Some(item));
+        assert_eq!(calendar_choice(Some(item), &[], None), None);
+    }
+
+    #[test]
+    fn playlist_pause_override_never_bypasses_a_safety_verdict() {
+        let mut plan = Plan::new(Source::Playlist(Uuid::new_v4()), 1, false);
+        let running = rules::Verdict::default();
+        let paused = rules::Verdict { action: rules::Action::Pause, cause: None };
+        let stopped = rules::Verdict { action: rules::Action::Stop, cause: None };
+        assert!(can_advance(plan, false, &running));
+        assert!(!can_advance(plan, true, &running));
+        plan.change_while_paused = true;
+        assert!(can_advance(plan, true, &running));
+        assert!(!can_advance(plan, true, &paused));
+        assert!(!can_advance(plan, false, &stopped));
+    }
+
+    #[test]
+    fn video_wait_watchdog_rate_change_extends_only_with_progress_and_hard_cap() {
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(30);
+        let hard = now + Duration::from_mins(2);
+        let later = now + Duration::from_secs(10);
+        assert_eq!(refreshed_wait_expiry(later, expiry, hard, 40.0, 40.0), expiry);
+        assert_eq!(refreshed_wait_expiry(later, expiry, hard, 40.0, 1000.0), hard);
+        assert_eq!(refreshed_wait_expiry(hard, expiry, hard, 1000.0, 500.0), expiry);
+    }
+
+    #[test]
+    fn video_wait_watchdog_does_not_skip_matching_live_loop_or_stall_forever() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        assert_eq!(
+            continuation(VideoEndState::Pending(10.0), false, true, now, expires),
+            Some(now + Duration::from_secs(11))
+        );
+        assert_eq!(continuation(VideoEndState::Pending(1000.0), false, true, now, expires), Some(expires));
+        assert_eq!(continuation(VideoEndState::Pending(10.0), true, true, now, expires), None);
+        assert_eq!(continuation(VideoEndState::Ended, false, true, now, expires), None);
+        assert_eq!(continuation(VideoEndState::Pending(10.0), false, false, now, expires), None);
+        assert_eq!(continuation(VideoEndState::Pending(10.0), false, true, expires, expires), None);
+        assert_eq!(wait_expiry(1e8), Duration::from_hours(24));
+    }
+
+    #[test]
+    fn playlist_transition_is_fieldwise_with_explicit_command_precedence() {
+        let list = Transition { kind: Some(proto::TransitionKind::Fade), duration: Some(3.0), ..Transition::default() };
+        let command = Transition { kind: Some(proto::TransitionKind::None), ..Transition::default() };
+        let merged = merge_transition(Some(&list), Some(&command));
+        assert_eq!(merged.kind, Some(proto::TransitionKind::None));
+        assert_eq!(merged.duration, Some(3.0));
+        assert!(merged.angle.is_none());
     }
 }

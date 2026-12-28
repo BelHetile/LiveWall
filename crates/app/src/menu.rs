@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::app::{Event, post};
 use crate::i18n::Strings;
+use crate::ui::status_popover::{Popover, State as PopoverState};
 
 const STATUS_ICON: &[u8] = include_bytes!("../../../resources/status-icon@2x.png");
 const STATUS_ICON_POINTS: f64 = 18.0;
@@ -26,11 +27,13 @@ pub enum MenuAction {
     ToggleLaunchAtLogin = 6,
     Quit = 7,
     OpenLibrary = 8,
+    OpenSettings = 10,
 }
 
 impl MenuAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OpenLibrary,
+        Self::OpenSettings,
         Self::TogglePause,
         Self::Next,
         Self::Previous,
@@ -44,7 +47,7 @@ impl MenuAction {
         return self as isize;
     }
 
-    fn from_tag(tag: isize) -> Option<Self> {
+    pub(crate) fn from_tag(tag: isize) -> Option<Self> {
         return Self::ALL.into_iter().find(|action| action.tag() == tag);
     }
 }
@@ -99,9 +102,11 @@ pub struct MenuState {
 pub struct Menu {
     status_item: Retained<NSStatusItem>,
     root: Retained<NSMenu>,
+    popover: Option<Popover>,
     _target: Retained<MenuTarget>,
     title: Retained<NSMenuItem>,
     library: Retained<NSMenuItem>,
+    settings: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
     next: Retained<NSMenuItem>,
     previous: Retained<NSMenuItem>,
@@ -127,6 +132,8 @@ impl Menu {
         root.addItem(&title);
         let library = make_item(mtm, "", Some(MenuAction::OpenLibrary), &target);
         root.addItem(&library);
+        let settings = make_item(mtm, "", Some(MenuAction::OpenSettings), &target);
+        root.addItem(&settings);
         root.addItem(&NSMenuItem::separatorItem(mtm));
         let pause = make_item(mtm, "", Some(MenuAction::TogglePause), &target);
         let next = make_item(mtm, "", Some(MenuAction::Next), &target);
@@ -153,14 +160,19 @@ impl Menu {
         let quit = make_quit_item(mtm, &target);
         root.addItem(&quit);
 
-        status_item.setMenu(Some(&root));
+        let popover = status_item.button(mtm).map(|button| Popover::attach(mtm, button, &root));
+        if popover.is_none() {
+            status_item.setMenu(Some(&root));
+        }
 
         let menu = Self {
             status_item,
             root,
+            popover,
             _target: target,
             title,
             library,
+            settings,
             pause,
             next,
             previous,
@@ -179,6 +191,7 @@ impl Menu {
         self.title.setTitle(&NSString::from_str(&title));
         self.title.setSubtitle(state.status.as_deref().map(NSString::from_str).as_deref());
         self.library.setTitle(&NSString::from_str(&strings.get("Open library")));
+        self.settings.setTitle(&NSString::from_str(&strings.get("Settings…")));
         self.pause.setTitle(&NSString::from_str(&if state.paused {
             strings.get("Resume")
         } else {
@@ -192,6 +205,16 @@ impl Menu {
         self.login.setState(if state.launch_at_login { NSControlStateValueOn } else { NSControlStateValueOff });
         self.updates.setTitle(&NSString::from_str(&strings.get("Check for Updates…")));
         self.quit.setTitle(&NSString::from_str(&strings.get("Quit LiveWall")));
+    }
+
+    pub(crate) fn popover_visible(&self) -> bool {
+        self.popover.as_ref().is_some_and(Popover::is_visible)
+    }
+
+    pub(crate) fn update_popover(&self, state: &PopoverState) {
+        if let Some(popover) = &self.popover {
+            popover.update(state);
+        }
     }
 
     pub fn report(&self) -> MenuReport {
@@ -213,6 +236,9 @@ impl Menu {
 
 impl Drop for Menu {
     fn drop(&mut self) {
+        if let Some(popover) = &self.popover {
+            popover.close();
+        }
         NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
     }
 }

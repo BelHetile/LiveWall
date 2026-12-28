@@ -38,9 +38,14 @@ impl Engine {
         return true;
     }
 
-    pub(super) fn begin_transitions(&mut self, spec: Option<&ResolvedTransition>) {
+    pub(super) fn begin_transitions(
+        &mut self,
+        fallback: Option<&ResolvedTransition>,
+        scoped: &std::collections::HashMap<String, ResolvedTransition>,
+    ) {
         for (key, old) in std::mem::take(&mut self.pending_starts) {
             let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
+            let spec = scoped.get(&key.space).or(fallback);
             match spec {
                 Some(spec) if node.is_some_and(|node| !node.ready(&key)) => {
                     if let Some(video) = node.and_then(Node::video) {

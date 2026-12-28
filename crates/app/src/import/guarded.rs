@@ -1,0 +1,434 @@
+//! Ordinary user-selected imports are staged away from the library until their
+//! source identity and immutable destination have both been revalidated.
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use proto::{ErrorCode, Response};
+
+use super::{Report, Transfer, probe, thumb};
+use crate::model::ItemKind;
+use crate::paths::{DirKind, Paths, Visibility};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportError {
+    Protected,
+    Changed,
+    Staging,
+}
+
+impl ImportError {
+    pub fn response(self) -> Response {
+        return match self {
+            Self::Protected => Response::err(
+                ErrorCode::Locked,
+                "LiveWall storage cannot be imported again. Use the existing wallpaper instead.",
+            ),
+            Self::Changed => Response::err(ErrorCode::Invalid, "Import source changed; try again."),
+            Self::Staging => Response::err(ErrorCode::Internal, "Cannot save imported wallpaper files."),
+        };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    mode: u32,
+}
+
+impl Identity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        return Self { device: metadata.dev(), inode: metadata.ino(), mode: metadata.mode() };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Root {
+    original: PathBuf,
+    canonical: PathBuf,
+    identity: Identity,
+}
+
+impl Root {
+    fn capture(original: PathBuf) -> Result<Self, ImportError> {
+        let original = std::path::absolute(original).map_err(|_| ImportError::Changed)?;
+        let canonical = original.canonicalize().map_err(|_| ImportError::Changed)?;
+        let metadata = fs::metadata(&canonical).map_err(|_| ImportError::Changed)?;
+        if !metadata.is_dir() {
+            return Err(ImportError::Changed);
+        }
+        return Ok(Self { original, canonical, identity: Identity::of(&metadata) });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Source {
+    original: PathBuf,
+    canonical: PathBuf,
+    fingerprint: Option<(Identity, u64, i64, i64)>,
+}
+
+// A missing file beneath a managed directory (including an alias of that
+// directory) is protected too. Resolve the longest existing ancestor without
+// requiring the requested filename itself to exist.
+fn resolved_candidate(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize()
+            && let Ok(tail) = path.strip_prefix(ancestor)
+        {
+            return if tail.as_os_str().is_empty() { canonical } else { canonical.join(tail) };
+        }
+    }
+    return path.to_path_buf();
+}
+
+fn overlaps(path: &Path, root: &Path) -> bool {
+    return path.starts_with(root) || root.starts_with(path);
+}
+
+// Only multiply-linked regular files need an inode lookup. Inspect direct
+// app-managed media/cache entries, not arbitrary external or recursive trees.
+// This also catches a Finder-created hardlink to a current private wallpaper.
+fn is_managed_hardlink(metadata: &fs::Metadata, roots: &[Root]) -> Result<bool, ImportError> {
+    if !metadata.is_file() || metadata.nlink() <= 1 {
+        return Ok(false);
+    }
+    for root in roots {
+        for entry in fs::read_dir(&root.canonical).map_err(|_| ImportError::Changed)? {
+            let entry = entry.map_err(|_| ImportError::Changed)?;
+            if entry.file_type().map_err(|_| ImportError::Changed)?.is_file() {
+                let other = entry.metadata().map_err(|_| ImportError::Changed)?;
+                if metadata.dev() == other.dev() && metadata.ino() == other.ino() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    return Ok(false);
+}
+
+impl Source {
+    fn capture(input: &Path, roots: &[Root]) -> Result<Self, ImportError> {
+        let original = std::path::absolute(input).map_err(|_| ImportError::Changed)?;
+        let canonical = resolved_candidate(&original);
+        if roots.iter().any(|root| overlaps(&original, &root.original) || overlaps(&canonical, &root.canonical)) {
+            return Err(ImportError::Protected);
+        }
+        let metadata = fs::metadata(&canonical).ok();
+        if let Some(metadata) = &metadata
+            && is_managed_hardlink(metadata, roots)?
+        {
+            return Err(ImportError::Protected);
+        }
+        let fingerprint =
+            metadata.map(|metadata| (Identity::of(&metadata), metadata.len(), metadata.mtime(), metadata.mtime_nsec()));
+        return Ok(Self { original, canonical, fingerprint });
+    }
+}
+
+struct Guard {
+    roots: Vec<Root>,
+    sources: Vec<Source>,
+}
+
+impl Guard {
+    fn capture(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
+        // Include private previews and scratch too: a pasted Finder URL can
+        // otherwise bypass a locked folder by feeding its backing file to Add.
+        let private_media = paths.dir_for(DirKind::Wallpapers, Visibility::Private);
+        let private_root = private_media.parent().ok_or(ImportError::Changed)?.to_path_buf();
+        let roots = [
+            paths.wallpapers_dir(),
+            paths.thumbs_dir(),
+            paths.stills_dir(),
+            private_root,
+            private_media,
+            paths.dir_for(DirKind::Thumbs, Visibility::Private),
+            paths.dir_for(DirKind::Stills, Visibility::Private),
+            paths.incoming_dir(),
+            paths.private_incoming_dir(),
+        ]
+        .into_iter()
+        .map(Root::capture)
+        .collect::<Result<Vec<_>, _>>()?;
+        let sources =
+            inputs.iter().map(|path| Source::capture(Path::new(path), &roots)).collect::<Result<Vec<_>, _>>()?;
+        return Ok(Self { roots, sources });
+    }
+
+    fn validate(&self) -> Result<(), ImportError> {
+        for root in &self.roots {
+            if Root::capture(root.original.clone())? != *root {
+                return Err(ImportError::Changed);
+            }
+        }
+        for source in &self.sources {
+            if Source::capture(&source.original, &self.roots)? != *source {
+                return Err(ImportError::Changed);
+            }
+        }
+        return Ok(());
+    }
+}
+
+pub struct StagedUserImport {
+    directory: tempfile::TempDir,
+    guard: Guard,
+    report: Report,
+}
+
+impl StagedUserImport {
+    fn begin(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
+        let guard = Guard::capture(paths, inputs)?;
+        guard.validate()?;
+        let directory = tempfile::Builder::new()
+            .prefix("user-import-")
+            .tempdir_in(paths.private_incoming_dir())
+            .map_err(|_| ImportError::Staging)?;
+        fs::create_dir(directory.path().join("media")).map_err(|_| ImportError::Staging)?;
+        fs::create_dir(directory.path().join("thumbs")).map_err(|_| ImportError::Staging)?;
+        return Ok(Self { directory, guard, report: Report::default() });
+    }
+
+    pub async fn stage(paths: Paths, inputs: Vec<String>, policy: probe::Policy) -> Result<Self, ImportError> {
+        // Network volumes and directories may delay metadata reads. Capture the
+        // protected roots before any importer can open or copy the input.
+        let (mut staged, inputs) = tokio::task::spawn_blocking(move || {
+            let staged = Self::begin(&paths, &inputs)?;
+            return Ok::<_, ImportError>((staged, inputs));
+        })
+        .await
+        .map_err(|_| ImportError::Staging)??;
+        staged.report = super::run(&inputs, &staged.media(), &staged.thumbs(), policy, Transfer::Copy).await;
+        return Ok(staged);
+    }
+
+    fn media(&self) -> PathBuf {
+        return self.directory.path().join("media");
+    }
+
+    fn thumbs(&self) -> PathBuf {
+        return self.directory.path().join("thumbs");
+    }
+
+    pub fn item_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+        return self.report.imported.iter().map(|entry| entry.item.id);
+    }
+
+    /// Called only on the app's main thread, after checking the destination.
+    /// A rejected source or a stale destination drops the job's scratch tree;
+    /// neither media nor a preview becomes publicly visible in the library.
+    pub fn publish(mut self, wallpapers: &Path, thumbs: &Path) -> Result<Report, ImportError> {
+        self.guard.validate()?;
+        let media = self.media();
+        let previews = self.thumbs();
+        let mut moves = Vec::new();
+        for imported in &mut self.report.imported {
+            let item = &mut imported.item;
+            let from = PathBuf::from(&item.path);
+            let id = item.id.to_string();
+            if from.parent() != Some(media.as_path())
+                || from.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
+            {
+                return Err(ImportError::Staging);
+            }
+            let kind = fs::symlink_metadata(&from).map_err(|_| ImportError::Staging)?.file_type();
+            if !(kind.is_file() || (item.kind == ItemKind::Web && kind.is_dir())) {
+                return Err(ImportError::Staging);
+            }
+            let name = from.file_name().ok_or(ImportError::Staging)?;
+            let to = wallpapers.join(name);
+            moves.push((from, to.clone()));
+            item.path = to.to_string_lossy().into_owned();
+            let preview = thumb::file(&previews, item.id);
+            match fs::symlink_metadata(&preview) {
+                Ok(metadata) if metadata.is_file() => {
+                    let to = thumb::file(thumbs, item.id);
+                    imported.result.thumbnail = Some(to.to_string_lossy().into_owned());
+                    moves.push((preview, to));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => imported.result.thumbnail = None,
+                _ => return Err(ImportError::Staging),
+            }
+        }
+        // Preflight everything, then also use an atomic no-replace rename.
+        // An existing destination (even a broken symlink) is never overwritten.
+        for (_, to) in &moves {
+            if !matches!(fs::symlink_metadata(to), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                return Err(ImportError::Staging);
+            }
+        }
+        for (index, (from, to)) in moves.iter().enumerate() {
+            if rename_exclusive(from, to).is_err() {
+                for (source, published) in moves[..index].iter().rev() {
+                    if rename_exclusive(published, source).is_err() {
+                        // Never delete an unknown/replaced destination to
+                        // recover a failed import. Leave it unreferenced.
+                        tracing::warn!("cannot roll back staged user import file");
+                    }
+                }
+                return Err(ImportError::Staging);
+            }
+        }
+        // Update result thumbnails without changing input order/title/status.
+        let by_id: std::collections::BTreeMap<_, _> =
+            self.report.imported.iter().map(|entry| (entry.item.id.to_string(), &entry.result.thumbnail)).collect();
+        for result in &mut self.report.results {
+            if let Some(thumbnail) = result.id.as_ref().and_then(|id| by_id.get(id)) {
+                result.thumbnail = (*thumbnail).clone();
+            }
+        }
+        return Ok(std::mem::take(&mut self.report));
+    }
+}
+
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: both paths are owned, NUL-terminated C strings for this call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    return Ok(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::{ImportedItem, PathResult, PathStatus};
+
+    fn fixture() -> (tempfile::TempDir, Paths) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("data"));
+        paths.ensure().unwrap();
+        return (temp, paths);
+    }
+
+    fn input(path: &Path) -> Vec<String> {
+        return vec![path.to_string_lossy().into_owned()];
+    }
+
+    fn protected(paths: &Paths, path: &Path) {
+        assert!(matches!(StagedUserImport::begin(paths, &input(path)), Err(ImportError::Protected)));
+        assert!(fs::read_dir(paths.private_incoming_dir()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn protected_source_tree_and_aliases_never_start_staging() {
+        let (temp, paths) = fixture();
+        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private);
+        let secret = private.join("secret.png");
+        let public = paths.wallpapers_dir().join("existing.png");
+        fs::write(&secret, b"private fixture").unwrap();
+        fs::write(&public, b"public fixture").unwrap();
+        let alias = temp.path().join("alias.png");
+        std::os::unix::fs::symlink(&secret, &alias).unwrap();
+        let hard = temp.path().join("hardlink.png");
+        fs::hard_link(&secret, &hard).unwrap();
+        let directory_alias = temp.path().join("storage");
+        std::os::unix::fs::symlink(&private, &directory_alias).unwrap();
+        for path in [&secret, &public, &alias, &hard, &directory_alias, &directory_alias.join("missing.png"), &private]
+        {
+            protected(&paths, path);
+        }
+        assert_eq!(fs::read(&secret).unwrap(), b"private fixture");
+        assert_eq!(fs::read(&public).unwrap(), b"public fixture");
+    }
+
+    fn staged_item(staged: &mut StagedUserImport) -> (PathBuf, uuid::Uuid) {
+        let id = uuid::Uuid::new_v4();
+        let source = staged.media().join(format!("{id}.png"));
+        fs::write(&source, b"staged fixture").unwrap();
+        let preview = thumb::file(&staged.thumbs(), id);
+        fs::write(&preview, b"preview fixture").unwrap();
+        let item: crate::model::Item = serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "image", "path": source, "title": "fixture", "added_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let result = PathResult {
+            path: "original.png".into(),
+            status: PathStatus::Imported,
+            id: Some(id.to_string()),
+            title: Some("fixture".into()),
+            thumbnail: Some(preview.to_string_lossy().into_owned()),
+            verdict: None,
+            reason: None,
+        };
+        staged.report.results.push(result.clone());
+        staged.report.imported.push(ImportedItem { item, result });
+        return (source, id);
+    }
+
+    #[test]
+    fn staged_alias_switch_is_rejected_without_public_media_or_thumbnails() {
+        let (temp, paths) = fixture();
+        let original = temp.path().join("original.png");
+        let alias = temp.path().join("alias.png");
+        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("secret.png");
+        fs::write(&original, b"original bytes").unwrap();
+        fs::write(&private, b"private bytes").unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let mut staged = StagedUserImport::begin(&paths, &input(&alias)).unwrap();
+        let (scratch, _) = staged_item(&mut staged);
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+        assert!(matches!(staged.publish(&paths.wallpapers_dir(), &paths.thumbs_dir()), Err(ImportError::Protected)));
+        assert!(!scratch.exists());
+        assert!(fs::read_dir(paths.wallpapers_dir()).unwrap().next().is_none());
+        assert!(fs::read_dir(paths.thumbs_dir()).unwrap().next().is_none());
+        assert_eq!(fs::read(&original).unwrap(), b"original bytes");
+        assert_eq!(fs::read(&private).unwrap(), b"private bytes");
+    }
+
+    #[test]
+    fn staged_external_identity_change_and_collision_never_overwrite_existing_files() {
+        let (temp, paths) = fixture();
+        let original = temp.path().join("original.png");
+        fs::write(&original, b"first").unwrap();
+        let untouched = paths.dir_for(DirKind::Thumbs, Visibility::Private).join("unrelated.png");
+        fs::write(&untouched, b"unrelated").unwrap();
+        let mut changed = StagedUserImport::begin(&paths, &input(&original)).unwrap();
+        let (scratch, _) = staged_item(&mut changed);
+        fs::write(&original, b"changed length").unwrap();
+        assert!(matches!(changed.publish(&paths.wallpapers_dir(), &paths.thumbs_dir()), Err(ImportError::Changed)));
+        assert!(!scratch.exists());
+        let mut collision = StagedUserImport::begin(&paths, &input(&original)).unwrap();
+        let (scratch, id) = staged_item(&mut collision);
+        let target = paths.wallpapers_dir().join(format!("{id}.png"));
+        fs::write(&target, b"existing target").unwrap();
+        assert!(matches!(collision.publish(&paths.wallpapers_dir(), &paths.thumbs_dir()), Err(ImportError::Staging)));
+        assert!(!scratch.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"existing target");
+        assert_eq!(fs::read(&untouched).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&original).unwrap(), b"changed length");
+    }
+
+    #[test]
+    fn independent_external_hardlink_and_duplicate_sources_publish_only_new_copy() {
+        let (temp, paths) = fixture();
+        let original = temp.path().join("original.png");
+        let other = temp.path().join("external-hardlink.png");
+        fs::write(&original, b"external bytes").unwrap();
+        fs::hard_link(&original, &other).unwrap();
+        let mut staged =
+            StagedUserImport::begin(&paths, &[input(&original)[0].clone(), input(&other)[0].clone()]).unwrap();
+        let (scratch, id) = staged_item(&mut staged);
+        assert!(scratch.starts_with(paths.private_incoming_dir()));
+        assert!(fs::read_dir(paths.wallpapers_dir()).unwrap().next().is_none());
+        assert!(fs::read_dir(paths.thumbs_dir()).unwrap().next().is_none());
+        let media = paths.dir_for(DirKind::Wallpapers, Visibility::Private);
+        let thumbs = paths.dir_for(DirKind::Thumbs, Visibility::Private);
+        let report = staged.publish(&media, &thumbs).unwrap();
+        assert!(!scratch.exists());
+        assert_eq!(fs::read(&report.imported[0].item.path).unwrap(), b"staged fixture");
+        assert_eq!(report.results[0].thumbnail, Some(thumb::file(&thumbs, id).to_string_lossy().into_owned()));
+        assert_eq!(fs::read(&original).unwrap(), b"external bytes");
+        assert_eq!(fs::read(&other).unwrap(), b"external bytes");
+        assert!(fs::read_dir(paths.wallpapers_dir()).unwrap().next().is_none());
+        assert!(fs::read_dir(paths.thumbs_dir()).unwrap().next().is_none());
+    }
+}

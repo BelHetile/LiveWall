@@ -145,13 +145,20 @@ pub fn denies(library: &Library, request: &Request) -> bool {
     let item = |id: &String| id.parse::<ItemId>().is_ok_and(|id| library.is_private_id(id));
     let folder = |id: &String| id.parse::<FolderId>().is_ok_and(|id| library.is_locked_folder(Some(id)));
     let playlist = |id: &String| id.parse::<PlaylistId>().is_ok_and(|id| library.playlist_private(id));
+    let schedule = |schedule: &proto::PlaylistSchedule| match schedule {
+        proto::PlaylistSchedule::Daily { slots } => slots.iter().any(|slot| item(&slot.item)),
+        proto::PlaylistSchedule::Weekly { days } => days.iter().flatten().any(item),
+        _ => false,
+    };
     return match request {
         Request::LibraryRemove { ids } => ids.iter().any(item),
         Request::LibraryMove { ids, folder: target } => ids.iter().any(item) || target.as_ref().is_some_and(folder),
         Request::LibraryAdd { folder: target, .. } => target.as_ref().is_some_and(folder),
-        Request::PlaylistCreate { items, .. } => items.iter().any(item),
-        Request::PlaylistUpdate { id, items, .. } => {
-            playlist(id) || items.as_ref().is_some_and(|ids| ids.iter().any(item))
+        Request::PlaylistCreate { items, schedule: requested, .. } => items.iter().any(item) || schedule(requested),
+        Request::PlaylistUpdate { id, items, schedule: requested, .. } => {
+            playlist(id)
+                || items.as_ref().is_some_and(|ids| ids.iter().any(item))
+                || requested.as_ref().is_some_and(schedule)
         }
         Request::PlaylistDelete { id, .. } | Request::PlaylistAssign { playlist: Some(id), .. } => playlist(id),
         Request::LibraryRename { id, .. }
@@ -242,6 +249,7 @@ impl App {
     }
 
     pub fn refresh_visibility(&mut self) {
+        self.sync_playlist_hotkeys();
         if self.repair_playlist_assignments() {
             self.persist_library();
         }

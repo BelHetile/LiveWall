@@ -19,6 +19,8 @@ pub mod rules;
 #[path = "../app/src/store.rs"]
 pub mod store;
 
+mod calendar_stress;
+
 use model::{Settings, WallpaperTint, apply_patch};
 use serde_json::json;
 

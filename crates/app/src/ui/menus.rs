@@ -7,7 +7,7 @@ use proto::HotkeyAction;
 use crate::ui::actions::{Actions, PRIVACY_KEY};
 use crate::ui::state::{FolderChoice, FolderDestination, TAG_ICON_FOLDER, TAG_NEW_FOLDER, folder_glyph, privacy_title};
 use crate::ui::widgets::{bind_folder_choice, lock_mark, menu_item, ns, raw};
-use crate::ui::{UI, inspector, settings, toolbar};
+use crate::ui::{UI, inspector, settings};
 
 fn submenu(mtm: MainThreadMarker, bar: &NSMenu, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(title));
@@ -193,36 +193,39 @@ fn wallpaper_menus(mtm: MainThreadMarker, bar: &NSMenu, target: &AnyObject) {
 }
 
 pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMenu>> {
+    use super::library_actions::Action;
     return UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
         ui.visible_selection(Some(index))?;
         let target: &AnyObject = &ui.actions;
+        let source = ui.library.items.get(index)?;
         let item = |title: &str, action: Sel, tag: isize| menu_item(mtm, title, action, Some(target), tag, None);
+        let stable = |title: &str, action| {
+            super::library_actions::menu_item(mtm, &crate::i18n::tr(title), source.id, action, target)
+        };
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        let destinations = toolbar::scope_menu(mtm, &ui.library, ui.filter.scope, "", sel!(applyTo:), target);
-        destinations.removeItemAtIndex(0);
+        let destinations = super::library_actions::destinations(mtm, ui, source.id);
         let wallpaper = NSMenuItem::new(mtm);
         wallpaper.setTitle(&ns("Set as Wallpaper"));
         wallpaper.setSubmenu(Some(&destinations));
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
-        menu.addItem(&item("Preview Wallpaper", sel!(previewWallpaper:), 0));
-        menu.addItem(&item("Set as Lock Screen", sel!(setLock:), 0));
+        menu.addItem(&stable("Preview Wallpaper", Action::Preview));
+        menu.addItem(&stable("Set as Lock Screen", Action::LockScreen));
         let turnable = ui.library.items.get(index).is_some_and(|entry| entry.kind.turns());
-        for (title, tag) in [("Rotate 90° Clockwise", 0), ("Rotate 90° Counterclockwise", inspector::ROTATE_LEFT)] {
-            let rotate = item(title, sel!(rotate:), tag);
+        for (title, turns) in [("Rotate 90° Clockwise", 1), ("Rotate 90° Counterclockwise", 3)] {
+            let rotate = stable(title, Action::Rotate { turns });
             rotate.setEnabled(turnable);
             menu.addItem(&rotate);
         }
         if let Some(entry) = ui.library.items.get(index).filter(|entry| entry.optimizable) {
-            let optimize = item("Optimize…", sel!(optimize:), 0);
+            let optimize = stable("Optimize…", Action::Optimize);
             optimize.setEnabled(entry.progress.is_none());
             menu.addItem(&optimize);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let folders = NSMenu::new(mtm);
-        let source = ui.library.items.get(index)?;
         let current = source.folder;
         let unfiled = item("Unfiled", sel!(moveTo:), 0);
         bind_folder_choice(&unfiled, FolderChoice { item: source.id, destination: FolderDestination::Unfiled });
@@ -257,7 +260,10 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
             menu.addItem(&entry);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&item("Remove from Library…", sel!(delete:), 0));
+        menu.addItem(&stable("Rename…", Action::Rename));
+        menu.addItem(&stable("Show in Finder", Action::Finder));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&stable("Remove from Library…", Action::Delete));
         return Some(menu);
     });
 }

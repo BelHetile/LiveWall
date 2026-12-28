@@ -28,7 +28,7 @@ use crate::media::{optimize, plan, thumb};
 use crate::menu::{Menu, MenuAction, MenuState};
 use crate::model::{FolderId, Item, ItemId, ItemKind, Library, LockAssignment, SPEEDS, Settings, apply_patch};
 use crate::paths::{DirKind, Paths, Visibility};
-use crate::platform::hotkeys::{Hotkeys, RegisterError};
+use crate::platform::hotkeys::{DynamicHotkey, Hotkeys, RegisterError};
 use crate::platform::observe::Observers;
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::platform::system::{self, LoginItemStatus};
@@ -75,6 +75,10 @@ pub enum Event {
     ThermalChanged,
     ScreensaverChanged(bool),
     SystemWake,
+    CalendarClockChanged,
+    PlaylistVideoEnded {
+        token: ItemId,
+    },
     OcclusionChanged,
     OcclusionSettled,
     WakeCheck {
@@ -134,10 +138,10 @@ pub enum Event {
         generation: ItemId,
     },
     Hotkey(HotkeyAction),
-    ItemHotkey(u32),
+    DynamicHotkey(u32),
     Menu(MenuAction),
     ImportDone {
-        report: import::Report,
+        staged: Result<import::StagedUserImport, import::ImportError>,
         folder: Option<FolderId>,
         visibility: Visibility,
         reply: oneshot::Sender<Response>,
@@ -221,6 +225,8 @@ pub struct App {
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
     item_hotkey_failures: std::collections::BTreeMap<ItemId, String>,
+    playlist_hotkey_failures: std::collections::BTreeMap<crate::model::PlaylistId, String>,
+    shortcut_recording: bool,
     stopped: bool,
 }
 
@@ -310,29 +316,6 @@ fn discard_media(paths: &Paths, item: &Item) {
         remove_quietly(file);
     }
     discard_thumbnails(paths, item.id);
-}
-
-/// Clean only a newly created managed import, never user source files or
-/// shared/existing library items (even in the unlikely event of an ID collision).
-fn discard_new_import(paths: &Paths, library: &Library, item: &Item, visibility: Visibility) {
-    if library.items.iter().any(|existing| existing.id == item.id || existing.path == item.path) {
-        return;
-    }
-    let file = std::path::Path::new(&item.path);
-    let id = item.id.to_string();
-    if file.parent() != Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path())
-        || file.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
-    {
-        return;
-    }
-    if item.kind == ItemKind::Web {
-        if let Err(error) = std::fs::remove_dir_all(file) {
-            tracing::warn!(%error, "cannot discard rejected imported page");
-        }
-    } else {
-        remove_quietly(file);
-    }
-    remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item.id));
 }
 
 fn discard_thumbnails(paths: &Paths, item: ItemId) {
@@ -427,6 +410,8 @@ impl App {
             previewing: None,
             rotating: std::collections::HashSet::new(),
             item_hotkey_failures: std::collections::BTreeMap::new(),
+            playlist_hotkey_failures: std::collections::BTreeMap::new(),
+            shortcut_recording: false,
             stopped: false,
             paths: paths.clone(),
         };
@@ -435,7 +420,9 @@ impl App {
         }
         app.refresh_wallpaper_tint();
         app.register_item_hotkeys();
+        app.sync_playlist_hotkeys();
         app.refresh_scene_files();
+        app.verdict = rules::evaluate(&app.detect(), &rules::Config::from_settings(&app.settings));
         app.sync(false);
         app.refresh_rules();
         app.sync_idle_timer();
@@ -448,14 +435,17 @@ impl App {
             Event::Quit => self.shutdown(),
             Event::Request(request, reply) => self.request(request, reply),
             Event::Hotkey(action) => self.run_hotkey(action),
-            Event::ItemHotkey(id) => {
-                if let Some(item) = self.hotkeys.item_for(id) {
-                    self.toggle_item(item);
-                }
-            }
+            Event::DynamicHotkey(id) => match self.hotkeys.dynamic_for(id) {
+                Some(DynamicHotkey::Item(item)) => self.toggle_item(item),
+                Some(DynamicHotkey::Playlist(playlist)) => self.run_playlist_hotkey(playlist),
+                None => {}
+            },
             Event::Menu(action) => self.run_menu(action),
-            Event::ImportDone { report, folder, visibility, reply } => {
-                let response = self.finish_import(&report, folder, visibility);
+            Event::ImportDone { staged, folder, visibility, reply } => {
+                let response = match staged {
+                    Ok(staged) => self.finish_import(staged, folder, visibility),
+                    Err(error) => error.response(),
+                };
                 let _ = reply.send(response);
             }
             Event::ThumbnailReady(rendered) => {
@@ -504,6 +494,8 @@ impl App {
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
             Event::RotateTick { generation } => self.rotate_tick(generation),
+            Event::PlaylistVideoEnded { token } => self.playlist_video_ended(token),
+            Event::CalendarClockChanged => self.calendar_clock_changed(),
             Event::VideoLoaded { item, generation } => {
                 let playback = self.playback();
                 if !self.engine.on_video_loaded(item, generation, &self.library, &playback) {
@@ -611,6 +603,7 @@ impl App {
             Event::SystemWake => {
                 self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
+                self.calendar_clock_changed();
                 self.engine.on_wake();
             }
             Event::FrontmostChanged | Event::GeometryTick => self.refresh_rules(),
@@ -636,6 +629,7 @@ impl App {
         }
         self.refresh_rules();
         if !asleep {
+            self.calendar_clock_changed();
             self.engine.on_wake();
         }
     }
@@ -673,6 +667,11 @@ impl App {
             Request::Download { url, consent } => self.start_download(url, consent, reply),
             Request::Rotate { id, turns } => self.start_rotate(&id, turns, reply),
             Request::WorkshopSearch { text, kind, category, sort, mature, page } => {
+                if mature && !self.settings.workshop_show_mature_results {
+                    let _ = reply
+                        .send(Response::err(ErrorCode::Invalid, "Enable mature Workshop results in Settings first."));
+                    return;
+                }
                 let query = Query { text, kind, category, sort, mature, page };
                 self.reply_with(reply, async move {
                     return match steam::find(&query).await {
@@ -732,31 +731,43 @@ impl App {
                 return;
             }
         };
-        // A private import must never create public media or thumbnails.
-        let dest = self.paths.dir_for(DirKind::Wallpapers, visibility);
-        let thumbs = self.paths.dir_for(DirKind::Thumbs, visibility);
+        // User-selected files first go to job-owned scratch. A stale/locked
+        // destination or source alias is rejected before media publication.
+        let storage = self.paths.clone();
         let policy = self.probe_policy();
         self.handle.spawn(async move {
-            let report = import::run(&paths, &dest, &thumbs, policy, import::Transfer::Copy).await;
-            post(Event::ImportDone { report, folder, visibility, reply });
+            let staged = import::StagedUserImport::stage(storage, paths, policy).await;
+            post(Event::ImportDone { staged, folder, visibility, reply });
         });
     }
 
-    fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>, visibility: Visibility) -> Response {
+    fn finish_import(
+        &mut self,
+        staged: import::StagedUserImport,
+        folder: Option<FolderId>,
+        visibility: Visibility,
+    ) -> Response {
         if let Err((code, message)) = finish_import_destination(&self.library, self.unlocked, folder, visibility) {
-            for imported in &report.imported {
-                discard_new_import(&self.paths, &self.library, &imported.item, visibility);
-            }
             return Response::err(code, message);
         }
+        let staged_ids: std::collections::HashSet<_> = staged.item_ids().collect();
+        if self.library.items.iter().any(|item| staged_ids.contains(&item.id)) {
+            return import::ImportError::Staging.response();
+        }
+        let dest = self.paths.dir_for(DirKind::Wallpapers, visibility);
+        let thumbs = self.paths.dir_for(DirKind::Thumbs, visibility);
+        let report = match staged.publish(&dest, &thumbs) {
+            Ok(report) => report,
+            Err(error) => return error.response(),
+        };
         let added = report.imported.len();
         let items = report
             .imported
-            .iter()
+            .into_iter()
             .map(|imported| {
-                let mut item = imported.item.clone();
+                let mut item = imported.item;
                 item.folder = folder;
-                return item;
+                item
             })
             .collect();
         self.add_items(items);
@@ -1281,6 +1292,7 @@ impl App {
                 let _ = self.set_login_item(enabled);
             }
             MenuAction::OpenLibrary => crate::ui::reopen(),
+            MenuAction::OpenSettings => crate::ui::open_settings(),
             MenuAction::Quit => self.shutdown(),
         }
     }
@@ -1298,6 +1310,9 @@ impl App {
             self.persist_library();
         }
         self.rotation.stop();
+        for id in self.hotkeys.registered_playlists() {
+            self.hotkeys.unregister_playlist(id);
+        }
         self.engine.stop();
         self.engine.restore_desktop();
         process::kill_all();
@@ -1316,6 +1331,84 @@ impl App {
             },
             &self.strings,
         );
+        if self.menu.popover_visible() {
+            self.menu.update_popover(&self.status_popover_state(false));
+        }
+    }
+
+    // Called only on popover open or while it is visible; no hidden artwork read,
+    // no new polling, and never request an image for a private item.
+    pub(crate) fn status_popover_state(&self, request_missing: bool) -> crate::ui::status_popover::State {
+        use crate::ui::status_popover::{State, Thumbnail, public_art, visible_playlist_name};
+        let target = self.current_target();
+        let binding = match &target {
+            ApplyTarget::Default => self.library.placement.default.playlist,
+            ApplyTarget::Space { space } => {
+                self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
+            }
+        };
+        let destination = match target {
+            ApplyTarget::Default => self.strings.get("All Desktops"),
+            ApplyTarget::Space { .. } => {
+                let (_, current) = self.desktops();
+                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current).unwrap_or(0) + 1)])
+            }
+        };
+        let playlist = binding
+            .and_then(|id| self.library.playlist(id))
+            .and_then(|list| visible_playlist_name(self.unlocked, self.library.playlist_private(list.id), &list.name));
+        let sealed = !self.unlocked && binding.is_some_and(|id| self.library.playlist_private(id));
+        let transport = !sealed
+            && binding.map_or_else(
+                || {
+                    self.library
+                        .items
+                        .iter()
+                        .any(|item| item.playable && (self.unlocked || !self.library.is_private(item)))
+                },
+                |id| !self.library.playlist_eligible(id, self.unlocked).is_empty(),
+            );
+        let current = self.showing_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
+        let protected = !self.unlocked && current.is_some_and(|item| self.library.is_private(item));
+        let status = if protected {
+            None
+        } else if self.paused {
+            Some(self.strings.get("Paused by you"))
+        } else {
+            self.wallpaper_status().map(|status| {
+                status.reason.map_or_else(
+                    || {
+                        self.strings.get(match status.state {
+                            PlayState::Still => "This desktop shows a still image",
+                            PlayState::Playing => "Playing",
+                            PlayState::Paused | PlayState::Unloaded => "Paused",
+                        })
+                    },
+                    |reason| reason.text(&self.strings),
+                )
+            })
+        };
+        let thumbnail = current.and_then(|item| {
+            public_art(self.library.is_private(item), || {
+                let path = thumb::file(&self.paths.dir_for(DirKind::Thumbs, Visibility::Public), item.id);
+                let image = Thumbnail::existing(path);
+                if request_missing && image.is_none() {
+                    self.ensure_thumbnail(item);
+                }
+                image
+            })
+        });
+        State {
+            title: current_title(&self.library, self.current_space().as_deref(), self.unlocked, &self.settings.privacy),
+            status,
+            destination,
+            playlist,
+            paused: self.paused,
+            muted: self.settings.muted,
+            volume_percent: f64::from(self.settings.volume) * 100.0,
+            transport,
+            thumbnail,
+        }
     }
 
     fn playback(&self) -> Playback {
@@ -1365,7 +1458,11 @@ impl App {
     fn refresh_rules(&mut self) {
         self.snapshot = self.detect();
         let config = rules::Config::from_settings(&self.settings);
+        let was_running = self.verdict.action.keeps_running();
         self.verdict = rules::evaluate(&self.snapshot, &config);
+        if was_running != self.verdict.action.keeps_running() {
+            self.restart_rotation();
+        }
         let playback = self.playback();
         self.engine.refresh_playback(&self.library, &playback);
         self.refresh_power();
@@ -1505,7 +1602,13 @@ impl App {
         let id = rendered.request.id;
         self.pending_thumbnails.borrow_mut().remove(&id);
         match rendered.publish(&self.paths, &self.library) {
-            thumb::Publication::Ready => crate::ui::changed(),
+            thumb::Publication::Ready => {
+                crate::ui::changed();
+                if self.menu.popover_visible() {
+                    self.menu.update_popover(&self.status_popover_state(false));
+                }
+            }
+
             thumb::Publication::Retry => {
                 let retry = rendered.request.next_retry();
                 // Release the media permit before queuing the latest source.
@@ -1528,6 +1631,7 @@ impl App {
 
     fn set_paused(&mut self, paused: bool) -> Response {
         self.paused = paused;
+        self.restart_rotation();
         self.reapply();
         return ok(&self.state());
     }
@@ -1606,6 +1710,7 @@ impl App {
             return;
         }
         self.unlocked = true;
+        self.sync_playlist_hotkeys();
         if self.repair_playlist_assignments() {
             self.persist_library();
         }
@@ -1901,7 +2006,37 @@ impl App {
         if let Some(denied) = self.deny(request) {
             return denied;
         }
-        return self.route(request).unwrap_or_else(|response| response);
+        let response = self.route(request).unwrap_or_else(|response| response);
+        // Direct Settings UI/CLI requests can change volume, title or playlist
+        // without changing wallpaper playback status.
+        if self.menu.popover_visible()
+            && matches!(
+                request,
+                Request::SettingsSet { .. }
+                    | Request::LibraryRename { .. }
+                    | Request::LibraryMove { .. }
+                    | Request::LibraryRemove { .. }
+                    | Request::FolderLock { .. }
+                    | Request::FolderDelete { .. }
+                    | Request::PlaylistCreate { .. }
+                    | Request::PlaylistUpdate { .. }
+                    | Request::PlaylistDelete { .. }
+                    | Request::PlaylistAssign { .. }
+                    | Request::Apply { .. }
+                    | Request::Next { .. }
+                    | Request::Previous { .. }
+                    | Request::Random { .. }
+                    | Request::Pause
+                    | Request::Resume
+                    | Request::TogglePause
+                    | Request::Mute
+                    | Request::Unmute
+                    | Request::SetItem { .. }
+            )
+        {
+            self.menu.update_popover(&self.status_popover_state(false));
+        }
+        response
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1936,7 +2071,17 @@ impl App {
             }
             Request::LibraryRename { id, title } => {
                 let id = parse_item(id)?;
-                if !self.library.rename_item(id, title.clone()) {
+                let title = title.trim();
+                if title.is_empty()
+                    || title.chars().count() > 128
+                    || title.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+                {
+                    return Err(Response::err(
+                        ErrorCode::Invalid,
+                        "Enter a wallpaper name of 1 to 128 characters without control characters or path separators.",
+                    ));
+                }
+                if !self.library.rename_item(id, title.to_string()) {
                     return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
                 }
                 self.persist_library();
@@ -1970,16 +2115,71 @@ impl App {
             }
             Request::FolderDelete { id } => self.delete_folder(parse_folder(id)?),
             Request::PlaylistList => self.playlist_list(),
-            Request::PlaylistCreate { name, items, interval_minutes, shuffle, auto_rotate } => {
-                self.playlist_create(name.clone(), items, *interval_minutes, *shuffle, *auto_rotate)?
-            }
-            Request::PlaylistUpdate { id, name, items, interval_minutes, shuffle, auto_rotate, expected_revision } => {
+            Request::PlaylistCreate {
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule,
+                wait_video_end,
+                change_while_paused,
+                start_first,
+                transition,
+                hotkey,
+            } => {
                 let edit = playlists::playlist_edit_fields(
-                    name.clone(),
+                    crate::model::PlaylistEdit {
+                        name: Some(name.clone()),
+                        interval_minutes: Some(*interval_minutes),
+                        shuffle: Some(*shuffle),
+                        auto_rotate: Some(*auto_rotate),
+                        wait_video_end: Some(*wait_video_end),
+                        change_while_paused: Some(*change_while_paused),
+                        start_first: Some(*start_first),
+                        transition: transition.clone(),
+                        hotkey: hotkey.clone(),
+                        ..Default::default()
+                    },
+                    Some(items),
+                    Some(schedule),
+                )?;
+                self.playlist_create(edit)?
+            }
+            Request::PlaylistUpdate {
+                id,
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule,
+                wait_video_end,
+                change_while_paused,
+                start_first,
+                transition,
+                hotkey,
+                clear_transition,
+                clear_hotkey,
+                expected_revision,
+            } => {
+                let edit = playlists::playlist_edit_fields(
+                    crate::model::PlaylistEdit {
+                        name: name.clone(),
+                        interval_minutes: *interval_minutes,
+                        shuffle: *shuffle,
+                        auto_rotate: *auto_rotate,
+                        wait_video_end: *wait_video_end,
+                        change_while_paused: *change_while_paused,
+                        start_first: *start_first,
+                        transition: transition.clone(),
+                        hotkey: hotkey.clone(),
+                        clear_transition: *clear_transition,
+                        clear_hotkey: *clear_hotkey,
+                        ..Default::default()
+                    },
                     items.as_deref(),
-                    *interval_minutes,
-                    *shuffle,
-                    *auto_rotate,
+                    schedule.as_ref(),
                 )?;
                 self.playlist_edit(id, *expected_revision, edit)?
             }
@@ -2153,6 +2353,7 @@ impl App {
     }
 
     pub fn record_hotkey(&mut self, recording: bool) {
+        self.shortcut_recording = recording;
         for action in HotkeyAction::ALL {
             if recording {
                 self.hotkeys.unregister(action);
@@ -2169,6 +2370,7 @@ impl App {
         } else {
             self.register_item_hotkeys();
         }
+        self.sync_playlist_hotkeys();
     }
 
     fn register_item_hotkeys(&mut self) {
@@ -2191,8 +2393,8 @@ impl App {
     }
 
     pub fn set_item_hotkey(&mut self, item: ItemId, combo: Option<&str>, scope: proto::HotkeyScope) -> Response {
-        if !self.library.items.iter().any(|entry| entry.id == item) {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        if let Err((code, message)) = item_shortcut_edit_target(&self.library, self.unlocked, item) {
+            return Response::err(code, message);
         }
         let Some(text) = combo else {
             self.hotkeys.unregister_item(item);
@@ -2210,14 +2412,18 @@ impl App {
         if let Err(error) = hotkey::validate_item(&combo, &self.settings.hotkeys) {
             return Response::err(ErrorCode::Invalid, validation_message(&self.strings, &error, &combo));
         }
-        let previous = self
+        if self
             .library
-            .items
+            .playlists
             .iter()
-            .find(|entry| {
-                entry.id != item && entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo))
-            })
-            .map(|entry| (entry.id, entry.title.clone()));
+            .any(|list| list.hotkey.as_ref().is_some_and(|bound| hotkey::same(bound, &combo)))
+        {
+            return Response::err(ErrorCode::Invalid, "This shortcut is already assigned. Choose another.");
+        }
+        let previous = match conflicting_item_shortcut(&self.library, self.unlocked, Some(item), &combo) {
+            Ok(entry) => entry.map(|entry| (entry.id, entry.title.clone())),
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
+        };
         if let Some((other, _)) = &previous {
             self.hotkeys.unregister_item(*other);
         }
@@ -2354,11 +2560,16 @@ impl App {
         if let Err(error) = hotkey::validate(&combo, action, &self.settings.hotkeys) {
             return Err(Response::err(ErrorCode::Invalid, validation_message(&self.strings, &error, &combo)));
         }
-        if let Some(entry) = self
+        if self
             .library
-            .items
+            .playlists
             .iter()
-            .find(|entry| entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo)))
+            .any(|list| list.hotkey.as_ref().is_some_and(|bound| hotkey::same(bound, &combo)))
+        {
+            return Err(Response::err(ErrorCode::Invalid, "This shortcut is already assigned. Choose another."));
+        }
+        if let Some(entry) = conflicting_item_shortcut(&self.library, self.unlocked, None, &combo)
+            .map_err(|message| Response::err(ErrorCode::Invalid, message))?
         {
             let message = self.strings.format(
                 "%@ is already used by %@. Press another combination.",
@@ -2636,6 +2847,38 @@ fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMa
         }
     }
     return (registry, failures);
+}
+
+// Native shortcut controls can call the editor directly, including a queued
+// action captured before the target became private. Revalidate at mutation.
+fn item_shortcut_edit_target(library: &Library, unlocked: bool, item: ItemId) -> Result<(), (ErrorCode, &'static str)> {
+    if !unlocked && library.is_private_id(item) {
+        return Err((ErrorCode::Locked, LOCKED));
+    }
+    if !library.items.iter().any(|entry| entry.id == item) {
+        return Err((ErrorCode::NotFound, NO_SUCH_ITEM));
+    }
+    Ok(())
+}
+
+// Both shortcut editors must reserve a sealed private item's combination
+// without returning its identity or letting a public reassignment remove it.
+fn conflicting_item_shortcut<'a>(
+    library: &'a Library,
+    unlocked: bool,
+    except: Option<ItemId>,
+    combo: &KeyCombo,
+) -> Result<Option<&'a Item>, &'static str> {
+    let mut visible = None;
+    for entry in library.items.iter().filter(|entry| {
+        Some(entry.id) != except && entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, combo))
+    }) {
+        if !unlocked && library.is_private(entry) {
+            return Err("This shortcut is already assigned. Choose another.");
+        }
+        visible = visible.or(Some(entry));
+    }
+    Ok(visible)
 }
 
 fn register_message(error: RegisterError) -> String {
@@ -2960,6 +3203,50 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_conflicts_never_reveal_or_steal_a_sealed_private_binding() {
+        let mut library = Library::default();
+        let make = |name: &str| -> Item {
+            serde_json::from_value(serde_json::json!({"id": Uuid::new_v4(), "kind": "image", "path": name,
+                "title": name, "added_at": "2026-01-01T00:00:00Z"}))
+            .expect("item")
+        };
+        let combo = hotkey::parse("ctrl+opt+F8").expect("shortcut");
+        library.items = vec![make("public"), make("secret")];
+        let public = library.items[0].id;
+        let secret = library.items[1].id;
+        let folder = library.create_folder("private".into());
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        library.move_items(&[secret], Some(folder));
+        let binding = crate::model::ItemHotkey { combo: combo.clone(), scope: HotkeyScope::Desktop };
+        library.items[1].hotkey = Some(binding.clone());
+        assert_eq!(item_shortcut_edit_target(&library, false, secret), Err((ErrorCode::Locked, LOCKED)));
+        assert_eq!(item_shortcut_edit_target(&library, true, secret), Ok(()));
+        assert_eq!(item_shortcut_edit_target(&library, false, public), Ok(()));
+        assert_eq!(item_shortcut_edit_target(&library, false, Uuid::nil()), Err((ErrorCode::NotFound, NO_SUCH_ITEM)),);
+
+        for except in [None, Some(public)] {
+            let error = conflicting_item_shortcut(&library, false, except, &combo).expect_err("sealed");
+            assert_eq!(error, "This shortcut is already assigned. Choose another.");
+            assert_eq!(
+                conflicting_item_shortcut(&library, true, except, &combo).expect("unlocked").map(|item| item.id),
+                Some(secret),
+            );
+        }
+
+        // Even malformed stored duplicates cannot let a visible first match
+        // hide the sealed conflict later in the library.
+        library.items[0].hotkey = Some(binding);
+        assert!(conflicting_item_shortcut(&library, false, None, &combo).is_err());
+        assert!(library.items.iter().all(|entry| entry.hotkey.is_some()));
+        library.items[1].hotkey = None;
+        assert_eq!(
+            conflicting_item_shortcut(&library, false, None, &combo).expect("public").map(|item| item.id),
+            Some(public),
+        );
+        assert!(conflicting_item_shortcut(&library, false, Some(public), &combo).expect("unchanged").is_none());
+    }
+
+    #[test]
     fn new_folder_member_survives_reorder_but_rejects_removed_locked_or_busy_media() {
         let mut library = Library::default();
         let make = |name: &str| -> Item {
@@ -3014,38 +3301,6 @@ mod tests {
             finish_import_destination(&library, true, Some(folder), Visibility::Public).unwrap_err().0,
             ErrorCode::NotFound
         );
-    }
-
-    #[test]
-    fn rejected_ordinary_import_cleanup_never_deletes_existing_library_media_or_other_visibility() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(dir.path().to_path_buf());
-        let visibility = Visibility::Private;
-        let media = paths.dir_for(DirKind::Wallpapers, visibility);
-        let thumbs = paths.dir_for(DirKind::Thumbs, visibility);
-        let public_thumbs = paths.thumbs_dir();
-        for path in [&media, &thumbs, &public_thumbs] {
-            std::fs::create_dir_all(path).expect("folder");
-        }
-        let id = Uuid::new_v4();
-        let path = media.join(format!("{id}.png"));
-        let private_thumb = thumb::file(&thumbs, id);
-        let public_thumb = thumb::file(&public_thumbs, id);
-        for file in [&path, &private_thumb, &public_thumb] {
-            std::fs::write(file, "fixture").expect("fixture");
-        }
-        let item: Item = serde_json::from_value(serde_json::json!({
-            "id": id, "kind": "image", "path": path, "title": "test", "added_at": "2026-01-01T00:00:00Z"
-        }))
-        .expect("item");
-        let mut library = Library::default();
-        library.items.push(item.clone());
-        discard_new_import(&paths, &library, &item, visibility);
-        assert!(path.exists() && private_thumb.exists() && public_thumb.exists(), "preserve existing media");
-        library.items.clear();
-        discard_new_import(&paths, &library, &item, visibility);
-        assert!(!path.exists() && !private_thumb.exists());
-        assert!(public_thumb.exists(), "only clean the visibility owned by this import");
     }
 
     #[test]

@@ -4,7 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, ProtocolObject};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSDragOperation, NSDraggingInfo, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL, NSView,
+    NSDragOperation, NSDraggingInfo, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSPasteboardTypeURL, NSView,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use proto::{ErrorCode, Request, Response};
@@ -133,7 +134,10 @@ fn sorted(urls: &[Retained<NSURL>]) -> Load {
 }
 
 fn read(info: &ProtocolObject<dyn NSDraggingInfo>) -> Load {
-    let board = info.draggingPasteboard();
+    read_board(&info.draggingPasteboard())
+}
+
+fn read_board(board: &NSPasteboard) -> Load {
     let classes: Retained<NSArray<AnyClass>> = NSArray::from_slice(&[NSURL::class()]);
     let objects = unsafe { board.readObjectsForClasses_options(&classes, None) };
     let urls = objects.map(|list| list.to_vec()).unwrap_or_default();
@@ -162,6 +166,20 @@ pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         return false;
     }
     return add(read(info), current_target(false));
+}
+
+// This is installed on WallView's responder only. Text fields keep native Paste.
+pub fn paste() {
+    if super::playlists::active() {
+        report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
+        return;
+    }
+    let load = read_board(&NSPasteboard::generalPasteboard());
+    if load == Load::default() {
+        report(&Response::err(ErrorCode::Invalid, "Clipboard has no link or file to add."));
+        return;
+    }
+    add(load, current_target(false));
 }
 
 pub fn open(urls: &[Retained<NSURL>]) {

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
-    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, RequestEnvelope, Response, ResponseBody,
-    TransitionKind, WorkshopKind, WorkshopSort,
+    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, KeyCombo, Modifier, PlaylistSchedule, Request,
+    RequestEnvelope, Response, ResponseBody, TransitionKind, WorkshopKind, WorkshopSort,
 };
 use serde_json::Value;
 
@@ -59,7 +59,7 @@ enum Command {
     #[command(subcommand)]
     Folder(FolderCommand),
     #[command(subcommand, about = "Manage named wallpaper playlists and their desktop assignments")]
-    Playlist(PlaylistCommand),
+    Playlist(Box<PlaylistCommand>),
     Apply {
         #[arg(long)]
         item: Option<String>,
@@ -170,7 +170,10 @@ enum WorkshopCommand {
         category: String,
         #[arg(long, value_enum, default_value_t = WorkshopSort::Relevance)]
         sort: WorkshopSort,
-        #[arg(long, help = "Include questionable and mature wallpapers")]
+        #[arg(
+            long,
+            help = "Include questionable and mature wallpapers (requires workshop_show_mature_results setting)"
+        )]
         mature: bool,
         #[arg(long, default_value_t = 1)]
         page: u32,
@@ -227,12 +230,14 @@ enum PlaylistCommand {
         name: String,
         #[arg(long = "item", help = "Wallpaper UUID; repeat in the desired playback order")]
         items: Vec<String>,
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Timer interval in minutes (retained for other modes)")]
         interval_minutes: u32,
-        #[arg(long)]
+        #[arg(long, help = "Shuffle timer playback (retained for other modes)")]
         shuffle: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         auto_rotate: bool,
+        #[command(flatten)]
+        options: PlaylistOptionsArgs,
     },
     Update {
         id: String,
@@ -246,12 +251,18 @@ enum PlaylistCommand {
         items: Vec<String>,
         #[arg(long, conflicts_with = "items", help = "Explicitly remove every member")]
         clear_items: bool,
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Timer interval in minutes (retained for other modes)")]
         interval_minutes: Option<u32>,
-        #[arg(long, action = clap::ArgAction::Set)]
+        #[arg(long, action = clap::ArgAction::Set, help = "Shuffle timer playback (retained for other modes)")]
         shuffle: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         auto_rotate: Option<bool>,
+        #[command(flatten)]
+        options: PlaylistOptionsArgs,
+        #[arg(long, help = "Remove the playlist transition override and use the global transition")]
+        clear_transition: bool,
+        #[arg(long, help = "Remove this playlist's hotkey", conflicts_with = "hotkey")]
+        clear_hotkey: bool,
         #[arg(long, help = "Reject stale changes when the playlist revision differs")]
         expected_revision: Option<u64>,
     },
@@ -273,6 +284,58 @@ enum PlaylistCommand {
         #[arg(long, help = "Explicitly clear playlist assignment on all desktop targets")]
         everywhere: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct PlaylistOptionsArgs {
+    #[arg(long, value_parser = parse_schedule, help = "timer, manual, or daily/weekly schedule JSON (local time; week starts Monday)")]
+    schedule: Option<PlaylistSchedule>,
+    #[arg(long, action = clap::ArgAction::Set, help = "Wait for the current video to finish in Timer mode")]
+    wait_video_end: Option<bool>,
+    #[arg(long, action = clap::ArgAction::Set, help = "Allow automatic schedule changes while playback is paused")]
+    change_while_paused: Option<bool>,
+    #[arg(long, action = clap::ArgAction::Set, help = "Start at the first member on assignment in Timer or Manual mode")]
+    start_first: Option<bool>,
+    #[command(flatten)]
+    transition: TransitionArgs,
+    #[arg(long, value_parser = parse_playlist_hotkey, help = "Desktop hotkey, e.g. ctrl+opt+1")]
+    hotkey: Option<KeyCombo>,
+}
+
+fn parse_schedule(text: &str) -> Result<PlaylistSchedule, String> {
+    let schedule = match text.trim() {
+        "timer" => PlaylistSchedule::Timer,
+        "manual" => PlaylistSchedule::Manual,
+        text => serde_json::from_str(text).map_err(|error| format!("invalid schedule: {error}"))?,
+    };
+    schedule.validate_shape().map_err(str::to_string)?;
+    return Ok(schedule);
+}
+
+// The app performs authoritative macOS key, reserved shortcut and conflict validation.
+fn parse_playlist_hotkey(text: &str) -> Result<KeyCombo, String> {
+    let mut modifiers = Vec::new();
+    let mut key = None;
+    for token in text.split('+').map(str::trim) {
+        let token = token.to_lowercase();
+        let modifier = match token.as_str() {
+            "ctrl" | "control" | "⌃" => Some(Modifier::Control),
+            "opt" | "option" | "alt" | "⌥" => Some(Modifier::Option),
+            "cmd" | "command" | "⌘" => Some(Modifier::Command),
+            "shift" | "⇧" => Some(Modifier::Shift),
+            _ => None,
+        };
+        if let Some(modifier) = modifier {
+            if modifiers.contains(&modifier) {
+                return Err("repeated hotkey modifier".into());
+            }
+            modifiers.push(modifier);
+        } else if token.is_empty() || key.replace(token).is_some() {
+            return Err("hotkey must contain exactly one non-modifier key".into());
+        }
+    }
+    let key = key.ok_or("hotkey must contain a key")?;
+    return Ok(KeyCombo::new(key, modifiers));
 }
 
 #[derive(Subcommand)]
@@ -356,6 +419,9 @@ impl TransitionArgs {
             any = true;
         }
         if let Some(duration) = self.duration {
+            if !duration.is_finite() {
+                return Err("transition duration must be finite".into());
+            }
             out.duration = Some(duration);
             any = true;
         }
@@ -364,6 +430,9 @@ impl TransitionArgs {
             any = true;
         }
         if let Some(angle) = self.angle {
+            if !angle.is_finite() {
+                return Err("transition angle must be finite".into());
+            }
             out.angle = Some(angle);
             any = true;
         }
@@ -490,8 +559,20 @@ fn playlist_assignment(playlist: Option<String>, target: TargetArgs, everywhere:
 fn playlist_request(command: PlaylistCommand) -> Result<Request, String> {
     let request = match command {
         PlaylistCommand::List => Request::PlaylistList,
-        PlaylistCommand::Create { name, items, interval_minutes, shuffle, auto_rotate } => {
-            Request::PlaylistCreate { name, items, interval_minutes, shuffle, auto_rotate }
+        PlaylistCommand::Create { name, items, interval_minutes, shuffle, auto_rotate, options } => {
+            Request::PlaylistCreate {
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule: options.schedule.unwrap_or_default(),
+                wait_video_end: options.wait_video_end.unwrap_or(false),
+                change_while_paused: options.change_while_paused.unwrap_or(false),
+                start_first: options.start_first.unwrap_or(false),
+                transition: options.transition.build()?,
+                hotkey: options.hotkey,
+            }
         }
         PlaylistCommand::Update {
             id,
@@ -501,18 +582,49 @@ fn playlist_request(command: PlaylistCommand) -> Result<Request, String> {
             interval_minutes,
             shuffle,
             auto_rotate,
+            options,
+            clear_transition,
+            clear_hotkey,
             expected_revision,
         } => {
             let items = if clear_items { Some(Vec::new()) } else { (!items.is_empty()).then_some(items) };
+            let transition = options.transition.build()?;
+            if clear_transition && transition.is_some() {
+                return Err("--clear-transition cannot be combined with transition options".into());
+            }
             if name.is_none()
                 && items.is_none()
                 && interval_minutes.is_none()
                 && shuffle.is_none()
                 && auto_rotate.is_none()
+                && options.schedule.is_none()
+                && options.wait_video_end.is_none()
+                && options.change_while_paused.is_none()
+                && options.start_first.is_none()
+                && transition.is_none()
+                && !clear_transition
+                && options.hotkey.is_none()
+                && !clear_hotkey
             {
                 return Err("playlist update requires at least one change".into());
             }
-            Request::PlaylistUpdate { id, name, items, interval_minutes, shuffle, auto_rotate, expected_revision }
+            Request::PlaylistUpdate {
+                id,
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule: options.schedule,
+                wait_video_end: options.wait_video_end,
+                change_while_paused: options.change_while_paused,
+                start_first: options.start_first,
+                transition,
+                clear_transition,
+                hotkey: options.hotkey,
+                clear_hotkey,
+                expected_revision,
+            }
         }
         PlaylistCommand::Delete { id, expected_revision } => Request::PlaylistDelete { id, expected_revision },
         PlaylistCommand::Assign { id, target, everywhere } => playlist_assignment(Some(id), target, everywhere)?,
@@ -546,7 +658,7 @@ fn build_request(command: Command) -> Result<Request, String> {
             LibraryCommand::Rename { id, title } => Request::LibraryRename { id, title },
             LibraryCommand::Move { ids, folder } => Request::LibraryMove { ids, folder },
         },
-        Command::Playlist(command) => playlist_request(command)?,
+        Command::Playlist(command) => playlist_request(*command)?,
         Command::Folder(command) => match command {
             FolderCommand::Create { name } => Request::FolderCreate { name },
             FolderCommand::Rename { id, name } => Request::FolderRename { id, name },
@@ -787,7 +899,13 @@ mod tests {
                 items: vec![],
                 interval_minutes: 30,
                 shuffle: false,
-                auto_rotate: true
+                auto_rotate: true,
+                schedule: PlaylistSchedule::Timer,
+                wait_video_end: false,
+                change_while_paused: false,
+                start_first: false,
+                transition: None,
+                hotkey: None,
             }
         );
         assert_eq!(
@@ -810,7 +928,13 @@ mod tests {
                 items: vec!["b".into(), "a".into()],
                 interval_minutes: 5,
                 shuffle: true,
-                auto_rotate: false
+                auto_rotate: false,
+                schedule: PlaylistSchedule::Timer,
+                wait_video_end: false,
+                change_while_paused: false,
+                start_first: false,
+                transition: None,
+                hotkey: None,
             }
         );
         assert_eq!(
@@ -832,6 +956,14 @@ mod tests {
                 interval_minutes: None,
                 shuffle: Some(false),
                 auto_rotate: None,
+                schedule: None,
+                wait_video_end: None,
+                change_while_paused: None,
+                start_first: None,
+                transition: None,
+                clear_transition: false,
+                hotkey: None,
+                clear_hotkey: false,
                 expected_revision: Some(4)
             }
         );
@@ -854,6 +986,63 @@ mod tests {
                 everywhere: false
             }
         );
+    }
+
+    #[test]
+    fn recurring_calendar_options_and_override_clears_are_real_requests() {
+        let schedule = r#"{"kind":"daily","slots":[{"id":"slot","start-minute":0,"item":"wall"}]}"#;
+        let create = request(&[
+            "playlist",
+            "create",
+            "Rain",
+            "--schedule",
+            schedule,
+            "--wait-video-end",
+            "true",
+            "--change-while-paused",
+            "false",
+            "--start-first",
+            "true",
+            "--transition",
+            "fade",
+            "--duration",
+            "2.5",
+            "--hotkey",
+            "ctrl+opt+1",
+        ]);
+        assert!(
+            matches!(create, Request::PlaylistCreate { schedule: PlaylistSchedule::Daily { slots }, wait_video_end: true, change_while_paused: false, start_first: true, transition: Some(transition), hotkey: Some(hotkey), .. }
+            if slots[0].item == "wall" && transition.kind == Some(TransitionKind::Fade) && transition.duration == Some(2.5) && hotkey == KeyCombo::new("1", vec![Modifier::Control, Modifier::Option]))
+        );
+        let update = request(&[
+            "playlist",
+            "update",
+            "p",
+            "--schedule",
+            "manual",
+            "--wait-video-end",
+            "false",
+            "--clear-hotkey",
+            "--clear-transition",
+        ]);
+        assert!(matches!(
+            update,
+            Request::PlaylistUpdate {
+                schedule: Some(PlaylistSchedule::Manual),
+                wait_video_end: Some(false),
+                change_while_paused: None,
+                start_first: None,
+                transition: None,
+                hotkey: None,
+                clear_transition: true,
+                clear_hotkey: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            request(&["playlist", "update", "p", "--schedule", "timer"]),
+            Request::PlaylistUpdate { schedule: Some(PlaylistSchedule::Timer), .. }
+        ));
     }
 
     #[test]

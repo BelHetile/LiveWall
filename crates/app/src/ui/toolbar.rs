@@ -131,14 +131,14 @@ impl Toolbar {
 
     pub fn sync(&self, mtm: MainThreadMarker, filter: &Filter, look: &Look, target: &AnyObject) {
         self.sort.setMenu(&sort_menu(mtm, filter, target));
-        self.layout.setSelectedIndex(isize::from(filter.list));
+        self.layout.setSelectedIndex(isize::from(filter.list || filter.playlist.is_some()));
         widgets::prominent(&self.add, &look.colors);
     }
 
     // Sorting, the layout and the search are about the library; other pages have nothing to sort.
     pub fn enable(&self, library: bool, playlist: bool) {
         self.sort.setEnabled(library && !playlist);
-        self.layout.setEnabled(library);
+        self.layout.setEnabled(library && !playlist);
         self.search.setEnabled(library);
     }
 

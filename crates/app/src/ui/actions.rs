@@ -281,6 +281,12 @@ define_class!(
             later(Ui::show_workshop);
         }
 
+        #[unsafe(method(workshopMature:))]
+        fn workshop_mature(&self, sender: &NSButton) {
+            let mature = sender.state() == NSControlStateValueOn;
+            patch(json!({ "workshop_show_mature_results": mature }));
+        }
+
         #[unsafe(method(workshopSearch:))]
         fn workshop_search(&self, _sender: Option<&AnyObject>) {
             later(|ui, _| {
@@ -401,9 +407,34 @@ define_class!(
             }
         }
 
+        #[unsafe(method(libraryItemAction:))]
+        fn library_item_action(&self, sender: &NSMenuItem) {
+            super::library_actions::handle(self.mtm(), sender);
+        }
+
         #[unsafe(method(playlistAction:))]
         fn playlist_action(&self, sender: &NSMenuItem) {
             super::playlists::handle(self.mtm(), sender);
+        }
+
+        #[unsafe(method(addPlaylistMember:))]
+        fn add_playlist_member(&self, _sender: &NSButton) {
+            super::playlists::add_wallpaper(self.mtm());
+        }
+
+        #[unsafe(method(assignPlaylistMenu:))]
+        fn assign_playlist_menu(&self, sender: &NSButton) {
+            super::playlists::show_assignments(sender);
+        }
+
+        #[unsafe(method(stopPlaylist:))]
+        fn stop_playlist(&self, _sender: &NSButton) {
+            super::playlists::stop_selected();
+        }
+
+        #[unsafe(method(editPlaylist:))]
+        fn edit_playlist(&self, _sender: &NSButton) {
+            super::playlists::edit_selected(self.mtm());
         }
 
         #[unsafe(method(showPlaylistActions:))]

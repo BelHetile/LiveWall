@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -52,7 +52,7 @@ const TARGET_INSET: CGFloat = 10.0;
 const TARGET_BORDER: CGFloat = 3.0;
 const TOP: CGFloat = 14.0;
 const CHIPS_TOP: CGFloat = 10.0;
-const PLAYLIST_ROOM: CGFloat = 76.0;
+const PLAYLIST_ROOM: CGFloat = 126.0;
 const CHIPS_ROOM: CGFloat = 52.0;
 const DRAG_START: CGFloat = 5.0;
 const LIFTED: CGFloat = 170.0;
@@ -112,6 +112,161 @@ fn clock(seconds: f64) -> String {
     return format!("{minutes}:{seconds:02}");
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ListGeometry {
+    name_x: CGFloat,
+    name_width: CGFloat,
+    art_x: CGFloat,
+    columns: [Option<(CGFloat, CGFloat)>; 4],
+}
+
+fn list_geometry(width: CGFloat, ranked: bool) -> ListGeometry {
+    let extra = if ranked { 30.0 } else { 0.0 };
+    let name_x = ROW_ART + 24.0 + extra;
+    let available = (width - name_x - 12.0).max(0.0);
+    // Keep the title legible; drop secondary columns at smaller widths.
+    let widths = if available >= 480.0 {
+        [82.0, 100.0, 72.0, 96.0]
+    } else if available >= 330.0 {
+        [82.0, 0.0, 72.0, 88.0]
+    } else if available >= 220.0 {
+        [0.0, 0.0, 72.0, 0.0]
+    } else {
+        [0.0; 4]
+    };
+    let reserved: CGFloat = widths.iter().filter(|width| **width > 0.0).map(|width| width + 8.0).sum();
+    let name_width = (available - reserved).max(60.0);
+    let mut next = name_x + name_width + 8.0;
+    let columns = widths.map(|width| {
+        if width == 0.0 {
+            return None;
+        }
+        let cell = Some((next, width));
+        next += width + 8.0;
+        cell
+    });
+    ListGeometry { name_x, name_width, art_x: 10.0 + extra, columns }
+}
+
+// Departing rows still in the visible Library may animate out when a filter
+// changes. An item missing from the locked projection must disappear now.
+fn remove_departure(sealing: bool, allowed: Option<&HashSet<ItemId>>, id: ItemId) -> bool {
+    sealing || allowed.is_some_and(|ids| !ids.contains(&id))
+}
+
+#[derive(Clone, Copy)]
+struct RowContext<'a> {
+    list: bool,
+    rank: Option<usize>,
+    current: bool,
+    schedule: Option<&'a str>,
+    calendar: bool,
+}
+
+struct RowDetails {
+    rank: Retained<NSTextField>,
+    columns: [Retained<NSTextField>; 4],
+    ranked: bool,
+}
+
+impl RowDetails {
+    fn new(mtm: MainThreadMarker) -> Self {
+        let rank = widgets::raw_label(mtm, "", 12.0, &Weight::Medium, &NSColor::secondaryLabelColor());
+        rank.setAlignment(NSTextAlignment::Center);
+        let columns = std::array::from_fn(|_| {
+            widgets::raw_label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor())
+        });
+        for field in &columns {
+            field.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+        }
+        Self { rank, columns, ranked: false }
+    }
+
+    fn place(&self, list: bool, geometry: ListGeometry) {
+        self.rank.setHidden(!list || !self.ranked);
+        self.rank.setFrame(CGRect::new(CGPoint::new(1.0, 30.0), CGSize::new(35.0, 19.0)));
+        for (field, coords) in self.columns.iter().zip(geometry.columns) {
+            field.setHidden(!list || coords.is_none());
+            if let Some((x, width)) = coords {
+                field.setFrame(CGRect::new(CGPoint::new(x, 30.0), CGSize::new(width, 18.0)));
+            }
+        }
+    }
+
+    fn remove(&self) {
+        self.rank.removeFromSuperview();
+        for field in &self.columns {
+            field.removeFromSuperview();
+        }
+    }
+}
+
+struct ListHeader {
+    view: Retained<NSView>,
+    rank: Retained<NSTextField>,
+    name: Retained<NSTextField>,
+    columns: [Retained<NSTextField>; 4],
+}
+
+impl ListHeader {
+    fn new(mtm: MainThreadMarker) -> Self {
+        let view = NSView::new(mtm);
+        let label = |title| widgets::label(mtm, title, 11.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
+        let rank = widgets::raw_label(mtm, "#", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
+        let name = label("Name");
+        let columns = ["Type", "Folder", "Size", "Added"].map(label);
+        view.addSubview(&rank);
+        view.addSubview(&name);
+        for column in &columns {
+            view.addSubview(column);
+        }
+        view.setHidden(true);
+        Self { view, rank, name, columns }
+    }
+
+    fn place(&self, width: CGFloat, y: CGFloat, list: bool, ranked: bool, calendar: bool) {
+        self.view.setHidden(!list);
+        if !list {
+            return;
+        }
+        let geometry = list_geometry(width, ranked);
+        self.view.setFrame(CGRect::new(CGPoint::new(PADDING, y), CGSize::new(width, 25.0)));
+        self.rank.setHidden(!ranked);
+        self.rank.setFrame(CGRect::new(CGPoint::new(8.0, 4.0), CGSize::new(22.0, 16.0)));
+        self.name.setFrame(CGRect::new(CGPoint::new(geometry.name_x, 4.0), CGSize::new(geometry.name_width, 16.0)));
+        self.columns[3].setStringValue(&widgets::ns(if calendar { "Schedule" } else { "Added" }));
+        for (field, coords) in self.columns.iter().zip(geometry.columns) {
+            field.setHidden(coords.is_none());
+            if let Some((x, width)) = coords {
+                field.setFrame(CGRect::new(CGPoint::new(x, 4.0), CGSize::new(width, 16.0)));
+            }
+        }
+    }
+}
+
+fn schedule_labels(playlist: &crate::model::Playlist) -> HashMap<ItemId, String> {
+    use crate::model::PlaylistSchedule;
+    let mut labels: HashMap<ItemId, Vec<String>> = HashMap::new();
+    match &playlist.schedule {
+        PlaylistSchedule::Daily { slots } => {
+            let time = |minute: u16| format!("{:02}:{:02}", minute / 60, minute % 60);
+            for (at, slot) in slots.iter().enumerate() {
+                let end = slots.get(at + 1).map_or(1440, |next| next.start_minute);
+                labels.entry(slot.item).or_default().push(format!("{}–{}", time(slot.start_minute), time(end)));
+            }
+        }
+        PlaylistSchedule::Weekly { days } => {
+            for (day, id) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].into_iter().zip(days) {
+                if let Some(id) = id {
+                    labels.entry(*id).or_default().push(tr(day));
+                }
+            }
+        }
+        _ => {}
+    }
+    labels.into_iter().map(|(id, labels)| (id, labels.join(" · "))).collect()
+}
+
 pub struct TileIvars {
     index: Cell<usize>,
     ident: ItemId,
@@ -139,6 +294,7 @@ pub struct TileIvars {
     ready: Cell<bool>,
     put: RefCell<Option<Retained<NSButton>>>,
     pressed: Cell<Option<CGPoint>>,
+    details: RefCell<Option<RowDetails>>,
 }
 
 define_class!(
@@ -155,7 +311,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let index = self.ivars().index.get();
+            let Some(index) = super::library_actions::visible_index(self.ivars().ident) else { return };
             self.ivars().pressed.set(Some(event.locationInWindow()));
             crate::ui::focus();
             crate::ui::select(Some(index));
@@ -169,16 +325,26 @@ define_class!(
             self.lift(event);
         }
 
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().pressed.set(None);
+        }
+
         #[unsafe(method(put:))]
         fn put(&self, _sender: Option<&AnyObject>) {
-            actions::apply(self.ivars().index.get());
+            if let Some(index) = super::library_actions::visible_index(self.ivars().ident) {
+                actions::apply(index);
+            }
         }
 
         #[unsafe(method_id(menuForEvent:))]
         fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
-            let index = self.ivars().index.get();
-            crate::ui::select(Some(index));
-            menus::context_menu(self.mtm(), index)
+            if let Some(index) = super::library_actions::visible_index(self.ivars().ident) {
+                crate::ui::select(Some(index));
+                menus::context_menu(self.mtm(), index)
+            } else {
+                None
+            }
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -217,6 +383,10 @@ impl TileView {
     fn lift(&self, event: &NSEvent) {
         let ivars = self.ivars();
         let Some(origin) = ivars.pressed.get() else { return };
+        if super::library_actions::visible_index(ivars.ident).is_none() {
+            ivars.pressed.set(None);
+            return;
+        }
         let now = event.locationInWindow();
         if (now.x - origin.x).hypot(now.y - origin.y) < DRAG_START {
             return;
@@ -327,6 +497,7 @@ impl TileView {
             ready: Cell::new(item.playable),
             put: RefCell::new(None),
             pressed: Cell::new(None),
+            details: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
@@ -355,14 +526,59 @@ impl TileView {
         return this;
     }
 
+    fn row_details(&self, library: &Library, index: usize, row: RowContext<'_>) {
+        let RowContext { list, rank, current, schedule, calendar } = row;
+        let mut details = self.ivars().details.borrow_mut();
+        if !list {
+            if let Some(old) = details.take() {
+                old.remove();
+            }
+            return;
+        }
+        let details = details.get_or_insert_with(|| {
+            let details = RowDetails::new(self.mtm());
+            self.addSubview(&details.rank);
+            for column in &details.columns {
+                self.addSubview(column);
+            }
+            details
+        });
+        let item = &library.items[index];
+        details.ranked = rank.is_some();
+        let rank = rank.map_or_else(String::new, |ordinal| {
+            if current { format!("▶ {}", ordinal + 1) } else { (ordinal + 1).to_string() }
+        });
+        details.rank.setStringValue(&widgets::raw(&rank));
+        let folder =
+            item.folder.and_then(|folder| library.folders.get(folder)).cloned().unwrap_or_else(|| tr("Unfiled"));
+        let size = if item.bytes > 0 { super::state::size_text(item.bytes) } else { "—".into() };
+        let added = if calendar {
+            schedule.unwrap_or("—").to_owned()
+        } else {
+            item.added.to_zoned(jiff::tz::TimeZone::system()).strftime("%-d.%m.%Y").to_string()
+        };
+        for (label, value) in details.columns.iter().zip([tr(kind_name(item.kind)), folder, size, added]) {
+            if label.stringValue().to_string() != value {
+                label.setStringValue(&widgets::raw(&value));
+            }
+            label.setToolTip(Some(&widgets::raw(&value)));
+        }
+        details.rank.setToolTip(current.then(|| widgets::ns("Now Playing")).as_deref());
+    }
+
     fn place(&self, frame: CGRect, list: bool, animate: bool) {
         let ivars = self.ivars();
         ivars.list.set(list);
         let animate = animate && !ivars.fresh.replace(false);
         let width = frame.size.width;
         let chips = ivars.chips.fittingSize();
+        let geometry = list_geometry(width, ivars.details.borrow().as_ref().is_some_and(|details| details.ranked));
+        let detailed = list && geometry.columns.iter().any(Option::is_some);
+        if let Some(details) = ivars.details.borrow().as_ref() {
+            details.place(list, geometry);
+        }
         let (art, radius) = if list {
-            (CGRect::new(CGPoint::new(10.0, 9.0), CGSize::new(ROW_ART, ROW_ART * TILE_ASPECT)), 8.0)
+            (CGRect::new(CGPoint::new(geometry.art_x, 9.0), CGSize::new(ROW_ART, ROW_ART * TILE_ASPECT)), 8.0)
         } else {
             (CGRect::new(CGPoint::ZERO, CGSize::new(width, width * TILE_ASPECT)), RADIUS)
         };
@@ -373,12 +589,20 @@ impl TileView {
         let border = if list { 0.0 } else { 3.0 };
         let highlight = CGRect::new(CGPoint::ZERO, frame.size);
         let (name, meta, chip_frame) = if list {
-            let text = ROW_ART + 24.0;
-            let room = (width - text - chips.width - 28.0).max(80.0);
+            let text = geometry.name_x;
+            let room = if detailed { geometry.name_width } else { (width - text - chips.width - 28.0).max(60.0) };
+            let chip_frame = if detailed {
+                CGRect::new(CGPoint::new(text, 41.0), CGSize::new(chips.width.min(room), chips.height))
+            } else {
+                CGRect::new(
+                    CGPoint::new((width - chips.width - 14.0).max(text), (ROW_HEIGHT - chips.height) / 2.0),
+                    chips,
+                )
+            };
             (
                 CGRect::new(CGPoint::new(text, 21.0), CGSize::new(room, 18.0)),
                 CGRect::new(CGPoint::new(text, 41.0), CGSize::new(room, 15.0)),
-                CGRect::new(CGPoint::new(width - chips.width - 14.0, (ROW_HEIGHT - chips.height) / 2.0), chips),
+                chip_frame,
             )
         } else {
             let top = art.size.height + 9.0;
@@ -389,6 +613,7 @@ impl TileView {
             )
         };
         let layers = {
+            ivars.meta.setHidden(detailed && chips.width > 0.0);
             let plate = ivars.plate.clone();
             let clip = ivars.clip.clone();
             let image = ivars.image.clone();
@@ -671,6 +896,7 @@ pub struct WallIvars {
     document: Retained<DocumentView>,
     kinds: Retained<NSSegmentedControl>,
     playlist: super::playlists::Header,
+    list_header: ListHeader,
     counted: RefCell<Vec<(Option<ItemKind>, usize)>>,
     welcome: Retained<NSView>,
     empty: Retained<NSView>,
@@ -683,6 +909,8 @@ pub struct WallIvars {
     shown: RefCell<(Vec<ItemId>, bool)>,
     unlocked: Cell<bool>,
     list: Cell<bool>,
+    ranked: Cell<bool>,
+    calendar: Cell<bool>,
     columns: Cell<usize>,
     keyboard: Cell<bool>,
     last_width: Cell<CGFloat>,
@@ -705,6 +933,11 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            drop::paste();
         }
 
         #[unsafe(method(keyDown:))]
@@ -891,6 +1124,8 @@ impl WallView {
         document.addSubview(&kinds);
         let playlist = super::playlists::Header::new(mtm, target);
         document.addSubview(&playlist.view);
+        let list_header = ListHeader::new(mtm);
+        document.addSubview(&list_header.view);
         let welcome = welcome(mtm, target);
         welcome.setHidden(true);
         welcome.setAlphaValue(0.0);
@@ -921,6 +1156,7 @@ impl WallView {
             document,
             kinds,
             playlist,
+            list_header,
             counted: RefCell::new(Vec::new()),
             welcome: widgets::view(&welcome),
             empty: widgets::view(&empty),
@@ -933,6 +1169,8 @@ impl WallView {
             shown: RefCell::new((Vec::new(), false)),
             unlocked: Cell::new(false),
             list: Cell::new(false),
+            ranked: Cell::new(false),
+            calendar: Cell::new(false),
             columns: Cell::new(1),
             keyboard: Cell::new(false),
             last_width: Cell::new(0.0),
@@ -1113,10 +1351,13 @@ impl WallView {
         }
         ivars.tiles.borrow_mut().clear();
         *ivars.shown.borrow_mut() = (Vec::new(), false);
-        ivars.playlist.sync(None, false);
+        ivars.playlist.clear();
+        ivars.ranked.set(false);
+        ivars.calendar.set(false);
     }
 
     pub fn release_artwork(&self) {
+        self.ivars().playlist.release_artwork();
         crate::engine::layer::without_actions(|| {
             for tile in self.ivars().tiles.borrow().iter() {
                 let ivars = tile.ivars();
@@ -1136,15 +1377,38 @@ impl WallView {
     ) {
         let mtm = self.mtm();
         let ivars = self.ivars();
-        let (scope, list) = (filter.scope, filter.list);
+        let (scope, list) = (filter.scope, filter.playlist.is_some() || filter.list);
         let playlist = filter.playlist.and_then(|id| library.playlist(id));
+        let ranked = playlist.is_some();
+        let calendar = playlist.is_some_and(|list| {
+            matches!(
+                list.schedule,
+                crate::model::PlaylistSchedule::Daily { .. } | crate::model::PlaylistSchedule::Weekly { .. }
+            )
+        });
+        let rank_map: HashMap<_, _> = playlist
+            .into_iter()
+            .flat_map(|list| list.items.iter().copied().enumerate().map(|(at, id)| (id, at)))
+            .collect();
+        let schedule = playlist.map(schedule_labels).unwrap_or_default();
+        let current = playlist
+            .filter(|list| library.effective_playlist(library.current) == Some(list.id))
+            .and_then(|_| library.effective(library.current))
+            .map(|index| library.items[index].id);
+        let header_changed = (ivars.ranked.replace(ranked) != ranked) | (ivars.calendar.replace(calendar) != calendar);
         let assigned =
             playlist.is_some_and(|list| library.playlist_bindings.iter().any(|(_, id)| *id == Some(list.id)));
-        let moved = ivars.playlist.sync(playlist, assigned) | self.show_kinds(filter.counts(library), filter.kind);
+        let moved =
+            ivars.playlist.sync(library, playlist, assigned) | self.show_kinds(filter.counts(library), filter.kind);
         let key = (visible.iter().map(|index| library.items[*index].id).collect::<Vec<_>>(), list);
         let morph = *ivars.shown.borrow() != key;
         let sealing = ivars.unlocked.replace(library.unlocked) && !library.unlocked;
         *ivars.shown.borrow_mut() = key;
+        let allowed: Option<HashSet<_>> =
+            (!library.unlocked).then(|| library.items.iter().map(|item| item.id).collect());
+        if let Some(ids) = &allowed {
+            self.purge_inaccessible_tiles(ids);
+        }
         self.show_downloads(&library.downloads);
         let mut previous: HashMap<ItemId, Retained<TileView>> = ivars
             .tiles
@@ -1158,23 +1422,36 @@ impl WallView {
         let mut tiles: Vec<Retained<TileView>> = Vec::with_capacity(visible.len());
         let mut entering: Vec<Retained<TileView>> = Vec::new();
         for index in visible {
-            if let Some(tile) = previous.remove(&library.items[*index].id) {
+            let id = library.items[*index].id;
+            let row = RowContext {
+                list,
+                rank: rank_map.get(&id).copied(),
+                current: current == Some(id),
+                schedule: schedule.get(&id).map(String::as_str),
+                calendar,
+            };
+            if let Some(tile) = previous.remove(&id) {
                 tile.content(library, *index, scope, theme);
+                tile.row_details(library, *index, row);
                 tiles.push(tile);
                 continue;
             }
             let tile = TileView::new(mtm, *index, library, scope, theme);
+            tile.row_details(library, *index, row);
             tile.setAlphaValue(0.0);
             ivars.document.addSubview(&tile);
             entering.push(tile.clone());
             tiles.push(tile);
         }
         for tile in previous.into_values() {
-            if sealing {
+            if remove_departure(sealing, allowed.as_ref(), tile.ivars().ident) {
                 tile.removeFromSuperview();
             } else {
                 tile.fade(false);
             }
+        }
+        if morph {
+            self.order_tile_subviews(&tiles);
         }
         *ivars.tiles.borrow_mut() = tiles;
         ivars.list.set(list);
@@ -1188,11 +1465,37 @@ impl WallView {
         self.appear(&ivars.welcome, bare);
         self.appear(&ivars.empty, visible.is_empty() && !bare);
         self.set_selected(selected);
-        self.relayout(morph || moved, morph);
+        self.relayout(morph || moved || header_changed, morph);
         for tile in entering {
             tile.fade(true);
         }
         self.rehover();
+    }
+
+    fn purge_inaccessible_tiles(&self, ids: &HashSet<ItemId>) {
+        // Previous filter animations can outlive their entries in `tiles`.
+        // Purge them as well if a folder became private while already locked.
+        for view in self.ivars().document.subviews() {
+            if let Some(tile) = view.downcast_ref::<TileView>()
+                && remove_departure(false, Some(ids), tile.ivars().ident)
+            {
+                tile.removeFromSuperview();
+            }
+        }
+    }
+
+    fn order_tile_subviews(&self, tiles: &[Retained<TileView>]) {
+        // AppKit/AX traverses subviews in their actual order. Moving frames
+        // alone leaves VoiceOver reading an old playlist order after a swap.
+        let document = &self.ivars().document;
+        let active: HashSet<_> = tiles.iter().map(|tile| tile.ivars().ident).collect();
+        let mut ordered: Vec<Retained<NSView>> = document
+            .subviews()
+            .into_iter()
+            .filter(|view| view.downcast_ref::<TileView>().is_none_or(|tile| !active.contains(&tile.ivars().ident)))
+            .collect();
+        ordered.extend(tiles.iter().map(|tile| widgets::view(tile)));
+        document.setSubviews(&NSArray::from_retained_slice(&ordered));
     }
 
     fn show_downloads(&self, downloads: &[Download]) {
@@ -1339,6 +1642,8 @@ impl WallView {
         kinds.origin.y = CHIPS_TOP + playlist_room;
         ivars.kinds.setFrame(kinds);
         let top = playlist_room + if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
+        ivars.list_header.place(usable, top, list, ivars.ranked.get(), ivars.calendar.get());
+        let top = top + if list { 30.0 } else { 0.0 };
         for (position, view) in tiles.iter().enumerate() {
             let column = (position % columns) as CGFloat;
             let row = (position / columns) as CGFloat;
@@ -1355,5 +1660,30 @@ impl WallView {
         let total = top + rows * (height + gap) + PADDING + player::ROOM;
         let visible = ivars.scroll.contentSize().height;
         ivars.document.setFrameSize(CGSize::new(width, total.max(visible)));
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    #[test]
+    fn departing_tile_never_fades_after_disappearing_from_locked_projection() {
+        let public = ItemId::new_v4();
+        let newly_private = ItemId::new_v4();
+        let allowed = HashSet::from([public]);
+        assert!(!remove_departure(false, Some(&allowed), public));
+        assert!(remove_departure(false, Some(&allowed), newly_private));
+        assert!(remove_departure(true, Some(&allowed), public));
+        assert!(!remove_departure(false, None, newly_private));
+    }
+
+    #[test]
+    fn list_columns_adapt_to_compact_width_and_keep_playlist_rank() {
+        let wide = list_geometry(900.0, true);
+        assert!(wide.columns.iter().all(Option::is_some));
+        let compact = list_geometry(300.0, true);
+        assert!(compact.columns.iter().all(Option::is_none));
+        assert!(compact.name_width >= 60.0);
+        assert!(wide.art_x > list_geometry(900.0, false).art_x);
     }
 }

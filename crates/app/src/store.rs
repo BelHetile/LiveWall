@@ -113,6 +113,7 @@ mod tests {
                 auto_rotate: Some(false),
                 shuffle: Some(true),
                 interval_minutes: Some(7),
+                ..PlaylistEdit::default()
             })
             .unwrap();
         library.placement.default = Assignment { item: Some(id), playlist: Some(list), ..Assignment::default() };

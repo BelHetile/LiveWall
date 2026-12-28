@@ -11,6 +11,9 @@ use uuid::Uuid;
 use crate::media::{limiter, probe, thumb};
 use crate::model::{Item, ItemKind};
 
+mod guarded;
+pub use guarded::{ImportError, StagedUserImport};
+
 const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

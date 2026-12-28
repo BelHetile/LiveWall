@@ -4,17 +4,20 @@ mod dialogs;
 mod drop;
 mod inspector;
 mod knobs;
+mod library_actions;
 mod menus;
 mod navigation;
 mod pages;
 pub(crate) mod palette;
 mod player;
+mod playlist_editor;
 mod playlists;
 mod settings;
 mod sidebar;
 mod signin;
 mod stage;
 mod state;
+pub(crate) mod status_popover;
 mod toolbar;
 pub(crate) mod updates;
 mod view;
@@ -92,6 +95,7 @@ struct Ui {
     seen: bool,
     stale: bool,
     ticker: Option<Retained<NSTimer>>,
+    countdown_ticker: Option<Retained<NSTimer>>,
     window: Retained<NSWindow>,
     split: Retained<NSSplitViewController>,
 }
@@ -146,6 +150,8 @@ impl Ui {
         let known: Option<HashSet<ItemId>> =
             self.awaiting.then(|| self.library.items.iter().map(|item| item.id).collect());
         let (locked_now, playlist_lost) = self.prepare_privacy_projection(&library);
+        library_actions::cancel_hidden_sheet(self, &library);
+        cancel_timer(self.countdown_ticker.take());
         self.library = library;
         self.values = values;
         self.hotkeys = hotkeys;
@@ -186,11 +192,14 @@ impl Ui {
         let restyle = self.look.differs(&look);
         let styles_changed = self.look.names() != look.names();
         if styles_changed && let Some(settings) = self.settings.take() {
-            let tab = settings.window.isVisible().then(|| settings.tab());
+            let position = settings.window.isVisible().then(|| (settings.tab(), settings.scroll_fraction()));
             settings.close();
             settings.window.orderOut(None);
-            if let Some(tab) = tab {
-                later(move |ui, mtm| ui.show_settings(mtm, Some(tab)));
+            if let Some((tab, fraction)) = position {
+                later(move |ui, mtm| {
+                    ui.show_settings(mtm, Some(tab));
+                    ui.settings(mtm).restore_scroll(fraction);
+                });
             }
         }
         if !self.seen && (locked_now || playlist_lost) {
@@ -233,7 +242,17 @@ impl Ui {
 
     fn sync_workshop_activity(&mut self) {
         if let Some(workshop) = &mut self.workshop {
-            workshop.set_active(self.seen && self.pages.page == Page::Workshop);
+            let active = self.seen && self.pages.page == Page::Workshop;
+            if !active {
+                workshop.set_active(false);
+            }
+            workshop.sync_maturity(
+                self.values.get("workshop_show_mature_results").and_then(Value::as_bool).unwrap_or(false),
+            );
+            if active {
+                workshop.set_active(true);
+                workshop.open_once();
+            }
         }
     }
 
@@ -301,6 +320,12 @@ impl Ui {
             (false, true) => cancel_timer(self.ticker.take()),
             _ => {}
         }
+        let delay = countdown_delay(self.seen && self.pages.page != Page::Stage && !poll, self.library.next_change);
+        match (delay, self.countdown_ticker.is_some()) {
+            (Some(delay), false) => self.countdown_ticker = Some(schedule_block(delay, false, refresh_countdown)),
+            (None, true) => cancel_timer(self.countdown_ticker.take()),
+            _ => {}
+        }
     }
 
     fn playlist_page(&self) -> bool {
@@ -350,7 +375,10 @@ impl Ui {
         self.toolbar.sync(mtm, &self.filter, &self.look, &self.actions);
         self.toolbar.enable(page == Page::Library, self.filter.playlist.is_some());
         self.sidebar.sync(&self.library, &self.filter, page);
-        self.pages.tint(&self.library, true);
+        self.pages.tint(
+            &self.library,
+            self.values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true),
+        );
         let muted = self.values.get("muted").and_then(Value::as_bool).unwrap_or(true);
         self.pages.player.sync(&self.library, &self.filter, theme, muted, &self.actions);
         match page {
@@ -527,6 +555,7 @@ impl Ui {
 impl Drop for Ui {
     fn drop(&mut self) {
         cancel_timer(self.ticker.take());
+        cancel_timer(self.countdown_ticker.take());
         self.pages.stage.set_seen(false);
     }
 }
@@ -632,6 +661,53 @@ pub fn file_failed(reason: &str) {
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
         dialogs::notice(&trf("Couldn’t copy the file: %@", &[text(reason)]));
     }
+}
+
+fn countdown_delay(visible: bool, next: Option<f64>) -> Option<f64> {
+    let next = next.filter(|seconds| visible && seconds.is_finite() && *seconds >= 0.0)?;
+    let remainder = next % 60.0;
+    // The label rounds up to whole minutes, so refresh at its next boundary.
+    Some(if next < 0.2 {
+        0.25
+    } else if remainder < 0.05 {
+        60.0
+    } else {
+        (remainder + 0.05).clamp(0.25, 60.0)
+    })
+}
+
+fn replace_next_preview(
+    displayed: &mut Option<ItemId>,
+    actual: Option<ItemId>,
+    visible: impl FnOnce(ItemId) -> bool,
+) -> bool {
+    let next = actual.filter(|id| visible(*id));
+    let changed = *displayed != next;
+    *displayed = next;
+    changed
+}
+
+fn refresh_countdown() {
+    update(|ui, _| {
+        ui.countdown_ticker.take();
+        if ui.seen
+            && let Some((next, waiting, preview)) =
+                app::with(|app| (app.next_change(), app.playlist_waiting_video(), app.playlist_next_preview()))
+        {
+            ui.library.next_change = next;
+            ui.library.waiting_playlist_video = waiting;
+            ui.pages.player.sync_status(&ui.library);
+            let visible = &ui.library.items;
+            if replace_next_preview(&mut ui.library.next_playlist_item, preview, |id| {
+                visible.iter().any(|item| item.id == id)
+            }) {
+                // A calendar boundary may leave the current wallpaper unchanged.
+                // Update only the next artwork, not the entire Library.
+                ui.pages.player.sync_next(&ui.library);
+            }
+        }
+        ui.tick();
+    });
 }
 
 pub fn changed() {
@@ -947,6 +1023,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         seen: false,
         stale: true,
         ticker: None,
+        countdown_ticker: None,
         window,
         split,
     };
@@ -987,7 +1064,11 @@ pub fn relocalize() {
         };
         let visible = old.window.isVisible();
         let frame = old.window.frame();
-        let tab = old.settings.as_ref().filter(|settings| settings.window.isVisible()).map(settings::Settings::tab);
+        let settings_position = old
+            .settings
+            .as_ref()
+            .filter(|settings| settings.window.isVisible())
+            .map(|settings| (settings.tab(), settings.scroll_fraction()));
         let selected = old.selected.and_then(|index| old.library.items.get(index)).map(|item| item.id);
         let folder = old.filter.folder.and_then(|index| old.library.folder_ids.get(index)).copied();
         let playlist = old.filter.playlist;
@@ -1031,8 +1112,9 @@ pub fn relocalize() {
             } else if page != Page::Library {
                 ui.go(mtm, sidebar::Place::Page(page));
             }
-            if let Some(tab) = tab {
+            if let Some((tab, fraction)) = settings_position {
                 ui.show_settings(mtm, Some(tab));
+                ui.settings(mtm).restore_scroll(fraction);
             }
         });
     });
@@ -1040,6 +1122,10 @@ pub fn relocalize() {
 
 pub fn reopen() {
     later(Ui::open);
+}
+
+pub(crate) fn open_settings() {
+    later(|ui, mtm| ui.show_settings(mtm, None));
 }
 
 #[cfg(test)]
@@ -1055,6 +1141,29 @@ mod tests {
         assert!(playlist_projection_lost(false, [a, b], [b]));
         assert!(!playlist_projection_lost(false, [a, b], [b, a]));
         assert!(!playlist_projection_lost(true, [a, b], [b]));
+    }
+
+    #[test]
+    fn next_preview_updates_on_held_calendar_boundary_and_clears_hidden_id() {
+        let a = ItemId::new_v4();
+        let b = ItemId::new_v4();
+        let mut displayed = Some(a);
+        assert!(replace_next_preview(&mut displayed, Some(b), |_| true));
+        assert_eq!(displayed, Some(b));
+        assert!(!replace_next_preview(&mut displayed, Some(b), |_| true));
+        assert!(replace_next_preview(&mut displayed, Some(b), |_| false));
+        assert_eq!(displayed, None);
+        assert!(!replace_next_preview(&mut displayed, None, |_| true));
+    }
+
+    #[test]
+    fn countdown_refresh_only_when_visible_and_at_real_minute_boundaries() {
+        assert_eq!(countdown_delay(false, Some(90.0)), None);
+        assert_eq!(countdown_delay(true, None), None);
+        assert_eq!(countdown_delay(true, Some(f64::NAN)), None);
+        assert_eq!(countdown_delay(true, Some(120.0)), Some(60.0));
+        assert_eq!(countdown_delay(true, Some(0.01)), Some(0.25));
+        assert!((countdown_delay(true, Some(90.0)).unwrap() - 30.05).abs() < 0.001);
     }
 
     #[test]

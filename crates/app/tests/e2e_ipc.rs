@@ -127,9 +127,53 @@ fn ipc_library_import_to_private_folder_never_uses_public_storage() {
         );
     }
     assert_eq!(std::fs::read(&source).unwrap(), original);
+    let managed_bytes = std::fs::read(wallpaper).unwrap();
+    let thumb = private.join("Thumbs").join(format!("{id}.jpg"));
+    let thumb_bytes = std::fs::read(&thumb).unwrap();
+    let alias = sandbox.path().join("managed-private-alias.png");
+    std::os::unix::fs::symlink(wallpaper, &alias).unwrap();
+    let hardlink = sandbox.path().join("managed-private-hardlink.png");
+    std::fs::hard_link(wallpaper, &hardlink).unwrap();
+    let refuse_managed = || {
+        for path in [wallpaper, alias.as_path(), hardlink.as_path()] {
+            let request = Request::LibraryAdd { paths: vec![path.to_string_lossy().into_owned()], folder: None };
+            let ResponseBody::Err(body) = sandbox.request(request).body else {
+                panic!("managed source was copied into public storage")
+            };
+            assert_eq!(body.code, ErrorCode::Locked);
+            assert!(
+                !body.message.contains(id)
+                    && !body.message.contains("disposable.png")
+                    && !body.message.contains(path.to_string_lossy().as_ref()),
+                "rejection disclosed managed asset"
+            );
+        }
+        for name in ["Wallpapers", "Thumbs"] {
+            assert_eq!(std::fs::read_dir(sandbox.data_dir().join(name)).unwrap().count(), 0);
+        }
+        assert_eq!(std::fs::read(wallpaper).unwrap(), managed_bytes);
+        assert_eq!(std::fs::read(&thumb).unwrap(), thumb_bytes);
+    };
+    // A managed-source path is not a new external import, even while unlocked.
+    refuse_managed();
     sandbox.quit();
     sandbox.launch();
     assert_eq!(sandbox.ok(Request::LibraryList)["items"], serde_json::json!([]));
+    refuse_managed();
+    assert_eq!(sandbox.ok(Request::LibraryList)["items"], serde_json::json!([]));
+    // The independently owned external original remains eligible for an
+    // explicit duplicate import, with a different managed UUID.
+    let external_hardlink = sandbox.path().join("external-original-hardlink.png");
+    std::fs::hard_link(&source, &external_hardlink).unwrap();
+    let duplicate =
+        sandbox.ok(Request::LibraryAdd { paths: vec![external_hardlink.to_string_lossy().into_owned()], folder: None });
+    assert_eq!(duplicate["added"], 1);
+    let public_id = duplicate["results"][0]["id"].as_str().unwrap();
+    assert_ne!(public_id, id);
+    sandbox.ok(Request::LibraryRemove { ids: vec![public_id.into()] });
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(std::fs::read(&external_hardlink).unwrap(), original);
+    refuse_managed();
     sandbox.quit();
 }
 

@@ -455,6 +455,99 @@ pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
     return Ok(out);
 }
 
+/// Recurring schedules use local civil time, not an absolute UTC offset. Weekly
+/// arrays start on Monday; a missing day has no explicit scheduled wallpaper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PlaylistSchedule {
+    #[default]
+    Timer,
+    Daily {
+        slots: Vec<DailySlot>,
+    },
+    Weekly {
+        days: [Option<String>; 7],
+    },
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DailySlot {
+    pub id: String,
+    #[serde(alias = "start_minute")]
+    pub start_minute: u16,
+    pub item: String,
+}
+
+impl<'de> Deserialize<'de> for PlaylistSchedule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Struct-shaped empty variants reject accidental fields too. Serde's
+        // internally tagged unit variants otherwise silently ignore extra fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+        enum Wire {
+            Timer {},
+            Daily { slots: Vec<DailySlot> },
+            Weekly { days: [Option<String>; 7] },
+            Manual {},
+        }
+        return Ok(match Wire::deserialize(deserializer)? {
+            Wire::Timer {} => Self::Timer,
+            Wire::Daily { slots } => Self::Daily { slots },
+            Wire::Weekly { days } => Self::Weekly { days },
+            Wire::Manual {} => Self::Manual,
+        });
+    }
+}
+
+impl PlaylistSchedule {
+    pub const MAX_DAILY_SLOTS: usize = 1440;
+
+    fn is_timer(&self) -> bool {
+        return matches!(self, Self::Timer);
+    }
+
+    /// Check the portable shape. The application additionally validates UUIDs,
+    /// membership, aggregate bounds, privacy and revision against its library.
+    pub fn validate_shape(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Daily { slots } => {
+                if slots.len() > Self::MAX_DAILY_SLOTS {
+                    return Err("a daily schedule supports at most 1440 slots");
+                }
+                if slots.first().is_some_and(|slot| slot.start_minute != 0) {
+                    return Err("a nonempty daily schedule must start at midnight (minute 0)");
+                }
+                let mut ids = std::collections::BTreeSet::new();
+                for slot in slots {
+                    if slot.start_minute >= 1440 {
+                        return Err("daily start minute must be between 0 and 1439");
+                    }
+                    if slot.id.trim().is_empty() || slot.item.trim().is_empty() || !ids.insert(&slot.id) {
+                        return Err("daily slot IDs must be unique and slot/item IDs must not be empty");
+                    }
+                }
+                if slots.windows(2).any(|pair| pair[0].start_minute >= pair[1].start_minute) {
+                    return Err("daily slot start minutes must be strictly increasing");
+                }
+            }
+            Self::Weekly { days } => {
+                if days.iter().flatten().any(|id| id.trim().is_empty()) {
+                    return Err("weekly item IDs must not be empty; use null for an unassigned day");
+                }
+            }
+            Self::Timer | Self::Manual => {}
+        }
+        return Ok(());
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "Serde skip_serializing_if requires an argument by reference")]
+fn is_false(value: &bool) -> bool {
+    return !*value;
+}
+
 fn playlist_interval_default() -> u32 {
     return 30;
 }
@@ -518,6 +611,18 @@ pub enum Request {
         shuffle: bool,
         #[serde(default = "playlist_auto_rotate_default")]
         auto_rotate: bool,
+        #[serde(default, skip_serializing_if = "PlaylistSchedule::is_timer")]
+        schedule: PlaylistSchedule,
+        #[serde(default, skip_serializing_if = "is_false")]
+        wait_video_end: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        change_while_paused: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        start_first: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<Transition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hotkey: Option<KeyCombo>,
     },
     PlaylistUpdate {
         id: String,
@@ -531,6 +636,22 @@ pub enum Request {
         shuffle: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_rotate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<PlaylistSchedule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_video_end: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_while_paused: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_first: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<Transition>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_transition: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hotkey: Option<KeyCombo>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_hotkey: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
@@ -790,6 +911,14 @@ mod tests {
                 interval_minutes: 15,
                 shuffle: true,
                 auto_rotate: false,
+                schedule: PlaylistSchedule::Daily {
+                    slots: vec![DailySlot { id: "slot".into(), start_minute: 0, item: "a".into() }],
+                },
+                wait_video_end: true,
+                change_while_paused: false,
+                start_first: true,
+                transition: Some(Transition { kind: Some(TransitionKind::Fade), ..Transition::default() }),
+                hotkey: Some(KeyCombo::new("r", vec![Modifier::Control, Modifier::Shift])),
             },
             Request::PlaylistUpdate {
                 id: "p".into(),
@@ -798,6 +927,16 @@ mod tests {
                 interval_minutes: Some(5),
                 shuffle: Some(false),
                 auto_rotate: Some(true),
+                schedule: Some(PlaylistSchedule::Weekly {
+                    days: [Some("a".into()), None, None, None, None, None, Some("b".into())],
+                }),
+                wait_video_end: Some(false),
+                change_while_paused: Some(true),
+                start_first: Some(false),
+                transition: None,
+                clear_transition: true,
+                hotkey: None,
+                clear_hotkey: true,
                 expected_revision: Some(7),
             },
             Request::PlaylistUpdate {
@@ -807,6 +946,14 @@ mod tests {
                 interval_minutes: None,
                 shuffle: None,
                 auto_rotate: None,
+                schedule: None,
+                wait_video_end: None,
+                change_while_paused: None,
+                start_first: None,
+                transition: None,
+                clear_transition: false,
+                hotkey: None,
+                clear_hotkey: false,
                 expected_revision: None,
             },
             Request::PlaylistDelete { id: "p".into(), expected_revision: Some(8) },
@@ -932,7 +1079,13 @@ mod tests {
                 items: vec![],
                 interval_minutes: 30,
                 shuffle: false,
-                auto_rotate: true
+                auto_rotate: true,
+                schedule: PlaylistSchedule::Timer,
+                wait_video_end: false,
+                change_while_paused: false,
+                start_first: false,
+                transition: None,
+                hotkey: None,
             }
         );
         let update = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-update","id":"p","items":[],"shuffle":false,"auto-rotate":false,"expected-revision":2}"#).unwrap().request;
@@ -945,6 +1098,14 @@ mod tests {
                 interval_minutes: None,
                 shuffle: Some(false),
                 auto_rotate: Some(false),
+                schedule: None,
+                wait_video_end: None,
+                change_while_paused: None,
+                start_first: None,
+                transition: None,
+                clear_transition: false,
+                hotkey: None,
+                clear_hotkey: false,
                 expected_revision: Some(2)
             }
         );
@@ -993,6 +1154,86 @@ mod tests {
             &br#"{"v":1,"cmd":"playlist-assign","playlist":"p","target":"invalid"}"#[..],
         ] {
             assert!(decode::<RequestEnvelope>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn schedule_shape_rejects_bad_minutes_order_duplicate_slots_and_empty_members() {
+        let slot = |id: &str, minute, item: &str| DailySlot { id: id.into(), start_minute: minute, item: item.into() };
+        let daily = |slots| PlaylistSchedule::Daily { slots };
+        assert!(daily(vec![]).validate_shape().is_ok());
+        assert!(daily(vec![slot("a", 0, "x"), slot("b", 1439, "x")]).validate_shape().is_ok());
+        for slots in [
+            vec![slot("a", 1, "x")],
+            vec![slot("a", 0, "x"), slot("a", 1, "x")],
+            vec![slot("a", 0, "x"), slot("b", 0, "y")],
+            vec![slot("a", 0, "x"), slot("b", 1440, "y")],
+            vec![slot("a", 0, "x"), slot("b", 120, "y"), slot("c", 60, "z")],
+            vec![slot("a", 0, " ")],
+            vec![slot("", 0, "x")],
+        ] {
+            assert!(daily(slots).validate_shape().is_err());
+        }
+        let full = (0..1440).map(|minute| slot(&minute.to_string(), minute, "x")).collect::<Vec<_>>();
+        assert!(daily(full.clone()).validate_shape().is_ok());
+        let mut too_many = full;
+        too_many.push(slot("overflow", 1439, "x"));
+        assert!(daily(too_many).validate_shape().is_err());
+        assert!(
+            PlaylistSchedule::Weekly { days: [Some("x".into()), None, None, None, None, None, Some("y".into())] }
+                .validate_shape()
+                .is_ok()
+        );
+        assert!(
+            PlaylistSchedule::Weekly { days: [None, None, None, None, None, None, Some(" ".into())] }
+                .validate_shape()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn calendar_wire_keeps_explicit_false_and_clear_distinct_from_absence() {
+        let wire = br#"{"v":1,"cmd":"playlist-update","id":"p","schedule":{"kind":"daily","slots":[{"id":"slot-a","start-minute":0,"item":"wall-a"},{"id":"slot-b","start-minute":120,"item":"wall-b"}]},"wait-video-end":false,"change-while-paused":true,"start-first":false,"clear-transition":true,"clear-hotkey":true,"expected-revision":7}"#;
+        let envelope = decode::<RequestEnvelope>(wire).unwrap();
+        assert!(matches!(&envelope.request, Request::PlaylistUpdate {
+            schedule: Some(PlaylistSchedule::Daily { slots }), wait_video_end: Some(false),
+            change_while_paused: Some(true), start_first: Some(false), transition: None, clear_transition: true,
+            hotkey: None, clear_hotkey: true, expected_revision: Some(7), ..
+        } if slots[1].start_minute == 120 && slots[1].item == "wall-b"));
+        assert_eq!(serde_json::to_value(envelope).unwrap(), serde_json::from_slice::<Value>(wire).unwrap());
+        let old = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-update","id":"p"}"#).unwrap();
+        assert!(matches!(
+            &old.request,
+            Request::PlaylistUpdate {
+                schedule: None,
+                wait_video_end: None,
+                change_while_paused: None,
+                start_first: None,
+                transition: None,
+                clear_transition: false,
+                hotkey: None,
+                clear_hotkey: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(old).unwrap(), json!({"v":1,"cmd":"playlist-update","id":"p"}));
+    }
+
+    #[test]
+    fn malformed_calendar_shape_does_not_silently_decode_as_timer() {
+        for schedule in [
+            json!({"kind":"unknown"}),
+            json!({"kind":"daily"}),
+            json!({"kind":"daily","slots":[{"id":"a","start-minute":-1,"item":"b"}]}),
+            json!({"kind":"daily","slots":[{"id":"a","start-minute":65536,"item":"b"}]}),
+            json!({"kind":"daily","slots":[{"id":"a","start-minute":0,"item":"b","extra":true}]}),
+            json!({"kind":"weekly","days":[null,null,null,null,null,null]}),
+            json!({"kind":"weekly","days":[null,null,null,null,null,null,null,null]}),
+            json!({"kind":"weekly","days":[null,null,null,null,null,null,42]}),
+            json!({"kind":"manual","slots":[]}),
+        ] {
+            let wire = encode(&json!({"v":1,"cmd":"playlist-create","name":"x","schedule":schedule}));
+            assert!(decode::<RequestEnvelope>(&wire).is_err(), "{schedule}");
         }
     }
 

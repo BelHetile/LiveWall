@@ -11,9 +11,9 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSClipView, NSColor, NSControlSize,
     NSControlStateValueOn, NSEvent, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment,
-    NSTextField, NSView, NSWorkspace,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSModalResponseCancel, NSPopUpButton,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution,
+    NSTextAlignment, NSTextField, NSView, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -686,7 +686,7 @@ impl Workshop {
             NSButton::checkboxWithTitle_target_action(
                 &widgets::ns("Mature Content"),
                 Some(target),
-                Some(sel!(workshopSearch:)),
+                Some(sel!(workshopMature:)),
                 mtm,
             )
         };
@@ -802,7 +802,13 @@ impl Workshop {
     }
 
     pub fn restore(&mut self, snapshot: BrowseSnapshot) {
+        let mature = self.query.mature;
         self.query = snapshot.query;
+        let changed = self.query.mature != mature;
+        self.query.mature = mature;
+        if changed {
+            self.query.page = 1;
+        }
         self.search.setStringValue(&widgets::raw(&snapshot.draft));
         self.kind.selectItemAtIndex(choice_index(&KINDS, self.query.kind));
         self.category.selectItemAtIndex(
@@ -817,12 +823,50 @@ impl Workshop {
         let folder = snapshot.folder.and_then(|id| self.folders.iter().position(|(folder, _, _)| *folder == id));
         self.folder.selectItemAtIndex(folder.and_then(|index| isize::try_from(index + 1).ok()).unwrap_or(0));
         self.restore_query = snapshot.searched;
-        self.restore_scroll = Some(snapshot.scroll);
+        self.restore_scroll = (!changed).then_some(snapshot.scroll);
     }
 
     fn selected_folder(&self) -> Option<Uuid> {
         let index = usize::try_from(self.folder.indexOfSelectedItem()).ok()?.checked_sub(1)?;
         return self.folders.get(index).map(|(folder, _, _)| *folder);
+    }
+
+    // The Settings switch and this checkbox are one persisted preference.
+    // Invalidate both metadata and thumbnails before a safe requery: even a
+    // completed mature result or an open detail must disappear on opt-out.
+    pub fn sync_maturity(&mut self, mature: bool) {
+        self.mature.setState(if mature { NSControlStateValueOn } else { 0 });
+        if self.query.mature == mature {
+            return;
+        }
+        let searched = self.opened || self.restore_query || self.search_attempt.is_some();
+        self.query.mature = mature;
+        self.query.page = 1;
+        self.search_attempt = None;
+        self.restore_scroll = None;
+        self.page = Page::default();
+        self.pending_images.clear();
+        self.failed_images.clear();
+        self.desired.clear();
+        self.images.clear();
+        if let Some(mut detail) = self.detail.take() {
+            detail.reset();
+            if let Some(parent) = self.view.window()
+                && parent.attachedSheet().is_some_and(|sheet| sheet == detail.window)
+            {
+                parent.endSheet_returnCode(&detail.window, NSModalResponseCancel);
+                detail.window.orderOut(None);
+            }
+        }
+        self.browser.fill(Vec::new());
+        self.note.setStringValue(&widgets::raw(""));
+        unsafe { self.spinner.stopAnimation(None) };
+        self.show_pages();
+        self.restore_query = searched;
+        self.opened = false;
+        if searched && self.active {
+            self.open();
+        }
     }
 
     pub fn open_once(&mut self) {
@@ -881,7 +925,7 @@ impl Workshop {
             kind: choice(&KINDS, &self.kind).unwrap_or_default(),
             category: category.to_string(),
             sort: choice(&SORTS, &self.sort).unwrap_or_default(),
-            mature: self.mature.state() == NSControlStateValueOn,
+            mature: self.query.mature,
             page: 1,
         };
         self.request();
@@ -1083,7 +1127,7 @@ impl Workshop {
         let sheet = next_preview_serial();
         let pixels = preview::detail_pixels(DETAIL_SIZE.width, window.backingScaleFactor());
         let key = entry.preview.as_ref().map(|url| Key { id, url: url.clone(), pixels });
-        let detail = DetailPreview::new(mtm, sheet, key);
+        let detail = DetailPreview::new(mtm, sheet, key, alert.window());
         alert.setAccessoryView(Some(&detail.view));
         alert.addButtonWithTitle(&widgets::ns("Close"));
         let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
@@ -1242,6 +1286,7 @@ fn fetch_preview(key: &Key, detail: bool) -> Option<Pending> {
 struct DetailPreview {
     sheet: u64,
     key: Option<Key>,
+    window: Retained<NSWindow>,
     view: Retained<NSImageView>,
     note: Retained<NSTextField>,
     has_image: bool,
@@ -1250,7 +1295,7 @@ struct DetailPreview {
 }
 
 impl DetailPreview {
-    fn new(mtm: MainThreadMarker, sheet: u64, key: Option<Key>) -> Self {
+    fn new(mtm: MainThreadMarker, sheet: u64, key: Option<Key>, window: Retained<NSWindow>) -> Self {
         let view = NSImageView::new(mtm);
         view.setFrameSize(DETAIL_SIZE);
         view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
@@ -1261,7 +1306,7 @@ impl DetailPreview {
             CGSize::new(DETAIL_SIZE.width, 18.0),
         ));
         view.addSubview(&note);
-        let mut detail = Self { sheet, key, view, note, has_image: false, finished: false, pending: None };
+        let mut detail = Self { sheet, key, window, view, note, has_image: false, finished: false, pending: None };
         detail.reset();
         return detail;
     }

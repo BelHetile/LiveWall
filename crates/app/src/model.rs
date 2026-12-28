@@ -164,7 +164,190 @@ fn default_playlist_interval() -> u32 {
     30
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const MAX_DAILY_SLOTS: usize = 1440;
+pub const MAX_DAILY_SLOTS_TOTAL: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DailySlot {
+    pub id: Uuid,
+    #[serde(alias = "start_minute")]
+    pub start_minute: u16,
+    pub item: ItemId,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PlaylistSchedule {
+    #[default]
+    Timer,
+    Daily {
+        slots: Vec<DailySlot>,
+    },
+    /// Monday is index 0. An unassigned day does not change the current wallpaper.
+    Weekly {
+        days: [Option<ItemId>; 7],
+    },
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarKey {
+    Daily { slot_id: Uuid, start_minute: u16 },
+    Weekly { day: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarSlot {
+    pub key: CalendarKey,
+    pub item: Option<ItemId>,
+}
+
+impl PlaylistSchedule {
+    /// Resolve the local civil minute/weekday right now, not a queued history
+    /// of boundaries. A skipped DST minute is never replayed and a repeated
+    /// minute is evaluated as it appears on the actual local clock.
+    pub fn calendar_slot(&self, weekday: usize, minute: u16) -> Option<CalendarSlot> {
+        if weekday >= 7 || minute >= 1440 {
+            return None;
+        }
+        match self {
+            Self::Daily { slots } => {
+                let position = slots.partition_point(|slot| slot.start_minute <= minute).checked_sub(1)?;
+                let slot = slots[position];
+                Some(CalendarSlot {
+                    key: CalendarKey::Daily { slot_id: slot.id, start_minute: slot.start_minute },
+                    item: Some(slot.item),
+                })
+            }
+            Self::Weekly { days } => {
+                Some(CalendarSlot { key: CalendarKey::Weekly { day: weekday }, item: days[weekday] })
+            }
+            Self::Timer | Self::Manual => None,
+        }
+    }
+
+    fn daily_slot_count(&self) -> usize {
+        match self {
+            Self::Daily { slots } => slots.len(),
+            _ => 0,
+        }
+    }
+
+    fn validate(&self, members: &[ItemId]) -> Result<(), PlaylistError> {
+        if matches!(self, Self::Timer | Self::Manual) {
+            return Ok(());
+        }
+        let known: HashSet<ItemId> = members.iter().copied().collect();
+        match self {
+            Self::Daily { slots } => {
+                if slots.len() > MAX_DAILY_SLOTS {
+                    return Err(PlaylistError::Invalid("Daily schedule supports at most 1440 slots."));
+                }
+                if slots.first().is_some_and(|slot| slot.start_minute != 0)
+                    || slots.windows(2).any(|pair| pair[0].start_minute >= pair[1].start_minute)
+                    || slots.iter().any(|slot| slot.start_minute >= 1440)
+                {
+                    return Err(PlaylistError::Invalid(
+                        "Daily schedule must start at midnight with increasing minute boundaries.",
+                    ));
+                }
+                let mut ids = HashSet::new();
+                if slots.iter().any(|slot| slot.id.is_nil() || !ids.insert(slot.id)) {
+                    return Err(PlaylistError::Invalid("Daily schedule slot IDs must be unique."));
+                }
+                if slots.iter().any(|slot| !known.contains(&slot.item)) {
+                    return Err(PlaylistError::Invalid("A scheduled wallpaper must belong to its playlist."));
+                }
+            }
+            Self::Weekly { days } => {
+                if days.iter().flatten().any(|item| !known.contains(item)) {
+                    return Err(PlaylistError::Invalid("A scheduled wallpaper must belong to its playlist."));
+                }
+            }
+            Self::Timer | Self::Manual => {}
+        }
+        Ok(())
+    }
+
+    /// Keep surviving slot identities/boundaries. Removing a middle segment
+    /// extends the prior one; removing the first shifts the next to midnight.
+    /// Empty schedules remain explicit and never fall into the timer mode.
+    fn repair(&mut self, members: &[ItemId], daily_limit: usize) -> bool {
+        if matches!(self, Self::Timer | Self::Manual) {
+            return false;
+        }
+        let known: HashSet<ItemId> = members.iter().copied().collect();
+        match self {
+            Self::Daily { slots } => {
+                let before = slots.len();
+                let limit = daily_limit.min(MAX_DAILY_SLOTS);
+                let mut ids = HashSet::new();
+                let mut minutes = HashSet::new();
+                slots.retain(|slot| {
+                    if ids.len() >= limit
+                        || slot.id.is_nil()
+                        || slot.start_minute >= 1440
+                        || !known.contains(&slot.item)
+                        || ids.contains(&slot.id)
+                        || minutes.contains(&slot.start_minute)
+                    {
+                        return false;
+                    }
+                    ids.insert(slot.id);
+                    minutes.insert(slot.start_minute);
+                    true
+                });
+                let mut changed = slots.len() != before;
+                if slots.windows(2).any(|pair| pair[0].start_minute >= pair[1].start_minute) {
+                    slots.sort_by_key(|slot| slot.start_minute);
+                    changed = true;
+                }
+                if let Some(first) = slots.first_mut()
+                    && first.start_minute != 0
+                {
+                    first.start_minute = 0;
+                    changed = true;
+                }
+                changed
+            }
+            Self::Weekly { days } => {
+                let mut changed = false;
+                for day in days {
+                    if day.is_some_and(|item| !known.contains(&item)) {
+                        *day = None;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            Self::Timer | Self::Manual => false,
+        }
+    }
+}
+
+/// Equal adjacent whole-minute segments of the 24-hour day. Each new
+/// segment gets its own stable identity even when wallpapers are repeated.
+pub fn equal_daily_slots(items: &[ItemId]) -> Result<Vec<DailySlot>, PlaylistError> {
+    if items.len() > MAX_DAILY_SLOTS {
+        return Err(PlaylistError::Invalid("Daily schedule supports at most 1440 slots."));
+    }
+    let mut slots = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().copied().enumerate() {
+        let minute = u16::try_from(index * MAX_DAILY_SLOTS / items.len()).unwrap_or_default();
+        slots.push(DailySlot { id: Uuid::new_v4(), start_minute: minute, item });
+    }
+    Ok(slots)
+}
+
+/// Initial weekday layout repeats a short list; a later deleted/unassigned day
+/// stays empty rather than silently changing the other six assignments.
+pub fn repeat_weekly_days(items: &[ItemId]) -> [Option<ItemId>; 7] {
+    std::array::from_fn(|day| (!items.is_empty()).then(|| items[day % items.len()]))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools, reason = "independent user-selectable playlist playback options")]
 pub struct Playlist {
     pub id: PlaylistId,
     pub name: String,
@@ -177,16 +360,36 @@ pub struct Playlist {
     #[serde(default = "default_true")]
     pub auto_rotate: bool,
     #[serde(default)]
+    pub schedule: PlaylistSchedule,
+    #[serde(default)]
+    pub wait_video_end: bool,
+    #[serde(default)]
+    pub change_while_paused: bool,
+    #[serde(default)]
+    pub start_first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<KeyCombo>,
+    #[serde(default)]
     pub revision: u64,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct PlaylistEdit {
     pub name: Option<String>,
     pub items: Option<Vec<ItemId>>,
     pub interval_minutes: Option<u32>,
     pub shuffle: Option<bool>,
     pub auto_rotate: Option<bool>,
+    pub schedule: Option<PlaylistSchedule>,
+    pub wait_video_end: Option<bool>,
+    pub change_while_paused: Option<bool>,
+    pub start_first: Option<bool>,
+    pub transition: Option<Transition>,
+    pub clear_transition: bool,
+    pub hotkey: Option<KeyCombo>,
+    pub clear_hotkey: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,9 +414,94 @@ fn playlist_interval(minutes: u32) -> Result<u32, PlaylistError> {
     Ok(minutes)
 }
 
+impl Default for Playlist {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            name: String::new(),
+            items: Vec::new(),
+            interval_minutes: default_playlist_interval(),
+            shuffle: false,
+            auto_rotate: true,
+            schedule: PlaylistSchedule::Timer,
+            wait_video_end: false,
+            change_while_paused: false,
+            start_first: false,
+            transition: None,
+            hotkey: None,
+            revision: 0,
+        }
+    }
+}
+
+fn playlist_hotkey(combo: &KeyCombo) -> Result<KeyCombo, PlaylistError> {
+    // The app checks collisions with global, item, and other playlist shortcuts
+    // and registers the native hotkey before committing. Here only validate/
+    // canonicalize the persisted key and at most four distinct modifiers.
+    crate::hotkey::validate_shape(combo).map_err(|_| PlaylistError::Invalid("Invalid playlist shortcut."))?;
+    crate::hotkey::parse(&crate::hotkey::format(combo))
+        .map_err(|_| PlaylistError::Invalid("Invalid playlist shortcut."))
+}
+
 impl Playlist {
     fn revise(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn apply_options(&mut self, edit: PlaylistEdit) -> Result<(), PlaylistError> {
+        if edit.clear_transition && edit.transition.is_some() {
+            return Err(PlaylistError::Invalid(
+                "Choose a playlist transition or inherit the global transition, not both.",
+            ));
+        }
+        if edit.clear_hotkey && edit.hotkey.is_some() {
+            return Err(PlaylistError::Invalid("Set or clear the playlist shortcut, not both."));
+        }
+        if let Some(schedule) = edit.schedule {
+            // Validate against the proposed membership, after any simultaneous edit.
+            schedule.validate(&self.items)?;
+            self.schedule = schedule;
+        } else {
+            self.schedule.repair(&self.items, MAX_DAILY_SLOTS);
+        }
+        if let Some(wait) = edit.wait_video_end {
+            self.wait_video_end = wait;
+        }
+        if let Some(change) = edit.change_while_paused {
+            self.change_while_paused = change;
+        }
+        if let Some(first) = edit.start_first {
+            self.start_first = first;
+        }
+        if edit.clear_transition {
+            self.transition = None;
+        } else if let Some(mut transition) = edit.transition {
+            transition.normalize();
+            self.transition = Some(transition);
+        }
+        if edit.clear_hotkey {
+            self.hotkey = None;
+        } else if let Some(hotkey) = edit.hotkey {
+            self.hotkey = Some(playlist_hotkey(&hotkey)?);
+        }
+        Ok(())
+    }
+
+    fn normalize_options(&mut self, daily_limit: usize) -> bool {
+        let mut changed = self.schedule.repair(&self.items, daily_limit);
+        if let Some(transition) = &mut self.transition {
+            let before = transition.clone();
+            transition.normalize();
+            changed |= *transition != before;
+        }
+        if let Some(hotkey) = &self.hotkey {
+            let canonical = playlist_hotkey(hotkey).ok();
+            if canonical.as_ref() != Some(hotkey) {
+                self.hotkey = canonical;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -363,24 +651,40 @@ impl Library {
         Ok(())
     }
 
-    pub fn create_playlist(&mut self, edit: PlaylistEdit) -> Result<PlaylistId, PlaylistError> {
+    fn check_schedule_capacity(&self, replaced: Option<PlaylistId>, count: usize) -> Result<(), PlaylistError> {
+        let existing: usize = self
+            .playlists
+            .iter()
+            .filter(|playlist| Some(playlist.id) != replaced)
+            .map(|playlist| playlist.schedule.daily_slot_count())
+            .sum();
+        if existing.saturating_add(count) > MAX_DAILY_SLOTS_TOTAL {
+            return Err(PlaylistError::Invalid("Playlist library has too many daily schedule slots."));
+        }
+        Ok(())
+    }
+
+    pub fn create_playlist(&mut self, mut edit: PlaylistEdit) -> Result<PlaylistId, PlaylistError> {
         if self.playlists.len() >= MAX_PLAYLISTS {
             return Err(PlaylistError::Invalid("Too many playlists."));
         }
         let name = playlist_name(edit.name.as_deref().unwrap_or_default())?;
-        let items = self.validated_members(edit.items.unwrap_or_default())?;
+        let items = self.validated_members(edit.items.take().unwrap_or_default())?;
         let interval_minutes = playlist_interval(edit.interval_minutes.unwrap_or_else(default_playlist_interval))?;
         self.check_playlist_capacity(None, items.len())?;
         let id = Uuid::new_v4();
-        self.playlists.push(Playlist {
+        let mut playlist = Playlist {
             id,
             name,
             items,
             interval_minutes,
             shuffle: edit.shuffle.unwrap_or(false),
             auto_rotate: edit.auto_rotate.unwrap_or(true),
-            revision: 0,
-        });
+            ..Playlist::default()
+        };
+        playlist.apply_options(edit)?;
+        self.check_schedule_capacity(None, playlist.schedule.daily_slot_count())?;
+        self.playlists.push(playlist);
         Ok(id)
     }
 
@@ -388,7 +692,7 @@ impl Library {
         &mut self,
         id: PlaylistId,
         expected_revision: Option<u64>,
-        edit: PlaylistEdit,
+        mut edit: PlaylistEdit,
     ) -> Result<(), PlaylistError> {
         let original = self.playlist(id).ok_or(PlaylistError::NotFound)?;
         if expected_revision.is_some_and(|revision| revision != original.revision) {
@@ -396,10 +700,10 @@ impl Library {
         }
         // Validate every changed field and capacity before mutating anything.
         let mut replacement = original.clone();
-        if let Some(name) = edit.name {
+        if let Some(name) = edit.name.take() {
             replacement.name = playlist_name(&name)?;
         }
-        if let Some(items) = edit.items {
+        if let Some(items) = edit.items.take() {
             replacement.items = self.validated_members(items)?;
         }
         if let Some(interval) = edit.interval_minutes {
@@ -411,7 +715,9 @@ impl Library {
         if let Some(auto_rotate) = edit.auto_rotate {
             replacement.auto_rotate = auto_rotate;
         }
+        replacement.apply_options(edit)?;
         self.check_playlist_capacity(Some(id), replacement.items.len())?;
+        self.check_schedule_capacity(Some(id), replacement.schedule.daily_slot_count())?;
         if replacement != *original {
             replacement.revise();
             // The same playlist is still present: nothing else can mutate this library between the two borrows.
@@ -454,6 +760,7 @@ impl Library {
             let before = playlist.items.len();
             playlist.items.retain(|id| !removed.contains(id));
             if before != playlist.items.len() {
+                playlist.schedule.repair(&playlist.items, MAX_DAILY_SLOTS);
                 playlist.revise();
                 changed = true;
             }
@@ -470,6 +777,7 @@ impl Library {
         let known: HashSet<ItemId> = self.items.iter().map(|item| item.id).collect();
         let mut seen_playlists = HashSet::new();
         let mut remaining = MAX_PLAYLIST_MEMBERSHIPS;
+        let mut daily_remaining = MAX_DAILY_SLOTS_TOTAL;
         let before = self.playlists.len();
         self.playlists.retain(|playlist| {
             !playlist.id.is_nil() && seen_playlists.len() < MAX_PLAYLISTS && seen_playlists.insert(playlist.id)
@@ -496,6 +804,8 @@ impl Library {
             if before != playlist.items.len() {
                 mutated = true;
             }
+            mutated |= playlist.normalize_options(daily_remaining);
+            daily_remaining -= playlist.schedule.daily_slot_count();
             if mutated {
                 playlist.revise();
                 changed = true;
@@ -715,6 +1025,7 @@ pub enum WallpaperTint {
 pub struct Appearance {
     pub mode: AppearanceMode,
     pub wallpaper_tint: WallpaperTint,
+    pub tint_window: bool,
     pub theme: String,
     pub accent: String,
     pub canvas: String,
@@ -802,6 +1113,7 @@ impl Default for Appearance {
         return Self {
             mode: AppearanceMode::System,
             wallpaper_tint: WallpaperTint::Original,
+            tint_window: true,
             theme: "Violet".to_string(),
             accent: "#866A8C".to_string(),
             canvas: "#947C8E".to_string(),
@@ -825,6 +1137,8 @@ pub struct Settings {
     pub pause_when_maximized: bool,
     pub pause_when_fullscreen: bool,
     pub pause_when_hot: bool,
+    pub pause_when_low_power: bool,
+    pub workshop_show_mature_results: bool,
     pub app_rules: Vec<AppRule>,
     pub optimize_on_import: bool,
     pub optimize_fps_limit: u32,
@@ -855,6 +1169,8 @@ impl Default for Settings {
             pause_when_maximized: true,
             pause_when_fullscreen: true,
             pause_when_hot: true,
+            pause_when_low_power: true,
+            workshop_show_mature_results: false,
             app_rules: Vec::new(),
             optimize_on_import: true,
             optimize_fps_limit: 30,
@@ -1132,6 +1448,7 @@ mod tests {
                     shuffle: Some(true),
                     auto_rotate: Some(false),
                     items: Some(vec![items[0], items[3], items[0]]),
+                    ..PlaylistEdit::default()
                 },
             )
             .unwrap();
@@ -1213,6 +1530,7 @@ mod tests {
             shuffle: false,
             auto_rotate: true,
             revision: u64::MAX,
+            ..Playlist::default()
         };
         library.playlists = vec![
             corrupt.clone(),
@@ -1225,6 +1543,7 @@ mod tests {
                 shuffle: false,
                 auto_rotate: true,
                 revision: 0,
+                ..Playlist::default()
             },
         ];
         library.placement.default = Assignment { item: Some(items[2]), ..Assignment::default() };
@@ -1299,6 +1618,370 @@ mod tests {
         }
         assert_eq!(library.playlists.len(), MAX_PLAYLISTS);
         assert!(matches!(library.create_playlist(playlist_edit("One more", vec![])), Err(PlaylistError::Invalid(_))));
+    }
+
+    fn slot(id: u128, start_minute: u16, item: ItemId) -> DailySlot {
+        DailySlot { id: Uuid::from_u128(id), start_minute, item }
+    }
+
+    #[test]
+    fn legacy_playlist_defaults_and_new_settings_flags_are_independent() {
+        let id = Uuid::from_u128(17);
+        let old: Playlist = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Old", "items": [], "interval_minutes": 5, "shuffle": true,
+            "auto_rotate": false, "revision": 7,
+        }))
+        .unwrap();
+        assert_eq!(old.schedule, PlaylistSchedule::Timer);
+        assert!(old.shuffle && !old.auto_rotate);
+        assert!(!old.wait_video_end && !old.change_while_paused && !old.start_first);
+        assert!(old.transition.is_none() && old.hotkey.is_none());
+        assert_eq!(old.revision, 7);
+
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "appearance": {"theme": "Ocean", "wallpaper_tint": "theme"},
+            "rotate_minutes": 13, "pause_when_focused": true, "muted": false,
+        }))
+        .unwrap();
+        assert!(settings.appearance.tint_window && settings.pause_when_low_power);
+        assert!(!settings.workshop_show_mature_results);
+        apply_patch(
+            &mut settings,
+            &serde_json::json!({
+                "appearance": {"tint_window": false},
+                "pause_when_low_power": false, "workshop_show_mature_results": true,
+            }),
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["appearance"]["tint_window"], false);
+        assert_eq!(saved["pause_when_low_power"], false);
+        assert_eq!(saved["workshop_show_mature_results"], true);
+        let reloaded: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded, settings);
+        assert_eq!(settings.appearance.wallpaper_tint, WallpaperTint::Theme);
+        assert_eq!(settings.appearance.theme, "Ocean");
+        assert_eq!(settings.rotate_minutes, 13);
+        assert!(settings.pause_when_focused && !settings.muted);
+        let before = settings.clone();
+        assert!(
+            apply_patch(
+                &mut settings,
+                &serde_json::json!({
+                    "appearance": {"tint_window": "invalid"}, "pause_when_low_power": true,
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn daily_schedule_validation_is_atomic_and_uses_proposed_membership() {
+        let (mut library, items) = playlist_fixture(4);
+        let a = items[0];
+        let b = items[1];
+        let c = items[2];
+        let id = library
+            .create_playlist(PlaylistEdit {
+                schedule: Some(PlaylistSchedule::Daily { slots: vec![slot(1, 0, a), slot(2, 720, a)] }),
+                ..playlist_edit("Schedule", vec![a, b])
+            })
+            .unwrap();
+        let original = library.clone();
+        let invalid = [
+            vec![slot(1, 1, a)],
+            vec![slot(1, 0, a), slot(2, 0, b)],
+            vec![slot(1, 0, a), slot(2, 800, b), slot(3, 500, a)],
+            vec![slot(1, 0, a), slot(2, 1440, b)],
+            vec![slot(0, 0, a)],
+            vec![slot(1, 0, a), slot(1, 100, b)],
+            vec![slot(1, 0, c)],
+        ];
+        for slots in invalid {
+            assert!(matches!(
+                library.edit_playlist(
+                    id,
+                    Some(0),
+                    PlaylistEdit {
+                        name: Some("Must stay unchanged".into()),
+                        schedule: Some(PlaylistSchedule::Daily { slots }),
+                        ..PlaylistEdit::default()
+                    }
+                ),
+                Err(PlaylistError::Invalid(_))
+            ));
+            assert_eq!(library, original);
+        }
+        let invalid_week = PlaylistSchedule::Weekly { days: [Some(c); 7] };
+        assert!(matches!(
+            library.edit_playlist(
+                id,
+                Some(0),
+                PlaylistEdit { schedule: Some(invalid_week), ..PlaylistEdit::default() }
+            ),
+            Err(PlaylistError::Invalid(_))
+        ));
+        assert_eq!(library, original);
+
+        // A schedule may include a wallpaper added in the same revision, but
+        // may not keep an explicitly scheduled wallpaper removed in that edit.
+        assert!(matches!(
+            library.edit_playlist(
+                id,
+                Some(0),
+                PlaylistEdit {
+                    items: Some(vec![c]),
+                    schedule: Some(PlaylistSchedule::Daily { slots: vec![slot(1, 0, a)] }),
+                    ..PlaylistEdit::default()
+                }
+            ),
+            Err(PlaylistError::Invalid(_))
+        ));
+        assert_eq!(library, original);
+        library
+            .edit_playlist(
+                id,
+                Some(0),
+                PlaylistEdit {
+                    items: Some(vec![c]),
+                    schedule: Some(PlaylistSchedule::Daily { slots: vec![slot(3, 0, c)] }),
+                    ..PlaylistEdit::default()
+                },
+            )
+            .unwrap();
+        let list = library.playlist(id).unwrap();
+        assert_eq!(list.revision, 1);
+        assert_eq!(list.schedule, PlaylistSchedule::Daily { slots: vec![slot(3, 0, c)] });
+        let saved = serde_json::to_value(list).unwrap();
+        assert_eq!(saved["schedule"]["kind"], "daily");
+        assert_eq!(saved["schedule"]["slots"][0]["start-minute"], 0);
+        assert_eq!(serde_json::from_value::<Playlist>(saved).unwrap(), *list);
+        let alias: DailySlot = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(4), "start_minute": 12, "item": c
+        }))
+        .unwrap();
+        assert_eq!(alias.start_minute, 12);
+    }
+
+    #[test]
+    fn calendar_member_removal_preserves_other_segment_ids_and_weekdays() {
+        let (mut library, items) = playlist_fixture(4);
+        let [a, b, c] = [items[0], items[1], items[2]];
+        let daily = library
+            .create_playlist(PlaylistEdit {
+                schedule: Some(PlaylistSchedule::Daily {
+                    slots: vec![slot(41, 0, a), slot(42, 600, b), slot(43, 800, c), slot(44, 1200, a)],
+                }),
+                ..playlist_edit("Daily", vec![a, b, c])
+            })
+            .unwrap();
+        let weekly = library
+            .create_playlist(PlaylistEdit {
+                schedule: Some(PlaylistSchedule::Weekly {
+                    days: [Some(a), Some(b), Some(a), None, Some(c), None, Some(b)],
+                }),
+                ..playlist_edit("Weekly", vec![a, b, c])
+            })
+            .unwrap();
+        // Removing the middle segment through a membership edit extends the first.
+        library
+            .edit_playlist(daily, Some(0), PlaylistEdit { items: Some(vec![a, c]), ..PlaylistEdit::default() })
+            .unwrap();
+        let schedule = &library.playlist(daily).unwrap().schedule;
+        assert_eq!(
+            *schedule,
+            PlaylistSchedule::Daily { slots: vec![slot(41, 0, a), slot(43, 800, c), slot(44, 1200, a)] }
+        );
+        assert_eq!(schedule.calendar_slot(0, 799).unwrap().item, Some(a));
+        assert_eq!(schedule.calendar_slot(0, 800).unwrap().item, Some(c));
+
+        // Deleting the underlying wallpaper removes every repeated slot/day.
+        library.items.retain(|entry| entry.id != a);
+        assert!(library.forget_playlist_items(&[a]));
+        let list = library.playlist(daily).unwrap();
+        assert_eq!(list.revision, 2);
+        assert_eq!(list.schedule, PlaylistSchedule::Daily { slots: vec![slot(43, 0, c)] });
+        let list = library.playlist(weekly).unwrap();
+        assert_eq!(list.revision, 1);
+        assert_eq!(
+            list.schedule,
+            PlaylistSchedule::Weekly { days: [None, Some(b), None, None, Some(c), None, Some(b)] }
+        );
+        assert_eq!(list.schedule.calendar_slot(0, 100).unwrap().item, None);
+        assert_eq!(list.schedule.calendar_slot(1, 100).unwrap().item, Some(b));
+        library.items.retain(|entry| entry.id != c);
+        assert!(library.forget_playlist_items(&[c]));
+        let list = library.playlist(daily).unwrap();
+        assert_eq!(list.schedule, PlaylistSchedule::Daily { slots: vec![] });
+        assert!(list.schedule.calendar_slot(0, 0).is_none());
+        assert_eq!(library.playlist(weekly).unwrap().schedule.calendar_slot(4, 0).unwrap().item, None);
+        assert!(!library.normalize_playlists());
+    }
+
+    #[test]
+    fn playlist_options_are_retained_by_mode_switches_and_explicit_clear_is_unambiguous() {
+        let (mut library, items) = playlist_fixture(2);
+        let id = library
+            .create_playlist(PlaylistEdit {
+                wait_video_end: Some(true),
+                change_while_paused: Some(true),
+                start_first: Some(true),
+                transition: Some(Transition {
+                    kind: Some(proto::TransitionKind::Random),
+                    duration: Some(-20.0),
+                    ..Transition::default()
+                }),
+                hotkey: Some(KeyCombo::new("F18", vec![proto::Modifier::Control, proto::Modifier::Control])),
+                ..playlist_edit("Options", items.clone())
+            })
+            .unwrap();
+        let original = library.clone();
+        let list = library.playlist(id).unwrap();
+        assert_eq!(list.transition.as_ref().unwrap().duration.map(f64::to_bits), Some(0.0f64.to_bits()));
+        assert_eq!(list.hotkey, Some(KeyCombo::new("f18", vec![proto::Modifier::Control])));
+        for edit in [
+            PlaylistEdit { clear_transition: true, transition: Some(Transition::default()), ..PlaylistEdit::default() },
+            PlaylistEdit { clear_hotkey: true, hotkey: list.hotkey.clone(), ..PlaylistEdit::default() },
+            PlaylistEdit { hotkey: Some(KeyCombo::new("a", vec![])), ..PlaylistEdit::default() },
+        ] {
+            assert!(matches!(library.edit_playlist(id, Some(0), edit), Err(PlaylistError::Invalid(_))));
+            assert_eq!(library, original);
+        }
+        library
+            .edit_playlist(
+                id,
+                Some(0),
+                PlaylistEdit { schedule: Some(PlaylistSchedule::Manual), ..PlaylistEdit::default() },
+            )
+            .unwrap();
+        let list = library.playlist(id).unwrap();
+        assert_eq!(list.schedule, PlaylistSchedule::Manual);
+        assert!(list.wait_video_end && list.change_while_paused && list.start_first);
+        assert_eq!(list.transition, original.playlist(id).unwrap().transition);
+        assert_eq!(list.hotkey, original.playlist(id).unwrap().hotkey);
+        library
+            .edit_playlist(
+                id,
+                Some(1),
+                PlaylistEdit { clear_transition: true, clear_hotkey: true, ..PlaylistEdit::default() },
+            )
+            .unwrap();
+        let list = library.playlist(id).unwrap();
+        assert!(list.transition.is_none() && list.hotkey.is_none());
+        assert_eq!(list.revision, 2);
+        assert!(list.wait_video_end && list.change_while_paused && list.start_first);
+    }
+
+    #[test]
+    fn repairs_corrupt_calendar_data_and_keeps_stable_remaining_slots() {
+        let (mut library, items) = playlist_fixture(3);
+        let id = library.create_playlist(playlist_edit("Damaged", items.clone())).unwrap();
+        let list = library.playlist_mut(id).unwrap();
+        list.schedule = PlaylistSchedule::Daily {
+            slots: vec![
+                slot(44, 800, items[1]),
+                slot(45, 600, items[0]),
+                slot(46, 600, items[2]),
+                slot(44, 900, items[1]),
+                slot(0, 100, items[2]),
+                slot(47, 1440, items[2]),
+                slot(48, 10, Uuid::nil()),
+            ],
+        };
+        list.hotkey = Some(KeyCombo::new("a", vec![]));
+        list.transition = Some(Transition { duration: Some(5000.0), ..Transition::default() });
+        assert!(library.normalize_playlists());
+        let list = library.playlist(id).unwrap();
+        assert_eq!(
+            list.schedule,
+            PlaylistSchedule::Daily { slots: vec![slot(45, 0, items[0]), slot(44, 800, items[1])] }
+        );
+        assert!(list.hotkey.is_none());
+        assert_eq!(list.transition.as_ref().unwrap().duration.map(f64::to_bits), Some(3600.0f64.to_bits()));
+        assert_eq!(list.revision, 1);
+        assert!(!library.normalize_playlists());
+    }
+
+    #[test]
+    fn equal_split_and_aggregate_calendar_capacity_remain_bounded() {
+        let (mut library, items) = playlist_fixture(1);
+        let id = items[0];
+        assert!(equal_daily_slots(&[]).unwrap().is_empty());
+        let thirds = equal_daily_slots(&[id; 3]).unwrap();
+        assert_eq!(thirds.iter().map(|slot| slot.start_minute).collect::<Vec<_>>(), vec![0, 480, 960]);
+        assert_eq!(thirds.iter().map(|slot| slot.id).collect::<HashSet<_>>().len(), 3);
+        assert_eq!(repeat_weekly_days(&[id]), [Some(id); 7]);
+        assert_eq!(repeat_weekly_days(&[]), [None; 7]);
+        let every = equal_daily_slots(&vec![id; MAX_DAILY_SLOTS]).unwrap();
+        assert_eq!(every.last().unwrap().start_minute, 1439);
+        let schedule = PlaylistSchedule::Daily { slots: every };
+        for minute in 0..1440 {
+            let slot = schedule.calendar_slot(6, minute).unwrap();
+            assert!(matches!(slot.key, CalendarKey::Daily { start_minute, .. } if start_minute == minute));
+            assert_eq!(slot.item, Some(id));
+        }
+        assert!(equal_daily_slots(&vec![id; MAX_DAILY_SLOTS + 1]).is_err());
+
+        let mut remaining = MAX_DAILY_SLOTS_TOTAL;
+        while remaining != 0 {
+            let count = remaining.min(MAX_DAILY_SLOTS);
+            library
+                .create_playlist(PlaylistEdit {
+                    schedule: Some(PlaylistSchedule::Daily { slots: equal_daily_slots(&vec![id; count]).unwrap() }),
+                    ..playlist_edit("Full", items.clone())
+                })
+                .unwrap();
+            remaining -= count;
+        }
+        assert!(matches!(
+            library.create_playlist(PlaylistEdit {
+                schedule: Some(PlaylistSchedule::Daily { slots: equal_daily_slots(&[id]).unwrap() }),
+                ..playlist_edit("Too large", items)
+            }),
+            Err(PlaylistError::Invalid(_))
+        ));
+        assert_eq!(
+            library.playlists.iter().map(|list| list.schedule.daily_slot_count()).sum::<usize>(),
+            MAX_DAILY_SLOTS_TOTAL
+        );
+        assert!(!library.normalize_playlists());
+    }
+
+    #[test]
+    fn calendar_uses_current_civil_time_across_spring_gap_fall_fold_and_zone_change() {
+        use jiff::tz::TimeZone;
+        let zone = TimeZone::get("America/New_York").expect("IANA zone data");
+        let utc = TimeZone::UTC;
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let d = Uuid::from_u128(4);
+        let at = |schedule: &PlaylistSchedule, instant: &str, zone: &TimeZone| {
+            let now = instant.parse::<jiff::Timestamp>().unwrap().to_zoned(zone.clone());
+            let day = usize::try_from(now.weekday().to_monday_zero_offset()).unwrap();
+            let minute = u16::try_from(i16::from(now.hour()) * 60 + i16::from(now.minute())).unwrap();
+            schedule.calendar_slot(day, minute)
+        };
+        let spring =
+            PlaylistSchedule::Daily { slots: vec![slot(1, 0, a), slot(2, 120, b), slot(3, 150, c), slot(4, 240, d)] };
+        assert_eq!(at(&spring, "2024-03-10T06:59:00Z", &zone).unwrap().item, Some(a));
+        // At the forward jump we select the segment covering current 03:00;
+        // the 02:00–02:30 segment is never replayed.
+        assert_eq!(at(&spring, "2024-03-10T07:00:00Z", &zone).unwrap().item, Some(c));
+        assert_eq!(at(&spring, "2024-03-10T08:00:00Z", &zone).unwrap().item, Some(d));
+        let fold =
+            PlaylistSchedule::Daily { slots: vec![slot(1, 0, a), slot(2, 60, b), slot(3, 90, c), slot(4, 120, d)] };
+        let first = at(&fold, "2024-11-03T05:45:00Z", &zone).unwrap();
+        assert_eq!(first.item, Some(c));
+        assert_eq!(at(&fold, "2024-11-03T06:15:00Z", &zone).unwrap().item, Some(b));
+        assert_eq!(at(&fold, "2024-11-03T06:45:00Z", &zone).unwrap(), first);
+        let weekly = PlaylistSchedule::Weekly { days: [Some(a), None, None, None, None, None, Some(d)] };
+        assert_eq!(at(&weekly, "2024-03-11T01:00:00Z", &utc).unwrap().item, Some(a)); // Monday UTC
+        assert_eq!(at(&weekly, "2024-03-11T01:00:00Z", &zone).unwrap().item, Some(d)); // Sunday New York
+        assert!(PlaylistSchedule::Manual.calendar_slot(0, 0).is_none());
+        assert!(PlaylistSchedule::Timer.calendar_slot(0, 0).is_none());
+        assert!(spring.calendar_slot(7, 0).is_none() && spring.calendar_slot(0, 1440).is_none());
     }
 
     #[test]

@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(select_language(None, &[]), Language::En);
     }
 
-    const UI_SOURCES: [(&str, &str); 23] = [
+    const UI_SOURCES: &[(&str, &str)] = &[
         ("app.rs", include_str!("app.rs")),
         ("app/playlists.rs", include_str!("app/playlists.rs")),
         ("menu.rs", include_str!("menu.rs")),
@@ -361,11 +361,15 @@ mod tests {
         ("ui/drop.rs", include_str!("ui/drop.rs")),
         ("ui/inspector.rs", include_str!("ui/inspector.rs")),
         ("ui/knobs.rs", include_str!("ui/knobs.rs")),
+        ("ui/library_actions.rs", include_str!("ui/library_actions.rs")),
         ("ui/menus.rs", include_str!("ui/menus.rs")),
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/palette.rs", include_str!("ui/palette.rs")),
+        ("ui/playlist_editor.rs", include_str!("ui/playlist_editor.rs")),
         ("ui/playlists.rs", include_str!("ui/playlists.rs")),
         ("ui/settings.rs", include_str!("ui/settings.rs")),
+        ("ui/settings/rule_editor.rs", include_str!("ui/settings/rule_editor.rs")),
+        ("ui/status_popover.rs", include_str!("ui/status_popover.rs")),
         ("ui/signin.rs", include_str!("ui/signin.rs")),
         ("ui/state.rs", include_str!("ui/state.rs")),
         ("ui/toolbar.rs", include_str!("ui/toolbar.rs")),

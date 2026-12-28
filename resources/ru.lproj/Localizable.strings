@@ -1664,5 +1664,257 @@
 	<string>Назначен</string>
 	<key>Not Assigned</key>
 	<string>Не назначен</string>
+	<key>Every Minute</key>
+	<string>Каждую минуту</string>
+	<key>The wallpaper changed or is no longer available. Try again.</key>
+	<string>Обои изменились или больше недоступны. Повторите попытку.</string>
+	<key>Wallpaper name</key>
+	<string>Название обоев</string>
+	<key>Enter a wallpaper name of 1 to 256 characters.</key>
+	<string>Введите название обоев длиной от 1 до 256 символов.</string>
+	<key>Center Reveal</key>
+	<string>Появление из центра</string>
+	<key>Except Finder and LiveWall.</key>
+	<string>Кроме Finder и LiveWall.</string>
+	<key>For desktops without an assigned playlist</key>
+	<string>Для столов без назначенного плейлиста</string>
+	<key>Off by default. Applies to Workshop searches.</key>
+	<string>По умолчанию выключено. Применяется к поиску в Мастерской.</string>
+	<key>Outer Reveal</key>
+	<string>Появление снаружи</string>
+	<key>Pause Rules</key>
+	<string>Правила паузы</string>
+	<key>Random Reveal Point</key>
+	<string>Появление из случайной точки</string>
+	<key>Recommended built-in conditions; app-specific rules are separate.</key>
+	<string>Рекомендуемые условия; правила приложений независимы.</string>
+	<key>Screen lock and display sleep still stop playback.</key>
+	<string>Блокировка экрана и сон дисплея всегда останавливают воспроизведение.</string>
+	<key>Show Mature Workshop Results</key>
+	<string>Показывать материалы 18+ в Мастерской</string>
+	<key>Simple Fade</key>
+	<string>Простое растворение</string>
+	<key>Steam Workshop</key>
+	<string>Мастерская Steam</string>
+	<key>Tint Library Window</key>
+	<string>Тонировать окно библиотеки</string>
+	<key>Uses colors of the active wallpaper behind the library.</key>
+	<string>Использует цвета текущих обоев для фона библиотеки.</string>
+	<key>When Another App Is Focused</key>
+	<string>Когда активно другое приложение</string>
+	<key>When Low Power Mode Is On</key>
+	<string>При включённом режиме энергосбережения</string>
+	<key>Wipe Down</key>
+	<string>Шторка вниз</string>
+	<key>Wipe Left</key>
+	<string>Шторка влево</string>
+	<key>Wipe Right</key>
+	<string>Шторка вправо</string>
+	<key>Wipe Up</key>
+	<string>Шторка вверх</string>
+	<key>Add Rule</key>
+	<string>Добавить правило</string>
+	<key>Adding an existing app changes its rule.</key>
+	<string>Повторное добавление меняет правило приложения.</string>
+	<key>Application Rules</key>
+	<string>Правила приложений</string>
+	<key>Choose Running App…</key>
+	<string>Выбрать запущенное приложение…</string>
+	<key>No application rules</key>
+	<string>Нет правил приложений</string>
+	<key>Pause Condition</key>
+	<string>Условие паузы</string>
+	<key>Refresh</key>
+	<string>Обновить</string>
+	<key>Refresh Running Apps</key>
+	<string>Обновить список запущенных приложений</string>
+	<key>Remove rule for %@</key>
+	<string>Удалить правило для %@</string>
+	<key>Running App</key>
+	<string>Запущенное приложение</string>
+	<key>When Frontmost</key>
+	<string>На переднем плане</string>
+	<key>While Running</key>
+	<string>Пока запущено</string>
+	<key>Always</key>
+	<string>Всегда</string>
+	<key>Menu…</key>
+	<string>Меню…</string>
+	<key>%@ · %ld of %ld</key>
+	<string>%@ · %ld из %ld</string>
+	<key>A day supports at most 1440 segments.</key>
+	<string>В сутках может быть не более 1440 сегментов.</string>
+	<key>A scheduled wallpaper must belong to its playlist.</key>
+	<string>Запланированные обои должны входить в плейлист.</string>
+	<key>Add Segment</key>
+	<string>Добавить сегмент</string>
+	<key>Add Wallpaper to Playlist</key>
+	<string>Добавить обои в плейлист</string>
+	<key>Add Wallpapers…</key>
+	<string>Добавить обои…</string>
+	<key>Add library wallpapers to schedule the day.</key>
+	<string>Добавьте обои из библиотеки, чтобы составить расписание дня.</string>
+	<key>Added</key>
+	<string>Добавлено</string>
+	<key>An unscheduled weekday keeps the current playlist wallpaper, or the system background.</key>
+	<string>В день без расписания сохраняются текущие обои плейлиста или системный фон.</string>
+	<key>Any Direction</key>
+	<string>Любое направление</string>
+	<key>Assign…</key>
+	<string>Назначить…</string>
+	<key>Automatic</key>
+	<string>Автоматически</string>
+	<key>Automatic Rotation Paused</key>
+	<string>Автосмена приостановлена</string>
+	<key>Bottom</key>
+	<string>Снизу</string>
+	<key>Cannot save imported wallpaper files.</key>
+	<string>Не удалось сохранить импортированные файлы обоев.</string>
+	<key>Change Even While Paused</key>
+	<string>Менять даже при паузе</string>
+	<key>Choose a playlist transition or inherit the global transition, not both.</key>
+	<string>Выберите переход плейлиста или общий переход, но не оба одновременно.</string>
+	<key>Choose a playlist transition.</key>
+	<string>Выберите переход для плейлиста.</string>
+	<key>Choose an existing wallpaper from your library.</key>
+	<string>Выберите существующие обои из библиотеки.</string>
+	<key>Daily schedule must start at midnight with increasing minute boundaries.</key>
+	<string>Суточное расписание должно начинаться в полночь, с последовательно возрастающим временем начала.</string>
+	<key>Daily schedule slot IDs must be unique.</key>
+	<string>Идентификаторы сегментов суточного расписания должны быть уникальными.</string>
+	<key>Daily schedule supports at most 1440 slots.</key>
+	<string>В суточном расписании может быть не более 1440 сегментов.</string>
+	<key>Days of Week</key>
+	<string>Дни недели</string>
+	<key>Days of Week · %ld assigned</key>
+	<string>Дни недели · %ld с обоями</string>
+	<key>Default Transition</key>
+	<string>Переход по умолчанию</string>
+	<key>Divide Day Equally</key>
+	<string>Разделить день поровну</string>
+	<key>Duration (milliseconds)</key>
+	<string>Длительность (миллисекунды)</string>
+	<key>Edit a segment start; its end is the next start or midnight.</key>
+	<string>Измените начало сегмента. Он завершится в начале следующего или в полночь.</string>
+	<key>Enable mature Workshop results in Settings first.</key>
+	<string>Сначала разрешите материалы для взрослых в настройках Мастерской.</string>
+	<key>Enter a transition duration from 0 to 3600000 milliseconds.</key>
+	<string>Введите длительность перехода от 0 до 3600000 миллисекунд.</string>
+	<key>Enter a valid shortcut, for example ctrl+opt+p.</key>
+	<string>Введите допустимое сочетание клавиш, например ctrl+opt+p.</string>
+	<key>Enter a valid start time between the adjacent segments.</key>
+	<string>Введите допустимое время начала между соседними сегментами.</string>
+	<key>Enter a wallpaper name of 1 to 128 characters without control characters or path separators.</key>
+	<string>Введите название обоев длиной от 1 до 128 символов без управляющих символов и разделителей пути.</string>
+	<key>Finish recording the shortcut before saving.</key>
+	<string>Завершите запись сочетания клавиш перед сохранением.</string>
+	<key>Fri</key>
+	<string>Пт</string>
+	<key>Friday</key>
+	<string>Пятница</string>
+	<key>Import source changed; try again.</key>
+	<string>Источник импорта изменился. Повторите попытку.</string>
+	<key>Invalid playlist shortcut.</key>
+	<string>Недопустимое сочетание клавиш плейлиста.</string>
+	<key>Invalid schedule slot ID.</key>
+	<string>Недопустимый идентификатор сегмента расписания.</string>
+	<key>Left</key>
+	<string>Слева</string>
+	<key>LiveWall storage cannot be imported again. Use the existing wallpaper instead.</key>
+	<string>Данные хранилища LiveWall нельзя импортировать повторно. Используйте существующие обои.</string>
+	<key>Milliseconds</key>
+	<string>Миллисекунды</string>
+	<key>Mon</key>
+	<string>Пн</string>
+	<key>Monday</key>
+	<string>Понедельник</string>
+	<key>Name</key>
+	<string>Название</string>
+	<key>Next: %@</key>
+	<string>Далее: %@</string>
+	<key>No Transition</key>
+	<string>Без перехода</string>
+	<key>No Wallpaper</key>
+	<string>Нет обоев</string>
+	<key>No wallpaper scheduled</key>
+	<string>Обои не запланированы</string>
+	<key>Now Playing</key>
+	<string>Сейчас играет</string>
+	<key>Outer</key>
+	<string>Снаружи</string>
+	<key>Playlist</key>
+	<string>Плейлист</string>
+	<key>Playlist Shortcut</key>
+	<string>Сочетание клавиш плейлиста</string>
+	<key>Playlist Transition</key>
+	<string>Переход плейлиста</string>
+	<key>Playlist library has too many daily schedule slots.</key>
+	<string>В библиотеке плейлистов слишком много сегментов суточного расписания.</string>
+	<key>Private Playlist Locked</key>
+	<string>Приватный плейлист заблокирован</string>
+	<key>Remove Segment</key>
+	<string>Удалить сегмент</string>
+	<key>Right</key>
+	<string>Справа</string>
+	<key>Rotate through the ordered playlist at the chosen interval.</key>
+	<string>Меняйте обои в плейлисте по порядку с выбранным интервалом.</string>
+	<key>Sat</key>
+	<string>Сб</string>
+	<key>Saturday</key>
+	<string>Суббота</string>
+	<key>Schedule</key>
+	<string>Расписание</string>
+	<key>Segment or Day</key>
+	<string>Сегмент или день</string>
+	<key>Set or clear the playlist shortcut, not both.</key>
+	<string>Назначьте или удалите сочетание клавиш плейлиста, но не оба одновременно.</string>
+	<key>Simple</key>
+	<string>Простой</string>
+	<key>Size</key>
+	<string>Размер</string>
+	<key>Start Time</key>
+	<string>Время начала</string>
+	<key>Start from First Wallpaper</key>
+	<string>Начинать с первых обоев</string>
+	<key>Stop Playlist</key>
+	<string>Остановить плейлист</string>
+	<key>Sun</key>
+	<string>Вс</string>
+	<key>Sunday</key>
+	<string>Воскресенье</string>
+	<key>There are no other visible wallpapers to add.</key>
+	<string>Нет других доступных обоев для добавления.</string>
+	<key>This shortcut is already assigned. Choose another.</key>
+	<string>Это сочетание клавиш уже назначено. Выберите другое.</string>
+	<key>Thu</key>
+	<string>Чт</string>
+	<key>Thursday</key>
+	<string>Четверг</string>
+	<key>Time of Day</key>
+	<string>Время суток</string>
+	<key>Time of Day · %ld segments</key>
+	<string>Время суток · %ld сегм.</string>
+	<key>Timer</key>
+	<string>Таймер</string>
+	<key>Top</key>
+	<string>Сверху</string>
+	<key>Tue</key>
+	<string>Вт</string>
+	<key>Tuesday</key>
+	<string>Вторник</string>
+	<key>Type</key>
+	<string>Тип</string>
+	<key>Use Global Transition</key>
+	<string>Использовать общий переход</string>
+	<key>Use Previous and Next to change wallpapers manually.</key>
+	<string>Используйте кнопки «Назад» и «Далее», чтобы менять обои вручную.</string>
+	<key>Wait Until Video Ends</key>
+	<string>Дождаться окончания видео</string>
+	<key>Waiting for video to finish</key>
+	<string>Ожидание окончания видео</string>
+	<key>Wed</key>
+	<string>Ср</string>
+	<key>Wednesday</key>
+	<string>Среда</string>
 </dict>
 </plist>

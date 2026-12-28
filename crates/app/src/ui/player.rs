@@ -109,6 +109,9 @@ pub struct Player {
     title: Retained<NSTextField>,
     light: Retained<NSImageView>,
     status: Retained<NSTextField>,
+    next_group: Retained<NSView>,
+    next_art: Retained<ArtView>,
+    next_title: Retained<NSTextField>,
     toggle: Retained<NSButton>,
     scope: Retained<NSPopUpButton>,
     desktop: Retained<ArtView>,
@@ -136,6 +139,7 @@ fn command(
 impl Player {
     pub fn release_artwork(&self) {
         self.art.release_artwork();
+        self.next_art.release_artwork();
         self.desktop.release_artwork();
         self.lock.release_artwork();
     }
@@ -184,8 +188,14 @@ impl Player {
         let pair = widgets::stack(mtm, &[&desktop, &link, &lock], false, 3.0);
         let mute = command(mtm, HotkeyAction::ToggleMute, "speaker.wave.2.fill", 13.0, target);
 
+        let next_art = ArtView::new(mtm, THUMB, 7.0);
+        let next_title = widgets::raw_label(mtm, "", 10.0, &Weight::Medium, &NSColor::secondaryLabelColor());
+        next_title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        next_title.widthAnchor().constraintLessThanOrEqualToConstant(112.0).setActive(true);
+        let next_group = widgets::view(&widgets::stack(mtm, &[&next_art, &next_title], false, 5.0));
+        next_group.setHidden(true);
         let gap = widgets::spacer(mtm);
-        let views: [&NSView; 7] = [&art, &words, &transport, &gap, &scope, &pair, &mute];
+        let views: [&NSView; 8] = [&art, &words, &transport, &next_group, &gap, &scope, &pair, &mute];
         let row = widgets::stack(mtm, &views, false, 14.0);
         row.setDistribution(NSStackViewDistribution::Fill);
         row.setCustomSpacing_afterView(10.0, &art);
@@ -198,11 +208,80 @@ impl Player {
         }
         let view = widgets::surface(mtm, &row, HEIGHT / 2.0, &theme.chrome, None);
         view.heightAnchor().constraintEqualToConstant(HEIGHT).setActive(true);
-        return Self { view, art, title, light, status, toggle, scope, desktop, link, lock, mute };
+        return Self {
+            view,
+            art,
+            title,
+            light,
+            status,
+            next_group,
+            next_art,
+            next_title,
+            toggle,
+            scope,
+            desktop,
+            link,
+            lock,
+            mute,
+        };
     }
 
     pub fn paint(&self, theme: &Theme) {
         widgets::retint(&self.view, &theme.chrome, None);
+    }
+
+    pub fn sync_status(&self, library: &Library) {
+        use super::view::PlaylistBinding;
+        let (light, mut label, mut tip) = match &library.status {
+            None => (Light::Off, tr("No wallpaper"), tr("No wallpaper on this desktop")),
+            Some(status) => describe(status),
+        };
+        match library.effective_binding(Target::Desktop(library.current)) {
+            PlaylistBinding::Visible(id) => {
+                if let Some(list) = library.playlist(id) {
+                    let current = library.effective(library.current).map(|index| library.items[index].id);
+                    let position = current.and_then(|id| list.items.iter().position(|candidate| *candidate == id));
+                    label = position.map_or_else(
+                        || list.name.clone(),
+                        |index| {
+                            trf(
+                                "%@ · %ld of %ld",
+                                &[
+                                    text(list.name.clone()),
+                                    Arg::Int(i64::try_from(index + 1).unwrap_or_default()),
+                                    Arg::Int(i64::try_from(list.items.len()).unwrap_or_default()),
+                                ],
+                            )
+                        },
+                    );
+                    tip = format!("{label} · {tip}");
+                }
+            }
+            PlaylistBinding::Sealed => label = tr("Private Playlist Locked"),
+            PlaylistBinding::Unbound => {}
+        }
+        if library.waiting_playlist_video {
+            label = format!("{label} · {}", tr("Waiting for video to finish"));
+        } else if let Some(seconds) = library.next_change {
+            label = format!("{label} · {}", next_in(seconds));
+        }
+        self.light.setContentTintColor(Some(&light.color()));
+        self.status.setStringValue(&widgets::raw(&label));
+        self.status.setToolTip(Some(&widgets::raw(&format!("{label} · {tip}"))));
+    }
+
+    pub fn sync_next(&self, library: &Library) {
+        let next = library.next_playlist_item.and_then(|id| library.position(id));
+        self.next_group.setHidden(next.is_none());
+        self.next_art.show(next, next.and_then(|index| library.items[index].image.as_deref()));
+        if let Some(index) = next {
+            let label = trf("Next: %@", &[text(library.items[index].title.clone())]);
+            self.next_title.setStringValue(&widgets::raw(&label));
+            self.next_title.setToolTip(Some(&widgets::raw(&label)));
+        } else {
+            self.next_title.setStringValue(&widgets::raw(""));
+            self.next_title.setToolTip(None);
+        }
     }
 
     pub fn sync(&self, library: &Library, filter: &Filter, theme: &Theme, muted: bool, target: &AnyObject) {
@@ -214,16 +293,8 @@ impl Player {
         let name = item.map_or_else(|| tr("Nothing playing"), |item| item.title.clone());
         self.title.setStringValue(&widgets::raw(&name));
         self.title.setToolTip(Some(&widgets::raw(&name)));
-        let (light, mut label, tip) = match &library.status {
-            None => (Light::Off, tr("No wallpaper"), tr("No wallpaper on this desktop")),
-            Some(status) => describe(status),
-        };
-        if let Some(seconds) = library.next_change {
-            label = format!("{label} · {}", next_in(seconds));
-        }
-        self.light.setContentTintColor(Some(&light.color()));
-        self.status.setStringValue(&widgets::raw(&label));
-        self.status.setToolTip(Some(&widgets::raw(&tip)));
+        self.sync_status(library);
+        self.sync_next(library);
         let resting = library.status.as_ref().is_some_and(|status| status.reason.is_some());
         let icon = if resting { "play.circle.fill" } else { "pause.circle.fill" };
         self.toggle.setImage(widgets::symbol(icon, 32.0).as_deref());

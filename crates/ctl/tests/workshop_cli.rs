@@ -119,6 +119,72 @@ fn playlist_commands_reach_ipc_as_ordered_revision_checked_requests() {
 }
 
 #[test]
+fn recurring_playlist_controls_reach_the_socket_and_return_real_errors() {
+    let weekly = r#"{"kind":"weekly","days":["a",null,null,null,null,null,"b"]}"#;
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "create",
+            "Week",
+            "--item",
+            "a",
+            "--item",
+            "b",
+            "--schedule",
+            weekly,
+            "--wait-video-end",
+            "true",
+            "--change-while-paused",
+            "true",
+            "--start-first",
+            "true",
+            "--hotkey",
+            "ctrl+opt+1",
+            "--transition",
+            "fade",
+        ],
+        proto::encode(&proto::Response::ok(json!({"id":"p","revision":1}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-create","name":"Week","items":["a","b"],"interval-minutes":30,"shuffle":false,"auto-rotate":true,
+        "schedule":{"kind":"weekly","days":["a",null,null,null,null,null,"b"]},"wait-video-end":true,"change-while-paused":true,
+        "start-first":true,"transition":{"kind":"fade"},"hotkey":{"key":"1","modifiers":["control","option"]}})
+    );
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "update",
+            "p",
+            "--schedule",
+            "timer",
+            "--wait-video-end",
+            "false",
+            "--change-while-paused",
+            "false",
+            "--start-first",
+            "false",
+            "--clear-hotkey",
+            "--clear-transition",
+            "--expected-revision",
+            "1",
+        ],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "playlist unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-update","id":"p","schedule":{"kind":"timer"},"wait-video-end":false,"change-while-paused":false,
+        "start-first":false,"clear-hotkey":true,"clear-transition":true,"expected-revision":1})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("playlist unavailable"));
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");
@@ -131,6 +197,22 @@ fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
         (vec!["playlist", "create", "Rain", "--interval-minutes", "0"], 64),
         (vec!["playlist", "update", "p", "--item", "a", "--clear-items"], 64),
         (vec!["playlist", "update", "p"], 64),
+        (vec!["playlist", "create", "Rain", "--schedule", "unknown"], 64),
+        (
+            vec![
+                "playlist",
+                "create",
+                "Rain",
+                "--schedule",
+                r#"{"kind":"daily","slots":[{"id":"a","start-minute":1,"item":"b"}]}"#,
+            ],
+            64,
+        ),
+        (vec!["playlist", "create", "Rain", "--schedule", r#"{"kind":"weekly","days":[null]}"#], 64),
+        (vec!["playlist", "create", "Rain", "--hotkey", "ctrl+a+b"], 64),
+        (vec!["playlist", "create", "Rain", "--duration", "NaN"], 64),
+        (vec!["playlist", "update", "p", "--hotkey", "ctrl+1", "--clear-hotkey"], 64),
+        (vec!["playlist", "update", "p", "--transition", "fade", "--clear-transition"], 64),
         (vec!["playlist", "assign", "p", "--target", "space"], 64),
         (vec!["playlist", "assign", "p", "--target", "space", "--target-id", "s", "--everywhere"], 64),
         (vec!["playlist", "unassign", "--target-id", "s"], 64),

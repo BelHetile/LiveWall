@@ -63,7 +63,10 @@ impl Ui {
 
     fn mount_workshop(&mut self, mtm: MainThreadMarker) {
         if self.workshop.is_none() {
-            let workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            let mut workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            workshop.sync_maturity(
+                self.values.get("workshop_show_mature_results").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            );
             self.pages.workshop.addSubview(&workshop.view);
             widgets::pin(&workshop.view, &self.pages.workshop, 0.0);
             self.workshop = Some(workshop);

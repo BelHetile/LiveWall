@@ -115,6 +115,16 @@ fn title(target: Target) -> String {
 fn note(library: &Library, target: Target) -> String {
     let own = library.find(target).is_some();
     let name = library.shown(target).map(|index| library.items[index].title.clone());
+    match library.effective_binding(target) {
+        super::view::PlaylistBinding::Sealed => return tr("Private Playlist Locked"),
+        super::view::PlaylistBinding::Visible(id) => {
+            if let Some(list) = library.playlist(id) {
+                let name = name.unwrap_or_else(|| tr("No wallpaper scheduled"));
+                return trf("%@ · %@", &[text(list.name.clone()), text(name)]);
+            }
+        }
+        super::view::PlaylistBinding::Unbound => {}
+    }
     let Some(name) = name else { return tr("No wallpaper") };
     return match target {
         Target::Lock if !own => tr("Same as the desktop"),
@@ -257,7 +267,10 @@ impl DeskView {
         if ivars.large {
             ivars.note.setStringValue(&widgets::raw(&line));
             ivars.change.setHidden(false);
-            ivars.reset.setHidden(library.find(ivars.target).is_none());
+            ivars.reset.setHidden(
+                library.find(ivars.target).is_none()
+                    && library.playlist_for(ivars.target) == super::view::PlaylistBinding::Unbound,
+            );
         }
         self.setNeedsLayout(true);
     }
