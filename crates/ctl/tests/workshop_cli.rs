@@ -256,6 +256,31 @@ fn atomic_apply_and_persistence_reach_ipc_as_single_operations() {
 }
 
 #[test]
+fn privacy_recovery_uses_existing_busy_and_persistence_status_without_partial_results() {
+    let recovery =
+        "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.";
+    for (args, cmd) in [
+        (vec!["--json", "status"], "status"),
+        (vec!["--json", "current"], "current"),
+        (vec!["--json", "library", "list"], "library-list"),
+        (vec!["--json", "playlist", "list"], "playlist-list"),
+        (vec!["--json", "persistence", "retry"], "persistence-retry"),
+    ] {
+        let (out, wire) = fake_reply(&args, proto::encode(&proto::Response::err(proto::ErrorCode::Busy, recovery)));
+        assert_eq!(wire, json!({"v":1,"cmd":cmd}));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty(), "recovery must not display a partial media result");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(recovery));
+    }
+    let data = json!({"library-dirty":false,"settings-dirty":false,"recovery-required":true,"error":recovery});
+    let (out, wire) =
+        fake_reply(&["--json", "persistence", "status"], proto::encode(&proto::Response::ok(data.clone())));
+    assert_eq!(wire, json!({"v":1,"cmd":"persistence-get"}));
+    assert!(out.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"], data);
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");

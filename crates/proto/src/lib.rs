@@ -861,6 +861,16 @@ pub enum WorkshopSort {
 }
 
 impl Request {
+    /// Fail-closed route allowlist while a privacy relocation is unresolved.
+    /// The caller checks its authoritative recovery latch before dispatch. Even
+    /// read-only media/status projections are refused because the in-memory
+    /// visibility may differ from the durable manifest after an ambiguous commit.
+    /// `PersistenceRetry` is admitted only so the app can return a clear `Busy`
+    /// recovery instruction; it must never replay the interrupted transaction.
+    pub fn allowed_during_privacy_recovery(&self) -> bool {
+        return matches!(self, Self::PersistenceGet | Self::PersistenceRetry | Self::Quit | Self::Lock);
+    }
+
     /// Resource/number preflight shared by the external IPC client and server.
     /// The app still authoritatively validates IDs, ownership, privacy and
     /// product semantics. This is separate from the JSON shape decoder.
@@ -1480,6 +1490,33 @@ mod tests {
             envelope.request,
             Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None }
         );
+    }
+
+    #[test]
+    fn privacy_recovery_only_admits_persistence_diagnostics_quit_and_lock() {
+        let mut allowed = std::collections::BTreeSet::new();
+        for request in every_request() {
+            let command = serde_json::to_value(&request).unwrap()["cmd"].as_str().unwrap().to_owned();
+            if request.allowed_during_privacy_recovery() {
+                allowed.insert(command);
+            }
+        }
+        assert_eq!(allowed, ["lock", "persistence-get", "persistence-retry", "quit"].map(str::to_owned).into());
+        // In particular, even read-only projections can reveal a stale public
+        // row that the committed/uncertain relocation actually made private.
+        for request in [
+            Request::Status,
+            Request::Current,
+            Request::LibraryList,
+            Request::PlaylistList,
+            Request::Desktop,
+            Request::Windows,
+            Request::Menu,
+            Request::Downloads,
+            Request::Properties { item: "fixture".into() },
+        ] {
+            assert!(!request.allowed_during_privacy_recovery());
+        }
     }
 
     #[test]

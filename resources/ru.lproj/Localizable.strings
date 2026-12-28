@@ -2326,5 +2326,27 @@
 	<string>Не удалось записать преобразованные обои. Исходный медиафайл сохранён.</string>
 	<key>Cannot save converted wallpaper; original media retained.</key>
 	<string>Не удалось сохранить преобразованные обои. Исходный медиафайл сохранён.</string>
+	<key>A privacy change could not be verified. Media has been retained. Do not assume it is hidden. Close and reopen LiveWall.</key>
+	<string>Не удалось проверить изменение приватности. Медиафайлы сохранены. Не считайте их скрытыми. Закройте и снова запустите LiveWall.</string>
+	<key>Wait for imports and wallpaper changes to finish. The privacy change was not applied.</key>
+	<string>Дождитесь завершения импорта и изменения обоев. Настройка приватности не была применена.</string>
+	<key>Cannot verify the privacy relocation owner.</key>
+	<string>Не удалось подтвердить владельца хранилища для перемещения в личную папку.</string>
+	<key>Cannot verify the privacy relocation.</key>
+	<string>Не удалось проверить перемещение обоев между публичным и личным хранилищем.</string>
+	<key>Cannot verify all privacy relocation files and destinations. No change was applied.</key>
+	<string>Не удалось проверить все файлы и места назначения при изменении приватности. Изменения не применены.</string>
+	<key>The privacy change was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.</key>
+	<string>Настройка приватности не была применена. Выберите другие обои и повторите попытку, когда изображения рабочего стола можно будет проверить.</string>
+	<key>Cannot verify privacy artwork cleanup. No change was applied.</key>
+	<string>Не удалось проверить очистку миниатюр и изображений обоев. Изменения приватности не применены.</string>
+	<key>Cannot move wallpaper files; the previous library was retained.</key>
+	<string>Не удалось переместить файлы обоев. Предыдущая библиотека сохранена.</string>
+	<key>Cannot save the folder change; the previous library was retained.</key>
+	<string>Не удалось сохранить изменение папки. Предыдущая библиотека сохранена.</string>
+	<key>Recovery required</key>
+	<string>Требуется восстановление</string>
+	<key>Removal was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.</key>
+	<string>Удаление не выполнено. Выберите другие обои и повторите попытку, когда изображения рабочего стола можно будет проверить.</string>
 </dict>
 </plist>

@@ -56,6 +56,26 @@ fn screen_number(screen: &NSScreen) -> Option<u32> {
         .and_then(|value| value.downcast_ref::<NSNumber>().map(NSNumber::unsignedIntValue));
 }
 
+/// A lease must identify the actual physical display, not a localized name
+/// or a guessed/reused numerical ID. Disconnected displays are unknown.
+pub(super) fn lease_uuid(mtm: MainThreadMarker, display: u32) -> Option<String> {
+    let screens = NSScreen::screens(mtm);
+    let identifier = (0..screens.count())
+        .find_map(|index| screen_number(&screens.objectAtIndex(index)).filter(|identifier| *identifier == display))?;
+    let uuid = unsafe { objc2_color_sync::CGDisplayCreateUUIDFromDisplayID(identifier) };
+    objc2_core_foundation::CFUUID::new_string(None, Some(&uuid)).map(|string| string.to_string())
+}
+
+pub(super) fn lease_displays(mtm: MainThreadMarker) -> Option<Vec<(u32, String)>> {
+    let screens = NSScreen::screens(mtm);
+    (0..screens.count())
+        .map(|index| {
+            let id = screen_number(&screens.objectAtIndex(index))?;
+            Some((id, lease_uuid(mtm, id)?))
+        })
+        .collect()
+}
+
 fn uuid(screen: &NSScreen) -> String {
     if let Some(identifier) = screen_number(screen) {
         let uuid = unsafe { objc2_color_sync::CGDisplayCreateUUIDFromDisplayID(identifier) };

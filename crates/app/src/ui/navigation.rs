@@ -12,6 +12,9 @@ use crate::model::ItemId;
 
 impl Ui {
     pub(super) fn go(&mut self, mtm: MainThreadMarker, place: Place) {
+        if self.recovery_required {
+            return;
+        }
         let page = match place {
             Place::Page(Page::Library) => {
                 self.filter.folder = None;
@@ -159,6 +162,9 @@ impl Ui {
     }
 
     pub(super) fn lifted(&mut self, on: bool) {
+        if self.recovery_required {
+            return;
+        }
         self.artwork_lifted = on;
         self.pages.shelf.show(on, &self.library, &self.look.colors, &self.actions);
         self.pages.player.view.setHidden(on || self.pages.page == Page::Stage);

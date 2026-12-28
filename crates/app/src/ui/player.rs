@@ -137,6 +137,20 @@ fn command(
 }
 
 impl Player {
+    pub fn discard_projection(&self) {
+        for art in [&self.art, &self.next_art, &self.desktop, &self.lock] {
+            art.show(None, None);
+            art.setToolTip(None);
+        }
+        for field in [&self.title, &self.status, &self.next_title] {
+            field.setStringValue(&widgets::raw(""));
+            field.setToolTip(None);
+        }
+        self.next_group.setHidden(true);
+        self.scope.setMenu(None);
+        self.link.setToolTip(None);
+    }
+
     pub fn release_artwork(&self) {
         self.art.release_artwork();
         self.next_art.release_artwork();

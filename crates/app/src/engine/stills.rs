@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use tempfile::NamedTempFile;
 
+use crate::engine::artifacts;
 use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
 use crate::engine::source::Source;
@@ -15,9 +17,10 @@ use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
+#[cfg(test)]
 const STILL_EXTENSION: &str = "png";
 // A neutral dark 64x64 PNG. Used only when privacy requires an immediate safe image and no foreign original is known.
-const PRIVACY_HOLD_PNG: &[u8] = &[
+pub(super) const PRIVACY_HOLD_PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0, 37, 11, 230,
     137, 0, 0, 0, 95, 73, 68, 65, 84, 120, 156, 237, 207, 49, 13, 0, 48, 12, 192, 176, 194, 24, 127, 164, 5, 177, 195,
     170, 20, 35, 72, 230, 29, 55, 58, 224, 87, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3,
@@ -46,6 +49,7 @@ struct Pending {
 
 pub struct Stills {
     paths: Paths,
+    artifacts: Option<artifacts::Store>,
     public_dir: PathBuf,
     private_dir: PathBuf,
     pending: HashMap<String, Pending>,
@@ -57,12 +61,49 @@ impl Stills {
     pub fn new(paths: &Paths) -> Self {
         return Self {
             paths: paths.clone(),
+            artifacts: None,
             public_dir: paths.dir_for(DirKind::Stills, Visibility::Public),
             private_dir: paths.dir_for(DirKind::Stills, Visibility::Private),
             pending: HashMap::new(),
             desired_scenes: HashSet::new(),
             scene_files: None,
         };
+    }
+
+    pub(super) fn set_artifacts(&mut self, artifacts: Option<artifacts::Store>) {
+        self.artifacts = artifacts;
+    }
+
+    pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {
+        self.artifacts
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Artwork lease ledger is unavailable."))?
+            .clear_known_legacy(ids, observed)
+    }
+
+    pub(super) fn prepare_privacy(&self, ids: &[ItemId]) -> io::Result<()> {
+        self.artifacts
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Artwork lease ledger is unavailable."))?
+            .prepare_privacy(ids)
+    }
+
+    fn record(
+        &self,
+        item: &Item,
+        source: &Source,
+        visibility: Visibility,
+        path: &Path,
+        stage: Option<&Path>,
+        direct: bool,
+    ) -> io::Result<()> {
+        match &self.artifacts {
+            Some(artifacts) => artifacts.record(item, source, visibility, path, stage, direct),
+            // Pure native unit fixtures exercise encoding/publication in their
+            // own temporary directories, without actual OS desktop writes.
+            None if cfg!(test) => Ok(()),
+            None => Err(io::Error::other("Artwork lease ledger is unavailable.")),
+        }
     }
 
     fn directory(&self, visibility: Visibility) -> Option<PathBuf> {
@@ -85,12 +126,17 @@ impl Stills {
         let correct = fs::symlink_metadata(&path).is_ok_and(|meta| meta.len() == PRIVACY_HOLD_PNG.len() as u64)
             && fs::read(&path).ok().as_deref() == Some(PRIVACY_HOLD_PNG);
         if !correct {
+            // Never replace a neutral hold that may itself be referenced by an
+            // active OS lease. If its bytes are wrong, fail closed.
+            if !fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                return None;
+            }
             let mut temporary = NamedTempFile::new_in(&directory).ok()?;
             temporary.write_all(PRIVACY_HOLD_PNG).ok()?;
             if self.directory(Visibility::Public)? != directory {
                 return None;
             }
-            temporary.persist(&path).ok()?;
+            temporary.persist_noclobber(&path).ok()?;
         }
         Some(path.to_string_lossy().into_owned())
     }
@@ -151,7 +197,11 @@ impl Stills {
             drawn
         };
         if valid_cache_leaf(&dest) {
-            return Still::Ready(path);
+            return if self.record(item, source, visibility, &dest, None, false).is_ok() {
+                Still::Ready(path)
+            } else {
+                Still::Unavailable
+            };
         }
         if !matches!(fs::symlink_metadata(&dest),Err(error) if error.kind()==io::ErrorKind::NotFound)
             || self.directory(Visibility::Private).is_none()
@@ -186,7 +236,7 @@ impl Stills {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.artifacts.as_ref().map_or(cfg!(test), artifacts::Store::storage_idle)
     }
 
     pub fn ensure(
@@ -202,11 +252,19 @@ impl Stills {
             return Still::Unavailable;
         }
         if let Some(path) = direct_image_path(item, source) {
-            return Still::Ready(path);
+            return if self.record(item, source, visibility, Path::new(&path), None, true).is_ok() {
+                Still::Ready(path)
+            } else {
+                Still::Unavailable
+            };
         }
         let Some((dest, path)) = self.place(item, source, time, visibility) else { return Still::Unavailable };
         if valid_cache_leaf(&dest) {
-            return Still::Ready(path);
+            return if self.record(item, source, visibility, &dest, None, false).is_ok() {
+                Still::Ready(path)
+            } else {
+                Still::Unavailable
+            };
         }
         if !matches!(fs::symlink_metadata(&dest),Err(error) if error.kind()==io::ErrorKind::NotFound)
             || self.directory(Visibility::Private).is_none()
@@ -252,30 +310,42 @@ impl Stills {
             return Ok(false);
         }
         let Some((expected, _)) = self.place(entry, &source, pending.time, visibility) else { return Ok(false) };
-        if expected != path || self.directory(Visibility::Private).is_none() {
+        let Some(staging) = self.directory(Visibility::Private) else { return Ok(false) };
+        if expected != path || staged.path().parent() != Some(staging.as_path()) {
             return Ok(false);
         }
         if valid_cache_leaf(&expected) {
+            self.record(entry, &source, visibility, &expected, None, false)?;
             return Ok(true);
         }
+        // The exact staged inode is durably attributed before publication.
+        self.record(entry, &source, visibility, &expected, Some(staged.path()), false)?;
         match staged.persist_noclobber(&expected) {
-            Ok(_) => Ok(true),
-            Err(_) if valid_cache_leaf(&expected) => Ok(true),
+            Ok(file) => {
+                file.sync_all()?;
+                artifacts::sync_directory(
+                    expected.parent().ok_or_else(|| io::Error::other("Still cache directory missing."))?,
+                )?;
+                artifacts::sync_directory(&staging)?;
+                Ok(true)
+            }
+            Err(_) if valid_cache_leaf(&expected) => {
+                self.record(entry, &source, visibility, &expected, None, false)?;
+                Ok(true)
+            }
             Err(error) => Err(error.error),
         }
     }
 
     pub fn sweep<'a>(&'a self, in_use: impl Iterator<Item = &'a str>) {
-        let mut keep: HashSet<OsString> = in_use
-            .chain(self.pending.keys().map(String::as_str))
-            .filter_map(|path| Path::new(path).file_name().map(OsString::from))
-            .collect();
-        keep.insert(OsString::from("privacy-hold.png"));
-        for dir in
-            [Visibility::Public, Visibility::Private].into_iter().filter_map(|visibility| self.directory(visibility))
+        let keep: HashSet<String> = in_use.chain(self.pending.keys().map(String::as_str)).map(str::to_owned).collect();
+        if let Some(artifacts) = &self.artifacts
+            && let Err(error) = artifacts.sweep(&keep)
         {
-            sweep_dir(&dir, &keep);
+            tracing::warn!(%error,"retaining unresolved artwork; lease sweep failed");
         }
+        // No ledger means no destructive fallback sweep. Legacy opaque files
+        // must never be treated as unleased just because a transient map is empty.
     }
 }
 
@@ -294,6 +364,7 @@ fn direct_image_path(item: &Item, source: &Source) -> Option<String> {
         .flatten()
 }
 
+#[cfg(test)]
 fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
     if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
         return;
@@ -345,6 +416,11 @@ impl Engine {
     pub fn desktop_targets(&self) -> Vec<Target> {
         let mut targets: Vec<Target> = Vec::new();
         for surface in self.surfaces.values() {
+            // NSScreen fallback can address only the actual active Space of
+            // a display, never an arbitrary inactive logical Space.
+            if self.desktop.screen_mode() && !surface.active {
+                continue;
+            }
             if targets.iter().any(|target| target.space == surface.spec.key.space) {
                 continue;
             }
@@ -383,7 +459,7 @@ impl Engine {
                 .collect();
             // The assignment may already have changed while an older private takeover was in flight,
             // including a native image under a separately relocated private media root.
-            protected.extend(self.desktop.private_surfaces().cloned());
+            protected.extend(self.desktop.private_surfaces());
             protected.sort_unstable();
             protected.dedup();
             if !protected.is_empty() {
@@ -647,7 +723,8 @@ mod tests {
         let source = stills.source(&wallpaper, Visibility::Public).expect("owned source");
         let (old, key) = stills.place(&wallpaper, &source, time, Visibility::Public).expect("owned cache");
         assert!(stills.request(id, &source, time, old.clone(), key).is_some());
-        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
+        let staged = NamedTempFile::new_in(stills.directory(Visibility::Private).expect("owned staging directory"))
+            .expect("staged output");
         let staged_path = staged.path().to_path_buf();
         fs::write(&staged_path, b"picture").expect("fixture");
         let folder = library.create_folder("Vault".into());
@@ -663,7 +740,8 @@ mod tests {
         let source = stills.source(&library.items[0], Visibility::Private).expect("private source");
         let (current, key) = stills.place(&library.items[0], &source, time, Visibility::Private).expect("owned cache");
         assert!(stills.request(id, &source, time, current.clone(), key).is_some());
-        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
+        let staged = NamedTempFile::new_in(stills.directory(Visibility::Private).expect("owned staging directory"))
+            .expect("staged output");
         fs::write(staged.path(), b"current picture").expect("fixture");
         assert!(stills.complete(id, &current, staged, &library).expect("published"));
         assert_eq!(fs::read(current).expect("private still"), b"current picture");
@@ -691,7 +769,8 @@ mod tests {
         assert!(old.starts_with(stills.directory(Visibility::Public).expect("cache")) && old != original);
         assert!(stills.request(id, &source, 0.0, old.clone(), key).is_some());
         assert!(!stills.idle());
-        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        let staged = NamedTempFile::new_in(stills.directory(Visibility::Private).expect("owned staging directory"))
+            .expect("staged");
         fs::write(staged.path(), b"old snapshot").expect("picture");
         let parked = temp.path().join("parked.jpg");
         fs::rename(&original, &parked).expect("preserve original");
@@ -704,7 +783,8 @@ mod tests {
         let (new, key) = stills.place(&library.items[0], &source, 0.0, Visibility::Public).expect("owned cache");
         assert_ne!(old, new);
         assert!(stills.request(id, &source, 0.0, new.clone(), key).is_some());
-        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        let staged = NamedTempFile::new_in(stills.directory(Visibility::Private).expect("owned staging directory"))
+            .expect("staged");
         fs::write(staged.path(), b"new snapshot").expect("picture");
         assert!(stills.complete(id, &new, staged, &library).expect("publish current"));
         assert_eq!(fs::read(new).unwrap(), b"new snapshot");
@@ -727,7 +807,8 @@ mod tests {
         let source = stills.source(&library.items[0], Visibility::Public).expect("source");
         let (old, key) = stills.place(&library.items[0], &source, 0.0, Visibility::Public).expect("owned cache");
         assert!(stills.request(id, &source, 0.0, old.clone(), key).is_some());
-        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        let staged = NamedTempFile::new_in(stills.directory(Visibility::Private).expect("owned staging directory"))
+            .expect("staged");
         fs::write(staged.path(), b"old picture").unwrap();
         let parked = temp.path().join("preserved.mp4");
         fs::rename(&original, &parked).unwrap();

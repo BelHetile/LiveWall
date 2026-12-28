@@ -222,6 +222,38 @@ fn explicit_or_default(explicit: bool, scoped: Option<usize>, default: Option<us
 }
 
 impl Library {
+    // Recovery may have an ambiguous old/new manifest. Even a formerly
+    // public title or UUID cannot be treated as authorized until reopening
+    // verifies which manifest owns the media. Do not query the raw model.
+    fn recovery_projection() -> Self {
+        Self {
+            items: Vec::new(),
+            lock: None,
+            lock_explicit: false,
+            folders: Vec::new(),
+            folder_ids: Vec::new(),
+            playlists: Vec::new(),
+            playlist_bindings: Vec::new(),
+            explicit_spaces: HashSet::new(),
+            icons: Vec::new(),
+            icons_dir: PathBuf::new(),
+            locks: Vec::new(),
+            unlocked: false,
+            has_locked: false,
+            spaces: Vec::new(),
+            desktops: 0,
+            current: 0,
+            next_change: None,
+            next_playlist_item: None,
+            waiting_playlist_video: false,
+            playlist_hotkey_failures: HashMap::new(),
+            assignments: Vec::new(),
+            downloads: Vec::new(),
+            status: None,
+            steam: Steam { jobs: Vec::new(), owned: HashSet::new(), files: false, account: None },
+        }
+    }
+
     /// The UI projection may be kept for actions while no one can see its artwork.
     pub fn release_artwork(&mut self) {
         for item in &mut self.items {
@@ -595,6 +627,11 @@ fn load(file: &Path) -> Option<Retained<NSImage>> {
 
 #[allow(clippy::too_many_lines)]
 pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
+    if app.persistence_status().recovery_required {
+        thumbs.release_artwork();
+        thumbs.weights.clear();
+        return Library::recovery_projection();
+    }
     let model = app.library();
     let defaults = app.settings();
     let unlocked = app.is_unlocked();
@@ -791,6 +828,18 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
 mod tests {
     use super::*;
     use objc2_foundation::NSSize;
+
+    #[test]
+    fn recovery_projection_never_contains_item_folder_schedule_or_assignment_metadata() {
+        let library = Library::recovery_projection();
+        assert!(library.items.is_empty() && library.folder_ids.is_empty() && library.folders.is_empty());
+        assert!(library.playlists.is_empty() && library.playlist_bindings.is_empty());
+        assert!(library.assignments.is_empty() && library.lock.is_none() && !library.lock_explicit);
+        assert!(library.shown(Target::Desktop(0)).is_none() && library.next_playlist_item.is_none());
+        assert!(library.status.is_none() && library.downloads.is_empty());
+        assert!(library.steam.jobs.is_empty() && library.steam.owned.is_empty() && library.steam.account.is_none());
+        assert!(!library.unlocked && library.icons_dir.as_os_str().is_empty());
+    }
 
     #[test]
     fn explicit_empty_or_hidden_playlist_never_appears_as_default_wallpaper() {

@@ -464,18 +464,21 @@ pub fn copy_mode(mtm: MainThreadMarker, sender: &NSSwitch) {
 
 /// Shared visible status; a pending save is not described as an I/O failure.
 pub(super) fn persistence_notice(app: &App) -> (Option<&'static str>, bool) {
-    let state = app.persistence_status();
+    persistence_notice_state(app.persistence_status(), app.storage_busy())
+}
+
+fn persistence_notice_state(state: crate::app::PersistenceStatus, busy: bool) -> (Option<&'static str>, bool) {
     let dirty = state.library_dirty || state.settings_dirty;
-    let text = if state.recovery_required {
-        Some("Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.")
-    } else if let Some(error) = state.error {
+    let text = if let Some(error) = state.error {
         Some(error)
+    } else if state.recovery_required {
+        Some("Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.")
     } else if dirty {
         Some("Changes waiting to be saved.")
     } else {
         None
     };
-    (text, dirty && !state.recovery_required && !app.storage_busy())
+    (text, dirty && !state.recovery_required && !busy)
 }
 
 pub fn choose_storage(mtm: MainThreadMarker) {
@@ -695,6 +698,21 @@ pub fn managed_copy(mtm: MainThreadMarker, id: ItemId, private_move: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_warning_preserves_authoritative_reason_and_never_offers_retry() {
+        let state = crate::app::PersistenceStatus {
+            recovery_required: true,
+            library_dirty: true,
+            error: Some("privacy recovery"),
+            ..Default::default()
+        };
+        assert_eq!(persistence_notice_state(state, false), (Some("privacy recovery"), false));
+        assert_eq!(persistence_notice_state(state, true), (Some("privacy recovery"), false));
+        let dirty = crate::app::PersistenceStatus { library_dirty: true, ..Default::default() };
+        assert!(persistence_notice_state(dirty, false).1);
+        assert!(!persistence_notice_state(dirty, true).1);
+    }
 
     #[test]
     fn only_current_authorized_ready_plan_can_be_confirmed() {

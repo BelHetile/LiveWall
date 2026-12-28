@@ -14,6 +14,7 @@ use crate::model::Library;
 pub(super) const UNSAVED: &str = "Changes could not be saved. Retry saving before closing LiveWall.";
 pub(super) const RECOVERY_REQUIRED: &str =
     "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.";
+pub(super) const PRIVACY_RECOVERY_REQUIRED: &str = "A privacy change could not be verified. Media has been retained. Do not assume it is hidden. Close and reopen LiveWall.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Document {
@@ -26,6 +27,7 @@ pub(super) struct Persistence {
     library_dirty: Cell<bool>,
     settings_dirty: Cell<bool>,
     recovery: Cell<bool>,
+    privacy_recovery: Cell<bool>,
     epoch: Cell<u64>,
     library_failed: Cell<bool>,
     settings_failed: Cell<bool>,
@@ -75,6 +77,14 @@ impl Persistence {
         self.recovery.get()
     }
 
+    pub(super) fn privacy_recovery_required(&self) -> bool {
+        self.privacy_recovery.get()
+    }
+
+    pub(super) fn mark_privacy_recovery(&self) {
+        self.privacy_recovery.set(true);
+    }
+
     fn status(&self) -> PersistenceStatus {
         let library_dirty = self.library_dirty.get();
         let settings_dirty = self.settings_dirty.get();
@@ -83,7 +93,9 @@ impl Persistence {
             library_dirty,
             settings_dirty,
             recovery_required,
-            error: if recovery_required {
+            error: if self.privacy_recovery_required() {
+                Some(PRIVACY_RECOVERY_REQUIRED)
+            } else if recovery_required {
                 Some(RECOVERY_REQUIRED)
             } else if self.library_failed.get() || self.settings_failed.get() {
                 Some(UNSAVED)
@@ -99,7 +111,11 @@ impl App {
         let mut status = self.persistence.status();
         if self.storage.recovery_required() {
             status.recovery_required = true;
-            status.error = Some(RECOVERY_REQUIRED);
+            status.error = Some(if self.persistence.privacy_recovery_required() {
+                PRIVACY_RECOVERY_REQUIRED
+            } else {
+                RECOVERY_REQUIRED
+            });
         }
         status
     }
@@ -256,7 +272,7 @@ impl App {
 
     pub(super) fn retry_persistence(&mut self) -> Response {
         if self.persistence_status().recovery_required || !self.verify_persistence_owner() {
-            return Response::err(ErrorCode::Busy, RECOVERY_REQUIRED);
+            return Response::err(ErrorCode::Busy, self.persistence_status().error.unwrap_or(RECOVERY_REQUIRED));
         }
         if self.storage_busy() {
             return Response::err(ErrorCode::Busy, "Storage migration is in progress or requires restarting LiveWall.");

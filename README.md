@@ -211,6 +211,17 @@ a five-second connection deadline and a one-minute complete request-write/reply-
 does not cancel an already accepted operation. These transport limits do not change native file-picker batching
 or claim to bound all background download jobs.
 
+Moving wallpapers across the public/private boundary may return `BUSY` before changing folder membership or
+authoritative media if the app cannot yet safely retire an old preview or system desktop still. Switch to another
+wallpaper if needed, wait for artwork work to finish, and explicitly retry the move; LiveWall does not replay a
+stale selection automatically. Some artwork from older releases may remain `BUSY` even after switching if its
+use cannot be verified; LiveWall does not guess which old files are safe to remove. A privacy relocation protects
+the active managed library only: it does not secure or erase retained storage migration backups, exported copies,
+external originals or operating-system snapshots.
+If a privacy relocation needs recovery, `lwctl persistence status` reports `recovery-required: true`. Item-bearing
+queries and changes are refused rather than exposing uncertain public/private state. Close and reopen LiveWall to
+reconcile the retained journal and media; `persistence retry` is not a transaction replay and is refused during recovery.
+
 ```
 pause  resume  toggle-pause  mute  unmute  next  previous  random  lock
 status  current  quit  spaces  windows  desktop  rules
@@ -300,7 +311,10 @@ select the original or another supported file of the same kind; the item ID and 
 In-place edits to a file with the same identity are rechecked. To rotate, optimize or move a reference to a private
 folder, choose **Make Managed Copy…** first. This makes an independent managed copy while the original stays where
 it is, including when you later make the copy private. Removing a reference removes it from the library, not the
-original. Private folders are a convenience lock, not disk encryption or an OS-level security boundary.
+original. Private folders are a convenience lock, not disk encryption or an OS-level security boundary. The
+standalone `lwctl probe PATH` diagnostic is for a path explicitly supplied by the local macOS user; do not rely on
+an application folder lock to prevent that same user from inspecting bytes through filesystem paths or alternate
+links. This is separate from LiveWall's redacted library and recovery-state projections.
 
 The command-line equivalents are `lwctl storage plan FOLDER`, `lwctl storage migrate PLAN_ID --consent`,
 `lwctl storage status` (including progress and restart-required), and `lwctl storage cancel PLAN_ID`. Plans are

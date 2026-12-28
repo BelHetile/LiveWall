@@ -338,17 +338,6 @@ impl PageNode {
         }
     }
 
-    // The files have moved, and an open page would go on looking for them in the old place.
-    pub(super) fn set_source(&mut self, source: Source) {
-        if self.source != source {
-            self.close();
-            self.folder.clone_from(&source.path);
-            self.source = source;
-            self.problem = Some(SOURCE_CHANGED.into());
-            self.verify_open_source();
-        }
-    }
-
     pub fn update(&mut self, mtm: MainThreadMarker) -> Change {
         if std::mem::take(&mut self.waiting) {
             self.start(mtm);

@@ -199,6 +199,29 @@ impl Pages {
         self.tinted.borrow_mut().take();
     }
 
+    pub fn discard_recovery_projection(&mut self) {
+        self.wall.discard_playlist_projection();
+        self.desks.discard_projection();
+        self.shelf.discard_projection();
+        self.player.discard_projection();
+        self.stage.clear();
+        self.hide_for_recovery();
+    }
+
+    pub fn hide_for_recovery(&mut self) {
+        self.page = Page::Library;
+        self.wall.setHidden(true);
+        self.desks.setHidden(true);
+        self.workshop.setHidden(true);
+        self.stage.view.setHidden(true);
+        self.player.view.setHidden(true);
+        self.shelf.view.setHidden(true);
+    }
+
+    pub fn resume_after_recovery(&self) {
+        self.arrange();
+    }
+
     pub fn sync_persistence(&self, status: crate::app::PersistenceStatus, busy: bool) {
         self.save.sync(status, busy);
     }

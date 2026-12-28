@@ -1,17 +1,12 @@
-use std::ffi::CString;
-use std::fs;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
 
 use proto::{ErrorCode, Request, Response};
 use serde::Serialize;
 
-use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, ok};
-use crate::engine::still;
-use crate::media::thumb;
-use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, PlaylistId, Privacy};
-use crate::paths::{DirKind, Paths, Visibility};
+use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, NO_SUCH_ITEM, ok, persistence};
+use crate::media::{privacy_transaction::Plan, thumb};
+use crate::model::{Folder, FolderId, Item, ItemId, Library, PlaylistId, Privacy};
+use crate::paths::Visibility;
 
 #[derive(Serialize)]
 pub struct LibraryView<'a> {
@@ -223,98 +218,6 @@ pub fn denies(library: &Library, request: &Request) -> bool {
     };
 }
 
-fn exclusive_rename(from: &Path, to: &Path) -> io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: both paths are NUL-terminated, and RENAME_EXCL never clobbers a destination.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn relocation_paths(paths: &Paths, item: &Item, to: Visibility) -> io::Result<(PathBuf, PathBuf)> {
-    let from = paths.managed_item_path(item, to.opposite())?;
-    // A privacy move must not enter with an inaccessible/aliased cache
-    // directory, where old public previews could not be retired safely.
-    for visibility in [Visibility::Public, Visibility::Private] {
-        paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
-        paths.owned_cache_dir(DirKind::Stills, visibility)?;
-    }
-    let root = paths.owned_media_dir(to)?;
-    let target = root.join(from.file_name().ok_or_else(|| io::Error::other("Wallpaper has no filename."))?);
-    match fs::symlink_metadata(&target) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((from, target)),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "Managed destination already exists.")),
-        Err(error) => Err(error),
-    }
-}
-
-fn relocate(paths: &Paths, item: &mut Item, to: Visibility, lock: Option<LockAssignment>) -> io::Result<()> {
-    let (from, target) = relocation_paths(paths, item, to)?;
-    let lock_time = lock.filter(|lock| lock.item == item.id).map(|lock| lock.time);
-    let keys = still::relocation_cache_keys(paths, item, to.opposite(), lock_time)?;
-    exclusive_rename(&from, &target)?;
-    move_thumb(paths, item.id, to);
-    drop_stills(paths, &keys, to.opposite());
-    item.path = target.to_string_lossy().into_owned();
-    Ok(())
-}
-
-fn relocate_many(
-    paths: &Paths,
-    items: &mut [Item],
-    ids: &[ItemId],
-    to: Visibility,
-    lock: Option<LockAssignment>,
-) -> io::Result<()> {
-    // Fail the whole batch before touching media if any row is not a verified
-    // managed UUID, or if any destination is already occupied.
-    for id in ids {
-        if let Some(item) = items.iter().find(|item| item.id == *id) {
-            relocation_paths(paths, item, to)?;
-        }
-    }
-    let mut moved: Vec<ItemId> = Vec::new();
-    for id in ids {
-        let Some(item) = items.iter_mut().find(|item| item.id == *id) else {
-            continue;
-        };
-        if let Err(error) = relocate(paths, item, to, lock) {
-            for done in moved {
-                if let Some(item) = items.iter_mut().find(|item| item.id == done) {
-                    let _ = relocate(paths, item, to.opposite(), lock);
-                }
-            }
-            return Err(error);
-        }
-        moved.push(*id);
-    }
-    return Ok(());
-}
-
-fn move_thumb(paths: &Paths, id: ItemId, to: Visibility) {
-    let (Ok(from), Ok(dest)) =
-        (paths.owned_cache_dir(DirKind::Thumbs, to.opposite()), paths.owned_cache_dir(DirKind::Thumbs, to))
-    else {
-        return;
-    };
-    let source = thumb::file(&from, id);
-    if fs::symlink_metadata(&source).is_err() {
-        return;
-    }
-    if fs::rename(&source, thumb::file(&dest, id)).is_err() {
-        let _ = fs::remove_file(&source);
-    }
-}
-
-fn drop_stills(paths: &Paths, keys: &[String], from: Visibility) {
-    let Ok(dir) = paths.owned_cache_dir(DirKind::Stills, from) else { return };
-    for key in keys {
-        let _ = fs::remove_file(still::cache_file(&dir, key));
-    }
-}
-
 impl App {
     pub fn library_view(&self) -> LibraryView<'_> {
         return LibraryView {
@@ -345,83 +248,227 @@ impl App {
         self.refresh_power();
     }
 
-    fn relocate(&mut self, items: &[ItemId], to: Visibility) -> Result<(), Response> {
-        if items.is_empty() {
+    /// Freeze before returning an ambiguous privacy outcome. The disk's
+    /// exact authoritative manifest is resolved only on reopen; the transient
+    /// display must not expose either side's potentially private metadata.
+    fn quarantine_privacy(&mut self, next: &Library, ids: &[ItemId]) -> Response {
+        self.persistence.mark_privacy_recovery();
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        let private_folders: HashSet<_> =
+            next.folders.iter().filter(|folder| folder.locked).map(|folder| folder.id).collect();
+        for folder in &mut self.library.folders {
+            if folder.locked || private_folders.contains(&folder.id) {
+                folder.locked = true;
+                folder.hidden = true;
+            }
+        }
+        if !ids.is_empty() {
+            let group = self.library.create_folder(String::new());
+            self.library.set_folder_flags(group, Some(true), Some(true));
+            for item in &mut self.library.items {
+                if ids.contains(&item.id) {
+                    item.folder = Some(group);
+                    item.availability = crate::model::Availability::Unavailable;
+                }
+            }
+        }
+        self.enter_persistence_recovery();
+        self.freeze_persistence();
+        self.lock();
+        self.sync_menu();
+        crate::ui::changed();
+        Response::err(ErrorCode::Internal, persistence::PRIVACY_RECOVERY_REQUIRED)
+    }
+
+    /// Every folder operation commits a proposed clone. Cross-visibility
+    /// paths are different: no media, thumbnails or live membership is moved
+    /// until all source/destination and OS-retirement checks pass.
+    // Keep ordered preflight, publication and failure/recovery branches together
+    // so ownership and privacy authority can be audited without hidden steps.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn commit_privacy_candidate(&mut self, mut next: Library) -> Result<(), Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
+        let old_locked: HashSet<_> =
+            self.library.folders.iter().filter(|folder| folder.locked).map(|folder| folder.id).collect();
+        let new_locked: HashSet<_> =
+            next.folders.iter().filter(|folder| folder.locked).map(|folder| folder.id).collect();
+        let previous: HashMap<_, _> = self
+            .library
+            .items
+            .iter()
+            .map(|item| (item.id, item.folder.is_some_and(|id| old_locked.contains(&id))))
+            .collect();
+        let mut ids = Vec::new();
+        for item in &next.items {
+            let private = item.folder.is_some_and(|id| new_locked.contains(&id));
+            if previous.get(&item.id).is_some_and(|old| *old != private) {
+                if item.is_external() {
+                    return Err(Response::err(
+                        ErrorCode::Invalid,
+                        "Make a managed copy before using a private folder.",
+                    ));
+                }
+                ids.push(item.id);
+            }
+        }
+        if ids.is_empty() {
+            if let Err(error) = self.commit_candidate(&next) {
+                if error.replaced || self.persistence.recovery_required() {
+                    return Err(self.quarantine_privacy(&next, &ids));
+                }
+                return Err(Response::err(
+                    ErrorCode::Internal,
+                    "Cannot save the folder change; the previous library was retained.",
+                ));
+            }
+            self.library = next;
             return Ok(());
         }
         if let Some(error) = self.media_mutation_guard() {
             return Err(error);
         }
-        if self.library.items.iter().any(|item| items.contains(&item.id) && item.is_external()) {
-            return Err(Response::err(ErrorCode::Invalid, "Make a managed copy before using a private folder."));
-        }
-        if self
-            .library
-            .items
-            .iter()
-            .any(|item| items.contains(&item.id) && self.paths.managed_item_path(item, to.opposite()).is_err())
-        {
-            return Err(Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."));
-        }
-        if items.iter().any(|item| self.optimizing_item(*item) || self.is_rotating(*item)) {
+        if ids.iter().any(|id| self.optimizing_item(*id) || self.is_rotating(*id)) {
             return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
         }
-        let lock = self.library.placement.lock;
-        if let Err(error) = relocate_many(&self.paths, &mut self.library.items, items, to, lock) {
-            tracing::warn!(%error,"cannot relocate managed media");
+        if self.pending_property_copies != 0 || !self.reference_jobs_idle() || self.pending_imports != 0 {
+            return Err(Response::err(
+                ErrorCode::Busy,
+                "Wait for imports and wallpaper changes to finish. The privacy change was not applied.",
+            ));
+        }
+        let Some((control, owner)) = self.storage.conversion_owner() else {
+            return Err(Response::err(ErrorCode::Internal, "Cannot verify the privacy relocation owner."));
+        };
+        // Flush older legitimate debounced edits before binding the journal to
+        // the authoritative old manifest. A failed save never starts a move.
+        if self.persistence_status().library_dirty && !self.persist_library_checked() {
+            return Err(Response::err(ErrorCode::Internal, persistence::UNSAVED));
+        }
+        super::playlists::repair_assignments(&mut next, self.unlocked);
+        let plan = match Plan::prepare(&self.paths, &self.library, &mut next, owner) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Err(Response::err(ErrorCode::Internal, "Cannot verify the privacy relocation.")),
+            Err(error) => {
+                tracing::warn!(%error, "privacy relocation preflight refused");
+                return Err(Response::err(
+                    ErrorCode::Invalid,
+                    "Cannot verify all privacy relocation files and destinations. No change was applied.",
+                ));
+            }
+        };
+        let ids = plan.ids();
+        if self.engine.prepare_privacy_move(&ids).is_err() {
+            return Err(Response::err(
+                ErrorCode::Busy,
+                "The privacy change was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.",
+            ));
+        }
+        // Preview files are expendable caches, never authoritative media.
+        // Retire both old and destination cache names before committing so a
+        // newly private item cannot leave a public thumbnail after a crash.
+        for visibility in [Visibility::Public, Visibility::Private] {
+            if thumb::discard_owned_many(&self.paths, visibility, &ids).is_err() {
+                return Err(Response::err(
+                    ErrorCode::Busy,
+                    "Cannot verify privacy artwork cleanup. No change was applied.",
+                ));
+            }
+        }
+        for id in &ids {
+            self.engine.forget(*id);
+        }
+        let prepared = match plan.begin(&control, &self.paths, &self.library, &next, owner) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error.cause, "privacy relocation staging refused");
+                if error.recovery {
+                    return Err(self.quarantine_privacy(&next, &ids));
+                }
+                self.reapply();
+                return Err(Response::err(
+                    ErrorCode::Internal,
+                    "Cannot move wallpaper files; the previous library was retained.",
+                ));
+            }
+        };
+        if let Err(error) =
+            self.commit_candidate_checked(&next, || prepared.verify(&control, &self.paths, &self.library, &next, owner))
+        {
+            if error.replaced
+                || self.persistence.recovery_required()
+                || crate::media::privacy_transaction::recover(&control, &self.paths, &self.library, owner).is_err()
+            {
+                return Err(self.quarantine_privacy(&next, &ids));
+            }
             self.reapply();
-            return Err(Response::err(ErrorCode::Internal, "Cannot move managed wallpaper files."));
+            return Err(Response::err(
+                ErrorCode::Internal,
+                "Cannot save the folder change; the previous library was retained.",
+            ));
         }
-        for item in items {
-            self.engine.rehome(*item, &self.library);
+        // No private-to-public final name is created before the verified new
+        // manifest. If publication fails now, preserve stage/journal and block
+        // every item-bearing projection until exact authoritative recovery.
+        if crate::media::privacy_transaction::recover(&control, &self.paths, &next, owner).is_err() {
+            return Err(self.quarantine_privacy(&next, &ids));
         }
-        return Ok(());
+        self.library = next;
+        for id in ids {
+            self.engine.forget(id);
+        }
+        Ok(())
     }
 
     pub fn move_to_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Response {
-        let moved = match self.put_in_folder(ids, folder) {
-            Ok(moved) => moved,
-            Err(response) => return response,
-        };
-        self.persist_library();
-        self.refresh_visibility();
-        return ok(&serde_json::json!({ "moved": moved }));
-    }
-
-    pub fn put_in_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Result<usize, Response> {
         if let Some(error) = self.storage_guard() {
-            return Err(error);
+            return error;
         }
-        let to = Visibility::from(self.library.is_locked_folder(folder));
-        let changing: Vec<ItemId> = self
-            .library
-            .items
-            .iter()
-            .filter(|item| ids.contains(&item.id) && self.library.visibility(item) != to)
-            .map(|item| item.id)
-            .collect();
-        self.relocate(&changing, to)?;
-        return Ok(self.library.move_items(ids, folder));
+        if folder.is_some_and(|id| !self.library.has_folder(id)) {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
+        }
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        let members: Vec<_> = self.library.items.iter().filter(|item| ids.contains(&item.id)).collect();
+        if members.len() != ids.len() {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        }
+        if !self.unlocked
+            && (self.library.is_locked_folder(folder) || members.iter().any(|item| self.library.is_private(item)))
+        {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        let mut next = self.library.clone();
+        let mut moved = 0;
+        for item in &mut next.items {
+            if ids.contains(&item.id) {
+                item.folder = folder;
+                moved += 1;
+            }
+        }
+        if let Err(error) = self.commit_privacy_candidate(next) {
+            return error;
+        }
+        self.refresh_visibility();
+        ok(&serde_json::json!({"moved": moved}))
     }
 
     pub fn delete_folder(&mut self, id: FolderId) -> Response {
         if let Some(error) = self.storage_guard() {
             return error;
         }
-        if !self.library.has_folder(id) {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
+        if !self.unlocked && self.library.is_locked_folder(Some(id)) {
+            return Response::err(ErrorCode::Locked, LOCKED);
         }
-        if self.library.is_locked_folder(Some(id))
-            && let Err(response) = self.relocate(&self.library.folder_items(id), Visibility::Public)
-        {
-            return response;
-        }
-        let Some(moved) = self.library.delete_folder(id) else {
+        let mut next = self.library.clone();
+        let Some(moved) = next.delete_folder(id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         };
-        self.persist_library();
+        if let Err(error) = self.commit_privacy_candidate(next) {
+            return error;
+        }
         self.refresh_visibility();
-        return ok(&serde_json::json!({ "deleted": true, "moved": moved }));
+        ok(&serde_json::json!({"deleted": true, "moved": moved}))
     }
 
     pub fn set_folder_lock(&mut self, id: FolderId, locked: Option<bool>, hidden: Option<bool>) -> Response {
@@ -437,19 +484,16 @@ impl App {
         if was_locked && !self.unlocked && (unlocking || restyling) {
             return Response::err(ErrorCode::Locked, LOCKED);
         }
-        if let Some(to_private) = locked.filter(|locked| *locked != was_locked) {
-            let members = self.library.folder_items(id);
-            if let Err(response) = self.relocate(&members, Visibility::from(to_private)) {
-                return response;
-            }
+        let mut next = self.library.clone();
+        next.set_folder_flags(id, locked, hidden);
+        if let Err(error) = self.commit_privacy_candidate(next) {
+            return error;
         }
-        self.library.set_folder_flags(id, locked, hidden);
-        self.persist_library();
         if locked == Some(true) && !was_locked {
             self.lock();
         }
         self.refresh_visibility();
-        return ok(&serde_json::json!({ "id": id.to_string(), "locked": locked, "hidden": hidden }));
+        ok(&serde_json::json!({"id":id.to_string(), "locked":locked,"hidden":hidden}))
     }
 }
 
@@ -461,7 +505,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::model::{Assignment, ItemKind};
+    use crate::model::{Assignment, ItemKind, LockAssignment};
 
     fn item(path: &str) -> Item {
         return Item {
@@ -495,128 +539,6 @@ mod tests {
             workshop: None,
             properties: BTreeMap::new(),
         };
-    }
-
-    fn setup() -> (tempfile::TempDir, Paths) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(dir.path().join("data"));
-        paths.ensure().expect("ensure");
-        return (dir, paths);
-    }
-
-    fn stored(paths: &Paths, name: &str) -> Item {
-        let mut entry = item("");
-        let path = paths.wallpapers_dir().join(format!("{}.png", entry.id));
-        fs::write(&path, name.as_bytes()).expect("media");
-        entry.path = path.to_string_lossy().into_owned();
-        entry
-    }
-
-    #[test]
-    fn relocate_moves_media_and_thumb_there_and_back() {
-        let (_guard, paths) = setup();
-        let mut entry = stored(&paths, "a.png");
-        let thumb_public = thumb::file(&paths.thumbs_dir(), entry.id);
-        fs::write(&thumb_public, b"thumb").expect("thumb");
-
-        let public = PathBuf::from(&entry.path);
-        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join(public.file_name().unwrap());
-        relocate(&paths, &mut entry, Visibility::Private, None).expect("lock");
-        assert_eq!(Path::new(&entry.path), private.canonicalize().unwrap());
-        assert_eq!(fs::read(&private).expect("moved"), b"a.png");
-        assert!(!public.exists());
-        assert!(!thumb_public.exists());
-        assert_eq!(
-            fs::read(thumb::file(&paths.dir_for(DirKind::Thumbs, Visibility::Private), entry.id)).expect("thumb"),
-            b"thumb"
-        );
-
-        relocate(&paths, &mut entry, Visibility::Public, None).expect("unlock");
-        assert_eq!(Path::new(&entry.path), public.canonicalize().unwrap());
-        assert!(public.exists());
-        assert!(!private.exists());
-        assert!(thumb_public.exists());
-        assert!(!thumb::file(&paths.dir_for(DirKind::Thumbs, Visibility::Private), entry.id).exists());
-    }
-
-    #[test]
-    fn relocate_drops_known_stills_from_the_old_cache() {
-        let (_guard, paths) = setup();
-        let mut entry = stored(&paths, "b.png");
-        let mtime = still::mtime_secs(&entry.path);
-        let lock = LockAssignment { item: entry.id, time: 7.0 };
-        let mut affected = Vec::new();
-        let mut unrelated = Vec::new();
-        for (index, time) in [entry.still_time, lock.time, 9.0].into_iter().enumerate() {
-            let legacy = still::cache_key(&entry.path, mtime, f64::from(time));
-            let current =
-                still::item_cache_key(&paths, &entry, Visibility::Public, f64::from(time)).expect("owned key");
-            assert_ne!(legacy, current);
-            for key in [legacy, current] {
-                let file = still::cache_file(&paths.stills_dir(), &key);
-                fs::write(&file, b"png").expect("still");
-                if index == 2 {
-                    unrelated.push(file);
-                } else {
-                    affected.push(file);
-                }
-            }
-        }
-        relocate(&paths, &mut entry, Visibility::Private, Some(lock)).expect("lock");
-        assert!(affected.iter().all(|file| !file.exists()));
-        assert!(unrelated.iter().all(|file| file.exists()));
-    }
-
-    #[test]
-    fn relocate_refuses_missing_or_nonowned_media_without_changing_metadata() {
-        let (_guard, paths) = setup();
-        let mut entry = item(&paths.wallpapers_dir().join("gone.png").to_string_lossy());
-        let original = entry.path.clone();
-        assert!(relocate(&paths, &mut entry, Visibility::Private, None).is_err());
-        assert_eq!(entry.path, original);
-    }
-
-    #[test]
-    fn relocate_many_rolls_back_when_one_move_fails() {
-        let (_guard, paths) = setup();
-        let first = stored(&paths, "c.png");
-        let second = stored(&paths, "d.png");
-        let blocker =
-            paths.dir_for(DirKind::Wallpapers, Visibility::Private).join(Path::new(&second.path).file_name().unwrap());
-        fs::create_dir(&blocker).expect("blocker");
-        let (first_path, second_path) = (first.path.clone(), second.path.clone());
-        let ids = [first.id, second.id];
-        let mut items = vec![first, second];
-
-        assert!(relocate_many(&paths, &mut items, &ids, Visibility::Private, None).is_err());
-        assert_eq!(items[0].path, first_path);
-        assert_eq!(items[1].path, second_path);
-        assert!(PathBuf::from(&first_path).exists());
-        assert!(PathBuf::from(&second_path).exists());
-        assert!(
-            !paths
-                .dir_for(DirKind::Wallpapers, Visibility::Private)
-                .join(Path::new(&first_path).file_name().unwrap())
-                .exists()
-        );
-    }
-
-    #[test]
-    fn relocate_many_moves_every_listed_item() {
-        let (_guard, paths) = setup();
-        let first = stored(&paths, "e.png");
-        let second = stored(&paths, "f.png");
-        let untouched = stored(&paths, "g.png");
-        let ids = [first.id, second.id];
-        let untouched_path = PathBuf::from(&untouched.path);
-        let mut items = vec![first, second, untouched];
-        relocate_many(&paths, &mut items, &ids, Visibility::Private, None).expect("lock");
-        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).canonicalize().unwrap();
-        for entry in &items[..2] {
-            assert!(Path::new(&entry.path).starts_with(&private));
-            assert!(Path::new(&entry.path).exists());
-        }
-        assert!(untouched_path.exists());
     }
 
     fn vault() -> (Library, Item, Item) {

@@ -1,3 +1,4 @@
+pub(crate) mod artifacts;
 pub mod catcher;
 pub mod desktop;
 pub mod gif;
@@ -101,7 +102,11 @@ pub struct Playback {
 }
 
 impl Engine {
-    pub fn new(mtm: MainThreadMarker, paths: &Paths) -> Self {
+    pub fn new(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+    ) -> Self {
         let cgs = spaces::Cgs::load();
         let display = Display::main(mtm);
         let topology = cgs.topology(&display.uuid);
@@ -109,14 +114,17 @@ impl Engine {
         let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
         let private =
             vec![paths.control_dir().join("private"), paths.dir_for(DirKind::Wallpapers, Visibility::Private)];
-        let mut owned = private.clone();
-        owned.extend([
+        let mut owned_paths = private.clone();
+        owned_paths.extend([
             paths.dir_for(DirKind::Stills, Visibility::Public),
             paths.dir_for(DirKind::Wallpapers, Visibility::Public),
             paths.control_dir().join("Wallpapers"),
         ]);
-        let mut desktop = Desktop::new(paths.swap_state_file(), mode, owned, private);
+        let artifacts = owner.map(|(control, owner)| artifacts::Store::new(control, paths, owner));
+        let mut desktop = Desktop::new(mode, owned_paths, private, artifacts.clone());
         desktop.recover(mtm);
+        let mut stills = Stills::new(paths);
+        stills.set_artifacts(artifacts);
         return Self {
             mtm,
             cgs,
@@ -126,7 +134,7 @@ impl Engine {
             tint: Tint::Original,
             nodes: HashMap::new(),
             desktop,
-            stills: Stills::new(paths),
+            stills,
             unload: Unload::default(),
             pending_starts: Vec::new(),
             transitions: HashMap::new(),
@@ -256,6 +264,16 @@ impl Engine {
 
     /// Refuse a media-root switch while a persistent still job can still
     /// read old media. The caller also checks import/conversion/preview jobs.
+    pub(crate) fn prepare_privacy_move(&mut self, ids: &[ItemId]) -> std::io::Result<()> {
+        // Only affirmative readback can settle a lease. A refused operation
+        // never changes the desktop, or leaves an indefinite hidden hold.
+        self.desktop.observe_leases(self.mtm);
+        if let Some(observed) = self.desktop.exact_readbacks(self.mtm) {
+            self.stills.clear_known_legacy(ids, &observed)?;
+        }
+        self.stills.prepare_privacy(ids)
+    }
+
     pub fn storage_idle(&self) -> bool {
         self.stills.idle() && !still::scene_preview_busy()
     }
@@ -772,43 +790,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    pub fn rehome(&mut self, item: ItemId, library: &Library) {
-        let Some(source) = self.media_source(library, item) else {
-            self.forget(item);
-            return;
-        };
-        self.unload.cancel(item);
-        if let Some(time) = self.unload.unloaded.get(&item).map(|unloaded| unloaded.time) {
-            self.reload_video(item, time, library);
-            return;
-        }
-        let Some(node) = self.nodes.get_mut(&item) else { return };
-        if let Some(video) = node.video_mut() {
-            let time = video.current_time();
-            video.apply_playback(false, true, 0.0, 1.0);
-            self.reload_video(item, time, library);
-            return;
-        }
-        if matches!(node, Node::Scene(_) | Node::Page(_)) {
-            match node {
-                Node::Scene(scene) => scene.set_source(source),
-                Node::Page(page) => page.set_source(source),
-                _ => {}
-            }
-            return;
-        }
-        let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
-        let Some(fresh) = self.build_node(item, library) else { return };
-        layer::without_actions(|| {
-            let Some(mut old) = self.nodes.insert(item, fresh) else { return };
-            for key in &keys {
-                self.attach(item, key);
-            }
-            self.apply_frames(library);
-            old.layers_mut().clear();
-        });
     }
 }
 

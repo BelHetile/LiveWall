@@ -30,6 +30,16 @@ pub struct FolderChoice {
 }
 
 impl FolderChoice {
+    // Resolve only the source's actual folder. A stale folder ordinal is not
+    // an Unfiled choice, and a pending destination is never a committed one.
+    pub fn current(item: ItemId, folder: Option<usize>, folders: &[FolderId]) -> Option<Self> {
+        let destination = match folder {
+            Some(index) => FolderDestination::Folder(*folders.get(index)?),
+            None => FolderDestination::Unfiled,
+        };
+        Some(Self { item, destination })
+    }
+
     pub fn encode(self) -> (isize, String) {
         let (tag, folder) = match self.destination {
             FolderDestination::Unfiled => (TAG_ALL, String::new()),
@@ -517,6 +527,21 @@ mod tests {
             properties: std::collections::BTreeMap::new(),
             problem: None,
         }
+    }
+
+    #[test]
+    fn pending_folder_move_restores_authoritative_choice_not_requested_destination() {
+        let item = ItemId::new_v4();
+        let folders = [FolderId::new_v4(), FolderId::new_v4()];
+        let original = FolderChoice::current(item, Some(0), &folders).unwrap();
+        let requested = FolderChoice { item, destination: FolderDestination::Folder(folders[1]) };
+        assert_ne!(original, requested);
+        assert_eq!(FolderChoice::current(item, Some(1), &[folders[1], folders[0]]), Some(original));
+        assert_eq!(FolderChoice::current(item, Some(1), &folders[..1]), None);
+        assert_eq!(
+            FolderChoice::current(item, None, &folders),
+            Some(FolderChoice { item, destination: FolderDestination::Unfiled })
+        );
     }
 
     #[test]

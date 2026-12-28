@@ -102,8 +102,20 @@ fn exclusive_rename(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn signature(library: &Library) -> io::Result<[u8; 32]> {
-    serde_json::to_vec(library).map(|bytes| Sha256::digest(bytes).into()).map_err(io::Error::other)
+pub(super) fn signature(library: &Library) -> io::Result<[u8; 32]> {
+    struct HashWriter(Sha256);
+    impl io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut hash, library).map_err(io::Error::other)?;
+    Ok(hash.0.finalize().into())
 }
 
 fn one_item(library: &Library, id: ItemId) -> io::Result<&Item> {
@@ -516,7 +528,21 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
         if proof(&lost)? != loser.stamp {
             return Err(invalid("unverified media conversion leftover retained"));
         }
-        fs::remove_file(&lost)?;
+        if committed {
+            // Durable retirement may retain a source that macOS could still
+            // use directly; the ledger owns proof and subsequent cleanup.
+            crate::engine::artifacts::retire_media(
+                control,
+                paths,
+                owner,
+                journal.id,
+                loser.revision,
+                journal.visibility(),
+                &lost,
+            )?;
+        } else {
+            fs::remove_file(&lost)?;
+        }
     }
     sync_directory(&root)?;
     journal.validate_authority(paths, library, winner)?;

@@ -374,6 +374,29 @@ fn discard_media(paths: &Paths, item: &Item) {
     discard_thumbnails(paths, item.id);
 }
 
+#[derive(PartialEq, Eq)]
+struct RemovalSource {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    mode: u32,
+}
+fn removal_source_proof(paths: &Paths, item: &Item, visibility: Visibility) -> Option<RemovalSource> {
+    use std::os::unix::fs::MetadataExt;
+    let path = paths.managed_item_path(item, visibility).ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    Some(RemovalSource {
+        path,
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        mode: meta.mode(),
+    })
+}
+
 // Delete only the prior manifest's exact verified managed source. References
 // always retain their external bytes; unavailable/forged rows are removed as
 // metadata only. Never infer ownership from a filename in the other visibility.
@@ -541,6 +564,7 @@ impl App {
         let optimize = Arc::new(optimize::Queue::new(&handle));
         let downloads = Arc::new(download::Queue::new(handle.clone()));
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
+        let artifact_owner = storage.conversion_owner();
         let mut app = Self {
             mtm,
             paused: false,
@@ -568,7 +592,7 @@ impl App {
             save_timer: None,
             library,
             settings,
-            engine: Engine::new(mtm, paths),
+            engine: Engine::new(mtm, paths, artifact_owner),
             nap: system::AppNap::new(),
             _observers: Observers::install(mtm),
             hotkeys,
@@ -754,6 +778,9 @@ impl App {
                 return;
             }
             Event::WallpaperChanged { item } => {
+                if self.persistence.privacy_recovery_required() {
+                    return;
+                }
                 let change = self.engine.on_changed(item);
                 if matches!(change, Change::First | Change::Pictured) {
                     self.engine.refresh_desktop(&self.library, false);
@@ -852,8 +879,10 @@ impl App {
             Event::SystemWake => {
                 self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
-                self.calendar_clock_changed();
-                self.engine.on_wake();
+                if !self.persistence.privacy_recovery_required() {
+                    self.calendar_clock_changed();
+                    self.engine.on_wake();
+                }
             }
             Event::FrontmostChanged | Event::GeometryTick => self.refresh_rules(),
         }
@@ -877,7 +906,7 @@ impl App {
             self.lock();
         }
         self.refresh_rules();
-        if !asleep {
+        if !asleep && !self.persistence.privacy_recovery_required() {
             self.calendar_clock_changed();
             self.engine.on_wake();
         }
@@ -902,12 +931,19 @@ impl App {
 
     fn on_screen_unlocked(&mut self) {
         self.screen_locked = false;
+        if self.persistence.privacy_recovery_required() {
+            return;
+        }
         self.engine.on_unlock(&self.library);
         self.refresh_rules();
         self.engine.on_wake();
     }
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+        if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
+            let _ = reply.send(Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED));
+            return;
+        }
         if !storage_control::request_allowed(&request)
             && let Some(error) = self.storage_guard()
         {
@@ -1793,12 +1829,21 @@ impl App {
     }
 
     fn sync_menu(&self) {
-        let space = self.current_space();
+        let recovery = self.persistence.privacy_recovery_required();
+        let space = (!recovery).then(|| self.current_space()).flatten();
         self.menu.update(
             &MenuState {
-                title: current_title(&self.library, space.as_deref(), self.unlocked, &self.settings.privacy),
+                title: if recovery {
+                    None
+                } else {
+                    current_title(&self.library, space.as_deref(), self.unlocked, &self.settings.privacy)
+                },
                 paused: self.paused,
-                status: self.pause_reason().map(|reason| reason.text(&self.strings)),
+                status: if recovery {
+                    Some(self.strings.get(persistence::PRIVACY_RECOVERY_REQUIRED))
+                } else {
+                    self.pause_reason().map(|reason| reason.text(&self.strings))
+                },
                 muted: self.settings.muted,
                 launch_at_login: self.settings.launch_at_login,
             },
@@ -1971,6 +2016,13 @@ impl App {
             Binding, Destination, ItemVolume, PlaylistChoice, SaveWarning, State, Thumbnail, public_art,
             visible_playlist_name,
         };
+        let durable = self.persistence_status();
+        if durable.recovery_required {
+            return State::recovery(
+                self.strings.get("Recovery required"),
+                self.strings.get(durable.error.unwrap_or(persistence::RECOVERY_REQUIRED)),
+            );
+        }
         let target = self.current_target();
         let (spaces, current_space) = self.desktops();
         let private: std::collections::HashSet<_> =
@@ -2087,10 +2139,9 @@ impl App {
             current.filter(|item| !protected && item.has_sound() && item.is_playable() && valid_source).map(|item| {
                 ItemVolume { id: item.id, percent: if item.muted { 0.0 } else { f64::from(item.volume) * 100.0 } }
             });
-        let persistence = self.persistence_status();
-        let saving = persistence.error.map(|error| SaveWarning {
+        let saving = durable.error.map(|error| SaveWarning {
             text: self.strings.get(error),
-            retry: (persistence.library_dirty || persistence.settings_dirty) && !persistence.recovery_required && !busy,
+            retry: (durable.library_dirty || durable.settings_dirty) && !busy,
         });
         State {
             title: current_title(&self.library, self.current_space().as_deref(), self.unlocked, &self.settings.privacy),
@@ -2619,22 +2670,19 @@ impl App {
             new_folder_member(&self.library, self.unlocked, item, private.is_some(), busy)
                 .map_err(|(code, message)| Response::err(code, message))?;
         }
-        let id = self.library.create_folder(name);
+        let mut next = self.library.clone();
+        let id = next.create_folder(name);
         if let Some(hidden) = private {
-            self.library.set_folder_flags(id, Some(true), Some(hidden));
+            next.set_folder_flags(id, Some(true), Some(hidden));
         }
-        if let Some(item) = item {
-            // Validate and move before persisting the new folder. put_in_folder either relocates all media
-            // and then updates membership, or rolls back relocation on error.
-            let result = self.put_in_folder(&[item], Some(id));
-            if !matches!(result, Ok(1)) {
-                // Only this newly created, still-empty folder belongs to the failed operation.
-                debug_assert!(self.library.folder_items(id).is_empty());
-                self.library.folders.retain(|folder| folder.id != id);
-                return Err(result.err().unwrap_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM)));
-            }
+        if let Some(item) = item
+            && next.move_items(&[item], Some(id)) != 1
+        {
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         }
-        self.persist_library();
+        // Folder creation and membership are one durable proposal; a failed
+        // private relocation cannot leave a created folder or a moved source.
+        self.commit_privacy_candidate(next)?;
         if private.is_some() || item.is_some() {
             self.refresh_visibility();
         }
@@ -2971,6 +3019,9 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
+        if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
+            return Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED);
+        }
         if !storage_control::request_allowed(request)
             && let Some(error) = self.storage_guard()
         {
@@ -3671,6 +3722,9 @@ impl App {
     }
 
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
+        if self.persistence.privacy_recovery_required() {
+            return None;
+        }
         let id = self.showing_item()?;
         let item = self.library.items.iter().find(|item| item.id == id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
@@ -3758,6 +3812,22 @@ impl App {
         if removed.iter().any(|(item, _)| self.optimizing_item(item.id) || self.is_rotating(item.id)) {
             return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
         }
+        // Unverified/forged rows are still removable as metadata only. They
+        // never authorize a file or artwork deletion. Bind actual managed
+        // source identities before asking for OS lease retirement.
+        let managed: std::collections::HashMap<_, _> = removed
+            .iter()
+            .filter_map(|(item, visibility)| {
+                removal_source_proof(&self.paths, item, *visibility).map(|proof| (item.id, proof))
+            })
+            .collect();
+        let managed_ids: Vec<_> = managed.keys().copied().collect();
+        if !managed_ids.is_empty() && self.engine.prepare_privacy_move(&managed_ids).is_err() {
+            return Err(Response::err(
+                ErrorCode::Busy,
+                "Removal was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.",
+            ));
+        }
         let next = removal_candidate(&self.library, &parsed, self.unlocked);
         if let Err(error) = self.commit_candidate(&next) {
             return Err(Response::err(
@@ -3784,6 +3854,14 @@ impl App {
             // externally replaced root is never a cleanup destination.
             if !self.verify_persistence_owner() {
                 report.retained_media += usize::from(!item.is_external());
+                report.retained_cache += 1;
+                continue;
+            }
+            if !item.is_external()
+                && (!managed.contains_key(&item.id)
+                    || removal_source_proof(&self.paths, &item, visibility).as_ref() != managed.get(&item.id))
+            {
+                report.retained_media += 1;
                 report.retained_cache += 1;
                 continue;
             }

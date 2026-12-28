@@ -125,6 +125,30 @@ pub(crate) struct State {
     pub thumbnail: Option<Thumbnail>,
 }
 
+impl State {
+    pub(crate) fn recovery(heading: String, warning: String) -> Self {
+        Self {
+            title: Some(heading),
+            status: None,
+            destination: String::new(),
+            playlist: None,
+            paused: true,
+            muted: true,
+            volume_percent: 0.0,
+            item_volume: None,
+            active_target: ApplyTarget::Default,
+            destinations: Vec::new(),
+            playlists: Vec::new(),
+            legacy_shuffle: false,
+            private_unlocked: None,
+            busy: true,
+            saving: Some(SaveWarning { text: warning, retry: false }),
+            transport: false,
+            thumbnail: None,
+        }
+    }
+}
+
 fn popover_action(tag: isize) -> Option<MenuAction> {
     MenuAction::from_tag(tag).filter(|action| {
         matches!(
@@ -882,6 +906,17 @@ impl Popover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_popover_keeps_only_generic_warning_without_private_metadata_or_actions() {
+        let state = State::recovery("Recovery required".into(), "Recovery warning".into());
+        assert_eq!(state.title.as_deref(), Some("Recovery required"));
+        assert!(state.status.is_none() && state.playlist.is_none());
+        assert!(state.thumbnail.is_none() && state.item_volume.is_none() && state.private_unlocked.is_none());
+        assert!(state.destinations.is_empty() && state.playlists.is_empty() && state.destination.is_empty());
+        assert!(state.busy && !state.transport && !state.legacy_shuffle);
+        assert_eq!(state.saving, Some(SaveWarning { text: "Recovery warning".into(), retry: false }));
+    }
 
     #[test]
     fn private_art_does_not_read_or_retain_thumbnail_even_when_a_file_exists() {

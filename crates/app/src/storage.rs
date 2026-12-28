@@ -130,7 +130,7 @@ unsafe extern "C" {
     fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
 }
 
-fn owner_only_acl(file: &File) -> io::Result<()> {
+pub(crate) fn owner_only_acl(file: &File) -> io::Result<()> {
     // SAFETY: fd is live for this call; a non-null owned ACL is released.
     let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
     if acl.is_null() {

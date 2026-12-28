@@ -158,18 +158,6 @@ impl SceneNode {
         }
     }
 
-    pub(super) fn set_source(&mut self, source: Source) {
-        if self.source != source {
-            self.release();
-            self.setup.path.clone_from(&source.path);
-            self.source = source;
-            self.problem = None;
-            if self.pace.playing || self.frame.is_none() {
-                self.start();
-            }
-        }
-    }
-
     pub fn set_engine(&mut self, engine: Option<&Path>) {
         if self.setup.engine.as_deref() == engine {
             return;

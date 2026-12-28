@@ -107,6 +107,13 @@ impl Sandbox {
         self.launch_with(&[("LIVEWALL_TEST_SAVE_FAULTS", "1"), ("TMPDIR", temp)]);
     }
 
+    /// Reopen only an explicitly disposable fixture with both existing
+    /// test-support hooks. Neither flag is inherited by ordinary app startup.
+    pub fn launch_unlocked_save_faults(&self) {
+        let temp = self.path().to_str().unwrap();
+        self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1"), ("LIVEWALL_TEST_SAVE_FAULTS", "1"), ("TMPDIR", temp)]);
+    }
+
     pub fn launch_control_alias(&self, data: &Path) {
         // Only an already created, canonical synthetic root within this fixture.
         assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));

@@ -313,6 +313,13 @@ define_class!(
 
 // The page with everything that is on the screens now.
 impl DeskGrid {
+    pub fn discard_projection(&self) {
+        for card in self.ivars().cards.borrow_mut().drain(..) {
+            card.removeFromSuperview();
+        }
+        self.ivars().document.setFrameSize(CGSize::ZERO);
+    }
+
     pub fn release_artwork(&self) {
         for card in self.ivars().cards.borrow().iter() {
             card.release_artwork();
@@ -396,6 +403,15 @@ pub struct Shelf {
 }
 
 impl Shelf {
+    pub fn discard_projection(&self) {
+        for card in self.cards.borrow_mut().drain(..) {
+            self.row.removeArrangedSubview(&card);
+            card.removeFromSuperview();
+        }
+        self.view.setHidden(true);
+        self.view.setAlphaValue(0.0);
+    }
+
     pub fn release_artwork(&self) {
         for card in self.cards.borrow().iter() {
             card.release_artwork();

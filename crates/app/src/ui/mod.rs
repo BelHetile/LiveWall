@@ -42,8 +42,8 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSSplitViewController, NSSplitViewItem, NSWindow,
-    NSWindowOcclusionState,
+    NSApplication, NSApplicationActivationPolicy, NSModalResponseCancel, NSSplitViewController, NSSplitViewItem,
+    NSWindow, NSWindowOcclusionState,
 };
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSTimer, NSURL};
 use proto::{Request, Response, ResponseBody};
@@ -74,8 +74,8 @@ fn window_seen(window: &NSWindow) -> bool {
         && window.occlusionState().contains(NSWindowOcclusionState::Visible);
 }
 
-// Import-awaiting, window visibility, stale projection and drag-shelf demand
-// are independent native UI lifecycle flags, not alternative modes.
+// Import-awaiting, visibility, stale projection, recovery and drag-shelf
+// demand are independent native UI lifecycle flags, not alternative modes.
 #[allow(clippy::struct_excessive_bools)]
 struct Ui {
     library: Library,
@@ -105,6 +105,7 @@ struct Ui {
     // Nothing is drawn for a library that is closed or covered; it catches up when it is seen again.
     seen: bool,
     stale: bool,
+    recovery_required: bool,
     ticker: Option<Retained<NSTimer>>,
     countdown_ticker: Option<Retained<NSTimer>>,
     window: Retained<NSWindow>,
@@ -163,20 +164,64 @@ impl Ui {
         }
     }
 
+    fn prepare_recovery_projection(&mut self, recovery: bool) {
+        let entering = !self.recovery_required && recovery;
+        let leaving = self.recovery_required && !recovery;
+        self.recovery_required = recovery;
+        if leaving {
+            self.pages.resume_after_recovery();
+            self.sidebar.view.setHidden(false);
+            self.toolbar.set_add_enabled(true);
+        }
+        if !entering {
+            return;
+        }
+        // Recovery invalidates all prior intent and artwork. Do not retain a
+        // private folder title in an open sheet, or reopen a suspended preview.
+        for window in std::iter::once(&*self.window).chain(self.settings.as_ref().map(|settings| &*settings.window)) {
+            storage_ui::cancel_for_parent(window);
+            while let Some(sheet) = window.attachedSheet() {
+                window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+                if window.attachedSheet().is_some_and(|other| other == sheet) {
+                    sheet.orderOut(None);
+                    break;
+                }
+            }
+        }
+        self.awaiting = false;
+        self.pending_reveal = None;
+        self.selected = None;
+        self.desk_choices = None;
+        self.filter.folder = None;
+        self.filter.playlist = None;
+        self.filter.kind = None;
+        self.filter.scope = Scope::All;
+        self.filter.query.clear();
+        self.toolbar.search.setStringValue(&widgets::raw(""));
+        self.window.setSubtitle(&widgets::raw(""));
+        self.close_workshop();
+        self.release_artwork();
+        self.pages.discard_recovery_projection();
+        self.sidebar.view.setHidden(true);
+    }
+
     fn reload(&mut self, mtm: MainThreadMarker) {
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
-        let Some((library, values, hotkeys, appearance)) = app::with(|app| {
+        let Some((library, values, hotkeys, appearance, recovery)) = app::with(|app| {
             let settings = app.settings();
+            let recovery = app.persistence_status().recovery_required;
             return (
-                view::build(app, thumbs, artwork),
+                view::build(app, thumbs, artwork && !recovery),
                 serde_json::to_value(settings).unwrap_or(Value::Null),
                 settings.hotkeys.clone(),
                 settings.appearance.clone(),
+                recovery,
             );
         }) else {
             return;
         };
+        self.prepare_recovery_projection(recovery);
         let selected = self.selected.and_then(|index| self.library.items.get(index)).map(|item| item.id);
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
         let known: Option<HashSet<ItemId>> =
@@ -236,7 +281,7 @@ impl Ui {
                 });
             }
         }
-        if !self.seen && (locked_now || playlist_lost) {
+        if !self.seen && (locked_now || playlist_lost || self.recovery_required) {
             // Relocking or sealing a formerly visible playlist must immediately
             // discard private artwork and stale controls even when covered.
             self.release_artwork();
@@ -259,6 +304,10 @@ impl Ui {
             self.stale = true;
             self.sync_workshop_activity();
         }
+        self.sync_auxiliary_views(mtm);
+    }
+
+    fn sync_auxiliary_views(&mut self, mtm: MainThreadMarker) {
         if self.settings.as_ref().is_some_and(|settings| settings.window.isVisible()) {
             self.sync_settings();
         }
@@ -278,7 +327,7 @@ impl Ui {
 
     fn sync_workshop_activity(&mut self) {
         if let Some(workshop) = &mut self.workshop {
-            let active = self.seen && self.pages.page == Page::Workshop;
+            let active = self.seen && !self.recovery_required && self.pages.page == Page::Workshop;
             if !active {
                 workshop.set_active(false);
             }
@@ -376,7 +425,7 @@ impl Ui {
     }
 
     fn visible_selection(&self, selected: Option<usize>) -> Option<usize> {
-        if !matches!(self.pages.page, Page::Library | Page::Stage) {
+        if self.recovery_required || !matches!(self.pages.page, Page::Library | Page::Stage) {
             return None;
         }
         return self
@@ -393,14 +442,30 @@ impl Ui {
         }
         self.stale = false;
         if let Some((status, storage_busy)) = app::with(|app| (app.persistence_status(), app.storage_busy())) {
+            if status.recovery_required != self.recovery_required {
+                self.reload(mtm);
+                return;
+            }
             self.pages.sync_persistence(status, storage_busy);
+        }
+        if self.recovery_required {
+            // Only the actual recovery banner remains; no stale metadata,
+            // empty-library import invitation, or deferred selection is shown.
+            self.pages.hide_for_recovery();
+            self.sidebar.sync(&self.library, &self.filter, Page::Library);
+            self.sidebar.view.setHidden(true);
+            self.toolbar.enable(false, false);
+            self.toolbar.set_add_enabled(false);
+            self.window.setSubtitle(&widgets::raw(""));
+            self.inspector_item.setCollapsed(true);
+            return;
         }
         let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
             self.filter.visible(&self.library)
         } else {
             Vec::new()
         };
-        self.selected = self.selected.filter(|index| visible.contains(index));
+        self.selected = self.visible_selection(self.selected).filter(|index| visible.contains(index));
         let theme = &self.look.colors;
         if self.pages.page == Page::Stage && self.selected.is_none() {
             self.pages.show(Page::Library);
@@ -481,7 +546,7 @@ impl Ui {
     }
 
     fn check_visible_references(&self) {
-        if !self.seen {
+        if !self.seen || self.recovery_required {
             return;
         }
         let visible = match self.pages.page {
@@ -550,7 +615,7 @@ impl Ui {
     }
 
     fn update_artwork_demand(&mut self) {
-        if !self.seen {
+        if !self.seen || self.recovery_required {
             return;
         }
         let (ids, count) = self.artwork_plan();
@@ -587,7 +652,7 @@ impl Ui {
     }
 
     fn hydrate_artwork(&mut self) {
-        if !self.seen {
+        if !self.seen || self.recovery_required {
             return;
         }
         let batch = self.artwork.take_batch();
@@ -926,28 +991,28 @@ pub fn av1_notice(titles: &[String], converting: bool) {
         "Use Optimize for This Mac to convert it to HEVC."
     };
     let message = format!("{} {}", trf("This Mac’s chip can’t decode AV1 video: %@.", &[text(names)]), tr(next));
-    DispatchQueue::main().exec_async(move || dialogs::notice(&message));
+    queue_notice(message);
 }
 
 pub fn download_failed(reason: &str) {
     changed();
     let visible = UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()));
     if visible {
-        dialogs::notice(&trf("Couldn’t download the video: %@", &[text(reason)]));
+        queue_notice(trf("Couldn’t download the video: %@", &[text(reason)]));
     }
 }
 
 pub fn workshop_failed(reason: &str) {
     changed();
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
-        dialogs::notice(&trf("Couldn’t download the wallpaper: %@", &[text(tr(reason))]));
+        queue_notice(trf("Couldn’t download the wallpaper: %@", &[text(tr(reason))]));
     }
 }
 
 pub fn file_failed(reason: &str) {
     tracing::warn!(%reason, "cannot copy a file for a wallpaper");
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
-        dialogs::notice(&trf("Couldn’t copy the file: %@", &[text(reason)]));
+        queue_notice(trf("Couldn’t copy the file: %@", &[text(reason)]));
     }
 }
 
@@ -1084,18 +1149,60 @@ fn send(request: &Request) {
     }
 }
 
+// Delayed replies/alerts must not resurrect old private paths or consent
+// after recovery invalidates their intent. Read the actual App latch, not
+// the potentially stale window projection.
+#[derive(Clone, Copy)]
+enum NoticeState {
+    Normal,
+    Recovery(&'static str),
+    Unavailable,
+}
+
+impl NoticeState {
+    fn allows(self, message: &str) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Recovery(warning) => warning == message,
+            Self::Unavailable => false,
+        }
+    }
+}
+
+fn current_notice_state() -> NoticeState {
+    app::with(|app| {
+        let status = app.persistence_status();
+        if status.recovery_required {
+            NoticeState::Recovery(status.error.unwrap_or(
+                "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.",
+            ))
+        } else {
+            NoticeState::Normal
+        }
+    }).unwrap_or(NoticeState::Unavailable)
+}
+
+fn queue_notice(message: String) {
+    DispatchQueue::main().exec_async(move || {
+        if current_notice_state().allows(&message) {
+            dialogs::notice(&message);
+        } else {
+            changed();
+        }
+    });
+}
+
 fn report(response: &Response) {
     match &response.body {
         ResponseBody::Err(body) => {
-            let message = body.message.clone();
-            DispatchQueue::main().exec_async(move || dialogs::notice(&message));
+            queue_notice(body.message.clone());
         }
         ResponseBody::Ok { data }
             if ["retained-media", "retained-cache"]
                 .iter()
                 .any(|key| data.get(*key).and_then(Value::as_u64).is_some_and(|count| count > 0)) =>
         {
-            DispatchQueue::main().exec_async(|| dialogs::notice("Removed from the library; some files or artwork were retained because safe cleanup could not be verified."));
+            queue_notice("Removed from the library; some files or artwork were retained because safe cleanup could not be verified.".into());
         }
         ResponseBody::Ok { .. } => {}
     }
@@ -1179,6 +1286,18 @@ pub fn recording(on: bool) {
 pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
     let (request, response) = (request.clone(), response.clone());
     DispatchQueue::main().exec_async(move || {
+        let notice = current_notice_state();
+        if !matches!(notice, NoticeState::Normal) {
+            if request.allowed_during_privacy_recovery()
+                && let ResponseBody::Err(body) = &response.body
+                && notice.allows(&body.message)
+            {
+                dialogs::notice(&body.message);
+            } else {
+                changed();
+            }
+            return;
+        }
         if storage_ui::handle_reply(&request, &response) {
             return;
         }
@@ -1291,7 +1410,7 @@ fn launched_as_login_item() -> bool {
 pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     windows::application_icon(mtm);
     let mut thumbs = Thumbs::default();
-    let Some((library, values, hotkeys, appearance, location)) = app::with(|app| {
+    let Some((library, values, hotkeys, appearance, location, recovery_required)) = app::with(|app| {
         let settings = app.settings();
         let home = std::env::home_dir().unwrap_or_default();
         let location = app
@@ -1310,6 +1429,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
             settings.hotkeys.clone(),
             settings.appearance.clone(),
             location,
+            app.persistence_status().recovery_required,
         );
     }) else {
         return Err("LiveWall engine is not installed".to_string());
@@ -1339,7 +1459,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     window.center();
 
     let selected = env("LW_UI_SELECT").and_then(|title| library.items.iter().position(|item| item.title == title));
-    let selected = filter.visible_selection(&library.items, selected);
+    let selected = filter.visible_selection(&library.items, selected).filter(|_| !recovery_required);
     inspector_item.setCollapsed(selected.is_none());
 
     let mut ui = Ui {
@@ -1369,6 +1489,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         pending_reveal: None,
         seen: false,
         stale: true,
+        recovery_required,
         ticker: None,
         countdown_ticker: None,
         window,
@@ -1571,5 +1692,20 @@ mod tests {
                 _ => panic!("the Dock switch must patch dock_icon"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_notice_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_private_notice_is_never_displayed_after_recovery_or_lost_authority() {
+        let stale = "A previously authorized wallpaper title";
+        let warning = "Recovery warning";
+        assert!(NoticeState::Normal.allows(stale));
+        assert!(!NoticeState::Recovery(warning).allows(stale));
+        assert!(NoticeState::Recovery(warning).allows(warning));
+        assert!(!NoticeState::Unavailable.allows(warning));
     }
 }

@@ -142,6 +142,10 @@ impl Toolbar {
         self.search.setEnabled(library);
     }
 
+    pub fn set_add_enabled(&self, enabled: bool) {
+        self.add.setEnabled(enabled);
+    }
+
     pub fn keep_toggles_visible(&self) {
         let toggles = unsafe { [NSToolbarToggleInspectorItemIdentifier, NSToolbarToggleSidebarItemIdentifier] };
         for item in self.bar.items().to_vec() {

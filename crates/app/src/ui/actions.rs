@@ -298,9 +298,19 @@ define_class!(
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
                 let id = ui.inspector.folder_control_item(sender)?;
-                (inspector_target(ui) == Some(id)).then_some(id)
+                if inspector_target(ui) != Some(id) { return None }
+                let item = ui.library.items.get(ui.library.position(id)?)?;
+                FolderChoice::current(id, item.folder, &ui.library.folder_ids)
             });
-            if current == Some(choice.item) {
+            let Some(current) = current.filter(|current| current.item == choice.item) else { return };
+            // NSPopUpButton changes its selection before sending the action.
+            // Restore the actual membership until a checked operation commits.
+            let Some(actual) = sender.itemArray().iter().find(|entry| widgets::folder_choice(entry) == Some(current)) else {
+                super::changed();
+                return;
+            };
+            sender.selectItem(Some(&actual));
+            if choice != current {
                 move_choice(self.mtm(), choice);
             }
         }
@@ -1270,7 +1280,8 @@ fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
             }
             FolderDestination::NewFolder => return,
         };
-        send(&Request::LibraryMove { ids: vec![choice.item.to_string()], folder });
+        let request = Request::LibraryMove { ids: vec![choice.item.to_string()], folder };
+        submit(move |app| Some(app.dispatch(&request)));
     });
 }
 

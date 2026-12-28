@@ -254,6 +254,9 @@ fn link_request(link: String, target: ImportTarget) -> Result<Request, &'static 
 
 impl Ui {
     pub(super) fn import_target(&self) -> Option<ImportTarget> {
+        if self.recovery_required {
+            return None;
+        }
         return ImportTarget::capture_selection(
             self.playlist_page(),
             self.filter.folder,

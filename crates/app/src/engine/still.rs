@@ -251,40 +251,8 @@ pub(super) fn stamped_item_key(item: &Item, source: &Source, time: f64) -> Strin
 
 pub(crate) const PAGE_COVER_TIME: f64 = -1.0;
 
-/// The old owned source still exists at this point. Capture exact current
-/// and legacy still names *before* moving it across privacy boundaries.
-pub(crate) fn relocation_cache_keys(
-    paths: &Paths,
-    item: &Item,
-    visibility: Visibility,
-    lock_time: Option<f32>,
-) -> io::Result<Vec<String>> {
-    let source =
-        Source::owned(paths, item, visibility).ok_or_else(|| io::Error::other("invalid owned media source"))?;
-    let mut times = vec![f64::from(item.still_time)];
-    times.extend(lock_time.map(f64::from));
-    if item.kind == ItemKind::Web {
-        times.extend([0.0, PAGE_COVER_TIME]);
-    }
-    let mut keys = std::collections::BTreeSet::new();
-    for time in times {
-        keys.insert(item_key(item, source.fingerprint.modified.seconds.max(0), time));
-        keys.insert(stamped_item_key(item, &source, time));
-    }
-    Ok(keys.into_iter().collect())
-}
-
 pub fn cache_file(stills_dir: &Path, key: &str) -> PathBuf {
     return stills_dir.join(format!("{key}.png"));
-}
-
-#[cfg(test)] // Legacy cache-key fixture; production uses the validated source stamp.
-pub fn mtime_secs(path: &str) -> i64 {
-    return std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
 }
 
 // A worker may finish after the item moves into a private folder. Encode into

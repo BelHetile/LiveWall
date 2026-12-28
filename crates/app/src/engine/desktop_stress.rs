@@ -103,6 +103,7 @@ fn make_original(target: &Target, serial: usize) -> Captured {
         original: Original {
             space: target.space.clone(),
             display_id: target.display_id,
+            display_uuid: Some(format!("fixture-display-{}", target.display_id)),
             config: Some(format!("synthetic-config-{serial}")),
             url,
             taken_at: jiff::Timestamp::UNIX_EPOCH,

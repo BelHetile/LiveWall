@@ -19,6 +19,11 @@ const READY_FILE: &str = "manifest.initialized";
 const MANIFEST: &str = "library.json";
 const MEDIA_JOURNAL: &str = "media-conversion.json";
 const MEDIA_JOURNAL_LIMIT: u64 = 128 * 1024;
+const PRIVACY_JOURNAL: &str = "privacy-relocation.json";
+const PRIVACY_JOURNAL_LIMIT: u64 = 8 * 1024 * 1024;
+const ARTIFACT_LEDGER: &str = "artifacts.json";
+const ARTIFACT_LEDGER_LIMIT: u64 = 16 * 1024 * 1024;
+const ARTIFACT_MARKER: &str = "artifacts.initialized";
 const MODE: u32 = 0o600;
 const ROOT_MODE: u32 = 0o700;
 const OWNER_LIMIT: u64 = 4096;
@@ -146,7 +151,20 @@ impl ControlLock {
         let (library, owner) = self.load()?;
         let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
         paths.ensure()?;
+        let conversion = self.media_journal::<serde_json::Value>()?.is_some();
+        let privacy = self.privacy_journal::<serde_json::Value>()?.is_some();
+        if conversion && privacy {
+            return Err(invalid("Conflicting media transactions require recovery."));
+        }
+        if privacy
+            && (self.artifact_ledger::<serde_json::Value>()?.is_none()
+                || self.artifact_ledger_marker::<serde_json::Value>()?.is_none())
+        {
+            return Err(invalid("Privacy relocation artwork authority is missing. Media has been retained."));
+        }
+        crate::engine::artifacts::initialize(self, &paths, &library, owner)?;
         crate::media::transaction::recover(self, &paths, &library, owner)?;
+        crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
         self.verify()?;
         Ok(Startup { paths, library, owner })
     }
@@ -188,6 +206,12 @@ impl ControlLock {
 
     pub(crate) fn record_media_journal<T: Serialize>(&self, journal: &T) -> Result<(), CommitFailure> {
         // Never replace an unreconciled journal, including a malformed leaf.
+        if self.privacy_journal::<serde_json::Value>().map_or(true, |value| value.is_some()) {
+            return Err(CommitFailure {
+                cause: invalid("Another media transaction requires recovery."),
+                replaced: false,
+            });
+        }
         commit_guarded_mode(&self.root.join(MEDIA_JOURNAL), journal, || self.verify(), true)
     }
 
@@ -199,6 +223,53 @@ impl ControlLock {
         fs::remove_file(self.root.join(MEDIA_JOURNAL))?;
         open_directory(&self.root)?.sync_all()?;
         self.verify()
+    }
+
+    pub(crate) fn privacy_journal<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        self.private_control_document(PRIVACY_JOURNAL, PRIVACY_JOURNAL_LIMIT)
+    }
+
+    pub(crate) fn record_privacy_journal<T: Serialize>(&self, journal: &T) -> Result<(), CommitFailure> {
+        if self.media_journal::<serde_json::Value>().map_or(true, |value| value.is_some()) {
+            return Err(CommitFailure {
+                cause: invalid("Another media transaction requires recovery."),
+                replaced: false,
+            });
+        }
+        commit_guarded_mode(&self.root.join(PRIVACY_JOURNAL), journal, || self.verify(), true)
+    }
+
+    pub(crate) fn clear_privacy_journal<T: DeserializeOwned + PartialEq>(&self, expected: &T) -> io::Result<()> {
+        self.verify()?;
+        if self.privacy_journal::<T>()?.as_ref() != Some(expected) {
+            return Err(invalid("Privacy relocation journal changed."));
+        }
+        fs::remove_file(self.root.join(PRIVACY_JOURNAL))?;
+        open_directory(&self.root)?.sync_all()?;
+        self.verify()
+    }
+
+    fn private_control_document<T: DeserializeOwned>(&self, name: &str, limit: u64) -> io::Result<Option<T>> {
+        self.verify()?;
+        read_owned_mode(&self.root.join(name), limit, Some(MODE))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid private control document.")))
+            .transpose()
+    }
+
+    pub(crate) fn artifact_ledger<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        self.private_control_document(ARTIFACT_LEDGER, ARTIFACT_LEDGER_LIMIT)
+    }
+
+    pub(crate) fn commit_artifact_ledger<T: Serialize>(&self, value: &T) -> Result<(), CommitFailure> {
+        self.commit(&self.root.join(ARTIFACT_LEDGER), value)
+    }
+
+    pub(crate) fn artifact_ledger_marker<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        self.private_control_document(ARTIFACT_MARKER, OWNER_LIMIT)
+    }
+
+    pub(crate) fn commit_artifact_ledger_marker<T: Serialize>(&self, value: &T) -> Result<(), CommitFailure> {
+        self.commit(&self.root.join(ARTIFACT_MARKER), value)
     }
 
     pub(crate) fn load_settings(&self, path: &Path) -> (Settings, Option<Warning>) {
@@ -285,6 +356,10 @@ struct Owner {
 }
 
 fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    read_owned_mode(path, limit, None)
+}
+
+fn read_owned_mode(path: &Path, limit: u64, mode: Option<u32>) -> io::Result<Option<Vec<u8>>> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -300,8 +375,11 @@ fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
         Err(error) => return Err(error),
     };
     let meta = file.metadata()?;
-    if !regular(&meta) || meta.len() > limit {
+    if !regular(&meta) || meta.len() > limit || mode.is_some_and(|mode| meta.mode() & 0o777 != mode) {
         return Err(invalid("Invalid LiveWall control file."));
+    }
+    if mode.is_some() {
+        crate::storage::owner_only_acl(&file)?;
     }
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
@@ -369,7 +447,9 @@ fn commit_guarded_mode<T: Serialize>(
     let limit = match path.file_name().and_then(std::ffi::OsStr::to_str) {
         Some("settings.json") => SETTINGS_LIMIT,
         Some(MEDIA_JOURNAL) => MEDIA_JOURNAL_LIMIT,
-        Some(OWNER_FILE | READY_FILE) => OWNER_LIMIT,
+        Some(PRIVACY_JOURNAL) => PRIVACY_JOURNAL_LIMIT,
+        Some(ARTIFACT_LEDGER) => ARTIFACT_LEDGER_LIMIT,
+        Some(OWNER_FILE | READY_FILE | ARTIFACT_MARKER) => OWNER_LIMIT,
         _ => MANIFEST_LIMIT,
     };
     commit_guarded_limit(path, value, verify, exclusive, limit)
@@ -406,6 +486,12 @@ fn commit_guarded_limit<T: Serialize>(
     verify().map_err(before)?;
     let directory = open_directory(parent).map_err(before)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
+    if matches!(
+        path.file_name().and_then(std::ffi::OsStr::to_str),
+        Some(PRIVACY_JOURNAL | ARTIFACT_LEDGER | ARTIFACT_MARKER)
+    ) {
+        crate::storage::owner_only_acl(temporary.as_file()).map_err(before)?;
+    }
     {
         let mut writer = BoundedWriter { inner: &mut temporary, remaining: limit };
         serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other).map_err(before)?;

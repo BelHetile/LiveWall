@@ -164,33 +164,76 @@ pub fn item_file(thumbs_dir: &Path, item: &Item) -> PathBuf {
 /// or an unrelated cache entry. Resolve the real owned cache directory on
 /// every cleanup, never follow an alias to another user's files.
 pub fn discard_owned(paths: &Paths, visibility: Visibility, id: Uuid) -> io::Result<()> {
+    discard_owned_many(paths, visibility, &[id])
+}
+
+/// One bounded directory pass for a privacy batch, including any previous
+/// fingerprinted reference thumbnails. No unrelated basename is removed.
+pub(crate) fn discard_owned_many(paths: &Paths, visibility: Visibility, ids: &[Uuid]) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let selected: HashSet<_> = ids.iter().copied().collect();
     let thumbs_dir = paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
-    let remove = |path: PathBuf| match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&thumbs_dir)?;
+    crate::storage::owner_only_acl(&directory)?;
+    let identity = directory.metadata()?;
+    let verify = || -> io::Result<()> {
+        let named = std::fs::symlink_metadata(&thumbs_dir)?;
+        if paths.owned_cache_dir(DirKind::Thumbs, visibility)? != thumbs_dir
+            || named.dev() != identity.dev()
+            || named.ino() != identity.ino()
+        {
+            return Err(io::Error::other("thumbnail cache directory changed"));
+        }
+        Ok(())
     };
-    remove(file(&thumbs_dir, id))?;
-    let prefix = format!("{id}-");
-    let entries = match std::fs::read_dir(&thumbs_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
+    verify()?;
+    for (index, entry) in std::fs::read_dir(&thumbs_dir)?.enumerate() {
+        if index >= 200_000 {
+            return Err(io::Error::other("thumbnail cache cleanup limit exceeded"));
+        }
         let entry = entry?;
         let name = entry.file_name();
-        let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".jpg")) else {
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jpg")) else { continue };
+        let Some(prefix) = stem.get(..36) else { continue };
+        let Ok(id) = Uuid::parse_str(prefix) else { continue };
+        if !selected.contains(&id) || id.to_string() != prefix {
             continue;
+        }
+        let version = &stem[36..];
+        if !version.is_empty()
+            && !version.strip_prefix('-').is_some_and(|stamp| {
+                stamp.len() == 64 && stamp.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            continue;
+        }
+        let path = entry.path();
+        verify()?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-        if stamp.len() == 64 && stamp.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
-            if paths.owned_cache_dir(DirKind::Thumbs, visibility)? != thumbs_dir {
-                return Err(io::Error::other("thumbnail cache directory changed"));
-            }
-            remove(entry.path())?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1 {
+            return Err(io::Error::other("unverified thumbnail cache entry retained"));
+        }
+        let name = std::ffi::CString::new(name.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // Descriptor-relative unlink cannot follow a swapped cache ancestor.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
         }
     }
-    Ok(())
+    verify()?;
+    directory.sync_all()?;
+    verify()
 }
 
 fn cache_hit(path: &Path) -> bool {
