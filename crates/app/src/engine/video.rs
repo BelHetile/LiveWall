@@ -1,13 +1,14 @@
+use std::path::Path;
 use std::time::Instant;
 
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{MainThreadMarker, msg_send};
 use objc2_av_foundation::{
-    AVAsynchronousKeyValueLoading, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
-    AVQueuePlayer, AVURLAsset,
+    AVAsynchronousKeyValueLoading, AVKeyValueStatus, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer,
+    AVPlayerLooper, AVQueuePlayer, AVURLAsset,
 };
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_quartz_core::CALayer;
 
 use crate::app::{Event, post};
@@ -44,6 +45,7 @@ pub struct VideoNode {
     pub size: Size,
     pub layers: LayerSet,
     loading: Loading,
+    problem: Option<&'static str>,
     playing: bool,
     paused_since: Option<Instant>,
     speed: f32,
@@ -67,6 +69,7 @@ impl VideoNode {
             size: Size::new(0.0, 0.0),
             layers: LayerSet::default(),
             loading: Loading::new(),
+            problem: None,
             playing: false,
             paused_since: Some(Instant::now()),
             speed: 1.0,
@@ -82,7 +85,7 @@ impl VideoNode {
     fn load(&self) {
         let item = self.item;
         let generation = self.loading.generation;
-        let keys = NSArray::from_retained_slice(&[NSString::from_str("duration"), NSString::from_str("tracks")]);
+        let keys = asset_keys();
         let block = block2::RcBlock::new(move || {
             post(Event::VideoLoaded { item, generation });
         });
@@ -93,7 +96,14 @@ impl VideoNode {
         if !self.loading.complete(generation) {
             return false;
         }
-        self.size = video_size(&self.asset);
+        // Completion also runs for failed or cancelled key loads. AVPlayerLooper
+        // raises NSInvalidArgumentException for a zero-duration template.
+        let Some(size) = loaded_video(&self.asset) else {
+            self.problem = Some("The video is missing, damaged, or has no playable duration.");
+            tracing::warn!(item = %self.item, "video asset could not be loaded");
+            return true;
+        };
+        self.size = size;
         let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) };
         self.looper = Some(looper);
@@ -111,7 +121,11 @@ impl VideoNode {
     }
 
     pub fn loaded(&self) -> bool {
-        return self.loading.ready;
+        return self.loading.ready && self.problem.is_none();
+    }
+
+    pub fn problem(&self) -> Option<&str> {
+        return self.problem;
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
@@ -180,6 +194,9 @@ impl VideoNode {
     }
 
     pub fn rebuild(&mut self, mtm: MainThreadMarker) {
+        if !self.loaded() || valid_video_size(&self.asset).is_none() {
+            return;
+        }
         let time = self.current_time();
         if let Some(looper) = self.looper.take() {
             unsafe { looper.disableLooping() };
@@ -240,6 +257,51 @@ impl VideoNode {
     }
 }
 
+fn asset_keys() -> Retained<NSArray<NSString>> {
+    return NSArray::from_retained_slice(&[
+        NSString::from_str("duration"),
+        NSString::from_str("tracks"),
+        NSString::from_str("playable"),
+    ]);
+}
+
+fn keys_loaded(asset: &AVURLAsset) -> bool {
+    asset_keys().iter().all(|key| {
+        // Objective-C's deprecated-for-Swift API still exists in the SDK, but the
+        // binding omits this autoreleasing NSError** method; pass null for no error payload.
+        let status: AVKeyValueStatus =
+            unsafe { msg_send![asset, statusOfValueForKey: &*key, error: std::ptr::null_mut::<*mut NSError>()] };
+        status == AVKeyValueStatus::Loaded
+    })
+}
+
+fn loaded_video(asset: &AVURLAsset) -> Option<Size> {
+    if !keys_loaded(asset) {
+        return None;
+    }
+    valid_video_size(asset)
+}
+
+fn valid_video_size(asset: &AVURLAsset) -> Option<Size> {
+    let duration = unsafe { asset.duration().seconds() };
+    if !duration.is_finite() || duration <= 0.0 || !unsafe { asset.isPlayable() } {
+        return None;
+    }
+    let size = video_size(asset);
+    (size.w.is_finite() && size.h.is_finite() && size.w > 0.0 && size.h > 0.0).then_some(size)
+}
+
+// Preview creation already loads local asset metadata synchronously in AVPlayerLooper.
+// Preflight that same asset before constructing a looper so stale library paths are safe.
+pub fn preview_asset(path: &Path) -> Option<Retained<AVURLAsset>> {
+    if !path.is_file() {
+        return None;
+    }
+    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+    valid_video_size(&asset)?;
+    Some(asset)
+}
+
 #[allow(deprecated)]
 fn video_size(asset: &AVURLAsset) -> Size {
     let Some(media_type) = (unsafe { objc2_av_foundation::AVMediaTypeVideo }) else {
@@ -261,6 +323,43 @@ fn video_size(asset: &AVURLAsset) -> Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_and_corrupt_video_are_rejected_before_creating_a_looper() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let missing = directory.path().join("missing.mp4");
+        let corrupt = directory.path().join("corrupt.mp4");
+        std::fs::write(&corrupt, b"not a video").expect("corrupt fixture");
+        for path in [&missing, &corrupt] {
+            assert!(preview_asset(path).is_none(), "bad preview asset");
+            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+            let (send, receive) = std::sync::mpsc::channel();
+            let block = block2::RcBlock::new(move || {
+                let _ = send.send(());
+            });
+            unsafe { asset.loadValuesAsynchronouslyForKeys_completionHandler(&asset_keys(), Some(&block)) };
+            receive.recv_timeout(std::time::Duration::from_secs(10)).expect("native asset completion");
+            assert!(loaded_video(&asset).is_none(), "bad asynchronous asset");
+        }
+    }
+
+    #[test]
+    fn valid_native_fixture_still_loads_after_validation() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/clip-h264-720p60.mp4");
+        if !path.is_file() {
+            eprintln!("skipping AV fixture test: run scripts/fixtures.sh");
+            return;
+        }
+        let asset = preview_asset(&path).expect("working preview");
+        let (send, receive) = std::sync::mpsc::channel();
+        let block = block2::RcBlock::new(move || {
+            let _ = send.send(());
+        });
+        unsafe { asset.loadValuesAsynchronouslyForKeys_completionHandler(&asset_keys(), Some(&block)) };
+        receive.recv_timeout(std::time::Duration::from_secs(10)).expect("native asset completion");
+        let size = loaded_video(&asset).expect("valid native video should not be rejected");
+        assert!(size.w > 0.0 && size.h > 0.0);
+    }
 
     #[test]
     fn old_or_duplicate_asset_load_cannot_initialize_new_video() {

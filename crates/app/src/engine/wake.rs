@@ -18,6 +18,7 @@ const REBUILD_LIMIT: usize = 2;
 const REBUILD_WINDOW: Duration = Duration::from_mins(10);
 
 struct Check {
+    token: ItemId,
     baseline: f64,
     attempts: u8,
 }
@@ -30,16 +31,31 @@ pub struct Wake {
 }
 
 impl Wake {
-    pub fn forget(&mut self, item: ItemId) {
+    pub fn cancel_check(&mut self, item: ItemId) {
         cancel_timer(self.timers.remove(&item));
         self.checks.remove(&item);
+    }
+
+    pub fn forget(&mut self, item: ItemId) {
+        self.cancel_check(item);
         self.rebuilds.remove(&item);
     }
 
-    fn schedule(&mut self, item: ItemId, delay: f64) {
-        cancel_timer(self.timers.remove(&item));
-        let timer = schedule_timer(delay, false, move || Event::WakeCheck { item });
+    fn schedule(&mut self, item: ItemId, delay: f64, baseline: f64, attempts: u8) {
+        self.cancel_check(item);
+        let token = ItemId::new_v4();
+        self.checks.insert(item, Check { token, baseline, attempts });
+        let timer = schedule_timer(delay, false, move || Event::WakeCheck { item, token });
         self.timers.insert(item, timer);
+    }
+
+    fn take_check(&mut self, item: ItemId, token: ItemId) -> Option<Check> {
+        if self.checks.get(&item).is_none_or(|check| check.token != token) {
+            return None;
+        }
+        // Cancel/drop the actual fired timer, not a replacement timer with the same item ID.
+        cancel_timer(self.timers.remove(&item));
+        self.checks.remove(&item)
     }
 }
 
@@ -54,13 +70,12 @@ impl Engine {
         for item in playing {
             let Some(video) = self.nodes.get(&item).and_then(Node::video) else { continue };
             let baseline = video.current_time();
-            self.wake.checks.insert(item, Check { baseline, attempts: 0 });
-            self.wake.schedule(item, SETTLE_SECONDS);
+            self.wake.schedule(item, SETTLE_SECONDS, baseline, 0);
         }
     }
 
-    pub fn on_wake_check(&mut self, item: ItemId) {
-        let Some(check) = self.wake.checks.remove(&item) else { return };
+    pub fn on_wake_check(&mut self, item: ItemId, token: ItemId) {
+        let Some(check) = self.wake.take_check(item, token) else { return };
         let Some(video) = self.nodes.get_mut(&item).and_then(Node::video_mut).filter(|video| video.is_playing()) else {
             return;
         };
@@ -71,21 +86,16 @@ impl Engine {
             0 => {
                 video.nudge();
                 let baseline = video.current_time();
-                self.wake.checks.insert(item, Check { baseline, attempts: 1 });
-                self.wake.schedule(item, RECHECK_SECONDS);
+                self.wake.schedule(item, RECHECK_SECONDS, baseline, 1);
             }
             1 => {
                 let now = Instant::now();
-                let ages: Vec<Duration> = self
-                    .wake
-                    .rebuilds
-                    .get(&item)
-                    .map_or_else(Vec::new, |times| times.iter().map(|at| now.duration_since(*at)).collect());
-                if !rebuild_allowed(&ages, REBUILD_WINDOW, REBUILD_LIMIT) {
+                let times = self.wake.rebuilds.entry(item).or_default();
+                if !rebuild_allowed(times, now, REBUILD_WINDOW, REBUILD_LIMIT) {
                     return;
                 }
                 video.rebuild(self.mtm);
-                self.wake.rebuilds.entry(item).or_default().push(now);
+                times.push(now);
                 tracing::info!(%item, "rebuilt a stalled video after wake");
             }
             _ => {}
@@ -97,13 +107,26 @@ fn advanced(baseline: f64, current: f64, epsilon: f64) -> bool {
     return (current - baseline).abs() > epsilon;
 }
 
-fn rebuild_allowed(ages: &[Duration], window: Duration, limit: usize) -> bool {
-    return ages.iter().filter(|age| **age < window).count() < limit;
+fn rebuild_allowed(times: &mut Vec<Instant>, now: Instant, window: Duration, limit: usize) -> bool {
+    times.retain(|at| now.saturating_duration_since(*at) < window);
+    return times.len() < limit;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_wake_timer_cannot_consume_replacement_check() {
+        let item = ItemId::new_v4();
+        let old = ItemId::new_v4();
+        let token = ItemId::new_v4();
+        let mut wake = Wake::default();
+        wake.checks.insert(item, Check { token, baseline: 5.0, attempts: 0 });
+        assert!(wake.take_check(item, old).is_none());
+        assert_eq!(wake.take_check(item, token).expect("current").baseline.to_bits(), 5.0_f64.to_bits());
+        assert!(wake.take_check(item, token).is_none());
+    }
 
     #[test]
     fn advanced_requires_movement_past_the_epsilon() {
@@ -119,14 +142,20 @@ mod tests {
 
     #[test]
     fn rebuilds_are_limited_to_two_per_window() {
-        assert!(rebuild_allowed(&[], REBUILD_WINDOW, REBUILD_LIMIT));
-        assert!(rebuild_allowed(&[Duration::from_secs(1)], REBUILD_WINDOW, REBUILD_LIMIT));
-        assert!(!rebuild_allowed(&[Duration::from_secs(1), Duration::from_secs(2)], REBUILD_WINDOW, REBUILD_LIMIT));
+        let now = Instant::now();
+        let mut times = Vec::new();
+        assert!(rebuild_allowed(&mut times, now, REBUILD_WINDOW, REBUILD_LIMIT));
+        times.push(now);
+        assert!(rebuild_allowed(&mut times, now, REBUILD_WINDOW, REBUILD_LIMIT));
+        times.push(now);
+        assert!(!rebuild_allowed(&mut times, now, REBUILD_WINDOW, REBUILD_LIMIT));
     }
 
     #[test]
     fn rebuilds_outside_the_window_are_forgotten() {
-        let old = [Duration::from_secs(601), Duration::from_secs(602)];
-        assert!(rebuild_allowed(&old, REBUILD_WINDOW, REBUILD_LIMIT));
+        let now = Instant::now();
+        let mut old = vec![now; 10_000];
+        assert!(rebuild_allowed(&mut old, now + REBUILD_WINDOW, REBUILD_WINDOW, REBUILD_LIMIT));
+        assert!(old.is_empty(), "old rebuild history must not accumulate indefinitely");
     }
 }

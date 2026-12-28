@@ -30,6 +30,15 @@ pub struct Target {
     pub display_id: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct Protection<'a> {
+    pub targets: &'a [Target],
+    pub spaces: &'a [String],
+    pub safe: &'a BTreeMap<String, String>,
+    pub private_root: &'a Path,
+    pub neutral: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Original {
     pub space: String,
@@ -344,16 +353,102 @@ impl Desktop {
         self.applied.clear();
     }
 
-    pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
+    pub fn private_spaces(&self, root: &Path) -> impl Iterator<Item = &String> {
+        let private = move |path: &str| Path::new(path).starts_with(root);
+        return self
+            .applied
+            .iter()
+            .filter(move |(_, still)| private(still))
+            .map(|(space, _)| space)
+            .chain(self.pending.iter().filter(move |(_, pending)| private(&pending.still)).map(|(space, _)| space))
+            .chain(self.deferred.iter().filter(move |(_, (_, still))| private(still)).map(|(space, _)| space));
+    }
+
+    pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
+        let Protection { targets, spaces, safe, private_root, neutral } = protection;
         for space in spaces {
-            if self.applied.remove(space).is_none() {
+            let allowed = safe.get(space).map(String::as_str);
+            // Never let a queued private takeover run after privacy has closed.
+            if self.deferred.get(space).is_some_and(|(_, still)| Some(still.as_str()) != allowed) {
+                self.deferred.remove(space);
+            }
+            if !needs_protected_revert(
+                self.applied.get(space).map(String::as_str),
+                self.pending.get(space).map(|pending| pending.still.as_str()),
+                allowed.or(neutral),
+            ) {
                 continue;
             }
-            self.pending.remove(space);
-            self.deferred.remove(space);
-            if let Some(original) = self.recorded.get(space) {
-                self.send_original(mtm, original);
+
+            // Immediately replace an unsafe in-flight request instead of deferring behind
+            // it. Prefer a ready public replacement; otherwise restore the original.
+            let target = targets.iter().find(|target| target.space == *space);
+            if let Some((path, target)) = allowed.zip(target)
+                && self.send_protected(mtm, target, path)
+            {
+                continue;
             }
+
+            let restored = self
+                .recorded
+                .get(space)
+                .filter(|original| {
+                    !is_owned(original, &self.owned)
+                        && original.url.as_deref().is_none_or(|url| !Path::new(url).starts_with(private_root))
+                        && (self.mode == Mode::PerSpace
+                            || original.url.as_deref().is_some_and(|url| Path::new(url).is_file()))
+                })
+                .is_some_and(|original| self.send_original(mtm, original));
+            if restored {
+                self.applied.remove(space);
+                self.pending.remove(space);
+                self.deferred.remove(space);
+                continue;
+            }
+            if let Some((path, target)) = neutral.zip(target)
+                && self.send_protected(mtm, target, path)
+            {
+                continue;
+            }
+            // Keep the unsafe takeover tracked if macOS refuses the restore,
+            // so another refresh can retry rather than treating it as gone.
+            tracing::warn!(space, "could not replace a private system wallpaper with a safe image");
+        }
+        if self.pending.is_empty() {
+            self.stop_verify();
+        }
+        self.schedule();
+    }
+
+    fn send_protected(&mut self, mtm: MainThreadMarker, target: &Target, path: &str) -> bool {
+        if let Some(pending) = self.pending.remove(&target.space) {
+            self.applied.entry(target.space.clone()).or_insert(pending.still);
+        }
+        self.send(mtm, target, path.to_string());
+        self.applied.get(&target.space).is_some_and(|actual| actual == path)
+    }
+
+    pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
+        for space in spaces {
+            let applied = self.applied.remove(space).is_some();
+            let pending = self.pending.remove(space).is_some();
+            self.deferred.remove(space);
+            if !(applied || pending) {
+                continue;
+            }
+            if let Some(original) = self.recorded.get(space) {
+                if is_owned(original, &self.owned) {
+                    tracing::warn!(
+                        space,
+                        "cannot restore a foreign desktop original; avoiding a leftover LiveWall still"
+                    );
+                } else {
+                    self.send_original(mtm, original);
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            self.stop_verify();
         }
     }
 
@@ -365,21 +460,20 @@ impl Desktop {
         self.await_restore(mtm, &originals);
     }
 
-    fn send_original(&self, mtm: MainThreadMarker, original: &Original) {
+    fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         match self.mode {
             Mode::PerSpace => {
-                let Some(encoded) = &original.config else { return };
-                let Some(config) = ffi::decode(encoded) else { return };
+                let Some(encoded) = &original.config else { return false };
+                let Some(config) = ffi::decode(encoded) else { return false };
                 if ffi::is_empty(&config) {
                     tracing::warn!(space = %original.space, "skipping restore of an empty desktop picture config");
-                    return;
+                    return false;
                 }
                 self.api.set(original.display_id, &config, &original.space);
+                true
             }
             Mode::Screen => {
-                if let Some(url) = &original.url {
-                    let _ = ffi::screen_set(mtm, original.display_id, url);
-                }
+                original.url.as_deref().is_some_and(|url| ffi::screen_set(mtm, original.display_id, url).is_ok())
             }
         }
     }
@@ -473,6 +567,10 @@ pub struct DesktopReport {
     pub surfaces: Vec<SurfaceStatus>,
 }
 
+fn needs_protected_revert(applied: Option<&str>, pending: Option<&str>, safe: Option<&str>) -> bool {
+    [applied, pending].into_iter().flatten().any(|path| Some(path) != safe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +587,17 @@ mod tests {
             url: Some("/a.jpg".into()),
             taken_at: jiff::Timestamp::UNIX_EPOCH,
         };
+    }
+
+    #[test]
+    fn privacy_reverts_an_old_or_pending_still_before_waiting_for_a_safe_replacement() {
+        let old = "/private/old.png";
+        let safe = "/public/safe.png";
+        assert!(needs_protected_revert(Some(old), None, None), "safe image still decoding");
+        assert!(needs_protected_revert(None, Some(old), None), "pending takeover also needs cancellation");
+        assert!(needs_protected_revert(Some(old), Some(old), Some(safe)), "do not defer safe behind private");
+        assert!(!needs_protected_revert(Some(safe), Some(safe), Some(safe)), "never disrupt the safe wallpaper");
+        assert!(!needs_protected_revert(None, None, None), "no takeover, leave the original alone");
     }
 
     #[test]

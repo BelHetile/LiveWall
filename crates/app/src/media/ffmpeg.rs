@@ -4,14 +4,14 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::ChildStdout;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use crate::jobs::{self, ESCALATION};
 use crate::media::TranscodeError;
-use crate::process::Process;
+use crate::process::{PROBE_TIMEOUT, PROGRESS_LINE_LIMIT, Process, progress_line};
 
 pub type Report = Arc<dyn Fn(f64, Option<f64>) + Send + Sync>;
 
@@ -56,7 +56,7 @@ fn has_hevc_videotoolbox(encoders: &str) -> bool {
 pub async fn supports_hevc(ffmpeg: &Path) -> bool {
     let mut process = Process::new(ffmpeg.as_os_str().to_owned());
     process.args(["-hide_banner", "-encoders"]);
-    let Ok(output) = process.output().await else {
+    let Ok(Ok(output)) = tokio::time::timeout(PROBE_TIMEOUT, process.output()).await else {
         return false;
     };
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -67,8 +67,8 @@ pub async fn supports_hevc(ffmpeg: &Path) -> bool {
 fn spawn_reader(handle: &Handle, stdout: ChildStdout, total: f64, report: Report) {
     handle.spawn(async move {
         let mut state = ProgressState::default();
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some(line)) = progress_line(&mut reader, PROGRESS_LINE_LIMIT).await {
             apply_line(&mut state, &line);
             report(percent(&state, total), state.speed);
         }

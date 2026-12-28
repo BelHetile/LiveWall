@@ -361,11 +361,6 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut stream = match connect() {
-        Ok(stream) => stream,
-        Err(code) => return ExitCode::from(code),
-    };
-
     let streams = matches!(
         cli.command,
         Command::Download { no_wait: false, .. }
@@ -379,6 +374,11 @@ fn main() -> ExitCode {
             eprintln!("lwctl: {message}");
             return ExitCode::from(EXIT_USAGE);
         }
+    };
+
+    let mut stream = match connect() {
+        Ok(stream) => stream,
+        Err(code) => return ExitCode::from(code),
     };
 
     if streams {
@@ -525,9 +525,15 @@ fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> 
     if line.is_empty() {
         return Err("app closed the connection".into());
     }
+    if line.last() != Some(&b'\n') {
+        return Err("app sent an incomplete response frame".into());
+    }
 
-    let raw = String::from_utf8_lossy(&line).trim_end().to_string();
     let response = proto::decode_response(&line).map_err(|error| error.to_string())?;
+    if response.v != proto::PROTOCOL_VERSION {
+        return Err(format!("unsupported response protocol version {}", response.v));
+    }
+    let raw = String::from_utf8_lossy(&line).trim_end().to_string();
     return Ok((response, raw));
 }
 

@@ -9,13 +9,13 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSButton, NSColor, NSEvent, NSImage, NSScrollView, NSTextField, NSView,
 };
 use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSArray;
 use objc2_quartz_core::{CAAutoresizingMask, CAGradientLayer, CALayer, CATransaction, kCAGravityResizeAspectFill};
 
-use crate::cf::file_url;
+use crate::engine::video::preview_asset;
 use crate::model::{ItemId, ItemKind};
 use crate::tint::TintView;
 use crate::ui::later;
@@ -365,8 +365,9 @@ impl Stage {
 
     fn play(&mut self, item: &Item) {
         let mtm = self.view.mtm();
-        if item.kind != ItemKind::Video {
-            // Scenes and pages show their preview: only the desktop draws them.
+        let asset = (item.kind == ItemKind::Video && item.playable).then(|| preview_asset(&item.path)).flatten();
+        let Some(asset) = asset else {
+            // Scenes, pages and unavailable videos show their preview; never loop a bad video.
             let whole = matches!(item.kind, ItemKind::Image | ItemKind::Gif)
                 .then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &widgets::raw(&item.path.to_string_lossy())))
                 .flatten();
@@ -377,8 +378,7 @@ impl Stage {
             }
             self.set_layer(Some(&layer));
             return;
-        }
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(&item.path), None) };
+        };
         let player = unsafe { AVQueuePlayer::new(mtm) };
         let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };

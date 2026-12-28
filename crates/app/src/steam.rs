@@ -1,10 +1,10 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use scene::bundle;
-use scene::project::Project;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::runtime::Handle;
@@ -28,6 +28,7 @@ const ENGINE: &str = "engine";
 const ASSETS: &str = "assets";
 const STORES: [&str; 2] = ["Library/Application Support/IsolatedStorage", ".local/share/IsolatedStorage"];
 const STORE_DEPTH: usize = 6;
+const STORE_ENTRIES: usize = 10_000;
 const EVENT_BUFFER: usize = 64;
 const MAX_TOOL_LINE: usize = 64 * 1024;
 
@@ -331,9 +332,9 @@ impl Queue {
     pub fn sign_out(&self) -> Option<String> {
         let name = self.shared.account.lock().ok()?.take()?;
         for file in stores() {
-            let left = std::fs::read(&file).ok().and_then(|stored| account::without(&stored, &name));
-            if let Some(left) = left
-                && let Err(error) = std::fs::write(&file, left)
+            if let Some((stored, before)) = read_account(&file, account::MAX_STORED)
+                && let Some(left) = account::without(&stored, &name)
+                && let Err(error) = rewrite_account(&file, &before, &left)
             {
                 tracing::warn!(%error, "cannot remove the Steam login");
             }
@@ -366,15 +367,41 @@ impl Shared {
 }
 
 fn stores() -> Vec<PathBuf> {
-    let home = std::env::home_dir().unwrap_or_default();
-    let mut waiting: Vec<(PathBuf, usize)> = STORES.iter().map(|store| (home.join(store), 0)).collect();
+    return std::env::home_dir().map_or_else(Vec::new, |home| stores_in(&home));
+}
+
+fn stores_in(home: &Path) -> Vec<PathBuf> {
+    let Ok(home) = home.canonicalize() else { return Vec::new() };
+    let mut waiting = Vec::new();
+    for store in STORES {
+        let folder = home.join(store);
+        if real_directory(&folder)
+            && let Ok(root) = folder.canonicalize()
+            && root.starts_with(&home)
+        {
+            waiting.push((root.clone(), root, 0));
+        }
+    }
     let mut found = Vec::new();
-    while let Some((folder, depth)) = waiting.pop() {
+    let mut visited = 0usize;
+    while let Some((folder, root, depth)) = waiting.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() && depth < STORE_DEPTH {
-                waiting.push((path, depth + 1));
-            } else if entry.file_name() == account::FILE {
+            visited += 1;
+            if visited > STORE_ENTRIES {
+                return Vec::new(); // no partial rewrite on an unbounded scan
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            // Never follow symlinks or special files when looking for saved credentials.
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            let Ok(path) = entry.path().canonicalize() else { continue };
+            if !path.starts_with(&root) || path == root {
+                continue;
+            }
+            if kind.is_dir() && depth < STORE_DEPTH {
+                waiting.push((path, root.clone(), depth + 1));
+            } else if kind.is_file() && entry.file_name() == account::FILE {
                 found.push(path);
             }
         }
@@ -382,8 +409,45 @@ fn stores() -> Vec<PathBuf> {
     return found;
 }
 
+fn read_account(path: &Path, limit: usize) -> Option<(Vec<u8>, fs::Metadata)> {
+    // Do not block on a FIFO nor follow a replaced config symlink.
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    return (bytes.len() <= limit).then_some((bytes, metadata));
+}
+
+fn rewrite_account(path: &Path, before: &fs::Metadata, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("invalid account config path"))?;
+    if parent.canonicalize()? != parent {
+        return Err(io::Error::other("account config directory changed"));
+    }
+    // Prepare the replacement before touching the original. Preserve its mode
+    // and refuse a file concurrently replaced/edited by the Steam helper.
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().set_permissions(before.permissions())?;
+    staged.as_file().sync_all()?;
+    let current = fs::symlink_metadata(path)?;
+    let stamp = |note: &fs::Metadata| {
+        (note.dev(), note.ino(), note.len(), note.mtime(), note.mtime_nsec(), note.ctime(), note.ctime_nsec())
+    };
+    if !current.is_file() || stamp(&current) != stamp(before) || parent.canonicalize()? != parent {
+        return Err(io::Error::other("account config changed before sign-out"));
+    }
+    staged.persist(path).map_err(|error| error.error)?;
+    return Ok(());
+}
+
 fn saved_account() -> Option<String> {
-    let names = stores().into_iter().filter_map(|file| std::fs::read(file).ok()).map(|stored| account::names(&stored));
+    let names = stores()
+        .into_iter()
+        .filter_map(|file| read_account(&file, account::MAX_STORED))
+        .map(|(stored, _)| account::names(&stored));
     let names: Vec<String> = names.flatten().collect();
     return if let [name] = &names[..] { Some(name.clone()) } else { None };
 }
@@ -497,12 +561,7 @@ fn base_of(folder: &Path) -> Option<u64> {
     if !real_directory(folder) {
         return None;
     }
-    let root = folder.canonicalize().ok()?;
-    let note = folder.join(bundle::PROJECT).canonicalize().ok()?;
-    if !note.starts_with(root) || !note.is_file() {
-        return None;
-    }
-    let project = Project::parse(&std::fs::read(note).ok()?)?;
+    let project = bundle::read_project(folder).ok()?;
     return link::identifier(&project.base?);
 }
 
@@ -641,6 +700,36 @@ pub async fn details(ids: &[u64]) -> Result<Vec<Entry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_scan_and_rewrite_stay_in_regular_owned_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = home.join(STORES[0]);
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("own")).unwrap();
+        fs::create_dir_all(root.join("linked-file")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let own = root.join("own").join(account::FILE);
+        let foreign = outside.join(account::FILE);
+        fs::write(&own, b"mine").unwrap();
+        fs::write(&foreign, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&foreign, root.join("linked-file").join(account::FILE)).unwrap();
+        let own = own.canonicalize().unwrap();
+        assert_eq!(stores_in(&home), vec![own.clone()]);
+        assert!(read_account(&root.join("linked-file").join(account::FILE), 128).is_none());
+        assert!(read_account(&own, 3).is_none());
+        let (bytes, before) = read_account(&own, 8).unwrap();
+        assert_eq!(bytes, b"mine");
+        rewrite_account(&own, &before, b"ours").unwrap();
+        assert_eq!(fs::read(&own).unwrap(), b"ours");
+        let (_, before) = read_account(&own, 8).unwrap();
+        fs::write(&own, b"changed independently").unwrap();
+        assert!(rewrite_account(&own, &before, b"wrong").is_err());
+        assert_eq!(fs::read(&own).unwrap(), b"changed independently");
+        assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+    }
 
     fn staged_item(staged: &mut StagedImport) -> Item {
         let id = uuid::Uuid::new_v4();

@@ -329,6 +329,9 @@ fn workshop_id(input: &Path, project: &Project) -> Option<u64> {
 fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()> {
     return match transfer {
         Transfer::Copy => {
+            if !std::fs::metadata(input)?.is_file() {
+                return Err(std::io::Error::other("not a regular imported file"));
+            }
             std::fs::copy(input, target)?;
             Ok(())
         }

@@ -24,6 +24,9 @@ pollster.workspace = true
 rquickjs.workspace = true
 wgpu.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 naga.workspace = true
 tempfile.workspace = true

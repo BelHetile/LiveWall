@@ -320,6 +320,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_frame_limit_keeps_the_following_frame_intact() {
+        for size in [proto::MAX_LINE - 1, proto::MAX_LINE, proto::MAX_LINE + 1] {
+            let mut input = vec![b'a'; size - 1];
+            input.extend_from_slice(b"\nnext\n");
+            let mut reader = BufReader::with_capacity(4096, &input[..]);
+            if size > proto::MAX_LINE {
+                assert!(read_frame(&mut reader).await.is_err());
+            } else {
+                let frame = read_frame(&mut reader).await.unwrap().unwrap();
+                assert_eq!(frame, input[..size]);
+                assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"next\n");
+                assert!(read_frame(&mut reader).await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_crlf_and_empty_frames_are_not_merged_with_partial_eof() {
+        let mut reader = BufReader::with_capacity(2, &b"first\r\n\nlast\nunterminated"[..]);
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"first\r\n");
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"\n");
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), b"last\n");
+        assert_eq!(read_frame(&mut reader).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    async fn response_code<R: AsyncBufRead + Unpin>(reader: &mut R) -> ErrorCode {
+        let mut line = Vec::new();
+        assert!(reader.read_until(b'\n', &mut line).await.unwrap() > 0);
+        let response = proto::decode_response(&line).expect("response JSON");
+        assert_eq!(response.v, proto::PROTOCOL_VERSION);
+        match response.body {
+            ResponseBody::Err(body) => body.code,
+            ResponseBody::Ok { .. } => panic!("expected response error"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rapid_bad_and_wrong_version_frames_do_not_poison_the_next_request() {
+        let (server, client) = UnixStream::pair().expect("socket pair");
+        let handler = tokio::spawn(handle(server, Duration::from_secs(2)));
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        let sending = async {
+            for _ in 0..128 {
+                // Both paths reject in IPC, before posting to the AppKit event loop.
+                writer.write_all(b"not-json\n{\"v\":99,\"cmd\":\"status\"}\n").await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+        };
+        let receiving = async {
+            for _ in 0..128 {
+                assert_eq!(response_code(&mut reader).await, ErrorCode::Malformed);
+                assert_eq!(response_code(&mut reader).await, ErrorCode::Invalid);
+            }
+            assert!(read_frame(&mut reader).await.unwrap().is_none());
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(sending, receiving);
+        })
+        .await
+        .expect("bounded stress");
+        handler.await.expect("handler exits after EOF");
+    }
+
+    #[tokio::test]
+    async fn timed_out_incomplete_connection_releases_its_server_permit() {
+        let fixture = socket_fixture();
+        let path = fixture.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path).expect("socket");
+        let server = tokio::spawn(serve_limited(listener, 1, Duration::from_millis(50)));
+        let mut stalled = UnixStream::connect(&path).await.unwrap();
+        stalled.write_all(b"unfinished").await.unwrap();
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(2), stalled.read_to_end(&mut reply)).await.expect("timeout closes client").unwrap();
+        assert!(reply.is_empty());
+        // The timed-out handler must have released its slot, not just its socket.
+        let mut next = UnixStream::connect(&path).await.unwrap();
+        next.write_all(b"malformed\n").await.unwrap();
+        let mut reader = BufReader::new(next);
+        assert_eq!(timeout(Duration::from_secs(2), response_code(&mut reader)).await.unwrap(), ErrorCode::Malformed);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn read_frame_returns_none_on_eof() {
         let mut reader = BufReader::new(&b""[..]);
         assert!(matches!(read_frame(&mut reader).await, Ok(None)));

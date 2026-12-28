@@ -117,7 +117,7 @@ impl Node {
 
     pub fn ready(&self, key: &SurfaceKey) -> bool {
         return match self {
-            Self::Video(node) => node.shows_frame(key),
+            Self::Video(node) => node.problem().is_some() || node.shows_frame(key),
             Self::Scene(node) => node.ready(),
             Self::Page(node) => node.ready(),
             _ => true,
@@ -126,6 +126,7 @@ impl Node {
 
     pub fn problem(&self) -> Option<&str> {
         return match self {
+            Self::Video(node) => node.problem(),
             Self::Scene(node) => node.problem(),
             Self::Page(node) => node.problem(),
             _ => None,

@@ -51,7 +51,10 @@ impl GifNode {
         let source = unsafe { CGImageSource::with_url(&url, None) }?;
         let delays = frame_delays(&source);
         let count = delays.len();
-        return Some(Self {
+        if count == 0 {
+            return None;
+        }
+        let mut node = Self {
             item,
             size: Size::new(0.0, 0.0),
             playing: false,
@@ -71,7 +74,9 @@ impl GifNode {
             index: 0,
             paused_since: Some(Instant::now()),
             timer: None,
-        });
+        };
+        node.frame_image(0)?;
+        return Some(node);
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
@@ -332,6 +337,17 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         return (a - b).abs() < 1e-9;
+    }
+
+    #[test]
+    fn missing_or_truncated_gif_cannot_create_a_playing_node() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let missing = dir.path().join("missing.gif");
+        let corrupt = dir.path().join("corrupt.gif");
+        std::fs::write(&corrupt, b"GIF89a").expect("truncated gif");
+        for path in [&missing, &corrupt] {
+            assert!(GifNode::new(ItemId::new_v4(), &path.to_string_lossy(), 480).is_none());
+        }
     }
 
     #[test]

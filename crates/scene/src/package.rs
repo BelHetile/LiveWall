@@ -1,15 +1,20 @@
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::Error;
+use crate::files::{MAX_PREVIEW_BYTES, open_regular, read_limited, read_regular};
 use crate::reader::Reader;
 
 const MAGIC: &str = "PKGV";
 const WRITTEN_VERSION: &str = "PKGV0001";
 const MAX_ENTRIES: usize = 65_536;
-const HEAD: u64 = 64 * 1024;
+const MAX_NAME: usize = 4096;
+const MAX_HEADER: usize = 16 * 1024 * 1024;
+const HEAD: usize = 64 * 1024;
+// The scene renderer keeps a package resident. Refuse unreasonable inputs
+// rather than allocating gigabytes or duplicating overlapping ranges on repack.
+pub(crate) const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug)]
 struct Entry {
@@ -25,14 +30,25 @@ pub struct Package {
     bytes: Vec<u8>,
 }
 
+fn name(reader: &mut Reader<'_>, limit: usize) -> Result<String, Error> {
+    let length = reader.size()?;
+    if length > limit {
+        return Err(Error::Format("the scene package name is too long"));
+    }
+    return Ok(String::from_utf8_lossy(reader.take(length)?).into_owned());
+}
+
 fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
     let mut reader = Reader::new(bytes);
-    if !reader.string()?.starts_with(MAGIC) {
+    if !name(&mut reader, 32)?.starts_with(MAGIC) {
         return Err(Error::Format("not a Wallpaper Engine package"));
     }
     let mut listed = Vec::new();
     for _ in 0..reader.count(MAX_ENTRIES)? {
-        listed.push((reader.string()?, reader.size()?, reader.size()?));
+        listed.push((name(&mut reader, MAX_NAME)?, reader.size()?, reader.size()?));
+        if reader.position() > MAX_HEADER {
+            return Err(Error::Format("the scene package header exceeds the 16 MiB limit"));
+        }
     }
     let base = reader.position();
     let entry = |(name, offset, length): (String, usize, usize)| {
@@ -43,11 +59,24 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
 }
 
 pub fn read_one(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
-    let mut file = File::open(path)?;
+    return read_one_bounded(path, name, MAX_HEADER, MAX_PREVIEW_BYTES);
+}
+
+pub(crate) fn read_document(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
+    return read_one_bounded(path, name, MAX_HEADER, crate::files::MAX_DOCUMENT_BYTES);
+}
+
+fn read_one_bounded(path: &Path, name: &str, header_limit: usize, entry_limit: usize) -> Result<Vec<u8>, Error> {
+    let mut file = open_regular(path)?;
+    let total = file.metadata()?.len();
     let mut head = Vec::new();
     let entries = loop {
-        // Twice as much every time: a damaged list may go on to the end of a large file.
-        let more = file.by_ref().take(HEAD.max(head.len() as u64)).read_to_end(&mut head)?;
+        // Exponential reads are bounded independently of a large, damaged package.
+        let room = header_limit.saturating_sub(head.len());
+        if room == 0 {
+            return Err(Error::Format("the scene package header exceeds its size limit"));
+        }
+        let more = file.by_ref().take(HEAD.max(head.len()).min(room) as u64).read_to_end(&mut head)?;
         match entries(&head) {
             Err(Error::Truncated) if more > 0 => {}
             found => break found?,
@@ -57,18 +86,26 @@ pub fn read_one(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
     let entry = entries.iter().rfind(|entry| key(&entry.name) == wanted);
     let entry = entry.ok_or_else(|| Error::Missing(name.to_string()))?;
     let length = entry.end - entry.start;
+    if length > entry_limit {
+        return Err(Error::Format("the scene package member exceeds its size limit"));
+    }
+    if entry.end as u64 > total {
+        return Err(Error::Truncated);
+    }
     file.seek(SeekFrom::Start(entry.start as u64))?;
-    let mut bytes = Vec::new();
-    file.take(length as u64).read_to_end(&mut bytes)?;
+    let bytes = read_limited(file.take(length as u64), length)?;
     return if bytes.len() == length { Ok(bytes) } else { Err(Error::Truncated) };
 }
 
 impl Package {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        return Self::parse(std::fs::read(path)?);
+        return Self::parse(read_regular(path, MAX_PACKAGE_BYTES)?);
     }
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err(Error::Format("the scene package exceeds the 512 MiB limit"));
+        }
         let entries = entries(&bytes)?;
         if entries.iter().any(|entry| entry.end > bytes.len()) {
             return Err(Error::Truncated);
@@ -92,15 +129,49 @@ impl Package {
 
     pub fn extended(&self, extra: &[(&str, &[u8])]) -> Result<Vec<u8>, Error> {
         let replaced: Vec<String> = extra.iter().map(|(name, _)| key(name)).collect();
-        let kept = self.names().filter(|name| !replaced.contains(&key(name)));
-        let mut files: Vec<(&str, &[u8])> = kept.filter_map(|name| Some((name, self.get(name)?))).collect();
+        // Preserve the effective last-wins name lookup without replicating
+        // earlier duplicates (a crafted package can alias a large data range).
+        let kept = self.entries.iter().enumerate().filter(|(index, entry)| {
+            let name = key(&entry.name);
+            self.index.get(&name) == Some(index) && !replaced.contains(&name)
+        });
+        let mut files: Vec<(&str, &[u8])> = kept
+            .filter_map(|(_, entry)| Some((entry.name.as_str(), self.bytes.get(entry.start..entry.end)?)))
+            .collect();
         files.extend_from_slice(extra);
         return pack(&files);
     }
 }
 
 pub fn pack(files: &[(&str, &[u8])]) -> Result<Vec<u8>, Error> {
+    return pack_with_limit(files, MAX_PACKAGE_BYTES);
+}
+
+pub(crate) fn pack_with_limit(files: &[(&str, &[u8])], limit: usize) -> Result<Vec<u8>, Error> {
+    if files.len() > MAX_ENTRIES {
+        return Err(Error::Format("the scene package has too many members"));
+    }
+    let mut header = 8 + WRITTEN_VERSION.len();
+    let mut payload = 0usize;
+    for (name, data) in files {
+        if name.len() > MAX_NAME {
+            return Err(Error::Format("the scene package name is too long"));
+        }
+        header = header.checked_add(12 + name.len()).ok_or(Error::Format("the scene package header is too large"))?;
+        payload = payload.checked_add(data.len()).ok_or(Error::Format("the scene package is too large"))?;
+        if header > MAX_HEADER {
+            return Err(Error::Format("the scene package header exceeds the 16 MiB limit"));
+        }
+        if header.checked_add(payload).is_none_or(|total| total > limit) {
+            return Err(Error::Format("the scene package exceeds its size limit"));
+        }
+    }
+    let total = header
+        .checked_add(payload)
+        .filter(|total| *total <= limit)
+        .ok_or(Error::Format("the scene package exceeds its size limit"))?;
     let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| Error::Format("not enough memory for the scene package"))?;
     put_string(&mut out, WRITTEN_VERSION)?;
     put_size(&mut out, files.len())?;
     let mut offset = 0;
@@ -181,6 +252,29 @@ mod tests {
         assert_eq!(read_one(&path, &names[3999]).expect("a long list"), b"x");
         std::fs::write(&path, &sample()[..60]).expect("write");
         assert!(read_one(&path, "materials/sky.tex").is_err());
+    }
+
+    #[test]
+    fn package_bounds_are_checked_before_allocating_or_seeking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.pkg");
+        std::fs::write(&path, sample()).unwrap();
+        assert!(read_one_bounded(&path, "materials/sky.tex", 24, 16).is_err());
+        assert!(read_one_bounded(&path, "materials/sky.tex", 256, 5).is_err());
+        assert_eq!(read_one_bounded(&path, "materials/sky.tex", 256, 6).unwrap(), b"pixels");
+        let data = [1; 32];
+        assert!(pack_with_limit(&[("a", &data), ("b", &data)], 96).is_err());
+        assert!(pack_with_limit(&[], 3).is_err());
+        assert!(pack(&[(&"x".repeat(MAX_NAME + 1), b"")]).is_err());
+        assert!(Package::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn repacking_keeps_effective_duplicate_names_once() {
+        let packed = Package::parse(pack(&[("a", b"old"), ("A", b"new")]).unwrap()).unwrap();
+        let repacked = Package::parse(packed.extended(&[("project.json", b"{}")]).unwrap()).unwrap();
+        assert_eq!(repacked.get("a"), Some(&b"new"[..]));
+        assert_eq!(repacked.names().count(), 2);
     }
 
     #[test]

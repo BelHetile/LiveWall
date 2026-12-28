@@ -5,10 +5,14 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
 static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+// output() is for short probes/install commands, not hours of progress logs.
+const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
+pub const PROGRESS_LINE_LIMIT: usize = 64 * 1024;
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn kill_all() {
     let pids: Vec<u32> = LIVE.lock().map_or_else(|_| Vec::new(), |guard| guard.iter().copied().collect());
@@ -107,18 +111,87 @@ impl Process {
         // if its leader already exited. A cancelled output future then drops
         // Child, which kills the group and removes its registration. Do not
         // reap the leader before draining the pipes and risk a stale group ID.
-        let (stdout, stderr) = tokio::try_join!(read_pipe(pipes.0), read_pipe(pipes.1))?;
+        let (stdout, stderr) = tokio::try_join!(read_pipe(pipes.0, CAPTURE_LIMIT), read_pipe(pipes.1, CAPTURE_LIMIT))?;
         let status = child.wait().await?;
         return Ok(Output { status, stdout, stderr });
     }
 }
 
-async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes).await?;
+        let mut chunk = vec![0; 8192];
+        loop {
+            let count = pipe.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            if count > limit.saturating_sub(bytes.len()) {
+                return Err(io::Error::other("the helper produced too much output"));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
     }
     return Ok(bytes);
+}
+
+/// Drain oversized lines without parsing any truncated prefix as progress.
+/// Unlike `AsyncBufReadExt::lines`, one hostile unterminated line cannot grow RAM.
+pub async fn progress_line(reader: &mut (impl AsyncBufRead + Unpin), limit: usize) -> io::Result<Option<String>> {
+    loop {
+        let mut line = Vec::new();
+        let mut oversized = false;
+        loop {
+            let chunk = reader.fill_buf().await?;
+            let eof = chunk.is_empty();
+            let newline = chunk.iter().position(|byte| *byte == b'\n');
+            let length = newline.unwrap_or(chunk.len());
+            if !oversized {
+                if length > limit.saturating_sub(line.len()) {
+                    oversized = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(&chunk[..length]);
+                }
+            }
+            reader.consume(length + usize::from(newline.is_some()));
+            if eof {
+                return Ok((!oversized && !line.is_empty())
+                    .then(|| String::from_utf8_lossy(&line).trim_end_matches('\r').to_string()));
+            }
+            if newline.is_some() {
+                if !oversized {
+                    return Ok(Some(String::from_utf8_lossy(&line).trim_end_matches('\r').to_string()));
+                }
+                break;
+            }
+        }
+    }
+}
+
+// Check leader exit without reaping it. Its process-group ID is still reserved
+// until wait() consumes the exit status, so escalation cannot signal a reused ID.
+fn leader_exited(pid: u32) -> io::Result<bool> {
+    let mut note = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let result =
+        unsafe { libc::waitid(libc::P_PID, pid, note.as_mut_ptr(), libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if result == 0 {
+        let note = unsafe { note.assume_init() };
+        return Ok(unsafe { note.si_pid() } != 0);
+    }
+    return Err(io::Error::last_os_error());
+}
+
+async fn wait_until_exited(pid: u32) -> io::Result<()> {
+    loop {
+        match leader_exited(pid) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 pub struct Child {
@@ -162,11 +235,19 @@ impl Child {
     }
 
     pub async fn cancel(&mut self, escalation: Duration) -> io::Result<ExitStatus> {
+        if !self.alive {
+            return self.inner.wait().await;
+        }
         self.terminate();
-        if let Ok(result) = tokio::time::timeout(escalation, self.inner.wait()).await {
-            let status = result?;
-            self.finish();
-            return Ok(status);
+        // A cooperative leader can exit while a descendant ignores TERM and
+        // keeps pipes open. Kill the group before the leader is reaped, even
+        // if the leader exited early; never signal a group that was reaped.
+        if let Ok(Err(error)) = tokio::time::timeout(escalation, wait_until_exited(self.pid)).await {
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                self.finish();
+                return self.inner.wait().await;
+            }
+            return Err(error);
         }
         self.kill();
         let status = self.inner.wait().await?;
@@ -276,6 +357,37 @@ mod tests {
         assert!(!LIVE.lock().unwrap().contains(&pid));
         wait_gone(pid).await;
         assert!(!group_alive(pid), "cancelled output left a process group alive");
+    }
+
+    #[tokio::test]
+    async fn capture_and_progress_lines_are_bounded_without_truncating_valid_output() {
+        assert_eq!(read_pipe(Some(&b"1234"[..]), 4).await.unwrap(), b"1234");
+        assert!(read_pipe(Some(&b"12345"[..]), 4).await.is_err());
+        let mut reader = tokio::io::BufReader::with_capacity(3, &b"abcde\nokay\r\n\nlast"[..]);
+        assert_eq!(progress_line(&mut reader, 5).await.unwrap().as_deref(), Some("abcde"));
+        assert_eq!(progress_line(&mut reader, 5).await.unwrap().as_deref(), Some("okay"));
+        assert_eq!(progress_line(&mut reader, 5).await.unwrap().as_deref(), Some(""));
+        assert_eq!(progress_line(&mut reader, 5).await.unwrap().as_deref(), Some("last"));
+        assert_eq!(progress_line(&mut reader, 5).await.unwrap(), None);
+        let mut reader = tokio::io::BufReader::with_capacity(2, &b"too-long\nLW\ntoo-long-at-eof"[..]);
+        assert_eq!(progress_line(&mut reader, 3).await.unwrap().as_deref(), Some("LW"));
+        assert_eq!(progress_line(&mut reader, 3).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_descendant_even_when_leader_exits_on_term() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("child-ready");
+        let mut process =
+            stub("trap 'exit 0' TERM; /bin/sh -c 'trap \"\" TERM; : > \"$1\"; sleep 30' child \"$1\" & wait");
+        process.arg("parent").arg(marker.as_os_str().to_owned());
+        let mut child = process.spawn_piped().expect("spawn");
+        let pid = child.pid();
+        await_marker(&marker).await;
+        child.cancel(Duration::from_secs(2)).await.expect("cancel");
+        assert!(!LIVE.lock().unwrap().contains(&pid));
+        wait_gone(pid).await;
+        assert!(!group_alive(pid), "TERM-ignoring descendant survived");
     }
 
     #[tokio::test]

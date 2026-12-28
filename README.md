@@ -135,7 +135,8 @@ You can also drop a wallpaper folder, its `project.json` or a `scene.pkg` on the
 | Not supported | application wallpapers: they are Windows programs |
 
 Scenes and web animations target 30 frames per second by default (**Settings → Playback** has 15 to 120), pause and
-unload like videos, and the lock screen gets a still of them. Optional **Adaptive Frame Rate** switches the scene and
+unload like videos, and the lock screen gets a still of them. Scene snapshot times are limited to 116 seconds
+(plus four seconds of renderer warm-up) to keep simulation work bounded. Optional **Adaptive Frame Rate** switches the scene and
 web animation callback target to 30 FPS on battery or UPS and 60 FPS on external unlimited power. GIFs skip
 intermediate presentation frames above that cap while keeping their original animation timing. Turning it off
 restores the saved manual rate and unrestricted GIF timing. Video and browser-native video/CSS animation timing

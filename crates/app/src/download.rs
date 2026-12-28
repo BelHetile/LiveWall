@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +5,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
@@ -15,7 +14,7 @@ use crate::import::{self, Transfer};
 use crate::jobs::{self, ESCALATION, Lifecycle, Registry};
 use crate::media::probe;
 use crate::model::Item;
-use crate::process::Process;
+use crate::process::{PROGRESS_LINE_LIMIT, Process, progress_line};
 
 pub const MIN_HEIGHT: u32 = 720;
 pub const MAX_HEIGHT: u32 = 2160;
@@ -69,7 +68,7 @@ struct RawProgress {
 
 #[derive(Debug, Default, Clone)]
 pub struct ProgressTracker {
-    stages: BTreeMap<String, usize>,
+    first: Option<String>,
     percent: f64,
 }
 
@@ -81,13 +80,11 @@ impl ProgressTracker {
         };
         let total = raw.total_bytes.or(raw.total_bytes_estimate).filter(|total| *total > 0);
         let fraction = total.map_or(0.0, |total| (downloaded as f64 / total as f64).clamp(0.0, 1.0));
-        let key = raw.filename.clone().unwrap_or_default();
-        let next = self.stages.len();
-        let stage = *self.stages.entry(key).or_insert(next);
-        let mapped = match stage {
-            0 => 0.9 * fraction,
-            _ => 0.9 + 0.1 * fraction,
-        };
+        // Only the first stage differs from subsequent stages. Do not retain
+        // every filename emitted by a helper serving arbitrary remote titles.
+        let key = raw.filename.as_deref().unwrap_or_default();
+        let first = self.first.get_or_insert_with(|| key.to_string());
+        let mapped = if first == key { 0.9 * fraction } else { 0.9 + 0.1 * fraction };
         self.percent = self.percent.max(mapped.clamp(0.0, 1.0));
         return self.percent;
     }
@@ -365,8 +362,8 @@ fn spawn_progress(
                 }
             });
         };
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some(line)) = progress_line(&mut reader, PROGRESS_LINE_LIMIT).await {
             if let Some(payload) = line.strip_prefix(LW_PROGRESS) {
                 if let Ok(raw) = serde_json::from_str::<RawProgress>(payload) {
                     let (percent, speed, eta) = {
@@ -406,7 +403,9 @@ fn find_output(dir: &Path) -> Option<PathBuf> {
             continue;
         }
         let extension = path.extension().map(|value| value.to_string_lossy().to_ascii_lowercase());
-        if matches!(extension.as_deref(), Some("part" | "ytdl" | "temp")) {
+        if !extension.as_deref().and_then(import::kind_for).is_some_and(|kind| {
+            matches!(kind, crate::model::ItemKind::Video | crate::model::ItemKind::Gif | crate::model::ItemKind::Image)
+        }) {
             continue;
         }
         let size = entry.metadata().map_or(0, |metadata| metadata.len());
@@ -432,6 +431,7 @@ mod tests {
         assert!(find_output(&job).is_none());
         let own = job.join("small.mp4");
         std::fs::write(&own, [1; 3]).expect("owned fixture");
+        std::fs::write(job.join("metadata.json"), [1; 100]).expect("larger unrelated sidecar");
         assert_eq!(find_output(&job), Some(own));
         let linked_job = dir.path().join("linked-job");
         std::os::unix::fs::symlink(&job, &linked_job).expect("job link");

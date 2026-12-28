@@ -42,3 +42,182 @@ fn older_user_profile_can_switch_tint_without_losing_other_preferences() {
     assert!(apply_patch(&mut current, &json!({"muted":false,"appearance":{"wallpaper_tint":"invalid"}})).is_err());
     assert_eq!(serde_json::to_value(current).unwrap(), previous, "failed patch was not atomic");
 }
+
+type FixtureIndex = std::collections::BTreeMap<model::ItemId, (String, Option<model::FolderId>)>;
+
+fn fixture_library(ids: &[model::ItemId]) -> (model::Library, FixtureIndex) {
+    let mut library = model::Library::default();
+    let mut expected = FixtureIndex::new();
+    for (index, id) in ids.iter().enumerate() {
+        let title = format!("fixture {index}");
+        let fixture: model::Item = serde_json::from_value(json!({
+            "id": id, "kind": "image", "path": format!("fixture-{index}.png"),
+            "title": title, "added_at": "1970-01-01T00:00:00Z"
+        }))
+        .expect("legacy minimal item");
+        library.items.push(fixture);
+        expected.insert(*id, (title, None));
+    }
+    return (library, expected);
+}
+
+#[test]
+fn repeated_library_edits_and_restarts_match_an_independent_index() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use model::{FolderId, ItemId, Library};
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().expect("isolated library");
+    let path = dir.path().join("library.json");
+    let ids: Vec<ItemId> = (1..=12_u128).map(Uuid::from_u128).collect();
+    let (mut library, mut expected) = fixture_library(&ids);
+    library.placement.default.item = Some(ids[0]);
+    let placement = library.placement.clone();
+    let mut folders = BTreeMap::<FolderId, (String, Option<String>)>::new();
+    let mut order = Vec::new();
+    for name in ["Initial", "Тест"] {
+        let id = library.create_folder(name.into());
+        order.push(id);
+        folders.insert(id, (name.into(), None));
+    }
+    let missing = Uuid::from_u128(u128::MAX);
+    let mut seed = 0x7d31_922a_u32;
+    let mut choose = |len: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        usize::from(seed.to_le_bytes()[0]) % len
+    };
+
+    for step in 0..84 {
+        let folder = order[choose(order.len())];
+        let item = ids[choose(ids.len())];
+        match step % 7 {
+            0 => {
+                let name = format!("Папка {step} 🖼");
+                let id = library.create_folder(name.clone());
+                order.push(id);
+                assert!(folders.insert(id, (name, None)).is_none());
+            }
+            1 => {
+                let title = format!("Renamed {step}");
+                assert!(library.rename_item(item, title.clone()));
+                expected.get_mut(&item).unwrap().0 = title;
+                assert!(!library.rename_item(missing, "must not appear".into()));
+            }
+            2 => {
+                let destination = (choose(2) == 1).then_some(folder);
+                let second = ids[choose(ids.len())];
+                let selected = [item, second, item, missing];
+                let unique: BTreeSet<_> = [item, second].into_iter().collect();
+                assert_eq!(library.move_items(&selected, destination), unique.len());
+                for id in unique {
+                    expected.get_mut(&id).unwrap().1 = destination;
+                }
+            }
+            3 => {
+                let name = format!("Folder {step}");
+                assert!(library.rename_folder(folder, name.clone()));
+                folders.get_mut(&folder).unwrap().0 = name;
+                assert!(!library.rename_folder(missing, "unused".into()));
+            }
+            4 => {
+                let icon = Some("symbol:star".to_string());
+                assert!(library.set_folder_icon(folder, icon.clone()));
+                folders.get_mut(&folder).unwrap().1 = icon;
+            }
+            5 => {
+                let count = folders.values().filter(|(_, icon)| icon.as_deref() == Some("symbol:star")).count();
+                assert_eq!(library.drop_icon("symbol:star"), count);
+                for (_, icon) in folders.values_mut() {
+                    if icon.as_deref() == Some("symbol:star") {
+                        *icon = None;
+                    }
+                }
+            }
+            _ => {
+                let count = expected.values().filter(|(_, assigned)| *assigned == Some(folder)).count();
+                assert_eq!(library.delete_folder(folder), Some(count));
+                assert_eq!(library.delete_folder(folder), None);
+                folders.remove(&folder);
+                order.retain(|id| *id != folder);
+                for (_, assigned) in expected.values_mut() {
+                    if *assigned == Some(folder) {
+                        *assigned = None;
+                    }
+                }
+            }
+        }
+        let actual: BTreeMap<_, _> =
+            library.items.iter().map(|item| (item.id, (item.title.clone(), item.folder))).collect();
+        assert_eq!(library.items.len(), expected.len(), "item duplication after operation {step}");
+        assert_eq!(actual, expected, "item state after operation {step}");
+        let actual_folders: BTreeMap<_, _> =
+            library.folders.iter().map(|folder| (folder.id, (folder.name.clone(), folder.icon.clone()))).collect();
+        assert_eq!(library.folders.len(), folders.len());
+        assert_eq!(actual_folders, folders, "folder state after operation {step}");
+        assert_eq!(library.placement, placement);
+        if step % 7 == 6 {
+            store::save(&path, &library).expect("save after edits");
+            let (loaded, warning) = store::load::<Library>(&path);
+            assert!(warning.is_none());
+            assert_eq!(loaded, library);
+            library = loaded;
+        }
+    }
+}
+
+#[test]
+fn persistent_settings_reject_mixed_invalid_patches_without_losing_valid_state() {
+    let dir = tempfile::tempdir().expect("isolated preferences");
+    let path = dir.path().join("settings.json");
+    let mut settings = Settings::default();
+    for (input, normalized) in [(0, (0.0, 0.25, 15, 1, 15)), (9999, (1.0, 4.0, 120, 1440, 120))] {
+        let changes = json!({
+            "volume": input, "speed": input, "optimize_fps_limit": input,
+            "rotate_minutes": input, "privacy":{"idle_minutes":input, "hide_desktop":true},
+            "scenes":{"fps_limit":input}, "adaptive_fps":true, "muted":true
+        });
+        apply_patch(&mut settings, &changes).unwrap();
+        assert_eq!(
+            (
+                settings.volume,
+                settings.speed,
+                settings.optimize_fps_limit,
+                settings.rotate_minutes,
+                settings.scenes.fps_limit
+            ),
+            normalized
+        );
+        assert_eq!(settings.privacy.idle_minutes, normalized.3);
+        assert!(settings.privacy.hide_desktop && settings.muted);
+        store::save(&path, &settings).unwrap();
+        let (loaded, warning) = store::load::<Settings>(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded, settings);
+        let before = std::fs::read(&path).unwrap();
+        for invalid in [
+            json!({"muted":false,"privacy":{"idle_minutes":"invalid"}}),
+            json!({"muted":false,"scenes":{"fps_limit":-1}}),
+            json!({"muted":false,"adaptive_fps":42}),
+            json!({"muted":false,"hotkeys":{"next":{"key":"A","modifiers":["invalid"]}}}),
+            json!({"muted":false,"volume":{"not":"numeric"}}),
+            json!([true, false]),
+        ] {
+            assert!(apply_patch(&mut settings, &invalid).is_err());
+            assert_eq!(settings, loaded, "mixed failed patch partially changed settings");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+    apply_patch(
+        &mut settings,
+        &json!({"privacy":{"idle_minutes":null},"scenes":{"fps_limit":null},"adaptive_fps":false}),
+    )
+    .unwrap();
+    assert_eq!(settings.privacy.idle_minutes, model::Privacy::default().idle_minutes);
+    assert_eq!(settings.scene_fps(true), model::Scenes::default().fps_limit);
+    assert!(settings.privacy.hide_desktop && settings.muted);
+    store::save(&path, &settings).unwrap();
+    assert_eq!(store::load::<Settings>(&path), (settings, None));
+}

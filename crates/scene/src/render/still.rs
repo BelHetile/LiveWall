@@ -3,6 +3,7 @@ use crate::render::Renderer;
 use crate::render::gpu::Gpu;
 
 const STEP: f32 = 1.0 / 30.0;
+pub const MAX_STILL_SECONDS: f32 = 120.0;
 const PIXEL: u32 = 4;
 
 pub struct Still {
@@ -39,16 +40,25 @@ fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>, Error> {
     return Ok(pixels);
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn still_steps(seconds: f32) -> Result<u32, Error> {
+    if !seconds.is_finite() || !(0.0..=MAX_STILL_SECONDS).contains(&seconds) {
+        return Err(Error::Format("scene snapshot time must be between 0 and 120 seconds"));
+    }
+    return Ok((seconds / STEP).ceil() as u32);
+}
+
 impl Renderer {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
     pub fn still(&mut self, gpu: &Gpu, seconds: f32, longest: u32) -> Result<Still, Error> {
+        let steps = still_steps(seconds)?;
         let [width, height] = self.size();
         let scale = longest.min(gpu.max_side) as f32 / width.max(height);
         let fitted = |side: f32| ((side * scale).round() as u32).max(1);
         let (width, height) = (fitted(width), fitted(height));
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let target = gpu.target(width, height, format);
-        for _ in 0..(seconds / STEP).ceil() as u32 {
+        for _ in 0..steps {
             self.advance(STEP);
         }
         self.draw(&target.view, format, width, height);
@@ -65,6 +75,15 @@ mod tests {
     use crate::bundle;
     use crate::package::pack;
     use crate::render::Plain;
+
+    #[test]
+    fn absurd_scene_snapshot_time_is_rejected_without_allocating_or_simulating() {
+        for seconds in [f32::NAN, f32::INFINITY, -1.0, 121.0, f32::MAX] {
+            assert!(still_steps(seconds).is_err());
+        }
+        assert_eq!(still_steps(0.0).expect("zero"), 0);
+        assert!(still_steps(120.0).expect("at limit") <= 3_600);
+    }
 
     #[test]
     fn a_still_has_the_shape_and_the_colors_of_the_scene() {

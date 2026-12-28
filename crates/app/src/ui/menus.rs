@@ -5,8 +5,8 @@ use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use proto::HotkeyAction;
 
 use crate::ui::actions::{Actions, PRIVACY_KEY};
-use crate::ui::state::{TAG_ALL, TAG_ICON_FOLDER, TAG_NEW_FOLDER, folder_glyph, privacy_title};
-use crate::ui::widgets::{lock_mark, menu_item, ns, raw};
+use crate::ui::state::{FolderChoice, FolderDestination, TAG_ICON_FOLDER, TAG_NEW_FOLDER, folder_glyph, privacy_title};
+use crate::ui::widgets::{bind_folder_choice, lock_mark, menu_item, ns, raw};
 use crate::ui::{UI, inspector, settings, toolbar};
 
 fn submenu(mtm: MainThreadMarker, bar: &NSMenu, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenu> {
@@ -220,14 +220,22 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let folders = NSMenu::new(mtm);
-        let current = ui.library.items.get(index).and_then(|item| item.folder);
-        let unfiled = item("Unfiled", sel!(moveTo:), TAG_ALL);
+        let source = ui.library.items.get(index)?;
+        let current = source.folder;
+        let unfiled = item("Unfiled", sel!(moveTo:), 0);
+        bind_folder_choice(&unfiled, FolderChoice { item: source.id, destination: FolderDestination::Unfiled });
         unfiled.setState(isize::from(current.is_none()));
         folders.addItem(&unfiled);
         folders.addItem(&NSMenuItem::separatorItem(mtm));
         for (position, name) in ui.library.folders.iter().enumerate() {
-            let entry = item(name, sel!(moveTo:), isize::try_from(position).unwrap_or(TAG_ALL));
+            let Some(folder) = ui.library.folder_ids.get(position).copied() else { continue };
+            let entry = item(name, sel!(moveTo:), 0);
+            bind_folder_choice(
+                &entry,
+                FolderChoice { item: source.id, destination: FolderDestination::Folder(folder) },
+            );
             entry.setTitle(&raw(name));
+            entry.setEnabled(!ui.library.sealed(position));
             if let Some(image) = ui.library.folder_image(position) {
                 entry.setImage(Some(&image));
             }
@@ -235,7 +243,9 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
             folders.addItem(&entry);
         }
         folders.addItem(&NSMenuItem::separatorItem(mtm));
-        folders.addItem(&item("New Folder…", sel!(moveTo:), TAG_NEW_FOLDER));
+        let new_folder = item("New Folder…", sel!(moveTo:), 0);
+        bind_folder_choice(&new_folder, FolderChoice { item: source.id, destination: FolderDestination::NewFolder });
+        folders.addItem(&new_folder);
         let move_to = NSMenuItem::new(mtm);
         move_to.setTitle(&ns("Move to"));
         move_to.setSubmenu(Some(&folders));

@@ -1,8 +1,7 @@
-//! Small, anonymous, streaming HTTP requests to Valve only.
+//! Anonymous, bounded streaming HTTP requests to Valve and the pinned tool URL.
 //!
-//! The ordinary downloader and tool installer use their own paths. Workshop
-//! metadata and previews share a reusable ephemeral session, but have separate
-//! size, time and concurrency budgets.
+//! Workshop metadata, previews and the pinned `DepotDownloader` archive share a
+//! reusable ephemeral session, but have separate size, time and concurrency budgets.
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -17,6 +16,7 @@ use objc2_foundation::{
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use tokio::sync::{Semaphore, oneshot};
+use workshop::depot::ARCHIVE_URL;
 use workshop::search::{BROWSE_URL, DETAILS_URL, is_preview_url};
 
 use super::{AGENT, Answer, FORM};
@@ -35,6 +35,7 @@ const NO_RESPONSE: &str = "Steam sent an empty Workshop response.";
 
 static METADATA: Semaphore = Semaphore::const_new(4);
 static PREVIEWS: Semaphore = Semaphore::const_new(6);
+static ARCHIVES: Semaphore = Semaphore::const_new(1);
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ enum Purpose {
     Browse,
     Details,
     Preview,
+    Archive,
 }
 
 impl Purpose {
@@ -49,6 +51,7 @@ impl Purpose {
         return match self {
             Self::Browse | Self::Preview => 8 * MIB,
             Self::Details => 2 * MIB,
+            Self::Archive => 64 * MIB, // the pinned ARM64 ZIP is about 32 MiB
         };
     }
 
@@ -57,6 +60,7 @@ impl Purpose {
             Self::Browse => 45,
             Self::Details => 30,
             Self::Preview => 20,
+            Self::Archive => 180,
         };
     }
 
@@ -69,6 +73,7 @@ impl Purpose {
             Self::Browse => "text/html",
             Self::Details => "application/json",
             Self::Preview => "image/avif,image/webp,image/png,image/jpeg,image/gif",
+            Self::Archive => "application/zip,application/octet-stream",
         };
     }
 
@@ -86,6 +91,14 @@ impl Purpose {
             Self::Browse => exact_path(BROWSE_URL),
             Self::Details => exact_path(DETAILS_URL),
             Self::Preview => is_preview_url(url),
+            // GitHub serves pinned release binaries from these public asset
+            // origins. The exact initial URL is also checked in Pool::start.
+            Self::Archive => {
+                url == ARCHIVE_URL
+                    || ["https://release-assets.githubusercontent.com/", "https://objects.githubusercontent.com/"]
+                        .iter()
+                        .any(|host| url.strip_prefix(host).is_some_and(|path| !path.is_empty()))
+            }
         };
     }
 
@@ -100,6 +113,9 @@ impl Purpose {
         return match self {
             Self::Browse => mime.eq_ignore_ascii_case("text/html"),
             Self::Details => mime.eq_ignore_ascii_case("application/json"),
+            Self::Archive => ["application/zip", "application/octet-stream", "application/x-zip-compressed"]
+                .iter()
+                .any(|known| mime.eq_ignore_ascii_case(known)),
             Self::Preview => [
                 "image/jpeg",
                 "image/jpg",
@@ -139,7 +155,11 @@ impl Purpose {
     }
 
     fn semaphore(self) -> &'static Semaphore {
-        return if self == Self::Preview { &PREVIEWS } else { &METADATA };
+        return match self {
+            Self::Preview => &PREVIEWS,
+            Self::Archive => &ARCHIVES,
+            Self::Browse | Self::Details => &METADATA,
+        };
     }
 }
 
@@ -347,7 +367,7 @@ impl Pool {
         config.setURLCache(None);
         config.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
         config.setTimeoutIntervalForRequest(20.0);
-        config.setTimeoutIntervalForResource(45.0);
+        config.setTimeoutIntervalForResource(180.0); // smaller purposes retain their own outer deadlines
         let delegate = WorkshopSessionDelegate::new();
         // Nil delegate queue creates a serial operation queue. Transfer state is
         // additionally synchronized for cancellation and registration by Tokio.
@@ -367,7 +387,10 @@ impl Pool {
         url: &str,
         form: Option<&str>,
     ) -> Result<(Pending, oneshot::Receiver<Answer>), String> {
-        if !purpose.url(url) || form.is_some() != (purpose == Purpose::Details) {
+        if !purpose.url(url)
+            || form.is_some() != (purpose == Purpose::Details)
+            || (purpose == Purpose::Archive && url != ARCHIVE_URL)
+        {
             return Err(INVALID_URL.into());
         }
         if form.is_some_and(|form| form.len() > MAX_FORM) {
@@ -380,6 +403,9 @@ impl Pool {
         }
         let request = NSMutableURLRequest::requestWithURL(&address);
         request.setHTTPShouldHandleCookies(false);
+        if purpose == Purpose::Archive {
+            request.setTimeoutInterval(45.0);
+        }
         request.setHTTPMethod(&NSString::from_str(purpose.method()));
         let header = |name: &str, value: &str| {
             request.setValue_forHTTPHeaderField(Some(&NSString::from_str(value)), &NSString::from_str(name));
@@ -431,6 +457,22 @@ pub async fn preview(url: &str) -> Answer {
     return fetch(Purpose::Preview, url, None).await;
 }
 
+pub async fn archive() -> Answer {
+    return fetch(Purpose::Archive, ARCHIVE_URL, None).await.map_err(|reason| {
+        // Never expose a signed redirect URL, and do not call a tool error a
+        // Workshop error. The caller still verifies the exact pinned SHA-256.
+        match reason.as_str() {
+            INVALID_URL => "the tool download redirected to an untrusted address".into(),
+            INVALID_TYPE => "the tool server sent an unexpected file type".into(),
+            TOO_LARGE => "the tool archive exceeds the 64 MiB limit".into(),
+            TIMED_OUT => "the tool download timed out".into(),
+            CONNECTION | DROPPED => "the tool download connection was dropped".into(),
+            NO_RESPONSE => "the tool server sent an empty archive".into(),
+            _ => reason,
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +516,33 @@ mod tests {
             preview.check_response(IMAGE, 200, i64::try_from(preview.limit()).unwrap() + 1, Some("image/png")),
             Err(TOO_LARGE.into())
         );
+    }
+
+    #[test]
+    fn pinned_archive_has_an_independent_bound_and_trusted_redirects() {
+        let archive = Purpose::Archive;
+        let asset = "https://release-assets.githubusercontent.com/github-production-release-asset/123?sig=abc";
+        assert!(archive.check_response(ARCHIVE_URL, 200, -1, Some("application/zip")).is_ok());
+        assert!(archive.redirect(asset, Some("GET"), 0));
+        assert!(archive.check_response(asset, 200, 32 * 1024 * 1024, Some("application/octet-stream")).is_ok());
+        assert_eq!(
+            archive.check_response(asset, 200, i64::try_from(archive.limit()).unwrap() + 1, Some("application/zip")),
+            Err(TOO_LARGE.into())
+        );
+        for url in [
+            "http://release-assets.githubusercontent.com/file",
+            "https://release-assets.githubusercontent.com.evil.example/file",
+            "https://release-assets.githubusercontent.com@evil.example/file",
+            "https://github.com/other/project/releases/file.zip",
+            "https://127.0.0.1/file.zip",
+        ] {
+            assert!(!archive.redirect(url, Some("GET"), 0), "{url}");
+        }
+        assert!(!archive.redirect(asset, Some("POST"), 0));
+        assert!(!archive.redirect(asset, Some("GET"), MAX_REDIRECTS));
+        assert_eq!(archive.check_response(asset, 200, 200, Some("text/html")), Err(INVALID_TYPE.into()));
+        assert!(!std::ptr::eq(archive.semaphore(), Purpose::Browse.semaphore()));
+        assert!(!std::ptr::eq(archive.semaphore(), Purpose::Preview.semaphore()));
     }
 
     #[test]

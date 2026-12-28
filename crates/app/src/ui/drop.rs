@@ -7,16 +7,53 @@ use objc2_app_kit::{
     NSDragOperation, NSDraggingInfo, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL, NSView,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
-use proto::Request;
+use proto::{ErrorCode, Request, Response};
 
+use crate::app;
 use crate::import;
-use crate::model::ItemId;
-use crate::ui::{Ui, later, submit};
+use crate::model::{FolderId, ItemId};
+use crate::paths::Visibility;
+use crate::ui::view::FolderLock;
+use crate::ui::{UI, Ui, later, report, submit};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Load {
     files: Vec<String>,
     links: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImportTarget {
+    folder: Option<FolderId>,
+    visibility: Visibility,
+}
+
+impl ImportTarget {
+    const UNFILED: Self = Self { folder: None, visibility: Visibility::Public };
+
+    fn capture(folder: Option<usize>, ids: &[FolderId], locks: &[FolderLock]) -> Option<Self> {
+        let Some(index) = folder else { return Some(Self::UNFILED) };
+        let id = ids.get(index).copied()?;
+        let locked = locks.get(index)?.locked;
+        return Some(Self { folder: Some(id), visibility: Visibility::from(locked) });
+    }
+
+    fn validate(self, app: &app::App) -> Result<(), Response> {
+        return app::finish_import_destination(app.library(), app.is_unlocked(), self.folder, self.visibility)
+            .map_err(|(code, message)| Response::err(code, message));
+    }
+}
+
+fn current_target(external: bool) -> Option<ImportTarget> {
+    return UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        match slot.as_ref() {
+            Some(ui) => ui.import_target(),
+            // A Finder/Open With request can arrive before the first window exists; it has no selected folder.
+            None if external => Some(ImportTarget::UNFILED),
+            _ => None,
+        }
+    });
 }
 
 define_class!(
@@ -105,50 +142,120 @@ pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
 }
 
 pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    return add(read(info));
+    return add(read(info), current_target(false));
 }
 
 pub fn open(urls: &[Retained<NSURL>]) {
-    add(sorted(urls));
+    add(sorted(urls), current_target(true));
 }
 
-fn add(load: Load) -> bool {
+fn add(load: Load, target: Option<ImportTarget>) -> bool {
+    let Some(target) = target else {
+        report(&Response::err(ErrorCode::Invalid, "Import destination changed; try again."));
+        return false;
+    };
     let paths: Vec<String> = load.files.iter().flat_map(|file| import::collect(Path::new(file))).collect();
     if paths.is_empty() && load.links.is_empty() {
         return false;
     }
-    if !paths.is_empty() {
-        later(move |ui, _| ui.add(paths));
+    let mut accepted = !paths.is_empty();
+    if accepted {
+        later(move |ui, _| ui.add_to(paths, target));
     }
+    let mut rejection = None;
     for link in load.links {
-        add_link(link);
+        match link_request(link, target) {
+            Ok(request) => {
+                accepted = true;
+                submit(move |app| {
+                    if let Err(response) = target.validate(app) {
+                        return Some(response);
+                    }
+                    app.submit(request);
+                    return None;
+                });
+            }
+            Err(message) => rejection = Some(message),
+        }
     }
-    return true;
+    if let Some(message) = rejection {
+        report(&Response::err(ErrorCode::Invalid, message));
+    }
+    return accepted;
 }
 
-fn add_link(link: String) {
-    let request = if workshop::link::identifier(&link).is_some() {
-        Request::WorkshopDownload { item: link, consent: false, folder: None }
-    } else {
-        Request::Download { url: link, consent: false }
-    };
-    submit(move |app| {
-        app.submit(request);
-        return None;
-    });
+fn link_request(link: String, target: ImportTarget) -> Result<Request, &'static str> {
+    if target.visibility == Visibility::Private {
+        return Err("Web and Workshop downloads cannot be saved to private folders.");
+    }
+    if workshop::link::identifier(&link).is_some() {
+        return Ok(Request::WorkshopDownload {
+            item: link,
+            consent: false,
+            folder: target.folder.map(|id| id.to_string()),
+        });
+    }
+    if target.folder.is_some() {
+        return Err("Choose All Wallpapers before dropping a web link.");
+    }
+    return Ok(Request::Download { url: link, consent: false });
 }
 
 impl Ui {
-    pub fn add(&mut self, paths: Vec<String>) {
-        self.awaiting = true;
-        let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).map(ToString::to_string);
-        crate::app::with(|app| app.submit(Request::LibraryAdd { paths, folder }));
+    pub(super) fn import_target(&self) -> Option<ImportTarget> {
+        return ImportTarget::capture(self.filter.folder, &self.library.folder_ids, &self.library.locks);
+    }
+
+    pub(super) fn add_to(&mut self, paths: Vec<String>, target: ImportTarget) {
+        // Check the *captured* destination against the live model immediately before submission.
+        // The importer checks visibility again on completion.
+        let submitted = app::with(|app| {
+            if let Err(response) = target.validate(app) {
+                report(&response);
+                return false;
+            }
+            app.submit(Request::LibraryAdd { paths, folder: target.folder.map(|id| id.to_string()) });
+            return true;
+        });
+        if submitted == Some(true) {
+            self.awaiting = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_import_destination_never_becomes_unfiled_after_filter_change() {
+        let old = uuid::Uuid::new_v4();
+        let vault = uuid::Uuid::new_v4();
+        let locks = [FolderLock { locked: false, hidden: false }, FolderLock { locked: true, hidden: true }];
+        let target = ImportTarget::capture(Some(1), &[old, vault], &locks).expect("target");
+        assert_eq!(target, ImportTarget { folder: Some(vault), visibility: Visibility::Private });
+        assert_eq!(ImportTarget::capture(None, &[old], &locks[..1]), Some(ImportTarget::UNFILED));
+        assert!(ImportTarget::capture(Some(1), &[old], &locks[..1]).is_none());
+        assert!(ImportTarget::capture(Some(0), &[old], &[]).is_none());
+        assert_ne!(target, ImportTarget::UNFILED);
+    }
+
+    #[test]
+    fn link_drop_preserves_public_workshop_folder_and_rejects_private_or_unfiled_fallback() {
+        let folder = uuid::Uuid::new_v4();
+        let public = ImportTarget { folder: Some(folder), visibility: Visibility::Public };
+        let private = ImportTarget { folder: Some(folder), visibility: Visibility::Private };
+        let workshop = "https://steamcommunity.com/sharedfiles/filedetails/?id=123";
+        assert!(
+            matches!(link_request(workshop.into(), public), Ok(Request::WorkshopDownload { folder: Some(id), .. }) if id == folder.to_string())
+        );
+        assert!(link_request(workshop.into(), private).is_err());
+        assert!(link_request("https://example.test/video".into(), public).is_err());
+        assert!(matches!(
+            link_request("https://example.test/video".into(), ImportTarget::UNFILED),
+            Ok(Request::Download { .. })
+        ));
+    }
 
     #[test]
     fn links_are_picked_out_of_dropped_text() {

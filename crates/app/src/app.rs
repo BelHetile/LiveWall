@@ -78,6 +78,7 @@ pub enum Event {
     OcclusionSettled,
     WakeCheck {
         item: ItemId,
+        token: ItemId,
     },
     GeometryTick,
     IdleTick,
@@ -115,6 +116,7 @@ pub enum Event {
     ScreenUnlocked,
     VideoUnloadTick {
         item: ItemId,
+        generation: ItemId,
     },
     VideoFreezeReady {
         item: ItemId,
@@ -126,6 +128,7 @@ pub enum Event {
     },
     TransitionDone {
         key: SurfaceKey,
+        generation: ItemId,
     },
     Hotkey(HotkeyAction),
     ItemHotkey(u32),
@@ -172,7 +175,7 @@ pub enum Event {
     SteamAccount {
         name: Option<String>,
     },
-    Reply(Request, Response),
+    Reply(Request, Response, Option<u64>),
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -491,7 +494,7 @@ impl App {
                 self.settings.scenes.steam_account = name;
                 self.persist_settings();
             }
-            Event::Reply(request, response) => crate::ui::reply(&request, &response),
+            Event::Reply(request, response, serial) => crate::ui::reply(&request, &response, serial),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
             Event::RotateTick => self.rotate_tick(),
@@ -520,6 +523,9 @@ impl App {
                 if !matches!(change, Change::First | Change::Failed) {
                     return;
                 }
+                // An instant scene/web transition retires its previous node without a timer.
+                let playback = self.playback();
+                self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
                 self.publish_status();
                 crate::ui::changed();
@@ -531,10 +537,20 @@ impl App {
             }
             Event::StillFailed { path } => self.engine.on_still_failed(&path),
             Event::DesktopVerify => self.engine.on_desktop_verify(),
-            Event::CoverTick { item } => self.engine.check_cover(item),
-            Event::VideoUnloadTick { item } => {
+            Event::CoverTick { item } => {
+                if !self.engine.check_cover(item) {
+                    return;
+                }
                 let playback = self.playback();
-                self.engine.on_unload_tick(item, &self.library, &playback);
+                self.engine.refresh_playback(&self.library, &playback);
+                self.refresh_power();
+                self.publish_status();
+            }
+            Event::VideoUnloadTick { item, generation } => {
+                let playback = self.playback();
+                if !self.engine.on_unload_tick(item, generation, &self.library, &playback) {
+                    return;
+                }
                 self.publish_status();
             }
             Event::VideoFreezeReady { item, generation, frame } => {
@@ -543,13 +559,15 @@ impl App {
                 self.publish_status();
                 crate::ui::changed();
             }
-            Event::TransitionDone { key } => {
-                self.engine.on_transition_done(&key);
+            Event::TransitionDone { key, generation } => {
+                if !self.engine.on_transition_done(&key, generation) {
+                    return;
+                }
                 let playback = self.playback();
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
             }
-            Event::WakeCheck { item } => self.engine.on_wake_check(item),
+            Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token),
             Event::DisplayChanged => self.on_display_changed(),
             Event::SpacesChanged => {
                 self.sync(true);
@@ -674,12 +692,21 @@ impl App {
     }
 
     pub fn submit(&mut self, request: Request) {
+        self.submit_ui(request, None);
+    }
+
+    pub fn submit_workshop_search(&mut self, request: Request, serial: u64) {
+        self.submit_ui(request, Some(serial));
+    }
+
+    // The local UI attempt is an echo token, not part of the public IPC protocol.
+    fn submit_ui(&mut self, request: Request, serial: Option<u64>) {
         let (reply, receiver) = oneshot::channel();
         let echo = request.clone();
         self.request(request, reply);
         self.handle.spawn(async move {
             if let Ok(response) = receiver.await {
-                post(Event::Reply(echo, response));
+                post(Event::Reply(echo, response, serial));
             }
         });
     }
@@ -1625,21 +1652,37 @@ impl App {
         return Some(Response::err(ErrorCode::Locked, LOCKED));
     }
 
-    pub fn create_folder(&mut self, name: String, item: Option<ItemId>, private: Option<bool>) -> Uuid {
+    pub fn create_folder(
+        &mut self,
+        name: String,
+        item: Option<ItemId>,
+        private: Option<bool>,
+    ) -> Result<Uuid, Response> {
+        if let Some(item) = item {
+            let busy = self.optimizing_item(item) || self.is_rotating(item);
+            new_folder_member(&self.library, self.unlocked, item, private.is_some(), busy)
+                .map_err(|(code, message)| Response::err(code, message))?;
+        }
         let id = self.library.create_folder(name);
         if let Some(hidden) = private {
             self.library.set_folder_flags(id, Some(true), Some(hidden));
         }
-        self.persist_library();
-        if let Some(item) = item
-            && (private.is_none() || self.unlocked)
-        {
-            let _ = self.move_to_folder(&[item], Some(id));
+        if let Some(item) = item {
+            // Validate and move before persisting the new folder. put_in_folder either relocates all media
+            // and then updates membership, or rolls back relocation on error.
+            let result = self.put_in_folder(&[item], Some(id));
+            if !matches!(result, Ok(1)) {
+                // Only this newly created, still-empty folder belongs to the failed operation.
+                debug_assert!(self.library.folder_items(id).is_empty());
+                self.library.folders.retain(|folder| folder.id != id);
+                return Err(result.err().unwrap_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM)));
+            }
         }
-        if private.is_some() {
+        self.persist_library();
+        if private.is_some() || item.is_some() {
             self.refresh_visibility();
         }
-        return id;
+        return Ok(id);
     }
 
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
@@ -1652,7 +1695,10 @@ impl App {
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
-        let time = time.unwrap_or(entry.still_time).max(0.0);
+        let time = match snapshot_time(entry.kind, time.unwrap_or(entry.still_time)) {
+            Ok(time) => time,
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
+        };
         self.library.placement.lock = Some(LockAssignment { item, time });
         self.persist_library();
         self.reapply();
@@ -1919,7 +1965,7 @@ impl App {
                 self.move_to_folder(&ids, folder)
             }
             Request::FolderCreate { name } => {
-                let id = self.create_folder(name.clone(), None, None);
+                let id = self.create_folder(name.clone(), None, None)?;
                 ok(&serde_json::json!({ "id": id.to_string(), "name": name }))
             }
             Request::FolderRename { id, name } => {
@@ -2054,6 +2100,10 @@ impl App {
         let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
+        let still_time = match still_time.map(|time| snapshot_time(entry.kind, time)).transpose() {
+            Ok(time) => time,
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
+        };
         if let Some(volume) = volume {
             entry.volume = volume.clamp(0.0, 1.0);
         }
@@ -2064,7 +2114,7 @@ impl App {
             entry.muted = muted;
         }
         if let Some(still_time) = still_time {
-            entry.still_time = still_time.max(0.0);
+            entry.still_time = still_time;
         }
         self.persist_library();
         self.reapply();
@@ -2711,12 +2761,42 @@ fn parse_id(value: &str, message: &'static str) -> Result<Uuid, Response> {
     return value.parse::<Uuid>().map_err(|_| Response::err(ErrorCode::Invalid, message));
 }
 
+fn snapshot_time(kind: ItemKind, seconds: f32) -> Result<f32, &'static str> {
+    if !seconds.is_finite() || seconds > 31_536_000.0 {
+        return Err("Invalid wallpaper snapshot time.");
+    }
+    if kind == ItemKind::Scene && seconds > crate::engine::scene::MAX_SNAPSHOT_TIME {
+        return Err("Scene snapshots cannot simulate more than 116 seconds.");
+    }
+    return Ok(seconds.max(0.0));
+}
+
 fn parse_item(value: &str) -> Result<ItemId, Response> {
     return parse_id(value, INVALID_ITEM_ID);
 }
 
 fn parse_folder(value: &str) -> Result<FolderId, Response> {
     return parse_id(value, INVALID_FOLDER_ID);
+}
+
+// Folder creation by a modal is not an IPC request, so validate the stable member ID before
+// any folder is inserted, including the privacy state and a concurrent media conversion.
+fn new_folder_member(
+    library: &Library,
+    unlocked: bool,
+    id: ItemId,
+    private: bool,
+    busy: bool,
+) -> Result<(), (ErrorCode, &'static str)> {
+    let item = library.items.iter().find(|item| item.id == id).ok_or((ErrorCode::NotFound, NO_SUCH_ITEM))?;
+    let was_private = library.is_private(item);
+    if !unlocked && (was_private || private) {
+        return Err((ErrorCode::Locked, LOCKED));
+    }
+    if busy && was_private != private {
+        return Err((ErrorCode::Busy, BEING_CONVERTED));
+    }
+    return Ok(());
 }
 
 fn import_destination(
@@ -2734,7 +2814,7 @@ fn import_destination(
     return Ok(Visibility::from(private));
 }
 
-fn finish_import_destination(
+pub(crate) fn finish_import_destination(
     library: &Library,
     unlocked: bool,
     folder: Option<FolderId>,
@@ -2849,6 +2929,16 @@ pub fn post(event: Event) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_time_rejects_unbounded_simulation_but_keeps_normal_media_time() {
+        assert_eq!(snapshot_time(ItemKind::Video, 300.0).expect("video time").to_bits(), 300.0_f32.to_bits());
+        assert_eq!(snapshot_time(ItemKind::Scene, -1.0).expect("clamped").to_bits(), 0.0_f32.to_bits());
+        assert!(snapshot_time(ItemKind::Scene, 116.0).is_ok());
+        assert!(snapshot_time(ItemKind::Scene, 117.0).is_err());
+        assert!(snapshot_time(ItemKind::Scene, f32::MAX).is_err());
+        assert!(snapshot_time(ItemKind::Video, f32::NAN).is_err());
+    }
+
     use proto::HotkeyScope;
     use uuid::Uuid;
 
@@ -2877,6 +2967,34 @@ mod tests {
         );
         assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock, Some(LockMove::Restore(None)));
         assert_eq!(hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop, None);
+    }
+
+    #[test]
+    fn new_folder_member_survives_reorder_but_rejects_removed_locked_or_busy_media() {
+        let mut library = Library::default();
+        let make = |name: &str| -> Item {
+            serde_json::from_value(serde_json::json!({"id": Uuid::new_v4(), "kind": "image", "path": name,
+                "title": name, "added_at": "2026-01-01T00:00:00Z"}))
+            .expect("item")
+        };
+        library.items = vec![make("unrelated"), make("selected")];
+        let id = library.items[1].id;
+        library.items.swap(0, 1);
+        assert_eq!(new_folder_member(&library, false, id, false, false), Ok(()));
+        assert_eq!(new_folder_member(&library, false, id, true, false), Err((ErrorCode::Locked, LOCKED)));
+        assert_eq!(new_folder_member(&library, true, id, true, true), Err((ErrorCode::Busy, BEING_CONVERTED)));
+        assert_eq!(
+            new_folder_member(&library, false, id, false, true),
+            Ok(()),
+            "same visibility needs no media relocation"
+        );
+        let vault = library.create_folder("vault".into());
+        assert!(library.set_folder_flags(vault, Some(true), Some(true)));
+        library.move_items(&[id], Some(vault));
+        assert_eq!(new_folder_member(&library, false, id, false, false), Err((ErrorCode::Locked, LOCKED)));
+        assert_eq!(new_folder_member(&library, true, id, false, true), Err((ErrorCode::Busy, BEING_CONVERTED)));
+        library.items.retain(|item| item.id != id);
+        assert_eq!(new_folder_member(&library, true, id, false, false), Err((ErrorCode::NotFound, NO_SUCH_ITEM)));
     }
 
     #[test]

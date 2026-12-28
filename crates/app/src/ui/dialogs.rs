@@ -152,14 +152,25 @@ pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct FolderDeletion {
+    name: String,
+    locked: bool,
+    members: Vec<ItemId>,
+}
+
+fn folder_deletion(library: &crate::model::Library, id: Uuid) -> Option<FolderDeletion> {
+    let folder = library.folders.iter().find(|folder| folder.id == id)?;
+    let mut members = library.folder_items(id);
+    members.sort_unstable();
+    return Some(FolderDeletion { name: folder.name.clone(), locked: folder.locked, members });
+}
+
 pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
-    let Some((name, count, locked)) = app::with(|app| {
-        let folder = app.library().folders.iter().find(|folder| folder.id == id)?;
-        return Some((folder.name.clone(), app.library().folder_items(id).len(), folder.locked));
-    })
-    .flatten() else {
-        return;
-    };
+    let Some(snapshot) = app::with(|app| folder_deletion(app.library(), id)).flatten() else { return };
+    let name = snapshot.name.clone();
+    let count = snapshot.members.len();
+    let locked = snapshot.locked;
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&raw(&trf("Delete the folder “%@”?", &[text(name)])));
@@ -176,15 +187,44 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = Request::FolderDelete { id: id.to_string() };
-            submit(move |app| Some(app.dispatch(&request)));
+            let snapshot = FolderDeletion {
+                name: snapshot.name.clone(),
+                locked: snapshot.locked,
+                members: snapshot.members.clone(),
+            };
+            submit(move |app| {
+                // The user approved the shown members and privacy consequence, not later arrivals.
+                if folder_deletion(app.library(), id).as_ref() != Some(&snapshot) {
+                    return Some(proto::Response::err(
+                        proto::ErrorCode::Invalid,
+                        "The folder changed while the dialog was open. Try again.",
+                    ));
+                }
+                return Some(app.dispatch(&request));
+            });
         }
     });
 }
 
-pub fn new_folder(mtm: MainThreadMarker, item: Option<usize>) {
+pub fn new_folder(mtm: MainThreadMarker, item: Option<ItemId>) {
+    let title = item.and_then(|id| {
+        UI.with_borrow(|slot| {
+            let ui = slot.as_ref()?;
+            let index = ui.visible_selection(ui.library.position(id))?;
+            Some(ui.library.items.get(index)?.title.clone())
+        })
+    });
+    if item.is_some() && title.is_none() {
+        return;
+    }
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&ns("New Folder"));
-    alert.setInformativeText(&ns("Locked folders keep their wallpapers hidden until you unlock them with Touch ID."));
+    let privacy = tr("Locked folders keep their wallpapers hidden until you unlock them with Touch ID.");
+    let guidance = title.map_or_else(
+        || privacy.clone(),
+        |title| format!("{}\n{privacy}", trf("Move “%@” into the new folder.", &[text(title)])),
+    );
+    alert.setInformativeText(&raw(&guidance));
     let field = widgets::input(mtm, "Folder name", NAME_WIDTH);
     let target = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.actions.clone()));
     let private = unsafe {
@@ -217,12 +257,17 @@ pub fn new_folder(mtm: MainThreadMarker, item: Option<usize>) {
         }
         let flags = (private.state() == NSControlStateValueOn).then(|| hidden.state() == NSControlStateValueOn);
         later(move |ui, mtm| {
-            let id = item.and_then(|index| ui.library.items.get(index)).map(|entry| entry.id);
-            let Some(folder) = app::with(|app| app.create_folder(name, id, flags)) else {
-                return;
+            // Keep the original UUID across the modal, even if the library was reordered by an IPC event.
+            let folder = match app::with(|app| app.create_folder(name, item, flags)) {
+                Some(Ok(folder)) => folder,
+                Some(Err(response)) => {
+                    super::report(&response);
+                    return;
+                }
+                None => return,
             };
             ui.reload(mtm);
-            if id.is_none() {
+            if item.is_none() {
                 ui.filter.folder = ui
                     .library
                     .folder_ids
@@ -533,7 +578,10 @@ pub fn delete_style() {
 }
 
 pub fn add_files(mtm: MainThreadMarker, directories: bool) {
-    let Some(window) = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone())) else {
+    let Some((window, target)) = UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
+        Some((ui.window.clone(), ui.import_target()?))
+    }) else {
         return;
     };
     let panel = NSOpenPanel::openPanel(mtm);
@@ -554,7 +602,7 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
         if paths.is_empty() {
             return;
         }
-        later(move |ui, _| ui.add(paths));
+        later(move |ui, _| ui.add_to(paths, target));
     });
     panel.beginSheetModalForWindow_completionHandler(&window, &block);
 }
@@ -630,6 +678,28 @@ pub fn download_sheet(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_deletion_confirmation_tracks_members_and_privacy_not_their_order() {
+        let mut library = crate::model::Library::default();
+        let folder = library.create_folder("test".into());
+        let empty = folder_deletion(&library, folder).expect("folder");
+        let item = |name: &str| -> crate::model::Item {
+            serde_json::from_value(serde_json::json!({"id": Uuid::new_v4(), "kind": "image", "folder": folder,
+                "path": name, "title": name, "added_at": "2026-01-01T00:00:00Z"}))
+            .expect("item")
+        };
+        library.items = vec![item("a"), item("b")];
+        let populated = folder_deletion(&library, folder).expect("folder");
+        assert_ne!(populated, empty);
+        library.items.swap(0, 1);
+        assert_eq!(folder_deletion(&library, folder), Some(populated));
+        let public = folder_deletion(&library, folder).expect("folder");
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        assert_ne!(folder_deletion(&library, folder), Some(public));
+        library.folders.clear();
+        assert!(folder_deletion(&library, folder).is_none());
+    }
 
     #[test]
     fn workshop_consent_preserves_the_original_download_destination() {

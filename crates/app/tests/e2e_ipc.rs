@@ -133,6 +133,86 @@ fn ipc_library_import_to_private_folder_never_uses_public_storage() {
     sandbox.quit();
 }
 
+/// Exercise actual public-folder IDs and persistence with only a synthetic image
+/// in a disposable profile. Never assign a wallpaper or change a global setting.
+#[test]
+#[ignore = "launches the native app; use a disposable profile with no other LiveWall running"]
+fn ipc_public_folder_identity_and_members_survive_restart() {
+    use serde_json::{Value, json};
+
+    let sandbox = Sandbox::new("folder-identity");
+    let source = sandbox.write_png_named("disposable-folders.png");
+    let source_bytes = std::fs::read(&source).unwrap();
+    sandbox.launch();
+    let folder = || {
+        sandbox.ok(Request::FolderCreate { name: "Duplicate name".into() })["id"]
+            .as_str()
+            .expect("folder UUID")
+            .to_owned()
+    };
+    let first = folder();
+    let second = folder();
+    assert_ne!(first, second, "display names must not determine folder identity");
+    sandbox.ok(Request::FolderRename { id: second.clone(), name: "Вторая папка".into() });
+    let imported = sandbox
+        .ok(Request::LibraryAdd { paths: vec![source.to_string_lossy().into_owned()], folder: Some(first.clone()) });
+    assert_eq!(imported["added"], 1);
+    let id = imported["results"][0]["id"].as_str().expect("item UUID").to_owned();
+    sandbox.ok(Request::LibraryRename { id: id.clone(), title: "Kept item".into() });
+    let list = sandbox.ok(Request::LibraryList);
+    let stored_path = PathBuf::from(list["items"][0]["path"].as_str().expect("stored media"));
+    let stored_bytes = std::fs::read(&stored_path).unwrap();
+    let disk = || -> Value {
+        serde_json::from_slice(&std::fs::read(sandbox.data_dir().join("library.json")).unwrap()).unwrap()
+    };
+    let placement = disk()["placement"].clone();
+    assert_eq!(list["items"][0]["folder"], first);
+    assert_eq!(
+        sandbox.ok(Request::LibraryMove {
+            ids: vec![id.clone(), MISSING.into(), id.clone()],
+            folder: Some(second.clone())
+        })["moved"],
+        1
+    );
+    let invalid = sandbox.request(Request::LibraryMove { ids: vec![id.clone()], folder: Some(MISSING.into()) });
+    assert!(matches!(invalid.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
+    let before_restart = sandbox.ok(Request::LibraryList);
+    let check_moved = |list: &Value| {
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], id);
+        assert_eq!(list["items"][0]["title"], "Kept item");
+        assert_eq!(list["items"][0]["folder"], second);
+        let folders = list["folders"].as_array().unwrap();
+        assert_eq!(folders.len(), 2);
+        assert!(folders.iter().any(|folder| folder["id"] == first && folder["name"] == "Duplicate name"));
+        assert!(folders.iter().any(|folder| folder["id"] == second && folder["name"] == "Вторая папка"));
+    };
+    check_moved(&before_restart);
+    sandbox.quit();
+    assert_eq!(disk()["placement"], placement);
+    sandbox.launch();
+    check_moved(&sandbox.ok(Request::LibraryList));
+    assert_eq!(sandbox.ok(Request::FolderDelete { id: second.clone() })["moved"], 1);
+    let again = sandbox.request(Request::FolderDelete { id: second.clone() });
+    assert!(matches!(again.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
+    let check_unfiled = |list: &Value| {
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], id);
+        assert!(list["items"][0]["folder"].is_null());
+        assert_eq!(list["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(list["folders"][0]["id"], first);
+    };
+    check_unfiled(&sandbox.ok(Request::LibraryList));
+    sandbox.quit();
+    assert_eq!(disk()["placement"], placement);
+    sandbox.launch();
+    check_unfiled(&sandbox.ok(Request::LibraryList));
+    assert_eq!(sandbox.ok(Request::Status)["current"], json!(null));
+    sandbox.quit();
+    assert_eq!(std::fs::read(&stored_path).unwrap(), stored_bytes);
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+}
+
 fn wallpaper_transitions() {
     println!("e2e_ipc: wallpaper change transitions");
     let sandbox = Sandbox::new("transition");

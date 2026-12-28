@@ -39,14 +39,26 @@ impl ResolvedTransition {
 }
 
 pub fn resolve(settings: &Transition, request: Option<&Transition>) -> ResolvedTransition {
+    let mut resolved = Transition {
+        kind: pick(request, settings, |value| value.kind),
+        duration: pick(request, settings, |value| value.duration),
+        bezier: pick(request, settings, |value| value.bezier),
+        angle: pick(request, settings, |value| value.angle),
+        pos: pick(request, settings, |value| value.pos),
+        invert_y: pick(request, settings, |value| value.invert_y),
+        wave: pick(request, settings, |value| value.wave),
+    };
+    // Per-request overrides bypass settings normalization. Sanitize the final
+    // mixed values before creating any Core Animation timer/mask/curve.
+    resolved.normalize();
     return ResolvedTransition {
-        kind: pick(request, settings, |value| value.kind).unwrap_or(TransitionKind::Fade),
-        duration: pick(request, settings, |value| value.duration).unwrap_or(Transition::DEFAULT_DURATION),
-        bezier: pick(request, settings, |value| value.bezier).unwrap_or(Transition::DEFAULT_BEZIER),
-        angle: pick(request, settings, |value| value.angle).unwrap_or(Transition::DEFAULT_ANGLE),
-        pos: pick(request, settings, |value| value.pos).unwrap_or_else(Pos::center),
-        invert_y: pick(request, settings, |value| value.invert_y).unwrap_or(false),
-        wave: pick(request, settings, |value| value.wave).unwrap_or(Transition::DEFAULT_WAVE),
+        kind: resolved.kind.unwrap_or(TransitionKind::Fade),
+        duration: resolved.duration.unwrap_or(Transition::DEFAULT_DURATION),
+        bezier: resolved.bezier.unwrap_or(Transition::DEFAULT_BEZIER),
+        angle: resolved.angle.unwrap_or(Transition::DEFAULT_ANGLE),
+        pos: resolved.pos.unwrap_or_else(Pos::center),
+        invert_y: resolved.invert_y.unwrap_or(false),
+        wave: resolved.wave.unwrap_or(Transition::DEFAULT_WAVE),
     };
 }
 
@@ -346,6 +358,28 @@ mod tests {
         assert_eq!(spec.kind, TransitionKind::Wipe);
         assert!(approx(spec.duration, 0.5));
         assert!(approx(spec.angle, 90.0));
+    }
+
+    #[test]
+    fn extreme_request_overrides_are_bounded_before_creating_native_animation() {
+        let request = Transition {
+            duration: Some(f64::INFINITY),
+            bezier: Some([-1e300, f64::NAN, 1e300, -1e300]),
+            angle: Some(f64::NAN),
+            wave: Some([1e300, 1e300]),
+            pos: Some(Pos { x: Axis::Fraction(f64::INFINITY), y: Axis::Pixels(i64::MAX) }),
+            ..Transition::default()
+        };
+        let spec = transition::resolve(&Transition::default(), Some(&request));
+        assert!(spec.timer_seconds().is_finite());
+        assert!(spec.bezier.iter().all(|value| value.is_finite()));
+        assert!(spec.angle.is_finite());
+        assert!(spec.wave.iter().all(|value| *value <= 32_768.0 && value.is_finite()));
+        let size = CGSize::new(7680.0, 4320.0);
+        let point = point(&spec.pos, size, false);
+        assert!(point.0.is_finite() && point.1.is_finite());
+        assert!(max_radius(point, size).is_finite());
+        assert!(wave_samples(100_000.0, spec.wave[0]) <= WAVE_SAMPLES_MAX);
     }
 
     #[test]

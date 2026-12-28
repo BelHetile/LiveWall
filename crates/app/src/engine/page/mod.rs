@@ -22,7 +22,7 @@ use crate::app::{Event, post};
 use crate::engine::catcher::on_screen;
 use crate::engine::layer::{LayerSet, set_image, without_actions};
 pub use crate::engine::page::view::forget;
-use crate::engine::page::view::{News, PageView};
+use crate::engine::page::view::{Location, News, PageView};
 use crate::engine::scene::{self as scenes, Change, Pace};
 use crate::engine::window::WallpaperWindow;
 use crate::model::{Item, ItemId};
@@ -143,21 +143,21 @@ impl PageNode {
             return;
         }
         let Some(host) = self.place.as_ref().and_then(|place| self.layers.view(place)) else { return };
-        let Some(file) = page::file(&self.folder, &self.note) else {
+        let Some(location) = Location::resolve(&self.folder, &self.note) else {
             self.problem = Some(NO_FILE.to_string());
             return;
         };
         // It may rest only after it has drawn itself once.
-        let greeting = self.greeting(false);
-        self.view = Some(PageView::open(mtm, self.item, host, (&file, &self.folder), &greeting));
+        let greeting = self.greeting(location.folder(), false);
+        self.view = Some(PageView::open(mtm, self.item, host, location, &greeting));
         self.born = Instant::now();
         (self.shown, self.asked, self.listens, self.grip, self.pointer) = (false, None, false, None, None);
     }
 
-    fn greeting(&self, paused: bool) -> String {
+    fn greeting(&self, folder: &Path, paused: bool) -> String {
         return page::start(&Start {
-            users: page::users(&self.note, &self.properties, &self.folder),
-            folders: page::folders(&self.note, &self.properties, &self.folder),
+            users: page::users(&self.note, &self.properties, folder),
+            folders: page::folders(&self.note, &self.properties, folder),
             fps: self.pace.manner.fps,
             loudness: self.pace.volume,
             paused,
@@ -301,10 +301,10 @@ impl PageNode {
         self.properties.insert(name.to_string(), value.clone());
         self.version += 1;
         let Some(view) = &self.view else { return };
-        if let Some(note) = page::users(&self.note, &self.properties, &self.folder).get(name) {
+        if let Some(note) = page::users(&self.note, &self.properties, view.folder()).get(name) {
             view.run(&page::change(name, note));
         }
-        if let Some(files) = page::folders(&self.note, &self.properties, &self.folder).get(name) {
+        if let Some(files) = page::folders(&self.note, &self.properties, view.folder()).get(name) {
             view.run(&page::folder(name, files));
         }
     }
@@ -327,7 +327,7 @@ impl PageNode {
                 // It has loaded itself anew, and knows only the settings it was opened with.
                 News::Drawn if self.shown => {
                     if let Some(view) = &self.view {
-                        view.run(&self.greeting(!self.pace.playing));
+                        view.run(&self.greeting(view.folder(), !self.pace.playing));
                     }
                 }
                 News::Drawn => self.settle(),

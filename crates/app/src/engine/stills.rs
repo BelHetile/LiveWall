@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -16,6 +17,14 @@ use crate::paths::{DirKind, Paths, Visibility};
 
 const STILL_EXTENSION: &str = "png";
 const COVER_TIME: f64 = -1.0;
+// A neutral dark 64x64 PNG. Used only when privacy requires an immediate safe image and no foreign original is known.
+const PRIVACY_HOLD_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0, 37, 11, 230,
+    137, 0, 0, 0, 95, 73, 68, 65, 84, 120, 156, 237, 207, 49, 13, 0, 48, 12, 192, 176, 194, 24, 127, 164, 5, 177, 195,
+    170, 20, 35, 72, 230, 29, 55, 58, 224, 87, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3,
+    90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90, 3, 90,
+    3, 90, 3, 90, 3, 90, 3, 218, 2, 141, 10, 128, 61, 178, 71, 159, 116, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 pub enum Still {
     Ready(String),
@@ -38,6 +47,7 @@ pub struct Stills {
     public_dir: PathBuf,
     private_dir: PathBuf,
     pending: HashMap<String, Pending>,
+    desired_scenes: HashSet<PathBuf>,
     scene_files: Option<PathBuf>,
 }
 
@@ -47,8 +57,19 @@ impl Stills {
             public_dir: paths.dir_for(DirKind::Stills, Visibility::Public),
             private_dir: paths.dir_for(DirKind::Stills, Visibility::Private),
             pending: HashMap::new(),
+            desired_scenes: HashSet::new(),
             scene_files: None,
         };
+    }
+
+    fn privacy_hold(&self) -> Option<String> {
+        let path = self.public_dir.join("privacy-hold.png");
+        if fs::read(&path).ok().as_deref() != Some(PRIVACY_HOLD_PNG) {
+            let mut temporary = NamedTempFile::new_in(&self.public_dir).ok()?;
+            temporary.write_all(PRIVACY_HOLD_PNG).ok()?;
+            temporary.persist(&path).ok()?;
+        }
+        Some(path.to_string_lossy().into_owned())
     }
 
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
@@ -95,7 +116,29 @@ impl Stills {
         return Still::Pending;
     }
 
-    pub fn ensure(&mut self, item: &Item, time: f64, visibility: Visibility, longest: u32) -> Still {
+    fn begin_scene_pass(&mut self) {
+        self.desired_scenes.clear();
+    }
+
+    fn finish_scene_pass(&mut self) {
+        for path in still::retain_scene_requests(&self.desired_scenes) {
+            self.settle(&path.to_string_lossy());
+        }
+    }
+
+    pub(super) fn cancel_scene_queue(&mut self) {
+        self.begin_scene_pass();
+        self.finish_scene_pass();
+    }
+
+    pub fn ensure(
+        &mut self,
+        item: &Item,
+        time: f64,
+        visibility: Visibility,
+        longest: u32,
+        slot: still::SceneSlot,
+    ) -> Still {
         if item.kind == ItemKind::Image && still::accepts(&item.path) {
             return Still::Ready(item.path.clone());
         }
@@ -104,10 +147,20 @@ impl Stills {
             return Still::Ready(path);
         }
         if item.kind == ItemKind::Scene {
-            if self.scene_files.is_some()
-                && let Some(dest) = self.request(item.id, time, dest, path)
-            {
-                still::generate_scene(item.id, scene::setup(item, self.scene_files.as_deref()), time, longest, dest);
+            if self.scene_files.is_some() {
+                self.desired_scenes.insert(dest.clone());
+                if let Some(dest) = self.request(item.id, time, dest, path) {
+                    for discarded in still::generate_scene(
+                        item.id,
+                        slot,
+                        scene::setup(item, self.scene_files.as_deref()),
+                        time,
+                        longest,
+                        dest,
+                    ) {
+                        self.settle(&discarded.to_string_lossy());
+                    }
+                }
             }
             return Still::Pending;
         }
@@ -140,10 +193,11 @@ impl Stills {
     }
 
     pub fn sweep<'a>(&'a self, in_use: impl Iterator<Item = &'a str>) {
-        let keep: HashSet<OsString> = in_use
+        let mut keep: HashSet<OsString> = in_use
             .chain(self.pending.keys().map(String::as_str))
             .filter_map(|path| Path::new(path).file_name().map(OsString::from))
             .collect();
+        keep.insert(OsString::from("privacy-hold.png"));
         for dir in [&self.public_dir, &self.private_dir] {
             sweep_dir(dir, &keep);
         }
@@ -225,7 +279,37 @@ impl Engine {
 
     fn desktop_stills(&mut self, library: &Library) -> (Vec<Target>, BTreeMap<String, String>) {
         let targets = self.desktop_targets();
-        let (stills, blanked) = self.resolve_stills(library, &targets);
+        let (stills, mut blanked) = self.resolve_stills(library, &targets);
+        // Cancel/restore a previous private takeover even if the chosen public fallback is
+        // still rendering. Screen-mode wallpaper updates stop once the screen locks.
+        if !self.reveal
+            && let Some(root) = self.stills.private_dir.parent()
+        {
+            let mut protected: Vec<String> = targets
+                .iter()
+                .filter(|target| protected_space(library, &target.space, self.reveal))
+                .map(|target| target.space.clone())
+                .collect();
+            // The assignment may already have changed while an older private takeover was in flight.
+            protected.extend(self.desktop.private_spaces(root).cloned());
+            protected.sort_unstable();
+            protected.dedup();
+            if !protected.is_empty() {
+                let neutral = self.stills.privacy_hold();
+                self.desktop.protect(
+                    self.mtm,
+                    desktop::Protection {
+                        targets: &targets,
+                        spaces: &protected,
+                        safe: &stills,
+                        private_root: root,
+                        neutral: neutral.as_deref(),
+                    },
+                );
+                // The privacy path decided whether to restore a foreign original or use the neutral hold.
+                blanked.retain(|space| !protected.contains(space));
+            }
+        }
         self.desktop.revert(self.mtm, &blanked);
         return (targets, stills);
     }
@@ -240,6 +324,8 @@ impl Engine {
     }
 
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
+        self.stills.begin_scene_pass();
+        let locked = lock_still_choice(library, self.reveal).is_some();
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
@@ -255,22 +341,32 @@ impl Engine {
                 let portrait = self.portrait(item_id);
                 self.stills.ensure_page(item, visibility, longest, portrait)
             } else {
-                self.stills.ensure(item, f64::from(time), visibility, longest)
+                let slot = if locked { still::SceneSlot::Lock } else { still::SceneSlot::Desktop(item_id) };
+                self.stills.ensure(item, f64::from(time), visibility, longest, slot)
             };
             if let Still::Ready(path) = still {
                 stills.insert(target.space.clone(), path);
             }
         }
+        self.stills.finish_scene_pass();
         return (stills, blanked);
     }
 }
 
-pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
+fn protected_space(library: &Library, space: &str, reveal: bool) -> bool {
+    !reveal && still_choice(library, space, true).is_some_and(|(item, _)| library.is_private_id(item))
+}
+
+fn lock_still_choice(library: &Library, reveal: bool) -> Option<(ItemId, f32)> {
     let shown = |id: &ItemId| reveal || !library.is_private_id(*id);
-    if let Some(lock) = library.placement.lock
-        && let Some(item) = library.playable_item(Some(lock.item).filter(shown))
-    {
-        return Some((item, lock.time));
+    let lock = library.placement.lock?;
+    let item = library.playable_item(Some(lock.item).filter(shown))?;
+    return Some((item, lock.time));
+}
+
+pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
+    if let Some(lock) = lock_still_choice(library, reveal) {
+        return Some(lock);
     }
     let item = library.playable_item(library.resolve(Some(space), reveal))?;
     let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
@@ -350,6 +446,41 @@ mod tests {
         assert_eq!(still_choice(&library, "S", false), Some((open, 2.0)));
         library.items.iter_mut().for_each(|item| item.playable = item.id != open);
         assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)), "an unplayable lock screen is skipped");
+    }
+
+    #[test]
+    fn neutral_privacy_hold_is_a_real_non_sensitive_image() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(dir.path().to_path_buf());
+        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Public)).expect("public stills");
+        let path = Stills::new(&paths).privacy_hold().expect("neutral wallpaper");
+        let bytes = fs::read(path).expect("image");
+        let image = crate::media::orient::image_from_bytes(&bytes, 64).expect("valid PNG");
+        assert_eq!(CGImage::width(Some(&image)), 64);
+        assert_eq!(CGImage::height(Some(&image)), 64);
+    }
+
+    #[test]
+    fn protected_space_tracks_the_private_unmasked_lock_or_wallpaper_only_when_hidden() {
+        let mut library = Library::default();
+        let hidden = entry("/private/hidden.mp4", 1.0);
+        let hidden_id = hidden.id;
+        let public = entry("/public/safe.mp4", 2.0);
+        let public_id = public.id;
+        let folder = library.create_folder("Vault".into());
+        library.set_folder_flags(folder, Some(true), None);
+        library.items.push(Item { folder: Some(folder), ..hidden });
+        library.items.push(public);
+        library.placement.default.item = Some(public_id);
+        assert!(!protected_space(&library, "S", false));
+        library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
+        assert!(protected_space(&library, "S", false), "private lock screen selected even with a public desktop");
+        assert!(!protected_space(&library, "S", true), "explicitly visible/private mode still honored");
+        assert_eq!(still_choice(&library, "S", false), Some((public_id, 2.0)));
+        library.placement.lock = None;
+        library.placement.default.item = Some(hidden_id);
+        assert!(protected_space(&library, "S", false));
+        assert!(!protected_space(&library, "S", true));
     }
 
     #[test]

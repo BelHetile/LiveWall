@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::bundle::PROJECT;
-use crate::files::{Files, contained_existing, inside, inside_existing};
+use crate::files::{Files, MAX_DOCUMENT_BYTES, contained_existing, inside, inside_existing, read_regular};
 use crate::spectrum::{BANDS, Levels};
 use crate::value;
 
@@ -132,7 +132,10 @@ pub fn file(folder: &Path, note: &Value) -> Option<PathBuf> {
 }
 
 pub fn note(folder: &Path) -> Value {
-    return Files::json_of(&std::fs::read(folder.join(PROJECT)).unwrap_or_default(), PROJECT).unwrap_or_default();
+    return inside_existing(folder, PROJECT)
+        .and_then(|file| read_regular(&file, MAX_DOCUMENT_BYTES).ok())
+        .and_then(|bytes| Files::json_of(&bytes, PROJECT).ok())
+        .unwrap_or_default();
 }
 
 fn typed(kind: &str, value: &Value, folder: &Path) -> Value {

@@ -15,6 +15,7 @@ mod node;
 mod occlusion;
 mod report;
 mod stills;
+mod timed;
 mod transitions;
 mod unload;
 mod wake;
@@ -36,6 +37,7 @@ use crate::engine::occlusion::Occlusion;
 use crate::engine::page::PageNode;
 use crate::engine::scene::{Change, Manner, Pace, SceneNode};
 use crate::engine::stills::Stills;
+use crate::engine::timed::Scheduled;
 use crate::engine::transitions::{ActiveTransition, Waiting};
 use crate::engine::unload::Unload;
 use crate::engine::video::VideoNode;
@@ -69,7 +71,7 @@ pub struct Engine {
     stills: Stills,
     unload: Unload,
     pending_starts: Vec<(SurfaceKey, ItemId)>,
-    transitions: HashMap<SurfaceKey, ActiveTransition>,
+    transitions: HashMap<SurfaceKey, Scheduled<ActiveTransition>>,
     waiting: Vec<Waiting>,
     playing: usize,
     occlusion: Occlusion,
@@ -186,7 +188,10 @@ impl Engine {
     }
 
     pub fn problem(&self, item: ItemId) -> Option<&str> {
-        return self.nodes.get(&item).and_then(Node::problem);
+        return self.nodes.get(&item).and_then(Node::problem).or_else(|| {
+            (!self.nodes.contains_key(&item) && self.surfaces.values().any(|surface| surface.item == Some(item)))
+                .then_some("The wallpaper media could not be loaded.")
+        });
     }
 
     pub fn shows_cover(&self, item: ItemId) -> bool {
@@ -203,6 +208,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        self.stills.cancel_scene_queue();
         for node in self.nodes.values_mut() {
             match node {
                 Node::Scene(scene) => scene.release(),
@@ -304,7 +310,11 @@ impl Engine {
             return false;
         }
         self.reapply(library, playback, None);
-        self.check_cover(item);
+        let failed = self.problem(item).is_some() && self.begin_waiting(item);
+        // An instant transition may have detached the old node after reapply counted it.
+        if self.check_cover(item) || failed {
+            self.refresh_playback(library, playback);
+        }
         return true;
     }
 
@@ -433,9 +443,20 @@ impl Engine {
             .keys()
             .map(|key| (key.clone(), library.playable_item(library.resolve(Some(&key.space), reveal))))
             .collect();
+        let mut attempted = std::collections::HashSet::new();
         for (key, item) in assignments {
             let current = self.surfaces.get(&key).and_then(|surface| surface.item);
             if current == item {
+                if let Some(item) = item {
+                    // A missing/corrupt source may have been restored; retry once per
+                    // actual assignment refresh, never in the per-frame playback loop.
+                    if attempted.insert(item) {
+                        self.ensure_node(item, library);
+                    }
+                    if self.nodes.get(&item).is_some_and(|node| node.layers().layer(&key).is_none()) {
+                        self.attach(item, &key);
+                    }
+                }
                 continue;
             }
             if let Some(surface) = self.surfaces.get(&key) {
@@ -447,7 +468,12 @@ impl Engine {
                 self.detach(unseen, &key);
             }
             let old = covered.or(current).filter(|old| Some(*old) != item);
-            let keep_old = animate && old.is_some() && item.is_some();
+            if let Some(item) = item
+                && attempted.insert(item)
+            {
+                self.ensure_node(item, library);
+            }
+            let keep_old = animate && old.is_some() && item.is_some_and(|item| self.nodes.contains_key(&item));
             if !keep_old {
                 if let Some(old) = old {
                     self.detach(old, &key);
@@ -457,7 +483,6 @@ impl Engine {
                 }
             }
             if let Some(item) = item {
-                self.ensure_node(item, library);
                 if self.nodes.get(&item).is_some_and(|node| node.layers().layer(&key).is_none()) {
                     self.attach(item, &key);
                 }
@@ -516,7 +541,7 @@ impl Engine {
         let mut idle: Vec<ItemId> = Vec::new();
         for (item, node) in &mut self.nodes {
             let playing = node.layers().keys().any(&should);
-            if playing && !matches!(node, Node::Image(_)) {
+            if playing && !matches!(node, Node::Image(_)) && node.problem().is_none() {
                 playing_count += 1;
             }
             match node {
@@ -530,7 +555,7 @@ impl Engine {
                         if !was {
                             resumed.push(*item);
                         }
-                    } else {
+                    } else if video.loaded() {
                         idle.push(*item);
                     }
                 }
@@ -592,6 +617,7 @@ impl Engine {
             self.unload.cancel(item);
         }
         for item in idle {
+            self.wake.cancel_check(item);
             self.unload.schedule(item, playback.stop_after);
         }
         for (item, time) in reloading {

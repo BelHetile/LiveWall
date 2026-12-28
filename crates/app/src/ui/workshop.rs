@@ -52,6 +52,7 @@ const PREFETCH_MARGIN: CGFloat = 110.0;
 const DETAIL_SIZE: CGSize = CGSize::new(380.0, 164.0);
 static VIEWPORT_PENDING: AtomicBool = AtomicBool::new(false);
 static PREVIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
+static SEARCH_SERIAL: AtomicU64 = AtomicU64::new(1);
 const HUG: f32 = 999.0;
 const KINDS: [(Kind, &str); 4] =
     [(Kind::Any, "All Kinds"), (Kind::Scene, "Scenes"), (Kind::Video, "Videos"), (Kind::Web, "Web Pages")];
@@ -182,6 +183,14 @@ define_class!(
     }
 );
 
+pub struct BrowseSnapshot {
+    query: Query,
+    draft: String,
+    folder: Option<Uuid>,
+    scroll: CGPoint,
+    searched: bool,
+}
+
 pub struct Workshop {
     pub view: Retained<NSView>,
     pub search: Retained<NSSearchField>,
@@ -202,6 +211,9 @@ pub struct Workshop {
     turns: [Retained<NSButton>; 2],
     browser: Retained<BrowserView>,
     query: Query,
+    search_attempt: Option<u64>,
+    restore_query: bool,
+    restore_scroll: Option<CGPoint>,
     page: Page,
     active: bool,
     images: Cache<CFRetained<CGImage>>,
@@ -555,6 +567,14 @@ fn popup(mtm: MainThreadMarker, titles: &[&str], target: &AnyObject) -> Retained
     return popup;
 }
 
+fn choice_index<T: Copy + PartialEq>(list: &[(T, &str)], value: T) -> isize {
+    return list
+        .iter()
+        .position(|(candidate, _)| *candidate == value)
+        .and_then(|index| isize::try_from(index).ok())
+        .unwrap_or(0);
+}
+
 fn choice<T: Copy>(list: &[(T, &str)], popup: &NSPopUpButton) -> Option<T> {
     let index = usize::try_from(popup.indexOfSelectedItem()).ok()?;
     return list.get(index).map(|(value, _)| *value);
@@ -601,6 +621,10 @@ fn side_padded(row: Retained<NSStackView>) -> Retained<NSStackView> {
     row.setEdgeInsets(widgets::insets(0.0, PADDING, 0.0, PADDING));
     row.setHuggingPriority_forOrientation(HUG, NSLayoutConstraintOrientation::Vertical);
     return row;
+}
+
+fn latest_search(pending: Option<u64>, serial: Option<u64>, query: &Query, request: &Request) -> bool {
+    return pending.is_some() && pending == serial && requested(query, request);
 }
 
 fn public_destination(lock: Option<&FolderLock>) -> bool {
@@ -736,6 +760,9 @@ impl Workshop {
             turns,
             browser,
             query: Query { page: 1, ..Query::default() },
+            search_attempt: None,
+            restore_query: false,
+            restore_scroll: None,
             page: Page::default(),
             active: false,
             images: Cache::new(preview::CACHE_BYTES, preview::CACHE_ENTRIES),
@@ -748,9 +775,54 @@ impl Workshop {
     }
 
     pub fn open(&mut self) {
-        if !std::mem::replace(&mut self.opened, true) || self.page.entries.is_empty() {
+        if self.search_attempt.is_some() {
+            return;
+        }
+        if std::mem::take(&mut self.restore_query) {
+            self.opened = true;
+            self.request();
+        } else if !std::mem::replace(&mut self.opened, true) || self.page.entries.is_empty() {
             self.find();
         }
+    }
+
+    pub fn snapshot(&self) -> BrowseSnapshot {
+        let mut query = self.query.clone();
+        if self.search_attempt.is_none() && self.page.page > 0 {
+            query.page = self.page.page;
+        }
+        let scroll = self.restore_scroll.unwrap_or_else(|| self.browser.ivars().scroll.documentVisibleRect().origin);
+        return BrowseSnapshot {
+            query,
+            draft: self.search.stringValue().to_string(),
+            folder: self.selected_folder(),
+            scroll,
+            searched: self.opened || self.restore_query,
+        };
+    }
+
+    pub fn restore(&mut self, snapshot: BrowseSnapshot) {
+        self.query = snapshot.query;
+        self.search.setStringValue(&widgets::raw(&snapshot.draft));
+        self.kind.selectItemAtIndex(choice_index(&KINDS, self.query.kind));
+        self.category.selectItemAtIndex(
+            CATEGORIES
+                .iter()
+                .position(|tag| *tag == self.query.category)
+                .and_then(|index| isize::try_from(index).ok())
+                .unwrap_or(0),
+        );
+        self.sort.selectItemAtIndex(choice_index(&SORTS, self.query.sort));
+        self.mature.setState(if self.query.mature { NSControlStateValueOn } else { 0 });
+        let folder = snapshot.folder.and_then(|id| self.folders.iter().position(|(folder, _, _)| *folder == id));
+        self.folder.selectItemAtIndex(folder.and_then(|index| isize::try_from(index + 1).ok()).unwrap_or(0));
+        self.restore_query = snapshot.searched;
+        self.restore_scroll = Some(snapshot.scroll);
+    }
+
+    fn selected_folder(&self) -> Option<Uuid> {
+        let index = usize::try_from(self.folder.indexOfSelectedItem()).ok()?.checked_sub(1)?;
+        return self.folders.get(index).map(|(folder, _, _)| *folder);
     }
 
     pub fn open_once(&mut self) {
@@ -771,8 +843,7 @@ impl Workshop {
         if self.folders.iter().map(|(id, name, icon)| (*id, name.as_str(), icon.as_deref())).eq(current) {
             return;
         }
-        let chosen = usize::try_from(self.folder.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
-        let chosen = chosen.and_then(|index| self.folders.get(index)).map(|(id, _, _)| *id);
+        let chosen = self.selected_folder();
         self.folder.removeAllItems();
         self.folder.addItemWithTitle(&widgets::ns("Unfiled"));
         for index in open.clone() {
@@ -793,6 +864,8 @@ impl Workshop {
     }
 
     pub fn find(&mut self) {
+        self.restore_query = false;
+        self.restore_scroll = None;
         let words = self.search.stringValue().to_string().trim().to_string();
         let retyped = words != self.query.text;
         // Pick a useful default on the first search, but don't overwrite a user's date/popularity sort.
@@ -817,17 +890,20 @@ impl Workshop {
     pub fn turn(&mut self, step: isize) {
         let page = self.page.page.saturating_add_signed(i32::try_from(step).unwrap_or(0)).max(1);
         if page <= self.page.pages {
+            self.restore_scroll = None;
             self.query.page = page;
             self.request();
         }
     }
 
-    fn request(&self) {
+    fn request(&mut self) {
+        let serial = SEARCH_SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.search_attempt = Some(serial);
         unsafe { self.spinner.startAnimation(None) };
         self.turns.iter().for_each(|button| button.setEnabled(false));
         let Query { text, kind, category, sort, mature, page } = self.query.clone();
         submit(move |app| {
-            app.submit(Request::WorkshopSearch { text, kind, category, sort, mature, page });
+            app.submit_workshop_search(Request::WorkshopSearch { text, kind, category, sort, mature, page }, serial);
             return None;
         });
     }
@@ -835,15 +911,17 @@ impl Workshop {
     pub fn answer(
         &mut self,
         mtm: MainThreadMarker,
-        request: &Request,
+        attempt: (Option<u64>, &Request),
         response: &Response,
         steam: &Steam,
         theme: &Theme,
         target: &AnyObject,
     ) {
-        if !requested(&self.query, request) {
+        let (serial, request) = attempt;
+        if !latest_search(self.search_attempt, serial, &self.query, request) {
             return;
         }
+        self.search_attempt = None;
         unsafe { self.spinner.stopAnimation(None) };
         let answer = match &response.body {
             ResponseBody::Ok { data } => {
@@ -864,6 +942,9 @@ impl Workshop {
         self.failed_images.clear();
         self.desired.clear();
         self.browser.fill(cards);
+        if let Some(position) = self.restore_scroll.take() {
+            self.browser.ivars().document.scrollPoint(position);
+        }
         self.reconcile_previews();
         self.show_pages();
         self.sync(steam);
@@ -1100,8 +1181,7 @@ impl Workshop {
             if steam.owned.contains(&id) || !self.asked.insert(id) {
                 return;
             }
-            let folder = usize::try_from(self.folder.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
-            let folder = folder.and_then(|index| self.folders.get(index)).map(|(folder, _, _)| folder.to_string());
+            let folder = self.selected_folder().map(|folder| folder.to_string());
             // Destination belongs to this request/job, never the next item with the same Workshop ID.
             Request::WorkshopDownload { item: id.to_string(), consent: false, folder }
         };
@@ -1261,6 +1341,26 @@ mod tests {
         assert_eq!(category_at(0), "");
         assert_eq!(category_at(1), "Abstract");
         assert_eq!(category_at(isize::MAX), "");
+        assert_eq!(choice_index(&KINDS, Kind::Video), 2);
+        assert_eq!(choice_index(&SORTS, Sort::Updated), 4);
+    }
+
+    #[test]
+    fn same_query_retried_after_another_search_cannot_accept_older_response() {
+        let query = Query { text: "rain".into(), page: 1, ..Query::default() };
+        let request = Request::WorkshopSearch {
+            text: query.text.clone(),
+            kind: query.kind,
+            category: query.category.clone(),
+            sort: query.sort,
+            mature: query.mature,
+            page: query.page,
+        };
+        // A1 -> B -> A2: same fields, different attempt.
+        assert!(!latest_search(Some(3), Some(1), &query, &request));
+        assert!(latest_search(Some(3), Some(3), &query, &request));
+        assert!(!latest_search(None, Some(3), &query, &request), "completed attempt cannot reapply");
+        assert!(!latest_search(Some(3), None, &query, &request));
     }
 
     #[test]

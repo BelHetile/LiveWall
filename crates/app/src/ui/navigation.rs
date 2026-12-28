@@ -5,7 +5,7 @@ use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
 use proto::{ApplyTarget, Request};
 
 use super::sidebar::Place;
-use super::state::{Page, Scope};
+use super::state::{Page, Scope, folder_position};
 use super::view::Target;
 use super::{Ui, submit, widgets};
 use crate::model::ItemId;
@@ -19,7 +19,8 @@ impl Ui {
             }
             Place::Page(Page::Desks) => Page::Desks,
             Place::Page(Page::Workshop) => Page::Workshop,
-            Place::Folder(index) if self.library.folder_ids.get(index).is_some() => {
+            Place::Folder(id) => {
+                let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
                 if self.library.sealed(index) {
                     submit(|app| {
                         app.request_unlock();
@@ -33,11 +34,8 @@ impl Ui {
             }
             _ => return,
         };
-        if page == Page::Workshop && self.workshop.is_none() {
-            let workshop = super::workshop::Workshop::new(mtm, &self.actions);
-            self.pages.workshop.addSubview(&workshop.view);
-            widgets::pin(&workshop.view, &self.pages.workshop, 0.0);
-            self.workshop = Some(workshop);
+        if page == Page::Workshop {
+            self.mount_workshop(mtm);
         }
         self.pages.show(page);
         self.sync_workshop_activity();
@@ -51,6 +49,23 @@ impl Ui {
         }
         self.refresh(mtm);
         self.focus_page();
+    }
+
+    fn mount_workshop(&mut self, mtm: MainThreadMarker) {
+        if self.workshop.is_none() {
+            let workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            self.pages.workshop.addSubview(&workshop.view);
+            widgets::pin(&workshop.view, &self.pages.workshop, 0.0);
+            self.workshop = Some(workshop);
+        }
+    }
+
+    pub(super) fn restore_workshop(&mut self, mtm: MainThreadMarker, snapshot: super::workshop::BrowseSnapshot) {
+        self.mount_workshop(mtm);
+        if let Some(workshop) = &mut self.workshop {
+            workshop.sync_folders(&self.library);
+            workshop.restore(snapshot);
+        }
     }
 
     pub(super) fn focus_page(&self) {
@@ -98,8 +113,11 @@ impl Ui {
         }
         let folder = match place {
             Place::Page(Page::Library) => None,
-            Place::Folder(index) if !self.library.sealed(index) => {
-                let Some(id) = self.library.folder_ids.get(index) else { return };
+            Place::Folder(id) => {
+                let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
+                if self.library.sealed(index) {
+                    return;
+                }
                 Some(id.to_string())
             }
             _ => return,

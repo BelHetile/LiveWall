@@ -25,6 +25,7 @@ use crate::model::{Item, ItemId};
 use crate::platform::spaces::SurfaceKey;
 
 const WARM_UP: f32 = 4.0;
+pub const MAX_SNAPSHOT_TIME: f32 = scene::render::MAX_STILL_SECONDS - WARM_UP;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {

@@ -12,11 +12,11 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_foundation::{NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol};
 
-use crate::model::ItemId;
+use crate::model::{FolderId, ItemId};
 use crate::ui::palette::Theme;
 use crate::ui::state::{
     Filter, Page, TAG_DELETE_FOLDER, TAG_HIDE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER, TAG_RENAME_FOLDER,
-    TAG_UNLOCK_FOLDER, folder_glyph,
+    TAG_UNLOCK_FOLDER, folder_glyph, folder_position,
 };
 use crate::ui::view::Library;
 use crate::ui::widgets::{self, Weight};
@@ -32,7 +32,7 @@ pub const MAX_WIDTH: CGFloat = 300.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Page(Page),
-    Folder(usize),
+    Folder(FolderId),
     Folders,
 }
 
@@ -355,7 +355,7 @@ impl Sidebar {
     }
 
     pub fn sync(&self, library: &Library, filter: &Filter, page: Page) {
-        let selected = match (page, filter.folder) {
+        let selected = match (page, filter.folder.and_then(|folder| library.folder_ids.get(folder)).copied()) {
             (Page::Library, Some(folder)) => Place::Folder(folder),
             (page, _) => Place::Page(page),
         };
@@ -393,7 +393,8 @@ fn entries(library: &Library) -> Vec<Entry> {
     for (index, name) in library.folders.iter().enumerate() {
         let inside = counts[index];
         let glyph = folder_glyph(library, index).unwrap_or("folder");
-        let mut entry = Entry::new(Place::Folder(index), name.clone(), count(inside), glyph);
+        let Some(id) = library.folder_ids.get(index).copied() else { continue };
+        let mut entry = Entry::new(Place::Folder(id), name.clone(), count(inside), glyph);
         if !library.sealed(index)
             && let Some(image) = library.folder_image(index)
         {
@@ -415,25 +416,16 @@ fn take(place: Place, item: ItemId) {
     later(move |ui, _| ui.file_away(item, place));
 }
 
-const TAGS: isize = 10;
-
-// A menu item of a folder row carries both the folder and what to do with it.
-pub fn folder_tag(folder: usize, tag: isize) -> isize {
-    return isize::try_from(folder).unwrap_or(0) * TAGS + tag;
-}
-
-pub fn from_folder_tag(tag: isize) -> Option<(usize, isize)> {
-    return usize::try_from(tag.div_euclid(TAGS)).ok().map(|folder| (folder, tag.rem_euclid(TAGS)));
-}
-
 fn folder_menu(mtm: MainThreadMarker, place: Place) -> Vec<Retained<NSMenuItem>> {
     let Place::Folder(folder) = place else { return Vec::new() };
     return UI.with_borrow(|ui| {
         let Some(ui) = ui.as_ref() else { return Vec::new() };
-        let Some(lock) = ui.library.locks.get(folder) else { return Vec::new() };
+        let Some(index) = folder_position(&ui.library.folder_ids, folder) else { return Vec::new() };
+        let Some(lock) = ui.library.locks.get(index) else { return Vec::new() };
         let target: &AnyObject = &ui.actions;
         let item = |title: &str, icon: &str, tag: isize| {
-            let item = widgets::menu_item(mtm, title, sel!(folderAt:), Some(target), folder_tag(folder, tag), None);
+            let item = widgets::menu_item(mtm, title, sel!(folderAt:), Some(target), tag, None);
+            widgets::bind_menu_id(&item, folder);
             item.setImage(widgets::symbol(icon, 13.0).as_deref());
             return item;
         };
@@ -461,9 +453,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_menu_item_knows_its_folder() {
-        for (folder, tag) in [(0, TAG_LOCK_FOLDER), (7, TAG_DELETE_FOLDER), (31, TAG_ICON_FOLDER)] {
-            assert_eq!(from_folder_tag(folder_tag(folder, tag)), Some((folder, tag)));
-        }
+    fn deferred_folder_target_survives_reorder_and_rejects_removal() {
+        let folder = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        let place = Place::Folder(folder);
+        assert_eq!(folder_position(&[folder, other], folder), Some(0));
+        assert_eq!(folder_position(&[other, folder], folder), Some(1));
+        assert_eq!(folder_position(&[other], folder), None);
+        assert_ne!(place, Place::Folder(other));
     }
 }

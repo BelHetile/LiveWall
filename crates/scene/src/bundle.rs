@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::document::{Content, Document};
-use crate::files::{Files, contained_existing, inside, inside_existing};
-use crate::package::{self, Package};
+use crate::files::{
+    Files, MAX_DOCUMENT_BYTES, MAX_PREVIEW_BYTES, contained_existing, inside, inside_existing, read_regular,
+};
+use crate::package::{self, MAX_PACKAGE_BYTES, Package};
 use crate::project::{Kind, Project};
 use crate::render::gpu::Gpu;
 use crate::render::{Host, Renderer};
@@ -58,7 +60,12 @@ pub struct Opened {
 }
 
 pub fn is_project(folder: &Path) -> bool {
-    return folder.join(PROJECT).is_file();
+    return inside_existing(folder, PROJECT).is_some_and(|file| file.is_file());
+}
+
+pub fn read_project(folder: &Path) -> Result<Project, Error> {
+    let file = inside_existing(folder, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
+    return Project::parse(&read_regular(&file, MAX_DOCUMENT_BYTES)?).ok_or(Error::Format("project.json is damaged"));
 }
 
 pub fn accepts(path: &Path) -> bool {
@@ -75,9 +82,7 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
         return packed(Package::open(path)?, path.parent().unwrap_or(Path::new(""))).map(Bundle::Scene);
     }
     let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new("")) };
-    let project_file = inside_existing(folder, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
-    let note = std::fs::read(project_file).map_err(|_| Error::Missing(PROJECT.to_string()))?;
-    let project = Project::parse(&note).ok_or(Error::Format("project.json is damaged"))?;
+    let project = read_project(folder)?;
     if let Some(base) = &project.base {
         let near = folder.parent().and_then(|parent| inside_existing(parent, base)).filter(|base| is_project(base));
         return near.map_or_else(|| Ok(Bundle::Preset(project.clone())), |base| preset(&project, folder, &base));
@@ -114,8 +119,7 @@ pub fn open(path: &Path) -> Result<Bundle, Error> {
 }
 
 fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error> {
-    let note = std::fs::read(inside_existing(base, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?)?;
-    if Project::parse(&note).is_some_and(|base| base.base.is_some()) {
+    if read_project(base)?.base.is_some() {
         return Err(Error::Format("a preset of another preset"));
     }
     let mut packed = match open(base)? {
@@ -130,7 +134,10 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
         _ => return Err(Error::Unsupported("a preset without a scene".to_string())),
     };
     packed.chosen = packed.project.chosen(&project.preset);
-    let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside_existing(folder, name)?).ok());
+    let preview = project
+        .preview
+        .as_deref()
+        .and_then(|name| read_regular(&inside_existing(folder, name)?, MAX_PREVIEW_BYTES).ok());
     if let (Some(name), Some(preview)) = (&packed.project.preview, preview) {
         packed.bytes = Package::parse(packed.bytes)?.extended(&[(name, &preview)])?;
     }
@@ -141,12 +148,27 @@ fn preset(project: &Project, folder: &Path, base: &Path) -> Result<Bundle, Error
 
 // Every file of a project by its name inside. Notes of tools and other hidden files stay out.
 fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
+    return walk_with_limit(folder, MAX_FILES);
+}
+
+fn walk_with_limit(folder: &Path, limit: usize) -> Result<Vec<(String, PathBuf)>, Error> {
     let mut found = Vec::new();
     let mut waiting = vec![(folder.to_path_buf(), String::new(), 0)];
+    let mut visited = 0usize;
     while let Some((place, prefix, depth)) = waiting.pop() {
-        for entry in std::fs::read_dir(place)?.flatten() {
+        if depth > MAX_DEPTH {
+            return Err(Error::Format("the project folder is nested too deeply"));
+        }
+        for entry in std::fs::read_dir(place)? {
+            let entry = entry?;
+            visited += 1;
+            // Bound directory enumeration itself, including empty and hidden
+            // entries, before growing either the pending or results vectors.
+            if visited > limit {
+                return Err(Error::Format("the project folder has too many entries"));
+            }
             let (name, kind) = (entry.file_name().to_string_lossy().into_owned(), entry.file_type()?);
-            if name.starts_with('.') || depth > MAX_DEPTH {
+            if name.starts_with('.') {
                 continue;
             }
             if kind.is_dir() {
@@ -155,16 +177,17 @@ fn walk(folder: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
                 found.push((format!("{prefix}{name}"), entry.path()));
             }
         }
-        if found.len() > MAX_FILES {
-            return Err(Error::Format("the folder has too many files"));
-        }
     }
     return Ok(found);
 }
 
 pub fn weight(folder: &Path) -> u64 {
     let sizes = walk(folder).unwrap_or_default();
-    return sizes.iter().filter_map(|(_, path)| path.metadata().ok()).map(|note| note.len()).sum();
+    return sizes
+        .iter()
+        .filter_map(|(_, path)| path.metadata().ok())
+        .map(|note| note.len())
+        .fold(0, u64::saturating_add);
 }
 
 pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
@@ -174,7 +197,9 @@ pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
         std::fs::copy(source, copy)?;
     }
     let shown = page.project.preview.as_deref().and_then(|name| inside(target, name));
-    if let (Some(preview), Some(shown)) = (&page.preview, shown) {
+    if let (Some(preview), Some(shown)) = (&page.preview, shown)
+        && preview.metadata().is_ok_and(|note| note.is_file() && note.len() <= MAX_PREVIEW_BYTES as u64)
+    {
         std::fs::copy(preview, shown)?;
     }
     return Ok(());
@@ -183,11 +208,14 @@ pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
 pub fn cover(path: &Path) -> Result<Cover, Error> {
     if path.is_dir() {
         let note = inside_existing(path, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
-        let project = Project::parse(&std::fs::read(note)?).unwrap_or_default();
-        let preview = project.preview.as_deref().and_then(|name| std::fs::read(inside_existing(path, name)?).ok());
+        let project = Project::parse(&read_regular(&note, MAX_DOCUMENT_BYTES)?).unwrap_or_default();
+        let preview = project
+            .preview
+            .as_deref()
+            .and_then(|name| read_regular(&inside_existing(path, name)?, MAX_PREVIEW_BYTES).ok());
         return Ok(Cover { project, preview });
     }
-    let project = match package::read_one(path, PROJECT) {
+    let project = match package::read_document(path, PROJECT) {
         Ok(note) => Project::parse(&note).unwrap_or_default(),
         Err(Error::Missing(_)) => Project::default(),
         Err(error) => return Err(error),
@@ -198,7 +226,11 @@ pub fn cover(path: &Path) -> Result<Cover, Error> {
 
 pub fn load(path: &Path, engine: Option<PathBuf>) -> Result<Opened, Error> {
     let package = Package::open(path)?;
-    let project = package.get(PROJECT).and_then(Project::parse).unwrap_or_default();
+    let note = package.get(PROJECT).unwrap_or_default();
+    if note.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::Format("the scene document exceeds the 16 MiB limit"));
+    }
+    let project = Project::parse(note).unwrap_or_default();
     let (_, document) = read(&package, &project)?;
     return Ok(Opened { files: Files::new(package, engine), document, project });
 }
@@ -226,11 +258,20 @@ fn read(package: &Package, project: &Project) -> Result<(String, Document), Erro
 }
 
 fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
-    let own = package.get(PROJECT).map(<[u8]>::to_vec);
-    let note = own.clone().or_else(|| std::fs::read(inside_existing(folder, PROJECT)?).ok()).unwrap_or_default();
+    let own = package.get(PROJECT).is_some();
+    let note = if let Some(note) = package.get(PROJECT) {
+        if note.len() > MAX_DOCUMENT_BYTES {
+            return Err(Error::Format("the scene document exceeds the 16 MiB limit"));
+        }
+        note.to_vec()
+    } else {
+        inside_existing(folder, PROJECT)
+            .and_then(|path| read_regular(&path, MAX_DOCUMENT_BYTES).ok())
+            .unwrap_or_default()
+    };
     let mut project = Project::parse(&note).unwrap_or_default();
     let (file, document) = read(&package, &project)?;
-    if own.is_none() && !project.file.is_empty() && !project.file.eq_ignore_ascii_case(&file) {
+    if !own && !project.file.is_empty() && !project.file.eq_ignore_ascii_case(&file) {
         project = Project::default();
     }
     let sound = document.objects.iter().find_map(|object| match &object.content {
@@ -241,12 +282,16 @@ fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let pixels = |length: f32| length.clamp(1.0, 65_536.0).round() as u32;
     let size = document.general.size.to_array().map(pixels).into();
-    let preview = project.preview.clone().and_then(|name| {
-        let bytes = std::fs::read(inside_existing(folder, &name)?).ok()?;
-        return Some((name, bytes));
-    });
+    let preview = if !own && !project.file.is_empty() {
+        project.preview.clone().and_then(|name| {
+            let bytes = read_regular(&inside_existing(folder, &name)?, MAX_PREVIEW_BYTES).ok()?;
+            return Some((name, bytes));
+        })
+    } else {
+        None
+    };
     let mut extra: Vec<(&str, &[u8])> = Vec::new();
-    if own.is_none() && !project.file.is_empty() {
+    if !own && !project.file.is_empty() {
         extra.push((PROJECT, &note));
         extra.extend(preview.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
     }
@@ -255,12 +300,19 @@ fn packed(package: Package, folder: &Path) -> Result<Packed, Error> {
 }
 
 fn gather(folder: &Path) -> Result<Package, Error> {
+    return gather_with_limit(folder, MAX_PACKAGE_BYTES);
+}
+
+fn gather_with_limit(folder: &Path, limit: usize) -> Result<Package, Error> {
     let mut found = Vec::new();
+    let mut remaining = limit;
     for (name, path) in walk(folder)?.into_iter().filter(|(name, _)| !name.eq_ignore_ascii_case(PROJECT)) {
-        found.push((name, std::fs::read(path)?));
+        let bytes = read_regular(&path, remaining)?;
+        remaining -= bytes.len();
+        found.push((name, bytes));
     }
     let files: Vec<(&str, &[u8])> = found.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
-    return Package::parse(package::pack(&files)?);
+    return Package::parse(package::pack_with_limit(&files, limit)?);
 }
 
 #[cfg(test)]
@@ -274,6 +326,19 @@ mod tests {
         let path = folder.join(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
         std::fs::write(path, content).expect("write");
+    }
+
+    #[test]
+    fn loose_scene_aggregate_and_directory_count_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a", [1; 6]);
+        write(dir.path(), "b", [2; 6]);
+        assert!(gather_with_limit(dir.path(), 10).is_err());
+        assert!(gather_with_limit(dir.path(), 128).is_ok());
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        std::fs::create_dir(dir.path().join(".hidden")).unwrap();
+        assert!(walk_with_limit(dir.path(), 3).is_err());
+        assert_eq!(walk_with_limit(dir.path(), 4).unwrap().len(), 2);
     }
 
     fn scene() -> String {

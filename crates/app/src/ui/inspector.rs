@@ -9,7 +9,7 @@ use objc2_app_kit::{
     NSStackViewGravity, NSTextAlignment, NSView,
 };
 use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
 };
 use objc2_core_foundation::{CGFloat, CGRect};
 use objc2_core_media::CMTime;
@@ -20,7 +20,7 @@ use proto::{FillMode, Geometry};
 use scene::project::{Project, Property};
 use serde_json::Value;
 
-use crate::cf::file_url;
+use crate::engine::video::preview_asset;
 use crate::geometry::{self, Size};
 use crate::i18n::{text, tr, trf};
 use crate::media::av::CM_TIMESCALE;
@@ -30,7 +30,7 @@ use crate::ui::drop::DropView;
 use crate::ui::knobs::Knobs;
 use crate::ui::palette::Theme;
 use crate::ui::settings::{Bind, RecorderView};
-use crate::ui::state::{Filter, Scope, TAG_ALL, TAG_RESET, folder_glyph, markers};
+use crate::ui::state::{Filter, FolderChoice, FolderDestination, Scope, TAG_RESET, folder_glyph, markers};
 use crate::ui::toolbar::scope_menu;
 use crate::ui::view::{Item, Library, Problem, Steam};
 use crate::ui::wall::{TILE_ASPECT, duration, kind_name, resolution};
@@ -223,7 +223,7 @@ impl Inspector {
         }
         controls.destination.setMenu(Some(&menu));
         widgets::alpha(&controls.destination, if self.target.is_some() { 1.0 } else { 0.85 });
-        fill_folders(&controls.folder, library, library.items[index].folder);
+        fill_folders(&controls.folder, library, &library.items[index]);
         self.sync(&library.items[index]);
     }
 
@@ -254,6 +254,14 @@ impl Inspector {
     pub fn displayed_item(&self) -> Option<ItemId> {
         self.controls.as_ref()?;
         return self.shown.as_ref().map(|shown| shown.0);
+    }
+
+    pub fn folder_control_item(&self, sender: &NSPopUpButton) -> Option<ItemId> {
+        let control = &self.controls.as_ref()?.folder;
+        if !std::ptr::eq(sender, &raw const **control) {
+            return None;
+        }
+        return self.displayed_item();
     }
 
     pub fn adjustment_item(&self, sender: &NSControl) -> Option<ItemId> {
@@ -639,9 +647,10 @@ impl Inspector {
 
     fn preview(&mut self, mtm: MainThreadMarker, item: &Item) -> Retained<NSView> {
         let view: Retained<PreviewView> = unsafe { msg_send![PreviewView::alloc(mtm), init] };
-        let layer: Retained<CALayer> = if item.kind == ItemKind::Video {
-            let url = file_url(&item.path);
-            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
+        let layer: Retained<CALayer> = if item.kind == ItemKind::Video
+            && item.playable
+            && let Some(asset) = preview_asset(&item.path)
+        {
             let player = unsafe { AVQueuePlayer::new(mtm) };
             let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
             let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
@@ -991,18 +1000,22 @@ fn seconds(text: &str) -> Option<f64> {
     return Some(widgets::number(minutes)? * 60.0 + widgets::number(rest)?);
 }
 
-fn fill_folders(popup: &NSPopUpButton, library: &Library, folder: Option<usize>) {
+fn fill_folders(popup: &NSPopUpButton, library: &Library, source: &Item) {
     popup.removeAllItems();
     let Some(menu) = popup.menu() else { return };
     let mtm = popup.mtm();
     let unfiled = NSMenuItem::new(mtm);
     unfiled.setTitle(&widgets::ns("Unfiled"));
-    unfiled.setTag(TAG_ALL);
+    widgets::bind_folder_choice(&unfiled, FolderChoice { item: source.id, destination: FolderDestination::Unfiled });
     menu.addItem(&unfiled);
     for (index, name) in library.folders.iter().enumerate() {
         let item = NSMenuItem::new(mtm);
         item.setTitle(&widgets::raw(name));
-        item.setTag(isize::try_from(index).unwrap_or(TAG_ALL));
+        let Some(folder) = library.folder_ids.get(index).copied() else { continue };
+        widgets::bind_folder_choice(
+            &item,
+            FolderChoice { item: source.id, destination: FolderDestination::Folder(folder) },
+        );
         item.setEnabled(!library.sealed(index));
         let image = library
             .folder_image(index)
@@ -1012,7 +1025,7 @@ fn fill_folders(popup: &NSPopUpButton, library: &Library, folder: Option<usize>)
         }
         menu.addItem(&item);
     }
-    popup.selectItemAtIndex(folder.map_or(0, |index| isize::try_from(index + 1).unwrap_or(0)));
+    popup.selectItemAtIndex(source.folder.map_or(0, |index| isize::try_from(index + 1).unwrap_or(0)));
 }
 
 fn slider(

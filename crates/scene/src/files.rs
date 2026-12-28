@@ -1,10 +1,15 @@
 use std::borrow::Cow;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::Error;
-use crate::package::Package;
+use crate::package::{MAX_PACKAGE_BYTES, Package};
+
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
 
 const LIGHTING: &str = "
 #if LIGHTING
@@ -36,24 +41,38 @@ impl Files {
         return &self.package;
     }
 
-    pub fn bytes(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+    fn bytes_with_limit(&self, name: &str, limit: usize) -> Result<Cow<'_, [u8]>, Error> {
         if let Some(bytes) = self.package.get(name) {
-            return Some(Cow::Borrowed(bytes));
+            if bytes.len() > limit {
+                return Err(Error::Format("the scene member exceeds its size limit"));
+            }
+            return Ok(Cow::Borrowed(bytes));
         }
-        let file = inside_existing(self.engine.as_deref()?, name)?;
-        return std::fs::read(file).ok().map(Cow::Owned);
+        let file = self
+            .engine
+            .as_deref()
+            .and_then(|root| inside_existing(root, name))
+            .ok_or_else(|| Error::Missing(name.to_string()))?;
+        return read_regular(&file, limit).map(Cow::Owned);
+    }
+
+    pub fn bytes(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        return self.bytes_with_limit(name, MAX_PACKAGE_BYTES).ok();
     }
 
     pub fn text(&self, name: &str) -> Option<String> {
-        return self.bytes(name).map(|bytes| plain(&bytes));
+        return self.bytes_with_limit(name, MAX_DOCUMENT_BYTES).ok().map(|bytes| plain(&bytes));
     }
 
     pub fn json(&self, name: &str) -> Result<Value, Error> {
-        let bytes = self.bytes(name).ok_or_else(|| Error::Missing(name.to_string()))?;
+        let bytes = self.bytes_with_limit(name, MAX_DOCUMENT_BYTES)?;
         return Self::json_of(&bytes, name);
     }
 
     pub fn json_of(bytes: &[u8], name: &str) -> Result<Value, Error> {
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(Error::Format("the scene document exceeds the 16 MiB limit"));
+        }
         let text = plain(bytes);
         return serde_json::from_str(&text)
             .or_else(|error| serde_json::from_str(&strict(&text)).map_err(|_| error))
@@ -66,6 +85,56 @@ impl Files {
         }
         return self.text(&format!("shaders/{name}"));
     }
+}
+
+/// Open only a regular file. `O_NONBLOCK` avoids hanging even if a hostile
+/// project replaces a path with a FIFO between inspection and open.
+pub(crate) fn open_regular(path: &Path) -> Result<File, Error> {
+    if !path.metadata()?.is_file() {
+        return Err(Error::Format("the scene member is not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Format("the scene member is not a regular file"));
+    }
+    return Ok(file);
+}
+
+pub(crate) fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if count > limit.saturating_sub(bytes.len()) {
+            return Err(Error::Format("the scene member exceeds its size limit"));
+        }
+        let needed = bytes.len() + count;
+        if needed > bytes.capacity() {
+            let capacity = bytes.capacity().saturating_mul(2).max(needed).min(limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| Error::Format("not enough memory for the scene"))?;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+pub(crate) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > limit as u64 {
+        return Err(Error::Format("the scene member exceeds its size limit"));
+    }
+    return read_limited(file, limit);
 }
 
 pub fn is_engine(folder: &Path) -> bool {
@@ -152,6 +221,32 @@ mod tests {
         assert!(inside_existing(&root, "linked-file").is_none());
         assert!(inside_existing(&root, "../outside/file").is_none());
         assert_eq!(inside_existing(&root, "safe-alias/inside"), root.join("media/inside").canonicalize().ok());
+    }
+
+    #[test]
+    fn regular_reads_are_bounded_and_reject_nonfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("member");
+        std::fs::write(&file, b"12345").unwrap();
+        assert_eq!(read_regular(&file, 5).unwrap(), b"12345");
+        assert!(read_regular(&file, 4).is_err());
+        assert!(read_regular(dir.path(), 5).is_err());
+        assert!(read_limited(&b"12345"[..], 4).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_rejected_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(read_regular(&path, 4).is_err());
+        });
+        assert!(receive.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }
 
     #[test]

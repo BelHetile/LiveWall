@@ -8,6 +8,7 @@ use crate::app::Event;
 use crate::engine::Engine;
 use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
+use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::transition::{self, ResolvedTransition};
 use crate::engine::unload::poll_cover;
 use crate::model::ItemId;
@@ -31,8 +32,10 @@ pub struct Waiting {
 }
 
 impl Engine {
-    pub fn on_transition_done(&mut self, key: &SurfaceKey) {
-        self.finish_transition(key);
+    pub fn on_transition_done(&mut self, key: &SurfaceKey, generation: ItemId) -> bool {
+        let Some(active) = take_current(&mut self.transitions, key, generation) else { return false };
+        self.end_transition(key, active);
+        return true;
     }
 
     pub(super) fn begin_transitions(&mut self, spec: Option<&ResolvedTransition>) {
@@ -67,17 +70,19 @@ impl Engine {
         return self.waiting.iter().filter(shows).map(|waiting| waiting.since).min();
     }
 
-    pub(super) fn begin_waiting(&mut self, item: ItemId) {
+    pub(super) fn begin_waiting(&mut self, item: ItemId) -> bool {
         let shows = |waiting: &mut Waiting| {
             return self.surfaces.get(&waiting.key).and_then(|surface| surface.item) == Some(item);
         };
         let ready: Vec<Waiting> = self.waiting.extract_if(.., shows).collect();
+        let settled = !ready.is_empty();
         self.show_covers();
         for Waiting { key, old, spec, .. } in ready {
             self.veil(&key, false);
             self.start_transition(key, old, &spec);
         }
         self.prune_orphans();
+        return settled;
     }
 
     pub(super) fn take_waiting(&mut self, key: &SurfaceKey) -> Option<ItemId> {
@@ -95,11 +100,12 @@ impl Engine {
         // AppKit puts the layers of views where it likes, and the new wallpaper has to be above the old one.
         layer.setZPosition(ABOVE);
         transition::apply(&layer, spec);
+        let generation = ItemId::new_v4();
         let timer = schedule_timer(spec.timer_seconds(), false, {
             let key = key.clone();
-            move || Event::TransitionDone { key: key.clone() }
+            move || Event::TransitionDone { key: key.clone(), generation }
         });
-        self.transitions.insert(key, ActiveTransition { old, layer, timer });
+        self.transitions.insert(key, Scheduled { token: generation, value: ActiveTransition { old, layer, timer } });
     }
 
     fn show_covers(&self) {
@@ -124,6 +130,10 @@ impl Engine {
 
     pub(super) fn finish_transition(&mut self, key: &SurfaceKey) {
         let Some(active) = self.transitions.remove(key) else { return };
+        self.end_transition(key, active.value);
+    }
+
+    fn end_transition(&mut self, key: &SurfaceKey, active: ActiveTransition) {
         cancel_timer(Some(active.timer));
         self.detach(active.old, key);
         without_actions(|| {
@@ -134,7 +144,7 @@ impl Engine {
     }
 
     pub(super) fn finish_transitions_over(&mut self, gone: impl Fn(ItemId) -> bool) {
-        let fading = self.transitions.iter().filter(|(_, active)| gone(active.old)).map(|(key, _)| key.clone());
+        let fading = self.transitions.iter().filter(|(_, active)| gone(active.value.old)).map(|(key, _)| key.clone());
         let waiting = self.waiting.iter().filter(|waiting| gone(waiting.old)).map(|waiting| waiting.key.clone());
         for key in fading.chain(waiting).collect::<Vec<_>>() {
             self.stop_waiting(&key);

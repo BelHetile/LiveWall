@@ -699,13 +699,20 @@ pub fn recording(on: bool) {
     });
 }
 
-pub fn reply(request: &Request, response: &Response) {
+pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
     let (request, response) = (request.clone(), response.clone());
     DispatchQueue::main().exec_async(move || {
         if matches!(request, Request::WorkshopSearch { .. }) {
             update(|ui, mtm| {
                 if let Some(workshop) = &mut ui.workshop {
-                    workshop.answer(mtm, &request, &response, &ui.library.steam, &ui.look.colors, &ui.actions);
+                    workshop.answer(
+                        mtm,
+                        (serial, &request),
+                        &response,
+                        &ui.library.steam,
+                        &ui.look.colors,
+                        &ui.actions,
+                    );
                 }
             });
             return;
@@ -919,6 +926,7 @@ pub fn relocalize() {
         let selected = old.selected.and_then(|index| old.library.items.get(index)).map(|item| item.id);
         let folder = old.filter.folder.and_then(|index| old.library.folder_ids.get(index)).copied();
         let (scope, sort, kind, query) = (old.filter.scope, old.filter.sort, old.filter.kind, old.filter.query.clone());
+        let workshop = old.workshop.as_ref().map(workshop::Workshop::snapshot);
         old.end_sheets();
         let page = old.pages.page;
         old.close_workshop();
@@ -942,6 +950,9 @@ pub fn relocalize() {
             ui.filter.folder = folder.and_then(|id| ui.library.folder_ids.iter().position(|other| *other == id));
             ui.selected = selected.and_then(|id| ui.library.position(id));
             ui.inspector_item.setCollapsed(ui.selected.is_none());
+            if let Some(snapshot) = workshop {
+                ui.restore_workshop(mtm, snapshot);
+            }
             ui.refresh(mtm);
             if visible {
                 ui.open(mtm);

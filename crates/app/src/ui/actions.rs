@@ -13,10 +13,10 @@ use crate::app::{self, Event, post};
 use crate::model::ItemId;
 use crate::ui::settings::{self, Change, Input};
 use crate::ui::state::{
-    KINDS, Scope, Sort, TAG_DELETE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER, TAG_NEW_FOLDER, TAG_RENAME_FOLDER,
-    TAG_RESET, TAG_UNLOCK_FOLDER, privacy_title,
+    FolderChoice, FolderDestination, KINDS, Scope, Sort, TAG_DELETE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER,
+    TAG_NEW_FOLDER, TAG_RENAME_FOLDER, TAG_RESET, TAG_UNLOCK_FOLDER, folder_position, privacy_title,
 };
-use crate::ui::widgets::{NumberField, ns};
+use crate::ui::widgets::{self, NumberField, ns};
 use crate::ui::{
     UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, selected_index, send, submit,
     sync_inspector, toolbar, update, view,
@@ -42,17 +42,9 @@ define_class!(
 
         #[unsafe(method(folder:))]
         fn folder(&self, sender: &NSMenuItem) {
-            let tag = sender.tag();
-            if tag == TAG_NEW_FOLDER {
+            if sender.tag() == TAG_NEW_FOLDER {
                 dialogs::new_folder(self.mtm(), None);
-                return;
             }
-            let folder = usize::try_from(tag).ok();
-            if folder.is_some_and(sealed) {
-                unlock();
-                return;
-            }
-            commit(|ui| ui.filter.folder = folder);
         }
 
         #[unsafe(method(folderLock:))]
@@ -205,13 +197,14 @@ define_class!(
 
         #[unsafe(method(folderAt:))]
         fn folder_at(&self, sender: &NSMenuItem) {
-            let Some((index, tag)) = super::sidebar::from_folder_tag(sender.tag()) else { return };
-            let Some((id, lock)) = UI.with_borrow(|slot| {
+            let Some(id) = widgets::menu_id(sender) else { return };
+            let Some((lock, sealed)) = UI.with_borrow(|slot| {
                 let ui = slot.as_ref()?;
-                Some((*ui.library.folder_ids.get(index)?, *ui.library.locks.get(index)?))
+                let index = folder_position(&ui.library.folder_ids, id)?;
+                Some((*ui.library.locks.get(index)?, ui.library.sealed(index)))
             }) else { return };
-            if sealed(index) { unlock(); return; }
-            let (locked, hidden) = match tag {
+            if sealed { unlock(); return; }
+            let (locked, hidden) = match sender.tag() {
                 TAG_RENAME_FOLDER => return dialogs::rename_folder(self.mtm(), id),
                 TAG_DELETE_FOLDER => return dialogs::delete_folder(self.mtm(), id),
                 TAG_ICON_FOLDER => return dialogs::icon_picker(self.mtm(), id),
@@ -243,8 +236,16 @@ define_class!(
 
         #[unsafe(method(moveFolder:))]
         fn move_folder(&self, sender: &NSPopUpButton) {
-            let folder = usize::try_from(sender.indexOfSelectedItem()).ok().and_then(|index| index.checked_sub(1));
-            move_selected(folder);
+            let Some(choice) = sender.selectedItem().and_then(|item| widgets::folder_choice(&item)) else { return };
+            let current = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let id = ui.inspector.folder_control_item(sender)?;
+                (inspector_target(ui) == Some(id)).then_some(id)
+            });
+            if current == Some(choice.item) {
+                move_choice(self.mtm(), choice);
+            }
         }
 
         #[unsafe(method(newFolderPrivate:))]
@@ -263,12 +264,9 @@ define_class!(
 
         #[unsafe(method(moveTo:))]
         fn move_to(&self, sender: &NSMenuItem) {
-            let tag = sender.tag();
-            if tag == TAG_NEW_FOLDER {
-                dialogs::new_folder(self.mtm(), selected_index());
-                return;
+            if let Some(choice) = widgets::folder_choice(sender) {
+                move_choice(self.mtm(), choice);
             }
-            move_selected(usize::try_from(tag).ok());
         }
 
         #[unsafe(method(delete:))]
@@ -747,7 +745,23 @@ fn validate(item: &NSMenuItem) -> bool {
             return false;
         }
         if action == Some(sel!(moveTo:)) || action == Some(sel!(moveFolder:)) {
-            return usize::try_from(item.tag()).map_or(true, |folder| !sealed(folder));
+            return widgets::folder_choice(item).is_some_and(|choice| {
+                UI.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|slot| {
+                            let ui = slot.as_ref()?;
+                            let source = ui.visible_selection(ui.library.position(choice.item));
+                            let allowed = match choice.destination {
+                                FolderDestination::Folder(id) => folder_position(&ui.library.folder_ids, id)
+                                    .is_some_and(|index| !ui.library.sealed(index)),
+                                _ => true,
+                            };
+                            Some(source.is_some() && allowed)
+                        })
+                        .unwrap_or(false)
+                })
+            });
         }
     }
     if action != Some(sel!(togglePrivacy:)) {
@@ -763,11 +777,6 @@ fn validate(item: &NSMenuItem) -> bool {
         item.setHidden(!guarded);
     }
     return true;
-}
-
-fn sealed(folder: usize) -> bool {
-    return UI
-        .with(|ui| ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.library.sealed(folder))));
 }
 
 fn unlock() {
@@ -905,13 +914,27 @@ fn lock(frame: bool) {
     });
 }
 
-fn move_selected(folder: Option<usize>) {
+fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
+    if choice.destination == FolderDestination::NewFolder {
+        dialogs::new_folder(mtm, Some(choice.item));
+        return;
+    }
     update(|ui, _| {
-        let Some(item) = ui.selected.and_then(|index| ui.library.items.get(index)) else {
+        if ui.visible_selection(ui.library.position(choice.item)).is_none() {
             return;
+        }
+        let folder = match choice.destination {
+            FolderDestination::Unfiled => None,
+            FolderDestination::Folder(id) => {
+                let Some(index) = folder_position(&ui.library.folder_ids, id) else { return };
+                if ui.library.sealed(index) {
+                    return;
+                }
+                Some(id.to_string())
+            }
+            FolderDestination::NewFolder => return,
         };
-        let folder = folder.and_then(|index| ui.library.folder_ids.get(index)).map(ToString::to_string);
-        send(&Request::LibraryMove { ids: vec![item.id.to_string()], folder });
+        send(&Request::LibraryMove { ids: vec![choice.item.to_string()], folder });
     });
 }
 

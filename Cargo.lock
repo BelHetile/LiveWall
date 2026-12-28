@@ -778,6 +778,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "libc",
  "lz4_flex",
  "naga",
  "pollster",

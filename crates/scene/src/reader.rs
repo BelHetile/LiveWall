@@ -82,11 +82,6 @@ impl<'a> Reader<'a> {
         return Ok(count);
     }
 
-    pub fn string(&mut self) -> Result<String, Error> {
-        let length = self.size()?;
-        return Ok(String::from_utf8_lossy(self.take(length)?).into_owned());
-    }
-
     pub fn word(&mut self) -> Result<&'a str, Error> {
         let rest = self.bytes.get(self.position..).unwrap_or_default();
         let length = rest.iter().position(|byte| *byte == 0).ok_or(Error::Truncated)?;

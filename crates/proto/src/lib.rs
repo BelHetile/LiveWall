@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-// The longest request. Hundreds of files can be added with one.
+// Maximum wire bytes of a request frame, including its terminating newline.
+// Hundreds of files can be added with one.
 pub const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -287,7 +288,12 @@ impl Axis {
         if let Ok(value) = text.parse::<i64>() {
             return Ok(Self::Pixels(value));
         }
-        return text.parse::<f64>().map(Self::Fraction).map_err(|_| format!("invalid coordinate '{text}'"));
+        return text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Self::Fraction)
+            .ok_or_else(|| format!("invalid coordinate '{text}'"));
     }
 }
 
@@ -382,12 +388,36 @@ impl Transition {
     pub const DEFAULT_WAVE: [f64; 2] = [20.0, 20.0];
 
     pub fn normalize(&mut self) {
+        let finite = |value: f64, fallback: f64| if value.is_finite() { value } else { fallback };
         if let Some(duration) = &mut self.duration {
-            *duration = duration.clamp(0.0, 3600.0);
+            *duration = finite(*duration, Self::DEFAULT_DURATION).clamp(0.0, 3600.0);
+        }
+        if let Some(angle) = &mut self.angle {
+            *angle = finite(*angle, Self::DEFAULT_ANGLE).rem_euclid(360.0);
+        }
+        if let Some(bezier) = &mut self.bezier {
+            for (index, value) in bezier.iter_mut().enumerate() {
+                let value_default = Self::DEFAULT_BEZIER[index];
+                // Core Animation requires monotonic time controls; vertical overshoot is fine.
+                *value = if index % 2 == 0 {
+                    finite(*value, value_default).clamp(0.0, 1.0)
+                } else {
+                    finite(*value, value_default).clamp(-16.0, 16.0)
+                };
+            }
         }
         if let Some(wave) = &mut self.wave {
-            wave[0] = wave[0].max(0.0);
-            wave[1] = wave[1].max(0.0);
+            for (value, default) in wave.iter_mut().zip(Self::DEFAULT_WAVE) {
+                *value = finite(*value, default).clamp(0.0, 32_768.0);
+            }
+        }
+        if let Some(pos) = &mut self.pos {
+            for axis in [&mut pos.x, &mut pos.y] {
+                *axis = match *axis {
+                    Axis::Fraction(value) => Axis::Fraction(finite(value, 0.5).clamp(-16.0, 16.0)),
+                    Axis::Pixels(value) => Axis::Pixels(value.clamp(-1_048_576, 1_048_576)),
+                };
+            }
         }
     }
 }
@@ -399,7 +429,11 @@ pub fn parse_bezier(text: &str) -> Result<[f64; 4], String> {
     }
     let mut out = [0.0; 4];
     for (slot, part) in out.iter_mut().zip(parts) {
-        *slot = part.parse::<f64>().map_err(|_| format!("invalid bezier control point '{part}'"))?;
+        *slot = part
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("invalid bezier control point '{part}'"))?;
     }
     return Ok(out);
 }
@@ -412,7 +446,11 @@ pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
     }
     let mut out = [0.0; 2];
     for (slot, part) in out.iter_mut().zip(parts) {
-        *slot = part.parse::<f64>().map_err(|_| format!("invalid wave dimension '{part}'"))?;
+        *slot = part
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("invalid wave dimension '{part}'"))?;
     }
     return Ok(out);
 }
@@ -654,11 +692,10 @@ pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 }
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    let trimmed = trim(bytes);
-    if trimmed.len() > MAX_LINE {
+    if bytes.len() > MAX_LINE {
         return Err(Error::TooLong);
     }
-    return Ok(serde_json::from_slice(trimmed)?);
+    return Ok(serde_json::from_slice(trim(bytes))?);
 }
 
 // Answers come from LiveWall itself and have no limit: the list of a big library is a long one.
@@ -860,6 +897,79 @@ mod tests {
     }
 
     #[test]
+    fn request_frame_limit_counts_whitespace_and_newline() {
+        let request = RequestEnvelope::new(Request::Status);
+        for size in [MAX_LINE - 1, MAX_LINE, MAX_LINE + 1] {
+            let mut wire = encode(&request);
+            assert_eq!(wire.pop(), Some(b'\n'));
+            wire.resize(size - 1, b' ');
+            wire.push(b'\n');
+            if size > MAX_LINE {
+                assert!(matches!(decode::<RequestEnvelope>(&wire), Err(Error::TooLong)));
+            } else {
+                assert_eq!(decode::<RequestEnvelope>(&wire).unwrap(), request);
+            }
+        }
+        let mut leading = vec![b' '; MAX_LINE];
+        leading.extend(encode(&request));
+        assert!(matches!(decode::<RequestEnvelope>(&leading), Err(Error::TooLong)));
+    }
+
+    #[test]
+    fn malformed_input_corpus_is_bounded_and_rejects_bad_json() {
+        let mut nested = br#"{"v":1,"cmd":"settings-set","patch":"#.to_vec();
+        nested.extend(std::iter::repeat_n(b'[', 1024));
+        nested.extend_from_slice(b"0");
+        nested.extend(std::iter::repeat_n(b']', 1024));
+        nested.extend_from_slice(b"}\n");
+        for wire in [
+            &nested[..],
+            &b"{\"v\":1,\"cmd\":\"status\",\"bad\":\xff}\n"[..],
+            &b"{\"v\":1,\"cmd\":\"status\"}{}\n"[..],
+            &b"{\"v\":-1,\"cmd\":\"status\"}\n"[..],
+            &b"{\"v\":1,\"cmd\":\"library-add\",\"paths\":true}\n"[..],
+        ] {
+            assert!(matches!(decode::<RequestEnvelope>(wire), Err(Error::Malformed(_))));
+        }
+    }
+
+    #[test]
+    fn seeded_wire_mutations_preserve_round_trip_for_accepted_requests() {
+        fn next_byte(seed: &mut u32) -> u8 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            return seed.to_le_bytes()[0];
+        }
+        fn check(wire: &[u8]) {
+            if let Ok(parsed) = decode::<RequestEnvelope>(wire) {
+                let canonical = encode(&parsed);
+                assert_eq!(canonical.last(), Some(&b'\n'));
+                assert_eq!(decode::<RequestEnvelope>(&canonical).unwrap(), parsed);
+            }
+        }
+
+        let corpus: Vec<Vec<u8>> =
+            every_request().into_iter().map(|request| encode(&RequestEnvelope::new(request))).collect();
+        let mut seed = 0x6c77_5431;
+        for _ in 0..512 {
+            let source = &corpus[usize::from(next_byte(&mut seed)) % corpus.len()];
+            let mut wire = source.clone();
+            let position = usize::from(next_byte(&mut seed)) % wire.len();
+            match next_byte(&mut seed) % 4 {
+                0 => wire[position] = next_byte(&mut seed),
+                1 => wire.truncate(position),
+                2 => wire.insert(position, next_byte(&mut seed)),
+                _ => wire.extend_from_slice(b" \r\n"),
+            }
+            check(&wire);
+            let length = usize::from(next_byte(&mut seed));
+            let random: Vec<u8> = (0..length).map(|_| next_byte(&mut seed)).collect();
+            check(&random);
+        }
+    }
+
+    #[test]
     fn long_answers_are_read() {
         let titles: Vec<String> = (0..MAX_LINE / 8).map(|index| format!("wallpaper {index}")).collect();
         let answer = Response::ok(json!({ "items": titles }));
@@ -965,6 +1075,28 @@ mod tests {
             "\"1.0,0.0\""
         );
         assert_eq!(serde_json::to_string(&Pos { x: Axis::Pixels(10), y: Axis::Pixels(20) }).unwrap(), "\"10,20\"");
+    }
+
+    #[test]
+    fn transition_numbers_are_safe_even_for_extreme_wire_values() {
+        for coordinate in ["NaN,0", "0,inf", "-infinity,0"] {
+            assert!(Pos::parse(coordinate).is_err());
+            assert!(serde_json::from_value::<Transition>(json!({"pos":coordinate})).is_err());
+        }
+        assert!(parse_bezier("0.5,NaN,0.5,1").is_err());
+        assert!(parse_wave("inf,30").is_err());
+        let mut transition: Transition = serde_json::from_value(json!({
+            "duration":1e300, "angle":-450,
+            "bezier":[-5,1e300,20,-1e300],"wave":[1e300,-10],"pos":"1e300,9223372036854775807"
+        }))
+        .expect("valid but extreme JSON");
+        transition.normalize();
+        assert_eq!(transition.duration, Some(3600.0));
+        assert_eq!(transition.angle, Some(270.0));
+        assert_eq!(transition.bezier, Some([0.0, 16.0, 1.0, -16.0]));
+        assert_eq!(transition.wave, Some([32_768.0, 0.0]));
+        assert_eq!(transition.pos, Some(Pos { x: Axis::Fraction(16.0), y: Axis::Pixels(1_048_576) }));
+        assert!(serde_json::to_value(&transition).is_ok());
     }
 
     #[test]

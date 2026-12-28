@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
@@ -28,8 +28,88 @@ const PNG_TYPE: &str = "public.png";
 const SETTLE: Duration = Duration::from_millis(1500);
 const STACK: usize = 8 << 20;
 
-static WANTED: Mutex<BTreeMap<(ItemId, u64), PathBuf>> = Mutex::new(BTreeMap::new());
-static TURN: Mutex<()> = Mutex::new(());
+const MAX_PENDING_SCENES: usize = 64;
+
+// Different desktops can need different items, and an explicit lock-screen
+// still can use a different instant even for the same item. Changing the
+// time or properties of a logical target replaces its queued job, not its slot.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SceneSlot {
+    Lock,
+    Desktop(ItemId),
+}
+
+struct Delayed<T> {
+    due: Instant,
+    value: T,
+}
+
+struct SceneQueue<T> {
+    pending: BTreeMap<SceneSlot, Delayed<T>>,
+}
+
+impl<T> SceneQueue<T> {
+    const fn new() -> Self {
+        return Self { pending: BTreeMap::new() };
+    }
+
+    fn push(&mut self, slot: SceneSlot, due: Instant, value: T) -> Vec<T> {
+        let mut discarded = Vec::new();
+        if let Some(old) = self.pending.insert(slot, Delayed { due, value }) {
+            discarded.push(old.value);
+        }
+        if self.pending.len() > MAX_PENDING_SCENES {
+            // Preserve the single explicit lock-screen request even if many
+            // spaces are changed at once. Drop the oldest queued desktop job.
+            let oldest = self
+                .pending
+                .iter()
+                .filter(|(slot, _)| **slot != SceneSlot::Lock)
+                .min_by_key(|(_, entry)| entry.due)
+                .map(|(slot, _)| *slot);
+            if let Some(old) = oldest.and_then(|slot| self.pending.remove(&slot)) {
+                discarded.push(old.value);
+            }
+        }
+        return discarded;
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        return self.pending.values().map(|entry| entry.due).min();
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<T> {
+        let slot = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.due <= now)
+            .min_by_key(|(_, entry)| entry.due)
+            .map(|(slot, _)| *slot)?;
+        return self.pending.remove(&slot).map(|entry| entry.value);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) -> Vec<T> {
+        let obsolete: Vec<_> =
+            self.pending.iter().filter(|(_, entry)| !keep(&entry.value)).map(|(slot, _)| *slot).collect();
+        return obsolete.into_iter().filter_map(|slot| self.pending.remove(&slot).map(|entry| entry.value)).collect();
+    }
+}
+
+struct SceneJob {
+    item: ItemId,
+    setup: Setup,
+    time: f64,
+    longest: u32,
+    dest: Destination,
+}
+
+struct SceneWork {
+    queue: SceneQueue<SceneJob>,
+    active: bool,
+}
+
+static SCENES: Mutex<SceneWork> = Mutex::new(SceneWork { queue: SceneQueue::new(), active: false });
+static SCENE_CHANGED: Condvar = Condvar::new();
 
 const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "tif", "tiff"];
 
@@ -190,29 +270,76 @@ fn spawn_frame(item: ItemId, path: &str, dest: Destination) {
     });
 }
 
-// A slider in the inspector asks for many stills in a row: only the last one is drawn, one scene at a time.
-pub fn generate_scene(item: ItemId, setup: Setup, still_time: f64, longest: u32, dest: Destination) {
-    let slot = (item, still_time.to_bits());
-    if let Ok(mut wanted) = WANTED.lock() {
-        wanted.insert(slot, dest.path.clone());
-    }
-    let current =
-        move |dest: &Path| WANTED.lock().is_ok_and(|wanted| wanted.get(&slot).is_some_and(|last| last == dest));
-    let target = dest.path.clone();
-    let body = move || {
-        std::thread::sleep(SETTLE);
-        let turn = if current(&dest.path) { TURN.lock().ok() } else { None };
-        if turn.is_none() || !current(&dest.path) {
-            failed(&dest.path);
-            return;
-        }
-        match scene_image(&setup, still_time, longest) {
-            Some(image) => finish(item, &image, &dest),
-            None => failed(&dest.path),
-        }
+/// One worker and at most one queued still per logical target. Return the
+/// displaced cache paths so the main-thread pending set is settled immediately.
+pub fn generate_scene(
+    item: ItemId,
+    slot: SceneSlot,
+    setup: Setup,
+    time: f64,
+    longest: u32,
+    dest: Destination,
+) -> Vec<PathBuf> {
+    let (start, mut discarded) = {
+        let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job = SceneJob { item, setup, time, longest, dest };
+        let discarded = work.queue.push(slot, Instant::now() + SETTLE, job);
+        let start = !std::mem::replace(&mut work.active, true);
+        (start, discarded)
     };
-    if std::thread::Builder::new().name("scene still".to_string()).stack_size(STACK).spawn(body).is_err() {
-        failed(&target);
+    SCENE_CHANGED.notify_one();
+    if start
+        && std::thread::Builder::new().name("scene still".to_string()).stack_size(STACK).spawn(scene_worker).is_err()
+    {
+        let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        work.active = false;
+        discarded.extend(work.queue.retain(|_| false));
+    }
+    return discarded.into_iter().map(|job| job.dest.path).collect();
+}
+
+// A full desktop resolution pass tells us which cache keys are still needed.
+// A render already running may finish safely; no obsolete queued scenes start.
+pub fn retain_scene_requests(desired: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let discarded = SCENES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue
+        .retain(|job| desired.contains(&job.dest.path));
+    SCENE_CHANGED.notify_one();
+    return discarded.into_iter().map(|job| job.dest.path).collect();
+}
+
+fn next_scene_job() -> Option<SceneJob> {
+    let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        let now = Instant::now();
+        if let Some(job) = work.queue.take_due(now) {
+            return Some(job);
+        }
+        let Some(due) = work.queue.next_due() else {
+            work.active = false;
+            return None;
+        };
+        let (next, _) = SCENE_CHANGED
+            .wait_timeout(work, due.saturating_duration_since(now))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        work = next;
+    }
+}
+
+fn scene_worker() {
+    while let Some(job) = next_scene_job() {
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match scene_image(&job.setup, job.time, job.longest) {
+                Some(image) => finish(job.item, &image, &job.dest),
+                None => failed(&job.dest.path),
+            }
+        }));
+        if drawn.is_err() {
+            tracing::warn!(item = %job.item, "scene still worker caught a failure");
+            failed(&job.dest.path);
+        }
     }
 }
 
@@ -261,6 +388,47 @@ fn write_png(image: &CFRetained<CGImage>, staging: &Path) -> io::Result<NamedTem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_still_debouncing_keeps_distinct_desktop_and_lock_frames() {
+        let mut queue = SceneQueue::new();
+        let desktop = SceneSlot::Desktop(ItemId::from_u128(1));
+        let start = Instant::now();
+        let early = start + Duration::from_secs(2);
+        let latest = start + Duration::from_secs(3);
+        assert!(queue.push(desktop, early, 1).is_empty());
+        assert_eq!(queue.push(desktop, latest, 2), [1]);
+        assert!(queue.push(SceneSlot::Lock, early, 3).is_empty());
+        assert_eq!(queue.take_due(start), None);
+        assert_eq!(queue.take_due(early), Some(3), "an explicit lock frame has its own slot");
+        assert_eq!(queue.take_due(early), None, "the desktop debounce was renewed");
+        assert_eq!(queue.take_due(latest), Some(2));
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn scene_still_bursts_coalesce_and_global_queue_is_bounded() {
+        let mut queue = SceneQueue::new();
+        let now = Instant::now();
+        let desktop = SceneSlot::Desktop(ItemId::from_u128(1));
+        for step in 0..10_000_usize {
+            let discarded = queue.push(desktop, now, step);
+            assert_eq!(discarded.len(), usize::from(step > 0));
+            assert_eq!(queue.pending.len(), 1);
+        }
+        assert_eq!(queue.take_due(now), Some(9_999));
+        assert!(queue.push(SceneSlot::Lock, now, usize::MAX).is_empty());
+        for index in 0..(MAX_PENDING_SCENES * 3) {
+            let slot = SceneSlot::Desktop(ItemId::from_u128(u128::try_from(index).expect("index") + 1));
+            let _ = queue.push(slot, now, index);
+            assert!(queue.pending.len() <= MAX_PENDING_SCENES);
+        }
+        assert!(queue.pending.contains_key(&SceneSlot::Lock));
+        let obsolete = queue.retain(|value| *value == usize::MAX);
+        assert_eq!(obsolete.len(), MAX_PENDING_SCENES - 1);
+        assert_eq!(queue.take_due(now), Some(usize::MAX));
+        assert!(queue.pending.is_empty());
+    }
 
     #[test]
     fn key_is_stable_for_the_same_inputs() {

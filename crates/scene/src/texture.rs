@@ -1,4 +1,7 @@
-use image::ImageFormat;
+use std::borrow::Cow;
+use std::io::Cursor;
+
+use image::{ImageFormat, ImageReader, Limits};
 
 use crate::Error;
 use crate::reader::Reader;
@@ -117,7 +120,12 @@ pub struct Texture {
 
 impl Texture {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        return Self::parse_with_limit(bytes, MAX_BYTES);
+    }
+
+    fn parse_with_limit(bytes: &[u8], limit: usize) -> Result<Self, Error> {
         let mut reader = Reader::new(bytes);
+        let mut remaining = limit;
         if !reader.tag()?.starts_with("TEXV") || !reader.tag()?.starts_with("TEXI") {
             return Err(Error::Format("not a Wallpaper Engine texture"));
         }
@@ -134,10 +142,10 @@ impl Texture {
         let mut mipped = false;
         let mut video = None;
         if film || flags & VIDEO != 0 {
-            video = Some(read_video(&mut reader, version)?);
+            video = Some(read_video(&mut reader, version, remaining)?);
         } else {
             for _ in 0..count {
-                let (mips, listed) = read_mips(&mut reader, version, format, codec)?;
+                let (mips, listed) = read_mips(&mut reader, version, format, codec, &mut remaining)?;
                 mipped |= listed > 1;
                 images.push(mips);
             }
@@ -173,7 +181,13 @@ fn side(reader: &mut Reader<'_>) -> Result<u32, Error> {
     return Ok(side);
 }
 
-fn read_mips(reader: &mut Reader<'_>, version: u32, format: Format, codec: i32) -> Result<(Vec<Mip>, usize), Error> {
+fn read_mips(
+    reader: &mut Reader<'_>,
+    version: u32,
+    format: Format,
+    codec: i32,
+    remaining: &mut usize,
+) -> Result<(Vec<Mip>, usize), Error> {
     let count = reader.count(MAX_MIPS)?;
     let mut mips = Vec::with_capacity(count);
     for level in 0..count {
@@ -184,42 +198,74 @@ fn read_mips(reader: &mut Reader<'_>, version: u32, format: Format, codec: i32) 
         if codec != RAW && level > 0 {
             continue;
         }
-        let mut data = if packed { unpack(stored, unpacked)? } else { stored.to_vec() };
-        if codec != RAW {
-            mips.push(decode(&data, codec)?);
-            continue;
-        }
         let expected = format.byte_length(width, height);
-        if data.len() < expected {
-            return Err(Error::Truncated);
+        if codec == RAW && (expected == 0 || expected > *remaining) {
+            return Err(Error::Format("the texture exceeds its decoded size limit"));
         }
-        data.truncate(expected);
-        mips.push(Mip { width, height, data });
+        let data = if packed { Cow::Owned(unpack(stored, unpacked, *remaining)?) } else { Cow::Borrowed(stored) };
+        let mip = if codec == RAW {
+            if data.len() < expected {
+                return Err(Error::Truncated);
+            }
+            // Do not copy padding from uncompressed data. The decoded budget
+            // is shared by all mips and images, not reset for each entry.
+            let data = match data {
+                Cow::Borrowed(stored) => stored[..expected].to_vec(),
+                Cow::Owned(mut stored) => {
+                    stored.truncate(expected);
+                    stored
+                }
+            };
+            Mip { width, height, data }
+        } else {
+            decode(&data, codec, *remaining)?
+        };
+        *remaining = remaining
+            .checked_sub(mip.data.capacity())
+            .ok_or(Error::Format("the texture exceeds its decoded size limit"))?;
+        mips.push(mip);
     }
     return Ok((mips, count));
 }
 
-fn read_video(reader: &mut Reader<'_>, version: u32) -> Result<Vec<u8>, Error> {
+fn read_video(reader: &mut Reader<'_>, version: u32, limit: usize) -> Result<Vec<u8>, Error> {
     reader.count(MAX_MIPS)?;
     reader.take(if version >= 2 { 16 } else { 8 })?;
     let length = reader.size()?;
+    if length > limit {
+        return Err(Error::Format("the texture exceeds its decoded size limit"));
+    }
     return Ok(reader.take(length)?.to_vec());
 }
 
-fn unpack(stored: &[u8], size: usize) -> Result<Vec<u8>, Error> {
-    if size > MAX_BYTES {
-        return Err(Error::Format("the texture is too large"));
+fn unpack(stored: &[u8], size: usize, limit: usize) -> Result<Vec<u8>, Error> {
+    if size > limit {
+        return Err(Error::Format("the texture exceeds its decoded size limit"));
     }
     return lz4_flex::block::decompress(stored, size).map_err(|_| Error::Format("damaged texture data"));
 }
 
-fn decode(data: &[u8], codec: i32) -> Result<Mip, Error> {
+fn decode(data: &[u8], codec: i32, limit: usize) -> Result<Mip, Error> {
     let format = match codec {
         JPEG => ImageFormat::Jpeg,
         PNG => ImageFormat::Png,
         other => return Err(Error::Unsupported(format!("texture image codec {other}"))),
     };
-    let picture = image::load_from_memory_with_format(data, format)?.into_rgba8();
+    let reader = || {
+        let mut reader = ImageReader::with_format(Cursor::new(data), format);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(limit as u64);
+        reader.limits(limits);
+        return reader;
+    };
+    let (width, height) = reader().into_dimensions()?;
+    let expected = Format::Rgba8.byte_length(width, height);
+    if expected == 0 || expected > limit {
+        return Err(Error::Format("the texture exceeds its decoded size limit"));
+    }
+    let picture = reader().decode()?.into_rgba8();
     let (width, height) = picture.dimensions();
     return Ok(Mip { width, height, data: picture.into_raw() });
 }
@@ -247,8 +293,6 @@ fn coordinate(reader: &mut Reader<'_>, version: u32) -> Result<f32, Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
 
     #[derive(Default)]
@@ -358,6 +402,28 @@ mod tests {
         let huge = Builder::default().tag("TEXV0005").tag("TEXI0001").ints(&[0, 0, i32::MAX, 1, 1, 1, 0]);
         assert!(matches!(Texture::parse(&huge.0), Err(Error::Format(_))));
         assert!(Texture::parse(b"GIF89a").is_err());
+    }
+
+    #[test]
+    fn decoded_texture_budget_is_aggregate_and_checks_before_unpacking() {
+        let two = header(9, 0)
+            .tag("TEXB0003")
+            .ints(&[2, RAW, 1, 2, 2, 0, 4, 4])
+            .bytes(&[0; 4])
+            .ints(&[1, 2, 2, 0, 4, 4])
+            .bytes(&[0; 4]);
+        assert!(Texture::parse_with_limit(&two.0, 7).is_err());
+        assert_eq!(Texture::parse_with_limit(&two.0, 8).unwrap().images.len(), 2);
+        let packed = lz4_flex::block::compress(&[0; 32]);
+        let bomb = header(9, 0).tag("TEXB0003").ints(&[1, RAW, 1, 2, 2, 1, 32, length(&packed)]).bytes(&packed);
+        assert!(Texture::parse_with_limit(&bomb.0, 8).is_err());
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let png_texture = header(0, 0).tag("TEXB0004").ints(&[1, PNG, 0, 1, 2, 1, 0, 0, length(&png)]).bytes(&png);
+        assert!(Texture::parse_with_limit(&png_texture.0, 7).is_err());
+        assert!(Texture::parse(&png_texture.0).is_ok());
     }
 
     #[test]

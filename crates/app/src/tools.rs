@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use workshop::depot;
 
 use crate::http;
-use crate::process::Process;
+use crate::process::{PROBE_TIMEOUT, Process};
 
 const HOMEBREW_BIN: &str = "/opt/homebrew/bin";
 const DITTO: &str = "/usr/bin/ditto";
@@ -100,7 +100,7 @@ pub fn parse_version(text: &str) -> Option<String> {
 pub async fn version(path: &Path, tool: ToolKind) -> Option<String> {
     let mut process = Process::new(path.as_os_str().to_owned());
     process.args(tool.version_args());
-    let output = process.output().await.ok()?;
+    let output = tokio::time::timeout(PROBE_TIMEOUT, process.output()).await.ok()?.ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let text = if stdout.trim().is_empty() { String::from_utf8_lossy(&output.stderr).into_owned() } else { stdout };
     return parse_version(&text);
@@ -131,7 +131,7 @@ pub async fn report(tools_dir: &Path) -> ToolsReport {
 
 // DepotDownloader is not in Homebrew itself; its release is pinned, so what LiveWall reads from it cannot change.
 async fn install_depot_downloader(tools_dir: &Path) -> Result<PathBuf, String> {
-    let archive = http::get(depot::ARCHIVE_URL).await?;
+    let archive = http::archive().await?;
     let digest = Sha256::digest(&archive).iter().fold(String::new(), |text, byte| text + &format!("{byte:02x}"));
     if digest != depot::ARCHIVE_SHA256 {
         return Err("the downloaded DepotDownloader does not match its checksum".to_string());
@@ -146,6 +146,10 @@ async fn install_depot_downloader(tools_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("cannot unpack DepotDownloader: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     let (program, target) = (dir.path().join(depot::PROGRAM), tools_dir.join(depot::PROGRAM));
+    let metadata = std::fs::symlink_metadata(&program).map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_file() || metadata.len() == 0 {
+        return Err("the pinned tool archive has no regular executable".to_string());
+    }
     let ready = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
     ready.and_then(|()| std::fs::rename(&program, &target)).map_err(|error| error.to_string())?;
     return Ok(target);

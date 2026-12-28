@@ -24,7 +24,7 @@ pub use crate::render::library::{Film, Host, Plain};
 use crate::render::library::{Library, Stage};
 use crate::render::post::Bloom;
 use crate::render::shade::Frame;
-pub use crate::render::still::Still;
+pub use crate::render::still::{MAX_STILL_SECONDS, Still};
 use crate::script::Scripts;
 use crate::spectrum::Levels;
 use crate::value::Data;

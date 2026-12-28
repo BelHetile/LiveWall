@@ -1546,5 +1546,17 @@
 	<string>Соединение с Мастерской было прервано.</string>
 	<key>Steam sent an empty Workshop response.</key>
 	<string>Steam прислал пустой ответ Мастерской.</string>
+	<key>Move “%@” into the new folder.</key>
+	<string>Переместить «%@» в новую папку.</string>
+	<key>The folder changed while the dialog was open. Try again.</key>
+	<string>Папка изменилась, пока был открыт диалог. Повторите попытку.</string>
+	<key>Web and Workshop downloads cannot be saved to private folders.</key>
+	<string>Обои из интернета и Мастерской нельзя загружать в приватные папки.</string>
+	<key>Choose All Wallpapers before dropping a web link.</key>
+	<string>Выберите «Все обои», прежде чем перетащить веб-ссылку.</string>
+	<key>Invalid wallpaper snapshot time.</key>
+	<string>Недопустимое время снимка обоев.</string>
+	<key>Scene snapshots cannot simulate more than 116 seconds.</key>
+	<string>При создании снимка сцены время симуляции не может превышать 116 секунд.</string>
 </dict>
 </plist>

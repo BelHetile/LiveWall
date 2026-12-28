@@ -10,6 +10,7 @@ use crate::engine::image::ImageNode;
 use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
 use crate::engine::still::{self, Frame};
+use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::video::VideoNode;
 use crate::engine::{Engine, Playback};
 use crate::model::{ItemId, Library};
@@ -33,7 +34,7 @@ pub struct Unloaded {
 pub struct Unload {
     pub unloaded: HashMap<ItemId, Unloaded>,
     waiting: HashMap<ItemId, Waiting>,
-    timers: HashMap<ItemId, Retained<NSTimer>>,
+    timers: HashMap<ItemId, Scheduled<Retained<NSTimer>>>,
     covers: HashMap<ItemId, (Node, Instant)>,
 }
 
@@ -49,8 +50,9 @@ impl Unload {
         if self.timers.contains_key(&item) || self.waiting.contains_key(&item) {
             return;
         }
-        let timer = schedule_timer(seconds, false, move || Event::VideoUnloadTick { item });
-        self.timers.insert(item, timer);
+        let generation = ItemId::new_v4();
+        let timer = schedule_timer(seconds, false, move || Event::VideoUnloadTick { item, generation });
+        self.timers.insert(item, Scheduled { token: generation, value: timer });
     }
 
     fn reschedule(&mut self, item: ItemId, paused_seconds: f64, stop_after: u32) {
@@ -60,7 +62,7 @@ impl Unload {
     }
 
     pub fn cancel(&mut self, item: ItemId) {
-        cancel_timer(self.timers.remove(&item));
+        cancel_timer(self.timers.remove(&item).map(|slot| slot.value));
         if let Some(generator) = self.waiting.remove(&item).and_then(|waiting| waiting.generator) {
             unsafe { generator.cancelAllCGImageGeneration() };
         }
@@ -88,15 +90,22 @@ impl Unload {
 }
 
 impl Engine {
-    pub fn check_cover(&mut self, item: ItemId) {
+    // Refresh playback bookkeeping only on actual settlement, not each 50 ms poll.
+    pub fn check_cover(&mut self, item: ItemId) -> bool {
         let covered = self.unload.covers.get(&item).map(|(_, since)| *since);
-        let Some(since) = covered.or_else(|| self.waits_since(item)) else { return };
-        if self.is_drawn(item) || since.elapsed() >= COVER_LIMIT {
-            self.unload.uncover(item);
-            without_actions(|| self.begin_waiting(item));
-            return;
+        let age = covered.or_else(|| self.waits_since(item)).map(|since| since.elapsed());
+        match cover_progress(age, || self.is_drawn(item)) {
+            CoverProgress::Inactive => false,
+            CoverProgress::Pending => {
+                poll_cover(item);
+                false
+            }
+            CoverProgress::Settled => {
+                self.unload.uncover(item);
+                without_actions(|| self.begin_waiting(item));
+                true
+            }
         }
-        poll_cover(item);
     }
 
     // Other desktops draw once they are looked at.
@@ -106,10 +115,11 @@ impl Engine {
         return shown.all(|(key, _)| video.shows_frame(key));
     }
 
-    pub fn on_unload_tick(&mut self, item: ItemId, library: &Library, playback: &Playback) {
-        self.unload.timers.remove(&item);
+    pub fn on_unload_tick(&mut self, item: ItemId, generation: ItemId, library: &Library, playback: &Playback) -> bool {
+        let Some(timer) = take_current(&mut self.unload.timers, &item, generation) else { return false };
+        cancel_timer(Some(timer));
         if self.unload.unloaded.contains_key(&item) || self.unload.waiting.contains_key(&item) {
-            return;
+            return false;
         }
         match self.nodes.get(&item) {
             Some(Node::Video(_)) => self.unload_video_tick(item, library, playback.stop_after),
@@ -117,6 +127,7 @@ impl Engine {
             Some(Node::Scene(_) | Node::Page(_)) => self.unload_drawn_tick(item, playback.stop_after),
             _ => {}
         }
+        return true;
     }
 
     pub fn on_video_frozen(
@@ -264,6 +275,21 @@ pub(super) fn poll_cover(item: ItemId) {
     schedule_timer(COVER_POLL, false, move || Event::CoverTick { item });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CoverProgress {
+    Inactive,
+    Pending,
+    Settled,
+}
+
+fn cover_progress(age: Option<Duration>, drawn: impl FnOnce() -> bool) -> CoverProgress {
+    return match age {
+        None => CoverProgress::Inactive,
+        Some(age) if age >= COVER_LIMIT || drawn() => CoverProgress::Settled,
+        Some(_) => CoverProgress::Pending,
+    };
+}
+
 fn should_unload(paused_seconds: f64, stop_after: u32) -> bool {
     return stop_after > 0 && paused_seconds >= f64::from(stop_after);
 }
@@ -271,6 +297,14 @@ fn should_unload(paused_seconds: f64, stop_after: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_current_cover_settlement_needs_playback_refresh() {
+        assert_eq!(cover_progress(None, || panic!("stale tick")), CoverProgress::Inactive);
+        assert_eq!(cover_progress(Some(Duration::ZERO), || false), CoverProgress::Pending);
+        assert_eq!(cover_progress(Some(Duration::ZERO), || true), CoverProgress::Settled);
+        assert_eq!(cover_progress(Some(COVER_LIMIT), || false), CoverProgress::Settled);
+    }
 
     #[test]
     fn unload_fires_only_after_the_delay() {

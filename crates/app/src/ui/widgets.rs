@@ -584,6 +584,26 @@ pub fn lock_mark(item: &NSMenuItem, icon: Option<&str>, checked: bool) {
     }
 }
 
+pub fn bind_menu_id(item: &NSMenuItem, id: uuid::Uuid) {
+    unsafe { item.setRepresentedObject(Some(&raw(&id.to_string()))) };
+}
+
+pub fn menu_id(item: &NSMenuItem) -> Option<uuid::Uuid> {
+    let value = item.representedObject()?.downcast::<NSString>().ok()?;
+    return value.to_string().parse().ok();
+}
+
+pub fn bind_folder_choice(item: &NSMenuItem, choice: super::state::FolderChoice) {
+    let (tag, represented) = choice.encode();
+    item.setTag(tag);
+    unsafe { item.setRepresentedObject(Some(&raw(&represented))) };
+}
+
+pub fn folder_choice(item: &NSMenuItem) -> Option<super::state::FolderChoice> {
+    let value = item.representedObject()?.downcast::<NSString>().ok()?;
+    return super::state::FolderChoice::decode(item.tag(), &value.to_string());
+}
+
 pub fn menu_item(
     mtm: MainThreadMarker,
     title: &str,

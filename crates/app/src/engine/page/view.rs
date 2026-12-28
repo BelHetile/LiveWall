@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -10,13 +10,13 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSImage, NSView, NSWorkspace};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSError, NSNumber, NSString, NSUUID};
+use objc2_foundation::{NSError, NSNumber, NSString, NSURL, NSUUID};
 use objc2_web_kit::{
     WKAudiovisualMediaTypes, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController,
     WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
-use scene::page::SHIM;
+use scene::page::{self, SHIM};
 use serde_json::Value;
 
 use crate::app::{Event, post};
@@ -143,8 +143,37 @@ impl Listener {
     }
 }
 
+// WebKit compares the main resource to its granted directory. Keep both in the
+// same canonical namespace (for example, /tmp and /private/tmp are aliases on macOS).
+// Never grant access to the parent of an escaped file.
+pub(super) struct Location {
+    folder: PathBuf,
+    file: PathBuf,
+}
+
+impl Location {
+    pub(super) fn resolve(folder: &Path, note: &Value) -> Option<Self> {
+        let folder = folder.canonicalize().ok()?;
+        if !folder.is_dir() {
+            return None;
+        }
+        let file = page::file(&folder, note)?;
+        (file != folder && file.starts_with(&folder)).then_some(Self { folder, file })
+    }
+
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    fn urls(&self) -> (Retained<NSURL>, Retained<NSURL>) {
+        let folder = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&self.folder.to_string_lossy()), true);
+        (file_url(&self.file), folder)
+    }
+}
+
 pub struct PageView {
     web: Retained<WKWebView>,
+    folder: PathBuf,
     mail: Rc<Mail>,
     _listener: Retained<Listener>,
 }
@@ -192,13 +221,7 @@ fn picture(image: *mut NSImage) -> Option<CFRetained<CGImage>> {
 
 impl PageView {
     // The page is there but clear until it is worth looking at.
-    pub fn open(
-        mtm: MainThreadMarker,
-        item: ItemId,
-        host: &NSView,
-        (file, folder): (&Path, &Path),
-        start: &str,
-    ) -> Self {
+    pub(super) fn open(mtm: MainThreadMarker, item: ItemId, host: &NSView, location: Location, start: &str) -> Self {
         let (news, clicked, unanswered) = (RefCell::default(), Cell::default(), Cell::default());
         let mail = Rc::new(Mail { item, news, clicked, unanswered });
         let listener = Listener::new(mtm, Rc::clone(&mail));
@@ -225,11 +248,16 @@ impl PageView {
         );
         web.setAlphaValue(0.0);
         host.addSubview(&web);
+        let (file, grant) = location.urls();
         unsafe {
             web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*listener)));
-            web.loadFileURL_allowingReadAccessToURL(&file_url(file), &file_url(folder));
+            web.loadFileURL_allowingReadAccessToURL(&file, &grant);
         }
-        return Self { web, mail, _listener: listener };
+        return Self { web, folder: location.folder, mail, _listener: listener };
+    }
+
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
     }
 
     pub fn news(&self) -> Vec<News> {
@@ -306,6 +334,35 @@ impl Drop for PageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_page_root_and_file_share_the_canonical_read_grant() {
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temporary project");
+        let root = dir.path().join("project");
+        let nested = root.join("nested");
+        let alias = dir.path().join("alias");
+        let sibling = dir.path().join("project-other");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(nested.join("index.html"), b"<p>local page</p>").unwrap();
+        std::fs::write(sibling.join("index.html"), b"<p>outside page</p>").unwrap();
+        symlink(&root, &alias).unwrap();
+        symlink(sibling.join("index.html"), root.join("escape.html")).unwrap();
+
+        let location = Location::resolve(&alias, &json!({"file": "nested/index.html"})).unwrap();
+        let (file, grant) = location.urls();
+        let canonical = root.canonicalize().unwrap();
+        assert_eq!(location.folder(), canonical);
+        assert!(grant.hasDirectoryPath());
+        assert_eq!(Path::new(&grant.path().unwrap().to_string()), canonical);
+        assert_eq!(Path::new(&file.path().unwrap().to_string()), canonical.join("nested/index.html"));
+        assert!(Location::resolve(&alias, &json!({"file": "escape.html"})).is_none());
+        assert!(Location::resolve(&alias, &json!({"file": "../project-other/index.html"})).is_none());
+    }
 
     #[test]
     fn pages_are_understood() {

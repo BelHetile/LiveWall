@@ -1,5 +1,5 @@
 use crate::i18n::{Arg, text, tr, trf};
-use crate::model::ItemKind;
+use crate::model::{FolderId, ItemId, ItemKind};
 use crate::ui::view::{Item, Library, Target};
 use crate::ui::wall::duration;
 
@@ -12,6 +12,49 @@ pub const TAG_HIDE_FOLDER: isize = 3;
 pub const TAG_RENAME_FOLDER: isize = 4;
 pub const TAG_DELETE_FOLDER: isize = 5;
 pub const TAG_ICON_FOLDER: isize = 6;
+const TAG_FOLDER_ID: isize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderDestination {
+    Unfiled,
+    Folder(FolderId),
+    NewFolder,
+}
+
+// A rendered folder menu must bind both the source wallpaper and the destination UUID.
+// A stale or malformed destination is never interpreted as the explicit Unfiled action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderChoice {
+    pub item: ItemId,
+    pub destination: FolderDestination,
+}
+
+impl FolderChoice {
+    pub fn encode(self) -> (isize, String) {
+        let (tag, folder) = match self.destination {
+            FolderDestination::Unfiled => (TAG_ALL, String::new()),
+            FolderDestination::NewFolder => (TAG_NEW_FOLDER, String::new()),
+            FolderDestination::Folder(id) => (TAG_FOLDER_ID, id.to_string()),
+        };
+        return (tag, format!("{}|{folder}", self.item));
+    }
+
+    pub fn decode(tag: isize, represented: &str) -> Option<Self> {
+        let (item, folder) = represented.split_once('|')?;
+        let item = item.parse().ok()?;
+        let destination = match tag {
+            TAG_ALL if folder.is_empty() => FolderDestination::Unfiled,
+            TAG_NEW_FOLDER if folder.is_empty() => FolderDestination::NewFolder,
+            TAG_FOLDER_ID => FolderDestination::Folder(folder.parse().ok()?),
+            _ => return None,
+        };
+        return Some(Self { item, destination });
+    }
+}
+
+pub fn folder_position(ids: &[FolderId], id: FolderId) -> Option<usize> {
+    return ids.iter().position(|candidate| *candidate == id);
+}
 
 pub fn folder_glyph(library: &Library, folder: usize) -> Option<&'static str> {
     let lock = library.locks.get(folder)?;
@@ -259,6 +302,22 @@ mod tests {
             properties: std::collections::BTreeMap::new(),
             problem: None,
         }
+    }
+
+    #[test]
+    fn folder_menu_choice_requires_original_uuid_and_explicit_unfiled() {
+        let item = uuid::Uuid::new_v4();
+        let folder = uuid::Uuid::new_v4();
+        for destination in [FolderDestination::Unfiled, FolderDestination::NewFolder, FolderDestination::Folder(folder)]
+        {
+            let choice = FolderChoice { item, destination };
+            let (tag, represented) = choice.encode();
+            assert_eq!(FolderChoice::decode(tag, &represented), Some(choice));
+        }
+        assert_eq!(FolderChoice::decode(TAG_FOLDER_ID, &format!("{item}|")), None);
+        assert_eq!(FolderChoice::decode(TAG_ALL, &format!("{item}|{folder}")), None);
+        assert_eq!(FolderChoice::decode(TAG_ALL, ""), None);
+        assert_eq!(FolderChoice::decode(123, &format!("{item}|")), None);
     }
 
     #[test]

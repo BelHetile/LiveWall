@@ -53,10 +53,20 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
-    let stamp = jiff::Timestamp::now().as_second();
+    return damaged_backup_at(path, jiff::Timestamp::now().as_second());
+}
+
+fn damaged_backup_at(path: &Path, stamp: i64) -> io::Result<PathBuf> {
     let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("library");
-    let backup = path.with_file_name(format!("{stem}-damaged-{stamp}.json"));
-    fs::rename(path, &backup)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // Reserve a unique directory on the same volume before the rename. A same-second
+    // recovery must never overwrite an older backup (including an unreadable directory).
+    let reserved = tempfile::Builder::new().prefix(&format!("{stem}-damaged-{stamp}-")).tempdir_in(parent)?.keep();
+    let backup = reserved.join(format!("{stem}-damaged-{stamp}.json"));
+    if let Err(error) = fs::rename(path, &backup) {
+        let _ = fs::remove_dir(&reserved);
+        return Err(error);
+    }
     return Ok(backup);
 }
 
@@ -105,6 +115,87 @@ mod tests {
         let backup = warning.and_then(|warning| warning.backup).expect("backup path");
         save(&path, &library).expect("save");
         assert!(backup.join("kept").exists() && path.is_file());
+    }
+
+    #[test]
+    fn recoveries_at_the_same_timestamp_keep_every_original() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let stamp = 123;
+        fs::write(&path, b"first damaged version").expect("write fixture");
+        let first = damaged_backup_at(&path, stamp).expect("first recovery");
+        fs::write(&path, b"second damaged version").expect("write fixture");
+        let second = damaged_backup_at(&path, stamp).expect("second recovery");
+        assert_ne!(first, second);
+        assert_eq!(fs::read(first).unwrap(), b"first damaged version");
+        assert_eq!(fs::read(second).unwrap(), b"second damaged version");
+        assert!(!path.exists());
+        save(&path, &Settings::default()).expect("restore");
+        assert_eq!(load::<Settings>(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn failed_serialization_never_replaces_the_last_valid_snapshot() {
+        use serde::ser::{Error as _, SerializeMap};
+
+        struct Partial;
+        impl Serialize for Partial {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("partial", &123)?;
+                return Err(S::Error::custom("simulated serialization failure"));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let settings = Settings { muted: true, ..Settings::default() };
+        save(&path, &settings).expect("save original");
+        let before = fs::read(&path).expect("original bytes");
+        assert!(save(&path, &Partial).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(load::<Settings>(&path), (settings, None));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "failed temporary file was left behind");
+    }
+
+    #[test]
+    fn concurrent_readers_only_see_complete_snapshots() {
+        use std::sync::Barrier;
+
+        #[derive(Debug, Default, PartialEq, serde::Deserialize, Serialize)]
+        struct Snapshot {
+            generation: u8,
+            payload: Vec<u8>,
+        }
+        let snapshot = |generation| Snapshot { generation, payload: vec![generation; 4096] };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("snapshot.json");
+        save(&path, &snapshot(0)).expect("initial");
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for generation in 1..=16 {
+                    save(&path, &snapshot(generation)).expect("atomic write");
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..128 {
+                        // Read directly: a malformed transient snapshot must fail the test,
+                        // not be hidden by store::load's damaged-file recovery.
+                        let bytes = fs::read(&path).expect("snapshot always exists");
+                        let actual: Snapshot = serde_json::from_slice(&bytes).expect("whole JSON snapshot");
+                        assert!(actual.generation <= 16);
+                        assert_eq!(actual, snapshot(actual.generation));
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+        assert_eq!(load::<Snapshot>(&path), (snapshot(16), None));
     }
 
     #[test]
