@@ -2348,5 +2348,7 @@
 	<string>Требуется восстановление</string>
 	<key>Removal was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.</key>
 	<string>Удаление не выполнено. Выберите другие обои и повторите попытку, когда изображения рабочего стола можно будет проверить.</string>
+	<key>macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.</key>
+	<string>macOS не предоставила проверяемый идентификатор рабочего пространства (Space). Живые обои могут продолжать работать, но обновление статичных изображений рабочего стола и экрана блокировки в этом пространстве недоступно.</string>
 </dict>
 </plist>

@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,6 +23,7 @@ use objc2_quartz_core::{
     kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCATransitionFade,
 };
 
+use super::wall_layout::{self, Layout as LogicalLayout, LogicalRow};
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, ItemKind};
 use crate::ui::palette::{Theme, is_dark};
@@ -149,12 +149,6 @@ fn list_geometry(width: CGFloat, ranked: bool) -> ListGeometry {
         cell
     });
     ListGeometry { name_x, name_width, art_x: 10.0 + extra, columns }
-}
-
-// Departing rows still in the visible Library may animate out when a filter
-// changes. An item missing from the locked projection must disappear now.
-fn remove_departure(sealing: bool, allowed: Option<&HashSet<ItemId>>, id: ItemId) -> bool {
-    sealing || allowed.is_some_and(|ids| !ids.contains(&id))
 }
 
 #[derive(Clone, Copy)]
@@ -641,7 +635,8 @@ impl TileView {
     fn place(&self, frame: CGRect, list: bool, animate: bool) {
         let ivars = self.ivars();
         ivars.list.set(list);
-        let animate = animate && !ivars.fresh.replace(false);
+        let fresh = ivars.fresh.replace(false);
+        let animate = animate && !fresh;
         let width = frame.size.width;
         let chips = ivars.chips.fittingSize();
         let geometry = list_geometry(width, ivars.details.borrow().as_ref().is_some_and(|details| details.ranked));
@@ -845,26 +840,6 @@ impl TileView {
         }
     }
 
-    fn fade(&self, entering: bool) {
-        let context = if entering { ease_out() } else { ease_in() };
-        let duration = if entering { FADE_IN } else { FADE_OUT };
-        let target = if entering { 1.0 } else { 0.0 };
-        let this = self.retain();
-        let next = this.clone();
-        let go = RcBlock::new(move |animation: NonNull<NSAnimationContext>| {
-            let animation = unsafe { animation.as_ref() };
-            animation.setDuration(duration);
-            animation.setTimingFunction(Some(&context));
-            this.animator().setAlphaValue(target);
-        });
-        if entering {
-            NSAnimationContext::runAnimationGroup(&go);
-            return;
-        }
-        let done = RcBlock::new(move || next.removeFromSuperview());
-        NSAnimationContext::runAnimationGroup_completionHandler(&go, Some(&done));
-    }
-
     fn paint_selection(&self) {
         let ivars = self.ivars();
         let selected = ivars.selected.get();
@@ -973,33 +948,9 @@ fn viewport_changed() {
     if VIEWPORT_PENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    later(|ui, _| {
-        VIEWPORT_PENDING.store(false, Ordering::SeqCst);
-        ui.check_visible_references();
-        ui.update_artwork_demand();
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        super::coalesced_ui_tick(&VIEWPORT_PENDING, |ui, _| ui.reflow_library_viewport());
     });
-}
-
-fn visible_tile_range(
-    count: usize,
-    columns: usize,
-    first_y: f64,
-    stride: f64,
-    origin: f64,
-    height: f64,
-) -> Range<usize> {
-    let columns = columns.max(1);
-    if count == 0 || !stride.is_finite() || stride <= 0.0 || !origin.is_finite() || !height.is_finite() || height <= 0.0
-    {
-        return 0..0;
-    }
-    let rows = count.div_ceil(columns);
-    let limit = f64::from(u32::try_from(rows).unwrap_or(u32::MAX));
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let first = ((origin - first_y) / stride).floor().clamp(0.0, limit) as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let last = ((origin + height - first_y) / stride).ceil().clamp(0.0, limit) as usize;
-    first.saturating_mul(columns).min(count)..last.max(first).saturating_mul(columns).min(count)
 }
 
 fn intersects(a: CGRect, b: CGRect) -> bool {
@@ -1042,14 +993,17 @@ pub struct WallIvars {
     target: Retained<Passive>,
     reorder_line: Retained<objc2_app_kit::NSBox>,
     tiles: RefCell<Vec<Retained<TileView>>>,
-    shown: RefCell<(Vec<ItemId>, bool)>,
-    unlocked: Cell<bool>,
+    logical: RefCell<Vec<LogicalRow>>,
+    projected_filter: RefCell<Option<Filter>>,
+    layout: Cell<LogicalLayout>,
+    selected: Cell<Option<ItemId>>,
     list: Cell<bool>,
     ranked: Cell<bool>,
     calendar: Cell<bool>,
     columns: Cell<usize>,
     keyboard: Cell<bool>,
     last_width: Cell<CGFloat>,
+    last_height: Cell<CGFloat>,
     reference_cursor: Cell<usize>,
 }
 
@@ -1064,7 +1018,7 @@ define_class!(
         fn layout(&self) {
             let () = unsafe { msg_send![super(self), layout] };
             self.place_shade();
-            self.relayout(false, false);
+            self.relayout(false);
             viewport_changed();
         }
 
@@ -1271,7 +1225,8 @@ impl WallView {
         scroll.setAutohidesScrollers(true);
         scroll.setAutomaticallyAdjustsContentInsets(true);
         let document: Retained<DocumentView> = unsafe { msg_send![DocumentView::alloc(mtm), init] };
-        document.setWantsLayer(true);
+        // Only mounted tile/header views need backing layers. The blank
+        // logical document can span thousands of rows without backing pixels.
         scroll.setDocumentView(Some(&document));
         let kinds = kinds_control(mtm, theme, target);
         document.addSubview(&kinds);
@@ -1323,14 +1278,17 @@ impl WallView {
             target: drop_target(mtm, theme),
             reorder_line: widgets::card(mtm, &theme.accent, 2.0),
             tiles: RefCell::new(Vec::new()),
-            shown: RefCell::new((Vec::new(), false)),
-            unlocked: Cell::new(false),
+            logical: RefCell::new(Vec::new()),
+            projected_filter: RefCell::new(None),
+            layout: Cell::new(LogicalLayout::default()),
+            selected: Cell::new(None),
             list: Cell::new(false),
             ranked: Cell::new(false),
             calendar: Cell::new(false),
             columns: Cell::new(1),
             keyboard: Cell::new(false),
             last_width: Cell::new(0.0),
+            last_height: Cell::new(0.0),
             reference_cursor: Cell::new(0),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -1406,30 +1364,24 @@ impl WallView {
 
     fn target(&self) -> Option<usize> {
         let ivars = self.ivars();
-        let tiles = ivars.tiles.borrow();
-        let hovered = tiles.iter().find(|tile| !ivars.keyboard.get() && tile.ivars().hovered.get());
-        return hovered
-            .or_else(|| tiles.iter().find(|tile| tile.ivars().selected.get()))
-            .map(|tile| tile.ivars().index.get());
+        let id = ivars
+            .tiles
+            .borrow()
+            .iter()
+            .find(|tile| !ivars.keyboard.get() && tile.ivars().hovered.get())
+            .map(|tile| tile.ivars().ident)
+            .or(ivars.selected.get())?;
+        super::library_actions::visible_index(id)
     }
 
     fn step(&self, delta: isize) {
         let ivars = self.ivars();
         ivars.keyboard.set(true);
-        let index = {
-            let tiles = ivars.tiles.borrow();
-            for tile in tiles.iter().filter(|tile| tile.ivars().hovered.get()) {
-                tile.hover(false);
-            }
-            let next = match tiles.iter().position(|tile| tile.ivars().selected.get()) {
-                Some(position) => {
-                    position.checked_add_signed(delta).filter(|next| *next < tiles.len()).unwrap_or(position)
-                }
-                None => 0,
-            };
-            tiles.get(next).map(|tile| tile.ivars().index.get())
-        };
-        if let Some(index) = index {
+        for tile in ivars.tiles.borrow().iter().filter(|tile| tile.ivars().hovered.get()) {
+            tile.hover(false);
+        }
+        let next = wall_layout::step(&ivars.logical.borrow(), ivars.selected.get(), delta);
+        if let Some(index) = next.and_then(|row| super::library_actions::visible_index(row.id)) {
             crate::ui::reveal(index);
         }
     }
@@ -1498,74 +1450,56 @@ impl WallView {
         return usize::try_from(segment).ok().and_then(|segment| counted.get(segment)).and_then(|(kind, _)| *kind);
     }
 
-    // A formerly visible list can become sealed even while the global lock flag
-    // stays false. Remove all previous tile views, including outgoing animations,
-    // before showing the new public projection.
-    pub fn visible_reference_ids(&self, library: &Library) -> Vec<ItemId> {
+    pub fn projection_current(&self, filter: &Filter) -> bool {
+        self.ivars().projected_filter.borrow().as_ref() == Some(filter)
+    }
+
+    fn viewport_rows(&self, library: &Library, margin: bool) -> Vec<LogicalRow> {
         let ivars = self.ivars();
-        let tiles = ivars.tiles.borrow();
-        let Some(first) = tiles.first() else { return Vec::new() };
-        let frame = first.frame();
+        let logical = ivars.logical.borrow();
+        let layout = ivars.layout.get();
         let viewport = ivars.scroll.contentView().bounds();
-        let stride = frame.size.height + if ivars.list.get() { 2.0 } else { ROW_GAP };
-        let range = visible_tile_range(
-            tiles.len(),
-            ivars.columns.get(),
-            frame.origin.y,
-            stride,
-            viewport.origin.y,
-            viewport.size.height,
-        );
-        let candidates: Vec<_> = tiles[range]
-            .iter()
-            .filter_map(|tile| {
-                let ivars = tile.ivars();
-                let item = library.items.get(ivars.index.get())?;
-                (item.reference && item.id == ivars.ident && intersects(tile.frame(), viewport))
-                    .then_some((item.id, item.availability))
+        let range = if margin {
+            layout.mount_range(viewport.origin.y, viewport.size.height)
+        } else {
+            layout.visible_range(viewport.origin.y, viewport.size.height)
+        };
+        range
+            .filter_map(|position| {
+                let row = *logical.get(position)?;
+                let item = library.items.get(row.index)?;
+                if item.id != row.id
+                    || (!margin && !layout.frame(position).is_some_and(|frame| intersects(frame, viewport)))
+                {
+                    return None;
+                }
+                Some(row)
+            })
+            .collect()
+    }
+
+    pub fn visible_reference_ids(&self, library: &Library) -> Vec<ItemId> {
+        let candidates: Vec<_> = self
+            .viewport_rows(library, false)
+            .into_iter()
+            .filter_map(|row| {
+                let item = library.items.get(row.index)?;
+                item.reference.then_some((row.id, item.availability))
             })
             .collect();
-        let mut cursor = ivars.reference_cursor.get();
+        let mut cursor = self.ivars().reference_cursor.get();
         let result = super::state::viewport_reference_candidates(&candidates, &mut cursor, MAX_VIEWPORT_REFERENCES);
-        ivars.reference_cursor.set(cursor);
+        self.ivars().reference_cursor.set(cursor);
         result
     }
 
+    // This is the actual native mounted tile count, not the logical library.
     pub fn tile_count(&self) -> usize {
         self.ivars().tiles.borrow().len()
     }
 
     pub fn artwork_ids(&self, library: &Library, margin: bool) -> Vec<ItemId> {
-        let ivars = self.ivars();
-        let tiles = ivars.tiles.borrow();
-        let Some(first) = tiles.first() else { return Vec::new() };
-        let frame = first.frame();
-        let mut viewport = ivars.scroll.contentView().bounds();
-        let stride = frame.size.height + if ivars.list.get() { 2.0 } else { ROW_GAP };
-        if margin {
-            viewport.origin.y -= stride;
-            viewport.size.height += stride * 2.0;
-        }
-        let range = visible_tile_range(
-            tiles.len(),
-            ivars.columns.get(),
-            frame.origin.y,
-            stride,
-            viewport.origin.y,
-            viewport.size.height,
-        );
-        tiles[range]
-            .iter()
-            .filter_map(|tile| {
-                let ivars = tile.ivars();
-                library
-                    .items
-                    .get(ivars.index.get())
-                    .filter(|item| item.id == ivars.ident && intersects(tile.frame(), viewport))
-                    .map(|item| item.id)
-            })
-            .take(super::artwork::MAX_ARTWORK)
-            .collect()
+        self.viewport_rows(library, margin).into_iter().map(|row| row.id).collect()
     }
 
     pub fn playlist_artwork_ids(&self, library: &Library, filter: &Filter) -> Vec<ItemId> {
@@ -1584,10 +1518,9 @@ impl WallView {
 
     pub fn sync_artwork(&self, library: &Library, filter: &Filter, changed: &HashSet<ItemId>) {
         let ivars = self.ivars();
-        let mut remaining = changed.clone();
         for tile in ivars.tiles.borrow().iter() {
             let id = tile.ivars().ident;
-            if !remaining.remove(&id) {
+            if !changed.contains(&id) {
                 continue;
             }
             let image = library
@@ -1596,17 +1529,6 @@ impl WallView {
                 .filter(|item| item.id == id)
                 .and_then(|item| item.image.as_ref());
             tile.sync_artwork(image);
-        }
-        // Ordinary scrolling needs no AppKit subview-array allocation. Clear
-        // a departing animation only when an evicted ID is no longer active.
-        if !remaining.is_empty() {
-            for view in ivars.document.subviews() {
-                if let Some(tile) = view.downcast_ref::<TileView>()
-                    && remaining.contains(&tile.ivars().ident)
-                {
-                    tile.sync_artwork(None);
-                }
-            }
         }
         let Some(list) = filter.playlist.and_then(|id| library.playlist(id)) else { return };
         if list.items.iter().take(4).any(|id| changed.contains(id)) {
@@ -1689,28 +1611,26 @@ impl WallView {
     pub fn discard_playlist_projection(&self) {
         self.release_artwork();
         let ivars = self.ivars();
-        for view in ivars.document.subviews() {
-            if view.downcast_ref::<TileView>().is_some() {
-                view.removeFromSuperview();
-            }
-        }
-        ivars.tiles.borrow_mut().clear();
-        *ivars.shown.borrow_mut() = (Vec::new(), false);
+        ivars.logical.borrow_mut().clear();
+        ivars.projected_filter.borrow_mut().take();
+        ivars.layout.set(LogicalLayout { count: 0, ..ivars.layout.get() });
+        ivars.selected.set(None);
         ivars.playlist.clear();
         ivars.ranked.set(false);
         ivars.calendar.set(false);
     }
 
     pub fn release_artwork(&self) {
-        self.ivars().playlist.release_artwork();
+        let ivars = self.ivars();
+        ivars.playlist.release_artwork();
         self.clear_calendar();
-        crate::engine::layer::without_actions(|| {
-            for view in self.ivars().document.subviews() {
-                if let Some(tile) = view.downcast_ref::<TileView>() {
-                    tile.sync_artwork(None);
-                }
-            }
-        });
+        let tiles = std::mem::take(&mut *ivars.tiles.borrow_mut());
+        // Hiding, occluding or leaving Library releases actual native views,
+        // not just their images. Keep logical order/selection/scroll only.
+        for tile in tiles {
+            tile.sync_artwork(None);
+            tile.removeFromSuperview();
+        }
     }
 
     pub fn reload(
@@ -1721,9 +1641,8 @@ impl WallView {
         selected: Option<usize>,
         theme: &Theme,
     ) {
-        let mtm = self.mtm();
         let ivars = self.ivars();
-        let (scope, list) = (filter.scope, filter.playlist.is_some() || filter.list);
+        let list = filter.playlist.is_some() || filter.list;
         let playlist = filter.playlist.and_then(|id| library.playlist(id));
         let ranked = playlist.is_some();
         let calendar = playlist.is_some_and(|list| {
@@ -1732,15 +1651,6 @@ impl WallView {
                 crate::model::PlaylistSchedule::Daily { .. } | crate::model::PlaylistSchedule::Weekly { .. }
             )
         });
-        let rank_map: HashMap<_, _> = playlist
-            .into_iter()
-            .flat_map(|list| list.items.iter().copied().enumerate().map(|(at, id)| (id, at)))
-            .collect();
-        let schedule = playlist.map(schedule_labels).unwrap_or_default();
-        let current = playlist
-            .filter(|list| library.effective_playlist(library.current) == Some(list.id))
-            .and_then(|_| library.effective(library.current))
-            .map(|index| library.items[index].id);
         let header_changed = (ivars.ranked.replace(ranked) != ranked) | (ivars.calendar.replace(calendar) != calendar);
         ivars.list_header.sync(filter, calendar);
         ivars.reorder_line.setHidden(true);
@@ -1749,61 +1659,19 @@ impl WallView {
         let moved = ivars.playlist.sync(library, playlist, assigned)
             | ivars.overview.sync(library, playlist)
             | self.show_kinds(filter.counts(library), filter.kind);
-        let key = (visible.iter().map(|index| library.items[*index].id).collect::<Vec<_>>(), list);
-        let morph = *ivars.shown.borrow() != key;
-        let sealing = ivars.unlocked.replace(library.unlocked) && !library.unlocked;
-        *ivars.shown.borrow_mut() = key;
-        let allowed: Option<HashSet<_>> =
-            (!library.unlocked).then(|| library.items.iter().map(|item| item.id).collect());
-        if let Some(ids) = &allowed {
-            self.purge_inaccessible_tiles(ids);
-        }
-        self.show_downloads(&library.downloads);
-        let mut previous: HashMap<ItemId, Retained<TileView>> = ivars
-            .tiles
-            .borrow_mut()
-            .drain(..)
-            .map(|tile| {
-                let ident = tile.ivars().ident;
-                return (ident, tile);
+        let mut ids = HashSet::new();
+        let logical: Vec<_> = visible
+            .iter()
+            .filter_map(|index| {
+                let item = library.items.get(*index)?;
+                ids.insert(item.id).then_some(LogicalRow { id: item.id, index: *index })
             })
             .collect();
-        let mut tiles: Vec<Retained<TileView>> = Vec::with_capacity(visible.len());
-        let mut entering: Vec<Retained<TileView>> = Vec::new();
-        for index in visible {
-            let id = library.items[*index].id;
-            let row = RowContext {
-                list,
-                rank: rank_map.get(&id).copied(),
-                current: current == Some(id),
-                schedule: schedule.get(&id).map(String::as_str),
-                calendar,
-            };
-            if let Some(tile) = previous.remove(&id) {
-                tile.content(library, *index, scope, theme);
-                tile.row_details(library, *index, row);
-                tiles.push(tile);
-                continue;
-            }
-            let tile = TileView::new(mtm, *index, library, scope, theme);
-            tile.row_details(library, *index, row);
-            tile.setAlphaValue(0.0);
-            ivars.document.addSubview(&tile);
-            entering.push(tile.clone());
-            tiles.push(tile);
-        }
-        for tile in previous.into_values() {
-            if remove_departure(sealing, allowed.as_ref(), tile.ivars().ident) {
-                tile.removeFromSuperview();
-            } else {
-                tile.fade(false);
-            }
-        }
-        if morph {
-            self.order_tile_subviews(&tiles);
-        }
-        *ivars.tiles.borrow_mut() = tiles;
-        ivars.list.set(list);
+        let morph = ivars.list.replace(list) != list
+            || !ivars.logical.borrow().iter().map(|row| row.id).eq(logical.iter().map(|row| row.id));
+        *ivars.logical.borrow_mut() = logical;
+        ivars.projected_filter.replace(Some(filter.clone()));
+        self.show_downloads(&library.downloads);
         let bare = library.items.is_empty() && playlist.is_none();
         let hint = if playlist.is_some() {
             "Drag wallpapers onto the playlist or use Add to Playlist."
@@ -1814,22 +1682,109 @@ impl WallView {
         self.appear(&ivars.welcome, bare);
         self.appear(&ivars.empty, visible.is_empty() && !bare);
         self.set_selected(selected);
-        self.relayout(morph || moved || header_changed, morph);
-        for tile in entering {
-            tile.fade(true);
+        self.relayout(morph || moved || header_changed);
+        self.mount(library, filter, theme, morph, true);
+    }
+
+    /// Scroll/resize changes mount only current logical viewport rows, without
+    /// rebuilding the library, re-running sorting, or touching other pages.
+    pub fn reflow(&self, library: &Library, filter: &Filter, theme: &Theme) {
+        if self.projection_current(filter) {
+            self.mount(library, filter, theme, false, false);
         }
+    }
+
+    fn mount(&self, library: &Library, filter: &Filter, theme: &Theme, animate: bool, refresh: bool) {
+        let ivars = self.ivars();
+        let layout = ivars.layout.get();
+        let viewport = ivars.scroll.contentView().bounds();
+        let wanted: Vec<_> = {
+            let logical = ivars.logical.borrow();
+            layout
+                .mount_range(viewport.origin.y, viewport.size.height)
+                .filter_map(|position| {
+                    let row = *logical.get(position)?;
+                    library.items.get(row.index).filter(|item| item.id == row.id)?;
+                    Some((position, row))
+                })
+                .collect()
+        };
+        let previous_ids: Vec<_> = ivars.tiles.borrow().iter().map(|tile| tile.ivars().ident).collect();
+        let changed = !previous_ids.iter().copied().eq(wanted.iter().map(|(_, row)| row.id));
+        if !refresh && !changed {
+            for (tile, (position, _)) in ivars.tiles.borrow().iter().zip(&wanted) {
+                Self::place_mounted(tile, layout, *position, ivars.list.get(), false, false);
+            }
+            self.rehover();
+            return;
+        }
+        let wanted_ids: HashSet<_> = wanted.iter().map(|(_, row)| row.id).collect();
+        let mut previous: HashMap<_, _> =
+            std::mem::take(&mut *ivars.tiles.borrow_mut()).into_iter().map(|tile| (tile.ivars().ident, tile)).collect();
+        // Remove departures before allocating replacements. No offscreen fade
+        // or stale private bitmap may create an unbounded retained view pool.
+        previous.retain(|id, tile| {
+            if wanted_ids.contains(id) {
+                return true;
+            }
+            tile.sync_artwork(None);
+            tile.removeFromSuperview();
+            false
+        });
+        let playlist = filter.playlist.and_then(|id| library.playlist(id));
+        let rank_map: HashMap<_, _> = playlist
+            .into_iter()
+            .flat_map(|list| list.items.iter().copied().enumerate().map(|(at, id)| (id, at)))
+            .collect();
+        let schedule = playlist.map(schedule_labels).unwrap_or_default();
+        let current = playlist
+            .filter(|list| library.effective_playlist(library.current) == Some(list.id))
+            .and_then(|_| library.effective(library.current))
+            .map(|index| library.items[index].id);
+        let mut tiles = Vec::with_capacity(wanted.len());
+        let list = ivars.list.get();
+        for (position, logical) in wanted {
+            let row = RowContext {
+                list,
+                rank: rank_map.get(&logical.id).copied(),
+                current: current == Some(logical.id),
+                schedule: schedule.get(&logical.id).map(String::as_str),
+                calendar: ivars.calendar.get(),
+            };
+            let (tile, fresh) = if let Some(tile) = previous.remove(&logical.id) {
+                if refresh {
+                    tile.content(library, logical.index, filter.scope, theme);
+                    tile.row_details(library, logical.index, row);
+                }
+                (tile, false)
+            } else {
+                let tile = TileView::new(self.mtm(), logical.index, library, filter.scope, theme);
+                tile.row_details(library, logical.index, row);
+                ivars.document.addSubview(&tile);
+                (tile, true)
+            };
+            tile.set_selected(ivars.selected.get() == Some(logical.id));
+            Self::place_mounted(&tile, layout, position, list, animate && !fresh, refresh);
+            tiles.push(tile);
+        }
+        if changed {
+            self.order_tile_subviews(&tiles);
+        }
+        *ivars.tiles.borrow_mut() = tiles;
         self.rehover();
     }
 
-    fn purge_inaccessible_tiles(&self, ids: &HashSet<ItemId>) {
-        // Previous filter animations can outlive their entries in `tiles`.
-        // Purge them as well if a folder became private while already locked.
-        for view in self.ivars().document.subviews() {
-            if let Some(tile) = view.downcast_ref::<TileView>()
-                && remove_departure(false, Some(ids), tile.ivars().ident)
-            {
-                tile.removeFromSuperview();
-            }
+    fn place_mounted(
+        tile: &TileView,
+        layout: LogicalLayout,
+        position: usize,
+        list: bool,
+        animate: bool,
+        refresh: bool,
+    ) {
+        let Some(frame) = layout.frame(position) else { return };
+        if refresh || tile.frame() != frame || tile.ivars().list.get() != list || tile.ivars().fresh.get() {
+            tile.place(frame, list, animate);
         }
     }
 
@@ -1837,12 +1792,8 @@ impl WallView {
         // AppKit/AX traverses subviews in their actual order. Moving frames
         // alone leaves VoiceOver reading an old playlist order after a swap.
         let document = &self.ivars().document;
-        let active: HashSet<_> = tiles.iter().map(|tile| tile.ivars().ident).collect();
-        let mut ordered: Vec<Retained<NSView>> = document
-            .subviews()
-            .into_iter()
-            .filter(|view| view.downcast_ref::<TileView>().is_none_or(|tile| !active.contains(&tile.ivars().ident)))
-            .collect();
+        let mut ordered: Vec<Retained<NSView>> =
+            document.subviews().into_iter().filter(|view| view.downcast_ref::<TileView>().is_none()).collect();
         ordered.extend(tiles.iter().map(|tile| widgets::view(tile)));
         document.setSubviews(&NSArray::from_retained_slice(&ordered));
     }
@@ -1921,14 +1872,23 @@ impl WallView {
     }
 
     pub fn set_selected(&self, selected: Option<usize>) {
-        for tile in self.ivars().tiles.borrow().iter() {
-            tile.set_selected(Some(tile.ivars().index.get()) == selected);
+        let ivars = self.ivars();
+        let id =
+            selected.and_then(|index| ivars.logical.borrow().iter().find(|row| row.index == index).map(|row| row.id));
+        ivars.selected.set(id);
+        for tile in ivars.tiles.borrow().iter() {
+            tile.set_selected(id == Some(tile.ivars().ident));
         }
     }
 
     pub fn reveal(&self, index: usize) {
         let ivars = self.ivars();
-        let frame = ivars.tiles.borrow().iter().find(|tile| tile.ivars().index.get() == index).map(|tile| tile.frame());
+        let frame = ivars
+            .logical
+            .borrow()
+            .iter()
+            .position(|row| row.index == index)
+            .and_then(|position| ivars.layout.get().frame(position));
         if let Some(frame) = frame {
             let clip = ivars.scroll.contentView();
             let visible = clip.bounds();
@@ -1951,6 +1911,14 @@ impl WallView {
                     SCROLL_MIN + ((origin - visible.origin.y).abs() / span).min(1.0) * (SCROLL_MAX - SCROLL_MIN);
                 let scroll = ivars.scroll.clone();
                 let target = CGPoint::new(visible.origin.x, origin);
+                if (origin - visible.origin.y).abs() > span {
+                    // A long reveal may jump thousands of logical rows; do
+                    // not animate across a sea of intentionally absent views.
+                    clip.scrollToPoint(target);
+                    scroll.reflectScrolledClipView(&clip);
+                    viewport_changed();
+                    return;
+                }
                 let wall = self.retain();
                 let group = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
                     let context = unsafe { context.as_ref() };
@@ -1959,30 +1927,43 @@ impl WallView {
                     clip.animator().setBoundsOrigin(target);
                     scroll.reflectScrolledClipView(&clip);
                 });
-                let done = RcBlock::new(move || wall.rehover());
+                let done = RcBlock::new(move || {
+                    wall.rehover();
+                    viewport_changed();
+                });
                 NSAnimationContext::runAnimationGroup_completionHandler(&group, Some(&done));
             }
         }
         self.rehover();
     }
 
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn relayout(&self, force: bool, animate: bool) {
+    fn relayout(&self, force: bool) {
         let ivars = self.ivars();
-        let width = ivars.scroll.contentSize().width;
-        if !force && (width - ivars.last_width.get()).abs() < 0.5 {
+        let room = ivars.scroll.contentSize();
+        let width = room.width;
+        if !force && (width - ivars.last_width.get()).abs() < 0.5 && (room.height - ivars.last_height.get()).abs() < 0.5
+        {
             return;
         }
         ivars.last_width.set(width);
-        let tiles = ivars.tiles.borrow();
+        ivars.last_height.set(room.height);
         let usable = (width - PADDING * 2.0).max(MIN_TILE);
         let list = ivars.list.get();
         let (columns, tile, height, gap) = if list {
             (1, usable, ROW_HEIGHT, 2.0)
         } else {
-            let columns = ((usable + COLUMN_GAP) / (MIN_TILE + COLUMN_GAP)).floor().max(1.0);
-            let tile = (usable - COLUMN_GAP * (columns - 1.0)) / columns;
-            (columns as usize, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
+            let columns = wall_layout::grid_columns(
+                usable,
+                room.height,
+                MIN_TILE,
+                COLUMN_GAP,
+                TILE_ASPECT,
+                LABEL_HEIGHT,
+                ROW_GAP,
+            );
+            let count = f64::from(u32::try_from(columns).unwrap_or(1));
+            let tile = (usable - COLUMN_GAP * (count - 1.0)) / count;
+            (columns, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
         };
         ivars.columns.set(columns);
         let header_room = if ivars.playlist.view.isHidden() { 0.0 } else { PLAYLIST_ROOM };
@@ -1996,22 +1977,19 @@ impl WallView {
         let top = playlist_room + if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
         ivars.list_header.place(usable, top, list, ivars.ranked.get());
         let top = top + if list { 30.0 } else { 0.0 };
-        for (position, view) in tiles.iter().enumerate() {
-            let column = (position % columns) as CGFloat;
-            let row = (position / columns) as CGFloat;
-            view.place(
-                CGRect::new(
-                    CGPoint::new(PADDING + column * (tile + COLUMN_GAP), top + row * (height + gap)),
-                    CGSize::new(tile, if list { ROW_HEIGHT } else { height }),
-                ),
-                list,
-                animate,
-            );
-        }
-        let rows = tiles.len().div_ceil(columns) as CGFloat;
-        let total = top + rows * (height + gap) + PADDING + player::ROOM;
-        let visible = ivars.scroll.contentSize().height;
-        ivars.document.setFrameSize(CGSize::new(width, total.max(visible)));
+        let layout = LogicalLayout {
+            columns,
+            count: ivars.logical.borrow().len(),
+            left: PADDING,
+            top,
+            tile_width: tile,
+            tile_height: height,
+            column_gap: COLUMN_GAP,
+            row_gap: gap,
+        };
+        ivars.layout.set(layout);
+        let total = layout.document_height(PADDING + player::ROOM);
+        ivars.document.setFrameSize(CGSize::new(width, total.max(room.height)));
     }
 }
 
@@ -2019,22 +1997,22 @@ impl WallView {
 mod list_tests {
     use super::*;
     #[test]
-    fn departing_tile_never_fades_after_disappearing_from_locked_projection() {
+    fn hidden_rows_never_enter_a_new_logical_mount() {
         let public = ItemId::new_v4();
         let newly_private = ItemId::new_v4();
-        let allowed = HashSet::from([public]);
-        assert!(!remove_departure(false, Some(&allowed), public));
-        assert!(remove_departure(false, Some(&allowed), newly_private));
-        assert!(remove_departure(true, Some(&allowed), public));
-        assert!(!remove_departure(false, None, newly_private));
+        let logical = [LogicalRow { id: public, index: 0 }];
+        let layout = LogicalLayout { count: logical.len(), ..LogicalLayout::default() };
+        let mounted: Vec<_> = logical[layout.mount_range(0.0, 100.0)].iter().map(|row| row.id).collect();
+        assert_eq!(mounted, vec![public]);
+        assert!(!mounted.contains(&newly_private));
     }
 
     #[test]
     fn visible_range_is_bounded_by_actual_grid_viewport_and_never_uses_hidden_rows() {
-        assert_eq!(visible_tile_range(1000, 4, 50.0, 120.0, 290.0, 240.0), 8..16);
-        assert_eq!(visible_tile_range(1000, 4, 50.0, 120.0, 0.0, 40.0), 0..0);
-        assert_eq!(visible_tile_range(1000, 1, 200.0, 80.0, 80000.0, 200.0), 997..1000);
-        assert_eq!(visible_tile_range(0, 0, 0.0, 0.0, 0.0, 0.0), 0..0);
+        assert_eq!(wall_layout::row_range(1000, 4, 50.0, 120.0, 290.0, 240.0), 8..16);
+        assert_eq!(wall_layout::row_range(1000, 4, 50.0, 120.0, 0.0, 40.0), 0..0);
+        assert_eq!(wall_layout::row_range(1000, 1, 200.0, 80.0, 80000.0, 200.0), 997..1000);
+        assert_eq!(wall_layout::row_range(0, 0, 0.0, 0.0, 0.0, 0.0), 0..0);
     }
 
     #[test]

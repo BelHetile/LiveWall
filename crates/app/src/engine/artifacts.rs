@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::control::ControlLock;
-use crate::engine::{desktop::Mode, source::Source, still};
+use crate::engine::{
+    desktop::{Mode, exact_space_uuid, setter_space},
+    source::Source,
+    still,
+};
 use crate::model::{Item, ItemId, ItemKind, Library, MediaRoot, SourceFingerprint};
 use crate::paths::{DirKind, Paths, Visibility};
 
@@ -193,7 +197,7 @@ impl Ledger {
             let target = &lease.target;
             if target.display_id == 0
                 || target.display_uuid.is_empty()
-                || target.space.is_empty()
+                || !setter_space(target.mode, &target.space)
                 || !targets.insert((
                     target.display_id,
                     target.display_uuid.as_str(),
@@ -227,8 +231,7 @@ impl Ledger {
         if token.is_nil()
             || target.display_id == 0
             || target.display_uuid.is_empty()
-            || target.space.is_empty()
-            || (target.mode == Mode::PerSpace && target.space == "*")
+            || !setter_space(target.mode, &target.space)
             || artifact.as_ref().is_some_and(|path| expected.as_ref() != Some(path))
         {
             return false;
@@ -262,7 +265,7 @@ impl Ledger {
     /// display/Space and the same generation. Fallback `*` cannot establish
     /// a particular Space, so it never proves a release.
     pub(super) fn confirm(&mut self, target: &LeaseTarget, token: Uuid, observed: &str) -> bool {
-        if target.space == "*" {
+        if !exact_space_uuid(&target.space) {
             return false;
         }
         let Some(lease) = self.leases.iter_mut().find(|lease| &lease.target == target) else {
@@ -895,6 +898,19 @@ mod tests {
         assert!(ledger.begin(screen.clone(), generation, Some("/owned.png".into()), Some("/owned.png".into())));
         assert!(!ledger.confirm(&screen, generation, "/owned.png"));
         assert!(ledger.leased("/owned.png"));
+    }
+
+    #[test]
+    fn empty_native_space_cannot_record_a_lease_or_confirm_release() {
+        let mut ledger = Ledger::new(Uuid::new_v4(), &Library::default());
+        let generation = Uuid::new_v4();
+        for mode in [Mode::PerSpace, Mode::Screen] {
+            let empty = LeaseTarget { mode, space: String::new(), ..target() };
+            assert!(!ledger.begin(empty.clone(), generation, Some("/owned.png".into()), Some("/owned.png".into())));
+            assert!(!ledger.confirm(&empty, generation, "/owned.png"));
+        }
+        assert!(ledger.pending().is_empty());
+        assert!(!ledger.leased("/owned.png"));
     }
 
     #[test]

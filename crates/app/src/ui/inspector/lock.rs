@@ -235,6 +235,7 @@ pub struct Panel {
     pub view: Retained<NSStackView>,
     image: Retained<NSImageView>,
     state: Retained<NSTextField>,
+    identity_warning: Retained<NSTextField>,
     help: Retained<NSTextField>,
     progress: Retained<NSTextField>,
     follow: Retained<NSButton>,
@@ -308,9 +309,18 @@ fn sample_strip(mtm: MainThreadMarker, target: &AnyObject) -> ([Thumb; COUNT], R
     (thumbs, samples_row)
 }
 
+fn identity_warning_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = widgets::label(mtm, "", 11.0, &Weight::Medium, &NSColor::systemOrangeColor());
+    label.setMaximumNumberOfLines(0);
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    label.setHidden(true);
+    label
+}
+
 impl Panel {
     pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Self {
         let state = widgets::label(mtm, "", 13.0, &Weight::Semibold, &NSColor::labelColor());
+        let identity_warning = identity_warning_label(mtm);
         let (image, clock) = preview_controls(mtm);
         let help = widgets::label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         help.setMaximumNumberOfLines(0);
@@ -352,6 +362,7 @@ impl Panel {
             mtm,
             &[
                 &state,
+                &identity_warning,
                 &image,
                 &clock,
                 &help,
@@ -367,7 +378,7 @@ impl Panel {
             7.0,
         );
         view.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
-        for child in [&*image as &NSView, &help, &row, &progress] {
+        for child in [&*image as &NSView, &identity_warning, &help, &row, &progress] {
             child.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
             child.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
         }
@@ -376,6 +387,7 @@ impl Panel {
             view,
             image,
             state,
+            identity_warning,
             help,
             progress,
             follow,
@@ -436,6 +448,9 @@ impl Panel {
         self.image.setImage(None);
         self.progress.setStringValue(&widgets::raw(""));
         self.state.setStringValue(&widgets::raw(""));
+        self.identity_warning.setStringValue(&widgets::raw(""));
+        self.identity_warning.setToolTip(None);
+        self.identity_warning.setHidden(true);
         self.help.setStringValue(&widgets::raw(""));
         self.time.setStringValue(&widgets::raw(""));
         for thumb in &mut self.thumbs {
@@ -448,6 +463,14 @@ impl Panel {
         self.follow.setEnabled(false);
         self.other.setEnabled(false);
         self.import_state.setHidden(true);
+    }
+
+    fn sync_identity_warning(&self) {
+        let warning = app::with(|app| app.desktop_identity_warning()).flatten();
+        let text = warning.map(widgets::ns);
+        self.identity_warning.setStringValue(text.as_deref().unwrap_or(&widgets::raw("")));
+        self.identity_warning.setToolTip(text.as_deref());
+        self.identity_warning.setHidden(warning.is_none());
     }
 
     pub fn sync(&mut self, library: &Library, item: &Item, active: bool, current_time: Option<f64>) {
@@ -463,6 +486,7 @@ impl Panel {
             revision.as_ref().is_some_and(|revision| app::with(|app| revision.still_visible(app)).unwrap_or(false));
         if !safe {
             self.release();
+            self.sync_identity_warning();
             let busy = app::with(|app| app.storage_busy()).unwrap_or(false);
             self.help.setStringValue(&widgets::ns(if busy {
                 "Storage migration is in progress."
@@ -492,6 +516,7 @@ impl Panel {
         if !changed && self.active {
             self.sync_other(library, item);
             self.state.setStringValue(&widgets::ns(state));
+            self.sync_identity_warning();
             if !real_timed && !matches!(item.kind, ItemKind::Gif | ItemKind::Scene) {
                 self.image.setImage(item.image.as_deref());
             }
@@ -506,6 +531,7 @@ impl Panel {
         self.scene_assets = assets;
         self.playable = item.playable;
         self.state.setStringValue(&widgets::ns(state));
+        self.sync_identity_warning();
         self.follow.setEnabled(library.lock_explicit);
         self.sync_other(library, item);
         self.row.setHidden(!real_timed);

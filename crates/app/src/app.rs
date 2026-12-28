@@ -648,7 +648,11 @@ impl App {
             Event::PersistenceRecovery => self.freeze_persistence(),
             Event::ReferenceReconcile => self.reconcile_reference_changes(),
             Event::ReferenceTick => self.refresh_active_references(),
-            Event::ReferenceChecked { key, result } => self.reference_checked(&key, result),
+            Event::ReferenceChecked { key, result } => {
+                if !self.reference_checked(&key, result) {
+                    return;
+                }
+            }
             Event::ReferenceImportDone { staged, folder, reply } => {
                 self.pending_imports = self.pending_imports.saturating_sub(1);
                 let response = self.finish_reference_import(staged, folder);
@@ -2313,6 +2317,10 @@ impl App {
         let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
         let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(0);
         return (spaces, current);
+    }
+
+    pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
+        self.engine.desktop_identity_warning()
     }
 
     fn current_space(&self) -> Option<String> {

@@ -25,7 +25,9 @@ const MANAGED_ONLY: &str =
 
 #[derive(Default)]
 pub(super) struct ReferenceWork {
-    pending: RefCell<HashSet<ItemId>>,
+    // A permit belongs to one exact observed-source attempt, not merely the
+    // item UUID. A stale duplicate must never free its successor's slot.
+    pending: RefCell<HashMap<ItemId, Uuid>>,
     checked: RefCell<HashMap<ItemId, Instant>>,
     mutations: HashSet<ItemId>,
     timer: Option<Retained<NSTimer>>,
@@ -53,14 +55,52 @@ impl ReferenceWork {
         self.reconcile_queued = false;
         std::mem::take(&mut self.reconcile)
     }
-    fn settle_check(&self, id: ItemId, current: bool) {
-        self.pending.borrow_mut().remove(&id);
-        if current {
-            self.checked.borrow_mut().insert(id, Instant::now());
-        } else {
-            self.checked.borrow_mut().remove(&id);
+    fn admit_check(&self, key: &ReferenceKey) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.len() >= MAX_PENDING || pending.contains_key(&key.id) {
+            return false;
         }
+        pending.insert(key.id, key.attempt);
+        true
     }
+
+    fn owns_check(&self, key: &ReferenceKey) -> bool {
+        self.pending.borrow().get(&key.id) == Some(&key.attempt)
+    }
+
+    fn settle_check(&self, key: &ReferenceKey, current: bool) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.get(&key.id) != Some(&key.attempt) {
+            return false;
+        }
+        pending.remove(&key.id);
+        drop(pending);
+        if current {
+            self.checked.borrow_mut().insert(key.id, Instant::now());
+        } else {
+            self.checked.borrow_mut().remove(&key.id);
+        }
+        true
+    }
+
+    fn observe_availability(&mut self, id: ItemId, before: Availability, desired: Availability) -> ObservationChange {
+        if before == desired {
+            return ObservationChange::Unchanged;
+        }
+        if desired == Availability::Available {
+            self.invalidated.remove(&id);
+        } else {
+            self.invalidated.insert(id);
+        }
+        if self.queue_reconcile(id) { ObservationChange::Schedule } else { ObservationChange::Coalesced }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservationChange {
+    Unchanged,
+    Coalesced,
+    Schedule,
 }
 
 pub enum Observed {
@@ -74,14 +114,23 @@ pub struct ReferenceKey {
     id: ItemId,
     path: String,
     fingerprint: SourceFingerprint,
+    attempt: Uuid,
 }
 
 impl ReferenceKey {
     fn capture(item: &Item) -> Option<Self> {
-        Some(Self { id: item.id, path: item.path.clone(), fingerprint: *item.source_fingerprint()? })
+        Some(Self {
+            id: item.id,
+            path: item.path.clone(),
+            fingerprint: *item.source_fingerprint()?,
+            attempt: Uuid::new_v4(),
+        })
     }
     fn matches(&self, item: &Item) -> bool {
         self.id == item.id && self.path == item.path && item.source_fingerprint() == Some(&self.fingerprint)
+    }
+    fn current<'a>(&self, library: &'a crate::model::Library) -> Option<&'a Item> {
+        library.items.iter().find(|item| self.matches(item) && !library.is_private(item))
     }
 }
 
@@ -166,6 +215,23 @@ fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>) ->
         .collect()
 }
 
+// Passive library validation needs no engine rebuild when there is no raw
+// assignment or rotation, nor any live/orphan renderer left to reconcile.
+// A bound empty playlist counts as an assignment, unlike a bare geometry row.
+fn reference_runtime_needed(
+    placement: &crate::model::Placement,
+    auto_rotate: bool,
+    renderer_active: impl FnOnce() -> bool,
+) -> bool {
+    let assigned = |value: &crate::model::Assignment| value.item.is_some() || value.playlist.is_some();
+    auto_rotate
+        || assigned(&placement.default)
+        || placement.spaces.values().any(assigned)
+        || placement.lock.is_some()
+        || placement.shortcut_lock_back.is_some()
+        || renderer_active()
+}
+
 fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
     item.kind.supports_reference()
         && item.source_fingerprint().is_some_and(|expected| {
@@ -220,7 +286,6 @@ impl App {
         if self.references.queue_reconcile(id) {
             post(Event::ReferenceReconcile);
         }
-        crate::ui::changed();
     }
 
     pub(super) fn reconcile_reference_changes(&mut self) {
@@ -228,14 +293,23 @@ impl App {
         if changed.is_empty() || self.storage_busy() || self.stopped {
             return;
         }
-        for id in changed {
-            self.engine.forget(id);
+        if reference_runtime_needed(&self.library.placement, self.settings.auto_rotate, || {
+            self.engine.playing_count() != 0
+                || !self.engine.node_summary().is_empty()
+                || self.engine.windows().iter().any(|window| window.item.is_some())
+                || self.showing_item().is_some()
+        }) {
+            for id in changed {
+                self.engine.forget(id);
+            }
+            if self.repair_playlist_assignments() {
+                self.persist_library();
+            }
+            self.restart_rotation();
+            self.reapply();
         }
-        if self.repair_playlist_assignments() {
-            self.persist_library();
-        }
-        self.restart_rotation();
-        self.reapply();
+        // Only actual observed availability/metadata changes rebuild the
+        // projection, not each worker's release of a queue permit.
         crate::ui::changed();
     }
 
@@ -244,7 +318,7 @@ impl App {
             return;
         }
         let now = Instant::now();
-        let mut pending = self.references.pending.borrow_mut();
+        let pending = self.references.pending.borrow();
         let checked = self.references.checked.borrow();
         if pending.len() >= MAX_PENDING {
             return;
@@ -255,11 +329,13 @@ impl App {
             .iter()
             .copied()
             .filter(|id| {
-                !pending.contains(id)
+                !pending.contains_key(id)
                     && !self.references.mutations.contains(id)
                     && checked.get(id).is_none_or(|stamp| now.saturating_duration_since(*stamp) >= CHECK_INTERVAL)
             })
             .collect();
+        drop(checked);
+        drop(pending);
         if candidates.is_empty() {
             return;
         }
@@ -272,14 +348,14 @@ impl App {
             .collect();
         let states = external.iter().map(|(id, item)| (*id, item.availability)).collect();
         for id in prioritized_checks(ids, &states) {
-            if pending.len() >= MAX_PENDING {
+            if self.references.pending.borrow().len() >= MAX_PENDING {
                 break;
             }
             let Some(item) = external.get(&id).map(|item| (*item).clone()) else {
                 continue;
             };
             let Some(key) = ReferenceKey::capture(&item) else { continue };
-            if !pending.insert(id) {
+            if !self.references.admit_check(&key) {
                 continue;
             }
             let paths = self.paths.clone();
@@ -432,24 +508,23 @@ impl App {
         self.request_reference_checks(ids);
     }
 
-    pub(super) fn reference_checked(&mut self, key: &ReferenceKey, result: Observed) {
-        // Even an unchanged completion frees a slot for a newly visible or
-        // selected Unknown source. UI refresh is coalesced, and hidden windows
-        // do not request these checks. No extra periodic poll is armed.
-        crate::ui::changed();
-        if self.storage_busy() || self.references.mutations.contains(&key.id) {
-            self.references.settle_check(key.id, false);
-            return;
+    pub(super) fn reference_checked(&mut self, key: &ReferenceKey, result: Observed) -> bool {
+        // Reject duplicate/foreign attempt completions before any model or
+        // cooldown effect. A real permit release only asks the currently
+        // visible viewport to refill its bounded reference demand.
+        if !self.references.owns_check(key) {
+            return false;
         }
-        let Some(old) =
-            self.library.items.iter().find(|item| key.matches(item) && !self.library.is_private(item)).cloned()
-        else {
-            // Removed or relinked while the worker was in flight. Never restore
-            // stale cooldown state for the old source/UUID.
-            self.references.settle_check(key.id, false);
-            return;
+        let old = if self.storage_busy() || self.references.mutations.contains(&key.id) {
+            None
+        } else {
+            key.current(&self.library).cloned()
         };
-        self.references.settle_check(key.id, true);
+        if !self.references.settle_check(key, old.is_some()) {
+            return false;
+        }
+        crate::ui::reference_slot_available();
+        let Some(old) = old else { return false };
         let desired = match result {
             Observed::Unchanged if import::reference_matches(Path::new(&key.path), &key.fingerprint) => {
                 Availability::Available
@@ -462,7 +537,7 @@ impl App {
                 }) {
                     let updated = preserve(media, &old);
                     if self.commit_reference(&old, updated).is_ok() {
-                        return;
+                        return true;
                     }
                 }
                 Availability::Unavailable
@@ -478,20 +553,19 @@ impl App {
                 }
             }
         };
-        if old.availability != desired {
+        let change = self.references.observe_availability(key.id, old.availability, desired);
+        if change != ObservationChange::Unchanged {
             if let Some(item) = self.library.items.iter_mut().find(|item| key.matches(item)) {
                 item.availability = desired;
-            }
-            if desired == Availability::Available {
-                self.references.invalidated.remove(&key.id);
-            } else {
-                self.references.invalidated.insert(key.id);
             }
             if desired == Availability::Unavailable {
                 self.engine.forget(key.id);
             }
-            self.queue_reference_reconcile(key.id);
+            if change == ObservationChange::Schedule {
+                post(Event::ReferenceReconcile);
+            }
         }
+        change != ObservationChange::Unchanged
     }
 
     fn commit_reference(&mut self, old: &Item, replacement: Item) -> Result<Response, Response> {
@@ -931,6 +1005,81 @@ use serde_json::json;
 mod tests {
     use super::*;
 
+    fn test_key(id: ItemId) -> ReferenceKey {
+        ReferenceKey {
+            id,
+            path: format!("/synthetic/{id}.png"),
+            fingerprint: SourceFingerprint {
+                identity: crate::model::SourceIdentity { device: 1, inode: 2, birth: None },
+                size: 12,
+                modified: crate::model::FileTime { seconds: 100, nanoseconds: 0 },
+            },
+            attempt: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn unchanged_completion_has_no_model_reconcile_and_duplicate_never_steals_new_permit() {
+        let mut work = ReferenceWork::default();
+        let id = Uuid::new_v4();
+        let old = test_key(id);
+        let next = test_key(id);
+        assert!(work.admit_check(&old));
+        assert!(!work.admit_check(&next));
+        assert!(work.settle_check(&old, true));
+        let cooldown = work.checked.borrow()[&id];
+        assert_eq!(
+            work.observe_availability(id, Availability::Available, Availability::Available),
+            ObservationChange::Unchanged
+        );
+        assert!(!work.reconcile_queued && work.reconcile.is_empty() && work.invalidated.is_empty());
+        assert!(work.admit_check(&next));
+        assert!(!work.owns_check(&old));
+        assert!(!work.settle_check(&old, false));
+        assert!(work.owns_check(&next));
+        assert_eq!(work.checked.borrow()[&id], cooldown);
+        assert!(work.settle_check(&next, true));
+        assert_eq!(
+            work.observe_availability(id, Availability::Available, Availability::Unavailable),
+            ObservationChange::Schedule
+        );
+        assert_eq!(
+            work.observe_availability(id, Availability::Unavailable, Availability::Unavailable),
+            ObservationChange::Unchanged
+        );
+        assert_eq!(
+            work.observe_availability(id, Availability::Unavailable, Availability::Available),
+            ObservationChange::Coalesced
+        );
+        assert_eq!(work.take_reconcile(), HashSet::from([id]));
+        assert!(work.invalidated.is_empty());
+    }
+
+    #[test]
+    fn reference_library_only_reconcile_skips_runtime_only_when_every_assignment_and_renderer_empty() {
+        let mut placement = crate::model::Placement::default();
+        let id = Uuid::new_v4();
+        assert!(!reference_runtime_needed(&placement, false, || false));
+        assert!(reference_runtime_needed(&placement, true, || false));
+        assert!(reference_runtime_needed(&placement, false, || true));
+        placement.default.item = Some(id);
+        assert!(reference_runtime_needed(&placement, false, || false));
+        placement.default.item = None;
+        placement.default.playlist = Some(Uuid::new_v4());
+        assert!(reference_runtime_needed(&placement, false, || false));
+        placement.default.playlist = None;
+        placement
+            .spaces
+            .insert("space".into(), crate::model::Assignment { playlist: Some(Uuid::new_v4()), ..Default::default() });
+        assert!(reference_runtime_needed(&placement, false, || false));
+        placement.spaces.clear();
+        placement.lock = Some(LockAssignment { item: id, time: 0.0 });
+        assert!(reference_runtime_needed(&placement, false, || false));
+        placement.lock = None;
+        placement.shortcut_lock_back = Some(LockAssignment { item: id, time: 0.0 });
+        assert!(reference_runtime_needed(&placement, false, || false));
+    }
+
     #[test]
     fn bounded_candidates_do_not_starve_later_unknown_references() {
         let ids: Vec<_> = (1..=34).map(Uuid::from_u128).collect();
@@ -971,12 +1120,15 @@ mod tests {
             work.invalidated.insert(*id);
             work.queue_reconcile(*id);
         }
-        work.pending.borrow_mut().extend(ids.iter().take(MAX_PENDING).copied());
+        let keys: Vec<_> = ids.iter().copied().take(MAX_PENDING).map(test_key).collect();
+        for key in &keys {
+            assert!(work.admit_check(key));
+        }
         work.prune(&crate::model::Library::default());
         assert!(work.checked.borrow().is_empty() && work.invalidated.is_empty() && work.reconcile.is_empty());
         assert_eq!(work.pending.borrow().len(), MAX_PENDING);
-        for id in ids.iter().take(MAX_PENDING) {
-            work.settle_check(*id, false);
+        for key in &keys {
+            assert!(work.settle_check(key, false));
         }
         assert!(work.pending.borrow().is_empty() && work.checked.borrow().is_empty());
         assert!(work.take_reconcile().is_empty());
@@ -1055,3 +1207,7 @@ mod tests {
         assert_eq!(result.width, 300);
     }
 }
+
+#[cfg(test)]
+#[path = "reference_stress.rs"]
+mod reference_stress;

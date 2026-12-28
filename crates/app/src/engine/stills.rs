@@ -409,6 +409,10 @@ impl Engine {
         return self.desktop.report(self.mtm, &self.desktop_targets());
     }
 
+    pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
+        self.desktop.identity_warning(&self.desktop_targets())
+    }
+
     pub fn restore_desktop(&mut self) {
         self.desktop.restore(self.mtm);
     }
@@ -513,6 +517,12 @@ impl Engine {
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
+            // The live layer and media preview have their own render path.
+            // Avoid preparing a desktop-only still that cannot be assigned.
+            // Keep explicit Lock still generation for its local UI preview.
+            if lock_source.is_none() && !self.desktop.can_request(target) {
+                continue;
+            }
             let desktop = library.effective_wallpaper(Some(&target.space), self.reveal, self.unlocked);
             let chosen = if let Some((item, time, source)) = &lock_source {
                 Some((*item, *time, source.clone(), true))

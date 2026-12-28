@@ -10,7 +10,7 @@ use super::{
 
 const DEFAULT_SEED: u32 = 0x7d13_04cb;
 const STEPS: usize = 256;
-const SPACES: [&str; 8] = ["*", "desk-1", "desk-2", "1:2", "2:*", "space/3", "space|4", "雪"];
+const SPACES: [&str; 9] = ["*", "", "desk-1", "desk-2", "1:2", "2:*", "space/3", "space|4", "雪"];
 const DISPLAYS: [u32; 8] = [1, 2, 7, 10, 101, 110, u32::MAX - 1, u32::MAX];
 
 struct Rng(u32);
@@ -56,6 +56,13 @@ fn original_identity(mode: Mode, original: &Original) -> Identity {
     identity(mode, original.display_id, &original.space)
 }
 
+// Independent policy: an empty native identity is never a setter/capture
+// target. Screen fallback * can represent its own physical display but
+// PerSpace * is not a real Space and cannot be authorized.
+fn supported(mode: Mode, target: &Target) -> bool {
+    !target.space.is_empty() && (mode == Mode::Screen || target.space != "*")
+}
+
 fn targets(mode: Mode, rng: &mut Rng, step: usize) -> Vec<Target> {
     let count = rng.choose(16) + 1;
     let mut seen = BTreeSet::new();
@@ -67,6 +74,16 @@ fn targets(mode: Mode, rng: &mut Rng, step: usize) -> Vec<Target> {
             let target = Target { display_id, space: "*".into() };
             seen.insert(target_identity(mode, &target));
             out.push(target);
+        }
+    }
+    if step.is_multiple_of(8) {
+        let empty = Target { display_id: DISPLAYS[2], space: String::new() };
+        assert!(seen.insert(target_identity(mode, &empty)));
+        out.push(empty);
+        if mode == Mode::PerSpace {
+            let wildcard = Target { display_id: DISPLAYS[3], space: "*".into() };
+            assert!(seen.insert(target_identity(mode, &wildcard)));
+            out.push(wildcard);
         }
     }
     for _ in 0..48 {
@@ -156,8 +173,11 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
     let mut serial = 0;
     for step in 0..STEPS {
         let visible = targets(mode, rng, step);
-        let want_capture: Vec<_> =
-            visible.iter().filter(|target| !captured.contains_key(&target_identity(mode, target))).cloned().collect();
+        let want_capture: Vec<_> = visible
+            .iter()
+            .filter(|target| supported(mode, target) && !captured.contains_key(&target_identity(mode, target)))
+            .cloned()
+            .collect();
         let actual_capture = capture_targets(mode, &recorded, &visible);
         assert_eq!(actual_capture, want_capture, "capture plan seed={seed} step={step} mode={mode:?}");
 
@@ -193,7 +213,7 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
             .filter_map(|target| {
                 let key = target_identity(mode, target);
                 let still = stills.get(&target.space)?;
-                (captured.contains_key(&key) && expected_applied.get(&key) != Some(still))
+                (supported(mode, target) && captured.contains_key(&key) && expected_applied.get(&key) != Some(still))
                     .then(|| (target.clone(), still.clone()))
             })
             .collect();

@@ -218,6 +218,14 @@ stale selection automatically. Some artwork from older releases may remain `BUSY
 use cannot be verified; LiveWall does not guess which old files are safe to remove. A privacy relocation protects
 the active managed library only: it does not secure or erase retained storage migration backups, exported copies,
 external originals or operating-system snapshots.
+
+Some macOS desktops report an empty native Space identifier, even when the desktop has a positive internal numeric
+ID. LiveWall does not use that ID as a substitute for an unverified native wallpaper setter target. The in-app
+wallpaper renderer and saved assignments are separate from macOS system artwork: a persistent static desktop or
+Lock Screen still cannot be set for such a Space until its exact identity can be verified. The Lock Screen UI
+shows the limitation, and `lwctl desktop` reports `unverified-space-identity` for the affected surface. No new
+original is captured for it, and ambiguous historical artwork or previous restoration evidence is retained.
+
 If a privacy relocation needs recovery, `lwctl persistence status` reports `recovery-required: true`. Item-bearing
 queries and changes are refused rather than exposing uncertain public/private state. Close and reopen LiveWall to
 reconcile the retained journal and media; `persistence retry` is not a transaction replay and is refused during recovery.

@@ -8,14 +8,47 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::Event;
 use crate::engine::{artifacts, display};
-use crate::platform::desktop as ffi;
 use crate::platform::{cancel_timer, schedule_timer};
+use crate::platform::{desktop as ffi, spaces};
 
 const SWAP_VERSION: u32 = 1;
 const VERIFY_INTERVAL: f64 = 0.1;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTORE_POLL: Duration = Duration::from_millis(50);
+
+const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.";
+
+// The API's raw empty token can be returned for the default desktop even
+// when CGS reports a positive numeric Space ID. Neither that ID nor a
+// fabricated UUID proves what the native wallpaper setter would address.
+pub(super) fn exact_space_uuid(raw: &str) -> bool {
+    !raw.is_empty() && raw != "*"
+}
+
+pub(super) fn setter_space(mode: Mode, raw: &str) -> bool {
+    exact_space_uuid(raw) || (mode == Mode::Screen && raw == "*")
+}
+
+fn identity_warning(mode: Mode, targets: &[Target]) -> Option<&'static str> {
+    targets.iter().any(|target| !setter_space(mode, &target.space)).then_some(SPACE_IDENTITY_WARNING)
+}
+
+// A legacy path can only be cleared after every currently known display
+// has independently identifiable User Spaces. Empty or duplicate raw
+// identifiers, fallback topology, and incomplete lists are not evidence.
+fn exact_user_spaces(topology: &spaces::Topology) -> Option<BTreeSet<&str>> {
+    if topology.fallback {
+        return None;
+    }
+    let mut exact = BTreeSet::new();
+    for space in topology.spaces.iter().filter(|space| space.kind == spaces::SpaceKind::User) {
+        if !exact_space_uuid(&space.uuid) || !exact.insert(space.uuid.as_str()) {
+            return None;
+        }
+    }
+    (!exact.is_empty()).then_some(exact)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -85,7 +118,11 @@ fn rekey_recorded(mode: Mode, recorded: BTreeMap<String, Original>) -> BTreeMap<
 }
 
 fn capture_targets(mode: Mode, recorded: &BTreeMap<String, Original>, targets: &[Target]) -> Vec<Target> {
-    return targets.iter().filter(|target| !recorded.contains_key(&target.key(mode))).cloned().collect();
+    return targets
+        .iter()
+        .filter(|target| setter_space(mode, &target.space) && !recorded.contains_key(&target.key(mode)))
+        .cloned()
+        .collect();
 }
 
 fn apply_targets(
@@ -98,7 +135,7 @@ fn apply_targets(
     let mut plan = Vec::new();
     for target in targets {
         let surface = target.key(mode);
-        if !recorded.contains_key(&surface) {
+        if !setter_space(mode, &target.space) || !recorded.contains_key(&surface) {
             continue;
         }
         let Some(still) = stills.get(&target.space) else { continue };
@@ -133,7 +170,8 @@ pub fn is_owned(original: &Original, owned: &[PathBuf]) -> bool {
 }
 
 fn captured_identity(original: &Original, target: &Target, display_uuid: &str) -> bool {
-    original.display_id == target.display_id
+    !target.space.is_empty()
+        && original.display_id == target.display_id
         && original.space == target.space
         && original.display_uuid.as_deref() == Some(display_uuid)
 }
@@ -257,6 +295,14 @@ impl Desktop {
         self.mode == Mode::Screen
     }
 
+    pub(super) fn can_request(&self, target: &Target) -> bool {
+        setter_space(self.mode, &target.space)
+    }
+
+    pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
+        identity_warning(self.mode, targets)
+    }
+
     fn lease_target(&self, mtm: MainThreadMarker, target: &Target) -> Option<artifacts::LeaseTarget> {
         Some(artifacts::LeaseTarget {
             mode: self.mode,
@@ -274,7 +320,7 @@ impl Desktop {
         artifact: Option<String>,
         expected: Option<String>,
     ) -> bool {
-        if self.swap_blocked || (self.mode == Mode::PerSpace && target.space == "*") {
+        if self.swap_blocked || !self.can_request(target) {
             return false;
         }
         let Some(store) = &self.artifacts else {
@@ -301,6 +347,7 @@ impl Desktop {
         };
         for (target, attempt) in pending {
             if target.mode != self.mode
+                || !exact_space_uuid(&target.space)
                 || display::lease_uuid(mtm, target.display_id).as_ref() != Some(&target.display_uuid)
             {
                 continue;
@@ -340,13 +387,10 @@ impl Desktop {
         let cgs = crate::platform::spaces::Cgs::load();
         for (id, uuid) in &displays {
             let topology = cgs.topology(uuid);
-            if topology.fallback {
-                return None;
-            }
-            for space in topology.spaces.iter().filter(|space| space.kind == crate::platform::spaces::SpaceKind::User) {
-                let config = self.api.copy(*id, &space.uuid)?;
+            for space in exact_user_spaces(&topology)? {
+                let config = self.api.copy(*id, space)?;
                 let path = ffi::image_path(&config)?;
-                known.insert((*id, uuid.clone(), space.uuid.clone()));
+                known.insert((*id, uuid.clone(), space.to_owned()));
                 if let Ok(canonical) = Path::new(&path).canonicalize() {
                     observed.insert(canonical.to_string_lossy().into_owned());
                 }
@@ -396,9 +440,6 @@ impl Desktop {
         }
         let before = self.recorded.clone();
         for target in needed {
-            if self.mode == Mode::PerSpace && target.space == "*" {
-                continue;
-            }
             let surface = target.key(self.mode);
             let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
                 continue;
@@ -434,7 +475,7 @@ impl Desktop {
             }
             self.recorded.insert(surface, original);
         }
-        if !self.persist() {
+        if self.recorded != before && !self.persist() {
             // No new desktop writes until the matching original is durable.
             self.recorded = before;
         }
@@ -463,6 +504,9 @@ impl Desktop {
     }
 
     fn send(&mut self, mtm: MainThreadMarker, target: &Target, still: String) {
+        if !self.can_request(target) {
+            return;
+        }
         let surface = target.key(self.mode);
         let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
             return;
@@ -550,6 +594,9 @@ impl Desktop {
         // A disconnected display or unconfirmed/superseded lease is not a
         // confirmed restoration. Preserve its exact original for a later run.
         self.recorded.retain(|key, original| {
+            if !setter_space(self.mode, &original.space) {
+                return true; // ambiguous prior original is evidence, not a restored target
+            }
             let leased = self.artifacts.as_ref().is_none_or(|store| {
                 store.has_target_lease(self.mode, original.display_id, &original.space).unwrap_or(true)
             });
@@ -706,6 +753,9 @@ impl Desktop {
         let mut restored = BTreeSet::new();
         for original in originals {
             let key = surface_key(self.mode, original.display_id, &original.space);
+            if !setter_space(self.mode, &original.space) {
+                continue; // retain an unresolved legacy target; no setter or inferred restoration
+            }
             // Screen readback is current for this exact display. Don't rewrite
             // it when the original is already there. Per-Space uses the existing
             // best-effort restoration including complete config (not just URL).
@@ -727,6 +777,9 @@ impl Desktop {
 
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         let target = Target { space: original.space.clone(), display_id: original.display_id };
+        if !self.can_request(&target) {
+            return false;
+        }
         let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
             return false;
         };
@@ -774,7 +827,9 @@ impl Desktop {
 
     fn restored(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         let target = Target { space: original.space.clone(), display_id: original.display_id };
-        if !display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| captured_identity(original, &target, &uuid))
+        if !self.can_request(&target)
+            || !display::lease_uuid(mtm, target.display_id)
+                .is_some_and(|uuid| captured_identity(original, &target, &uuid))
         {
             return false;
         }
@@ -812,14 +867,22 @@ impl Desktop {
         for target in targets {
             let surface = target.key(self.mode);
             let original = self.recorded.get(&surface);
-            let current = match self.mode {
-                Mode::PerSpace => {
-                    self.api.copy(target.display_id, &target.space).and_then(|config| ffi::image_path(&config))
+            let blocked = !self.can_request(target);
+            // An opaque native token may return some URL but cannot identify
+            // this Space. Do not present it as that surface's actual picture.
+            let current = if blocked {
+                None
+            } else {
+                match self.mode {
+                    Mode::PerSpace => {
+                        self.api.copy(target.display_id, &target.space).and_then(|config| ffi::image_path(&config))
+                    }
+                    Mode::Screen => ffi::screen_path(mtm, target.display_id),
                 }
-                Mode::Screen => ffi::screen_path(mtm, target.display_id),
             };
             let requested = self.applied.get(&surface);
-            let owned = requested.is_some_and(|path| current.as_ref() == Some(path))
+            let owned = !blocked
+                && requested.is_some_and(|path| current.as_ref() == Some(path))
                 && original.is_some_and(|original| {
                     display::lease_uuid(mtm, target.display_id)
                         .is_some_and(|uuid| captured_identity(original, target, &uuid))
@@ -836,6 +899,7 @@ impl Desktop {
                 original_url: original.and_then(|value| value.url.clone()),
                 taken_at: original.map(|value| value.taken_at),
                 current,
+                blocked_reason: blocked.then_some(SurfaceBlockReason::UnverifiedSpaceIdentity),
                 state: if owned {
                     SurfaceState::Owned
                 } else if requested.is_some() {
@@ -849,7 +913,7 @@ impl Desktop {
             mode: self.mode,
             per_space_available: self.api.per_space(),
             locked: self.locked,
-            error: self.last_error.clone(),
+            error: self.last_error.clone().or_else(|| self.identity_warning(targets).map(str::to_owned)),
             surfaces,
         };
     }
@@ -863,6 +927,12 @@ pub enum SurfaceState {
     Owned,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurfaceBlockReason {
+    UnverifiedSpaceIdentity,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SurfaceStatus {
     pub space: String,
@@ -870,6 +940,8 @@ pub struct SurfaceStatus {
     pub original_url: Option<String>,
     pub taken_at: Option<jiff::Timestamp>,
     pub current: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<SurfaceBlockReason>,
     pub state: SurfaceState,
 }
 
@@ -931,6 +1003,72 @@ mod tests {
         let encoded = serde_json::to_value(&legacy).unwrap();
         assert!(encoded.get("display_uuid").is_none());
         assert_eq!(serde_json::from_value::<Original>(encoded).unwrap(), legacy);
+    }
+
+    #[test]
+    fn empty_native_space_refuses_capture_apply_restore_identity_and_reports_blocked() {
+        let empty = target("");
+        let opaque = target("*");
+        let concrete = target("S1");
+        let targets = [empty.clone(), opaque.clone(), concrete.clone()];
+        let stills = BTreeMap::from([
+            (String::new(), "/empty.png".into()),
+            ("*".into(), "/opaque.png".into()),
+            ("S1".into(), "/concrete.png".into()),
+        ]);
+        for mode in [Mode::PerSpace, Mode::Screen] {
+            let mut expected = Vec::new();
+            if mode == Mode::Screen {
+                expected.push(opaque.clone());
+            }
+            expected.push(concrete.clone());
+            assert_eq!(capture_targets(mode, &BTreeMap::new(), &targets), expected);
+
+            // A loaded prior original is not authority for an empty token.
+            // Keep it as unresolved recovery evidence; never plan an apply.
+            let recorded = BTreeMap::from([
+                (empty.key(mode), original("")),
+                (opaque.key(mode), original("*")),
+                (concrete.key(mode), original("S1")),
+            ]);
+            assert!(!captured_identity(&recorded[&empty.key(mode)], &empty, "display-one"));
+            assert!(restore_list(&recorded, &[]).iter().any(|entry| entry.space.is_empty()));
+            let apply = apply_targets(mode, &recorded, &BTreeMap::new(), &stills, &targets);
+            assert_eq!(apply.iter().map(|(target, _)| target).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+
+            assert_eq!(identity_warning(mode, std::slice::from_ref(&empty)), Some(SPACE_IDENTITY_WARNING));
+            assert_eq!(identity_warning(mode, std::slice::from_ref(&concrete)), None);
+            assert_eq!(
+                identity_warning(mode, std::slice::from_ref(&opaque)),
+                (mode == Mode::PerSpace).then_some(SPACE_IDENTITY_WARNING)
+            );
+        }
+        let reason = serde_json::to_value(SurfaceBlockReason::UnverifiedSpaceIdentity).unwrap();
+        assert_eq!(reason, "unverified-space-identity");
+    }
+
+    #[test]
+    fn empty_default_uuid_with_positive_native_id_remains_live_plan_not_exact_legacy_readback() {
+        let user = |uuid: &str, id| spaces::Space { uuid: uuid.into(), id, kind: spaces::SpaceKind::User };
+        let empty = spaces::Topology { current: String::new(), spaces: vec![user("", 42)], fallback: false };
+        assert!(empty.is_active(""));
+        let plan = spaces::plan(&empty);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].space_id, Some(42));
+        assert_eq!(plan[0].key.space, "");
+        assert!(!plan[0].can_join_all);
+        assert!(exact_user_spaces(&empty).is_none());
+        let exact = spaces::Topology { current: "S1".into(), spaces: vec![user("S1", 1)], fallback: false };
+        assert_eq!(exact_user_spaces(&exact), Some(BTreeSet::from(["S1"])));
+        for mixed in [
+            vec![user("S1", 1), user("", 42)],
+            vec![user("S1", 1), user("*", 42)],
+            vec![user("S1", 1), user("S1", 42)],
+            vec![],
+        ] {
+            assert!(exact_user_spaces(&spaces::Topology { spaces: mixed, ..exact.clone() }).is_none());
+        }
+        assert!(exact_user_spaces(&spaces::Topology { fallback: true, ..exact }).is_none());
     }
 
     #[test]

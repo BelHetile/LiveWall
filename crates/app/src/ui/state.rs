@@ -144,6 +144,7 @@ pub const KINDS: [(Option<ItemKind>, &str); 6] = [
     (Some(ItemKind::Web), "Web Pages"),
 ];
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Filter {
     pub scope: Scope,
     pub folder: Option<usize>,

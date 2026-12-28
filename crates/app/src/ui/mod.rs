@@ -27,6 +27,7 @@ mod toolbar;
 pub(crate) mod updates;
 mod view;
 mod wall;
+mod wall_layout;
 mod widgets;
 mod windows;
 mod workshop;
@@ -503,7 +504,9 @@ impl Ui {
             self.inspector.release_preview();
         }
         match page {
-            Page::Library => self.wall.reload(&self.library, &self.filter, &visible, self.selected, theme),
+            Page::Library => objc2::rc::autoreleasepool(|_| {
+                self.wall.reload(&self.library, &self.filter, &visible, self.selected, theme);
+            }),
             Page::Desks => self.pages.desks.sync(&self.library, theme, &self.actions),
             Page::Stage => {
                 if let Some(index) = self.selected {
@@ -545,12 +548,27 @@ impl Ui {
         self.update_artwork_demand();
     }
 
+    fn reflow_library_viewport(&mut self) {
+        if !self.seen
+            || self.recovery_required
+            || self.pages.page != Page::Library
+            || !self.wall.projection_current(&self.filter)
+        {
+            return;
+        }
+        objc2::rc::autoreleasepool(|_| self.wall.reflow(&self.library, &self.filter, &self.look.colors));
+        self.check_visible_references();
+        self.update_artwork_demand();
+    }
+
     fn check_visible_references(&self) {
         if !self.seen || self.recovery_required {
             return;
         }
         let visible = match self.pages.page {
-            Page::Library => self.wall.visible_reference_ids(&self.library),
+            Page::Library if self.wall.projection_current(&self.filter) => {
+                self.wall.visible_reference_ids(&self.library)
+            }
             Page::Stage => self.pages.stage.visible_reference_ids(&self.library),
             _ => return,
         };
@@ -615,7 +633,10 @@ impl Ui {
     }
 
     fn update_artwork_demand(&mut self) {
-        if !self.seen || self.recovery_required {
+        if !self.seen
+            || self.recovery_required
+            || (self.pages.page == Page::Library && !self.wall.projection_current(&self.filter))
+        {
             return;
         }
         let (ids, count) = self.artwork_plan();
@@ -913,6 +934,7 @@ thread_local! {
 
 static PENDING: AtomicBool = AtomicBool::new(false);
 static ARTWORK_PENDING: AtomicBool = AtomicBool::new(false);
+static REFERENCE_REFILL_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn update(change: impl FnOnce(&mut Ui, MainThreadMarker)) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -938,6 +960,35 @@ fn commit(change: impl FnOnce(&mut Ui)) {
 
 fn busy() -> bool {
     return UI.with(|ui| ui.try_borrow_mut().is_err());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingUiTick {
+    Idle,
+    Retry,
+    Run,
+}
+
+fn pending_ui_tick(pending: &AtomicBool, blocked: bool) -> PendingUiTick {
+    if blocked {
+        if pending.load(Ordering::SeqCst) { PendingUiTick::Retry } else { PendingUiTick::Idle }
+    } else if pending.swap(false, Ordering::SeqCst) {
+        PendingUiTick::Run
+    } else {
+        PendingUiTick::Idle
+    }
+}
+
+// A nested native callback can hold the UI borrow. Keep one coalesced wake
+// pending until it can run against the current projection, without spinning.
+fn coalesced_ui_tick(pending: &'static AtomicBool, change: fn(&mut Ui, MainThreadMarker)) {
+    match pending_ui_tick(pending, busy()) {
+        PendingUiTick::Idle => {}
+        PendingUiTick::Retry => {
+            let _ = schedule_block(0.08, false, move || coalesced_ui_tick(pending, change));
+        }
+        PendingUiTick::Run => update(change),
+    }
 }
 
 fn later(change: impl FnOnce(&mut Ui, MainThreadMarker) + Send + 'static) {
@@ -1079,6 +1130,18 @@ fn artwork_tick() {
     }
     ARTWORK_PENDING.store(false, Ordering::SeqCst);
     update(|ui, _| ui.hydrate_artwork());
+}
+
+// A worker slot became free, even if its item/source was unchanged.
+// Refill only the currently visible reference demand; a real availability
+// change has a separate coalesced projection refresh from App.
+pub(crate) fn reference_slot_available() {
+    if REFERENCE_REFILL_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    DispatchQueue::main().exec_async(|| {
+        coalesced_ui_tick(&REFERENCE_REFILL_PENDING, |ui, _| ui.check_visible_references());
+    });
 }
 
 pub(crate) fn thumbnail_finished(id: ItemId, retry: bool) {
@@ -1623,6 +1686,23 @@ mod tests {
         assert!(replace_next_preview(&mut displayed, Some(b), |_| false));
         assert_eq!(displayed, None);
         assert!(!replace_next_preview(&mut displayed, None, |_| true));
+    }
+
+    #[test]
+    fn coalesced_ui_tick_keeps_one_wake_while_busy_and_delivers_once() {
+        let pending = AtomicBool::new(false);
+        assert_eq!(pending_ui_tick(&pending, true), PendingUiTick::Idle);
+        assert!(!pending.swap(true, Ordering::SeqCst));
+        for _ in 0..10 {
+            assert_eq!(pending_ui_tick(&pending, true), PendingUiTick::Retry);
+            // New viewport/worker notifications coalesce into the retained wake.
+            assert!(pending.swap(true, Ordering::SeqCst));
+        }
+        assert_eq!(pending_ui_tick(&pending, false), PendingUiTick::Run);
+        assert_eq!(pending_ui_tick(&pending, false), PendingUiTick::Idle);
+        assert!(!pending.swap(true, Ordering::SeqCst));
+        assert_eq!(pending_ui_tick(&pending, false), PendingUiTick::Run);
+        assert!(!pending.load(Ordering::SeqCst));
     }
 
     #[test]
