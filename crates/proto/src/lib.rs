@@ -609,6 +609,8 @@ pub enum Request {
         id: String,
         path: String,
     },
+    PersistenceGet,
+    PersistenceRetry,
     StorageGet,
     StoragePlan {
         parent: String,
@@ -704,6 +706,17 @@ pub enum Request {
         hidden: Option<bool>,
     },
     Lock,
+    LockFollowDesktop,
+    ApplyBoth {
+        item: String,
+        target: ApplyTarget,
+        #[serde(default)]
+        everywhere: bool,
+        #[serde(default)]
+        time: Option<f32>,
+        #[serde(default)]
+        transition: Option<Transition>,
+    },
     Apply {
         item: Option<String>,
         target: ApplyTarget,
@@ -1001,6 +1014,28 @@ mod tests {
         ];
     }
 
+    fn phase4_requests() -> Vec<Request> {
+        return vec![
+            Request::PersistenceGet,
+            Request::PersistenceRetry,
+            Request::LockFollowDesktop,
+            Request::ApplyBoth {
+                item: "a".into(),
+                target: ApplyTarget::Default,
+                everywhere: true,
+                time: None,
+                transition: None,
+            },
+            Request::ApplyBoth {
+                item: "b".into(),
+                target: ApplyTarget::Space { space: "s".into() },
+                everywhere: false,
+                time: Some(2.5),
+                transition: Some(Transition { kind: Some(TransitionKind::Fade), ..Transition::default() }),
+            },
+        ];
+    }
+
     fn every_request() -> Vec<Request> {
         let mut requests = vec![
             Request::Pause,
@@ -1099,8 +1134,7 @@ mod tests {
             Request::WorkshopFiles { folder: None, consent: true },
             Request::WorkshopSignOut,
         ];
-        requests.extend(playlist_requests());
-        requests.extend(storage_requests());
+        requests.extend([playlist_requests(), storage_requests(), phase4_requests()].into_iter().flatten());
         return requests;
     }
 
@@ -1293,6 +1327,38 @@ mod tests {
     }
 
     #[test]
+    fn atomic_apply_and_persistence_wire_are_additive_without_implicit_everywhere() {
+        let decode_request = |bytes: &[u8]| decode::<RequestEnvelope>(bytes).unwrap().request;
+        assert_eq!(decode_request(br#"{"v":1,"cmd":"persistence-get"}"#), Request::PersistenceGet);
+        assert_eq!(decode_request(br#"{"v":1,"cmd":"persistence-retry"}"#), Request::PersistenceRetry);
+        assert_eq!(decode_request(br#"{"v":1,"cmd":"lock-follow-desktop"}"#), Request::LockFollowDesktop);
+        assert_eq!(decode_request(br#"{"v":1,"cmd":"lock"}"#), Request::Lock);
+        assert_eq!(
+            decode_request(br#"{"v":1,"cmd":"apply","item":null,"target":"default"}"#),
+            Request::Apply { item: None, target: ApplyTarget::Default, transition: None },
+        );
+        assert_eq!(
+            decode_request(br#"{"v":1,"cmd":"apply-both","item":"a","target":"default"}"#),
+            Request::ApplyBoth {
+                item: "a".into(),
+                target: ApplyTarget::Default,
+                everywhere: false,
+                time: None,
+                transition: None
+            },
+        );
+        for wire in [
+            &br#"{"v":1,"cmd":"apply-both","target":"default"}"#[..],
+            &br#"{"v":1,"cmd":"apply-both","item":null,"target":"default"}"#[..],
+            &br#"{"v":1,"cmd":"apply-both","item":"a"}"#[..],
+            &br#"{"v":1,"cmd":"apply-both","item":"a","target":"default","everywhere":"true"}"#[..],
+            &br#"{"v":1,"cmd":"apply-both","item":"a","target":"default","time":"NaN"}"#[..],
+        ] {
+            assert!(decode::<RequestEnvelope>(wire).is_err());
+        }
+    }
+
+    #[test]
     fn old_workshop_download_requests_remain_unfiled() {
         let old = br#"{"v":1,"cmd":"workshop-download","item":"3263183365","consent":true}"#;
         let envelope = decode::<RequestEnvelope>(old).expect("old client");
@@ -1399,18 +1465,27 @@ mod tests {
             *seed ^= *seed << 5;
             return seed.to_le_bytes()[0];
         }
-        fn check(wire: &[u8]) {
+        fn check(wire: &[u8], seed: u32, case: usize, corpus: &str) {
             if let Ok(parsed) = decode::<RequestEnvelope>(wire) {
                 let canonical = encode(&parsed);
-                assert_eq!(canonical.last(), Some(&b'\n'));
-                assert_eq!(decode::<RequestEnvelope>(&canonical).unwrap(), parsed);
+                assert_eq!(canonical.last(), Some(&b'\n'), "seed={seed} case={case} corpus={corpus}");
+                let restored = decode::<RequestEnvelope>(&canonical)
+                    .unwrap_or_else(|error| panic!("seed={seed} case={case} corpus={corpus}: {error}"));
+                assert_eq!(restored, parsed, "seed={seed} case={case} corpus={corpus}");
             }
         }
 
         let corpus: Vec<Vec<u8>> =
             every_request().into_iter().map(|request| encode(&RequestEnvelope::new(request))).collect();
-        let mut seed = 0x6c77_5431;
-        for _ in 0..512 {
+        let initial_seed = match std::env::var("LIVEWALL_QA_SEED") {
+            Ok(value) => value.parse::<u32>().expect("LIVEWALL_QA_SEED must be a decimal u32"),
+            Err(std::env::VarError::NotPresent) => 0x6c77_5431,
+            Err(error) => panic!("invalid LIVEWALL_QA_SEED: {error}"),
+        };
+        assert_ne!(initial_seed, 0, "LIVEWALL_QA_SEED must be nonzero");
+        println!("wire property seed={initial_seed}; reproduce with LIVEWALL_QA_SEED={initial_seed}");
+        let mut seed = initial_seed;
+        for case in 0..512 {
             let source = &corpus[usize::from(next_byte(&mut seed)) % corpus.len()];
             let mut wire = source.clone();
             let position = usize::from(next_byte(&mut seed)) % wire.len();
@@ -1420,10 +1495,10 @@ mod tests {
                 2 => wire.insert(position, next_byte(&mut seed)),
                 _ => wire.extend_from_slice(b" \r\n"),
             }
-            check(&wire);
+            check(&wire, initial_seed, case, "mutated request");
             let length = usize::from(next_byte(&mut seed));
             let random: Vec<u8> = (0..length).map(|_| next_byte(&mut seed)).collect();
-            check(&random);
+            check(&random, initial_seed, case, "arbitrary bytes");
         }
     }
 

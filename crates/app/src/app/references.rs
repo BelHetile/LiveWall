@@ -12,7 +12,6 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{AddReport, App, Event, LOCKED, NO_SUCH_ITEM, ok, parse_item, post};
-use crate::control::commit_manifest;
 use crate::import::{self, ImportError, StagedReferences, StagedUserImport};
 use crate::media::thumb;
 use crate::model::{Availability, FolderId, Item, ItemId, ItemKind, LockAssignment, SourceFingerprint};
@@ -34,6 +33,34 @@ pub(super) struct ReferenceWork {
     scan_cursor: usize,
     manual_scan_cursor: usize,
     invalidated: HashSet<ItemId>,
+    reconcile: HashSet<ItemId>,
+    reconcile_queued: bool,
+}
+
+impl ReferenceWork {
+    fn prune(&mut self, library: &crate::model::Library) {
+        let all: HashSet<_> = library.items.iter().map(|item| item.id).collect();
+        let external: HashSet<_> = library.items.iter().filter(|item| item.is_external()).map(|item| item.id).collect();
+        self.checked.borrow_mut().retain(|id, _| external.contains(id));
+        self.invalidated.retain(|id| all.contains(id));
+        self.reconcile.retain(|id| all.contains(id));
+    }
+    fn queue_reconcile(&mut self, id: ItemId) -> bool {
+        self.reconcile.insert(id);
+        !std::mem::replace(&mut self.reconcile_queued, true)
+    }
+    fn take_reconcile(&mut self) -> HashSet<ItemId> {
+        self.reconcile_queued = false;
+        std::mem::take(&mut self.reconcile)
+    }
+    fn settle_check(&self, id: ItemId, current: bool) {
+        self.pending.borrow_mut().remove(&id);
+        if current {
+            self.checked.borrow_mut().insert(id, Instant::now());
+        } else {
+            self.checked.borrow_mut().remove(&id);
+        }
+    }
 }
 
 pub enum Observed {
@@ -126,6 +153,19 @@ fn bounded_candidates(ids: &[ItemId], states: &HashMap<ItemId, Availability>, cu
         .collect()
 }
 
+// Retain the explicitly selected first ID, then discover Unknown sources
+// before rechecking already-known viewport neighbors. Order and dedup stable.
+fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>) -> Vec<ItemId> {
+    let mut seen = HashSet::new();
+    ids.first()
+        .into_iter()
+        .chain(ids.iter().filter(|id| states.get(id) == Some(&Availability::Unknown)))
+        .chain(ids.iter())
+        .copied()
+        .filter(|id| states.contains_key(id) && seen.insert(*id))
+        .collect()
+}
+
 fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
     item.kind.supports_reference()
         && item.source_fingerprint().is_some_and(|expected| {
@@ -162,11 +202,41 @@ impl App {
     }
 
     pub(super) fn reference_jobs_idle(&self) -> bool {
-        self.references.pending.borrow().is_empty() && self.references.mutations.is_empty()
+        self.references.pending.borrow().is_empty()
+            && self.references.mutations.is_empty()
+            && !self.references.reconcile_queued
     }
 
     pub(super) fn stop_reference_checks(&mut self) {
         cancel_timer(self.references.timer.take());
+    }
+
+    pub(super) fn prune_reference_bookkeeping(&mut self) {
+        self.references.prune(&self.library);
+        // Pending worker ownership remains counted until its actual completion.
+    }
+
+    fn queue_reference_reconcile(&mut self, id: ItemId) {
+        if self.references.queue_reconcile(id) {
+            post(Event::ReferenceReconcile);
+        }
+        crate::ui::changed();
+    }
+
+    pub(super) fn reconcile_reference_changes(&mut self) {
+        let changed = self.references.take_reconcile();
+        if changed.is_empty() || self.storage_busy() || self.stopped {
+            return;
+        }
+        for id in changed {
+            self.engine.forget(id);
+        }
+        if self.repair_playlist_assignments() {
+            self.persist_library();
+        }
+        self.restart_rotation();
+        self.reapply();
+        crate::ui::changed();
     }
 
     pub fn request_reference_checks(&self, ids: &[ItemId]) {
@@ -176,28 +246,40 @@ impl App {
         let now = Instant::now();
         let mut pending = self.references.pending.borrow_mut();
         let checked = self.references.checked.borrow();
+        if pending.len() >= MAX_PENDING {
+            return;
+        }
+        // Skip cooldown/pending IDs before indexing any library rows. Index
+        // only requested IDs (no metadata reads for hidden/unrequested rows).
+        let candidates: HashSet<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                !pending.contains(id)
+                    && !self.references.mutations.contains(id)
+                    && checked.get(id).is_none_or(|stamp| now.saturating_duration_since(*stamp) >= CHECK_INTERVAL)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
         let external: HashMap<_, _> = self
             .library
             .items
             .iter()
-            .filter(|item| item.is_external() && !self.library.is_private(item))
+            .filter(|item| candidates.contains(&item.id) && item.is_external() && !self.library.is_private(item))
             .map(|item| (item.id, item))
             .collect();
-        for id in ids {
+        let states = external.iter().map(|(id, item)| (*id, item.availability)).collect();
+        for id in prioritized_checks(ids, &states) {
             if pending.len() >= MAX_PENDING {
                 break;
             }
-            if pending.contains(id)
-                || self.references.mutations.contains(id)
-                || checked.get(id).is_some_and(|time| now.saturating_duration_since(*time) < CHECK_INTERVAL)
-            {
-                continue;
-            }
-            let Some(item) = external.get(id).map(|item| (*item).clone()) else {
+            let Some(item) = external.get(&id).map(|item| (*item).clone()) else {
                 continue;
             };
             let Some(key) = ReferenceKey::capture(&item) else { continue };
-            if !pending.insert(*id) {
+            if !pending.insert(id) {
                 continue;
             }
             let paths = self.paths.clone();
@@ -293,25 +375,23 @@ impl App {
         if let Some(item) = self.library.items.iter_mut().find(|item| item.id == id) {
             item.availability = desired;
         }
-        if !valid {
-            let newly_invalidated = self.references.invalidated.insert(id);
-            self.engine.forget(id);
-            let active = self.library.placement.default.item == Some(id)
-                || self.library.placement.spaces.values().any(|entry| entry.item == Some(id))
-                || self.library.placement.lock.is_some_and(|lock| lock.item == id);
-            if active && (newly_invalidated || previous != desired) {
-                self.reapply();
-            }
-            if external {
-                self.references.checked.borrow_mut().remove(&id);
-                self.request_reference_checks(&[id]);
-            }
-        }
         if valid {
             self.references.invalidated.remove(&id);
-        }
-        if previous != desired {
-            crate::ui::changed();
+            if previous != desired {
+                self.queue_reference_reconcile(id);
+            }
+        } else {
+            let newly_invalidated = self.references.invalidated.insert(id);
+            if newly_invalidated || previous != desired {
+                self.engine.forget(id);
+                self.queue_reference_reconcile(id);
+            }
+            if external {
+                if previous == Availability::Available {
+                    self.references.checked.borrow_mut().remove(&id);
+                }
+                self.request_reference_checks(&[id]);
+            }
         }
         self.library.items.iter().find(|item| item.id == id).is_some_and(Item::is_playable)
     }
@@ -353,16 +433,23 @@ impl App {
     }
 
     pub(super) fn reference_checked(&mut self, key: &ReferenceKey, result: Observed) {
-        self.references.pending.borrow_mut().remove(&key.id);
-        self.references.checked.borrow_mut().insert(key.id, Instant::now());
+        // Even an unchanged completion frees a slot for a newly visible or
+        // selected Unknown source. UI refresh is coalesced, and hidden windows
+        // do not request these checks. No extra periodic poll is armed.
+        crate::ui::changed();
         if self.storage_busy() || self.references.mutations.contains(&key.id) {
+            self.references.settle_check(key.id, false);
             return;
         }
         let Some(old) =
             self.library.items.iter().find(|item| key.matches(item) && !self.library.is_private(item)).cloned()
         else {
+            // Removed or relinked while the worker was in flight. Never restore
+            // stale cooldown state for the old source/UUID.
+            self.references.settle_check(key.id, false);
             return;
         };
+        self.references.settle_check(key.id, true);
         let desired = match result {
             Observed::Unchanged if import::reference_matches(Path::new(&key.path), &key.fingerprint) => {
                 Availability::Available
@@ -380,7 +467,16 @@ impl App {
                 }
                 Availability::Unavailable
             }
-            _ => Availability::Unavailable,
+            _ => {
+                // A failed observation can precede the same source returning.
+                // Only a previously validated currently matching source may be
+                // accepted cheaply; Unknown/Unavailable need the full guard.
+                if reference_source_valid(&self.paths, &old) {
+                    Availability::Available
+                } else {
+                    Availability::Unavailable
+                }
+            }
         };
         if old.availability != desired {
             if let Some(item) = self.library.items.iter_mut().find(|item| key.matches(item)) {
@@ -391,13 +487,10 @@ impl App {
             } else {
                 self.references.invalidated.insert(key.id);
             }
-            self.engine.forget(key.id);
-            if self.repair_playlist_assignments() {
-                self.persist_library();
+            if desired == Availability::Unavailable {
+                self.engine.forget(key.id);
             }
-            self.restart_rotation();
-            self.reapply();
-            crate::ui::changed();
+            self.queue_reference_reconcile(key.id);
         }
     }
 
@@ -412,23 +505,18 @@ impl App {
         };
         *item = replacement;
         normalize_assignment_samples(&mut next.placement, item);
-        match commit_manifest(&self.paths.library_file(), &next) {
+        match self.commit_candidate(&next) {
             Ok(()) => self.library = next,
-            Err(error) if error.replaced => {
-                // Manifest may already contain the new source. Never save the
-                // stale old metadata over it; both source versions stay intact.
-                self.library = next;
-                self.engine.forget(old.id);
-                self.reapply();
-                crate::ui::changed();
-                return Err(Response::err(ErrorCode::Internal, "Cannot fully synchronize the updated library."));
+            Err(error) if error.replaced || self.persistence.recovery_required() => {
+                return Err(Response::err(ErrorCode::Internal, super::persistence::RECOVERY_REQUIRED));
             }
             Err(_) => return Err(Response::err(ErrorCode::Internal, "Cannot save the updated library.")),
         }
+        self.prune_reference_bookkeeping();
         // Fingerprint-versioned thumb files and stills prevent stale workers
         // from showing the previous data; cleanup only app-owned UUID caches.
         if self.library.items.iter().find(|item| item.id == old.id).is_some_and(Item::is_external) {
-            let _ = thumb::discard_owned(&self.paths.thumbs_dir(), old.id);
+            let _ = thumb::discard_owned(&self.paths, Visibility::Public, old.id);
         }
         self.references.invalidated.remove(&old.id);
         self.engine.forget(old.id);
@@ -489,7 +577,7 @@ impl App {
     }
 
     fn reference_for_mutation(&self, id: &str) -> Result<(Item, ReferenceKey), Response> {
-        if let Some(error) = self.storage_guard() {
+        if let Some(error) = self.media_mutation_guard() {
             return Err(error);
         }
         let id = parse_item(id)?;
@@ -530,6 +618,7 @@ impl App {
         reply: oneshot::Sender<Response>,
     ) {
         self.references.mutations.remove(&key.id);
+        let epoch = self.persistence_epoch();
         let result = (|| -> Result<Response, Response> {
             let old = self.mutation_target(key)?;
             let staged = staged.map_err(ImportError::response)?;
@@ -538,7 +627,7 @@ impl App {
             }
             // Old public reference variants must not outlive a conversion which
             // could subsequently be placed in a private folder.
-            thumb::discard_owned(&self.paths.thumbs_dir(), old.id)
+            thumb::discard_owned(&self.paths, Visibility::Public, old.id)
                 .map_err(|_| Response::err(ErrorCode::Internal, "Cannot clear reference artwork before conversion."))?;
             let report = staged
                 .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
@@ -546,14 +635,18 @@ impl App {
             let media = single(report, old.kind)?;
             let managed = preserve(media, &old);
             let result = self.commit_reference(&old, managed.clone());
-            if result.is_err() && self.library.items.iter().any(|item| key.matches(item)) {
+            if result.is_err()
+                && !self.storage_busy()
+                && self.verify_persistence_owner()
+                && self.library.items.iter().any(|item| key.matches(item))
+            {
                 // The old reference is still authoritative, so remove only the
                 // exact new owned UUID output. Never touch the external source.
                 super::discard_media(&self.paths, &managed);
             }
             result
         })();
-        let _ = reply.send(result.unwrap_or_else(|error| error));
+        let _ = reply.send(self.persistence_reply_since(epoch, result.unwrap_or_else(|error| error)));
     }
 
     pub(super) fn finish_relink(
@@ -563,6 +656,7 @@ impl App {
         reply: oneshot::Sender<Response>,
     ) {
         self.references.mutations.remove(&key.id);
+        let epoch = self.persistence_epoch();
         let result = (|| -> Result<Response, Response> {
             let old = self.mutation_target(key)?;
             let media = single(
@@ -571,7 +665,7 @@ impl App {
             )?;
             self.commit_reference(&old, preserve(media, &old))
         })();
-        let _ = reply.send(result.unwrap_or_else(|error| error));
+        let _ = reply.send(self.persistence_reply_since(epoch, result.unwrap_or_else(|error| error)));
     }
 
     pub(super) fn finish_reference_import(
@@ -608,8 +702,9 @@ impl App {
                 item
             })
             .collect();
+        let epoch = self.persistence_epoch();
         self.add_items(items);
-        ok(&AddReport { added, skipped: report.skipped, results: &report.results })
+        self.persistence_reply_since(epoch, ok(&AddReport { added, skipped: report.skipped, results: &report.results }))
     }
 
     pub fn reset_view_properties(&mut self, id: ItemId) -> Response {
@@ -746,7 +841,7 @@ impl App {
     }
 
     pub fn import_lock_image(&mut self, path: String) -> Response {
-        if let Some(error) = self.storage_guard() {
+        if let Some(error) = self.media_mutation_guard() {
             return error;
         }
         if import::kind_for(Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or(""))
@@ -786,7 +881,7 @@ impl App {
         }
         self.references.lock_intent = None;
         let result = (|| -> Result<(), Response> {
-            if self.storage_busy() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
+            if self.storage_guard().is_some() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
                 return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
             }
             let staged = staged.map_err(ImportError::response)?;
@@ -804,21 +899,20 @@ impl App {
             let mut next = self.library.clone();
             next.items.push(media.clone());
             next.placement.lock = Some(LockAssignment { item: id, time: 0.0 });
-            match commit_manifest(&self.paths.library_file(), &next) {
+            match self.commit_candidate(&next) {
                 Ok(()) => {
                     self.library = next;
                     self.reapply();
                     crate::ui::changed();
                     Ok(())
                 }
-                Err(error) if error.replaced => {
-                    self.library = next;
-                    self.reapply();
-                    crate::ui::changed();
-                    Err(Response::err(ErrorCode::Internal, "Cannot fully synchronize the imported image."))
+                Err(error) if error.replaced || self.persistence.recovery_required() => {
+                    Err(Response::err(ErrorCode::Internal, super::persistence::RECOVERY_REQUIRED))
                 }
                 Err(_) => {
-                    super::discard_media(&self.paths, &media);
+                    if self.verify_persistence_owner() {
+                        super::discard_media(&self.paths, &media);
+                    }
                     Err(Response::err(ErrorCode::Internal, "Cannot save the imported image."))
                 }
             }
@@ -866,6 +960,53 @@ mod tests {
         assert!(import::reference_matches(Path::new(&forged.path), forged.source_fingerprint().unwrap()));
         assert!(!reference_source_valid(&paths, &forged));
         assert_eq!(std::fs::read(protected).unwrap(), b"synthetic bytes");
+    }
+
+    #[test]
+    fn removed_reference_churn_prunes_state_and_late_workers_release_only_actual_permits() {
+        let mut work = ReferenceWork::default();
+        let ids: Vec<_> = (1..=1024).map(Uuid::from_u128).collect();
+        for id in &ids {
+            work.checked.borrow_mut().insert(*id, Instant::now());
+            work.invalidated.insert(*id);
+            work.queue_reconcile(*id);
+        }
+        work.pending.borrow_mut().extend(ids.iter().take(MAX_PENDING).copied());
+        work.prune(&crate::model::Library::default());
+        assert!(work.checked.borrow().is_empty() && work.invalidated.is_empty() && work.reconcile.is_empty());
+        assert_eq!(work.pending.borrow().len(), MAX_PENDING);
+        for id in ids.iter().take(MAX_PENDING) {
+            work.settle_check(*id, false);
+        }
+        assert!(work.pending.borrow().is_empty() && work.checked.borrow().is_empty());
+        assert!(work.take_reconcile().is_empty());
+        let id = Uuid::new_v4();
+        assert!(work.queue_reconcile(id));
+        assert!(!work.queue_reconcile(id));
+        assert_eq!(work.take_reconcile(), HashSet::from([id]));
+        assert!(work.queue_reconcile(id));
+    }
+
+    #[test]
+    fn selected_then_unknown_viewport_sources_never_starve_behind_known_rows() {
+        let ids: Vec<_> = (1..=48).map(Uuid::from_u128).collect();
+        let mut states: HashMap<_, _> = ids.iter().copied().map(|id| (id, Availability::Available)).collect();
+        for id in &ids[20..] {
+            states.insert(*id, Availability::Unknown);
+        }
+        let first = prioritized_checks(&ids, &states);
+        assert_eq!(first[0], ids[0]);
+        assert_eq!(&first[1..MAX_PENDING], &ids[20..20 + MAX_PENDING - 1]);
+        for id in &first[..MAX_PENDING] {
+            states.remove(id);
+        }
+        let tail = prioritized_checks(&ids, &states);
+        assert_eq!(&tail[..13], &ids[35..48]);
+        // Deleted/completed IDs cannot occupy a candidate with absent state.
+        assert!(!tail.contains(&ids[0]));
+        let mut doubled = ids.clone();
+        doubled.extend(ids.iter().copied());
+        assert_eq!(prioritized_checks(&doubled, &states), tail);
     }
 
     #[test]

@@ -11,12 +11,12 @@ use tempfile::NamedTempFile;
 use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
 use crate::engine::page::PageNode;
+use crate::engine::source::Source;
 use crate::engine::{Engine, scene, still};
-use crate::model::{Availability, Item, ItemId, ItemKind, Library};
+use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
 const STILL_EXTENSION: &str = "png";
-const COVER_TIME: f64 = -1.0;
 // A neutral dark 64x64 PNG. Used only when privacy requires an immediate safe image and no foreign original is known.
 const PRIVACY_HOLD_PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0, 37, 11, 230,
@@ -29,6 +29,7 @@ const PRIVACY_HOLD_PNG: &[u8] = &[
 pub enum Still {
     Ready(String),
     Pending,
+    Unavailable,
 }
 
 // Pages are not drawn again for a still: the one on the desktop shows how it looks.
@@ -41,9 +42,11 @@ pub enum Portrait {
 struct Pending {
     item: ItemId,
     time: f64,
+    source: Source,
 }
 
 pub struct Stills {
+    paths: Paths,
     public_dir: PathBuf,
     private_dir: PathBuf,
     pending: HashMap<String, Pending>,
@@ -54,6 +57,7 @@ pub struct Stills {
 impl Stills {
     pub fn new(paths: &Paths) -> Self {
         return Self {
+            paths: paths.clone(),
             public_dir: paths.dir_for(DirKind::Stills, Visibility::Public),
             private_dir: paths.dir_for(DirKind::Stills, Visibility::Private),
             pending: HashMap::new(),
@@ -62,11 +66,31 @@ impl Stills {
         };
     }
 
+    fn directory(&self, visibility: Visibility) -> Option<PathBuf> {
+        let dir = self.paths.owned_cache_dir(DirKind::Stills, visibility).ok()?;
+        let expected = match visibility {
+            Visibility::Public => &self.public_dir,
+            Visibility::Private => &self.private_dir,
+        };
+        (expected.canonicalize().ok().as_ref() == Some(&dir)).then_some(dir)
+    }
+
     fn privacy_hold(&self) -> Option<String> {
-        let path = self.public_dir.join("privacy-hold.png");
-        if fs::read(&path).ok().as_deref() != Some(PRIVACY_HOLD_PNG) {
-            let mut temporary = NamedTempFile::new_in(&self.public_dir).ok()?;
+        let directory = self.directory(Visibility::Public)?;
+        let path = directory.join("privacy-hold.png");
+        match fs::symlink_metadata(&path) {
+            Ok(_) if !valid_cache_leaf(&path) => return None,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        let correct = fs::symlink_metadata(&path).is_ok_and(|meta| meta.len() == PRIVACY_HOLD_PNG.len() as u64)
+            && fs::read(&path).ok().as_deref() == Some(PRIVACY_HOLD_PNG);
+        if !correct {
+            let mut temporary = NamedTempFile::new_in(&directory).ok()?;
             temporary.write_all(PRIVACY_HOLD_PNG).ok()?;
+            if self.directory(Visibility::Public)? != directory {
+                return None;
+            }
             temporary.persist(&path).ok()?;
         }
         Some(path.to_string_lossy().into_owned())
@@ -76,43 +100,72 @@ impl Stills {
         self.scene_files = folder;
     }
 
-    fn place(&self, item: &Item, time: f64, visibility: Visibility) -> (PathBuf, String) {
-        let mtime =
-            item.source_fingerprint().map_or_else(|| still::mtime_secs(&item.path), |value| value.modified.seconds);
-        let key = still::item_key(item, mtime, time);
-        let dir = match visibility {
-            Visibility::Public => &self.public_dir,
-            Visibility::Private => &self.private_dir,
-        };
-        let dest = still::cache_file(dir, &key);
-        let path = dest.to_string_lossy().into_owned();
-        return (dest, path);
+    pub(super) fn source(&self, item: &Item, visibility: Visibility) -> Option<Source> {
+        Source::capture(&self.paths, item, visibility)
     }
 
-    fn request(&mut self, item: ItemId, time: f64, dest: PathBuf, path: String) -> Option<still::Destination> {
+    fn place(&self, item: &Item, source: &Source, time: f64, visibility: Visibility) -> Option<(PathBuf, String)> {
+        let key = still::stamped_item_key(item, source, time);
+        let dir = self.directory(visibility)?;
+        let dest = still::cache_file(&dir, &key);
+        let path = dest.to_string_lossy().into_owned();
+        Some((dest, path))
+    }
+
+    fn request(
+        &mut self,
+        item: ItemId,
+        source: &Source,
+        time: f64,
+        dest: PathBuf,
+        path: String,
+    ) -> Option<still::Destination> {
         use std::collections::hash_map::Entry;
+        let staging = self.directory(Visibility::Private)?;
         if let Entry::Vacant(slot) = self.pending.entry(path) {
-            slot.insert(Pending { item, time });
-            return Some(still::Destination::new(dest, self.private_dir.clone()));
+            slot.insert(Pending { item, time, source: source.clone() });
+            return Some(still::Destination::new(dest, staging, self.paths.clone(), source.clone()));
         }
         return None;
     }
 
-    pub fn ensure_page(&mut self, item: &Item, visibility: Visibility, longest: u32, portrait: Portrait) -> Still {
+    pub fn ensure_page(
+        &mut self,
+        item: &Item,
+        source: &Source,
+        visibility: Visibility,
+        longest: u32,
+        portrait: Portrait,
+    ) -> Still {
+        if !source.current() {
+            return Still::Unavailable;
+        }
         // The preview of the author is small, so it stands in only until there is a real picture, under a name of its own.
-        let drawn = self.place(item, 0.0, visibility);
-        let covered = matches!(portrait, Portrait::Cover) && !drawn.0.exists();
-        let (dest, path) = if covered { self.place(item, COVER_TIME, visibility) } else { drawn };
-        if dest.exists() {
+        let Some(drawn) = self.place(item, source, 0.0, visibility) else { return Still::Unavailable };
+        let covered = matches!(portrait, Portrait::Cover) && !valid_cache_leaf(&drawn.0);
+        let (dest, path) = if covered {
+            let Some(cover) = self.place(item, source, still::PAGE_COVER_TIME, visibility) else {
+                return Still::Unavailable;
+            };
+            cover
+        } else {
+            drawn
+        };
+        if valid_cache_leaf(&dest) {
             return Still::Ready(path);
         }
-        let time = if covered { COVER_TIME } else { 0.0 };
+        if !matches!(fs::symlink_metadata(&dest),Err(error) if error.kind()==io::ErrorKind::NotFound)
+            || self.directory(Visibility::Private).is_none()
+        {
+            return Still::Unavailable;
+        }
+        let time = if covered { still::PAGE_COVER_TIME } else { 0.0 };
         if !matches!(portrait, Portrait::Awaited)
-            && let Some(dest) = self.request(item.id, time, dest, path)
+            && let Some(dest) = self.request(item.id, source, time, dest, path)
         {
             match portrait {
                 Portrait::Drawn(picture) => still::save(item.id, picture, dest),
-                _ => still::generate_cover(item.id, PathBuf::from(&item.path), longest, dest),
+                _ => still::generate_cover(item.id, longest, dest),
             }
         }
         return Still::Pending;
@@ -140,40 +193,41 @@ impl Stills {
     pub fn ensure(
         &mut self,
         item: &Item,
+        source: &Source,
         time: f64,
         visibility: Visibility,
         longest: u32,
         slot: still::SceneSlot,
     ) -> Still {
-        if !reference_current(item) {
-            return Still::Pending;
+        if !source.current() {
+            return Still::Unavailable;
         }
-        if let Some(path) = direct_image_path(item) {
+        if let Some(path) = direct_image_path(item, source) {
             return Still::Ready(path);
         }
-        let (dest, path) = self.place(item, time, visibility);
-        if dest.exists() {
+        let Some((dest, path)) = self.place(item, source, time, visibility) else { return Still::Unavailable };
+        if valid_cache_leaf(&dest) {
             return Still::Ready(path);
+        }
+        if !matches!(fs::symlink_metadata(&dest),Err(error) if error.kind()==io::ErrorKind::NotFound)
+            || self.directory(Visibility::Private).is_none()
+        {
+            return Still::Unavailable;
         }
         if item.kind == ItemKind::Scene {
             if self.scene_files.is_some() {
                 self.desired_scenes.insert(dest.clone());
-                if let Some(dest) = self.request(item.id, time, dest, path) {
-                    for discarded in still::generate_scene(
-                        item.id,
-                        slot,
-                        scene::setup(item, self.scene_files.as_deref()),
-                        time,
-                        longest,
-                        dest,
-                    ) {
+                if let Some(dest) = self.request(item.id, source, time, dest, path) {
+                    let mut setup = scene::setup(item, self.scene_files.as_deref());
+                    setup.path.clone_from(&source.path);
+                    for discarded in still::generate_scene(item.id, slot, setup, time, longest, dest) {
                         self.settle(&discarded.to_string_lossy());
                     }
                 }
             }
             return Still::Pending;
         }
-        if let Some(dest) = self.request(item.id, time, dest, path) {
+        if let Some(dest) = self.request(item.id, source, time, dest, path) {
             still::generate(item, time, longest, dest);
         }
         return Still::Pending;
@@ -193,15 +247,23 @@ impl Stills {
         }
         let Some(pending) = self.pending.remove(key.as_ref()) else { return Ok(false) };
         let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return Ok(false) };
-        if !reference_current(entry) {
+        let visibility = library.visibility(entry);
+        let Some(source) = self.source(entry, visibility) else { return Ok(false) };
+        if source != pending.source {
             return Ok(false);
         }
-        let (expected, _) = self.place(entry, pending.time, library.visibility(entry));
-        if expected != path {
+        let Some((expected, _)) = self.place(entry, &source, pending.time, visibility) else { return Ok(false) };
+        if expected != path || self.directory(Visibility::Private).is_none() {
             return Ok(false);
         }
-        staged.persist(&expected).map_err(|error| error.error)?;
-        return Ok(true);
+        if valid_cache_leaf(&expected) {
+            return Ok(true);
+        }
+        match staged.persist_noclobber(&expected) {
+            Ok(_) => Ok(true),
+            Err(_) if valid_cache_leaf(&expected) => Ok(true),
+            Err(error) => Err(error.error),
+        }
     }
 
     pub fn sweep<'a>(&'a self, in_use: impl Iterator<Item = &'a str>) {
@@ -210,29 +272,33 @@ impl Stills {
             .filter_map(|path| Path::new(path).file_name().map(OsString::from))
             .collect();
         keep.insert(OsString::from("privacy-hold.png"));
-        for dir in [&self.public_dir, &self.private_dir] {
-            sweep_dir(dir, &keep);
+        for dir in
+            [Visibility::Public, Visibility::Private].into_iter().filter_map(|visibility| self.directory(visibility))
+        {
+            sweep_dir(&dir, &keep);
         }
     }
 }
 
-pub(super) fn reference_current(item: &Item) -> bool {
-    item.availability != Availability::Unavailable
-        && item.source_fingerprint().is_none_or(|fingerprint| {
-            item.availability == Availability::Available
-                && item.kind.supports_reference()
-                && crate::import::reference_matches(Path::new(&item.path), fingerprint)
-        })
+fn valid_cache_leaf(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() })
 }
 
-fn direct_image_path(item: &Item) -> Option<String> {
-    // Managed images may continue using their existing native path. A linked
-    // external image can disappear or be replaced without our knowledge:
-    // always use an owned, fingerprint-addressed still for the OS.
-    (!item.is_external() && item.kind == ItemKind::Image && still::accepts(&item.path)).then(|| item.path.clone())
+fn direct_image_path(item: &Item, source: &Source) -> Option<String> {
+    // Managed images retain their native path only after the actual owned
+    // canonical source was validated. References never hand macOS an external
+    // original; they always have a separate owned still.
+    (!source.external && item.kind == ItemKind::Image && still::accepts(&item.path))
+        .then(|| source.path_str().map(str::to_owned))
+        .flatten()
 }
 
 fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -353,36 +419,71 @@ impl Engine {
 
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
         self.stills.begin_scene_pass();
-        let locked = lock_still_choice(library, self.reveal).is_some();
+        let lock = lock_still_choice(library, self.reveal);
+        let lock_source = lock.and_then(|(id, time)| {
+            let item = library.items.iter().find(|entry| entry.id == id)?;
+            let source = self.stills.source(item, library.visibility(item))?;
+            Some((item, time, source))
+        });
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
-            let Some((item_id, time)) = still_choice(library, &target.space, self.reveal) else {
-                if library.blanked(&target.space) {
+            let desktop = library.effective_wallpaper(Some(&target.space), self.reveal, self.unlocked);
+            let chosen = if let Some((item, time, source)) = &lock_source {
+                Some((*item, *time, source.clone(), true))
+            } else {
+                desktop.and_then(|id| {
+                    let item = library.items.iter().find(|entry| entry.id == id)?;
+                    let source = self.stills.source(item, library.visibility(item))?;
+                    Some((item, item.still_time, source, false))
+                })
+            };
+            let Some((item, time, source, locked)) = chosen else {
+                // Both unavailable model assignments and failed actual
+                // source ownership checks must restore a safe original,
+                // rather than keep a stale applied image.
+                if library.blanked(&target.space) || lock.is_some() || desktop.is_some() {
                     blanked.push(target.space.clone());
                 }
                 continue;
             };
-            let Some(item) = library.items.iter().find(|entry| entry.id == item_id) else { continue };
             let (longest, visibility) = (self.display.max_px(), library.visibility(item));
             let still = if item.kind == ItemKind::Web {
-                let portrait = self.portrait(item_id);
-                self.stills.ensure_page(item, visibility, longest, portrait)
+                let portrait = self.portrait(item.id);
+                self.stills.ensure_page(item, &source, visibility, longest, portrait)
             } else {
-                let slot = if locked { still::SceneSlot::Lock } else { still::SceneSlot::Desktop(item_id) };
-                self.stills.ensure(item, f64::from(time), visibility, longest, slot)
+                let slot = if locked { still::SceneSlot::Lock } else { still::SceneSlot::Desktop(item.id) };
+                self.stills.ensure(item, &source, f64::from(time), visibility, longest, slot)
             };
-            if let Still::Ready(path) = still {
-                stills.insert(target.space.clone(), path);
+            match still {
+                Still::Ready(path) => {
+                    stills.insert(target.space.clone(), path);
+                }
+                Still::Unavailable => blanked.push(target.space.clone()),
+                Still::Pending => {}
             }
         }
         self.stills.finish_scene_pass();
-        return (stills, blanked);
+        (stills, blanked)
     }
 }
 
 fn protected_space(library: &Library, space: &str, reveal: bool) -> bool {
-    !reveal && still_choice(library, space, true).is_some_and(|(item, _)| library.is_private_id(item))
+    if reveal {
+        return false;
+    }
+    // A previous private lock may have been applied even if its media is now
+    // unavailable; protect the takeover before clearing it. A ready public
+    // explicit lock takes precedence over a raw private desktop assignment.
+    if let Some(lock) = library.placement.lock {
+        if library.is_private_id(lock.item) {
+            return true;
+        }
+        if library.playable_item(Some(lock.item)).is_some() {
+            return false;
+        }
+    }
+    library.resolve(Some(space), true).is_some_and(|id| library.is_private_id(id))
 }
 
 fn lock_still_choice(library: &Library, reveal: bool) -> Option<(ItemId, f32)> {
@@ -392,11 +493,12 @@ fn lock_still_choice(library: &Library, reveal: bool) -> Option<(ItemId, f32)> {
     return Some((item, lock.time));
 }
 
-pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
+#[cfg(test)]
+fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
     if let Some(lock) = lock_still_choice(library, reveal) {
         return Some(lock);
     }
-    let item = library.playable_item(library.resolve(Some(space), reveal))?;
+    let item = library.effective_wallpaper(Some(space), reveal, reveal)?;
     let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
     return Some((item, time));
 }
@@ -404,7 +506,7 @@ pub fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(Ite
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::LockAssignment;
+    use crate::model::{Availability, LockAssignment};
 
     fn still(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -481,8 +583,8 @@ mod tests {
     #[test]
     fn neutral_privacy_hold_is_a_real_non_sensitive_image() {
         let dir = tempfile::tempdir().expect("fixture");
-        let paths = Paths::at(dir.path().to_path_buf());
-        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Public)).expect("public stills");
+        let paths = Paths::at(dir.path().join("control"));
+        paths.ensure().expect("owned directories");
         let path = Stills::new(&paths).privacy_hold().expect("neutral wallpaper");
         let bytes = fs::read(path).expect("image");
         let image = crate::media::orient::image_from_bytes(&bytes, 64).expect("valid PNG");
@@ -505,6 +607,12 @@ mod tests {
         assert!(!protected_space(&library, "S", false));
         library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
         assert!(protected_space(&library, "S", false), "private lock screen selected even with a public desktop");
+        library.items[0].availability = Availability::Unavailable;
+        assert!(
+            protected_space(&library, "S", false),
+            "previous private takeover remains protected if source disappears"
+        );
+        library.items[0].availability = Availability::Available;
         assert!(!protected_space(&library, "S", true), "explicitly visible/private mode still honored");
         assert_eq!(still_choice(&library, "S", false), Some((public_id, 2.0)));
         library.placement.lock = None;
@@ -516,29 +624,35 @@ mod tests {
     #[test]
     fn staged_still_cannot_publish_after_visibility_changes() {
         let dir = tempfile::tempdir().expect("fixture");
-        let paths = Paths::at(dir.path().to_path_buf());
-        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Public)).expect("public stills");
-        fs::create_dir_all(paths.dir_for(DirKind::Stills, Visibility::Private)).expect("private stills");
+        let paths = Paths::at(dir.path().join("control"));
+        paths.ensure().expect("directories");
         let mut stills = Stills::new(&paths);
         let mut library = Library::default();
-        let mut wallpaper = entry("/original.mp4", 1.0);
+        let mut wallpaper = entry("", 1.0);
         let id = wallpaper.id;
+        let media = paths.wallpapers_dir().join(format!("{id}.mp4"));
+        fs::write(&media, b"media").expect("owned media");
+        wallpaper.path = media.to_string_lossy().into_owned();
         let time = 1.0;
-        let (old, key) = stills.place(&wallpaper, time, Visibility::Public);
-        assert!(stills.request(id, time, old.clone(), key).is_some());
+        let source = stills.source(&wallpaper, Visibility::Public).expect("owned source");
+        let (old, key) = stills.place(&wallpaper, &source, time, Visibility::Public).expect("owned cache");
+        assert!(stills.request(id, &source, time, old.clone(), key).is_some());
         let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
         let staged_path = staged.path().to_path_buf();
         fs::write(&staged_path, b"picture").expect("fixture");
         let folder = library.create_folder("Vault".into());
         library.set_folder_flags(folder, Some(true), None);
         wallpaper.folder = Some(folder);
-        wallpaper.path = "/private/original.mp4".into();
+        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join(format!("{id}.mp4"));
+        fs::rename(&media, &private).expect("privacy move");
+        wallpaper.path = private.to_string_lossy().into_owned();
         library.items.push(wallpaper);
         assert!(!stills.complete(id, &old, staged, &library).expect("rejected"));
         assert!(!old.exists() && !staged_path.exists());
 
-        let (current, key) = stills.place(&library.items[0], time, Visibility::Private);
-        assert!(stills.request(id, time, current.clone(), key).is_some());
+        let source = stills.source(&library.items[0], Visibility::Private).expect("private source");
+        let (current, key) = stills.place(&library.items[0], &source, time, Visibility::Private).expect("owned cache");
+        assert!(stills.request(id, &source, time, current.clone(), key).is_some());
         let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged output");
         fs::write(staged.path(), b"current picture").expect("fixture");
         assert!(stills.complete(id, &current, staged, &library).expect("published"));
@@ -556,16 +670,16 @@ mod tests {
         let captured = crate::import::capture_reference(&paths, &original).expect("reference");
         let mut item = entry(&captured.path, 0.0);
         item.kind = ItemKind::Image;
-        assert_eq!(direct_image_path(&item), Some(captured.path.clone()));
         item.storage = MediaStorage::ExternalReference { fingerprint: captured.fingerprint };
         item.availability = Availability::Available;
-        assert!(direct_image_path(&item).is_none());
         let id = item.id;
         let mut library = Library { items: vec![item], ..Library::default() };
         let mut stills = Stills::new(&paths);
-        let (old, key) = stills.place(&library.items[0], 0.0, Visibility::Public);
-        assert!(old.starts_with(&stills.public_dir) && old != original);
-        assert!(stills.request(id, 0.0, old.clone(), key).is_some());
+        let source = stills.source(&library.items[0], Visibility::Public).expect("reference source");
+        assert!(direct_image_path(&library.items[0], &source).is_none());
+        let (old, key) = stills.place(&library.items[0], &source, 0.0, Visibility::Public).expect("owned cache");
+        assert!(old.starts_with(stills.directory(Visibility::Public).expect("cache")) && old != original);
+        assert!(stills.request(id, &source, 0.0, old.clone(), key).is_some());
         assert!(!stills.idle());
         let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
         fs::write(staged.path(), b"old snapshot").expect("picture");
@@ -576,15 +690,69 @@ mod tests {
         assert!(!old.exists() && stills.idle());
         let captured = crate::import::capture_reference(&paths, &original).expect("explicit relink");
         library.items[0].storage = MediaStorage::ExternalReference { fingerprint: captured.fingerprint };
-        let (new, key) = stills.place(&library.items[0], 0.0, Visibility::Public);
+        let source = stills.source(&library.items[0], Visibility::Public).expect("new source");
+        let (new, key) = stills.place(&library.items[0], &source, 0.0, Visibility::Public).expect("owned cache");
         assert_ne!(old, new);
-        assert!(stills.request(id, 0.0, new.clone(), key).is_some());
+        assert!(stills.request(id, &source, 0.0, new.clone(), key).is_some());
         let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
         fs::write(staged.path(), b"new snapshot").expect("picture");
         assert!(stills.complete(id, &new, staged, &library).expect("publish current"));
         assert_eq!(fs::read(new).unwrap(), b"new snapshot");
         assert_eq!(fs::read(parked).unwrap(), b"old");
         assert_eq!(fs::read(original).unwrap(), b"new");
+    }
+
+    #[test]
+    fn managed_still_key_and_late_publication_reject_same_path_replacement() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let mut item = entry("", 0.0);
+        let id = item.id;
+        let original = paths.wallpapers_dir().join(format!("{id}.mp4"));
+        fs::write(&original, b"old").expect("owned");
+        item.path = original.to_string_lossy().into_owned();
+        let mut stills = Stills::new(&paths);
+        let library = Library { items: vec![item], ..Library::default() };
+        let source = stills.source(&library.items[0], Visibility::Public).expect("source");
+        let (old, key) = stills.place(&library.items[0], &source, 0.0, Visibility::Public).expect("owned cache");
+        assert!(stills.request(id, &source, 0.0, old.clone(), key).is_some());
+        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        fs::write(staged.path(), b"old picture").unwrap();
+        let parked = temp.path().join("preserved.mp4");
+        fs::rename(&original, &parked).unwrap();
+        fs::write(&original, b"new").unwrap();
+        let replacement = stills.source(&library.items[0], Visibility::Public).expect("valid new UUID path");
+        let (new, _) = stills.place(&library.items[0], &replacement, 0.0, Visibility::Public).expect("owned cache");
+        assert_ne!(old, new, "new inode invalidates full fingerprint key even for same length");
+        assert!(!stills.complete(id, &old, staged, &library).unwrap());
+        assert!(!old.exists() && !new.exists());
+        assert_eq!(fs::read(parked).unwrap(), b"old");
+        assert_eq!(fs::read(original).unwrap(), b"new");
+    }
+
+    #[test]
+    fn swapped_still_cache_directory_is_never_swept_or_used_as_staging() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let stills = Stills::new(&paths);
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).expect("user directory");
+        let sentinel = outside.join("keep.png");
+        fs::write(&sentinel, b"user original").unwrap();
+        let parked = temp.path().join("parked-stills");
+        let public = paths.stills_dir();
+        fs::rename(&public, &parked).unwrap();
+        let owned = parked.join("old-cache.png");
+        fs::write(&owned, b"cache").unwrap();
+        std::os::unix::fs::symlink(&outside, &public).unwrap();
+        assert!(stills.directory(Visibility::Public).is_none());
+        stills.sweep(std::iter::empty());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"user original");
+        assert_eq!(fs::read(&owned).unwrap(), b"cache");
+        assert!(stills.privacy_hold().is_none());
+        assert!(!outside.join("privacy-hold.png").exists());
     }
 
     #[test]

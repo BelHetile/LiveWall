@@ -27,6 +27,7 @@ const CHANGED: &str = "The wallpaper changed or is no longer available. Try agai
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Apply { target: ApplyTarget, everywhere: bool },
+    ApplyBoth { target: ApplyTarget, everywhere: bool },
     Preview,
     LockScreen,
     Rotate { turns: u8 },
@@ -72,16 +73,21 @@ pub fn menu_item(
 }
 
 pub fn destinations(mtm: MainThreadMarker, ui: &Ui, id: ItemId) -> Retained<NSMenu> {
+    destination_menu(mtm, ui, id, false)
+}
+
+pub fn both_destinations(mtm: MainThreadMarker, ui: &Ui, id: ItemId) -> Retained<NSMenu> {
+    destination_menu(mtm, ui, id, true)
+}
+
+fn destination_menu(mtm: MainThreadMarker, ui: &Ui, id: ItemId, both: bool) -> Retained<NSMenu> {
+    let action = |target, everywhere| {
+        if both { Action::ApplyBoth { target, everywhere } } else { Action::Apply { target, everywhere } }
+    };
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let actions: &AnyObject = &ui.actions;
-    menu.addItem(&menu_item(
-        mtm,
-        &tr("All Desktops"),
-        id,
-        Action::Apply { target: ApplyTarget::Default, everywhere: true },
-        actions,
-    ));
+    menu.addItem(&menu_item(mtm, &tr("All Desktops"), id, action(ApplyTarget::Default, true), actions));
     for (index, space) in ui.library.spaces.iter().enumerate() {
         if space == crate::platform::spaces::ALL_SPACES {
             continue;
@@ -90,7 +96,7 @@ pub fn destinations(mtm: MainThreadMarker, ui: &Ui, id: ItemId) -> Retained<NSMe
             mtm,
             &super::state::desktop_name(index),
             id,
-            Action::Apply { target: ApplyTarget::Space { space: space.clone() }, everywhere: false },
+            action(ApplyTarget::Space { space: space.clone() }, false),
             actions,
         ));
     }
@@ -126,6 +132,22 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         Action::Relink => super::storage_ui::relink(mtm, id),
         Action::MakeManagedCopy => super::storage_ui::managed_copy(mtm, id, false),
         Action::Delete => confirm_remove(mtm, id),
+        Action::ApplyBoth { target, everywhere } => {
+            let expected = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let source = ui.library.position(id).and_then(|index| ui.library.items.get(index))?;
+                Some((source.path.clone(), source.modified))
+            });
+            let Some((path, modified)) = expected else { return };
+            let Some(expected_lock) = app::with(|app| app.lock_image_revision()) else { return };
+            submit(move |app| {
+                if app.lock_image_revision() != expected_lock {
+                    return Some(changed());
+                }
+                Some(app.apply_both_checked(id, &target, everywhere, None, path.to_str(), modified, None))
+            });
+        }
         Action::LockScreen => {
             let expected = UI.with(|slot| {
                 let slot = slot.try_borrow().ok()?;

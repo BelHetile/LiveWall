@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::Library;
+use crate::model::{Library, Settings};
 use crate::paths::Paths;
+use crate::store::Warning;
 
 const OWNER_FILE: &str = "control-owner.json";
 const READY_FILE: &str = "manifest.initialized";
@@ -22,6 +23,7 @@ const OWNER_LIMIT: u64 = 4096;
 // Metadata is bounded separately from media bytes. Existing library JSON can be
 // large, but an invalid or oversized manifest is never replaced with an empty one.
 const MANIFEST_LIMIT: u64 = 256 * 1024 * 1024;
+const SETTINGS_LIMIT: u64 = 32 * 1024 * 1024;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -140,10 +142,35 @@ impl ControlLock {
             return Err(invalid("LiveWall control root does not match the locked directory."));
         }
         let (library, owner) = self.load()?;
-        let paths = paths.with_media_root(library.media_root.as_ref());
+        let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
         paths.ensure()?;
         self.verify()?;
         Ok(Startup { paths, library, owner })
+    }
+
+    /// Durable app writes use the same verified canonical directory that owns the lock.
+    pub(crate) fn commit<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), CommitFailure> {
+        let verify = || {
+            self.verify()?;
+            if path.parent() != Some(self.root()) {
+                return Err(invalid("LiveWall control write escaped the locked directory."));
+            }
+            Ok(())
+        };
+        commit_guarded(path, value, verify)
+    }
+
+    pub(crate) fn load_settings(&self, path: &Path) -> (Settings, Option<Warning>) {
+        if self.verify().is_err() || path.parent() != Some(self.root()) {
+            return (
+                Settings::default(),
+                Some(Warning { message: "LiveWall settings owner could not be verified.".into(), backup: None }),
+            );
+        }
+        read_settings_with(path, |path| {
+            self.verify()?;
+            crate::store::damaged_backup(path)
+        })
     }
 
     /// Strictly load before any cleanup. The generic historical recovery path
@@ -181,7 +208,7 @@ impl ControlLock {
                 return Err(invalid("LiveWall storage owner record is missing. Restore the original control files."));
             }
             let id = Uuid::new_v4();
-            durable_save(&owner_path, &Owner { id })?;
+            self.commit(&owner_path, &Owner { id }).map_err(|error| error.cause)?;
             id
         };
         if owner.is_nil()
@@ -193,10 +220,10 @@ impl ControlLock {
         // A new installation gets a durable manifest before a marker that says
         // one must exist. A crash between those writes is recoverable on startup.
         if !manifest.exists() {
-            durable_save(&manifest, &library)?;
+            self.commit(&manifest, &library).map_err(|error| error.cause)?;
         }
         if !initialized {
-            durable_save(&ready, &Owner { id: owner })?;
+            self.commit(&ready, &Owner { id: owner }).map_err(|error| error.cause)?;
         }
         self.verify()?;
         Ok((library, owner))
@@ -246,10 +273,31 @@ fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Atomic manifest commit. The old file remains authoritative until the rename;
-/// sync the containing directory so the rename itself survives interruption.
-pub(crate) fn durable_save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    commit_manifest(path, value).map_err(|error| error.cause)
+fn read_settings_with(path: &Path, backup: impl FnOnce(&Path) -> io::Result<PathBuf>) -> (Settings, Option<Warning>) {
+    match read_owned(path, SETTINGS_LIMIT) {
+        Ok(None) => (Settings::default(), None),
+        Ok(Some(bytes)) => {
+            if let Ok(value) = serde_json::from_slice::<Settings>(&bytes) {
+                (value, None)
+            } else {
+                let backup = backup(path).ok();
+                (
+                    Settings::default(),
+                    Some(Warning {
+                        message: "LiveWall settings are corrupt; restore a valid backup if needed.".into(),
+                        backup,
+                    }),
+                )
+            }
+        }
+        Err(_) => (
+            Settings::default(),
+            Some(Warning {
+                message: "LiveWall settings cannot be safely read; the original was retained.".into(),
+                backup: None,
+            }),
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -258,22 +306,61 @@ pub(crate) struct CommitFailure {
     pub replaced: bool,
 }
 
+/// Atomic manifest commit. Sync the containing directory after rename.
 pub(crate) fn commit_manifest<T: Serialize>(path: &Path, value: &T) -> Result<(), CommitFailure> {
+    commit_guarded(path, value, || Ok(()))
+}
+
+fn commit_guarded<T: Serialize>(
+    path: &Path,
+    value: &T,
+    verify: impl Fn() -> io::Result<()>,
+) -> Result<(), CommitFailure> {
     let before = |cause| CommitFailure { cause, replaced: false };
     let after = |cause| CommitFailure { cause, replaced: true };
     let parent = path.parent().ok_or_else(|| before(invalid("Invalid LiveWall control path.")))?;
+    verify().map_err(before)?;
     let directory = open_directory(parent).map_err(before)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
     serde_json::to_writer_pretty(&mut temporary, value).map_err(io::Error::other).map_err(before)?;
     temporary.write_all(b"\n").map_err(before)?;
     temporary.as_file_mut().sync_all().map_err(before)?;
+    verify().map_err(before)?;
+    if identity(&directory.metadata().map_err(before)?) != identity(&fs::symlink_metadata(parent).map_err(before)?) {
+        return Err(before(invalid("LiveWall control directory changed during save.")));
+    }
     temporary.persist(path).map_err(|error| before(error.error))?;
-    directory.sync_all().map_err(after)
+    directory.sync_all().map_err(after)?;
+    verify().map_err(after)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_control_root_is_not_retargeted_by_a_parent_alias() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(a.join("livewall")).unwrap();
+        fs::create_dir_all(b.join("livewall")).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&a, &alias).unwrap();
+        let logical = Paths::at(alias.join("livewall"));
+        let lock = ControlLock::acquire(logical.control_dir()).unwrap();
+        let startup = lock.bootstrap(&logical).unwrap();
+        let sentinel = b.join("livewall/library.json");
+        fs::write(&sentinel, b"unrelated").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&b, &alias).unwrap();
+        assert_eq!(startup.paths.control_dir(), lock.root());
+        assert!(lock.commit(&logical.library_file(), &Library::default()).is_err());
+        lock.commit(&startup.paths.library_file(), &Library::default()).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+        lock.verify().unwrap();
+    }
 
     #[test]
     fn owner_lock_excludes_independent_openers_and_never_unlinks() {
@@ -306,7 +393,36 @@ mod tests {
         fs::rename(root.join("owner.lock"), root.join("renamed.lock")).unwrap();
         fs::write(root.join("owner.lock"), b"new").unwrap();
         assert!(guard.verify().is_err());
+        let manifest = root.join("library.json");
+        fs::write(&manifest, b"old authoritative data").unwrap();
+        let failure = guard.commit(&manifest, &Library::default()).unwrap_err();
+        assert!(!failure.replaced);
+        assert_eq!(fs::read(&manifest).unwrap(), b"old authoritative data");
         assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn settings_corruption_backup_failure_and_special_paths_retain_originals() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(read_settings_with(&path, |_| panic!("missing is not corrupt")).1.is_none());
+        fs::write(&path, b"not json").unwrap();
+        let (_, warning) =
+            read_settings_with(&path, |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected")));
+        assert!(warning.unwrap().backup.is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
+        let (_, warning) = read_settings_with(&path, crate::store::damaged_backup);
+        let moved = warning.unwrap().backup.unwrap();
+        assert_eq!(fs::read(moved).unwrap(), b"not json");
+        assert!(!path.exists());
+        let sentinel = dir.path().join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        symlink(&sentinel, &path).unwrap();
+        let (_, warning) = read_settings_with(&path, |_| panic!("symlink must not be backed up"));
+        assert!(warning.unwrap().backup.is_none());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     }
 
     #[test]

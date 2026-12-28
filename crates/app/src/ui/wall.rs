@@ -1,16 +1,19 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSColor, NSDragOperation, NSDraggingContext,
-    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSImage,
-    NSImageView, NSLayoutAttribute, NSMenu, NSPasteboardItem, NSScrollView, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSClipView, NSColor, NSDragOperation,
+    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
+    NSEventModifierFlags, NSImage, NSImageView, NSLayoutAttribute, NSMenu, NSPasteboardItem, NSScrollView,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -204,17 +207,24 @@ impl RowDetails {
 struct ListHeader {
     view: Retained<NSView>,
     rank: Retained<NSTextField>,
-    name: Retained<NSTextField>,
-    columns: [Retained<NSTextField>; 4],
+    name: Retained<NSButton>,
+    columns: [Retained<NSButton>; 4],
 }
 
 impl ListHeader {
-    fn new(mtm: MainThreadMarker) -> Self {
+    fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
         let view = NSView::new(mtm);
-        let label = |title| widgets::label(mtm, title, 11.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
+        let button = |title, tag| {
+            let control = widgets::compact(mtm, title, Some(sel!(tableHeader:)), Some(target));
+            control.setTag(tag);
+            control.setBordered(false);
+            control.setFont(Some(&widgets::font(11.0, &Weight::Semibold)));
+            control.setAlignment(NSTextAlignment::Left);
+            control
+        };
         let rank = widgets::raw_label(mtm, "#", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
-        let name = label("Name");
-        let columns = ["Type", "Folder", "Size", "Added"].map(label);
+        let name = button("Name", 0);
+        let columns = [button("Type", 1), button("Folder", 2), button("Size", 3), button("Added", 4)];
         view.addSubview(&rank);
         view.addSubview(&name);
         for column in &columns {
@@ -224,7 +234,63 @@ impl ListHeader {
         Self { view, rank, name, columns }
     }
 
-    fn place(&self, width: CGFloat, y: CGFloat, list: bool, ranked: bool, calendar: bool) {
+    fn sync(&self, filter: &Filter, calendar: bool) {
+        use super::state::Sort;
+        let ordered = filter.playlist.is_some();
+        let name = match filter.sort {
+            Sort::NameAscending => '↑',
+            Sort::NameDescending => '↓',
+            _ => ' ',
+        };
+        let size = match filter.sort {
+            Sort::Smallest => '↑',
+            Sort::Largest => '↓',
+            _ => ' ',
+        };
+        let added = match filter.sort {
+            Sort::Oldest => '↑',
+            Sort::Newest => '↓',
+            _ => ' ',
+        };
+        let sort_label = |button: &NSButton, label: &str, arrow: char| {
+            let title = if !ordered && arrow != ' ' { format!("{} {arrow}", tr(label)) } else { tr(label) };
+            button.setTitle(&widgets::raw(&title));
+            button.setEnabled(!ordered);
+            button.setToolTip(Some(&widgets::ns(if ordered { "Playlist order is fixed" } else { "Click to sort" })));
+        };
+        sort_label(&self.name, "Name", name);
+        sort_label(&self.columns[2], "Size", size);
+        sort_label(&self.columns[3], if calendar { "Schedule" } else { "Added" }, added);
+        self.columns[0].setTitle(&widgets::raw(&format!(
+            "{} {}",
+            tr("Type"),
+            if filter.kind.is_some() { "✓" } else { "▾" }
+        )));
+        self.columns[0].setEnabled(true);
+        self.columns[0].setToolTip(Some(&widgets::ns("Filter by wallpaper type")));
+        self.columns[1].setTitle(&widgets::raw(&format!(
+            "{} {}",
+            tr("Folder"),
+            if filter.folder.is_some() { "✓" } else { "▾" }
+        )));
+        self.columns[1].setEnabled(!ordered);
+        self.columns[1].setToolTip(Some(&widgets::ns("Filter by folder")));
+    }
+
+    fn column(&self, sender: &NSButton) -> Option<isize> {
+        if self.view.isHidden() || !sender.isEnabled() || sender.isHidden() {
+            return None;
+        }
+        if std::ptr::eq(sender, &raw const *self.name) {
+            return Some(0);
+        }
+        self.columns
+            .iter()
+            .position(|column| std::ptr::eq(sender, &raw const **column))
+            .and_then(|index| isize::try_from(index + 1).ok())
+    }
+
+    fn place(&self, width: CGFloat, y: CGFloat, list: bool, ranked: bool) {
         self.view.setHidden(!list);
         if !list {
             return;
@@ -233,12 +299,11 @@ impl ListHeader {
         self.view.setFrame(CGRect::new(CGPoint::new(PADDING, y), CGSize::new(width, 25.0)));
         self.rank.setHidden(!ranked);
         self.rank.setFrame(CGRect::new(CGPoint::new(8.0, 4.0), CGSize::new(22.0, 16.0)));
-        self.name.setFrame(CGRect::new(CGPoint::new(geometry.name_x, 4.0), CGSize::new(geometry.name_width, 16.0)));
-        self.columns[3].setStringValue(&widgets::ns(if calendar { "Schedule" } else { "Added" }));
+        self.name.setFrame(CGRect::new(CGPoint::new(geometry.name_x, 1.0), CGSize::new(geometry.name_width, 23.0)));
         for (field, coords) in self.columns.iter().zip(geometry.columns) {
             field.setHidden(coords.is_none());
             if let Some((x, width)) = coords {
-                field.setFrame(CGRect::new(CGPoint::new(x, 4.0), CGSize::new(width, 16.0)));
+                field.setFrame(CGRect::new(CGPoint::new(x, 1.0), CGSize::new(width, 23.0)));
             }
         }
     }
@@ -394,6 +459,11 @@ impl TileView {
         ivars.pressed.set(None);
         let note = NSPasteboardItem::new();
         note.setString_forType(&widgets::raw(&ivars.ident.to_string()), &drop::wallpaper());
+        if let Some(ticket) = super::playlists::capture_reorder(ivars.ident)
+            && let Ok(payload) = serde_json::to_string(&ticket)
+        {
+            note.setString_forType(&widgets::raw(&payload), &drop::playlist_order());
+        }
         let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&*note));
         let thumb = ivars.thumb.borrow().clone();
         let shape = thumb.as_ref().map(|image| image.size()).filter(|size| size.width > 0.0 && size.height > 0.0);
@@ -891,6 +961,56 @@ define_class!(
     }
 );
 
+const MAX_VIEWPORT_REFERENCES: usize = 48;
+static VIEWPORT_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn visible_tile_range(
+    count: usize,
+    columns: usize,
+    first_y: f64,
+    stride: f64,
+    origin: f64,
+    height: f64,
+) -> Range<usize> {
+    let columns = columns.max(1);
+    if count == 0 || !stride.is_finite() || stride <= 0.0 || !origin.is_finite() || !height.is_finite() || height <= 0.0
+    {
+        return 0..0;
+    }
+    let rows = count.div_ceil(columns);
+    let limit = f64::from(u32::try_from(rows).unwrap_or(u32::MAX));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let first = ((origin - first_y) / stride).floor().clamp(0.0, limit) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let last = ((origin + height - first_y) / stride).ceil().clamp(0.0, limit) as usize;
+    first.saturating_mul(columns).min(count)..last.max(first).saturating_mul(columns).min(count)
+}
+
+fn intersects(a: CGRect, b: CGRect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && b.origin.x < a.origin.x + a.size.width
+        && a.origin.y < b.origin.y + b.size.height
+        && b.origin.y < a.origin.y + a.size.height
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    struct WallScroll;
+
+    impl WallScroll {
+        #[unsafe(method(reflectScrolledClipView:))]
+        fn reflect(&self, clip: &NSClipView) {
+            let () = unsafe { msg_send![super(self), reflectScrolledClipView: clip] };
+            if VIEWPORT_PENDING.swap(true, Ordering::SeqCst) { return }
+            later(|ui, _| {
+                VIEWPORT_PENDING.store(false, Ordering::SeqCst);
+                ui.check_visible_references();
+            });
+        }
+    }
+);
+
 pub struct WallIvars {
     shade: Retained<Passive>,
     fade: Retained<CAGradientLayer>,
@@ -898,6 +1018,7 @@ pub struct WallIvars {
     document: Retained<DocumentView>,
     kinds: Retained<NSSegmentedControl>,
     playlist: super::playlists::Header,
+    overview: super::calendar::Overview,
     list_header: ListHeader,
     counted: RefCell<Vec<(Option<ItemKind>, usize)>>,
     welcome: Retained<NSView>,
@@ -907,6 +1028,7 @@ pub struct WallIvars {
     status_text: Retained<NSTextField>,
     status_fill: Retained<CALayer>,
     target: Retained<Passive>,
+    reorder_line: Retained<objc2_app_kit::NSBox>,
     tiles: RefCell<Vec<Retained<TileView>>>,
     shown: RefCell<(Vec<ItemId>, bool)>,
     unlocked: Cell<bool>,
@@ -916,6 +1038,7 @@ pub struct WallIvars {
     columns: Cell<usize>,
     keyboard: Cell<bool>,
     last_width: Cell<CGFloat>,
+    reference_cursor: Cell<usize>,
 }
 
 define_class!(
@@ -960,14 +1083,18 @@ define_class!(
     impl WallView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            let operation = drop::operation(info);
-            widgets::reveal(&self.ivars().target, operation != NSDragOperation::None);
-            operation
+            self.drag_operation(info)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.drag_operation(info)
         }
 
         #[unsafe(method(draggingExited:))]
         fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
             widgets::reveal(&self.ivars().target, false);
+            self.ivars().reorder_line.setHidden(true);
         }
 
         #[unsafe(method(prepareForDragOperation:))]
@@ -978,7 +1105,17 @@ define_class!(
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             widgets::reveal(&self.ivars().target, false);
-            drop::accept(info)
+            self.ivars().reorder_line.setHidden(true);
+            if info.draggingPasteboard().stringForType(&drop::playlist_order()).is_some() {
+                if let Some((ticket, anchor, before, _)) = self.reorder_target(info) {
+                    super::playlists::complete_reorder(ticket, anchor, before);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                drop::accept(info)
+            }
         }
     }
 );
@@ -1114,7 +1251,8 @@ fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<Passive> {
 impl WallView {
     #[allow(clippy::too_many_lines)]
     pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Retained<Self> {
-        let scroll = NSScrollView::new(mtm);
+        let scroll: Retained<WallScroll> = unsafe { msg_send![WallScroll::alloc(mtm), init] };
+        let scroll: Retained<NSScrollView> = Retained::into_super(scroll);
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
@@ -1126,7 +1264,9 @@ impl WallView {
         document.addSubview(&kinds);
         let playlist = super::playlists::Header::new(mtm, target);
         document.addSubview(&playlist.view);
-        let list_header = ListHeader::new(mtm);
+        let overview = super::calendar::Overview::new(mtm, target);
+        document.addSubview(&overview.view);
+        let list_header = ListHeader::new(mtm, target);
         document.addSubview(&list_header.view);
         let welcome = welcome(mtm, target);
         welcome.setHidden(true);
@@ -1158,6 +1298,7 @@ impl WallView {
             document,
             kinds,
             playlist,
+            overview,
             list_header,
             counted: RefCell::new(Vec::new()),
             welcome: widgets::view(&welcome),
@@ -1167,6 +1308,7 @@ impl WallView {
             status_text,
             status_fill,
             target: drop_target(mtm, theme),
+            reorder_line: widgets::card(mtm, &theme.accent, 2.0),
             tiles: RefCell::new(Vec::new()),
             shown: RefCell::new((Vec::new(), false)),
             unlocked: Cell::new(false),
@@ -1176,6 +1318,7 @@ impl WallView {
             columns: Cell::new(1),
             keyboard: Cell::new(false),
             last_width: Cell::new(0.0),
+            reference_cursor: Cell::new(0),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
@@ -1186,7 +1329,9 @@ impl WallView {
         this.addSubview(&ivars.status);
         this.addSubview(&ivars.target);
         widgets::pin(&ivars.target, &this, TARGET_INSET);
-        drop::register(&this);
+        ivars.reorder_line.setHidden(true);
+        ivars.document.addSubview(&ivars.reorder_line);
+        drop::register_wall(&this);
         this.paint(theme);
         ivars.status.setTranslatesAutoresizingMaskIntoConstraints(false);
         ivars.status.centerXAnchor().constraintEqualToAnchor(&this.centerXAnchor()).setActive(true);
@@ -1343,6 +1488,104 @@ impl WallView {
     // A formerly visible list can become sealed even while the global lock flag
     // stays false. Remove all previous tile views, including outgoing animations,
     // before showing the new public projection.
+    pub fn visible_reference_ids(&self, library: &Library) -> Vec<ItemId> {
+        let ivars = self.ivars();
+        let tiles = ivars.tiles.borrow();
+        let Some(first) = tiles.first() else { return Vec::new() };
+        let frame = first.frame();
+        let viewport = ivars.scroll.contentView().bounds();
+        let stride = frame.size.height + if ivars.list.get() { 2.0 } else { ROW_GAP };
+        let range = visible_tile_range(
+            tiles.len(),
+            ivars.columns.get(),
+            frame.origin.y,
+            stride,
+            viewport.origin.y,
+            viewport.size.height,
+        );
+        let candidates: Vec<_> = tiles[range]
+            .iter()
+            .filter_map(|tile| {
+                let ivars = tile.ivars();
+                let item = library.items.get(ivars.index.get())?;
+                (item.reference && item.id == ivars.ident && intersects(tile.frame(), viewport))
+                    .then_some((item.id, item.availability))
+            })
+            .collect();
+        let mut cursor = ivars.reference_cursor.get();
+        let result = super::state::viewport_reference_candidates(&candidates, &mut cursor, MAX_VIEWPORT_REFERENCES);
+        ivars.reference_cursor.set(cursor);
+        result
+    }
+
+    pub fn header_column(&self, sender: &NSButton) -> Option<isize> {
+        self.ivars().list_header.column(sender)
+    }
+
+    pub fn clear_calendar(&self) {
+        self.ivars().overview.clear();
+        self.ivars().reorder_line.setHidden(true);
+    }
+
+    fn reorder_target(
+        &self,
+        info: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> Option<(super::playlists::ReorderTicket, ItemId, bool, CGRect)> {
+        info.draggingSource()?;
+        let ticket: super::playlists::ReorderTicket =
+            serde_json::from_str(&info.draggingPasteboard().stringForType(&drop::playlist_order())?.to_string())
+                .ok()?;
+        if drop::carried(info) != Some(super::playlists::ticket_source(ticket))
+            || !super::playlists::reorder_ticket_current(ticket)
+        {
+            return None;
+        }
+        let ivars = self.ivars();
+        let point = ivars.document.convertPoint_fromView(info.draggingLocation(), None);
+        let tiles = ivars.tiles.borrow();
+        let tile = tiles.iter().find(|tile| {
+            let frame = tile.frame();
+            point.x >= frame.origin.x
+                && point.x <= frame.origin.x + frame.size.width
+                && point.y >= frame.origin.y - 2.0
+                && point.y <= frame.origin.y + frame.size.height + 2.0
+        })?;
+        let frame = tile.frame();
+        let before = point.y < frame.origin.y + frame.size.height / 2.0;
+        let y = if before { frame.origin.y } else { frame.origin.y + frame.size.height };
+        Some((
+            ticket,
+            tile.ivars().ident,
+            before,
+            CGRect::new(CGPoint::new(frame.origin.x, y - 1.5), CGSize::new(frame.size.width, 3.0)),
+        ))
+    }
+
+    fn drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        if info.draggingPasteboard().stringForType(&drop::playlist_order()).is_some() {
+            widgets::reveal(&self.ivars().target, false);
+            if let Some((_, _, _, frame)) = self.reorder_target(info) {
+                self.ivars().reorder_line.setFrame(frame);
+                self.ivars().reorder_line.setHidden(false);
+                return NSDragOperation::Copy;
+            }
+            self.ivars().reorder_line.setHidden(true);
+            return NSDragOperation::None;
+        }
+        self.ivars().reorder_line.setHidden(true);
+        let operation = drop::operation(info);
+        widgets::reveal(&self.ivars().target, operation != NSDragOperation::None);
+        operation
+    }
+
+    pub fn calendar_visible(&self) -> bool {
+        self.ivars().overview.height() > 0.0 && !self.ivars().overview.view.isHidden()
+    }
+
+    pub fn calendar_clock(&self) {
+        self.ivars().overview.clock();
+    }
+
     pub fn discard_playlist_projection(&self) {
         self.release_artwork();
         let ivars = self.ivars();
@@ -1360,6 +1603,7 @@ impl WallView {
 
     pub fn release_artwork(&self) {
         self.ivars().playlist.release_artwork();
+        self.clear_calendar();
         crate::engine::layer::without_actions(|| {
             for tile in self.ivars().tiles.borrow().iter() {
                 let ivars = tile.ivars();
@@ -1398,10 +1642,13 @@ impl WallView {
             .and_then(|_| library.effective(library.current))
             .map(|index| library.items[index].id);
         let header_changed = (ivars.ranked.replace(ranked) != ranked) | (ivars.calendar.replace(calendar) != calendar);
+        ivars.list_header.sync(filter, calendar);
+        ivars.reorder_line.setHidden(true);
         let assigned =
             playlist.is_some_and(|list| library.playlist_bindings.iter().any(|(_, id)| *id == Some(list.id)));
-        let moved =
-            ivars.playlist.sync(library, playlist, assigned) | self.show_kinds(filter.counts(library), filter.kind);
+        let moved = ivars.playlist.sync(library, playlist, assigned)
+            | ivars.overview.sync(library, playlist)
+            | self.show_kinds(filter.counts(library), filter.kind);
         let key = (visible.iter().map(|index| library.items[*index].id).collect::<Vec<_>>(), list);
         let morph = *ivars.shown.borrow() != key;
         let sealing = ivars.unlocked.replace(library.unlocked) && !library.unlocked;
@@ -1638,13 +1885,16 @@ impl WallView {
             (columns as usize, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
         };
         ivars.columns.set(columns);
-        let playlist_room = if ivars.playlist.view.isHidden() { 0.0 } else { PLAYLIST_ROOM };
+        let header_room = if ivars.playlist.view.isHidden() { 0.0 } else { PLAYLIST_ROOM };
         ivars.playlist.view.setFrame(CGRect::new(CGPoint::new(PADDING, TOP), CGSize::new(usable, PLAYLIST_ROOM - TOP)));
+        ivars.overview.layout(usable, header_room + 4.0);
+        let playlist_room =
+            header_room + if ivars.overview.height() > 0.0 { ivars.overview.height() + 8.0 } else { 0.0 };
         let mut kinds = ivars.kinds.frame();
         kinds.origin.y = CHIPS_TOP + playlist_room;
         ivars.kinds.setFrame(kinds);
         let top = playlist_room + if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
-        ivars.list_header.place(usable, top, list, ivars.ranked.get(), ivars.calendar.get());
+        ivars.list_header.place(usable, top, list, ivars.ranked.get());
         let top = top + if list { 30.0 } else { 0.0 };
         for (position, view) in tiles.iter().enumerate() {
             let column = (position % columns) as CGFloat;
@@ -1677,6 +1927,14 @@ mod list_tests {
         assert!(remove_departure(false, Some(&allowed), newly_private));
         assert!(remove_departure(true, Some(&allowed), public));
         assert!(!remove_departure(false, None, newly_private));
+    }
+
+    #[test]
+    fn visible_range_is_bounded_by_actual_grid_viewport_and_never_uses_hidden_rows() {
+        assert_eq!(visible_tile_range(1000, 4, 50.0, 120.0, 290.0, 240.0), 8..16);
+        assert_eq!(visible_tile_range(1000, 4, 50.0, 120.0, 0.0, 40.0), 0..0);
+        assert_eq!(visible_tile_range(1000, 1, 200.0, 80.0, 80000.0, 200.0), 997..1000);
+        assert_eq!(visible_tile_range(0, 0, 0.0, 0.0, 0.0, 0.0), 0..0);
     }
 
     #[test]

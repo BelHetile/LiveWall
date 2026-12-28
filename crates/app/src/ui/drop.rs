@@ -110,6 +110,16 @@ pub fn carried(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<ItemId> {
     return info.draggingPasteboard().stringForType(&wallpaper())?.to_string().parse().ok();
 }
 
+pub fn playlist_order() -> Retained<NSString> {
+    NSString::from_str("io.github.belhetile.livewall.playlist-order")
+}
+
+pub fn register_wall(view: &NSView) {
+    let order = playlist_order();
+    let types = unsafe { [NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeString, &order] };
+    view.registerForDraggedTypes(&NSArray::from_slice(&types));
+}
+
 pub fn register(view: &NSView) {
     let types = unsafe { [NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeString] };
     view.registerForDraggedTypes(&NSArray::from_slice(&types));

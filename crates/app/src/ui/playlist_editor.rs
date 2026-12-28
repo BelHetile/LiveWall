@@ -387,7 +387,7 @@ define_class!(
 
         #[unsafe(method(transitionChanged:))]
         fn transition_changed(&self, sender: &NSPopUpButton) {
-            self.ivars().duration.setEnabled(sender.indexOfSelectedItem() > 0);
+            self.ivars().duration.setEnabled(duration_enabled(usize::try_from(sender.indexOfSelectedItem()).unwrap_or_default()));
         }
 
         #[unsafe(method(slotChanged:))]
@@ -628,6 +628,10 @@ const TRANSITIONS: [(Option<TransitionKind>, &str); 16] = [
     (Some(TransitionKind::Random), "Random"),
 ];
 
+fn duration_enabled(index: usize) -> bool {
+    index != 0 && TRANSITIONS.get(index).is_some_and(|(kind, _)| *kind != Some(TransitionKind::None))
+}
+
 pub struct Editor {
     pub view: Retained<NSView>,
     controller: Retained<ScheduleControl>,
@@ -725,7 +729,7 @@ impl Editor {
         let ms = original_transition.as_ref().and_then(|t| t.duration).unwrap_or(Transition::DEFAULT_DURATION) * 1000.0;
         let original_duration = format!("{ms:.0}");
         duration.setStringValue(&widgets::raw(&original_duration));
-        duration.setEnabled(override_index != 0);
+        duration.setEnabled(duration_enabled(override_index));
         let hotkey = widgets::input(mtm, "ctrl+opt+p", 180.0);
         if let Some(key) = list.and_then(|list| list.hotkey.as_ref()) {
             hotkey.setStringValue(&widgets::raw(&crate::hotkey::format(key)));
@@ -853,14 +857,16 @@ impl Editor {
             self.original_transition.clone()
         } else if selected > 0 {
             let kind = TRANSITIONS.get(selected).ok_or("Choose a playlist transition.")?.0;
-            let duration = duration_text
-                .parse::<u32>()
-                .ok()
-                .filter(|value| *value <= 3_600_000)
-                .ok_or("Enter a transition duration from 0 to 3600000 milliseconds.")?;
             let mut transition = self.original_transition.clone().unwrap_or_default();
             transition.kind = kind;
-            transition.duration = Some(f64::from(duration) / 1000.0);
+            if duration_enabled(selected) {
+                let duration = duration_text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value <= 3_600_000)
+                    .ok_or("Enter a transition duration from 0 to 3600000 milliseconds.")?;
+                transition.duration = Some(f64::from(duration) / 1000.0);
+            }
             Some(transition)
         } else {
             None
@@ -888,6 +894,16 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_no_transition_and_inherited_duration_are_not_editable() {
+        assert!(!duration_enabled(0));
+        let none = TRANSITIONS.iter().position(|(kind, _)| *kind == Some(TransitionKind::None)).unwrap();
+        assert!(!duration_enabled(none));
+        let fade = TRANSITIONS.iter().position(|(kind, _)| *kind == Some(TransitionKind::Fade)).unwrap();
+        assert!(duration_enabled(fade));
+        assert!(!duration_enabled(usize::MAX));
+    }
+
     #[test]
     fn timeline_selects_real_contiguous_slot_and_visual_work_is_bounded() {
         let id = Uuid::new_v4();

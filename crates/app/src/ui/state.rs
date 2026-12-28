@@ -110,14 +110,18 @@ pub enum Sort {
     NameDescending,
     Newest,
     Oldest,
+    Largest,
+    Smallest,
 }
 
 impl Sort {
-    pub const ALL: [(Sort, &str); 4] = [
+    pub const ALL: [(Sort, &str); 6] = [
         (Sort::NameAscending, "Name (A–Z)"),
         (Sort::NameDescending, "Name (Z–A)"),
         (Sort::Newest, "Date Added (Newest)"),
         (Sort::Oldest, "Date Added (Oldest)"),
+        (Sort::Largest, "Size (Largest)"),
+        (Sort::Smallest, "Size (Smallest)"),
     ];
 }
 
@@ -197,16 +201,93 @@ impl Filter {
             .filter(|(_, item)| self.matches(item, &query))
             .map(|(index, _)| index)
             .collect();
-        let items = &library.items;
-        match self.sort {
-            Sort::NameAscending => indices.sort_by_cached_key(|index| items[*index].title.to_lowercase()),
-            Sort::NameDescending => {
-                indices.sort_by_cached_key(|index| std::cmp::Reverse(items[*index].title.to_lowercase()));
-            }
-            Sort::Newest => indices.sort_by_key(|index| std::cmp::Reverse(items[*index].added)),
-            Sort::Oldest => indices.sort_by_key(|index| items[*index].added),
-        }
+        sort_items(&mut indices, &library.items, self.sort);
         return indices;
+    }
+}
+
+pub(super) fn viewport_reference_candidates(
+    candidates: &[(ItemId, crate::model::Availability)],
+    cursor: &mut usize,
+    limit: usize,
+) -> Vec<ItemId> {
+    use crate::model::Availability;
+    let mut result: Vec<_> = candidates
+        .iter()
+        .filter(|(_, availability)| *availability == Availability::Unknown)
+        .map(|(id, _)| *id)
+        .take(limit)
+        .collect();
+    if result.len() >= limit {
+        return result;
+    }
+    let rest: Vec<_> = candidates
+        .iter()
+        .filter(|(_, availability)| *availability != Availability::Unknown)
+        .map(|(id, _)| *id)
+        .collect();
+    if !rest.is_empty() {
+        let start = *cursor % rest.len();
+        let count = (limit - result.len()).min(rest.len());
+        result.extend((0..count).map(|offset| rest[(start + offset) % rest.len()]));
+        *cursor = (start + count) % rest.len();
+    }
+    result
+}
+
+fn sort_items(indices: &mut [usize], items: &[Item], sort: Sort) {
+    use std::cmp::Reverse;
+    let title = |index: &usize| (items[*index].title.to_lowercase(), items[*index].id);
+    match sort {
+        Sort::NameAscending => indices.sort_by_cached_key(title),
+        Sort::NameDescending => {
+            indices.sort_by_cached_key(|index| (Reverse(items[*index].title.to_lowercase()), items[*index].id));
+        }
+        Sort::Newest => indices.sort_by_key(|index| (Reverse(items[*index].added), items[*index].id)),
+        Sort::Oldest => indices.sort_by_key(|index| (items[*index].added, items[*index].id)),
+        // Unknown/zero metadata stays at the end in both directions. UUID tie
+        // breaks make sorting deterministic even after a source reprobe.
+        Sort::Largest => {
+            indices.sort_by_key(|index| (items[*index].bytes == 0, Reverse(items[*index].bytes), items[*index].id));
+        }
+        Sort::Smallest => {
+            indices.sort_by_key(|index| (items[*index].bytes == 0, items[*index].bytes, items[*index].id));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MediaSummary {
+    count: usize,
+    bytes: u64,
+    unknown: usize,
+}
+
+fn summarize_media(items: impl IntoIterator<Item = u64>) -> MediaSummary {
+    items.into_iter().fold(MediaSummary::default(), |mut summary, bytes| {
+        summary.count = summary.count.saturating_add(1);
+        summary.bytes = summary.bytes.saturating_add(bytes);
+        if bytes == 0 {
+            summary.unknown = summary.unknown.saturating_add(1);
+        }
+        summary
+    })
+}
+
+pub fn visible_media_summary(items: &[Item], visible: &[usize]) -> String {
+    use crate::i18n::Arg;
+    let summary = summarize_media(visible.iter().filter_map(|index| items.get(*index)).map(|item| item.bytes));
+    let count = Arg::Int(i64::try_from(summary.count).unwrap_or(i64::MAX));
+    let bytes = text(size_text(summary.bytes));
+    if summary.unknown == 0 {
+        trf("Wallpapers: %ld · Media: %@", &[count, bytes])
+    } else if summary.unknown == summary.count {
+        trf("Wallpapers: %ld · Media size unavailable", &[count])
+    } else {
+        trf(
+            "Wallpapers: %ld · Known media: %@ · Unknown sizes: %ld",
+            &[count, bytes, Arg::Int(i64::try_from(summary.unknown).unwrap_or(i64::MAX))],
+        )
     }
 }
 
@@ -287,6 +368,104 @@ pub fn lock_tip(library: &Library) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_visible_projection_has_deterministic_order_and_accurate_known_sizes() {
+        for total in [128_usize, 512, 1000] {
+            let items: Vec<_> = (0..total)
+                .filter(|index| index % 11 != 0)
+                .map(|index| {
+                    let mut row = item(
+                        if index % 2 == 0 { "Same" } else { "Other" },
+                        KINDS[1 + index % 5].0.unwrap(),
+                        Some(index % 4),
+                    );
+                    row.id = ItemId::from_u128(u128::try_from(index + 1).unwrap());
+                    row.reference = index % 5 == 0;
+                    row.availability = if row.reference && index % 10 == 0 {
+                        crate::model::Availability::Unknown
+                    } else {
+                        crate::model::Availability::Available
+                    };
+                    row.bytes = if index % 7 == 0 { 0 } else { u64::try_from(index % 17 + 1).unwrap() * 32 };
+                    row
+                })
+                .collect();
+            let filter = Filter {
+                scope: Scope::All,
+                folder: Some(0),
+                playlist: None,
+                sort: Sort::Largest,
+                kind: None,
+                query: "same".into(),
+                list: true,
+            };
+            let mut visible: Vec<_> = (0..items.len()).filter(|index| filter.matches(&items[*index], "same")).collect();
+            let expected = visible.iter().fold((0_u64, 0_usize), |(sum, unknown), index| {
+                let bytes = items[*index].bytes;
+                (sum.saturating_add(bytes), unknown + usize::from(bytes == 0))
+            });
+            let projection_before = visible.len();
+            sort_items(&mut visible, &items, Sort::Largest);
+            assert_eq!(
+                summarize_media(visible.iter().map(|index| items[*index].bytes)),
+                MediaSummary { count: projection_before, bytes: expected.0, unknown: expected.1 }
+            );
+            assert!(visible.windows(2).all(|pair| {
+                let a = &items[pair[0]];
+                let b = &items[pair[1]];
+                (a.bytes == 0, std::cmp::Reverse(a.bytes), a.id) <= (b.bytes == 0, std::cmp::Reverse(b.bytes), b.id)
+            }));
+            let mut reversed: Vec<_> = visible.iter().rev().copied().collect();
+            sort_items(&mut reversed, &items, Sort::Largest);
+            assert_eq!(visible, reversed);
+            assert!(items.len() < total && visible.len() < items.len());
+        }
+    }
+
+    #[test]
+    fn viewport_unknowns_come_first_and_available_candidates_rotate_without_starvation() {
+        use crate::model::Availability;
+        let candidates: Vec<_> = (0..100)
+            .map(|index| {
+                (ItemId::from_u128(index), if index >= 80 { Availability::Unknown } else { Availability::Available })
+            })
+            .collect();
+        let mut cursor = 0;
+        let first = viewport_reference_candidates(&candidates, &mut cursor, 48);
+        assert_eq!(first.len(), 48);
+        assert!(first[..20].iter().all(|id| id.as_u128() >= 80));
+        let second = viewport_reference_candidates(&candidates, &mut cursor, 48);
+        let third = viewport_reference_candidates(&candidates, &mut cursor, 48);
+        let seen: std::collections::HashSet<_> = first.into_iter().chain(second).chain(third).collect();
+        assert_eq!(seen.len(), 100);
+    }
+
+    #[test]
+    fn visible_media_totals_are_saturating_and_unknown_metadata_is_not_zero_size() {
+        assert_eq!(summarize_media([u64::MAX, 10, 0]), MediaSummary { count: 3, bytes: u64::MAX, unknown: 1 });
+        assert_eq!(summarize_media([]), MediaSummary::default());
+        let mut a = item("same", ItemKind::Video, None);
+        let mut b = item("same", ItemKind::Image, None);
+        let mut c = item("unknown", ItemKind::Gif, None);
+        a.id = ItemId::from_u128(2);
+        a.bytes = 8;
+        b.id = ItemId::from_u128(1);
+        b.bytes = 8;
+        c.id = ItemId::from_u128(3);
+        c.bytes = 0;
+        let items = [a, b, c];
+        let mut indices = [2, 0, 1];
+        sort_items(&mut indices, &items, Sort::Largest);
+        assert_eq!(indices, [1, 0, 2]);
+        indices = [2, 0, 1];
+        sort_items(&mut indices, &items, Sort::Smallest);
+        assert_eq!(indices, [1, 0, 2]);
+        indices = [0, 1, 2];
+        sort_items(&mut indices, &items, Sort::NameAscending);
+        assert_eq!(indices, [1, 0, 2]);
+        assert_eq!(summarize_media([items[2].bytes]), MediaSummary { count: 1, bytes: 0, unknown: 1 });
+    }
 
     #[test]
     fn kinds_nobody_has_are_left_out() {

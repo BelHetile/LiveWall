@@ -214,6 +214,7 @@ struct Controls {
     offsets: [Offset; 3],
     markers: Retained<NSStackView>,
     destination: Retained<NSPopUpButton>,
+    both: Retained<NSButton>,
     folder: Retained<NSPopUpButton>,
     reset: Retained<NSButton>,
     recorder: Retained<RecorderView>,
@@ -567,7 +568,7 @@ impl Inspector {
             view.trailingAnchor().constraintLessThanOrEqualToAnchor(&header.trailingAnchor()).setActive(true);
         }
 
-        let (actions, destination) = actions(mtm, theme, video, item, target);
+        let (actions, destination, both) = actions(mtm, theme, video, item, target);
         let (playback, mute, volume, volume_value, speed, speed_value) =
             playback(mtm, theme, (video || item.sound, !page), target);
         let (placement, modes, offsets) = placement(mtm, theme, target);
@@ -673,6 +674,7 @@ impl Inspector {
             offsets,
             markers: marker_stack,
             destination,
+            both,
             folder,
             reset,
             recorder,
@@ -852,6 +854,18 @@ impl Inspector {
         self.displayed_item()
     }
 
+    pub fn both_item(&self, sender: &NSButton) -> Option<ItemId> {
+        let controls = self.controls.as_ref()?;
+        if self.tab != Tab::View
+            || !self.seen
+            || !sender.isEnabled()
+            || !std::ptr::eq(sender, &raw const *controls.both)
+        {
+            return None;
+        }
+        self.displayed_item()
+    }
+
     pub fn fill_item(&self, sender: &NSSegmentedControl) -> Option<ItemId> {
         let controls = self.controls.as_ref()?;
         if self.tab != Tab::View || !self.seen || !std::ptr::eq(sender, &raw const *controls.modes) {
@@ -945,6 +959,7 @@ impl Inspector {
         controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
         let available = source_matches(item);
         controls.reset.setEnabled(item.changed && available);
+        controls.both.setEnabled(available && item.playable);
         widgets::alpha(&controls.reset, if item.changed && available { 1.0 } else { 0.45 });
         if let Some((player, _)) = &self.player {
             #[allow(clippy::cast_possible_truncation)]
@@ -1140,7 +1155,7 @@ fn actions(
     video: bool,
     item: &Item,
     target: &AnyObject,
-) -> (Retained<NSStackView>, Retained<NSPopUpButton>) {
+) -> (Retained<NSStackView>, Retained<NSPopUpButton>, Retained<NSButton>) {
     let available = source_matches(item);
     let primary = main_action(available, item.playable, item.optimizable && !item.reference, item.progress.is_some());
     let (title, icon, action) = match primary {
@@ -1178,7 +1193,12 @@ fn actions(
     widgets::secondary(&destination);
     destination.setEnabled(available && item.playable);
     destination.setToolTip(Some(&widgets::ns("Choose a specific desktop")));
-    let stack = widgets::stack(mtm, &[&buttons, &destination], true, 8.0);
+    let both = widgets::button(mtm, "Set as Wallpaper and Lock Screen", Some("link"), sel!(setBoth:), target);
+    both.setEnabled(available && item.playable);
+    both.setToolTip(Some(&widgets::ns(
+        "Assign this wallpaper to the chosen desktop and as a separate Lock Screen still.",
+    )));
+    let stack = widgets::stack(mtm, &[&buttons, &destination, &both], true, 8.0);
     stack.setAlignment(NSLayoutAttribute::Leading);
     buttons.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
     buttons.trailingAnchor().constraintEqualToAnchor(&stack.trailingAnchor()).setActive(true);
@@ -1201,7 +1221,7 @@ fn actions(
         frame.trailingAnchor().constraintEqualToAnchor(&lock.trailingAnchor()).setActive(true);
         frame.centerYAnchor().constraintEqualToAnchor(&destination.centerYAnchor()).setActive(true);
     }
-    return (stack, destination);
+    return (stack, destination, both);
 }
 
 type Playback = (

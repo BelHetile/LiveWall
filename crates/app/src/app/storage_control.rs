@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{App, Event, ok, post};
-use crate::control::{ControlLock, commit_manifest};
+use crate::control::{CommitFailure, ControlLock, commit_manifest};
 use crate::model::{Library, MediaRoot};
 use crate::platform::cancel_timer;
 use crate::storage::{self, MigrationPlan, StagedMigration, StorageError};
@@ -95,6 +95,38 @@ impl StorageControl {
         }
     }
 
+    pub(super) fn verify_owner(&self, root: &std::path::Path) -> std::io::Result<()> {
+        if let Some(lock) = &self.control {
+            lock.verify()?;
+            if lock.root() != root {
+                return Err(std::io::Error::other("control root does not match owner lock"));
+            }
+        } else if !cfg!(feature = "test-support") {
+            return Err(std::io::Error::other("control owner lock is missing"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_settings(
+        &self,
+        path: &std::path::Path,
+    ) -> (crate::model::Settings, Option<crate::store::Warning>) {
+        if let Some(lock) = &self.control { lock.load_settings(path) } else { crate::store::load(path) }
+    }
+
+    pub(super) fn commit_owned<T: Serialize>(&self, path: &std::path::Path, value: &T) -> Result<(), CommitFailure> {
+        if let Some(lock) = &self.control { lock.commit(path, value) } else { commit_manifest(path, value) }
+    }
+
+    pub(super) fn freeze_recovery(&mut self, reason: &str) {
+        self.cancel_on_shutdown();
+        self.fail(Phase::RecoveryRequired, reason);
+    }
+
+    pub(super) fn recovery_required(&self) -> bool {
+        self.phase == Phase::RecoveryRequired
+    }
+
     pub(super) fn blocked(&self) -> bool {
         self.phase.blocked()
     }
@@ -145,6 +177,8 @@ pub(super) fn request_allowed(request: &Request) -> bool {
     matches!(
         request,
         Request::StorageGet
+            | Request::PersistenceGet
+            | Request::PersistenceRetry
             | Request::StorageCancel { .. }
             | Request::Status
             | Request::Current
@@ -169,10 +203,13 @@ pub(super) fn request_allowed(request: &Request) -> bool {
 
 impl App {
     pub fn storage_busy(&self) -> bool {
-        self.storage.blocked()
+        self.storage.blocked() || self.persistence.recovery_required()
     }
 
     pub(super) fn storage_guard(&self) -> Option<Response> {
+        if !self.verify_persistence_owner() {
+            return Some(Response::err(ErrorCode::Internal, super::persistence::RECOVERY_REQUIRED));
+        }
         self.storage_busy().then(|| Response::err(ErrorCode::Busy, FROZEN))
     }
 
@@ -338,8 +375,7 @@ impl App {
             return Response::err(ErrorCode::Internal, "LiveWall storage owner lock was replaced.");
         }
         // Flush the old authoritative manifest with explicit error handling.
-        if let Err(error) = commit_manifest(&self.paths.library_file(), &self.library) {
-            tracing::warn!(%error.cause,"cannot save original storage manifest");
+        if !self.persist_library_checked() {
             return Response::err(ErrorCode::Internal, "Cannot save the current library; no migration started.");
         }
         if !self.engine.quiesce_storage() {
@@ -487,7 +523,7 @@ impl App {
             crate::ui::changed();
             return;
         }
-        match commit_manifest(&self.paths.library_file(), &next) {
+        match self.commit_candidate(&next) {
             Ok(()) => {
                 self.storage.committed_root.clone_from(&next.media_root);
                 self.storage.phase = Phase::RestartRequired;

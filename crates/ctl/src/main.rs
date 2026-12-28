@@ -54,6 +54,10 @@ enum Command {
     Desktop,
     Rules,
     Lock,
+    #[command(about = "Use the desktop wallpaper for the Lock Screen instead of a separate selection")]
+    LockFollowDesktop,
+    #[command(subcommand, about = "Inspect or retry pending library and settings persistence")]
+    Persistence(PersistenceCommand),
     #[command(subcommand)]
     Library(LibraryCommand),
     #[command(subcommand, about = "Plan and copy managed wallpaper storage; retain the old library")]
@@ -67,6 +71,18 @@ enum Command {
         item: Option<String>,
         #[command(flatten)]
         target: TargetArgs,
+        #[command(flatten)]
+        transition: TransitionArgs,
+    },
+    #[command(about = "Apply wallpaper to the desktop and Lock Screen in one verified operation")]
+    ApplyBoth {
+        item: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[arg(long, help = "Apply the desktop selection to every Space; requires --target default")]
+        everywhere: bool,
+        #[arg(long, help = "Lock Screen sample time in seconds; omit for the wallpaper's saved frame")]
+        time: Option<f32>,
         #[command(flatten)]
         transition: TransitionArgs,
     },
@@ -237,6 +253,12 @@ enum LibraryCommand {
 }
 
 #[derive(Subcommand)]
+enum PersistenceCommand {
+    Status,
+    Retry,
+}
+
+#[derive(Subcommand)]
 enum StorageCommand {
     #[command(alias = "get")]
     Status,
@@ -244,7 +266,10 @@ enum StorageCommand {
     Plan {
         parent: std::path::PathBuf,
     },
-    #[command(about = "Confirm the exact plan ID; the existing storage remains as backup")]
+    #[command(
+        about = "Confirm the exact plan ID; retain the old media backup",
+        long_about = "Confirm and copy the exact reviewed plan, keeping the old media. After migration, do not open older LiveWall versions against the new manifest; use a verified compatible backup first."
+    )]
     Migrate {
         plan: String,
         #[arg(long)]
@@ -399,7 +424,10 @@ enum FolderCommand {
 enum SettingsCommand {
     Get,
     Set {
-        #[arg(help = "JSON object of settings fields to patch")]
+        #[arg(
+            help = "JSON object of settings fields to patch",
+            long_help = "JSON object of settings fields to patch. If disabling copy_added_files, do not open older LiveWall versions against a library containing references; older versions may treat originals as managed files."
+        )]
         patch: String,
     },
 }
@@ -577,7 +605,7 @@ fn connect() -> Result<UnixStream, u8> {
     return Ok(stream);
 }
 
-fn playlist_assignment(playlist: Option<String>, target: TargetArgs, everywhere: bool) -> Result<Request, String> {
+fn checked_assignment_target(target: TargetArgs, everywhere: bool) -> Result<ApplyTarget, String> {
     if matches!(target.target, TargetKind::Default) && target.target_id.is_some() {
         return Err("--target-id is only valid for --target space".into());
     }
@@ -585,7 +613,26 @@ fn playlist_assignment(playlist: Option<String>, target: TargetArgs, everywhere:
     if everywhere && target != ApplyTarget::Default {
         return Err("--everywhere requires --target default".into());
     }
+    return Ok(target);
+}
+
+fn playlist_assignment(playlist: Option<String>, target: TargetArgs, everywhere: bool) -> Result<Request, String> {
+    let target = checked_assignment_target(target, everywhere)?;
     return Ok(Request::PlaylistAssign { playlist, target, everywhere });
+}
+
+fn apply_both_request(
+    item: String,
+    target: TargetArgs,
+    everywhere: bool,
+    time: Option<f32>,
+    transition: TransitionArgs,
+) -> Result<Request, String> {
+    if item.trim().is_empty() || time.is_some_and(|time| !time.is_finite() || time < 0.0) {
+        return Err("a wallpaper ID and finite nonnegative sample time are required".into());
+    }
+    let target = checked_assignment_target(target, everywhere)?;
+    return Ok(Request::ApplyBoth { item, target, everywhere, time, transition: transition.build()? });
 }
 
 fn playlist_request(command: PlaylistCommand) -> Result<Request, String> {
@@ -712,6 +759,9 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::Desktop => Request::Desktop,
         Command::Rules => Request::Rules,
         Command::Lock => Request::Lock,
+        Command::LockFollowDesktop => Request::LockFollowDesktop,
+        Command::Persistence(PersistenceCommand::Status) => Request::PersistenceGet,
+        Command::Persistence(PersistenceCommand::Retry) => Request::PersistenceRetry,
         Command::Library(command) => library_request(command)?,
         Command::Storage(command) => storage_request(command)?,
         Command::Playlist(command) => playlist_request(*command)?,
@@ -724,6 +774,9 @@ fn build_request(command: Command) -> Result<Request, String> {
         },
         Command::Apply { item, target, transition } => {
             Request::Apply { item, target: target.build()?, transition: transition.build()? }
+        }
+        Command::ApplyBoth { item, target, everywhere, time, transition } => {
+            apply_both_request(item, target, everywhere, time, transition)?
         }
         Command::SetGeometry { item, mode, x, y, zoom } => {
             Request::SetGeometry { item, mode, geometry: Geometry { x, y, zoom } }
@@ -1125,6 +1178,51 @@ mod tests {
         assert_eq!(
             request(&["library", "relink", "i", "/external/image.png"]),
             Request::LibraryRelink { id: "i".into(), path: "/external/image.png".into() }
+        );
+    }
+
+    #[test]
+    fn atomic_apply_and_persistence_commands_do_not_change_old_lock_or_apply() {
+        assert_eq!(request(&["persistence", "status"]), Request::PersistenceGet);
+        assert_eq!(request(&["persistence", "retry"]), Request::PersistenceRetry);
+        assert_eq!(request(&["lock"]), Request::Lock);
+        assert_eq!(request(&["lock-follow-desktop"]), Request::LockFollowDesktop);
+        assert_eq!(
+            request(&["apply", "--item", "i"]),
+            Request::Apply { item: Some("i".into()), target: ApplyTarget::Default, transition: None }
+        );
+        assert_eq!(
+            request(&["apply-both", "i"]),
+            Request::ApplyBoth {
+                item: "i".into(),
+                target: ApplyTarget::Default,
+                everywhere: false,
+                time: None,
+                transition: None
+            }
+        );
+        assert_eq!(
+            request(&["apply-both", "i", "--everywhere", "--time", "1.25"]),
+            Request::ApplyBoth {
+                item: "i".into(),
+                target: ApplyTarget::Default,
+                everywhere: true,
+                time: Some(1.25),
+                transition: None
+            }
+        );
+        assert_eq!(
+            request(&["apply-both", "i", "--target", "space", "--target-id", "s", "--transition", "fade"]),
+            Request::ApplyBoth {
+                item: "i".into(),
+                target: ApplyTarget::Space { space: "s".into() },
+                everywhere: false,
+                time: None,
+                transition: Some(proto::Transition {
+                    kind: Some(TransitionKind::Fade),
+                    ..proto::Transition::default()
+                })
+            }
         );
     }
 

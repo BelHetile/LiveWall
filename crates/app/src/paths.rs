@@ -1,7 +1,9 @@
+use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +61,11 @@ impl Paths {
     #[must_use]
     pub fn with_media_root(&self, media: Option<&MediaRoot>) -> Self {
         return Self { base: self.base.clone(), media: media.cloned() };
+    }
+
+    /// Use the canonical root held by the process owner lock for its whole lifetime.
+    pub(crate) fn with_control_root(&self, base: &Path) -> Self {
+        Self { base: base.to_path_buf(), media: self.media.clone() }
     }
 
     pub fn control_dir(&self) -> &Path {
@@ -200,6 +207,51 @@ impl Paths {
         return Ok(canonical);
     }
 
+    /// Cache IO must never follow a replaced public/private leaf (or private
+    /// parent) into user files. Return an existing canonical owned directory,
+    /// without creating, chmodding or cleaning anything on failure.
+    pub fn owned_cache_dir(&self, kind: DirKind, visibility: Visibility) -> io::Result<PathBuf> {
+        let name = match kind {
+            DirKind::Thumbs => "Thumbs",
+            DirKind::Stills => "Stills",
+            DirKind::Wallpapers => return Err(io::Error::other("managed media is not a cache")),
+        };
+        let base = open_real_directory(&self.base)?;
+        let root = self.base.canonicalize()?;
+        let verified_root = open_real_directory(&root)?;
+        let check = |file: &fs::File| -> io::Result<()> {
+            let metadata = file.metadata()?;
+            if metadata.mode() & 0o777 != DIR_MODE {
+                return Err(io::Error::other("invalid owned cache directory permissions"));
+            }
+            Ok(())
+        };
+        check(&base)?;
+        check(&verified_root)?;
+        if directory_identity(&base.metadata()?) != directory_identity(&verified_root.metadata()?) {
+            return Err(io::Error::other("control root changed"));
+        }
+        let parent = match visibility {
+            Visibility::Public => root,
+            Visibility::Private => {
+                let parent = root.join("private");
+                let dir = open_real_directory(&parent)?;
+                check(&dir)?;
+                if parent.canonicalize()? != parent {
+                    return Err(io::Error::other("private cache parent changed"));
+                }
+                parent
+            }
+        };
+        let path = parent.join(name);
+        let dir = open_real_directory(&path)?;
+        check(&dir)?;
+        if path.canonicalize()? != path || self.dir_for(kind, visibility).canonicalize()? != path {
+            return Err(io::Error::other("cache directory is outside its owned path"));
+        }
+        Ok(path)
+    }
+
     pub fn tools_dir(&self) -> PathBuf {
         return self.join("Tools");
     }
@@ -213,27 +265,32 @@ impl Paths {
     }
 
     pub fn ensure_control(&self) -> io::Result<()> {
-        let guarded = [self.private_dir(), self.incoming_dir(), self.private_incoming_dir()];
-        for dir in &guarded {
-            check_real_directory(dir)?;
-        }
-        for dir in [
+        // Preflight every fixed leaf before any directory creation or chmod.
+        // Parents appear before children, so an aliased private root cannot
+        // hide a foreign cache directory behind an otherwise real leaf.
+        let directories = [
             self.base.clone(),
+            self.private_dir(),
             self.thumbs_dir(),
             self.stills_dir(),
-            self.private_dir(),
             self.dir_for(DirKind::Thumbs, Visibility::Private),
             self.dir_for(DirKind::Stills, Visibility::Private),
             self.incoming_dir(),
             self.private_incoming_dir(),
             self.tools_dir(),
             self.icons_dir(),
-        ] {
-            if guarded.contains(&dir) {
-                create_owned_leaf(&dir)?;
-            } else {
-                create_private_dir(&dir)?;
+        ];
+        for dir in &directories {
+            check_real_directory(dir)?;
+        }
+        if self.media.is_none() {
+            // Legacy/default owned media are also fixed under the control root.
+            for dir in [self.wallpapers_dir(), self.dir_for(DirKind::Wallpapers, Visibility::Private)] {
+                check_real_directory(&dir)?;
             }
+        }
+        for dir in &directories {
+            create_owned_leaf(dir)?;
         }
         protect_private(&self.private_dir())?;
         return Ok(());
@@ -329,31 +386,82 @@ fn data_dir() -> PathBuf {
     return base;
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE))?;
+fn directory_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    return (metadata.dev(), metadata.ino());
+}
+
+fn owned_directory(metadata: &fs::Metadata) -> bool {
+    // SAFETY: no parameters or side effects.
+    return metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() };
+}
+
+fn verify_real_directory(file: &fs::File, dir: &Path) -> io::Result<()> {
+    let named = fs::symlink_metadata(dir)?;
+    let opened = file.metadata()?;
+    if !owned_directory(&named)
+        || !owned_directory(&opened)
+        || directory_identity(&named) != directory_identity(&opened)
+    {
+        return Err(io::Error::other("LiveWall directory is not an owned real directory"));
+    }
     return Ok(());
 }
 
 fn check_real_directory(dir: &Path) -> io::Result<bool> {
     return match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other("private or scratch storage is not a real directory")),
+        Ok(metadata) if owned_directory(&metadata) => {
+            open_real_directory(dir)?;
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::other("LiveWall directory is not an owned real directory")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
 }
 
 fn open_real_directory(dir: &Path) -> io::Result<fs::File> {
-    return fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    verify_real_directory(&file, dir)?;
+    return Ok(file);
 }
 
 fn create_owned_leaf(dir: &Path) -> io::Result<()> {
-    if !check_real_directory(dir)? {
-        fs::create_dir(dir)?;
-    }
-    // Set permissions on the opened no-follow directory, not an alias path.
-    return open_real_directory(dir)?.set_permissions(fs::Permissions::from_mode(DIR_MODE));
+    let directory = if check_real_directory(dir)? {
+        open_real_directory(dir)?
+    } else {
+        // Production has a canonical, locked control root; tests can also
+        // create a fresh root below their own temporary directory. Anchor
+        // leaf creation to an existing verified parent descriptor, not to an
+        // attacker-substituted leaf or a path-following recursive mkdir.
+        let parent = dir.parent().ok_or_else(|| io::Error::other("missing LiveWall directory parent"))?;
+        let name = dir.file_name().ok_or_else(|| io::Error::other("missing LiveWall directory name"))?;
+        let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+        let parent = open_real_directory(parent)?;
+        let mode = libc::mode_t::try_from(DIR_MODE).map_err(io::Error::other)?;
+        // SAFETY: live parent descriptor and NUL-terminated leaf name.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful openat returns an owned descriptor.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    verify_real_directory(&directory, dir)?;
+    // Set permissions on the verified opened directory, never an alias path.
+    directory.set_permissions(fs::Permissions::from_mode(DIR_MODE))?;
+    return Ok(());
 }
 
 fn hide(dir: &Path) -> io::Result<()> {
@@ -441,6 +549,47 @@ mod tests {
             assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
             assert_eq!(fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777, 0o755);
         }
+    }
+
+    #[test]
+    fn fixed_cache_tool_icon_and_media_aliases_fail_before_any_other_leaf_change() {
+        for leaf in [
+            "Thumbs",
+            "Stills",
+            "private/Thumbs",
+            "private/Stills",
+            "Tools",
+            "Icons",
+            "Wallpapers",
+            "private/Wallpapers",
+        ] {
+            let (temp, paths) = paths();
+            let alias = paths.base.join(leaf);
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            fs::set_permissions(&paths.base, fs::Permissions::from_mode(0o755)).unwrap();
+            let unrelated = temp.path().join("unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+            let sentinel = unrelated.join("keep.txt");
+            fs::write(&sentinel, b"unrelated").unwrap();
+            std::os::unix::fs::symlink(&unrelated, &alias).unwrap();
+            assert!(paths.ensure().is_err(), "{leaf}");
+            assert!(fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+            assert_eq!(fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(fs::metadata(&paths.base).unwrap().permissions().mode() & 0o777, 0o755);
+            assert!(!paths.incoming_dir().exists());
+        }
+    }
+
+    #[test]
+    fn regular_file_at_fixed_directory_leaf_is_retained_and_refused() {
+        let (_guard, paths) = paths();
+        fs::create_dir(&paths.base).unwrap();
+        fs::write(paths.icons_dir(), b"not an owned directory").unwrap();
+        assert!(paths.ensure().is_err());
+        assert_eq!(fs::read(paths.icons_dir()).unwrap(), b"not an owned directory");
+        assert!(!paths.thumbs_dir().exists());
     }
 
     #[test]

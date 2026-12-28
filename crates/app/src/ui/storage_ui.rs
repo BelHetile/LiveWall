@@ -1,6 +1,6 @@
 //! Explicit storage migration and external-reference actions. The native UI
 //! only presents a plan; the backend owns filesystem authorisation and writes.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -8,8 +8,9 @@ use objc2::runtime::AnyObject;
 use objc2::sel;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSButton, NSColor, NSLayoutAttribute, NSLineBreakMode, NSModalResponse,
-    NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSTextField,
+    NSAlert, NSAlertFirstButtonReturn, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode, NSModalResponse, NSModalResponseCancel,
+    NSModalResponseOK, NSOpenPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSSwitch, NSTextField,
     NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use proto::{Request, ResponseBody};
@@ -23,6 +24,7 @@ use crate::model::{Availability, ItemId, MediaStorage};
 const CHANGED: &str = "Storage state changed. Review the current plan again.";
 const REFERENCE_CHANGED: &str = "The wallpaper changed or is no longer available. Try again.";
 const PRIVATE_LOCKED: &str = "Unlock private folders before moving storage.";
+const DOWNGRADE: &str = "Older LiveWall versions do not understand external references or a relocated library. Do not open this upgraded library with an older version; it could modify original files. Keep a backup of the current library and media. Before downgrading, use this version to make managed copies and restore a verified compatible library.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -146,6 +148,31 @@ fn status_text(state: &Status, allowed: bool) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActionsLayout {
+    None,
+    ReviewCancel,
+    Cancel,
+    Quit,
+}
+
+fn action_layout(state: &Status, allowed: bool) -> ActionsLayout {
+    if matches!(state.phase, Phase::RestartRequired | Phase::RecoveryRequired) {
+        ActionsLayout::Quit
+    } else if ready(state, allowed).is_some() {
+        ActionsLayout::ReviewCancel
+    } else if cancellable(state).is_some() {
+        ActionsLayout::Cancel
+    } else {
+        ActionsLayout::None
+    }
+}
+
+fn detach(stack: &NSStackView, view: &NSView) {
+    stack.removeArrangedSubview(view);
+    view.removeFromSuperview();
+}
+
 pub struct Rows {
     location: Retained<NSTextField>,
     choose: Retained<NSButton>,
@@ -154,6 +181,9 @@ pub struct Rows {
     review: Retained<NSButton>,
     cancel: Retained<NSButton>,
     quit: Retained<NSButton>,
+    controls: Retained<NSStackView>,
+    status: Retained<NSStackView>,
+    layout: Cell<(ActionsLayout, bool)>,
 }
 
 impl Rows {
@@ -161,24 +191,51 @@ impl Rows {
         let location =
             widgets::raw_label(mtm, location, 11.0, &widgets::Weight::Regular, &NSColor::secondaryLabelColor());
         location.widthAnchor().constraintLessThanOrEqualToConstant(220.0).setActive(true);
-        let message = widgets::label(mtm, "", 11.0, &widgets::Weight::Regular, &NSColor::secondaryLabelColor());
+        let message = widgets::label(
+            mtm,
+            "Choose a destination to review the move. No files change until confirmation.",
+            11.0,
+            &widgets::Weight::Regular,
+            &NSColor::secondaryLabelColor(),
+        );
         message.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         message.setMaximumNumberOfLines(0);
         message.setPreferredMaxLayoutWidth(460.0);
+        message.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+        message.heightAnchor().constraintGreaterThanOrEqualToConstant(14.0).setActive(true);
         let progress = NSProgressIndicator::new(mtm);
         progress.setStyle(NSProgressIndicatorStyle::Bar);
         progress.setIndeterminate(false);
         progress.setMinValue(0.0);
         progress.setMaxValue(1.0);
         let button = |title, selector| widgets::compact(mtm, title, Some(selector), Some(target));
+        let choose = button("Change…", sel!(chooseStorage:));
+        let review = button("Review & Move…", sel!(reviewStorage:));
+        let cancel = button("Cancel Move", sel!(cancelStorage:));
+        let quit = button("Quit LiveWall", sel!(finishStorage:));
+        // A live, all-hidden horizontal stack can transiently acquire negative
+        // geometry as AppKit removes its spacing. Keep it detached when empty.
+        let controls = widgets::stack(mtm, &[&review], false, 8.0);
+        controls.heightAnchor().constraintGreaterThanOrEqualToConstant(24.0).setActive(true);
+        let status = widgets::stack(mtm, &[&message], true, 6.0);
+        status.setAlignment(NSLayoutAttribute::Leading);
+        status.setEdgeInsets(widgets::insets(10.0, 12.0, 10.0, 12.0));
+        status.setHuggingPriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+        message.trailingAnchor().constraintEqualToAnchor_constant(&status.trailingAnchor(), -12.0).setActive(true);
+        progress.widthAnchor().constraintEqualToConstant(180.0).setActive(true);
+        progress.heightAnchor().constraintGreaterThanOrEqualToConstant(12.0).setActive(true);
+        status.heightAnchor().constraintGreaterThanOrEqualToConstant(44.0).setActive(true);
         Self {
             location,
             message,
             progress,
-            choose: button("Change…", sel!(chooseStorage:)),
-            review: button("Review & Move…", sel!(reviewStorage:)),
-            cancel: button("Cancel Move", sel!(cancelStorage:)),
-            quit: button("Quit LiveWall", sel!(finishStorage:)),
+            choose,
+            review,
+            cancel,
+            quit,
+            controls,
+            status,
+            layout: Cell::new((ActionsLayout::None, false)),
         }
     }
 
@@ -186,15 +243,39 @@ impl Rows {
         widgets::view(&widgets::stack(mtm, &[&self.location, &self.choose], false, 8.0))
     }
 
-    pub fn status_view(&self, mtm: MainThreadMarker) -> Retained<NSView> {
-        let controls = widgets::stack(mtm, &[&self.review, &self.cancel, &self.quit], false, 8.0);
-        let stack = widgets::stack(mtm, &[&self.message, &self.progress, &controls], true, 6.0);
-        stack.setAlignment(NSLayoutAttribute::Leading);
-        stack.setEdgeInsets(widgets::insets(10.0, 12.0, 10.0, 12.0));
-        self.message.trailingAnchor().constraintEqualToAnchor_constant(&stack.trailingAnchor(), -12.0).setActive(true);
-        self.progress.widthAnchor().constraintEqualToConstant(180.0).setActive(true);
-        stack.heightAnchor().constraintGreaterThanOrEqualToConstant(44.0).setActive(true);
-        widgets::view(&stack)
+    pub fn status_view(&self, _mtm: MainThreadMarker) -> Retained<NSView> {
+        widgets::view(&self.status)
+    }
+
+    fn layout(&self, actions: ActionsLayout, progress: bool) {
+        let old = self.layout.replace((actions, progress));
+        if old == (actions, progress) {
+            return;
+        }
+        if old.0 != ActionsLayout::None {
+            detach(&self.status, &self.controls);
+        }
+        if old.1 {
+            detach(&self.status, &self.progress);
+        }
+        for view in self.controls.arrangedSubviews().to_vec() {
+            detach(&self.controls, &view);
+        }
+        if progress {
+            self.status.addArrangedSubview(&self.progress);
+        }
+        let buttons: &[&NSButton] = match actions {
+            ActionsLayout::None => &[],
+            ActionsLayout::ReviewCancel => &[&self.review, &self.cancel],
+            ActionsLayout::Cancel => &[&self.cancel],
+            ActionsLayout::Quit => &[&self.quit],
+        };
+        for button in buttons {
+            self.controls.addArrangedSubview(button);
+        }
+        if actions != ActionsLayout::None {
+            self.status.addArrangedSubview(&self.controls);
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -206,40 +287,39 @@ impl Rows {
         let message = status_text(&state, allowed);
         self.message.setStringValue(&widgets::raw(&message));
         self.message.setToolTip(Some(&widgets::raw(&message)));
-        let review = ready(&state, allowed).is_some();
-        let cancel = cancellable(&state).is_some();
-        let quit = matches!(state.phase, Phase::RestartRequired | Phase::RecoveryRequired);
+        let actions = action_layout(&state, allowed);
         self.choose.setEnabled(
             allowed && matches!(state.phase, Phase::Idle | Phase::Ready | Phase::Cancelled | Phase::Failed),
         );
-        self.review.setHidden(!review);
-        self.review.setEnabled(review);
-        self.cancel.setHidden(!cancel);
-        self.cancel.setEnabled(cancel);
-        self.quit.setHidden(!quit);
-        self.quit.setEnabled(quit);
         let value = state
             .progress
             .as_ref()
             .filter(|progress| progress.bytes_total > 0 && state.phase == Phase::Copying)
             .map(|progress| (progress.bytes as f64 / progress.bytes_total as f64).clamp(0.0, 1.0));
-        self.progress.setHidden(value.is_none());
         self.progress.setDoubleValue(value.unwrap_or_default());
+        self.layout(actions, value.is_some());
     }
+}
+
+#[derive(Clone, Copy)]
+enum SheetScope {
+    Plan,
+    Reference(ItemId),
+    NonSensitive,
 }
 
 #[derive(Clone)]
 struct Sheet {
     parent: Retained<NSWindow>,
     window: Retained<NSWindow>,
-    reference: Option<ItemId>,
+    scope: SheetScope,
 }
 
 thread_local! {
     static SHEET: RefCell<Option<Sheet>> = const { RefCell::new(None) };
 }
 
-fn remember(parent: &NSWindow, window: &NSWindow, reference: Option<ItemId>) -> bool {
+fn remember(parent: &NSWindow, window: &NSWindow, scope: SheetScope) -> bool {
     if !parent.isVisible() || parent.isMiniaturized() || parent.attachedSheet().is_some() {
         return false;
     }
@@ -247,7 +327,7 @@ fn remember(parent: &NSWindow, window: &NSWindow, reference: Option<ItemId>) -> 
         if slot.is_some() {
             return false;
         }
-        *slot = Some(Sheet { parent: parent.retain(), window: window.retain(), reference });
+        *slot = Some(Sheet { parent: parent.retain(), window: window.retain(), scope });
         true
     })
 }
@@ -273,9 +353,10 @@ pub fn cancel_for_parent(parent: &NSWindow) {
 
 pub fn cancel_hidden_sheets(library: &view::Library) {
     let sheet = SHEET.with_borrow_mut(|slot| {
-        let hidden = slot.as_ref().is_some_and(|sheet| match sheet.reference {
-            Some(id) => library.position(id).is_none(),
-            None => !library.unlocked && library.has_locked,
+        let hidden = slot.as_ref().is_some_and(|sheet| match sheet.scope {
+            SheetScope::Reference(id) => library.position(id).is_none(),
+            SheetScope::Plan => !crate::app::with(|app| details_allowed(app)).unwrap_or(false),
+            SheetScope::NonSensitive => false,
         });
         if hidden { slot.take() } else { None }
     });
@@ -298,9 +379,9 @@ fn same_visible_settings(parent: &NSWindow) -> bool {
     settings_window().is_some_and(|window| *window == *parent && window.isVisible())
 }
 
-fn ask(alert: &NSAlert, parent: &NSWindow, reference: Option<ItemId>, done: impl Fn(NSModalResponse) + 'static) {
+fn ask(alert: &NSAlert, parent: &NSWindow, scope: SheetScope, done: impl Fn(NSModalResponse) + 'static) {
     let window = alert.window();
-    if !remember(parent, &window, reference) {
+    if !remember(parent, &window, scope) {
         return;
     }
     window.setPreventsApplicationTerminationWhenModal(false);
@@ -314,7 +395,7 @@ fn ask(alert: &NSAlert, parent: &NSWindow, reference: Option<ItemId>, done: impl
 fn choose(
     mtm: MainThreadMarker,
     parent: &NSWindow,
-    reference: Option<ItemId>,
+    scope: SheetScope,
     directory: bool,
     message: &str,
     done: impl Fn(String) + 'static,
@@ -327,7 +408,7 @@ fn choose(
     panel.setResolvesAliases(false);
     panel.setMessage(Some(&widgets::ns(message)));
     panel.setPrompt(Some(&widgets::ns("Choose")));
-    if !remember(parent, &panel, reference) {
+    if !remember(parent, &panel, scope) {
         return;
     }
     let selected = panel.clone();
@@ -346,6 +427,57 @@ fn send(request: Request) {
     app::with(|app| app.submit(request));
 }
 
+fn copy_warning_required(current: bool, desired: bool) -> bool {
+    current && !desired
+}
+
+/// Copy mode changes future imports only. Restore the authoritative switch first;
+/// opting out requires the compatibility warning and a second explicit click.
+pub fn copy_mode(mtm: MainThreadMarker, sender: &NSSwitch) {
+    let desired = sender.state() == NSControlStateValueOn;
+    let Some((current, busy)) = app::with(|app| (app.settings().copy_added_files, app.storage_busy())) else { return };
+    sender.setState(if current { NSControlStateValueOn } else { NSControlStateValueOff });
+    if busy || current == desired {
+        return;
+    }
+    let patch = |copy| Request::SettingsSet { patch: serde_json::json!({"copy_added_files":copy}) };
+    if !copy_warning_required(current, desired) {
+        send(patch(desired));
+        return;
+    }
+    let Some(parent) = settings_window() else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&widgets::ns("Reference files without copying?"));
+    alert.setInformativeText(&widgets::ns(DOWNGRADE));
+    alert.addButtonWithTitle(&widgets::ns("Enable External References"));
+    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    let original = parent.clone();
+    ask(&alert, &parent, SheetScope::NonSensitive, move |response| {
+        if response == NSAlertFirstButtonReturn
+            && same_visible_settings(&original)
+            && app::with(|app| app.settings().copy_added_files && !app.storage_busy()).unwrap_or(false)
+        {
+            send(patch(false));
+        }
+    });
+}
+
+/// Shared visible status; a pending save is not described as an I/O failure.
+pub(super) fn persistence_notice(app: &App) -> (Option<&'static str>, bool) {
+    let state = app.persistence_status();
+    let dirty = state.library_dirty || state.settings_dirty;
+    let text = if state.recovery_required {
+        Some("Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.")
+    } else if let Some(error) = state.error {
+        Some(error)
+    } else if dirty {
+        Some("Changes waiting to be saved.")
+    } else {
+        None
+    };
+    (text, dirty && !state.recovery_required && !app.storage_busy())
+}
+
 pub fn choose_storage(mtm: MainThreadMarker) {
     let (state, allowed) = status();
     let Some(parent) = settings_window() else { return };
@@ -356,7 +488,7 @@ pub fn choose_storage(mtm: MainThreadMarker) {
     choose(
         mtm,
         &parent,
-        None,
+        SheetScope::Plan,
         true,
         "Choose the parent folder. LiveWall creates a new dedicated storage folder only after confirmation.",
         move |parent| {
@@ -381,15 +513,16 @@ pub fn review_storage(mtm: MainThreadMarker) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns("Move LiveWall Library?"));
     let explanation = format!(
-        "{}\n\n{}",
+        "{}\n\n{}\n\n{}",
         plan_summary(&plan),
-        tr("Keep the old storage as a backup. LiveWall must be reopened after the move.")
+        tr("Keep the old storage as a backup. LiveWall must be reopened after the move."),
+        tr(DOWNGRADE)
     );
     alert.setInformativeText(&widgets::raw(&explanation));
     alert.addButtonWithTitle(&widgets::ns("Move Library"));
     alert.addButtonWithTitle(&widgets::ns("Cancel"));
     let original = parent.clone();
-    ask(&alert, &parent, None, move |response| {
+    ask(&alert, &parent, SheetScope::Plan, move |response| {
         if response != NSAlertFirstButtonReturn || !same_visible_settings(&original) {
             return;
         }
@@ -425,7 +558,7 @@ pub fn finish_storage(mtm: MainThreadMarker) {
     }));
     alert.addButtonWithTitle(&widgets::ns("Quit LiveWall"));
     alert.addButtonWithTitle(&widgets::ns("Cancel"));
-    ask(&alert, &parent, None, move |response| {
+    ask(&alert, &parent, SheetScope::NonSensitive, move |response| {
         if response == NSAlertFirstButtonReturn && same_visible_settings(&original) && status().0.phase == phase {
             app::post(app::Event::Quit);
         }
@@ -518,7 +651,7 @@ pub fn relink(mtm: MainThreadMarker, id: ItemId) {
     choose(
         mtm,
         &parent,
-        Some(id),
+        SheetScope::Reference(id),
         false,
         "Choose the original or replacement file. LiveWall never writes to the original.",
         move |path| {
@@ -547,7 +680,7 @@ pub fn managed_copy(mtm: MainThreadMarker, id: ItemId, private_move: bool) {
     alert.setInformativeText(&widgets::ns(message));
     alert.addButtonWithTitle(&widgets::ns("Make Managed Copy"));
     alert.addButtonWithTitle(&widgets::ns("Cancel"));
-    ask(&alert, &parent, Some(id), move |response| {
+    ask(&alert, &parent, SheetScope::Reference(id), move |response| {
         if response != NSAlertFirstButtonReturn {
             return;
         }
@@ -573,6 +706,20 @@ mod tests {
         assert_eq!(cancellable(&copying), Some("opaque"));
         assert!(ready(&Status::default(), true).is_none());
         assert!(cancellable(&Status::default()).is_none());
+        assert_eq!(action_layout(&Status::default(), true), ActionsLayout::None);
+        assert_eq!(action_layout(&copying, false), ActionsLayout::Cancel);
+        assert_eq!(
+            action_layout(&Status { phase: Phase::RestartRequired, ..Status::default() }, true),
+            ActionsLayout::Quit
+        );
+    }
+
+    #[test]
+    fn switching_to_references_requires_compatibility_confirmation() {
+        assert!(copy_warning_required(true, false));
+        assert!(!copy_warning_required(false, true));
+        assert!(!copy_warning_required(true, true));
+        assert!(!copy_warning_required(false, false));
     }
 
     #[test]

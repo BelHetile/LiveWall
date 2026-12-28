@@ -2,8 +2,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenuItem, NSMenuItemValidation,
-    NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow, NSWindowDelegate,
+    NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow,
+    NSWindowDelegate,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 use proto::{ApplyTarget, Geometry, HotkeyAction, Request};
@@ -86,6 +87,44 @@ define_class!(
             commit(|ui| ui.filter.sort = sort);
         }
 
+        #[unsafe(method(tableHeader:))]
+        fn table_header(&self, sender: &NSButton) {
+            let command = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                if !ui.seen || ui.pages.page != super::state::Page::Library { return None }
+                let column = ui.wall.header_column(sender)?;
+                match column {
+                    1 | 2 => Some(HeaderAction::Menu(table_filter_menu(self.mtm(), ui, column))),
+                    _ if ui.filter.playlist.is_some() => None,
+                    0 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::NameAscending { Sort::NameDescending } else { Sort::NameAscending })),
+                    3 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::Largest { Sort::Smallest } else { Sort::Largest })),
+                    4 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::Newest { Sort::Oldest } else { Sort::Newest })),
+                    _ => None,
+                }
+            });
+            match command {
+                Some(HeaderAction::Sort(sort)) => commit(|ui| ui.filter.sort = sort),
+                Some(HeaderAction::Menu(menu)) => toolbar::drop_down(sender, &menu),
+                None => {}
+            }
+        }
+
+        #[unsafe(method(tableFolder:))]
+        fn table_folder(&self, sender: &NSMenuItem) {
+            let choice = widgets::menu_id(sender);
+            commit(|ui| {
+                if ui.pages.page != super::state::Page::Library || ui.filter.playlist.is_some() { return }
+                if sender.tag() == 0 && choice.is_none() {
+                    ui.filter.folder = None;
+                } else if let Some(index) = choice.and_then(|id| folder_position(&ui.library.folder_ids, id))
+                    && !ui.library.sealed(index)
+                {
+                    ui.filter.folder = Some(index);
+                }
+            });
+        }
+
         #[unsafe(method(kind:))]
         fn kind(&self, sender: &NSMenuItem) {
             let kind = KINDS.get(tag_index(sender)).and_then(|(kind, _)| *kind);
@@ -152,7 +191,25 @@ define_class!(
 
         #[unsafe(method(lockFollow:))]
         fn lock_follow(&self, _sender: Option<&AnyObject>) {
-            update(|ui, _| ui.lock_follow());
+            update(|ui, _| Ui::lock_follow_displayed(!ui.library.lock_explicit));
+        }
+
+        #[unsafe(method(lockFollowSetting:))]
+        fn lock_follow_setting(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let expected = match sender.tag() { 1 => true, 0 => false, _ => return };
+                if app::with(|app| app.lock_image_revision().0.is_none()) != Some(expected) {
+                    ui.sync_settings();
+                    report(&proto::Response::err(proto::ErrorCode::Invalid, "Lock screen selection changed; try again."));
+                    return;
+                }
+                Ui::lock_follow();
+            });
+        }
+
+        #[unsafe(method(retrySave:))]
+        fn retry_save(&self, _sender: Option<&AnyObject>) {
+            submit(|app| Some(app.dispatch(&Request::PersistenceRetry)));
         }
 
         #[unsafe(method(leaveStage:))]
@@ -412,6 +469,9 @@ define_class!(
             super::library_actions::handle(self.mtm(), sender);
         }
 
+        #[unsafe(method(copyAddedFiles:))]
+        fn copy_added_files(&self, sender: &NSSwitch) { super::storage_ui::copy_mode(self.mtm(), sender); }
+
         #[unsafe(method(chooseStorage:))]
         fn choose_storage(&self, _sender: &NSButton) { super::storage_ui::choose_storage(self.mtm()); }
         #[unsafe(method(reviewStorage:))]
@@ -441,6 +501,16 @@ define_class!(
         #[unsafe(method(stopPlaylist:))]
         fn stop_playlist(&self, _sender: &NSButton) {
             super::playlists::stop_selected();
+        }
+
+        #[unsafe(method(calendarDay:))]
+        fn calendar_day(&self, sender: &NSButton) {
+            super::calendar::day_menu(sender);
+        }
+
+        #[unsafe(method(calendarDayChoice:))]
+        fn calendar_day_choice(&self, sender: &NSMenuItem) {
+            super::calendar::day_choice(sender);
         }
 
         #[unsafe(method(editPlaylist:))]
@@ -613,6 +683,24 @@ define_class!(
             }
         }
 
+        #[unsafe(method(setBoth:))]
+        fn set_both(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(id) = ui.inspector.both_item(sender) else { return };
+                if inspector_target(ui) != Some(id) { return }
+                let Some(item) = ui.library.position(id).and_then(|index| ui.library.items.get(index)) else { return };
+                let (target, everywhere) = match ui.inspector.target.unwrap_or(ui.filter.scope) {
+                    Scope::All => (ApplyTarget::Default, true),
+                    Scope::Space(index) => {
+                        let Some(space) = ui.library.spaces.get(index).cloned() else { return };
+                        (ApplyTarget::Space { space }, false)
+                    }
+                };
+                if let Some(response) = app::with(|app| app.apply_both_checked(id, &target, everywhere, None,
+                    item.path.to_str(), item.modified, None)) { report(&response); }
+            });
+        }
+
         #[unsafe(method(setLock:))]
         fn set_lock(&self, _sender: Option<&AnyObject>) {
             lock(false);
@@ -683,9 +771,7 @@ define_class!(
         fn lock_follow_selected(&self, sender: &NSButton) {
             update(|ui, _| {
                 if inspector_target(ui).is_none() || !ui.inspector.lock_follows(sender) { return }
-                if let Some(response) = app::with(|app| app.set_lock_checked(None, None, None, None)) {
-                    report(&response);
-                }
+                Ui::lock_follow_displayed(false);
             });
         }
 
@@ -880,6 +966,46 @@ impl Actions {
         let this = Self::alloc(mtm).set_ivars(());
         return unsafe { msg_send![super(this), init] };
     }
+}
+
+enum HeaderAction {
+    Sort(Sort),
+    Menu(Retained<NSMenu>),
+}
+
+fn table_filter_menu(mtm: MainThreadMarker, ui: &Ui, column: isize) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let target: &AnyObject = &ui.actions;
+    if column == 1 {
+        for (index, (kind, title)) in KINDS.iter().enumerate() {
+            let entry = widgets::menu_item(
+                mtm,
+                title,
+                sel!(kind:),
+                Some(target),
+                isize::try_from(index).unwrap_or_default(),
+                None,
+            );
+            entry.setState(isize::from(ui.filter.kind == *kind));
+            menu.addItem(&entry);
+        }
+    } else {
+        let all = widgets::menu_item(mtm, "All Folders", sel!(tableFolder:), Some(target), 0, None);
+        all.setState(isize::from(ui.filter.folder.is_none()));
+        menu.addItem(&all);
+        for (index, id) in
+            ui.library.folder_ids.iter().copied().enumerate().filter(|(index, _)| !ui.library.sealed(*index))
+        {
+            let Some(title) = ui.library.folders.get(index) else { continue };
+            let entry = widgets::menu_item(mtm, "", sel!(tableFolder:), Some(target), 1, None);
+            entry.setTitle(&widgets::raw(title));
+            entry.setState(isize::from(ui.filter.folder == Some(index)));
+            widgets::bind_menu_id(&entry, id);
+            menu.addItem(&entry);
+        }
+    }
+    menu
 }
 
 fn validate(item: &NSMenuItem) -> bool {

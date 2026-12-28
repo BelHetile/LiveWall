@@ -39,11 +39,13 @@ use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
+mod persistence;
 mod playlists;
 mod privacy;
 mod references;
 mod storage_control;
 
+pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 
@@ -80,6 +82,8 @@ pub enum Event {
         id: Uuid,
         outcome: Option<Result<crate::storage::StagedMigration, crate::storage::StorageError>>,
     },
+    PersistenceRecovery,
+    ReferenceReconcile,
     ReferenceTick,
     ReferenceChecked {
         key: references::ReferenceKey,
@@ -252,6 +256,7 @@ pub struct App {
     idle_timer: Option<Retained<NSTimer>>,
     rotation: playlists::Rotation,
     storage: storage_control::StorageControl,
+    persistence: persistence::Persistence,
     references: references::ReferenceWork,
     pending_imports: usize,
     pending_property_copies: usize,
@@ -368,9 +373,93 @@ fn discard_media(paths: &Paths, item: &Item) {
     discard_thumbnails(paths, item.id);
 }
 
+// Delete only the prior manifest's exact verified managed source. References
+// always retain their external bytes; unavailable/forged rows are removed as
+// metadata only. Never infer ownership from a filename in the other visibility.
+fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> (bool, bool) {
+    let mut retained_media = false;
+    if !item.is_external() {
+        match paths.managed_item_path(item, visibility) {
+            Ok(file) => {
+                let result = if item.kind == ItemKind::Web {
+                    std::fs::remove_dir_all(&file)
+                } else {
+                    std::fs::remove_file(&file)
+                };
+                if let Err(error) = result
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error,"removed wallpaper bytes retained after manifest commit");
+                    retained_media = true;
+                }
+                if item.kind == ItemKind::Web {
+                    crate::engine::page::forget(item.id);
+                }
+            }
+            Err(_) => {
+                // An absent source needs no cleanup. An unverified path must
+                // never be deleted, including aliases to another owned item.
+                retained_media =
+                    !std::fs::symlink_metadata(&item.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            }
+        }
+    }
+    let mut retained_cache = false;
+    for visibility in [Visibility::Public, Visibility::Private] {
+        if let Err(error) = thumb::discard_owned(paths, visibility, item.id) {
+            tracing::warn!(%error,"removed wallpaper artwork retained after manifest commit");
+            retained_cache = true;
+        }
+    }
+    (retained_media, retained_cache)
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct RemoveReport {
+    removed: usize,
+    retained_media: usize,
+    retained_cache: usize,
+}
+
+fn both_candidate(library: &Library, id: ItemId, time: f32, target: &ApplyTarget, everywhere: bool) -> Library {
+    let mut next = library.clone();
+    let (assignment, space) = match target {
+        ApplyTarget::Default => (&mut next.placement.default, None),
+        ApplyTarget::Space { space } => (next.placement.spaces.entry(space.clone()).or_default(), Some(space.as_str())),
+    };
+    assignment.item = Some(id);
+    assignment.playlist = None;
+    next.remember(space, Some(id));
+    if everywhere {
+        for assignment in next.placement.spaces.values_mut() {
+            assignment.item = None;
+            assignment.playlist = None;
+        }
+    }
+    next.placement.lock = Some(LockAssignment { item: id, time });
+    next
+}
+
+fn removal_candidate(library: &Library, ids: &[ItemId], unlocked: bool) -> Library {
+    let mut next = library.clone();
+    next.items.retain(|item| !ids.contains(&item.id));
+    next.placement.default.item = clear_if_removed(next.placement.default.item, ids);
+    for assignment in next.placement.spaces.values_mut() {
+        assignment.item = clear_if_removed(assignment.item, ids);
+    }
+    next.placement.lock = next.placement.lock.filter(|lock| !ids.contains(&lock.item));
+    next.placement.shortcut_back = clear_if_removed(next.placement.shortcut_back, ids);
+    next.placement.shortcut_lock_back = next.placement.shortcut_lock_back.filter(|lock| !ids.contains(&lock.item));
+    next.forget_safe(ids);
+    next.forget_playlist_items(ids);
+    playlists::repair_assignments(&mut next, unlocked);
+    next
+}
+
 fn discard_thumbnails(paths: &Paths, item: ItemId) {
     for visibility in [Visibility::Public, Visibility::Private] {
-        if let Err(error) = thumb::discard_owned(&paths.dir_for(DirKind::Thumbs, visibility), item) {
+        if let Err(error) = thumb::discard_owned(paths, visibility, item) {
             tracing::warn!(%error,"cannot discard owned thumbnail cache");
         }
     }
@@ -424,7 +513,8 @@ impl App {
         storage: storage_control::StorageControl,
     ) -> (Self, Vec<store::Warning>) {
         let normalized_playlists = library.normalize_playlists();
-        let (mut settings, settings_warning) = store::load::<Settings>(&paths.settings_file());
+        let (mut settings, settings_warning) = storage.load_settings(&paths.settings_file());
+        let settings_recovery = settings_warning.as_ref().is_some_and(|warning| warning.backup.is_none());
         settings.normalize();
         settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
         let warnings = library_warning.into_iter().chain(settings_warning).collect();
@@ -469,6 +559,7 @@ impl App {
             idle_timer: None,
             rotation: playlists::Rotation::default(),
             storage,
+            persistence: persistence::Persistence::default(),
             references: references::ReferenceWork::default(),
             pending_imports: 0,
             pending_property_copies: 0,
@@ -499,7 +590,11 @@ impl App {
             paths: paths.clone(),
         };
         app.validate_startup_sources();
-        if app.repair_playlist_assignments() || normalized_playlists {
+        if settings_recovery {
+            app.enter_persistence_recovery();
+            app.freeze_persistence();
+        }
+        if !app.storage_busy() && (app.repair_playlist_assignments() || normalized_playlists) {
             app.persist_library();
         }
         app.refresh_wallpaper_tint();
@@ -524,6 +619,8 @@ impl App {
             }
             Event::StorageProgress { id } => self.storage_progress(id),
             Event::StorageMigrationDone { id, outcome } => self.finish_storage_migration(id, outcome),
+            Event::PersistenceRecovery => self.freeze_persistence(),
+            Event::ReferenceReconcile => self.reconcile_reference_changes(),
             Event::ReferenceTick => self.refresh_active_references(),
             Event::ReferenceChecked { key, result } => self.reference_checked(&key, result),
             Event::ReferenceImportDone { staged, folder, reply } => {
@@ -589,7 +686,7 @@ impl App {
                 }
                 self.pending_property_assets.remove(&key);
                 let response = (|| -> Result<(), Response> {
-                    if self.storage_busy()
+                    if self.storage_guard().is_some()
                         || self.unlock_epoch != epoch
                         || (visibility == Visibility::Private && !self.unlocked)
                     {
@@ -614,7 +711,9 @@ impl App {
                     let staged = result.map_err(import::ImportError::response)?;
                     let value = Value::String(staged.publish(&current).map_err(import::ImportError::response)?);
                     if let Err(error) = self.set_property(item, &name, Some(value.clone())) {
-                        page::discard(&current, &value);
+                        if !self.persistence_status().library_dirty && !self.persistence.recovery_required() {
+                            page::discard(&current, &value);
+                        }
                         return Err(error);
                     }
                     Ok(())
@@ -668,12 +767,20 @@ impl App {
                 crate::ui::changed();
             }
             Event::StillReady { item, path, staged } => {
+                if self.persistence.recovery_required() || !self.verify_persistence_owner() {
+                    self.engine.on_still_failed(&path.to_string_lossy());
+                    return;
+                }
                 self.engine.on_still_ready(item, &path, staged, &self.library);
                 self.publish_status();
                 crate::ui::changed();
             }
             Event::StillFailed { path } => self.engine.on_still_failed(&path),
-            Event::DesktopVerify => self.engine.on_desktop_verify(),
+            Event::DesktopVerify => {
+                if !self.persistence.recovery_required() {
+                    self.engine.on_desktop_verify();
+                }
+            }
             Event::CoverTick { item } => {
                 if !self.engine.check_cover(item) {
                     return;
@@ -866,6 +973,10 @@ impl App {
     }
 
     fn start_import(&mut self, paths: Vec<String>, folder: Option<&str>, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let folder = match folder.map(parse_folder).transpose() {
             Ok(folder) => folder,
             Err(response) => {
@@ -910,6 +1021,9 @@ impl App {
         folder: Option<FolderId>,
         visibility: Visibility,
     ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if let Err((code, message)) = finish_import_destination(&self.library, self.unlocked, folder, visibility) {
             return Response::err(code, message);
         }
@@ -933,8 +1047,12 @@ impl App {
                 item
             })
             .collect();
+        let epoch = self.persistence_epoch();
         self.add_items(items);
-        return ok(&AddReport { added, skipped: report.skipped, results: &report.results });
+        return self.persistence_reply_since(
+            epoch,
+            ok(&AddReport { added, skipped: report.skipped, results: &report.results }),
+        );
     }
 
     fn add_items(&mut self, mut items: Vec<Item>) {
@@ -958,16 +1076,21 @@ impl App {
         // it before inserting the item. Optimization never races with a move.
         self.library.items.extend(items);
         self.repair_playlist_assignments();
-        self.persist_library();
+        let saved = self.persist_library_checked();
         self.reapply();
         self.restart_rotation();
-        for item in queue {
-            let _ = self.on_optimize_requested(item);
+        // Do not transform newly imported media until its row is durable.
+        if saved {
+            for item in queue {
+                let _ = self.on_optimize_requested(item);
+            }
+        } else {
+            self.defer_import_optimization(queue);
         }
     }
 
     fn finish_download_import(&mut self, job: &str, staged: import::StagedDownload) {
-        if self.downloads.is_cancelled(job) || self.storage_busy() {
+        if self.downloads.is_cancelled(job) || self.storage_guard().is_some() {
             self.downloads.complete(job, download::JobState::Cancelled);
             return;
         }
@@ -990,7 +1113,12 @@ impl App {
         };
         let done =
             items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
+        let epoch = self.persistence_epoch();
         self.add_items(items);
+        if self.persistence_epoch() != epoch {
+            self.downloads.complete(job, download::JobState::Failed { reason: persistence::UNSAVED.into() });
+            return;
+        }
         if let Some(state) = done {
             self.downloads.complete(job, state);
         } else {
@@ -999,6 +1127,10 @@ impl App {
     }
 
     fn start_download(&mut self, url: String, consent: bool, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let queue = Arc::clone(&self.downloads);
         let paths = self.paths.clone();
         let settings_consent = self.settings.tools.install_consent;
@@ -1038,6 +1170,10 @@ impl App {
         folder: Option<&str>,
         reply: oneshot::Sender<Response>,
     ) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let Some(id) = workshop::link::identifier(item) else {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "not a Workshop link or number"));
             return;
@@ -1084,6 +1220,10 @@ impl App {
     }
 
     fn finish_workshop_import(&mut self, job: &str, staged: steam::StagedImport) {
+        if self.storage_guard().is_some() {
+            self.workshop.fail(job, persistence::RECOVERY_REQUIRED.into());
+            return;
+        }
         if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
             self.workshop.fail(job, "Configured media storage is unavailable.".into());
             return;
@@ -1106,8 +1246,13 @@ impl App {
             Ok(items) => {
                 let first = items.first().map(|item| item.id.to_string());
                 // The freshly published items already carry their destination.
+                let epoch = self.persistence_epoch();
                 self.add_items(items);
-                self.workshop.complete(job, first);
+                if self.persistence_epoch() == epoch {
+                    self.workshop.complete(job, first);
+                } else {
+                    self.workshop.fail(job, persistence::UNSAVED.into());
+                }
             }
             Err(reason) => {
                 self.workshop.fail(job, reason.clone());
@@ -1164,6 +1309,12 @@ impl App {
     }
 
     fn finish_optimize(&mut self, item: ItemId, result: Result<optimize::Optimized, String>) {
+        if self.storage_guard().is_some() {
+            self.optimize.publication_failed(item, persistence::RECOVERY_REQUIRED);
+            self.optimize.reconcile(item);
+            return;
+        }
+        let mut refreshed = None;
         match result {
             Ok(optimized) => {
                 if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
@@ -1180,6 +1331,7 @@ impl App {
                     entry.needs_optimize = false;
                     entry.optimize_reason = None;
                     entry.optimized = true;
+                    refreshed = Some(entry.clone());
                 } else {
                     remove_quietly(std::path::Path::new(&optimized.path));
                     discard_thumbnails(&self.paths, item);
@@ -1188,24 +1340,33 @@ impl App {
                 tracing::info!(%item, "optimize complete");
             }
             Err(reason) => {
-                let playable = self.library.items.iter().any(|entry| entry.id == item && entry.is_playable());
-                if playable {
-                    tracing::warn!(%item, %reason, "optimize failed; keeping original");
-                } else {
-                    tracing::warn!(%item, %reason, "optimize failed; removing unplayable item");
-                    let _ = self.remove_items(&[item.to_string()]);
+                // A failed conversion is not consent to discard an only managed
+                // original. Keep it for retry/export or explicit transactional remove.
+                tracing::warn!(%item, %reason, "optimize failed; keeping original");
+                if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
+                    entry.optimize_reason = Some(reason);
                 }
             }
         }
         self.repair_playlist_assignments();
-        self.persist_library();
+        if !self.persist_library_checked() {
+            self.optimize.publication_failed(item, persistence::UNSAVED);
+        }
         self.reapply();
         self.restart_rotation();
+        if let Some(snapshot) = refreshed {
+            discard_thumbnails(&self.paths, item);
+            self.ensure_thumbnail(&snapshot);
+        }
         // Release only after the actual optimized path and thumbnail ownership are reconciled.
         self.optimize.reconcile(item);
     }
 
     fn start_rotate(&mut self, id: &str, turns: u8, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let request = Request::Rotate { id: id.to_string(), turns };
         if let Some(denied) = self.deny(&request) {
             let _ = reply.send(denied);
@@ -1257,6 +1418,10 @@ impl App {
 
     fn finish_rotate(&mut self, item: ItemId, result: Result<(String, probe::Probe), String>) -> Response {
         self.rotating.remove(&item);
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        let epoch = self.persistence_epoch();
         let (path, probed) = match result {
             Ok(done) => done,
             Err(reason) => {
@@ -1264,9 +1429,6 @@ impl App {
                 return Response::err(ErrorCode::Media, reason);
             }
         };
-        let thumbs = self.library.items.iter().find(|entry| entry.id == item).map(|entry| {
-            return self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry));
-        });
         let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) else {
             remove_quietly(std::path::Path::new(&path));
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
@@ -1274,15 +1436,13 @@ impl App {
         entry.path.clone_from(&path);
         entry.width = probed.width;
         entry.height = probed.height;
-        if let Some(thumbs) = thumbs {
-            remove_quietly(&thumb::file(&thumbs, item));
-        }
         let snapshot = entry.clone();
+        discard_thumbnails(&self.paths, item);
         self.engine.forget(item);
         self.persist_library();
         self.reapply();
         self.ensure_thumbnail(&snapshot);
-        return ok(&serde_json::json!({ "item": item.to_string(), "path": path }));
+        return self.persistence_reply_since(epoch, ok(&serde_json::json!({ "item": item.to_string(), "path": path })));
     }
 
     fn optimizing_item(&self, item: ItemId) -> bool {
@@ -1341,6 +1501,11 @@ impl App {
     }
 
     fn on_optimize_requested(&self, item: ItemId) -> Result<(), (ErrorCode, String)> {
+        if let Some(error) = self.media_mutation_guard()
+            && let proto::ResponseBody::Err(error) = error.body
+        {
+            return Err((error.code, error.message));
+        }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
@@ -1386,7 +1551,6 @@ impl App {
             item,
             kind: entry.kind,
             input,
-            thumbs_dir: self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry)),
             ffmpeg,
             fps_limit: self.settings.optimize_fps_limit,
             max_pixels: self.max_display_px(),
@@ -1413,6 +1577,9 @@ impl App {
             return Ok(Response::err(ErrorCode::NotFound, NO_OPTIMIZE_JOB));
         }
         return Ok(match self.optimize.status(uuid) {
+            Some(optimize::JobState::Done { .. }) if self.optimize.busy(uuid) => {
+                ok(&optimize::JobState::Running { percent: 1.0, speed: None }.report(uuid))
+            }
             Some(state) => ok(&state.report(uuid)),
             None => Response::err(ErrorCode::NotFound, NO_OPTIMIZE_JOB),
         });
@@ -1479,7 +1646,11 @@ impl App {
     }
 
     fn showing_item(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), self.reveals_desktop());
+        return self.library.effective_wallpaper(
+            self.current_space().as_deref(),
+            self.reveals_desktop(),
+            self.unlocked,
+        );
     }
 
     fn run_menu(&mut self, action: MenuAction) {
@@ -1528,8 +1699,14 @@ impl App {
         self.storage.cancel_on_shutdown();
         self.stop_reference_checks();
         let pending_save = self.save_timer.take();
-        if pending_save.is_some() && !self.storage_busy() {
-            self.persist_library();
+        if !self.storage_busy() {
+            let status = self.persistence_status();
+            if pending_save.is_some() || status.library_dirty {
+                self.persist_library();
+            }
+            if status.settings_dirty {
+                self.persist_settings();
+            }
         }
         cancel_timer(pending_save);
         self.rotation.stop();
@@ -1537,7 +1714,10 @@ impl App {
             self.hotkeys.unregister_playlist(id);
         }
         self.engine.stop();
-        self.engine.restore_desktop();
+        // Never address swap-state through an externally replaced control root.
+        if self.storage.verify_owner(self.paths.control_dir()).is_ok() {
+            self.engine.restore_desktop();
+        }
         process::kill_all();
         crate::ui::dismiss_sheets();
     }
@@ -1559,40 +1739,247 @@ impl App {
         }
     }
 
+    fn popover_binding(&self, target: &ApplyTarget) -> Option<crate::ui::status_popover::Binding> {
+        use crate::ui::status_popover::Binding;
+        let raw = match target {
+            ApplyTarget::Default => self.library.placement.default.playlist,
+            ApplyTarget::Space { space } => {
+                if space == spaces::ALL_SPACES || !self.desktops().0.iter().any(|known| known == space) {
+                    return None;
+                }
+                self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
+            }
+        };
+        Some(raw.map_or(Binding::Unbound, |id| {
+            if self.library.playlist(id).is_some() && (self.unlocked || !self.library.playlist_private(id)) {
+                Binding::Visible(id)
+            } else {
+                Binding::Sealed
+            }
+        }))
+    }
+
+    fn popover_inherits_list(&self, target: &ApplyTarget) -> bool {
+        match target {
+            ApplyTarget::Default => false,
+            ApplyTarget::Space { space } => {
+                self.library.placement.default.playlist.is_some()
+                    && self
+                        .library
+                        .placement
+                        .spaces
+                        .get(space)
+                        .is_none_or(|assignment| assignment.item.is_none() && assignment.playlist.is_none())
+            }
+        }
+    }
+
+    fn popover_changed() -> Response {
+        Response::err(ErrorCode::Invalid, "The wallpaper or playlist changed. Choose again.")
+    }
+
+    pub(crate) fn popover_assign(&mut self, choice: crate::ui::status_popover::AssignChoice) -> Response {
+        use crate::ui::status_popover::Binding;
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if choice.previous == Binding::Sealed || self.popover_binding(&choice.target) != Some(choice.previous) {
+            return Self::popover_changed();
+        }
+        match choice.playlist {
+            Some(id) => {
+                let Some(list) = self.library.playlist(id) else { return Self::popover_changed() };
+                if choice.revision != Some(list.revision) || (!self.unlocked && self.library.playlist_private(id)) {
+                    return Self::popover_changed();
+                }
+            }
+            None if choice.revision.is_some() => return Self::popover_changed(),
+            None => {}
+        }
+        self.dispatch(&Request::PlaylistAssign {
+            playlist: choice.playlist.map(|id| id.to_string()),
+            target: choice.target,
+            everywhere: false,
+        })
+    }
+
+    pub(crate) fn popover_shuffle(
+        &mut self,
+        choice: crate::ui::status_popover::ShuffleChoice,
+        desired: bool,
+    ) -> Response {
+        use crate::ui::status_popover::{Binding, ShuffleChoice};
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        match choice {
+            ShuffleChoice::Legacy { target, previous } => {
+                if self.popover_binding(&target) != Some(Binding::Unbound)
+                    || self.popover_inherits_list(&target)
+                    || self.settings.shuffle != previous
+                {
+                    return Self::popover_changed();
+                }
+                self.dispatch(&Request::SettingsSet { patch: serde_json::json!({"shuffle":desired}) })
+            }
+            ShuffleChoice::Timer { target, id, revision, previous } => {
+                if self.popover_binding(&target) != Some(Binding::Visible(id)) {
+                    return Self::popover_changed();
+                }
+                let Some(list) = self.library.playlist(id) else { return Self::popover_changed() };
+                if list.revision != revision
+                    || list.shuffle != previous
+                    || !matches!(list.schedule, crate::model::PlaylistSchedule::Timer)
+                {
+                    return Self::popover_changed();
+                }
+                self.dispatch(&Request::PlaylistUpdate {
+                    id: id.to_string(),
+                    name: None,
+                    items: None,
+                    interval_minutes: None,
+                    shuffle: Some(desired),
+                    auto_rotate: None,
+                    schedule: None,
+                    wait_video_end: None,
+                    change_while_paused: None,
+                    start_first: None,
+                    transition: None,
+                    clear_transition: false,
+                    hotkey: None,
+                    clear_hotkey: false,
+                    expected_revision: Some(revision),
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn popover_item_volume(&mut self, id: ItemId, percent: f64) -> Response {
+        if !percent.is_finite()
+            || self.showing_item() != Some(id)
+            || !self.source_path_available(id)
+            || !self.library.items.iter().any(|item| {
+                item.id == id
+                    && item.is_playable()
+                    && item.has_sound()
+                    && (self.unlocked || !self.library.is_private(item))
+            })
+        {
+            return Self::popover_changed();
+        }
+        let volume = (percent.clamp(0.0, 100.0) / 100.0) as f32;
+        self.dispatch(&Request::SetItem {
+            item: id.to_string(),
+            volume: Some(volume),
+            speed: None,
+            muted: Some(volume <= 0.0),
+            still_time: None,
+        })
+    }
+
+    pub(crate) fn popover_private_lock(&mut self, expected_unlocked: bool) -> Response {
+        if self.unlocked != expected_unlocked || !self.library.folders.iter().any(|folder| folder.locked) {
+            return Self::popover_changed();
+        }
+        if expected_unlocked {
+            self.lock();
+        } else {
+            if let Some(error) = self.storage_guard() {
+                return error;
+            }
+            self.request_unlock();
+        }
+        ok(&serde_json::json!({"unlocked":self.unlocked}))
+    }
+
     // Called only on popover open or while it is visible; no hidden artwork read,
     // no new polling, and never request an image for a private item.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn status_popover_state(&self, request_missing: bool) -> crate::ui::status_popover::State {
-        use crate::ui::status_popover::{State, Thumbnail, public_art, visible_playlist_name};
+        use crate::ui::status_popover::{
+            Binding, Destination, ItemVolume, PlaylistChoice, SaveWarning, State, Thumbnail, public_art,
+            visible_playlist_name,
+        };
         let target = self.current_target();
+        let (spaces, current_space) = self.desktops();
+        let private: std::collections::HashSet<_> =
+            self.library.items.iter().filter(|item| self.library.is_private(item)).map(|item| item.id).collect();
+        let eligible: std::collections::HashSet<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.is_playable() && (self.unlocked || !private.contains(&item.id)))
+            .map(|item| item.id)
+            .collect();
+        let choices: Vec<_> =
+            self.library
+                .playlists
+                .iter()
+                .filter_map(|list| {
+                    visible_playlist_name(self.unlocked, list.items.iter().any(|id| private.contains(id)), &list.name)
+                        .map(|title| PlaylistChoice {
+                            id: list.id,
+                            title,
+                            revision: list.revision,
+                            eligible: list.items.iter().any(|id| eligible.contains(id)),
+                            timer: matches!(list.schedule, crate::model::PlaylistSchedule::Timer),
+                            shuffle: list.shuffle,
+                        })
+                })
+                .collect();
+        let project_binding = |raw: Option<crate::model::PlaylistId>| {
+            raw.map_or(Binding::Unbound, |id| {
+                if choices.iter().any(|list| list.id == id) { Binding::Visible(id) } else { Binding::Sealed }
+            })
+        };
         let binding = match &target {
             ApplyTarget::Default => self.library.placement.default.playlist,
             ApplyTarget::Space { space } => {
                 self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
             }
         };
-        let destination = match target {
+        let default_binding = project_binding(self.library.placement.default.playlist);
+        let mut destinations = vec![Destination {
+            target: ApplyTarget::Default,
+            label: self.strings.get("Default desktops"),
+            binding: default_binding,
+            inherits_playlist: false,
+        }];
+        for (index, space) in spaces.iter().enumerate() {
+            if space == spaces::ALL_SPACES {
+                continue;
+            }
+            let dest = ApplyTarget::Space { space: space.clone() };
+            let raw = self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist);
+            let label = self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(index).unwrap_or(0) + 1)]);
+            destinations.push(Destination {
+                inherits_playlist: self.popover_inherits_list(&dest),
+                target: dest,
+                label,
+                binding: project_binding(raw),
+            });
+        }
+        let destination = match &target {
             ApplyTarget::Default => self.strings.get("All Desktops"),
             ApplyTarget::Space { .. } => {
-                let (_, current) = self.desktops();
-                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current).unwrap_or(0) + 1)])
+                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
             }
         };
-        let playlist = binding
-            .and_then(|id| self.library.playlist(id))
-            .and_then(|list| visible_playlist_name(self.unlocked, self.library.playlist_private(list.id), &list.name));
-        let sealed = !self.unlocked && binding.is_some_and(|id| self.library.playlist_private(id));
-        let transport = !sealed
-            && binding.map_or_else(
-                || {
-                    self.library
-                        .items
-                        .iter()
-                        .any(|item| item.is_playable() && (self.unlocked || !self.library.is_private(item)))
-                },
-                |id| !self.library.playlist_eligible(id, self.unlocked).is_empty(),
-            );
+        let active = project_binding(binding);
+        let playlist = match active {
+            Binding::Visible(id) => choices.iter().find(|list| list.id == id).map(|list| list.title.clone()),
+            _ => None,
+        };
+        let busy = self.storage_busy();
+        let transport = !busy
+            && match active {
+                Binding::Sealed => false,
+                Binding::Unbound => !eligible.is_empty(),
+                Binding::Visible(id) => choices.iter().find(|list| list.id == id).is_some_and(|list| list.eligible),
+            };
         let current = self.showing_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
-        let protected = !self.unlocked && current.is_some_and(|item| self.library.is_private(item));
+        let protected = !self.unlocked && current.is_some_and(|item| private.contains(&item.id));
         let status = if protected {
             None
         } else if self.paused {
@@ -1611,15 +1998,29 @@ impl App {
                 )
             })
         };
+        let valid_source = current.is_some_and(|item| self.source_path_available(item.id));
         let thumbnail = current.and_then(|item| {
-            public_art(self.library.is_private(item), || {
-                let path = thumb::item_file(&self.paths.dir_for(DirKind::Thumbs, Visibility::Public), item);
+            public_art(private.contains(&item.id), || {
+                if !valid_source {
+                    return None;
+                }
+                let directory = self.paths.owned_cache_dir(DirKind::Thumbs, Visibility::Public).ok()?;
+                let path = thumb::item_file(&directory, item);
                 let image = Thumbnail::existing(path);
                 if request_missing && image.is_none() {
                     self.ensure_thumbnail(item);
                 }
                 image
             })
+        });
+        let item_volume =
+            current.filter(|item| !protected && item.has_sound() && item.is_playable() && valid_source).map(|item| {
+                ItemVolume { id: item.id, percent: if item.muted { 0.0 } else { f64::from(item.volume) * 100.0 } }
+            });
+        let persistence = self.persistence_status();
+        let saving = persistence.error.map(|error| SaveWarning {
+            text: self.strings.get(error),
+            retry: (persistence.library_dirty || persistence.settings_dirty) && !persistence.recovery_required && !busy,
         });
         State {
             title: current_title(&self.library, self.current_space().as_deref(), self.unlocked, &self.settings.privacy),
@@ -1629,6 +2030,14 @@ impl App {
             paused: self.paused,
             muted: self.settings.muted,
             volume_percent: f64::from(self.settings.volume) * 100.0,
+            item_volume,
+            active_target: target,
+            destinations,
+            playlists: choices,
+            legacy_shuffle: self.settings.shuffle,
+            private_unlocked: self.library.folders.iter().any(|folder| folder.locked).then_some(self.unlocked),
+            busy,
+            saving,
             transport,
             thumbnail,
         }
@@ -1641,6 +2050,7 @@ impl App {
             stop_after: self.settings.stop_after_seconds,
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
+            unlocked: self.unlocked,
             silenced: self.previewing,
             scenes: Manner { fps: self.settings.scene_fps(self.limited_power), listen: self.settings.scenes.listen },
             gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
@@ -1754,13 +2164,7 @@ impl App {
     }
 
     fn persist_library(&self) {
-        if self.storage_busy() {
-            return;
-        }
-        if let Err(error) = store::save(&self.paths.library_file(), &self.library) {
-            tracing::warn!(%error, "cannot save library");
-        }
-        crate::ui::changed();
+        self.persist_library_checked();
     }
 
     fn refresh_wallpaper_tint(&mut self) {
@@ -1768,10 +2172,7 @@ impl App {
     }
 
     fn persist_settings(&self) {
-        if let Err(error) = store::save(&self.paths.settings_file(), &self.settings) {
-            tracing::warn!(%error, "cannot save settings");
-        }
-        crate::ui::changed();
+        self.persist_settings_checked();
     }
 
     pub fn library(&self) -> &Library {
@@ -1802,6 +2203,7 @@ impl App {
         return match self.optimize.status(item)? {
             optimize::JobState::Queued => Some(0.0),
             optimize::JobState::Running { percent, .. } => Some(percent),
+            optimize::JobState::Done { .. } if self.optimize.busy(item) => Some(1.0),
             _ => None,
         };
     }
@@ -1841,8 +2243,12 @@ impl App {
         {
             return;
         }
-        let target = thumb::item_file(&self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item)), item);
-        if target.is_file() || !self.pending_thumbnails.borrow_mut().insert(item.id) {
+        let Ok(directory) = self.paths.owned_cache_dir(DirKind::Thumbs, self.library.visibility(item)) else { return };
+        let target = thumb::item_file(&directory, item);
+        // Never follow a substituted cache leaf or retry an occupied invalid path.
+        if !std::fs::symlink_metadata(&target).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            || !self.pending_thumbnails.borrow_mut().insert(item.id)
+        {
             return;
         }
         let request = thumb::RenderRequest::new(item, retry);
@@ -1854,6 +2260,9 @@ impl App {
     fn finish_thumbnail(&self, rendered: thumb::Rendered) {
         let id = rendered.request.id;
         self.pending_thumbnails.borrow_mut().remove(&id);
+        if !self.verify_persistence_owner() || self.storage_busy() {
+            return;
+        }
         match rendered.publish(&self.paths, &self.library) {
             thumb::Publication::Ready => {
                 crate::ui::changed();
@@ -1875,7 +2284,7 @@ impl App {
     }
 
     fn current_item(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), self.unlocked);
+        return self.library.effective_wallpaper(self.current_space().as_deref(), self.unlocked, self.unlocked);
     }
 
     fn state(&self) -> StateReport {
@@ -1942,6 +2351,66 @@ impl App {
         self.reapply_with(transition);
         self.restart_rotation_for(target);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_both_checked(
+        &mut self,
+        id: ItemId,
+        target: &ApplyTarget,
+        everywhere: bool,
+        time: Option<f32>,
+        expected_path: Option<&str>,
+        expected_modified: Option<std::time::SystemTime>,
+        transition: Option<&proto::Transition>,
+    ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if everywhere && !matches!(target, ApplyTarget::Default) {
+            return Response::err(ErrorCode::Invalid, "All-desktop assignment requires the default target.");
+        }
+        if let ApplyTarget::Space { space } = target
+            && (space == spaces::ALL_SPACES || !self.desktops().0.iter().any(|known| known == space))
+        {
+            return Response::err(ErrorCode::NotFound, "No such desktop Space.");
+        }
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        };
+        if expected_modified.is_none()
+            || expected_path != Some(entry.path.as_str())
+            || std::fs::metadata(&entry.path).and_then(|meta| meta.modified()).ok() != expected_modified
+        {
+            return Response::err(ErrorCode::Invalid, "Wallpaper changed; choose the frame again.");
+        }
+        let raw_time = time.unwrap_or(entry.still_time);
+        let chosen = match checked_lock_time(entry, raw_time) {
+            Ok(value) => value,
+            Err(error) => return Response::err(ErrorCode::Invalid, error),
+        };
+        if !self.source_ready(id) {
+            return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
+        }
+        let next = both_candidate(&self.library, id, chosen, target, everywhere);
+        if let Err(error) = self.commit_candidate(&next) {
+            return Response::err(
+                ErrorCode::Internal,
+                if error.replaced || self.persistence.recovery_required() {
+                    persistence::RECOVERY_REQUIRED
+                } else {
+                    "Cannot save the desktop and lock screen assignment; the previous assignment was retained."
+                },
+            );
+        }
+        self.library = next;
+        self.invalidate_lock_image_intent();
+        self.reapply_with(transition);
+        self.restart_rotation_for(target);
+        ok(&serde_json::json!({"applied":id,"lock":id,"time":chosen,"target":target,"everywhere":everywhere}))
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -2059,25 +2528,38 @@ impl App {
         if let Some(error) = self.storage_guard() {
             return error;
         }
-        let Some((item, time)) = lock else {
-            self.invalidate_lock_image_intent();
-            self.library.placement.lock = None;
-            self.persist_library();
-            self.reapply();
-            return ok(&serde_json::json!({ "lock": null }));
+        let assignment = if let Some((item, time)) = lock {
+            let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
+                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+            };
+            let time = match checked_lock_time(entry, time.unwrap_or(entry.still_time)) {
+                Ok(value) => value,
+                Err(error) => return Response::err(ErrorCode::Invalid, error),
+            };
+            Some(LockAssignment { item, time })
+        } else {
+            None
         };
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        };
-        let time = match snapshot_time(entry.kind, time.unwrap_or(entry.still_time)) {
-            Ok(time) => time,
-            Err(message) => return Response::err(ErrorCode::Invalid, message),
-        };
+        let mut next = self.library.clone();
+        next.placement.lock = assignment;
+        if let Err(error) = self.commit_candidate(&next) {
+            return Response::err(
+                ErrorCode::Internal,
+                if error.replaced || self.persistence.recovery_required() {
+                    persistence::RECOVERY_REQUIRED
+                } else {
+                    "Cannot save the lock screen assignment; the previous assignment was retained."
+                },
+            );
+        }
+        self.library = next;
         self.invalidate_lock_image_intent();
-        self.library.placement.lock = Some(LockAssignment { item, time });
-        self.persist_library();
         self.reapply();
-        return ok(&serde_json::json!({ "lock": item.to_string(), "time": time }));
+        if let Some(lock) = assignment {
+            ok(&serde_json::json!({"lock":lock.item,"time":lock.time}))
+        } else {
+            ok(&serde_json::json!({"lock":null}))
+        }
     }
 
     pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> String {
@@ -2281,6 +2763,9 @@ impl App {
             .managed_item_path(entry, visibility)
             .map_err(|_| Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."))?;
         if let Some(source) = source {
+            if let Some(error) = self.media_mutation_guard() {
+                return Err(error);
+            }
             import::validate_external_asset(&self.paths, &source).map_err(import::ImportError::response)?;
             let name = name.to_string();
             let token = Uuid::new_v4();
@@ -2298,24 +2783,60 @@ impl App {
             return Ok(ok(&serde_json::json!({"item":id.to_string(),"copying":true})));
         }
         self.pending_property_assets.remove(&(id, name.to_string()));
+        if given {
+            // File/folder author settings own copied bytes. Do not remove the
+            // previous copy until the proposed relative property is durable.
+            let mut next = self.library.clone();
+            let entry = next
+                .items
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+            let old = if property.data(&value) == property.data(&property.value) {
+                entry.properties.remove(name)
+            } else {
+                entry.properties.insert(name.to_string(), value.clone())
+            };
+            if let Err(error) = self.commit_candidate(&next) {
+                return Err(Response::err(
+                    ErrorCode::Internal,
+                    if error.replaced || self.persistence.recovery_required() {
+                        persistence::RECOVERY_REQUIRED
+                    } else {
+                        "Cannot save the wallpaper setting; the previous setting was retained."
+                    },
+                ));
+            }
+            self.library = next;
+            if let Some(old) = old.filter(|old| *old != value)
+                && self.verify_persistence_owner()
+            {
+                page::discard(&folder, &old);
+            }
+            self.engine.set_property(id, name, &value);
+            self.engine.refresh_desktop(&self.library, false);
+            crate::ui::changed();
+            return Ok(ok(&serde_json::json!({"item":id,"name":name,"value":value})));
+        }
         if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
             let old = if property.data(&value) == property.data(&property.value) {
                 entry.properties.remove(name)
             } else {
                 entry.properties.insert(name.to_string(), value.clone())
             };
-            if let Some(old) = old.filter(|old| given && *old != value) {
-                page::discard(&folder, &old);
-            }
+            let _ = old;
         }
         self.engine.set_property(id, name, &value);
         // A dragged slider sends many values; the library file and the still follow once it rests.
         cancel_timer(self.save_timer.take());
+        self.mark_library_pending();
         self.save_timer = Some(schedule_timer(SAVE_DELAY, false, || Event::SaveLibrary));
         if !matches!(property.control, Control::Slider { .. } | Control::Color) {
             crate::ui::changed();
         }
-        return Ok(ok(&serde_json::json!({ "item": id.to_string(), "name": name, "value": value })));
+        return Ok(ok(
+            &serde_json::json!({ "item": id.to_string(), "name": name, "value": value,"save-pending":true }),
+        ));
     }
 
     pub fn scene_files(&self) -> Option<PathBuf> {
@@ -2341,7 +2862,9 @@ impl App {
         if let Some(denied) = self.deny(request) {
             return denied;
         }
+        let epoch = self.persistence_epoch();
         let response = self.route(request).unwrap_or_else(|response| response);
+        let response = self.persistence_reply_since(epoch, response);
         // Direct Settings UI/CLI requests can change volume, title or playlist
         // without changing wallpaper playback status.
         if self.menu.popover_visible()
@@ -2378,6 +2901,8 @@ impl App {
     fn route(&mut self, request: &Request) -> Result<Response, Response> {
         return Ok(match request {
             Request::StorageGet => self.storage_status(),
+            Request::PersistenceGet => ok(&self.persistence_status()),
+            Request::PersistenceRetry => self.retry_persistence(),
             Request::StorageMigrate { plan, consent } => self.begin_storage_migration(plan, *consent),
             Request::StorageCancel { plan } => self.cancel_storage(plan),
             Request::Status => ok(&StatusReport {
@@ -2405,13 +2930,7 @@ impl App {
                 }
                 ok(&self.library_view())
             }
-            Request::LibraryRemove { ids } => {
-                let removed = self.remove_items(ids);
-                self.persist_library();
-                self.reapply();
-                self.restart_rotation();
-                ok(&serde_json::json!({ "removed": removed }))
-            }
+            Request::LibraryRemove { ids } => ok(&self.remove_items(ids)?),
             Request::LibraryRename { id, title } => {
                 let id = parse_item(id)?;
                 let title = title.trim();
@@ -2538,6 +3057,19 @@ impl App {
             Request::Apply { item, target, transition } => {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
+            Request::ApplyBoth { item, target, everywhere, time, transition } => {
+                let id = parse_item(item)?;
+                let entry = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+                let path = entry.path.clone();
+                let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+                self.apply_both_checked(id, target, *everywhere, *time, Some(&path), modified, transition.as_ref())
+            }
+            Request::LockFollowDesktop => self.set_lock(None),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
             Request::Previous { transition } => self.select(Selection::Previous, transition.as_ref()),
             Request::Random { transition } => self.select(Selection::Random, transition.as_ref()),
@@ -3077,31 +3609,67 @@ impl App {
         };
     }
 
-    fn remove_items(&mut self, ids: &[String]) -> usize {
-        let parsed: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
-        self.pending_property_assets.retain(|(item, _), _| !parsed.contains(item));
-        for item in &parsed {
-            self.hotkeys.unregister_item(*item);
-            self.item_hotkey_failures.remove(item);
+    fn remove_items(&mut self, ids: &[String]) -> Result<RemoveReport, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
         }
-        let before = self.library.items.len();
-        for item in self.library.items.iter().filter(|item| parsed.contains(&item.id)) {
-            self.optimize.cancel(item.id);
-            discard_media(&self.paths, item);
+        let parsed: Vec<ItemId> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
+        let chosen: std::collections::HashSet<_> = parsed.iter().copied().collect();
+        let removed: Vec<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| chosen.contains(&item.id))
+            .map(|item| (item.clone(), self.library.visibility(item)))
+            .collect();
+        if removed.is_empty() {
+            return Ok(RemoveReport::default());
         }
-        self.library.items.retain(|item| !parsed.contains(&item.id));
-        self.library.placement.default.item = clear_if_removed(self.library.placement.default.item, &parsed);
-        for assignment in self.library.placement.spaces.values_mut() {
-            assignment.item = clear_if_removed(assignment.item, &parsed);
+        if !self.unlocked && removed.iter().any(|(_, visibility)| *visibility == Visibility::Private) {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
         }
-        self.library.placement.lock = self.library.placement.lock.filter(|lock| !parsed.contains(&lock.item));
-        self.library.placement.shortcut_back = clear_if_removed(self.library.placement.shortcut_back, &parsed);
-        self.library.placement.shortcut_lock_back =
-            self.library.placement.shortcut_lock_back.filter(|lock| !parsed.contains(&lock.item));
-        self.library.forget_safe(&parsed);
-        self.library.forget_playlist_items(&parsed);
-        self.repair_playlist_assignments();
-        return before - self.library.items.len();
+        // A path-changing worker must not finish into a deleted row. Wait for
+        // its exact result rather than treating a cancellation request as done.
+        if removed.iter().any(|(item, _)| self.optimizing_item(item.id) || self.is_rotating(item.id)) {
+            return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
+        }
+        let next = removal_candidate(&self.library, &parsed, self.unlocked);
+        if let Err(error) = self.commit_candidate(&next) {
+            return Err(Response::err(
+                ErrorCode::Internal,
+                if error.replaced || self.persistence.recovery_required() {
+                    persistence::RECOVERY_REQUIRED
+                } else {
+                    "Cannot save the removal; all wallpaper files and library entries were retained."
+                },
+            ));
+        }
+        self.library = next;
+        if self.library.placement.lock.is_none() {
+            self.invalidate_lock_image_intent();
+        }
+        self.pending_property_assets.retain(|(item, _), _| !chosen.contains(item));
+        self.prune_reference_bookkeeping();
+        let mut report = RemoveReport { removed: removed.len(), ..RemoveReport::default() };
+        for (item, visibility) in removed {
+            self.hotkeys.unregister_item(item.id);
+            self.item_hotkey_failures.remove(&item.id);
+            self.engine.forget(item.id);
+            // Revalidate control identity again before deleting bytes. An
+            // externally replaced root is never a cleanup destination.
+            if !self.verify_persistence_owner() {
+                report.retained_media += usize::from(!item.is_external());
+                report.retained_cache += 1;
+                continue;
+            }
+            let (media, caches) = cleanup_removed_media(&self.paths, &item, visibility);
+            report.retained_media += usize::from(media);
+            report.retained_cache += usize::from(caches);
+        }
+        self.reapply();
+        self.restart_rotation();
+        crate::ui::changed();
+        Ok(report)
     }
 
     fn apply_target(&mut self, item: Option<ItemId>, target: &ApplyTarget) {
@@ -3356,6 +3924,22 @@ fn parse_id(value: &str, message: &'static str) -> Result<Uuid, Response> {
     return value.parse::<Uuid>().map_err(|_| Response::err(ErrorCode::Invalid, message));
 }
 
+fn checked_lock_time(entry: &Item, time: f32) -> Result<f32, &'static str> {
+    if !time.is_finite()
+        || time < 0.0
+        || (matches!(entry.kind, ItemKind::Video | ItemKind::Gif)
+            && (if entry.duration.is_finite() && entry.duration > 0.0 {
+                f64::from(time) >= entry.duration
+            } else {
+                time > 0.0
+            }))
+    {
+        return Err("Select a valid frame within the wallpaper duration.");
+    }
+    let time = snapshot_time(entry.kind, time)?;
+    Ok(if matches!(entry.kind, ItemKind::Image | ItemKind::Web) { 0.0 } else { time })
+}
+
 fn snapshot_time(kind: ItemKind, seconds: f32) -> Result<f32, &'static str> {
     if !seconds.is_finite() || seconds > 31_536_000.0 {
         return Err("Invalid wallpaper snapshot time.");
@@ -3524,6 +4108,68 @@ pub fn post(event: Event) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removal_manifest_candidate_preserves_original_until_commit_and_repairs_all_references() {
+        let item = |title: &str| -> Item {
+            serde_json::from_value(serde_json::json!({"id":Uuid::new_v4(),"kind":"image","path":title,"title":title,"playable":true,"added_at":"2026-01-01T00:00:00Z"})).unwrap()
+        };
+        let mut lib = Library { items: vec![item("a"), item("b")], ..Default::default() };
+        let a = lib.items[0].id;
+        let b = lib.items[1].id;
+        let list = lib
+            .create_playlist(crate::model::PlaylistEdit {
+                name: Some("list".into()),
+                items: Some(vec![a, b]),
+                ..Default::default()
+            })
+            .unwrap();
+        lib.placement.default.item = Some(a);
+        lib.placement.default.playlist = Some(list);
+        lib.placement.spaces.entry("s".into()).or_default().item = Some(a);
+        lib.placement.lock = Some(LockAssignment { item: a, time: 0.0 });
+        lib.placement.shortcut_back = Some(a);
+        lib.placement.shortcut_lock_back = lib.placement.lock;
+        lib.remember(None, Some(a));
+        lib.remember(Some("s"), Some(a));
+        let original = lib.clone();
+        let removed = removal_candidate(&lib, &[a], true);
+        assert_eq!(lib, original);
+        assert_eq!(removed.items.len(), 1);
+        assert_eq!(removed.playlist(list).unwrap().items, vec![b]);
+        assert_eq!(removed.placement.default.item, Some(b));
+        assert_eq!(removed.placement.default.playlist, Some(list));
+        assert_eq!(removed.placement.spaces["s"].item, None);
+        assert_eq!(removed.placement.lock, None);
+        assert_eq!(removed.placement.shortcut_back, None);
+        assert_eq!(removed.placement.shortcut_lock_back, None);
+        assert_eq!(removed.placement.safe.get("s"), None);
+    }
+
+    #[test]
+    fn apply_both_candidate_is_atomic_and_ordinary_target_change_keeps_explicit_lock() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let list = Uuid::new_v4();
+        let mut lib = Library::default();
+        lib.placement.default.item = Some(a);
+        lib.placement.default.playlist = Some(list);
+        lib.placement.spaces.entry("other".into()).or_default().item = Some(a);
+        lib.placement.lock = Some(LockAssignment { item: a, time: 1.0 });
+        let before = lib.clone();
+        let scoped = both_candidate(&lib, b, 2.0, &ApplyTarget::Space { space: "other".into() }, false);
+        assert_eq!(lib, before);
+        assert_eq!(scoped.placement.default.item, Some(a));
+        assert_eq!(scoped.placement.spaces["other"].item, Some(b));
+        assert_eq!(scoped.placement.lock, Some(LockAssignment { item: b, time: 2.0 }));
+        let mut all = both_candidate(&lib, b, 3.0, &ApplyTarget::Default, true);
+        assert_eq!(all.placement.default.item, Some(b));
+        assert_eq!(all.placement.default.playlist, None);
+        assert_eq!(all.placement.spaces["other"].item, None);
+        // Ordinary Apply only mutates its desktop cursor, not the explicit lock.
+        all.placement.default.item = Some(a);
+        assert_eq!(all.placement.lock, Some(LockAssignment { item: b, time: 3.0 }));
+    }
+
     #[test]
     fn snapshot_time_rejects_unbounded_simulation_but_keeps_normal_media_time() {
         assert_eq!(snapshot_time(ItemKind::Video, 300.0).expect("video time").to_bits(), 300.0_f32.to_bits());

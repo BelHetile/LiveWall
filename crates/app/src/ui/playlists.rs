@@ -101,6 +101,81 @@ fn snapshot(id: PlaylistId, revision: u64) -> Option<Playlist> {
     list
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ReorderTicket {
+    key: super::calendar::Key,
+    source: ItemId,
+}
+
+fn reorder_allowed(ui: &Ui) -> bool {
+    ui.seen
+        && ui.pages.page == super::state::Page::Library
+        && ui.filter.playlist.is_some()
+        && ui.filter.kind.is_none()
+        && ui.filter.query.trim().is_empty()
+        && ui.filter.folder.is_none()
+}
+
+pub(super) fn capture_reorder(source: ItemId) -> Option<ReorderTicket> {
+    UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let ui = slot.as_ref()?;
+        if !reorder_allowed(ui) || ui.library.position(source).is_none() {
+            return None;
+        }
+        let list = ui.library.playlist(ui.filter.playlist?)?;
+        list.items.contains(&source).then_some(ReorderTicket { key: super::calendar::Key::from(list), source })
+    })
+}
+
+pub(super) fn reorder_ticket_current(ticket: ReorderTicket) -> bool {
+    UI.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else { return false };
+        let Some(ui) = slot.as_ref() else { return false };
+        reorder_allowed(ui)
+            && ui.filter.playlist == Some(ticket.key.id)
+            && ui
+                .library
+                .playlist(ticket.key.id)
+                .is_some_and(|list| list.revision == ticket.key.revision && list.items.contains(&ticket.source))
+            && ui.library.position(ticket.source).is_some()
+    })
+}
+
+pub(super) fn ticket_source(ticket: ReorderTicket) -> ItemId {
+    ticket.source
+}
+
+fn reorder_items(items: &[ItemId], source: ItemId, anchor: ItemId, before: bool) -> Option<Vec<ItemId>> {
+    if source == anchor {
+        return None;
+    }
+    let from = items.iter().position(|id| *id == source)?;
+    let mut next = items.to_vec();
+    next.remove(from);
+    let at = next.iter().position(|id| *id == anchor)? + usize::from(!before);
+    next.insert(at, source);
+    (next != items).then_some(next)
+}
+
+pub(super) fn complete_reorder(ticket: ReorderTicket, anchor: ItemId, before: bool) {
+    super::later(move |ui, _| {
+        if !reorder_allowed(ui)
+            || ui.filter.playlist != Some(ticket.key.id)
+            || ui.library.position(ticket.source).is_none()
+            || ui.library.position(anchor).is_none()
+        {
+            return;
+        }
+        let Some(list) = ui.library.playlist(ticket.key.id).filter(|list| list.revision == ticket.key.revision) else {
+            return;
+        };
+        let Some(next) = reorder_items(&list.items, ticket.source, anchor, before) else { return };
+        let request = update_request(list, Some(next));
+        submit(move |app| Some(app.dispatch(&request)));
+    });
+}
+
 fn member_edit(items: &[ItemId], item: ItemId, edit: MemberEdit) -> Option<Vec<ItemId>> {
     let mut next = items.to_vec();
     let at = items.iter().position(|candidate| *candidate == item);
@@ -147,6 +222,14 @@ fn update_request(list: &Playlist, items: Option<Vec<ItemId>>) -> Request {
         clear_hotkey: false,
         expected_revision: Some(list.revision),
     }
+}
+
+pub(super) fn submit_schedule(list: &Playlist, items: Option<Vec<ItemId>>, next: proto::PlaylistSchedule) {
+    let mut request = update_request(list, items);
+    if let Request::PlaylistUpdate { schedule, .. } = &mut request {
+        *schedule = Some(next);
+    }
+    submit(move |app| Some(app.dispatch(&request)));
 }
 
 fn submit_member(list: &Playlist, item: ItemId, edit: MemberEdit) {
@@ -681,6 +764,16 @@ impl Header {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn anchor_reorder_moves_only_source_and_preserves_every_other_uuid() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(ItemId::from_u128);
+        assert_eq!(reorder_items(&[a, b, c, d], d, b, true), Some(vec![a, d, b, c]));
+        assert_eq!(reorder_items(&[a, b, c, d], a, c, false), Some(vec![b, c, a, d]));
+        assert_eq!(reorder_items(&[a, b, c, d], b, c, true), None);
+        assert_eq!(reorder_items(&[a, b, c, d], a, a, true), None);
+        assert_eq!(reorder_items(&[a, b, c, d], d, ItemId::nil(), true), None);
+    }
 
     #[test]
     fn playlist_member_actions_are_stable_and_never_duplicate_or_wrap() {

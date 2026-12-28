@@ -210,6 +210,7 @@ define_class!(
                 if ui.seen && ui.pages.page == super::state::Page::Stage {
                     let selected = ui.selected.and_then(|index| ui.library.items.get(index)).map(|item| item.id);
                     ui.pages.stage.reflow(&ui.library, selected);
+                    ui.check_visible_references();
                 }
             });
         }
@@ -273,6 +274,7 @@ pub struct Stage {
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
     shown: Option<PreviewRevision>,
     seen: Cell<bool>,
+    reference_cursor: Cell<usize>,
 }
 
 fn over(mtm: MainThreadMarker, size: CGFloat, weight: &Weight) -> Retained<NSTextField> {
@@ -369,6 +371,7 @@ impl Stage {
             player: None,
             shown: None,
             seen: Cell::new(false),
+            reference_cursor: Cell::new(0),
         };
     }
 
@@ -501,6 +504,32 @@ impl Stage {
             ));
         }
         self.reflow(library, Some(library.items[index].id));
+    }
+
+    pub fn visible_reference_ids(&self, library: &Library) -> Vec<ItemId> {
+        let order = self.order.borrow();
+        let viewport = self.scroll.contentView().bounds();
+        let range = strip_window(order.len(), viewport.origin.x, viewport.size.width);
+        let candidates: Vec<_> = range
+            .filter_map(|index| {
+                let rect = thumb_frame(index);
+                if rect.origin.x >= viewport.origin.x + viewport.size.width
+                    || rect.origin.x + rect.size.width <= viewport.origin.x
+                {
+                    return None;
+                }
+                let id = order[index];
+                library
+                    .position(id)
+                    .and_then(|index| library.items.get(index))
+                    .filter(|item| item.reference)
+                    .map(|item| (item.id, item.availability))
+            })
+            .collect();
+        let mut cursor = self.reference_cursor.get();
+        let result = super::state::viewport_reference_candidates(&candidates, &mut cursor, 48);
+        self.reference_cursor.set(cursor);
+        result
     }
 
     pub fn reflow(&self, library: &Library, selected: Option<ItemId>) {

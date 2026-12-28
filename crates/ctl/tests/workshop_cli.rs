@@ -221,6 +221,41 @@ fn storage_and_reference_commands_reach_ipc_without_implicit_consent() {
 }
 
 #[test]
+fn atomic_apply_and_persistence_reach_ipc_as_single_operations() {
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "apply-both",
+            "i",
+            "--target",
+            "space",
+            "--target-id",
+            "s",
+            "--time",
+            "1.5",
+            "--transition",
+            "fade",
+        ],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "wallpaper unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"apply-both","item":"i","target":{"space":{"space":"s"}},"everywhere":false,"time":1.5,"transition":{"kind":"fade"}})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wallpaper unavailable"));
+    for (args, cmd) in [
+        (vec!["--json", "persistence", "status"], "persistence-get"),
+        (vec!["--json", "persistence", "retry"], "persistence-retry"),
+        (vec!["--json", "lock-follow-desktop"], "lock-follow-desktop"),
+    ] {
+        let (out, wire) = fake_reply(&args, proto::encode(&proto::Response::ok(json!({"ok":true}))));
+        assert!(out.status.success());
+        assert_eq!(wire, json!({"v":1,"cmd":cmd}));
+    }
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");
@@ -252,6 +287,12 @@ fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
         (vec!["playlist", "assign", "p", "--target", "space"], 64),
         (vec!["playlist", "assign", "p", "--target", "space", "--target-id", "s", "--everywhere"], 64),
         (vec!["playlist", "unassign", "--target-id", "s"], 64),
+        (vec!["apply-both", "i", "--target", "space"], 64),
+        (vec!["apply-both", "i", "--target-id", "s"], 64),
+        (vec!["apply-both", "i", "--target", "space", "--target-id", "s", "--everywhere"], 64),
+        (vec!["apply-both", "i", "--time", "NaN"], 64),
+        (vec!["apply-both", "i", "--time=-1.0"], 64),
+        (vec!["apply-both", "i", "--time", "inf"], 64),
         (vec!["workshop", "search", "rain"], 2),
     ] {
         let out =

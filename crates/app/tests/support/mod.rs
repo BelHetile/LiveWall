@@ -74,12 +74,32 @@ impl Sandbox {
         self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1")]);
     }
 
+    pub fn launch_save_faults(&self) {
+        // The fault hook requires the explicit control root to be beneath
+        // this process's temporary directory. Give only this child our
+        // already-created private fixture root, never the user's TMPDIR.
+        let temp = self.path().to_str().unwrap();
+        self.launch_with(&[("LIVEWALL_TEST_SAVE_FAULTS", "1"), ("TMPDIR", temp)]);
+    }
+
+    pub fn launch_control_alias(&self, data: &Path) {
+        // Only an already created, canonical synthetic root within this fixture.
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
+        self.launch_data_with(data, &[]);
+    }
+
     fn launch_with(&self, extra: &[(&str, &str)]) {
-        let data = self.data_dir();
-        std::fs::create_dir_all(&data).expect("data dir");
+        self.launch_data_with(&self.data_dir(), extra);
+    }
+
+    fn launch_data_with(&self, data: &Path, extra: &[(&str, &str)]) {
+        std::fs::create_dir_all(data).expect("data dir");
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
         let child = Command::new(env!("CARGO_BIN_EXE_LiveWall"))
-            .env("LIVEWALL_DATA_DIR", &data)
+            .env("LIVEWALL_DATA_DIR", data)
             .env("LIVEWALL_SOCKET", self.socket())
+            .env_remove("LIVEWALL_TEST_UNLOCKED")
+            .env_remove("LIVEWALL_TEST_SAVE_FAULTS")
             .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

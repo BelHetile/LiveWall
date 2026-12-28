@@ -9,10 +9,11 @@ use crate::app::Event;
 use crate::engine::image::ImageNode;
 use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
+use crate::engine::source::Source;
 use crate::engine::still::{self, Frame};
 use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::video::VideoNode;
-use crate::engine::{Engine, Playback, stills};
+use crate::engine::{Engine, Playback};
 use crate::model::{ItemId, Library};
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -23,6 +24,7 @@ const COVER_LIMIT: Duration = Duration::from_secs(3);
 struct Waiting {
     generation: ItemId,
     time: f64,
+    source: Source,
     generator: Option<Retained<AVAssetImageGenerator>>,
 }
 
@@ -95,11 +97,11 @@ impl Unload {
     }
 
     // A resumed/replaced/private-hidden item can no longer consume an old frame.
-    fn take_waiting(&mut self, item: ItemId, generation: ItemId) -> Option<f64> {
+    fn take_waiting(&mut self, item: ItemId, generation: ItemId) -> Option<Waiting> {
         if self.waiting.get(&item).is_none_or(|waiting| waiting.generation != generation) {
             return None;
         }
-        return self.waiting.remove(&item).map(|waiting| waiting.time);
+        return self.waiting.remove(&item);
     }
 }
 
@@ -152,13 +154,8 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) {
-        let Some(time) = self.unload.take_waiting(item, generation) else { return };
-        if !library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
-            .is_some_and(|entry| entry.is_playable() && stills::reference_current(entry))
-        {
+        let Some(wait) = self.unload.take_waiting(item, generation) else { return };
+        if self.media_source(library, item).as_ref() != Some(&wait.source) {
             self.forget(item);
             return;
         }
@@ -181,16 +178,19 @@ impl Engine {
             self.unload.schedule_in(item, f64::from(playback.stop_after).max(5.0));
             return;
         };
-        self.perform_unload(item, frame, time, library);
+        self.perform_unload(item, frame, wait.time, library);
     }
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
-        if !entry.is_playable() || !stills::reference_current(entry) {
+        let Some(source) = self.media_source(library, item) else {
             self.forget(item);
             return;
-        }
-        let video = VideoNode::new(self.mtm, item, &entry.path);
+        };
+        let Some(path) = source.path_str() else {
+            self.forget(item);
+            return;
+        };
+        let video = VideoNode::new(self.mtm, item, path);
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
         };
@@ -222,14 +222,16 @@ impl Engine {
             self.unload.schedule_in(item, 1.0);
             return;
         }
-        let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
-        if !entry.is_playable() || !stills::reference_current(entry) {
+        let Some(source) = self.media_source(library, item) else {
             self.forget(item);
             return;
-        }
+        };
         let generation = ItemId::new_v4();
-        let generator = still::freeze_video(item, generation, &entry.path, time);
-        self.unload.waiting.insert(item, Waiting { generation, time, generator: Some(generator) });
+        let Some(generator) = still::freeze_video(item, generation, source.clone(), time) else {
+            self.forget(item);
+            return;
+        };
+        self.unload.waiting.insert(item, Waiting { generation, time, source, generator: Some(generator) });
     }
 
     // Do not tear down a decoder while a transition still owns one of its
@@ -350,12 +352,19 @@ mod tests {
         let item = ItemId::new_v4();
         let first = ItemId::new_v4();
         let second = ItemId::new_v4();
-        unload.waiting.insert(item, Waiting { generation: first, time: 1.0, generator: None });
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = crate::paths::Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let path = paths.wallpapers_dir().join(format!("{item}.mp4"));
+        std::fs::write(&path, b"media").unwrap();
+        let entry:crate::model::Item=serde_json::from_value(serde_json::json!({"id":item,"kind":"video","path":path,"title":"fixture","added_at":"1970-01-01T00:00:00Z"})).unwrap();
+        let source = Source::capture(&paths, &entry, crate::paths::Visibility::Public).expect("owned");
+        unload.waiting.insert(item, Waiting { generation: first, time: 1.0, source: source.clone(), generator: None });
         unload.cancel(item);
-        unload.waiting.insert(item, Waiting { generation: second, time: 2.0, generator: None });
-        assert_eq!(unload.take_waiting(item, first), None);
-        assert_eq!(unload.take_waiting(item, second), Some(2.0));
-        assert_eq!(unload.take_waiting(item, second), None);
+        unload.waiting.insert(item, Waiting { generation: second, time: 2.0, source, generator: None });
+        assert!(unload.take_waiting(item, first).is_none());
+        assert_eq!(unload.take_waiting(item, second).map(|wait| wait.time), Some(2.0));
+        assert!(unload.take_waiting(item, second).is_none());
     }
 
     #[test]

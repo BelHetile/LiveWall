@@ -199,6 +199,10 @@ impl Ui {
             return;
         }
         if target == Target::Lock {
+            if item.is_none() {
+                request_follow_desktop();
+                return;
+            }
             let expected = item
                 .and_then(|id| self.library.position(id))
                 .map(|index| (self.library.items[index].path.clone(), self.library.items[index].modified));
@@ -224,11 +228,53 @@ impl Ui {
         submit(move |app| Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None)));
     }
 
-    pub(super) fn lock_follow(&self) {
-        if self.library.lock_explicit {
-            self.change_desk(None, Target::Lock);
-        } else if let Some(index) = self.library.effective(self.library.current) {
-            self.put(self.library.items[index].id, Target::Lock);
+    pub(super) fn lock_follow_displayed(displayed_follows: bool) {
+        let actual_custom = crate::app::with(|app| app.lock_image_revision().0.is_some());
+        if !actual_custom.is_some_and(|custom| follow_intent_matches(displayed_follows, custom)) {
+            super::report(&proto::Response::err(
+                proto::ErrorCode::Invalid,
+                "Lock screen selection changed; try again.",
+            ));
+            return;
+        }
+        Self::lock_follow();
+    }
+
+    pub(super) fn lock_follow() {
+        let Some(expected) = crate::app::with(|app| app.lock_image_revision()) else { return };
+        if expected.0.is_some() {
+            dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::confirm_lock_follow(expected));
+        } else {
+            // The Settings window may remain visible while Library art and
+            // mtime are deliberately released. Capture the authorized live desktop source.
+            let source = crate::app::with(|app| {
+                let (spaces, current) = app.desktops();
+                let id = app.library().resolve(spaces.get(current).map(String::as_str), app.reveals_desktop())?;
+                let item = crate::app::visible_items(app.library(), app.is_unlocked())
+                    .into_iter()
+                    .find(|item| item.id == id && item.is_playable())?;
+                if !app.source_path_available(id) {
+                    return None;
+                }
+                Some((id, item.path.clone(), std::fs::metadata(&item.path).and_then(|meta| meta.modified()).ok()))
+            })
+            .flatten();
+            let Some((id, path, modified)) = source else {
+                dispatch2::DispatchQueue::main()
+                    .exec_async(|| super::dialogs::updater_notice("Choose a wallpaper first."));
+                return;
+            };
+            submit(move |app| {
+                let (spaces, current) = app.desktops();
+                let shown = app.library().resolve(spaces.get(current).map(String::as_str), app.reveals_desktop());
+                if app.lock_image_revision() != expected || shown != Some(id) {
+                    return Some(proto::Response::err(
+                        proto::ErrorCode::Invalid,
+                        "Lock screen selection changed; try again.",
+                    ));
+                }
+                Some(app.set_lock_checked(Some(id), None, Some(&path), modified))
+            });
         }
     }
 
@@ -252,5 +298,29 @@ impl Ui {
         }
         self.desk_choices = Some((target, choices));
         menu
+    }
+}
+
+fn request_follow_desktop() {
+    if let Some(expected) = crate::app::with(|app| app.lock_image_revision())
+        && expected.0.is_some()
+    {
+        dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::confirm_lock_follow(expected));
+    }
+}
+
+fn follow_intent_matches(displayed_follows: bool, actual_custom: bool) -> bool {
+    displayed_follows != actual_custom
+}
+
+#[cfg(test)]
+mod lock_follow_tests {
+    use super::*;
+    #[test]
+    fn displayed_follow_state_never_performs_the_opposite_after_state_change() {
+        assert!(follow_intent_matches(true, false));
+        assert!(follow_intent_matches(false, true));
+        assert!(!follow_intent_matches(true, true));
+        assert!(!follow_intent_matches(false, false));
     }
 }

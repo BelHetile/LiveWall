@@ -2210,5 +2210,109 @@
 	<string>Блокировка хранилища LiveWall была заменена. Закройте и снова откройте LiveWall.</string>
 	<key>Configured storage is unavailable or its owner changed. Close and reopen LiveWall.</key>
 	<string>Настроенное хранилище недоступно или его владелец изменился. Закройте и снова откройте LiveWall.</string>
+	<key>Older LiveWall versions do not understand external references or a relocated library. Do not open this upgraded library with an older version; it could modify original files. Keep a backup of the current library and media. Before downgrading, use this version to make managed copies and restore a verified compatible library.</key>
+	<string>Старые версии LiveWall не поддерживают внешние ссылки и перенесённую медиатеку. Не открывайте обновлённую медиатеку в старой версии: она может изменить оригиналы. Храните резервную копию текущей медиатеки и файлов. Перед возвратом к старой версии создайте управляемые копии в этой версии и восстановите проверенную совместимую медиатеку.</string>
+	<key>Reference files without copying?</key>
+	<string>Добавлять файлы по ссылке без копирования?</string>
+	<key>Enable External References</key>
+	<string>Включить внешние ссылки</string>
+	<key>Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.</key>
+	<string>Не удалось проверить владельца хранилища или сохранение. Закройте и снова откройте LiveWall. Медиафайлы сохранены.</string>
+	<key>Changes waiting to be saved.</key>
+	<string>Изменения ожидают сохранения.</string>
+	<key>All changes saved</key>
+	<string>Все изменения сохранены</string>
+	<key>Retry Save</key>
+	<string>Повторить сохранение</string>
+	<key>Save status is unavailable.</key>
+	<string>Состояние сохранения недоступно.</string>
+	<key>Use Current Wallpaper</key>
+	<string>Использовать текущие обои</string>
+	<key>Choose a wallpaper first.</key>
+	<string>Сначала выберите обои.</string>
+	<key>Use a still from the current wallpaper for Lock Screen.</key>
+	<string>Использовать неподвижный кадр текущих обоев для экрана блокировки.</string>
+	<key>Clear the custom Lock Screen and follow the desktop.</key>
+	<string>Сбросить отдельный экран блокировки и использовать обои рабочего стола.</string>
+	<key>Current Wallpaper Volume</key>
+	<string>Громкость текущих обоев</string>
+	<key>Assign playlist to</key>
+	<string>Назначить плейлист на</string>
+	<key>No visible playable wallpaper with audio.</key>
+	<string>Нет доступных воспроизводимых обоев со звуком.</string>
+	<key>Private playlist (locked)</key>
+	<string>Личный плейлист (заблокирован)</string>
+	<key>No local playlist (uses default)</key>
+	<string>Нет отдельного плейлиста (по умолчанию)</string>
+	<key>No playlist</key>
+	<string>Без плейлиста</string>
+	<key>Legacy Shuffle</key>
+	<string>Случайный порядок в медиатеке</string>
+	<key>Uses the default playlist. Select Default desktops to modify its shuffle.</key>
+	<string>Используется плейлист по умолчанию. Выберите рабочие столы по умолчанию, чтобы изменить порядок.</string>
+	<key>Unlock private folders to change this playlist.</key>
+	<string>Разблокируйте личные папки, чтобы изменить этот плейлист.</string>
+	<key>Shuffle is available for timer playlists only.</key>
+	<string>Случайный порядок доступен только для плейлистов по таймеру.</string>
+	<key>Controls the currently displayed desktop.</key>
+	<string>Управляет текущим отображаемым рабочим столом.</string>
+	<key>Default desktops</key>
+	<string>Рабочие столы по умолчанию</string>
+	<key>The wallpaper or playlist changed. Choose again.</key>
+	<string>Обои или плейлист изменились. Выберите снова.</string>
+	<key>Default desktops keeps individual desktop assignments.</key>
+	<string>Назначения отдельных рабочих столов сохраняются при выборе рабочих столов по умолчанию.</string>
+	<key>All Folders</key>
+	<string>Все папки</string>
+	<key>Assign this wallpaper to the chosen desktop and as a separate Lock Screen still.</key>
+	<string>Назначить эти обои выбранному рабочему столу и отдельным статичным изображением экрану блокировки.</string>
+	<key>Cannot save the desktop and lock screen assignment; the previous assignment was retained.</key>
+	<string>Не удалось сохранить назначение рабочего стола и экрана блокировки. Прежнее назначение сохранено.</string>
+	<key>Cannot save the lock screen assignment; the previous assignment was retained.</key>
+	<string>Не удалось сохранить назначение экрана блокировки. Прежнее назначение сохранено.</string>
+	<key>Cannot save the removal; all wallpaper files and library entries were retained.</key>
+	<string>Не удалось сохранить удаление. Все файлы обоев и записи библиотеки сохранены.</string>
+	<key>Cannot save the wallpaper setting; the previous setting was retained.</key>
+	<string>Не удалось сохранить настройку обоев. Прежняя настройка сохранена.</string>
+	<key>Changes could not be saved. Retry saving before closing LiveWall.</key>
+	<string>Не удалось сохранить изменения. Повторите сохранение перед закрытием LiveWall.</string>
+	<key>Click to sort</key>
+	<string>Нажмите для сортировки</string>
+	<key>Drag the boundary between two wallpapers; use Edit Playlist for exact times.</key>
+	<string>Перетащите границу между обоями. Для точного времени используйте редактирование плейлиста.</string>
+	<key>Filter by folder</key>
+	<string>Фильтровать по папке</string>
+	<key>Local time: %@</key>
+	<string>Местное время: %@</string>
+	<key>Lock screen selection changed; try again.</key>
+	<string>Назначение экрана блокировки изменилось. Повторите попытку.</string>
+	<key>Many segments; use Edit Playlist for exact times</key>
+	<string>Много сегментов. Для точного времени используйте редактирование плейлиста</string>
+	<key>Playlist order is fixed</key>
+	<string>Порядок плейлиста фиксирован</string>
+	<key>Removed from the library; some files or artwork were retained because safe cleanup could not be verified.</key>
+	<string>Удалено из библиотеки. Некоторые файлы или миниатюры сохранены, так как не удалось подтвердить безопасную очистку.</string>
+	<key>Retry Saving</key>
+	<string>Повторить сохранение</string>
+	<key>Segment starts at %@</key>
+	<string>Начало сегмента: %@</string>
+	<key>Set as Wallpaper and Lock Screen</key>
+	<string>Назначить обоями и экраном блокировки</string>
+	<key>Size (Largest)</key>
+	<string>Размер (сначала большие)</string>
+	<key>Size (Smallest)</key>
+	<string>Размер (сначала маленькие)</string>
+	<key>This replaces the separate Lock Screen assignment. The wallpaper remains in your library.</key>
+	<string>Это заменит отдельное назначение экрана блокировки. Обои останутся в библиотеке.</string>
+	<key>Today</key>
+	<string>Сегодня</string>
+	<key>Use Desktop Wallpaper on Lock Screen?</key>
+	<string>Использовать обои рабочего стола на экране блокировки?</string>
+	<key>Wallpapers: %ld · Known media: %@ · Unknown sizes: %ld</key>
+	<string>Обои: %ld · Известный объём: %@ · Неизвестный размер: %ld</string>
+	<key>Wallpapers: %ld · Media size unavailable</key>
+	<string>Обои: %ld · Размер медиафайлов недоступен</string>
+	<key>Wallpapers: %ld · Media: %@</key>
+	<string>Обои: %ld · Объём медиафайлов: %@</string>
 </dict>
 </plist>

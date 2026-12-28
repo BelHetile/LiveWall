@@ -35,6 +35,13 @@ MAX_ZIP_ENTRIES = 20_000
 MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 MAX_LINK_TARGET = 4096
 MAX_LINK_HOPS = 32
+# Bound both normalized spelling and prefix expansion. Ordinary bundle paths
+# (including Sparkle framework links and AppleDouble metadata) are much shorter.
+MAX_PATH_BYTES = 1024
+MAX_COMPONENT_BYTES = 255
+MAX_PATH_DEPTH = 32
+MAX_PREFIX_NODES = 100_000
+MAX_PREFIX_BYTES = 32 * 1024 * 1024
 SECURITY = {
     "SUVerifyUpdateBeforeExtraction": True,
     "SURequireSignedFeed": True,
@@ -101,16 +108,27 @@ def verify_signer(tool):
 
 
 
+def bounded_path(parts):
+    require(len(parts) <= MAX_PATH_DEPTH, "archive member or symbolic link path exceeds depth limit")
+    require(all(len(part.encode("utf-8")) <= MAX_COMPONENT_BYTES for part in parts),
+            "archive member or symbolic link path component exceeds byte limit")
+    path = "/".join(parts)
+    require(len(path.encode("utf-8")) <= MAX_PATH_BYTES, "archive member or symbolic link path exceeds byte limit")
+    return path
+
+
 def normalized_path(parts):
-    return "/".join(unicodedata.normalize("NFC", part).casefold() for part in parts)
+    return bounded_path([unicodedata.normalize("NFC", part).casefold() for part in parts])
 
 
 def safe_parts(name):
     require(isinstance(name, str) and name and not name.startswith("/") and "\\" not in name and "\x00" not in name,
             "unsafe archive member or symbolic link path")
+    require(len(name.encode("utf-8")) <= MAX_PATH_BYTES, "archive member or symbolic link path exceeds byte limit")
     parts = name.split("/")
     require(all(part not in ("", ".", "..") and ":" not in part for part in parts),
             "unsafe archive member or symbolic link path")
+    bounded_path(parts)
     return parts
 
 
@@ -131,6 +149,7 @@ def validate_zip(archive):
             require(len(entries) <= MAX_ZIP_ENTRIES, "archive has too many members")
             require(sum(entry.file_size for entry in entries) <= MAX_EXPANDED_BYTES, "archive expanded size exceeds its limit")
             members, links, nodes = {}, {}, set()
+            node_bytes = 0
             wanted = "LiveWall.app/Contents/Info.plist"
             info = None
             for entry in entries:
@@ -150,7 +169,15 @@ def validate_zip(archive):
                 require(len(parts) > 1 or entry.is_dir(), "archive root is not a directory")
                 require(not is_link or (parts[0] == "LiveWall.app" and not entry.is_dir() and 0 < entry.file_size <= MAX_LINK_TARGET), "unexpected symbolic link")
                 members[normalized] = "link" if is_link else "dir" if entry.is_dir() else "file"
-                nodes.update(normalized_path(parts[:i]) for i in range(1, len(parts) + 1))
+                # Avoid quadratic prefix-string amplification from arbitrarily
+                # deep names or large numbers of unique implicit directories.
+                for i in range(1, len(parts) + 1):
+                    node = normalized_path(parts[:i])
+                    if node not in nodes:
+                        node_bytes += len(node.encode("utf-8"))
+                        require(len(nodes) < MAX_PREFIX_NODES and node_bytes <= MAX_PREFIX_BYTES,
+                                "archive path prefix inventory exceeds its limit")
+                        nodes.add(node)
                 # ZipFile.open verifies the local file name and flags against
                 # its central-directory entry, including overlap detection.
                 with zip_file.open(entry) as file:
@@ -176,7 +203,7 @@ def validate_zip(archive):
                     for i in range(1, len(parts) + 1):
                         prefix = "/".join(parts[:i])
                         if prefix in links:
-                            target = "/".join([links[prefix], *parts[i:]])
+                            target = bounded_path(safe_parts(links[prefix]) + parts[i:])
                             break
                     else:
                         require(target in nodes, "archive contains a dangling symbolic link")

@@ -767,3 +767,80 @@ fn public_author_assets_reject_managed_private_aliases_and_copy_only_explicit_ex
     inactive(&app);
     app.quit();
 }
+
+#[test]
+#[ignore = "native disposable control parent alias retarget; no actual profile or desktop changes"]
+fn control_parent_alias_retarget_cannot_redirect_running_writer_to_another_manifest() {
+    let app = Sandbox::new("control-parent-alias");
+    let a = app.path().join("original-parent");
+    let b = app.path().join("unrelated-parent");
+    let root_a = a.join("control");
+    let root_b = b.join("control");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    // B is an unrelated synthetic directory, not an app-created profile.
+    let other_manifest = root_b.join("library.json");
+    let other_settings = root_b.join("settings.json");
+    fs::write(&other_manifest, b"unrelated manifest must be untouched").unwrap();
+    fs::write(&other_settings, b"unrelated settings must be untouched").unwrap();
+    let alias = app.path().join("control-parent");
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    let requested = alias.join("control");
+
+    app.launch_control_alias(&requested);
+    let source = app.write_png_named("alias-fixture.png");
+    let id = import(&app, &source, None);
+    let initial = row(&app, &id);
+    let owned = path_from(&initial);
+    assert!(owned.canonicalize().unwrap().starts_with(root_a.canonicalize().unwrap()));
+    let initial_manifest = fs::read(root_a.join("library.json")).unwrap();
+    let verify_unrelated = || {
+        assert_eq!(fs::read(&other_manifest).unwrap(), b"unrelated manifest must be untouched");
+        assert_eq!(fs::read(&other_settings).unwrap(), b"unrelated settings must be untouched");
+        assert!(!root_b.join("owner.lock").exists());
+        assert_eq!(fs::read_dir(&root_b).unwrap().count(), 2);
+    };
+    verify_unrelated();
+
+    // Retarget only a temporary parent alias after acquisition. Even though a
+    // fresh traversal of the lexical path now reaches B, the running writer
+    // must use the originally locked canonical A for every save.
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&b, &alias).unwrap();
+    assert_eq!(requested.canonicalize().unwrap(), root_b.canonicalize().unwrap());
+    app.ok(Request::LibraryRename { id: id.clone(), title: "Still the original writer".into() });
+    app.ok(Request::SettingsSet { patch: json!({"copy_added_files":false}) });
+    let updated = fs::read(root_a.join("library.json")).unwrap();
+    assert_ne!(updated, initial_manifest);
+    let saved: Value = serde_json::from_slice(&updated).unwrap();
+    assert_eq!(manifest_item(&saved, &id)["title"], "Still the original writer");
+    let settings: Value = serde_json::from_slice(&fs::read(root_a.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["copy_added_files"], false);
+    assert_eq!(row(&app, &id)["path"], initial["path"]);
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
+    assert_eq!(fs::read(&source).unwrap(), support::PNG);
+    verify_unrelated();
+
+    let other_socket = app.path().join("canonical-a-competing.sock");
+    let (competing, _) = bounded_start_failure(&root_a, &other_socket, &app.path().join("canonical-a-competing.log"));
+    assert!(!competing.success(), "canonical original control directory remains exclusively locked");
+    assert!(send(&other_socket, Request::Status, Duration::from_millis(200)).is_none());
+    assert_eq!(fs::read(root_a.join("library.json")).unwrap(), updated);
+    verify_unrelated();
+    inactive(&app);
+    app.quit();
+    verify_unrelated();
+
+    // A genuine reopen through the original alias target reads the durable
+    // original manifest and settings; no test writes to B on either startup.
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    app.launch_control_alias(&requested);
+    assert_eq!(row(&app, &id)["title"], "Still the original writer");
+    assert_eq!(app.ok(Request::SettingsGet)["copy_added_files"], false);
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
+    assert_eq!(fs::read(&source).unwrap(), support::PNG);
+    verify_unrelated();
+    inactive(&app);
+    app.quit();
+}

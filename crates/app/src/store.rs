@@ -52,7 +52,7 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     return Ok(());
 }
 
-fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
     return damaged_backup_at(path, jiff::Timestamp::now().as_second());
 }
 

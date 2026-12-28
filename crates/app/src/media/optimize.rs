@@ -12,7 +12,7 @@ use crate::app::{Event, post};
 use crate::jobs::{Lifecycle, Registry};
 use crate::media::plan::{self, GifPlan, Route, Source, Target};
 use crate::media::probe::{self, Probe};
-use crate::media::{TranscodeError, apple, ffmpeg, thumb};
+use crate::media::{TranscodeError, apple, ffmpeg};
 use crate::model::{ItemId, ItemKind};
 use crate::paths::CONVERTING;
 
@@ -95,7 +95,6 @@ pub struct Job {
     pub item: ItemId,
     pub kind: ItemKind,
     pub input: PathBuf,
-    pub thumbs_dir: PathBuf,
     pub ffmpeg: Option<PathBuf>,
     pub fps_limit: u32,
     pub max_pixels: u32,
@@ -205,6 +204,10 @@ impl Queue {
 
     pub fn reconcile(&self, item: ItemId) {
         self.shared.reconcile(item);
+    }
+
+    pub(crate) fn publication_failed(&self, item: ItemId, reason: &str) {
+        self.shared.jobs.finish(&item, JobState::Failed { reason: reason.into() });
     }
 
     pub fn status(&self, item: ItemId) -> Option<JobState> {
@@ -397,8 +400,6 @@ async fn install(job: &Job, temp: &Path) -> Result<Optimized, String> {
     if final_path != job.input {
         let _ = std::fs::remove_file(&job.input);
     }
-    let _ = std::fs::remove_file(thumb::file(&job.thumbs_dir, job.item));
-    let _ = thumb::ensure(job.item, ItemKind::Video, final_path.clone(), probed.duration, job.thumbs_dir.clone()).await;
     return Ok(Optimized { path: final_path.to_string_lossy().into_owned(), probe: probed });
 }
 
@@ -436,7 +437,6 @@ mod tests {
             item: id,
             kind: ItemKind::Video,
             input,
-            thumbs_dir: dir.to_path_buf(),
             ffmpeg: None,
             fps_limit: 30,
             max_pixels: 2560,
@@ -468,12 +468,11 @@ mod tests {
         (Queue { tx, shared: Arc::new(Shared::new(runtime.handle())) }, rx)
     }
 
-    fn test_job(item: ItemId, input: PathBuf, dir: &Path) -> Job {
+    fn test_job(item: ItemId, input: PathBuf) -> Job {
         Job {
             item,
             kind: ItemKind::Video,
             input,
-            thumbs_dir: dir.to_path_buf(),
             ffmpeg: None,
             fps_limit: 30,
             max_pixels: 2560,
@@ -499,7 +498,7 @@ mod tests {
         let old = dir.path().join("wallpaper.mov");
         let new = old.with_extension("mp4");
         std::fs::write(&old, b"source").expect("old path");
-        assert!(queue.enqueue(test_job(id, old.clone(), dir.path())));
+        assert!(queue.enqueue(test_job(id, old.clone())));
         let queued = rx.try_recv().expect("queued");
         let _notify = queue.shared.claim(&queued).expect("start");
         // The worker has replaced/renamed the media, but App has not processed OptimizeDone.
@@ -508,10 +507,10 @@ mod tests {
         assert!(!old.exists() && new.exists());
         assert!(matches!(queue.status(id), Some(JobState::Done { .. })));
         assert!(queue.busy(id), "App's privacy/rotation guard must remain true even though worker is Done");
-        assert!(!queue.enqueue(test_job(id, old, dir.path())), "a stale library path cannot start another job");
+        assert!(!queue.enqueue(test_job(id, old)), "a stale library path cannot start another job");
         queue.reconcile(id);
         assert!(!queue.busy(id));
-        assert!(queue.enqueue(test_job(id, new, dir.path())), "next request can use the reconciled path");
+        assert!(queue.enqueue(test_job(id, new)), "next request can use the reconciled path");
     }
 
     #[test]
@@ -521,7 +520,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = uuid::Uuid::new_v4();
         let source = dir.path().join("video.mov");
-        let job = || test_job(id, source.clone(), dir.path());
+        let job = || test_job(id, source.clone());
         assert!(queue.enqueue(job()));
         queue.cancel(id);
         assert!(!queue.busy(id), "queued cancellation cannot leave lock permanently held");

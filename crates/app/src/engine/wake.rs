@@ -5,9 +5,9 @@ use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
 
 use crate::app::Event;
+use crate::engine::Engine;
 use crate::engine::node::Node;
 use crate::engine::video::VideoNode;
-use crate::engine::{Engine, stills};
 use crate::model::{ItemId, Library};
 use crate::platform::{cancel_timer, schedule_timer};
 
@@ -84,12 +84,7 @@ impl Engine {
 
     pub fn on_wake_check(&mut self, item: ItemId, token: ItemId, library: &Library) {
         let Some(check) = self.wake.take_check(item, token) else { return };
-        if !library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
-            .is_some_and(|entry| entry.is_playable() && stills::reference_current(entry))
-        {
+        if self.media_source(library, item).is_none() {
             self.forget(item);
             return;
         }

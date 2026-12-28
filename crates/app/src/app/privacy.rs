@@ -86,6 +86,36 @@ impl Library {
             .or_else(|| self.replacement(key));
     }
 
+    /// The actual display may temporarily use an available member of an
+    /// automatic timer playlist when its persisted reference cursor is
+    /// unavailable. This is a read-only projection: the raw assignment still
+    /// resumes the referenced wallpaper if the same source returns.
+    pub fn effective_wallpaper(&self, space: Option<&str>, reveal: bool, unlocked: bool) -> Option<ItemId> {
+        let resolved = self.resolve(space, reveal)?;
+        if let Some(ready) = self.playable_item(Some(resolved)) {
+            return Some(ready);
+        }
+        let assignment = space
+            .and_then(|space| self.placement.spaces.get(space))
+            .filter(|assignment| assignment.item.is_some() || assignment.playlist.is_some())
+            .unwrap_or(&self.placement.default);
+        // Keep the existing private substitute and explicit empty-Space
+        // semantics. Only the missing *raw external reference* is eligible.
+        if assignment.item != Some(resolved) || !self.items.iter().any(|item| item.id == resolved && item.is_external())
+        {
+            return None;
+        }
+        let id = assignment.playlist?;
+        let list = self.playlist(id)?;
+        if !list.auto_rotate
+            || !matches!(list.schedule, crate::model::PlaylistSchedule::Timer)
+            || (!unlocked && self.playlist_private(id))
+        {
+            return None;
+        }
+        self.playlist_eligible(id, unlocked && reveal).first().copied()
+    }
+
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
         return item.filter(|id| self.items.iter().find(|entry| entry.id == *id).is_some_and(Item::is_playable));
     }
@@ -100,7 +130,11 @@ impl Library {
         // Removing the final member of an active playlist must not retain an obsolete system still.
         return (assignment.playlist.is_some() && assignment.item.is_none())
             || (self.resolve(Some(space), false).is_none() && self.resolve(Some(space), true).is_some())
-            || self.resolve(Some(space), false).is_some_and(|id| self.playable_item(Some(id)).is_none());
+            || self.resolve(Some(space), false).is_some_and(|id| self.playable_item(Some(id)).is_none())
+            // An explicit but unavailable Lock image with no valid desktop
+            // fallback must not retain an obsolete system still.
+            || (self.placement.lock.is_some_and(|lock| self.playable_item(Some(lock.item)).is_none())
+                && self.playable_item(self.resolve(Some(space), false)).is_none());
     }
 
     pub fn remember(&mut self, space: Option<&str>, item: Option<ItemId>) {
@@ -183,7 +217,8 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::SetItem { item: id, .. }
         | Request::Properties { item: id }
         | Request::SetProperty { item: id, .. }
-        | Request::Apply { item: Some(id), .. } => item(id),
+        | Request::Apply { item: Some(id), .. }
+        | Request::ApplyBoth { item: id, .. } => item(id),
         Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderIcon { id, .. } => folder(id),
         _ => false,
     };
@@ -201,6 +236,12 @@ fn exclusive_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 fn relocation_paths(paths: &Paths, item: &Item, to: Visibility) -> io::Result<(PathBuf, PathBuf)> {
     let from = paths.managed_item_path(item, to.opposite())?;
+    // A privacy move must not enter with an inaccessible/aliased cache
+    // directory, where old public previews could not be retired safely.
+    for visibility in [Visibility::Public, Visibility::Private] {
+        paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
+        paths.owned_cache_dir(DirKind::Stills, visibility)?;
+    }
     let root = paths.dir_for(DirKind::Wallpapers, to);
     let metadata = fs::symlink_metadata(&root)?;
     if !metadata.is_dir() || metadata.mode() & 0o777 != 0o700 || metadata.uid() != unsafe { libc::geteuid() } {
@@ -217,11 +258,11 @@ fn relocation_paths(paths: &Paths, item: &Item, to: Visibility) -> io::Result<(P
 
 fn relocate(paths: &Paths, item: &mut Item, to: Visibility, lock: Option<LockAssignment>) -> io::Result<()> {
     let (from, target) = relocation_paths(paths, item, to)?;
-    let mtime = still::mtime_secs(&item.path);
+    let lock_time = lock.filter(|lock| lock.item == item.id).map(|lock| lock.time);
+    let keys = still::relocation_cache_keys(paths, item, to.opposite(), lock_time)?;
     exclusive_rename(&from, &target)?;
     move_thumb(paths, item.id, to);
-    let times = lock.filter(|lock| lock.item == item.id).map(|lock| lock.time);
-    drop_stills(paths, item, mtime, times, to.opposite());
+    drop_stills(paths, &keys, to.opposite());
     item.path = target.to_string_lossy().into_owned();
     Ok(())
 }
@@ -259,20 +300,24 @@ fn relocate_many(
 }
 
 fn move_thumb(paths: &Paths, id: ItemId, to: Visibility) {
-    let source = thumb::file(&paths.dir_for(DirKind::Thumbs, to.opposite()), id);
-    if !source.exists() {
+    let (Ok(from), Ok(dest)) =
+        (paths.owned_cache_dir(DirKind::Thumbs, to.opposite()), paths.owned_cache_dir(DirKind::Thumbs, to))
+    else {
+        return;
+    };
+    let source = thumb::file(&from, id);
+    if fs::symlink_metadata(&source).is_err() {
         return;
     }
-    if fs::rename(&source, thumb::file(&paths.dir_for(DirKind::Thumbs, to), id)).is_err() {
+    if fs::rename(&source, thumb::file(&dest, id)).is_err() {
         let _ = fs::remove_file(&source);
     }
 }
 
-fn drop_stills(paths: &Paths, item: &Item, mtime: i64, lock_time: Option<f32>, from: Visibility) {
-    let dir = paths.dir_for(DirKind::Stills, from);
-    for time in std::iter::once(item.still_time).chain(lock_time) {
-        let key = still::item_key(item, mtime, f64::from(time));
-        let _ = fs::remove_file(still::cache_file(&dir, &key));
+fn drop_stills(paths: &Paths, keys: &[String], from: Visibility) {
+    let Ok(dir) = paths.owned_cache_dir(DirKind::Stills, from) else { return };
+    for key in keys {
+        let _ = fs::remove_file(still::cache_file(&dir, key));
     }
 }
 
@@ -307,7 +352,10 @@ impl App {
     }
 
     fn relocate(&mut self, items: &[ItemId], to: Visibility) -> Result<(), Response> {
-        if let Some(error) = self.storage_guard() {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = self.media_mutation_guard() {
             return Err(error);
         }
         if self.library.items.iter().any(|item| items.contains(&item.id) && item.is_external()) {
@@ -502,17 +550,26 @@ mod tests {
         let mut entry = stored(&paths, "b.png");
         let mtime = still::mtime_secs(&entry.path);
         let lock = LockAssignment { item: entry.id, time: 7.0 };
-        let mut files = Vec::new();
-        for time in [entry.still_time, lock.time, 9.0] {
-            let key = still::cache_key(&entry.path, mtime, f64::from(time));
-            let file = still::cache_file(&paths.stills_dir(), &key);
-            fs::write(&file, b"png").expect("still");
-            files.push(file);
+        let mut affected = Vec::new();
+        let mut unrelated = Vec::new();
+        for (index, time) in [entry.still_time, lock.time, 9.0].into_iter().enumerate() {
+            let legacy = still::cache_key(&entry.path, mtime, f64::from(time));
+            let current =
+                still::item_cache_key(&paths, &entry, Visibility::Public, f64::from(time)).expect("owned key");
+            assert_ne!(legacy, current);
+            for key in [legacy, current] {
+                let file = still::cache_file(&paths.stills_dir(), &key);
+                fs::write(&file, b"png").expect("still");
+                if index == 2 {
+                    unrelated.push(file);
+                } else {
+                    affected.push(file);
+                }
+            }
         }
         relocate(&paths, &mut entry, Visibility::Private, Some(lock)).expect("lock");
-        assert!(!files[0].exists());
-        assert!(!files[1].exists());
-        assert!(files[2].exists());
+        assert!(affected.iter().all(|file| !file.exists()));
+        assert!(unrelated.iter().all(|file| file.exists()));
     }
 
     #[test]
@@ -701,6 +758,86 @@ mod tests {
         assert!(library.blanked("S"));
         library.placement.default.item = None;
         assert!(!library.blanked("S"));
+    }
+
+    #[test]
+    fn unavailable_timer_reference_temporarily_shows_remaining_member_without_mutating_cursor() {
+        use crate::model::{
+            Availability, FileTime, MediaStorage, PlaylistEdit, PlaylistSchedule, SourceFingerprint, SourceIdentity,
+        };
+        let mut linked = item("/linked.png");
+        linked.storage = MediaStorage::ExternalReference {
+            fingerprint: SourceFingerprint {
+                identity: SourceIdentity { device: 1, inode: 42, birth: None },
+                size: 1,
+                modified: FileTime { seconds: 1, nanoseconds: 1 },
+            },
+        };
+        linked.availability = Availability::Unavailable;
+        let fallback = item("/managed.png");
+        let (linked_id, fallback_id) = (linked.id, fallback.id);
+        let mut library = Library { items: vec![linked, fallback], ..Library::default() };
+        let list = library
+            .create_playlist(PlaylistEdit {
+                name: Some("Timer".into()),
+                items: Some(vec![linked_id, fallback_id]),
+                ..PlaylistEdit::default()
+            })
+            .unwrap();
+        library.placement.default = Assignment { item: Some(linked_id), playlist: Some(list), ..Assignment::default() };
+        let raw = library.placement.clone();
+        assert_eq!(library.resolve(None, true), Some(linked_id));
+        assert_eq!(library.effective_wallpaper(None, true, true), Some(fallback_id));
+        assert_eq!(library.effective_wallpaper(None, false, false), Some(fallback_id), "public timer");
+        assert_eq!(library.placement, raw);
+        library.items[0].availability = Availability::Available;
+        assert_eq!(library.effective_wallpaper(None, true, true), Some(linked_id), "same source returns");
+        library.items[0].availability = Availability::Unavailable;
+        for schedule in [
+            PlaylistSchedule::Manual,
+            PlaylistSchedule::Daily { slots: Vec::new() },
+            PlaylistSchedule::Weekly { days: [None; 7] },
+        ] {
+            library.playlist_mut(list).unwrap().schedule = schedule;
+            assert_eq!(library.effective_wallpaper(None, true, true), None, "non-timer mode");
+        }
+        library.playlist_mut(list).unwrap().schedule = PlaylistSchedule::Timer;
+        library.playlist_mut(list).unwrap().auto_rotate = false;
+        assert_eq!(library.effective_wallpaper(None, true, true), None, "disabled timer");
+        library.playlist_mut(list).unwrap().auto_rotate = true;
+        let vault = library.create_folder("Private".into());
+        library.set_folder_flags(vault, Some(true), Some(true));
+        library.move_items(&[fallback_id], Some(vault));
+        assert_eq!(
+            library.effective_wallpaper(None, true, false),
+            None,
+            "sealed timer even when desktop reveal is allowed"
+        );
+        assert_eq!(library.effective_wallpaper(None, false, false), None);
+        assert_eq!(library.effective_wallpaper(None, true, true), Some(fallback_id));
+        assert_eq!(library.placement, raw);
+        library
+            .placement
+            .spaces
+            .insert("S".into(), Assignment { item: None, playlist: Some(list), ..Assignment::default() });
+        assert_eq!(library.effective_wallpaper(Some("S"), true, true), None, "explicit empty Space never inherits");
+    }
+
+    #[test]
+    fn unavailable_explicit_lock_without_desktop_requests_safe_revert() {
+        let mut unavailable = item("/missing.png");
+        unavailable.availability = crate::model::Availability::Unavailable;
+        let open = item("/open.png");
+        let (hidden, available) = (unavailable.id, open.id);
+        let mut library = Library { items: vec![unavailable, open], ..Library::default() };
+        library.placement.lock = Some(LockAssignment { item: hidden, time: 0.0 });
+        assert!(library.blanked("S"), "lock-only source disappeared");
+        library.placement.default.item = Some(available);
+        assert!(!library.blanked("S"), "valid desktop fallback is retained");
+        assert!(!library.blanked("another"));
+        library.placement.default.item = None;
+        library.placement.lock = None;
+        assert!(!library.blanked("S"), "nothing assigned is not a stale unavailable takeover");
     }
 
     #[test]

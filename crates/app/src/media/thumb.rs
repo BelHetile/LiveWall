@@ -19,7 +19,7 @@ use crate::cf::{cf_file_url, file_url};
 use crate::media::av::{CM_TIMESCALE, thumbnail_options};
 use crate::media::limiter;
 use crate::model::{Availability, Item, ItemKind, Library, SourceFingerprint};
-use crate::paths::{DirKind, Paths};
+use crate::paths::{DirKind, Paths, Visibility};
 
 const MAX_PX: u16 = 480;
 const VIDEO_FRACTION: f64 = 0.1;
@@ -41,16 +41,18 @@ pub fn item_file(thumbs_dir: &Path, item: &Item) -> PathBuf {
 }
 
 /// Only delete filenames generated for this item, never a referenced original
-/// or an unrelated cache entry. The caller supplies an app-owned cache dir.
-pub fn discard_owned(thumbs_dir: &Path, id: Uuid) -> io::Result<()> {
+/// or an unrelated cache entry. Resolve the real owned cache directory on
+/// every cleanup, never follow an alias to another user's files.
+pub fn discard_owned(paths: &Paths, visibility: Visibility, id: Uuid) -> io::Result<()> {
+    let thumbs_dir = paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
     let remove = |path: PathBuf| match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     };
-    remove(file(thumbs_dir, id))?;
+    remove(file(&thumbs_dir, id))?;
     let prefix = format!("{id}-");
-    let entries = match std::fs::read_dir(thumbs_dir) {
+    let entries = match std::fs::read_dir(&thumbs_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -61,23 +63,31 @@ pub fn discard_owned(thumbs_dir: &Path, id: Uuid) -> io::Result<()> {
         let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".jpg")) else {
             continue;
         };
-        if stamp.len() == 64 && stamp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if stamp.len() == 64 && stamp.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+            if paths.owned_cache_dir(DirKind::Thumbs, visibility)? != thumbs_dir {
+                return Err(io::Error::other("thumbnail cache directory changed"));
+            }
             remove(entry.path())?;
         }
     }
     Ok(())
 }
 
+fn cache_hit(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() })
+}
+
 fn generate_sync(id: Uuid, kind: ItemKind, path: &Path, duration: f64, thumbs_dir: &Path) -> Option<PathBuf> {
     let dest = file(thumbs_dir, id);
-    if dest.exists() {
+    if cache_hit(&dest) {
         return Some(dest);
     }
     return generate(kind, path, duration, &dest).ok().map(|()| dest);
 }
 
 pub async fn ensure(id: Uuid, kind: ItemKind, path: PathBuf, duration: f64, thumbs_dir: PathBuf) -> Option<PathBuf> {
-    if file(&thumbs_dir, id).exists() {
+    if cache_hit(&file(&thumbs_dir, id)) {
         return Some(file(&thumbs_dir, id));
     }
     let permit = limiter().acquire().await.ok()?;
@@ -219,13 +229,14 @@ impl Rendered {
         if !item.is_external() && paths.managed_item_path(item, visibility).is_err() {
             return Publication::Discard;
         }
-        let target = item_file(&paths.dir_for(DirKind::Thumbs, visibility), item);
+        let Ok(directory) = paths.owned_cache_dir(DirKind::Thumbs, visibility) else { return Publication::Discard };
+        let target = item_file(&directory, item);
         // For a reference, validate the exact source even if this cache name
         // exists. No stale render or replacement path may be published.
         if item.is_external() && !self.request.matches(item) {
             return Publication::Retry;
         }
-        if target.is_file() {
+        if cache_hit(&target) {
             return Publication::Ready;
         }
         if !self.request.matches(item) {
@@ -235,13 +246,17 @@ impl Rendered {
         // A current thumbnail may have been produced concurrently by an importer/optimizer.
         // Never overwrite that valid file: this is only a lazy fallback cache.
         let result = (|| {
-            let directory = target.parent().ok_or_else(|| io::Error::other("thumbnail path has no parent"))?;
-            let mut temporary = NamedTempFile::new_in(directory)?;
+            let mut temporary = NamedTempFile::new_in(&directory)?;
             temporary.write_all(bytes)?;
+            if paths.owned_cache_dir(DirKind::Thumbs, visibility)? != directory || !self.request.matches(item) {
+                return Err(io::Error::other("thumbnail cache source or directory changed"));
+            }
             temporary.persist_noclobber(&target).map_err(|error| error.error)?;
             Ok::<(), io::Error>(())
         })();
-        if result.is_ok() || target.is_file() {
+        if (result.is_ok() || cache_hit(&target))
+            && paths.owned_cache_dir(DirKind::Thumbs, visibility).ok().as_ref() == Some(&directory)
+        {
             return Publication::Ready;
         }
         return Publication::Discard;
@@ -487,11 +502,36 @@ mod tests {
         assert_eq!(next.publish(&paths, &library), Publication::Ready);
         let sentinel = paths.thumbs_dir().join("unrelated.jpg");
         std::fs::write(&sentinel, b"keep").expect("sentinel");
-        discard_owned(&paths.thumbs_dir(), library.items[0].id).expect("owned cache cleanup");
+        discard_owned(&paths, Visibility::Public, library.items[0].id).expect("owned cache cleanup");
         assert!(!original_thumb.exists() && !new_thumb.exists());
         assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
         assert_eq!(std::fs::read(parked).unwrap(), b"first");
         assert_eq!(std::fs::read(source).unwrap(), b"other");
+    }
+
+    #[test]
+    fn swapped_thumbnail_cache_directory_never_reads_writes_or_discards_external_originals() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let (library, bytes) = test_library(&paths);
+        let id = library.items[0].id;
+        let outside = temp.path().join("external");
+        std::fs::create_dir(&outside).expect("user directory");
+        let sentinel = file(&outside, id);
+        std::fs::write(&sentinel, b"user original").unwrap();
+        let other = outside.join(format!("{id}-{}.jpg", "a".repeat(64)));
+        std::fs::write(&other, b"another original").unwrap();
+        let parked = temp.path().join("parked-thumbs");
+        std::fs::rename(paths.thumbs_dir(), &parked).unwrap();
+        let kept = file(&parked, id);
+        std::fs::write(&kept, b"owned cache").unwrap();
+        std::os::unix::fs::symlink(&outside, paths.thumbs_dir()).unwrap();
+        assert_eq!(rendered(&library.items[0], bytes).publish(&paths, &library), Publication::Discard);
+        assert!(discard_owned(&paths, Visibility::Public, id).is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"user original");
+        assert_eq!(std::fs::read(other).unwrap(), b"another original");
+        assert_eq!(std::fs::read(kept).unwrap(), b"owned cache");
     }
 
     #[test]

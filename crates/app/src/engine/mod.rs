@@ -14,6 +14,7 @@ mod display;
 mod node;
 mod occlusion;
 mod report;
+pub(crate) mod source;
 mod stills;
 mod timed;
 mod transitions;
@@ -78,18 +79,22 @@ pub struct Engine {
     occlusion: Occlusion,
     wake: Wake,
     reveal: bool,
+    unlocked: bool,
     scene_files: Option<PathBuf>,
     catcher: Option<Catcher>,
     watch: Option<Watch>,
     held: bool,
 }
 
+// These independent playback and privacy flags can co-exist; none form a state enum.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Playback {
     pub paused: bool,
     pub muted: bool,
     pub stop_after: u32,
     pub verdict: rules::Verdict,
     pub reveal: bool,
+    pub unlocked: bool,
     pub silenced: Option<ItemId>,
     pub scenes: Manner,
     pub gif_fps_limit: Option<u32>,
@@ -126,6 +131,7 @@ impl Engine {
             occlusion: Occlusion::default(),
             wake: Wake::default(),
             reveal: true,
+            unlocked: false,
             scene_files: None,
             catcher: None,
             watch: None,
@@ -170,6 +176,7 @@ impl Engine {
         scoped: &HashMap<String, transition::ResolvedTransition>,
     ) {
         self.reveal = playback.reveal;
+        self.unlocked = playback.unlocked;
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
             self.apply_assignments(library, transition.is_some() || !scoped.is_empty(), playback.reveal);
@@ -253,6 +260,14 @@ impl Engine {
         if !self.storage_idle() {
             return false;
         }
+        self.freeze_for_recovery();
+        true
+    }
+
+    /// Ownership/persistence loss is not a request to wait for media work.
+    /// Drop every live decoder and timer even if a stale worker must still
+    /// settle. Retain the system desktop's already-applied still bookkeeping.
+    pub fn freeze_for_recovery(&mut self) {
         self.stop();
         self.finish_transitions_over(|_| true);
         for video in self.nodes.values_mut().filter_map(Node::video_mut) {
@@ -272,7 +287,6 @@ impl Engine {
         self.watch.take();
         self.held = false;
         self.playing = 0;
-        true
     }
 
     pub fn stop(&mut self) {
@@ -371,12 +385,7 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) -> bool {
-        if !library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
-            .is_some_and(|entry| entry.is_playable() && stills::reference_current(entry))
-        {
+        if self.media_source(library, item).is_none() {
             self.forget(item);
             return false;
         }
@@ -520,7 +529,7 @@ impl Engine {
         let assignments: Vec<(SurfaceKey, Option<ItemId>)> = self
             .surfaces
             .keys()
-            .map(|key| (key.clone(), library.playable_item(library.resolve(Some(&key.space), reveal))))
+            .map(|key| (key.clone(), library.effective_wallpaper(Some(&key.space), reveal, self.unlocked)))
             .collect();
         let mut attempted = std::collections::HashSet::new();
         for (key, item) in assignments {
@@ -719,22 +728,43 @@ impl Engine {
         }
     }
 
+    /// Only actual decoder/reload/still opens need ownership checks;
+    /// never stat the source as part of the frame/playback loop.
+    fn media_source(&self, library: &Library, item: ItemId) -> Option<source::Source> {
+        let entry = library.items.iter().find(|entry| entry.id == item)?;
+        self.stills.source(entry, library.visibility(entry))
+    }
+
     fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
         let entry = library.items.iter().find(|entry| entry.id == item)?;
-        if !entry.is_playable() || !stills::reference_current(entry) {
-            return None;
-        }
+        let source = self.media_source(library, item)?;
+        let path = source.path_str()?;
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
-        return match entry.kind {
-            ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
-            ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
-            ItemKind::Image => ImageNode::new(&entry.path, self.display.max_px()).map(Node::Image),
-            ItemKind::Scene => Some(Node::Scene(Box::new(SceneNode::new(entry, self.scene_files.as_deref())))),
-            ItemKind::Web => Some(Node::Page(Box::new(PageNode::new(entry)))),
-        };
+        match entry.kind {
+            ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, path))),
+            ItemKind::Gif => GifNode::new(item, path, max_px).map(Node::Gif),
+            ItemKind::Image => ImageNode::new(path, self.display.max_px()).map(Node::Image),
+            ItemKind::Scene | ItemKind::Web => {
+                let mut canonical = entry.clone();
+                path.clone_into(&mut canonical.path);
+                if entry.kind == ItemKind::Scene {
+                    Some(Node::Scene(Box::new(SceneNode::new(&canonical, self.scene_files.as_deref()))))
+                } else {
+                    Some(Node::Page(Box::new(PageNode::new(&canonical))))
+                }
+            }
+        }
     }
 
     pub fn rehome(&mut self, item: ItemId, library: &Library) {
+        let Some(source) = self.media_source(library, item) else {
+            self.forget(item);
+            return;
+        };
+        let Some(path) = source.path_str() else {
+            self.forget(item);
+            return;
+        };
         self.unload.cancel(item);
         if let Some(time) = self.unload.unloaded.get(&item).map(|unloaded| unloaded.time) {
             self.reload_video(item, time, library);
@@ -748,10 +778,9 @@ impl Engine {
             return;
         }
         if matches!(node, Node::Scene(_) | Node::Page(_)) {
-            let entry = library.items.iter().find(|entry| entry.id == item);
-            match (node, entry) {
-                (Node::Scene(scene), Some(entry)) => scene.set_path(&entry.path),
-                (Node::Page(page), Some(entry)) => page.set_path(&entry.path),
+            match node {
+                Node::Scene(scene) => scene.set_path(path),
+                Node::Page(page) => page.set_path(path),
                 _ => {}
             }
             return;

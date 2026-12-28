@@ -93,7 +93,12 @@ pub(super) fn updater_notice(message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let parent = UI.with_borrow(|ui| {
+    let parent = active_dialog_parent();
+    present(&warning(mtm, message), parent, |_| {});
+}
+
+fn active_dialog_parent() -> Option<Retained<NSWindow>> {
+    UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
         let settings = ui.settings.as_ref().map(|settings| &*settings.window);
         let library = &*ui.window;
@@ -101,8 +106,35 @@ pub(super) fn updater_notice(message: &str) {
             UpdateParent::Settings => ui.settings.as_ref().map(|settings| settings.window.clone()),
             UpdateParent::Library => Some(ui.window.clone()),
         }
+    })
+}
+
+pub(super) fn confirm_lock_follow(
+    expected: (Option<crate::model::LockAssignment>, u64, Option<crate::model::MediaRoot>),
+) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns("Use Desktop Wallpaper on Lock Screen?"));
+    alert.setInformativeText(&ns(
+        "This replaces the separate Lock Screen assignment. The wallpaper remains in your library.",
+    ));
+    alert.addButtonWithTitle(&ns("Follow Desktop"));
+    alert.addButtonWithTitle(&ns("Cancel"));
+    present(&alert, active_dialog_parent(), move |response| {
+        if response != NSAlertFirstButtonReturn {
+            return;
+        }
+        let expected = expected.clone();
+        submit(move |app| {
+            if app.lock_image_revision() != expected {
+                return Some(proto::Response::err(
+                    proto::ErrorCode::Invalid,
+                    "Lock screen selection changed; try again.",
+                ));
+            }
+            Some(app.set_lock_checked(None, None, None, None))
+        });
     });
-    present(&warning(mtm, message), parent, |_| {});
 }
 
 fn agreed_request(request: &Request) -> Option<Request> {

@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
@@ -20,9 +19,11 @@ use tempfile::NamedTempFile;
 use crate::app::{Event, post};
 use crate::cf::{cf_file_url, file_url};
 use crate::engine::scene::{self, Setup};
+use crate::engine::source::Source;
 use crate::media::av::{CM_TIMESCALE, thumbnail_options};
 use crate::media::orient;
-use crate::model::{Item, ItemId, ItemKind, SourceFingerprint};
+use crate::model::{Item, ItemId, ItemKind};
+use crate::paths::{DirKind, Paths, Visibility};
 
 const PNG_TYPE: &str = "public.png";
 const SETTLE: Duration = Duration::from_millis(1500);
@@ -157,6 +158,7 @@ impl<T> PreviewQueue<T> {
 
 struct ScenePreview {
     setup: Setup,
+    source: Source,
     seconds: f32,
     longest: u32,
     done: Box<dyn FnOnce(Option<Frame>) + Send>,
@@ -226,49 +228,97 @@ pub fn item_key(item: &Item, mtime: i64, still_time: f64) -> String {
     return cache_key(&format!("{}\n{changed}", item.path), mtime, still_time);
 }
 
+/// Address a persistent still by the exact authorized source, including
+/// managed inode, size and nanosecond mtime. The previous seconds-only key
+/// remains available for safe cleanup of legacy cache entries.
+pub fn item_cache_key(paths: &Paths, item: &Item, visibility: Visibility, time: f64) -> Option<String> {
+    let source = Source::capture(paths, item, visibility)?;
+    Some(stamped_item_key(item, &source, time))
+}
+
+pub(super) fn stamped_item_key(item: &Item, source: &Source, time: f64) -> String {
+    if source.external {
+        return item_key(item, source.fingerprint.modified.seconds, time);
+    }
+    let stamp = serde_json::to_string(&source.fingerprint).unwrap_or_default();
+    let properties = serde_json::to_string(&item.properties).unwrap_or_default();
+    cache_key(
+        &format!("managed-v2:{}\n{}\n{stamp}\n{properties}", item.id, item.path),
+        source.fingerprint.modified.seconds,
+        time,
+    )
+}
+
+pub(crate) const PAGE_COVER_TIME: f64 = -1.0;
+
+/// The old owned source still exists at this point. Capture exact current
+/// and legacy still names *before* moving it across privacy boundaries.
+pub(crate) fn relocation_cache_keys(
+    paths: &Paths,
+    item: &Item,
+    visibility: Visibility,
+    lock_time: Option<f32>,
+) -> io::Result<Vec<String>> {
+    let source =
+        Source::owned(paths, item, visibility).ok_or_else(|| io::Error::other("invalid owned media source"))?;
+    let mut times = vec![f64::from(item.still_time)];
+    times.extend(lock_time.map(f64::from));
+    if item.kind == ItemKind::Web {
+        times.extend([0.0, PAGE_COVER_TIME]);
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for time in times {
+        keys.insert(item_key(item, source.fingerprint.modified.seconds.max(0), time));
+        keys.insert(stamped_item_key(item, &source, time));
+    }
+    Ok(keys.into_iter().collect())
+}
+
 pub fn cache_file(stills_dir: &Path, key: &str) -> PathBuf {
     return stills_dir.join(format!("{key}.png"));
 }
 
+#[cfg(test)] // Legacy cache-key fixture; production uses the validated source stamp.
 pub fn mtime_secs(path: &str) -> i64 {
-    return fs::metadata(path)
+    return std::fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
 }
 
 // A worker may finish after the item moves into a private folder. Encode into
 // a unique 0600 file under hidden private storage, and publish only on the
 // main thread after the current library and cache key are checked again.
-pub struct Destination {
+pub(super) struct Destination {
     path: PathBuf,
     staging: PathBuf,
+    paths: Paths,
+    source: Source,
 }
 
 impl Destination {
-    pub fn new(path: PathBuf, staging: PathBuf) -> Self {
-        return Self { path, staging };
+    pub fn new(path: PathBuf, staging: PathBuf, paths: Paths, source: Source) -> Self {
+        Self { path, staging, paths, source }
+    }
+
+    fn staging_valid(&self) -> bool {
+        self.paths.owned_cache_dir(DirKind::Stills, Visibility::Private).ok().as_ref() == Some(&self.staging)
     }
 }
 
-pub fn generate(item: &Item, still_time: f64, longest: u32, dest: Destination) {
-    let source = item.source_fingerprint().copied();
-    if !source_current(&item.path, source.as_ref()) {
+pub(super) fn generate(item: &Item, still_time: f64, longest: u32, dest: Destination) {
+    if !dest.source.current() {
         failed(&dest.path);
         return;
     }
     match item.kind {
-        ItemKind::Video => generate_video(item.id, &item.path, still_time, source, dest),
+        ItemKind::Video => generate_video(item.id, still_time, dest),
         ItemKind::Gif | ItemKind::Image => {
-            spawn_frame(item.id, item.kind, &item.path, still_time, longest, source, dest);
+            spawn_frame(item.id, item.kind, still_time, longest, dest);
         }
         ItemKind::Scene | ItemKind::Web => failed(&dest.path),
     }
-}
-
-fn source_current(path: &str, expected: Option<&SourceFingerprint>) -> bool {
-    expected.is_none_or(|fingerprint| crate::import::reference_matches(Path::new(path), fingerprint))
 }
 
 pub struct Frame(CFRetained<CGImage>);
@@ -282,7 +332,7 @@ impl Frame {
     }
 }
 
-pub fn save(item: ItemId, picture: CFRetained<CGImage>, dest: Destination) {
+pub(super) fn save(item: ItemId, picture: CFRetained<CGImage>, dest: Destination) {
     let carried = Frame(picture);
     tokio::task::spawn_blocking(move || {
         let picture = carried.into_image();
@@ -290,18 +340,27 @@ pub fn save(item: ItemId, picture: CFRetained<CGImage>, dest: Destination) {
     });
 }
 
-pub fn generate_cover(item: ItemId, path: PathBuf, longest: u32, dest: Destination) {
-    tokio::task::spawn_blocking(move || match scene::cover(&path, usize::try_from(longest).unwrap_or(0)) {
-        Some(image) => finish(item, &image, &dest),
-        None => failed(&dest.path),
+pub(super) fn generate_cover(item: ItemId, longest: u32, dest: Destination) {
+    tokio::task::spawn_blocking(move || {
+        if !dest.source.current() {
+            failed(&dest.path);
+            return;
+        }
+        match scene::cover(&dest.source.path, usize::try_from(longest).unwrap_or(0)) {
+            Some(image) => finish(item, &image, &dest),
+            None => failed(&dest.path),
+        }
     });
 }
 
-fn generate_video(item: ItemId, path: &str, still_time: f64, source: Option<SourceFingerprint>, dest: Destination) {
+fn generate_video(item: ItemId, still_time: f64, dest: Destination) {
     // Desktop/lock-screen stills retain the existing lossless PNG cache.
-    let current = path.to_owned();
-    let _generator = video_frame(path, still_time, move |image| {
-        if let Some(image) = image.filter(|_| source_current(&current, source.as_ref())) {
+    let Some(path) = dest.source.path_str().map(str::to_owned) else {
+        failed(&dest.path);
+        return;
+    };
+    let _generator = video_frame(&path, still_time, move |image| {
+        if let Some(image) = image {
             finish(item, &image, &dest);
         } else {
             tracing::warn!(item = %item, "still generation failed");
@@ -312,10 +371,19 @@ fn generate_video(item: ItemId, path: &str, still_time: f64, source: Option<Sour
 
 /// The paused in-app wallpaper needs one oriented picture, not a PNG encode
 /// followed by another full-size decode. No temporary file or desktop still key.
-pub fn freeze_video(item: ItemId, generation: ItemId, path: &str, time: f64) -> Retained<AVAssetImageGenerator> {
-    return video_frame(path, time, move |image| {
-        post(Event::VideoFreezeReady { item, generation, frame: image.map(Frame) });
-    });
+pub(super) fn freeze_video(
+    item: ItemId,
+    generation: ItemId,
+    source: Source,
+    time: f64,
+) -> Option<Retained<AVAssetImageGenerator>> {
+    if !source.current() {
+        return None;
+    }
+    let path = source.path_str()?.to_owned();
+    Some(video_frame(&path, time, move |image| {
+        post(Event::VideoFreezeReady { item, generation, frame: image.filter(|_| source.current()).map(Frame) });
+    }))
 }
 
 fn video_frame(
@@ -345,22 +413,13 @@ fn video_frame(
     });
 }
 
-fn spawn_frame(
-    item: ItemId,
-    kind: ItemKind,
-    path: &str,
-    time: f64,
-    longest: u32,
-    expected: Option<SourceFingerprint>,
-    dest: Destination,
-) {
-    let path = path.to_owned();
+fn spawn_frame(item: ItemId, kind: ItemKind, time: f64, longest: u32, dest: Destination) {
     tokio::task::spawn_blocking(move || {
-        if !source_current(&path, expected.as_ref()) {
+        if !dest.source.current() {
             failed(&dest.path);
             return;
         }
-        let Some(url) = cf_file_url(&path) else {
+        let Some(url) = cf_file_url(&dest.source.path) else {
             failed(&dest.path);
             return;
         };
@@ -379,7 +438,7 @@ fn spawn_frame(
         };
         // For an external reference, produce an owned display-sized,
         // orientation-aware image instead of handing macOS the original path.
-        let image = if expected.is_some() {
+        let image = if dest.source.external {
             let max_px = usize::try_from(longest).unwrap_or(4096).clamp(1, 8192);
             let options = thumbnail_options(max_px);
             let options_ref: &CFDictionary = unsafe { (*options).cast_unchecked() };
@@ -387,7 +446,7 @@ fn spawn_frame(
         } else {
             unsafe { source.image_at_index(index, None) }
         };
-        let Some(image) = image.filter(|_| source_current(&path, expected.as_ref())) else {
+        let Some(image) = image else {
             failed(&dest.path);
             return;
         };
@@ -397,7 +456,7 @@ fn spawn_frame(
 
 /// One worker and at most one queued still per logical target. Return the
 /// displaced cache paths so the main-thread pending set is settled immediately.
-pub fn generate_scene(
+pub(super) fn generate_scene(
     item: ItemId,
     slot: SceneSlot,
     setup: Setup,
@@ -440,9 +499,10 @@ fn complete_preview(preview: Option<ScenePreview>, frame: Option<Frame>) {
 /// Request an actual rendered scene frame using the same serialized worker as
 /// persistent stills. No cover fallback pretends to show the selected time.
 /// One latest queued preview; cancellation discards an already-running result.
-pub fn request_scene_preview(
+pub(crate) fn request_scene_preview(
     token: ItemId,
-    setup: Setup,
+    mut setup: Setup,
+    source: Source,
     seconds: f32,
     longest: u32,
     done: impl FnOnce(Option<Frame>) + Send + 'static,
@@ -450,9 +510,14 @@ pub fn request_scene_preview(
     if !seconds.is_finite() || !(0.0..=scene::MAX_SNAPSHOT_TIME).contains(&seconds) || longest == 0 || longest > 1024 {
         return false;
     }
+    if !source.current() {
+        return false;
+    }
+    setup.path.clone_from(&source.path);
     let (start, discarded) = {
         let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let discarded = work.preview.replace(token, ScenePreview { setup, seconds, longest, done: Box::new(done) });
+        let discarded =
+            work.preview.replace(token, ScenePreview { setup, source, seconds, longest, done: Box::new(done) });
         let start = !std::mem::replace(&mut work.active, true);
         (start, discarded)
     };
@@ -517,7 +582,11 @@ fn scene_worker() {
         match task {
             SceneTask::Still(job) => {
                 let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match scene_image(&job.setup, job.time, job.longest) {
+                    if !job.dest.source.current() {
+                        failed(&job.dest.path);
+                        return;
+                    }
+                    match scene_image(&job.setup, job.time, job.longest, &job.dest.source) {
                         Some(image) => finish(job.item, &image, &job.dest),
                         None => failed(&job.dest.path),
                     }
@@ -529,7 +598,13 @@ fn scene_worker() {
             }
             SceneTask::Preview(token, preview) => {
                 let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !preview.source.current() {
+                        return None;
+                    }
                     let actual = scene::still(&preview.setup, preview.seconds, preview.longest).ok()?;
+                    if !preview.source.current() {
+                        return None;
+                    }
                     orient::image_from_pixels(actual.width, actual.height, &actual.pixels).map(Frame)
                 }))
                 .ok()
@@ -542,20 +617,27 @@ fn scene_worker() {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn scene_image(setup: &Setup, still_time: f64, longest: u32) -> Option<CFRetained<CGImage>> {
+fn scene_image(setup: &Setup, still_time: f64, longest: u32, source: &Source) -> Option<CFRetained<CGImage>> {
     let drawn = std::panic::catch_unwind(|| scene::still(setup, still_time as f32, longest));
     return match drawn.unwrap_or_else(|_| Err("the scene crashed".to_string())) {
         Ok(still) => orient::image_from_pixels(still.width, still.height, &still.pixels),
         Err(error) => {
             tracing::warn!(%error, "cannot draw a still of the scene, its preview is used");
-            scene::cover(&setup.path, usize::try_from(longest).unwrap_or(0))
+            source.current().then(|| scene::cover(&setup.path, usize::try_from(longest).unwrap_or(0))).flatten()
         }
     };
 }
 
 fn finish(item: ItemId, image: &CFRetained<CGImage>, dest: &Destination) {
+    if !dest.source.current() || !dest.staging_valid() {
+        failed(&dest.path);
+        return;
+    }
     match write_png(image, &dest.staging) {
-        Ok(staged) => post(Event::StillReady { item, path: dest.path.clone(), staged }),
+        Ok(staged) if dest.source.current() && dest.staging_valid() => {
+            post(Event::StillReady { item, path: dest.path.clone(), staged });
+        }
+        Ok(_) => failed(&dest.path),
         Err(error) => {
             tracing::warn!(item = %item, %error, "cannot write still");
             failed(&dest.path);

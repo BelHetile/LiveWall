@@ -256,6 +256,14 @@ lwctl settings set '{"transition":{"kind":"grow","pos":"bottom-left"}}'
 
 ## Library storage and external references
 
+**Important: compatibility with older releases.** Before disabling Copy Added Files or moving storage, keep a
+verified backup of the current library manifest and media. Do not open an upgraded library containing external
+references or a relocated media root with an older LiveWall release (including 2.3.0). Older releases ignore
+the new ownership information and may rotate, optimize or move the referenced original itself. The in-app updater
+does not downgrade. If you need an older release, use this version to make managed copies and restore a verified
+older-compatible library manifest and media from backup before opening that release. Do not edit the manifest
+or storage marker to force compatibility, and do not assume the previous media directory alone is a manifest backup.
+
 **Change storage location.** In **Settings → General → Library → Location → Change…**, choose an existing folder
 outside LiveWall's storage. LiveWall reviews the exact new child directory, managed media size, and free space
 before asking for confirmation. Unlock private folders first and wait for imports, downloads, conversion and

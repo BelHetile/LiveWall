@@ -297,3 +297,91 @@ fn replaced_reference_requires_explicit_relink_and_make_copy_preserves_uuid_memb
     inactive(&app);
     app.quit();
 }
+
+#[test]
+#[ignore = "native disposable same-inode reference missing/return/content edit, explicit IPC verification only"]
+fn same_inode_reference_reappears_and_reprobes_content_without_changing_uuid_or_membership() {
+    const TEXT: [u8; 35] = [
+        0x00, 0x00, 0x00, 0x17, 0x74, 0x45, 0x58, 0x74, 0x43, 0x6f, 0x6d, 0x6d, 0x65, 0x6e, 0x74, 0x00, 0x73, 0x61,
+        0x6d, 0x65, 0x20, 0x69, 0x6e, 0x6f, 0x64, 0x65, 0x20, 0x65, 0x64, 0x69, 0x74, 0xbf, 0x3c, 0xa0, 0x78,
+    ];
+
+    let app = Sandbox::new("reference-same-inode");
+    app.launch();
+    set_copy(&app, false);
+    let source = app.write_png_named("same-inode.png");
+    let original = snapshot(&source);
+    let id = import(&app, &source, None);
+    app.ok(Request::LibraryRename { id: id.clone(), title: "Keep this title".into() });
+    let initial = row(&app, &id);
+    let created = app
+        .ok(serde_json::from_value(json!({"cmd":"playlist-create","name":"One source fixture","items":[id]})).unwrap());
+    let playlist = created["id"].as_str().unwrap();
+    let lists = app.ok(Request::PlaylistList);
+    assert_reference(&initial, &source);
+    no_public_managed_media(&app);
+    inactive(&app);
+
+    // Loss and reappearance of the exact old inode (not a copied replacement)
+    // is an availability transition, never a request to change identity.
+    let moved = app.path().join("temporarily-missing.png");
+    fs::rename(&source, &moved).unwrap();
+    assert_eq!(snapshot(&moved), original);
+    assert_unavailable(&app, &id, &initial, playlist);
+    fs::rename(&moved, &source).unwrap();
+    let restored = row(&app, &id);
+    assert_reference(&restored, &source);
+    assert_eq!(restored["storage"], initial["storage"]);
+    assert_eq!(disk_item(&app, &id)["storage"], initial["storage"]);
+    assert_eq!(app.ok(Request::PlaylistList), lists);
+    assert_eq!(snapshot(&source), original);
+
+    // A valid, CRC-checked PNG tEXt chunk changes file size in place before
+    // IEND, while preserving image data, file type and native inode. Source
+    // bytes are written by this synthetic test alone, never by LiveWall.
+    let end = original.bytes.len() - 12;
+    let mut changed_bytes = original.bytes[..end].to_vec();
+    changed_bytes.extend_from_slice(&TEXT);
+    changed_bytes.extend_from_slice(&original.bytes[end..]);
+    fs::write(&source, &changed_bytes).unwrap();
+    let changed = snapshot(&source);
+    assert_eq!(changed.inode, original.inode);
+    assert_eq!(changed.device, original.device);
+    assert_eq!(changed.bytes, changed_bytes);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let refreshed = loop {
+        let visible = row(&app, &id);
+        assert_eq!(visible["storage"]["fingerprint"]["identity"], initial["storage"]["fingerprint"]["identity"]);
+        if visible["availability"] == "available" {
+            assert_ne!(
+                visible["storage"]["fingerprint"], initial["storage"]["fingerprint"],
+                "the modified source must not be considered available with a stale accepted fingerprint"
+            );
+            break visible;
+        }
+        assert_eq!(visible["effective-playable"], false);
+        assert!(Instant::now() < deadline, "same-inode reprobe never completed");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_reference(&refreshed, &source);
+    assert_eq!(refreshed["id"], id);
+    assert_eq!(refreshed["title"], "Keep this title");
+    assert_eq!(refreshed["storage"]["fingerprint"]["size"], u64::try_from(changed.bytes.len()).unwrap());
+    assert_eq!(disk_item(&app, &id)["storage"], refreshed["storage"]);
+    assert_eq!(app.ok(Request::PlaylistList), lists);
+    assert_eq!(snapshot(&source), changed);
+    no_public_managed_media(&app);
+    inactive(&app);
+    app.quit();
+
+    app.launch();
+    let reopened = row(&app, &id);
+    assert_reference(&reopened, &source);
+    assert_eq!(reopened["storage"], refreshed["storage"]);
+    assert_eq!(reopened["title"], refreshed["title"]);
+    assert_eq!(app.ok(Request::PlaylistList), lists);
+    assert_eq!(snapshot(&source), changed);
+    no_public_managed_media(&app);
+    inactive(&app);
+    app.quit();
+}

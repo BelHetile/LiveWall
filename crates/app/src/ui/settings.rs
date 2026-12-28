@@ -394,6 +394,8 @@ pub struct Settings {
     steam: SteamRows,
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
+    persistence: PersistenceRows,
+    lock_follow: LockFollowRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
     placed: Cell<bool>,
@@ -421,16 +423,117 @@ impl UpdateRows {
     }
 }
 
+struct PersistenceRows {
+    label: Retained<NSTextField>,
+    retry: Retained<objc2_app_kit::NSButton>,
+}
+impl PersistenceRows {
+    fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
+        let label = widgets::label(mtm, "All changes saved", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        label.setMaximumNumberOfLines(0);
+        label.setPreferredMaxLayoutWidth(330.0);
+        label.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+        let retry = widgets::compact(mtm, "Retry Save", Some(sel!(retrySave:)), Some(target));
+        retry.setEnabled(false);
+        retry.setHidden(true);
+        Self { label, retry }
+    }
+    fn row(&self, mtm: MainThreadMarker) -> Retained<NSView> {
+        let row = widgets::stack(mtm, &[&self.label, &widgets::spacer(mtm), &self.retry], false, 8.0);
+        row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
+        row.heightAnchor().constraintGreaterThanOrEqualToConstant(40.0).setActive(true);
+        keep_padding(&row);
+        widgets::view(&row)
+    }
+    fn sync(&self) {
+        let (warning, retry) = crate::app::with(|app| super::storage_ui::persistence_notice(app))
+            .unwrap_or((Some("Save status is unavailable."), false));
+        let message = warning.unwrap_or("All changes saved");
+        self.label.setStringValue(&widgets::ns(message));
+        self.label.setToolTip(Some(&widgets::ns(message)));
+        self.retry.setEnabled(retry);
+        self.retry.setHidden(!retry);
+    }
+}
+
+struct LockFollowRows {
+    label: Retained<NSTextField>,
+    action: Retained<objc2_app_kit::NSButton>,
+}
+impl LockFollowRows {
+    fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
+        let label = widgets::label(
+            mtm,
+            "Lock Screen follows the desktop",
+            12.0,
+            &Weight::Regular,
+            &NSColor::secondaryLabelColor(),
+        );
+        let action = widgets::compact(mtm, "Use Current Wallpaper", Some(sel!(lockFollowSetting:)), Some(target));
+        action.setEnabled(false);
+        Self { label, action }
+    }
+    fn row(&self, mtm: MainThreadMarker) -> Retained<NSView> {
+        let row = widgets::stack(mtm, &[&self.label, &widgets::spacer(mtm), &self.action], false, 8.0);
+        row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
+        row.heightAnchor().constraintGreaterThanOrEqualToConstant(44.0).setActive(true);
+        keep_padding(&row);
+        widgets::view(&row)
+    }
+    fn sync(&self) {
+        let info = crate::app::with(|app| {
+            let follow = app.library().placement.lock.is_none();
+            let (spaces, current) = app.desktops();
+            let source = app.library().effective_wallpaper(
+                spaces.get(current).map(String::as_str),
+                app.reveals_desktop(),
+                app.is_unlocked(),
+            );
+            let pin = source.is_some_and(|id| {
+                app.source_path_available(id)
+                    && app.library().items.iter().any(|item| {
+                        item.id == id && item.is_playable() && (app.is_unlocked() || !app.library().is_private(item))
+                    })
+            });
+            (follow, pin, app.storage_busy())
+        });
+        let Some((follow, pin, busy)) = info else {
+            self.action.setEnabled(false);
+            return;
+        };
+        self.label.setStringValue(&widgets::ns(if follow {
+            "Lock Screen follows the desktop"
+        } else {
+            "Custom Lock Screen"
+        }));
+        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop" }));
+        self.action.setTag(isize::from(follow));
+        self.action.setEnabled(!busy && (!follow || pin));
+        self.action.setToolTip(Some(&widgets::ns(if busy {
+            "Storage migration is in progress."
+        } else if follow && !pin {
+            "Choose a wallpaper first."
+        } else if follow {
+            "Use a still from the current wallpaper for Lock Screen."
+        } else {
+            "Clear the custom Lock Screen and follow the desktop."
+        })));
+    }
+}
+
 struct General {
     page: Retained<NSView>,
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
+    persistence: PersistenceRows,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
 }
 
 struct Locking {
     page: Retained<NSView>,
+    follow: LockFollowRows,
     idle: Vec<Retained<NSView>>,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
@@ -438,7 +541,8 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, mut switches, mut popups, updates, storage } = general(mtm, location, target);
+        let General { page: general, mut switches, mut popups, updates, storage, persistence } =
+            general(mtm, location, target);
         let (scenes, workshop, steam, scene_rate, listen, adaptive, mature) = scenes(mtm, target);
         popups.push(scene_rate);
         switches.extend([listen, adaptive, mature]);
@@ -454,7 +558,8 @@ impl Settings {
         switches.extend(rule_switches);
         popups.push(release);
         let (shortcuts, recorders) = shortcuts(mtm, target);
-        let Locking { page: privacy, idle, switches: lock_switches, popups: lock_popups } = locking(mtm, target);
+        let Locking { page: privacy, idle, follow: lock_follow, switches: lock_switches, popups: lock_popups } =
+            locking(mtm, target);
         switches.extend(lock_switches);
         popups.extend(lock_popups);
         let tabs = NSTabViewController::new(mtm);
@@ -512,6 +617,8 @@ impl Settings {
             steam,
             updates,
             storage,
+            persistence,
+            lock_follow,
             tabs,
             height,
             placed: Cell::new(false),
@@ -520,7 +627,8 @@ impl Settings {
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
         self.updates.sync(self.window.mtm());
-        self.storage.sync();
+        self.sync_storage();
+        self.sync_runtime();
         self.app_rules.refresh_apps();
         if let Some(tab) = tab
             .filter(|index| usize::try_from(*index).is_ok_and(|index| index < self.tabs.childViewControllers().count()))
@@ -608,6 +716,15 @@ impl Settings {
 
     pub fn sync_storage(&self) {
         self.storage.sync();
+        let copy_enabled = crate::app::with(|app| !app.storage_busy()).unwrap_or(false);
+        if let Some(copy) = self.switches.iter().find(|control| control.tag() == COPY_ADDED) {
+            copy.setEnabled(copy_enabled);
+        }
+    }
+
+    pub fn sync_runtime(&self) {
+        self.persistence.sync();
+        self.lock_follow.sync();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -895,24 +1012,28 @@ fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retain
 fn line(mtm: MainThreadMarker, title: &str, note: Option<&str>, control: &NSView) -> Retained<NSView> {
     let name = widgets::label(mtm, title, 13.0, &Weight::Regular, &NSColor::labelColor());
     name.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
-    name.setMaximumNumberOfLines(2);
+    name.setMaximumNumberOfLines(0);
+    name.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
     name.setPreferredMaxLayoutWidth(260.0);
     let text: Retained<NSView> = match note {
         Some(note) => {
             let hint = widgets::label(mtm, note, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
             hint.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
-            hint.setMaximumNumberOfLines(2);
+            hint.setMaximumNumberOfLines(0);
+            hint.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
             hint.setPreferredMaxLayoutWidth(260.0);
             hint.setToolTip(Some(&widgets::ns(note)));
             let stack = widgets::stack(mtm, &[&name, &hint], true, 2.0);
             stack.setAlignment(NSLayoutAttribute::Leading);
+            keep_padding(&stack);
             widgets::view(&stack)
         }
         None => widgets::view(&name),
     };
     let gap = widgets::spacer(mtm);
     let row = widgets::stack(mtm, &[&text, &gap, control], false, 12.0);
-    row.setEdgeInsets(widgets::insets(0.0, 12.0, 0.0, 12.0));
+    row.setEdgeInsets(widgets::insets(6.0, 12.0, 6.0, 12.0));
+    keep_padding(&row);
     row.heightAnchor().constraintGreaterThanOrEqualToConstant(if note.is_some() { 50.0 } else { 40.0 }).setActive(true);
     return widgets::view(&row);
 }
@@ -1022,7 +1143,11 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
         ],
     );
     let storage = super::storage_ui::Rows::new(mtm, location, target);
+    let persistence = PersistenceRows::new(mtm, target);
     let copy_added = switch(mtm, COPY_ADDED, target);
+    unsafe {
+        copy_added.setAction(Some(sel!(copyAddedFiles:)));
+    }
     copy_added.setToolTip(Some(&widgets::ns(
         "Off: reference future regular local public images, GIFs and videos. Turn copying on before adding other local types or importing into private folders. Downloads remain managed.",
     )));
@@ -1035,6 +1160,7 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
         &[
             line(mtm, "Location", None, &storage.location_control(mtm)),
             storage.status_view(mtm),
+            persistence.row(mtm),
             line(
                 mtm,
                 "Copy Added Files into Library",
@@ -1050,6 +1176,7 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
         page: page(mtm, &[&startup, &updates_card, &library]),
         updates,
         storage,
+        persistence,
         switches: vec![login, open_library, dock, optimize, copy_added],
         popups: vec![language, frame_rate],
     };
@@ -1233,6 +1360,8 @@ fn shortcuts(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Ve
 }
 
 fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
+    let follow = LockFollowRows::new(mtm, target);
+    let lock_screen = form(mtm, "Lock Screen", &[follow.row(mtm)]);
     let screen = switch(mtm, LOCK_SCREEN, target);
     let display = switch(mtm, LOCK_DISPLAY, target);
     let idle = switch(mtm, LOCK_IDLE, target);
@@ -1266,7 +1395,8 @@ fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
         &NSColor::secondaryLabelColor(),
     );
     return Locking {
-        page: page(mtm, &[&automatic, &desktop, &hint]),
+        page: page(mtm, &[&lock_screen, &automatic, &desktop, &hint]),
+        follow,
         idle: vec![widgets::view(&after)],
         switches: vec![screen, display, idle, hide],
         popups: vec![after],

@@ -5,6 +5,7 @@ import base64
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import stat
 import sys
@@ -369,6 +370,37 @@ def verified_fixture(dist):
                   expected_error="unsafe archive member or symbolic link path")
         preflight("unexpected-root", [("Other.app/Contents/Info.plist", regular, b"not ours")],
                   expected_error="unexpected archive root")
+        preflight("maximum-realistic-path-depth", [("LiveWall.app/" + "/".join(["d"] * 30 + ["asset"]),
+                   regular, b"bounded asset")], success=True)
+        preflight("excessive-member-depth", [("LiveWall.app/" + "/".join(["d"] * 31 + ["asset"]),
+                   regular, b"not extracted")], expected_error="path exceeds depth limit")
+        preflight("excessive-component-utf8-bytes", [(root + "é" * 128,
+                   regular, b"not extracted")], expected_error="path component exceeds byte limit")
+        preflight("excessive-member-utf8-bytes", [(root + "/".join(["é" * 120] * 5),
+                   regular, b"not extracted")], expected_error="path exceeds byte limit")
+        preflight("excessive-combined-link-depth", [("LiveWall.app/" + "/".join(["d"] * 30 + ["link"]),
+                   link, b"two/components")], expected_error="path exceeds depth limit")
+        preflight("excessive-normalized-component-bytes", [(root + "İ" * 100,
+                   regular, b"not extracted")], expected_error="path component exceeds byte limit")
+
+        # Exercise the aggregate guards with tiny injected limits; never
+        # allocate a huge adversarial central directory or prefix graph.
+        _, prefix_candidate, _ = write_fixture(temp / "prefix-budget", synthetic_plist())
+        fixture_module = runpy.run_path(str(ROOT / "scripts" / "sparkle-appcast.py"))
+        validate = fixture_module["validate_zip"]
+        validate(prefix_candidate)
+        for limit, value in (("MAX_PREFIX_NODES", 3), ("MAX_PREFIX_BYTES", 40)):
+            original = validate.__globals__[limit]
+            validate.__globals__[limit] = value
+            try:
+                validate(prefix_candidate)
+            except fixture_module["Refused"] as error:
+                require(str(error) == "archive path prefix inventory exceeds its limit", "unexpected prefix refusal")
+                print(f"PASS: archive extraction preflight: injected {limit} guard")
+            else:
+                raise AssertionError(f"missing {limit} guard")
+            finally:
+                validate.__globals__[limit] = original
 
         # Even a cryptographically authentic but wrong-product feed is not a
         # valid previous release of this app.

@@ -345,7 +345,12 @@ impl Thumbs {
             self.requested.remove(&item.id);
             return None;
         }
-        let file = thumb::item_file(&app.paths().dir_for(DirKind::Thumbs, app.library().visibility(item)), item);
+        let Ok(directory) = app.paths().owned_cache_dir(DirKind::Thumbs, app.library().visibility(item)) else {
+            self.images.remove(&item.id);
+            self.requested.remove(&item.id);
+            return None;
+        };
+        let file = thumb::item_file(&directory, item);
         let Ok(stamp) = fs::symlink_metadata(&file).and_then(|meta| {
             if meta.is_file() { meta.modified() } else { Err(std::io::Error::other("not a regular thumbnail")) }
         }) else {
@@ -397,17 +402,16 @@ impl Thumbs {
             self.lock = None;
             return None;
         }
-        let mtime = if let Some(fingerprint) = item.source_fingerprint() {
-            fingerprint.modified.seconds
-        } else {
-            let Ok(path) = app.paths().managed_item_path(item, app.library().visibility(item)) else {
-                self.lock = None;
-                return None;
-            };
-            still::mtime_secs(&path.to_string_lossy())
+        let visibility = app.library().visibility(item);
+        let Some(key) = still::item_cache_key(app.paths(), item, visibility, f64::from(time)) else {
+            self.lock = None;
+            return None;
         };
-        let key = still::item_key(item, mtime, f64::from(time));
-        let file = still::cache_file(&app.paths().dir_for(DirKind::Stills, app.library().visibility(item)), &key);
+        let Ok(directory) = app.paths().owned_cache_dir(DirKind::Stills, visibility) else {
+            self.lock = None;
+            return None;
+        };
+        let file = still::cache_file(&directory, &key);
         if let Some((_, image)) = self.lock.as_ref().filter(|(known, _)| *known == file) {
             return Some(image.clone());
         }

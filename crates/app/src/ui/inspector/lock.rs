@@ -790,7 +790,7 @@ impl Panel {
             return;
         };
         let Some(revision) = self.revision.as_ref() else { return };
-        let Some(setup) = app::with(|app| {
+        let Some((setup, source)) = app::with(|app| {
             if !revision.still_visible(app) {
                 return None;
             }
@@ -800,7 +800,8 @@ impl Panel {
             }
             let item =
                 app::visible_items(app.library(), app.is_unlocked()).into_iter().find(|item| item.id == revision.id)?;
-            Some(crate::engine::scene::setup(item, Some(&assets)))
+            let source = crate::engine::source::Source::capture(app.paths(), item, app.library().visibility(item))?;
+            Some((crate::engine::scene::setup(item, Some(&assets)), source))
         })
         .flatten() else {
             return;
@@ -811,7 +812,7 @@ impl Panel {
         self.scene_generate.setEnabled(false);
         self.progress.setStringValue(&widgets::ns("Generating scene still…"));
         let generation = self.generation;
-        if !crate::engine::still::request_scene_preview(generation, setup, time, 768, move |result| {
+        if !crate::engine::still::request_scene_preview(generation, setup, source, time, 768, move |result| {
             let delivery = SceneDelivery { generation, time, result };
             DispatchQueue::main()
                 .exec_async(move || crate::ui::update(|ui, _| ui.inspector.scene_frame_ready(delivery)));

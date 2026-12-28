@@ -1,4 +1,5 @@
 mod actions;
+mod calendar;
 mod desks;
 mod dialogs;
 mod drop;
@@ -240,6 +241,7 @@ impl Ui {
         settings.sync_look(&self.look);
         settings.sync(&self.values);
         settings.sync_storage();
+        settings.sync_runtime();
         settings.sync_steam(&self.library.steam);
         settings.sync_shortcuts(&self.hotkeys);
     }
@@ -324,7 +326,14 @@ impl Ui {
             (false, true) => cancel_timer(self.ticker.take()),
             _ => {}
         }
-        let delay = countdown_delay(self.seen && self.pages.page != Page::Stage && !poll, self.library.next_change);
+        let visible = self.seen && self.pages.page != Page::Stage && !poll;
+        let countdown = countdown_delay(visible, self.library.next_change);
+        let calendar = (visible && self.pages.page == Page::Library && self.wall.calendar_visible())
+            .then(|| (60.0 - f64::from(jiff::Zoned::now().second()) + 0.05).clamp(0.25, 60.0));
+        let delay = match (countdown, calendar) {
+            (Some(one), Some(two)) => Some(one.min(two)),
+            (one, two) => one.or(two),
+        };
         match (delay, self.countdown_ticker.is_some()) {
             (Some(delay), false) => self.countdown_ticker = Some(schedule_block(delay, false, refresh_countdown)),
             (None, true) => cancel_timer(self.countdown_ticker.take()),
@@ -353,6 +362,9 @@ impl Ui {
             return;
         }
         self.stale = false;
+        if let Some((status, storage_busy)) = app::with(|app| (app.persistence_status(), app.storage_busy())) {
+            self.pages.sync_persistence(status, storage_busy);
+        }
         let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
             self.filter.visible(&self.library)
         } else {
@@ -364,14 +376,18 @@ impl Ui {
             self.pages.show(Page::Library);
         }
         let page = self.pages.page;
+        if page != Page::Library {
+            self.wall.clear_calendar();
+        }
         let subtitle = if page == Page::Desks {
             desks::summary(&self.library)
         } else if page == Page::Library {
-            self.filter
-                .playlist
-                .and_then(|id| self.library.playlist(id))
-                .map(|list| list.name.clone())
-                .unwrap_or_default()
+            let summary = state::visible_media_summary(&self.library.items, &visible);
+            let name =
+                self.filter.playlist.and_then(|id| self.library.playlist(id)).map(|list| list.name.as_str()).or_else(
+                    || self.filter.folder.and_then(|index| self.library.folders.get(index)).map(String::as_str),
+                );
+            if let Some(name) = name { format!("{name} · {summary}") } else { summary }
         } else {
             String::new()
         };
@@ -404,6 +420,7 @@ impl Ui {
         self.inspector.set_seen(self.seen && page == Page::Library);
         self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
         self.fit_inspector();
+        self.check_visible_references();
         if let Some(id) = self.pending_reveal.take()
             && page == Page::Library
             && let Some(index) = self.library.position(id)
@@ -426,6 +443,31 @@ impl Ui {
             self.inspector.pause();
         }
         self.fit_inspector();
+        self.check_visible_references();
+    }
+
+    fn check_visible_references(&self) {
+        if !self.seen {
+            return;
+        }
+        let visible = match self.pages.page {
+            Page::Library => self.wall.visible_reference_ids(&self.library),
+            Page::Stage => self.pages.stage.visible_reference_ids(&self.library),
+            _ => return,
+        };
+        let selected = self
+            .visible_selection(self.selected)
+            .and_then(|index| self.library.items.get(index))
+            .filter(|item| item.reference)
+            .map(|item| item.id);
+        let ids = prioritized_reference_ids(selected, visible);
+        if !ids.is_empty() {
+            app::with(|app| {
+                if !app.storage_busy() {
+                    app.request_reference_checks(&ids);
+                }
+            });
+        }
     }
 
     fn fit_inspector(&self) {
@@ -541,6 +583,9 @@ impl Ui {
         }
         self.inspector.set_seen(seen && self.pages.page == Page::Library);
         self.pages.stage.set_seen(seen && self.pages.page == Page::Stage);
+        if !seen {
+            self.wall.clear_calendar();
+        }
         if seen {
             sync_inspector(self);
         }
@@ -607,7 +652,12 @@ fn later(change: impl FnOnce(&mut Ui, MainThreadMarker) + Send + 'static) {
 
 fn submit(work: impl FnOnce(&mut App) -> Option<Response> + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
-        if let Some(response) = app::with(work).flatten() {
+        if let Some(response) = app::with(|app| {
+            let epoch = app.persistence_epoch();
+            work(app).map(|response| app.persistence_reply_since(epoch, response))
+        })
+        .flatten()
+        {
             report(&response);
         }
     });
@@ -672,6 +722,11 @@ pub fn file_failed(reason: &str) {
     }
 }
 
+fn prioritized_reference_ids(selected: Option<ItemId>, visible: impl IntoIterator<Item = ItemId>) -> Vec<ItemId> {
+    let mut known = HashSet::new();
+    selected.into_iter().chain(visible).filter(|id| known.insert(*id)).take(48).collect()
+}
+
 fn countdown_delay(visible: bool, next: Option<f64>) -> Option<f64> {
     let next = next.filter(|seconds| visible && seconds.is_finite() && *seconds >= 0.0)?;
     let remainder = next % 60.0;
@@ -699,6 +754,9 @@ fn replace_next_preview(
 fn refresh_countdown() {
     update(|ui, _| {
         ui.countdown_ticker.take();
+        if ui.seen && ui.pages.page == Page::Library {
+            ui.wall.calendar_clock();
+        }
         if ui.seen
             && let Some((next, waiting, preview)) =
                 app::with(|app| (app.next_change(), app.playlist_waiting_video(), app.playlist_next_preview()))
@@ -763,9 +821,19 @@ fn send(request: &Request) {
 }
 
 fn report(response: &Response) {
-    if let ResponseBody::Err(body) = &response.body {
-        let message = body.message.clone();
-        DispatchQueue::main().exec_async(move || dialogs::notice(&message));
+    match &response.body {
+        ResponseBody::Err(body) => {
+            let message = body.message.clone();
+            DispatchQueue::main().exec_async(move || dialogs::notice(&message));
+        }
+        ResponseBody::Ok { data }
+            if ["retained-media", "retained-cache"]
+                .iter()
+                .any(|key| data.get(*key).and_then(Value::as_u64).is_some_and(|count| count > 0)) =>
+        {
+            DispatchQueue::main().exec_async(|| dialogs::notice("Removed from the library; some files or artwork were retained because safe cleanup could not be verified."));
+        }
+        ResponseBody::Ok { .. } => {}
     }
 }
 
@@ -1166,6 +1234,17 @@ mod tests {
         assert!(replace_next_preview(&mut displayed, Some(b), |_| false));
         assert_eq!(displayed, None);
         assert!(!replace_next_preview(&mut displayed, None, |_| true));
+    }
+
+    #[test]
+    fn viewport_reference_checks_are_selected_first_deduplicated_and_bounded() {
+        let selected = ItemId::from_u128(99);
+        let visible = (0..1000).map(ItemId::from_u128);
+        let ids = prioritized_reference_ids(Some(selected), visible);
+        assert_eq!(ids.len(), 48);
+        assert_eq!(ids[0], selected);
+        assert_eq!(ids.iter().copied().collect::<HashSet<_>>().len(), ids.len());
+        assert_eq!(prioritized_reference_ids(None, []), Vec::<ItemId>::new());
     }
 
     #[test]

@@ -391,7 +391,7 @@ fn rotation_plans(
     plans
 }
 
-fn repair_assignments(library: &mut Library, unlocked: bool) -> bool {
+pub(super) fn repair_assignments(library: &mut Library, unlocked: bool) -> bool {
     // Keep a valid raw current member even if locked. The existing privacy resolver provides a safe substitute.
     let mut changed = Vec::new();
     let playable: HashSet<ItemId> = library.items.iter().filter(|item| item.playable).map(|item| item.id).collect();
