@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# Avoid accumulated debug/test artifacts on standard hosted runners.
+# Production release optimization and signing are unchanged.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
@@ -19,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Portable core, Workshop, protocol and CLI integration tests
-        run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl
+        run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --no-fail-fast -- --test-threads=1
 
   build:
     runs-on: macos-15
@@ -39,7 +46,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
       - name: Unit and offline integration tests
-        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1
 
       - name: Installer rollback fixtures
         run: bash scripts/test-install.sh

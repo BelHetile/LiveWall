@@ -4,6 +4,51 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.3.0] - 2026-12-28
+
+### Added
+- Reworked Wallpaper Engine Workshop browser: search by words or item link, filter by wallpaper type, category and
+  age rating, and sort by relevance, weekly trend, subscribers, publication date or last update. A larger preview
+  shows available author, dates, description, tags and other item details. Use quotes for exact Steam searches.
+- Download into an unfiled or public library destination. Subscribe or unsubscribe on the item's official Steam
+  page; these account actions are separate from copies downloaded into LiveWall.
+- **Settings → Appearance → Live Wallpaper Tint** follows the macOS accent or the LiveWall theme. Original colors
+  remain the default. The tint affects the live desktop and stage preview, not source files or lock-screen stills.
+- Optional **Adaptive Frame Rate** targets 30 FPS on battery or UPS and 60 FPS on unlimited external power for
+  scenes and web animation callbacks. GIFs skip excess presentation frames without changing animation timing;
+  native video and browser-native video/CSS animation timing stay unchanged. Disabling restores the manual rate.
+- New command-line options: `lwctl workshop search --category Nature --sort updated` and
+  `lwctl workshop download --folder PUBLIC_FOLDER_ID`.
+
+### Changed
+- Bounded, Retina-sized Workshop preview cache; load thumbnails around the visible viewport, cancel stale requests
+  and release previews when leaving the Workshop or hiding the library.
+- Improved paused-video unloading, still-image scheduling, hidden previews and covered-desktop playback policy.
+  In a repeated synthetic 4K pause/unload test the earlier process-memory increase did not recur.
+- The installer validates the staged bundle and preserves the previous app if replacement fails.
+- PolyForm Strict License 1.0.0 applies prospectively to LiveWall's own source and documentation; earlier grants
+  and third-party licenses remain in effect. See [COPYRIGHT.md](COPYRIGHT.md).
+
+### Fixed
+- A delayed Workshop reply is ignored after a newer search, and deferred inspector controls retain the original
+  item identity. Switching language preserves the query, filters, page and destination.
+- Library and Workshop imports retain their checked destination. Missing, changed or private Workshop destinations
+  are rejected instead of silently publishing elsewhere; checked private-library imports stay private.
+- Folder actions retain their original IDs across rename or reordering, and a delayed confirmation rejects changed
+  membership or privacy state.
+- Local WebKit wallpapers can load their contained files again; stale rendering callbacks cannot replace the
+  current wallpaper, and playback status correctly reflects settled transitions.
+- Hardened recovery from corrupt library/settings data, IPC framing, media loading, Workshop responses, scene
+  packages and helper processes with bounded parsing and explicit error handling.
+
+### Validation
+- 701 native test executions passed on Apple Silicon, including a hardware media smoke test and six isolated
+  actual-app end-to-end cases. The count includes reused test modules, not 701 distinct cases. Strict Clippy,
+  formatting, 11 installer mock cases and the signed arm64 bundle checks also passed.
+- Native AppKit and synthetic desktop media retests verified selected Workshop, folder, tint, WebKit and 4K
+  playback scenarios. See the [QA reports](.github/QA_DEEP_REVIEW.md) for evidence and remaining limitations:
+  real Steam account changes, multi-display stress, measured rendering FPS and device energy were not tested.
+
 ## [2.2.0] - 2026-12-27
 
 ### Added

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/proto", "crates/ctl", "crates/scene", "crates/workshop", "crates/app", "crates/qa"]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/BelHetile/LiveWall"
