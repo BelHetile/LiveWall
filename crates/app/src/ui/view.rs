@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::app::{self, App};
 use crate::engine::still;
 use crate::media::thumb;
-use crate::model::{self, ItemId, ItemKind};
+use crate::model::{self, ItemId, ItemKind, Playlist, PlaylistId};
 use crate::paths::DirKind;
 use crate::steam::{JobReport, Phase};
 use crate::ui::state::Scope;
@@ -166,11 +166,22 @@ pub struct FolderLock {
     pub hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistBinding {
+    Unbound,
+    Sealed,
+    Visible(PlaylistId),
+}
+
 pub struct Library {
     pub items: Vec<Item>,
     pub lock: Option<Lock>,
     pub folders: Vec<String>,
     pub folder_ids: Vec<Uuid>,
+    pub playlists: Vec<Playlist>,
+    // Explicit bindings may exist without a visible list or playable current item.
+    pub playlist_bindings: Vec<(Target, Option<PlaylistId>)>,
+    explicit_spaces: HashSet<usize>,
     pub icons: Vec<Option<String>>,
     pub icons_dir: PathBuf,
     pub locks: Vec<FolderLock>,
@@ -190,6 +201,10 @@ pub struct Status {
     pub state: crate::app::PlayState,
     pub reason: Option<(String, String)>,
     pub sound: Option<crate::app::Sound>,
+}
+
+fn explicit_or_default(explicit: bool, scoped: Option<usize>, default: Option<usize>) -> Option<usize> {
+    if explicit { scoped } else { scoped.or(default) }
 }
 
 impl Library {
@@ -216,6 +231,9 @@ impl Library {
             Scope::All => {
                 self.assignments.iter().map(|(target, _)| *target).filter(|target| *target != Target::Lock).collect()
             }
+            Scope::Space(space) if self.explicit_spaces.contains(&space) => {
+                self.find(Target::Desktop(space)).map(|_| Target::Desktop(space)).into_iter().collect()
+            }
             Scope::Space(space) => [Target::Desktop(space), Target::All]
                 .into_iter()
                 .find(|target| self.find(*target).is_some())
@@ -224,8 +242,38 @@ impl Library {
         };
     }
 
+    pub fn playlist(&self, id: PlaylistId) -> Option<&Playlist> {
+        self.playlists.iter().find(|list| list.id == id)
+    }
+
+    pub fn playlist_for(&self, target: Target) -> PlaylistBinding {
+        self.playlist_bindings
+            .iter()
+            .find(|(candidate, _)| *candidate == target)
+            .map_or(PlaylistBinding::Unbound, |(_, id)| id.map_or(PlaylistBinding::Sealed, PlaylistBinding::Visible))
+    }
+
+    pub fn effective_playlist(&self, space: usize) -> Option<PlaylistId> {
+        match self.playlist_for(Target::Desktop(space)) {
+            PlaylistBinding::Visible(id) => return Some(id),
+            PlaylistBinding::Sealed => return None,
+            PlaylistBinding::Unbound => {}
+        }
+        if self.explicit_spaces.contains(&space) {
+            return None;
+        }
+        match self.playlist_for(Target::All) {
+            PlaylistBinding::Visible(id) => Some(id),
+            PlaylistBinding::Unbound | PlaylistBinding::Sealed => None,
+        }
+    }
+
     pub fn effective(&self, space: usize) -> Option<usize> {
-        return self.find(Target::Desktop(space)).or_else(|| self.find(Target::All));
+        explicit_or_default(
+            self.explicit_spaces.contains(&space),
+            self.find(Target::Desktop(space)),
+            self.find(Target::All),
+        )
     }
 
     // What a desktop or the lock screen shows; the lock screen follows the desktop until it gets its own.
@@ -412,6 +460,21 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
 
     let (spaces, current) = app.desktops();
     let placement = &model.placement;
+    let playlists: Vec<Playlist> = app::visible_playlists(model, unlocked).into_iter().cloned().collect();
+    let visible_binding = |id: PlaylistId| playlists.iter().any(|list| list.id == id).then_some(id);
+    let mut playlist_bindings = Vec::new();
+    let mut explicit_spaces = HashSet::new();
+    if let Some(id) = placement.default.playlist {
+        playlist_bindings.push((Target::All, visible_binding(id)));
+    }
+    for (index, space) in spaces.iter().enumerate() {
+        if placement.spaces.get(space).is_some_and(|entry| entry.item.is_some() || entry.playlist.is_some()) {
+            explicit_spaces.insert(index);
+        }
+        if let Some(id) = placement.spaces.get(space).and_then(|assignment| assignment.playlist) {
+            playlist_bindings.push((Target::Desktop(index), visible_binding(id)));
+        }
+    }
     let position = |id: Option<ItemId>, space: Option<&str>| {
         let id = id?;
         let shown = if unlocked || !model.is_private_id(id) {
@@ -424,12 +487,22 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         return items.iter().position(|item| item.id == shown);
     };
     let mut assignments: Vec<(Target, usize)> = Vec::new();
-    if let Some(index) = position(placement.default.item, None) {
+    let default = if placement.default.playlist.is_some() {
+        model.resolve(None, app.reveals_desktop()).and_then(|id| items.iter().position(|item| item.id == id))
+    } else {
+        position(placement.default.item, None)
+    };
+    if let Some(index) = default {
         assignments.push((Target::All, index));
     }
     for (space, uuid) in spaces.iter().enumerate() {
-        let assigned = placement.spaces.get(uuid).and_then(|assignment| assignment.item);
-        if let Some(index) = position(assigned, Some(uuid.as_str())) {
+        let assigned = placement.spaces.get(uuid);
+        let index = if assigned.is_some_and(|assignment| assignment.playlist.is_some()) {
+            model.resolve(Some(uuid), app.reveals_desktop()).and_then(|id| items.iter().position(|item| item.id == id))
+        } else {
+            position(assigned.and_then(|assignment| assignment.item), Some(uuid.as_str()))
+        };
+        if let Some(index) = index {
             assignments.push((Target::Desktop(space), index));
         }
     }
@@ -458,6 +531,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         lock,
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         folder_ids,
+        playlists,
+        playlist_bindings,
+        explicit_spaces,
         icons: folders.iter().map(|folder| folder.icon.clone()).collect(),
         icons_dir: app.paths().icons_dir(),
         locks: folders.iter().map(|folder| FolderLock { locked: folder.locked, hidden: folder.hidden }).collect(),
@@ -478,6 +554,13 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
 mod tests {
     use super::*;
     use objc2_foundation::NSSize;
+
+    #[test]
+    fn explicit_empty_or_hidden_playlist_never_appears_as_default_wallpaper() {
+        assert_eq!(explicit_or_default(true, None, Some(3)), None);
+        assert_eq!(explicit_or_default(true, Some(2), Some(3)), Some(2));
+        assert_eq!(explicit_or_default(false, None, Some(3)), Some(3));
+    }
 
     #[test]
     fn closing_library_drops_artwork_but_keeps_thumbnail_job_bookkeeping() {

@@ -14,6 +14,7 @@ mod menu;
 mod model;
 mod paths;
 mod platform;
+mod playlist;
 mod process;
 mod random;
 mod rules;
@@ -22,6 +23,7 @@ mod store;
 mod tint;
 mod tools;
 pub mod ui;
+pub mod updater;
 
 pub use app::{App, Event, install, post, with};
 pub use i18n::{Arg, Strings};

@@ -20,13 +20,17 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# Only one release may advance the stable signed latest-download feed at once.
 concurrency:
-  group: release-${{ github.ref }}
+  group: livewall-release
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      sparkle: ${{ steps.version.outputs.sparkle }}
     permissions:
       contents: write
     steps:
@@ -38,16 +42,25 @@ jobs:
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
         run: |
+          SPARKLE=false
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             V="${GITHUB_REF_NAME#v}"
+            if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
+              [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]] || { echo "Signed releases use the canonical repository only." >&2; exit 1; }
+              [[ "$V" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected a stable version tag." >&2; exit 1; }
+              SPARKLE=true
+            fi
           elif [[ -n "$INPUT_VERSION" ]]; then
+            [[ -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Signed release publication requires a version tag, not manual dispatch." >&2; exit 1; }
             V="${INPUT_VERSION#v}"
           else
             V="0.0.0-dev"
           fi
           echo "value=$V" >> "$GITHUB_OUTPUT"
-          echo "Version: $V"
+          echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
+          echo "Version: $V; signed in-app updates: $SPARKLE"
 
       - name: Toolchain
         run: |
@@ -73,7 +86,12 @@ jobs:
       - name: Build LiveWall.app
         env:
           LIVEWALL_VERSION: ${{ steps.version.outputs.value }}
+          # The public key is not a secret. The private key never enters the build job.
+          LIVEWALL_SPARKLE_PUBLIC_KEY: ${{ steps.version.outputs.sparkle == 'true' && vars.LIVEWALL_SPARKLE_PUBLIC_KEY || '' }}
         run: ./scripts/build.sh
+
+      - name: Sparkle package and offline signed-update fixtures
+        run: bash scripts/test-sparkle.sh
 
       - name: Check the bundle
         run: |
@@ -88,7 +106,7 @@ jobs:
       - name: Package
         run: |
           cd build
-          ditto -c -k --keepParent LiveWall.app LiveWall-macOS.zip
+          ditto -c -k --sequesterRsrc --keepParent LiveWall.app LiveWall-macOS.zip
           mkdir dmg
           ditto LiveWall.app dmg/LiveWall.app
           ln -s /Applications dmg/Applications
@@ -120,8 +138,8 @@ jobs:
           } >> build/notes.md
           cat build/notes.md
 
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
+      - name: Publish GitHub release (in-app updates disabled)
+        if: ${{ steps.version.outputs.sparkle != 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.version != '') }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.value }}
@@ -133,19 +151,23 @@ jobs:
             echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to publish a different commit." >&2
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-              echo "Cannot verify published tag $TAG against $GITHUB_SHA; refusing to replace assets." >&2
+          # Never make the stable latest-download feed disappear after an
+          # update-enabled release. Missing signing configuration stops publish.
+          if [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]]; then
+            LATEST_ASSETS="$(gh release view --json assets --jq '.assets[].name')" || { echo "Cannot verify the current stable release." >&2; exit 1; }
+            if grep -Fxq appcast.xml <<< "$LATEST_ASSETS"; then
+              echo "A signed appcast already exists; configure the public key and release signer before publishing." >&2
               exit 1
             fi
-            gh release upload "$TAG" "${FILES[@]}" --clobber
-            gh release edit "$TAG" --title "LiveWall $VERSION" --notes-file build/notes.md
-          else
-            gh release create "$TAG" "${FILES[@]}" \
-              --target "$GITHUB_SHA" \
-              --title "LiveWall $VERSION" \
-              --notes-file build/notes.md
           fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite published assets." >&2
+            exit 1
+          fi
+          gh release create "$TAG" "${FILES[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "LiveWall $VERSION" \
+            --notes-file build/notes.md
 
       - name: Upload build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -155,3 +177,122 @@ jobs:
             build/LiveWall-macOS.zip
             build/LiveWall.dmg
             build/SHA256SUMS.txt
+            build/notes.md
+
+  # The private signing seed is an environment secret of this separate tag-only
+  # publish job. Configure the sparkle-release environment with required
+  # maintainer approval and version-tag deployment rules; never give the seed
+  # to PR/branch builds, test steps, or arbitrary manual dispatches.
+  publish-sparkle:
+    needs: release
+    if: ${{ needs.release.outputs.sparkle == 'true' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    environment: sparkle-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: LiveWall-${{ needs.release.outputs.version }}
+          path: build/release-candidate
+
+      - name: Validate trusted tag, package and prior stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" == "$VERSION" ]] || { echo "Tag and Cargo version mismatch." >&2; exit 1; }
+          git fetch --no-tags --no-recurse-submodules origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Release tag must be on main." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG already exists; refusing to overwrite it." >&2; exit 1
+          fi
+          CANDIDATE=build/release-candidate
+          # Check exactly the two expected release files, not paths from an
+          # arbitrary checksum manifest. Verify the extracted signed app.
+          (cd "$CANDIDATE" && [[ $(wc -l < SHA256SUMS.txt) -eq 2 ]] &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall-macOS\.zip$' SHA256SUMS.txt &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall\.dmg$' SHA256SUMS.txt &&
+            shasum -a 256 -c SHA256SUMS.txt)
+          # Validate every ZIP member, local header and contained symbolic link
+          # before extraction in the protected signer environment.
+          python3 scripts/sparkle-appcast.py --preflight-archive "$CANDIDATE/LiveWall-macOS.zip"
+          mkdir "$CANDIDATE/extracted"
+          ditto -x -k "$CANDIDATE/LiveWall-macOS.zip" "$CANDIDATE/extracted"
+          APP="$CANDIDATE/extracted/LiveWall.app"
+          codesign --verify --deep --strict "$APP"
+          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]]
+          plutil -lint "$APP/Contents/Info.plist"
+          [[ "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$(git rev-list --count HEAD)" ]] || { echo "Release build number must match the commit count." >&2; exit 1; }
+          # The first update-enabled release follows an existing ordinary
+          # release. Subsequent releases must also verify the prior signed feed.
+          PRIOR_TAG="$(gh release view --json tagName --jq .tagName)"
+          [[ "$PRIOR_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$PRIOR_TAG" != "$TAG" ]]
+          PRIOR_SHA="$(git rev-parse "refs/tags/$PRIOR_TAG^{commit}")"
+          git merge-base --is-ancestor "$PRIOR_SHA" "$GITHUB_SHA" || { echo "Prior stable release is not an ancestor." >&2; exit 1; }
+          printf '%s\n' "$PRIOR_TAG" > "$CANDIDATE/previous-tag.txt"
+          git rev-list --count "$PRIOR_SHA" > "$CANDIDATE/previous-build.txt"
+          PRIOR_ASSETS="$(gh release view "$PRIOR_TAG" --json assets --jq '.assets[].name')"
+          if grep -Fxq appcast.xml <<< "$PRIOR_ASSETS"; then
+            mkdir "$CANDIDATE/previous"
+            gh release download "$PRIOR_TAG" --pattern appcast.xml --dir "$CANDIDATE/previous"
+          fi
+
+      - name: Sign and verify exact archive and signed appcast
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          LIVEWALL_SPARKLE_PRIVATE_KEY: ${{ secrets.LIVEWALL_SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"
+          unset LIVEWALL_SPARKLE_PRIVATE_KEY
+          [[ -n "$seed" ]] || { echo "Missing protected Sparkle signing secret; no release was published." >&2; exit 1; }
+          DIST="$(scripts/sparkle.sh prepare)"
+          trap 'scripts/sparkle.sh cleanup "$DIST"' EXIT
+          CANDIDATE=build/release-candidate
+          PRIOR_TAG="$(cat "$CANDIDATE/previous-tag.txt")"
+          ARGS=(--app "$CANDIDATE/extracted/LiveWall.app" --archive "$CANDIDATE/LiveWall-macOS.zip"
+                --output "$CANDIDATE/appcast.xml" --tag "v$VERSION" --sign-tool "$DIST/bin/sign_update"
+                --previous-build "$(cat "$CANDIDATE/previous-build.txt")" --previous-version "${PRIOR_TAG#v}")
+          if [[ -f "$CANDIDATE/previous/appcast.xml" ]]; then
+            ARGS+=(--previous-appcast "$CANDIDATE/previous/appcast.xml")
+          fi
+          printf '%s' "$seed" | python3 scripts/sparkle-appcast.py "${ARGS[@]}"
+          unset seed
+
+      - name: Publish one immutable, complete signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          CANDIDATE=build/release-candidate
+          [[ "$(gh release view --json tagName --jq .tagName)" == "$(cat "$CANDIDATE/previous-tag.txt")" ]] || { echo "Latest release changed during signing; refusing to publish an older feed." >&2; exit 1; }
+          TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
+          if [[ -z "$TAG_SHA" ]]; then TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG" | awk '{print $1}')"; fi
+          [[ "$TAG_SHA" == "$GITHUB_SHA" ]] || { echo "Remote release tag changed; refusing publication." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG exists; refusing to replace assets." >&2; exit 1
+          fi
+          cd "$CANDIDATE"
+          FILES=(LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt appcast.xml)
+          # Upload to a draft first. A failed transfer must not expose a feed
+          # referencing a missing or different archive through /latest/download.
+          gh release create "$TAG" "${FILES[@]}" --verify-tag --draft --title "LiveWall $VERSION" --notes-file notes.md
+          VERIFY="$(mktemp -d)"
+          trap 'rm -rf -- "$VERIFY"' EXIT
+          gh release download "$TAG" --pattern LiveWall-macOS.zip --pattern LiveWall.dmg --pattern SHA256SUMS.txt --pattern appcast.xml --dir "$VERIFY"
+          for FILE in "${FILES[@]}"; do cmp -s "$FILE" "$VERIFY/$FILE" || { echo "Draft asset verification failed: $FILE" >&2; exit 1; }; done
+          [[ "$(gh release view --json tagName --jq .tagName)" == "$(cat previous-tag.txt)" ]] || { echo "Latest release changed before publication; retained draft." >&2; exit 1; }
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published verified signed LiveWall $VERSION."

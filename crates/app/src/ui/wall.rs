@@ -52,6 +52,7 @@ const TARGET_INSET: CGFloat = 10.0;
 const TARGET_BORDER: CGFloat = 3.0;
 const TOP: CGFloat = 14.0;
 const CHIPS_TOP: CGFloat = 10.0;
+const PLAYLIST_ROOM: CGFloat = 76.0;
 const CHIPS_ROOM: CGFloat = 52.0;
 const DRAG_START: CGFloat = 5.0;
 const LIFTED: CGFloat = 170.0;
@@ -669,9 +670,11 @@ pub struct WallIvars {
     scroll: Retained<NSScrollView>,
     document: Retained<DocumentView>,
     kinds: Retained<NSSegmentedControl>,
+    playlist: super::playlists::Header,
     counted: RefCell<Vec<(Option<ItemKind>, usize)>>,
     welcome: Retained<NSView>,
     empty: Retained<NSView>,
+    empty_hint: Retained<NSTextField>,
     status: Retained<NSView>,
     status_text: Retained<NSTextField>,
     status_fill: Retained<CALayer>,
@@ -886,6 +889,8 @@ impl WallView {
         scroll.setDocumentView(Some(&document));
         let kinds = kinds_control(mtm, theme, target);
         document.addSubview(&kinds);
+        let playlist = super::playlists::Header::new(mtm, target);
+        document.addSubview(&playlist.view);
         let welcome = welcome(mtm, target);
         welcome.setHidden(true);
         welcome.setAlphaValue(0.0);
@@ -915,9 +920,11 @@ impl WallView {
             scroll,
             document,
             kinds,
+            playlist,
             counted: RefCell::new(Vec::new()),
             welcome: widgets::view(&welcome),
             empty: widgets::view(&empty),
+            empty_hint: hint,
             status,
             status_text,
             status_fill,
@@ -986,7 +993,11 @@ impl WallView {
             keys::COMMA => crate::ui::frame(-1),
             keys::PERIOD => crate::ui::frame(1),
             keys::GRAVE => actions::place(self.target(), Scope::All),
-            keys::DELETE | keys::FORWARD_DELETE => crate::ui::dialogs::confirm_delete(self.mtm(), self.target()),
+            keys::DELETE | keys::FORWARD_DELETE => {
+                if !super::playlists::remove_selected(self.target()) {
+                    crate::ui::dialogs::confirm_delete(self.mtm(), self.target());
+                }
+            }
             _ => match keys::DIGITS.iter().position(|digit| *digit == code) {
                 Some(space) => actions::place(self.target(), Scope::Space(space)),
                 None => return false,
@@ -1089,6 +1100,22 @@ impl WallView {
         return usize::try_from(segment).ok().and_then(|segment| counted.get(segment)).and_then(|(kind, _)| *kind);
     }
 
+    // A formerly visible list can become sealed even while the global lock flag
+    // stays false. Remove all previous tile views, including outgoing animations,
+    // before showing the new public projection.
+    pub fn discard_playlist_projection(&self) {
+        self.release_artwork();
+        let ivars = self.ivars();
+        for view in ivars.document.subviews() {
+            if view.downcast_ref::<TileView>().is_some() {
+                view.removeFromSuperview();
+            }
+        }
+        ivars.tiles.borrow_mut().clear();
+        *ivars.shown.borrow_mut() = (Vec::new(), false);
+        ivars.playlist.sync(None, false);
+    }
+
     pub fn release_artwork(&self) {
         crate::engine::layer::without_actions(|| {
             for tile in self.ivars().tiles.borrow().iter() {
@@ -1110,7 +1137,10 @@ impl WallView {
         let mtm = self.mtm();
         let ivars = self.ivars();
         let (scope, list) = (filter.scope, filter.list);
-        let moved = self.show_kinds(filter.counts(library), filter.kind);
+        let playlist = filter.playlist.and_then(|id| library.playlist(id));
+        let assigned =
+            playlist.is_some_and(|list| library.playlist_bindings.iter().any(|(_, id)| *id == Some(list.id)));
+        let moved = ivars.playlist.sync(playlist, assigned) | self.show_kinds(filter.counts(library), filter.kind);
         let key = (visible.iter().map(|index| library.items[*index].id).collect::<Vec<_>>(), list);
         let morph = *ivars.shown.borrow() != key;
         let sealing = ivars.unlocked.replace(library.unlocked) && !library.unlocked;
@@ -1148,7 +1178,13 @@ impl WallView {
         }
         *ivars.tiles.borrow_mut() = tiles;
         ivars.list.set(list);
-        let bare = library.items.is_empty();
+        let bare = library.items.is_empty() && playlist.is_none();
+        let hint = if playlist.is_some() {
+            "Drag wallpapers onto the playlist or use Add to Playlist."
+        } else {
+            "Drop files here, add wallpapers, or try a different search, filter or folder."
+        };
+        ivars.empty_hint.setStringValue(&widgets::ns(hint));
         self.appear(&ivars.welcome, bare);
         self.appear(&ivars.empty, visible.is_empty() && !bare);
         self.set_selected(selected);
@@ -1297,7 +1333,12 @@ impl WallView {
             (columns as usize, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
         };
         ivars.columns.set(columns);
-        let top = if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
+        let playlist_room = if ivars.playlist.view.isHidden() { 0.0 } else { PLAYLIST_ROOM };
+        ivars.playlist.view.setFrame(CGRect::new(CGPoint::new(PADDING, TOP), CGSize::new(usable, PLAYLIST_ROOM - TOP)));
+        let mut kinds = ivars.kinds.frame();
+        kinds.origin.y = CHIPS_TOP + playlist_room;
+        ivars.kinds.setFrame(kinds);
+        let top = playlist_room + if ivars.kinds.isHidden() { TOP } else { CHIPS_ROOM };
         for (position, view) in tiles.iter().enumerate() {
             let column = (position % columns) as CGFloat;
             let row = (position / columns) as CGFloat;

@@ -69,6 +69,56 @@ fn search_options_reach_ipc_and_the_result_reaches_stdout() {
 }
 
 #[test]
+fn playlist_commands_reach_ipc_as_ordered_revision_checked_requests() {
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "create",
+            "Night",
+            "--item",
+            "b",
+            "--item",
+            "a",
+            "--interval-minutes",
+            "5",
+            "--shuffle",
+            "--auto-rotate",
+            "false",
+        ],
+        proto::encode(&proto::Response::ok(json!({"id":"playlist","revision":1}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-create","name":"Night","items":["b","a"],"interval-minutes":5,"shuffle":true,"auto-rotate":false})
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["revision"], 1);
+    let (out, wire) = fake_reply(
+        &["--json", "playlist", "update", "p", "--clear-items", "--shuffle", "false", "--expected-revision", "9"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Busy, "playlist revision changed")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"playlist-update","id":"p","items":[],"shuffle":false,"expected-revision":9}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("playlist revision changed"));
+    let (out, wire) = fake_reply(
+        &["--json", "playlist", "assign", "p", "--target", "space", "--target-id", "s"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "playlist unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-assign","playlist":"p","target":{"space":{"space":"s"}},"everywhere":false})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let (out, wire) =
+        fake_reply(&["--json", "playlist", "unassign", "--everywhere"], proto::encode(&proto::Response::ok(json!({}))));
+    assert_eq!(wire, json!({"v":1,"cmd":"playlist-assign","playlist":null,"target":"default","everywhere":true}));
+    assert!(out.status.success());
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");
@@ -78,6 +128,12 @@ fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
         (vec!["settings", "set", "{not-json"], 64),
         (vec!["apply", "--target", "space"], 64),
         (vec!["next", "--bezier", "bad"], 64),
+        (vec!["playlist", "create", "Rain", "--interval-minutes", "0"], 64),
+        (vec!["playlist", "update", "p", "--item", "a", "--clear-items"], 64),
+        (vec!["playlist", "update", "p"], 64),
+        (vec!["playlist", "assign", "p", "--target", "space"], 64),
+        (vec!["playlist", "assign", "p", "--target", "space", "--target-id", "s", "--everywhere"], 64),
+        (vec!["playlist", "unassign", "--target-id", "s"], 64),
         (vec!["workshop", "search", "rain"], 2),
     ] {
         let out =

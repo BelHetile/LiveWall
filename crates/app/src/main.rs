@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use livewall::{App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, sound, ui, with};
+use livewall::{
+    App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, sound, ui, updater, with,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -25,6 +27,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            updater::start(self.mtm());
             ui::launched();
         }
 
@@ -42,12 +45,15 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _application: &NSApplication) -> NSApplicationTerminateReply {
             // A refusal, even for a second, would call off the restart or the shutdown of the whole Mac.
+            updater::stopping(self.mtm());
             let _ = with(App::wind_down);
             NSApplicationTerminateReply::TerminateNow
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            updater::stopping(self.mtm());
+            let _ = with(App::wind_down);
             if let Some(path) = SOCKET_PATH.get() {
                 cleanup(path);
             }

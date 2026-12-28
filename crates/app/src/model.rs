@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proto::{FillMode, Geometry, HotkeyScope, Hotkeys, KeyCombo, Transition};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ pub const LIBRARY_VERSION: u32 = 1;
 
 pub type ItemId = Uuid;
 pub type FolderId = Uuid;
+pub type PlaylistId = Uuid;
 
 fn default_true() -> bool {
     return true;
@@ -154,12 +155,76 @@ impl Item {
     }
 }
 
+pub const MAX_PLAYLISTS: usize = 256;
+pub const MAX_PLAYLIST_ITEMS: usize = 10_000;
+pub const MAX_PLAYLIST_MEMBERSHIPS: usize = 20_000;
+pub const MAX_PLAYLIST_NAME: usize = 128;
+
+fn default_playlist_interval() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: PlaylistId,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<ItemId>,
+    #[serde(default = "default_playlist_interval")]
+    pub interval_minutes: u32,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default = "default_true")]
+    pub auto_rotate: bool,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaylistEdit {
+    pub name: Option<String>,
+    pub items: Option<Vec<ItemId>>,
+    pub interval_minutes: Option<u32>,
+    pub shuffle: Option<bool>,
+    pub auto_rotate: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistError {
+    NotFound,
+    Invalid(&'static str),
+    Conflict,
+}
+
+fn playlist_name(name: &str) -> Result<String, PlaylistError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_PLAYLIST_NAME {
+        return Err(PlaylistError::Invalid("Playlist name must contain 1–128 characters."));
+    }
+    Ok(name.to_string())
+}
+
+fn playlist_interval(minutes: u32) -> Result<u32, PlaylistError> {
+    if !(1..=1440).contains(&minutes) {
+        return Err(PlaylistError::Invalid("Playlist interval must be between 1 and 1440 minutes."));
+    }
+    Ok(minutes)
+}
+
+impl Playlist {
+    fn revise(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Assignment {
     #[serde(default)]
     pub item: Option<ItemId>,
     #[serde(default)]
     pub geometry_override: Option<Geometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<PlaylistId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -193,16 +258,278 @@ pub struct Library {
     pub v: u32,
     pub items: Vec<Item>,
     pub folders: Vec<Folder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<Playlist>,
     pub placement: Placement,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        return Self { v: LIBRARY_VERSION, items: Vec::new(), folders: Vec::new(), placement: Placement::default() };
+        return Self {
+            v: LIBRARY_VERSION,
+            items: Vec::new(),
+            folders: Vec::new(),
+            playlists: Vec::new(),
+            placement: Placement::default(),
+        };
     }
 }
 
 impl Library {
+    pub fn is_locked_folder(&self, folder: Option<FolderId>) -> bool {
+        return folder.is_some_and(|id| self.folders.iter().any(|candidate| candidate.id == id && candidate.locked));
+    }
+
+    pub fn is_private(&self, item: &Item) -> bool {
+        return self.is_locked_folder(item.folder);
+    }
+
+    pub fn is_private_id(&self, id: ItemId) -> bool {
+        return self.items.iter().find(|item| item.id == id).is_some_and(|item| self.is_private(item));
+    }
+
+    pub fn playlist(&self, id: PlaylistId) -> Option<&Playlist> {
+        self.playlists.iter().find(|playlist| playlist.id == id)
+    }
+
+    pub fn playlist_mut(&mut self, id: PlaylistId) -> Option<&mut Playlist> {
+        self.playlists.iter_mut().find(|playlist| playlist.id == id)
+    }
+
+    /// A playlist with any private member is private as a whole; callers must
+    /// redact its metadata rather than expose the hidden membership by its count.
+    pub fn playlist_private(&self, id: PlaylistId) -> bool {
+        let Some(playlist) = self.playlist(id) else { return false };
+        if playlist.items.is_empty() {
+            return false;
+        }
+        let locked = self.locked_folders();
+        if locked.is_empty() {
+            return false;
+        }
+        let ids: HashSet<ItemId> = playlist.items.iter().copied().collect();
+        self.items.iter().any(|item| ids.contains(&item.id) && item.folder.is_some_and(|id| locked.contains(&id)))
+    }
+
+    /// Membership order is independent of library/folder order. Eligibility is
+    /// recomputed against the live library every time, including a privacy lock.
+    pub fn playlist_eligible(&self, id: PlaylistId, unlocked: bool) -> Vec<ItemId> {
+        let Some(playlist) = self.playlist(id).filter(|playlist| !playlist.items.is_empty()) else { return Vec::new() };
+        let locked = if unlocked { HashSet::new() } else { self.locked_folders() };
+        let usable: HashSet<ItemId> = self
+            .items
+            .iter()
+            .filter(|item| item.playable && (unlocked || item.folder.is_none_or(|id| !locked.contains(&id))))
+            .map(|item| item.id)
+            .collect();
+        playlist.items.iter().copied().filter(|id| usable.contains(id)).collect()
+    }
+
+    fn locked_folders(&self) -> HashSet<FolderId> {
+        self.folders.iter().filter(|folder| folder.locked).map(|folder| folder.id).collect()
+    }
+
+    fn validated_members(&self, items: Vec<ItemId>) -> Result<Vec<ItemId>, PlaylistError> {
+        if items.is_empty() {
+            return Ok(items);
+        }
+        let known: HashSet<ItemId> = self.items.iter().map(|item| item.id).collect();
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for item in items {
+            if !known.contains(&item) {
+                return Err(PlaylistError::Invalid("Playlist contains a missing wallpaper."));
+            }
+            if seen.insert(item) {
+                if unique.len() == MAX_PLAYLIST_ITEMS {
+                    return Err(PlaylistError::Invalid("Playlist has too many wallpapers."));
+                }
+                unique.push(item);
+            }
+        }
+        Ok(unique)
+    }
+
+    fn check_playlist_capacity(&self, replaced: Option<PlaylistId>, count: usize) -> Result<(), PlaylistError> {
+        let existing: usize = self
+            .playlists
+            .iter()
+            .filter(|playlist| Some(playlist.id) != replaced)
+            .map(|playlist| playlist.items.len())
+            .sum();
+        if existing.saturating_add(count) > MAX_PLAYLIST_MEMBERSHIPS {
+            return Err(PlaylistError::Invalid("Playlist library has too many wallpaper memberships."));
+        }
+        Ok(())
+    }
+
+    pub fn create_playlist(&mut self, edit: PlaylistEdit) -> Result<PlaylistId, PlaylistError> {
+        if self.playlists.len() >= MAX_PLAYLISTS {
+            return Err(PlaylistError::Invalid("Too many playlists."));
+        }
+        let name = playlist_name(edit.name.as_deref().unwrap_or_default())?;
+        let items = self.validated_members(edit.items.unwrap_or_default())?;
+        let interval_minutes = playlist_interval(edit.interval_minutes.unwrap_or_else(default_playlist_interval))?;
+        self.check_playlist_capacity(None, items.len())?;
+        let id = Uuid::new_v4();
+        self.playlists.push(Playlist {
+            id,
+            name,
+            items,
+            interval_minutes,
+            shuffle: edit.shuffle.unwrap_or(false),
+            auto_rotate: edit.auto_rotate.unwrap_or(true),
+            revision: 0,
+        });
+        Ok(id)
+    }
+
+    pub fn edit_playlist(
+        &mut self,
+        id: PlaylistId,
+        expected_revision: Option<u64>,
+        edit: PlaylistEdit,
+    ) -> Result<(), PlaylistError> {
+        let original = self.playlist(id).ok_or(PlaylistError::NotFound)?;
+        if expected_revision.is_some_and(|revision| revision != original.revision) {
+            return Err(PlaylistError::Conflict);
+        }
+        // Validate every changed field and capacity before mutating anything.
+        let mut replacement = original.clone();
+        if let Some(name) = edit.name {
+            replacement.name = playlist_name(&name)?;
+        }
+        if let Some(items) = edit.items {
+            replacement.items = self.validated_members(items)?;
+        }
+        if let Some(interval) = edit.interval_minutes {
+            replacement.interval_minutes = playlist_interval(interval)?;
+        }
+        if let Some(shuffle) = edit.shuffle {
+            replacement.shuffle = shuffle;
+        }
+        if let Some(auto_rotate) = edit.auto_rotate {
+            replacement.auto_rotate = auto_rotate;
+        }
+        self.check_playlist_capacity(Some(id), replacement.items.len())?;
+        if replacement != *original {
+            replacement.revise();
+            // The same playlist is still present: nothing else can mutate this library between the two borrows.
+            *self.playlist_mut(id).ok_or(PlaylistError::NotFound)? = replacement;
+            self.reconcile_playlist_assignments();
+        }
+        Ok(())
+    }
+
+    pub fn delete_playlist(&mut self, id: PlaylistId, expected_revision: Option<u64>) -> Result<(), PlaylistError> {
+        let original = self.playlist(id).ok_or(PlaylistError::NotFound)?;
+        if expected_revision.is_some_and(|revision| revision != original.revision) {
+            return Err(PlaylistError::Conflict);
+        }
+        self.playlists.retain(|playlist| playlist.id != id);
+        self.clear_playlist_assignments(id);
+        Ok(())
+    }
+
+    /// A removed list becomes an ordinary static assignment. Retain its current
+    /// wallpaper and geometry; deleting a playlist never deletes a media item.
+    pub fn clear_playlist_assignments(&mut self, id: PlaylistId) -> bool {
+        let mut changed = false;
+        for assignment in std::iter::once(&mut self.placement.default).chain(self.placement.spaces.values_mut()) {
+            if assignment.playlist == Some(id) {
+                assignment.playlist = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn forget_playlist_items(&mut self, removed: &[ItemId]) -> bool {
+        if removed.is_empty() {
+            return false;
+        }
+        let removed: HashSet<ItemId> = removed.iter().copied().collect();
+        let mut changed = false;
+        for playlist in &mut self.playlists {
+            let before = playlist.items.len();
+            playlist.items.retain(|id| !removed.contains(id));
+            if before != playlist.items.len() {
+                playlist.revise();
+                changed = true;
+            }
+        }
+        changed | self.reconcile_playlist_assignments()
+    }
+
+    /// Repair only playlist-specific data loaded from disk. Legacy assignments
+    /// are unchanged, and private members/cursors are preserved through a lock.
+    pub fn normalize_playlists(&mut self) -> bool {
+        if self.playlists.is_empty() {
+            return self.reconcile_playlist_assignments();
+        }
+        let known: HashSet<ItemId> = self.items.iter().map(|item| item.id).collect();
+        let mut seen_playlists = HashSet::new();
+        let mut remaining = MAX_PLAYLIST_MEMBERSHIPS;
+        let before = self.playlists.len();
+        self.playlists.retain(|playlist| {
+            !playlist.id.is_nil() && seen_playlists.len() < MAX_PLAYLISTS && seen_playlists.insert(playlist.id)
+        });
+        let mut changed = before != self.playlists.len();
+        for playlist in &mut self.playlists {
+            let mut mutated = false;
+            let name: String = playlist.name.trim().chars().take(MAX_PLAYLIST_NAME).collect();
+            let name = if name.is_empty() { "Playlist".to_string() } else { name };
+            if playlist.name != name {
+                playlist.name = name;
+                mutated = true;
+            }
+            let interval = playlist.interval_minutes.clamp(1, 1440);
+            if playlist.interval_minutes != interval {
+                playlist.interval_minutes = interval;
+                mutated = true;
+            }
+            let before = playlist.items.len();
+            let limit = MAX_PLAYLIST_ITEMS.min(remaining);
+            let mut seen = HashSet::new();
+            playlist.items.retain(|id| seen.len() < limit && known.contains(id) && seen.insert(*id));
+            remaining -= playlist.items.len();
+            if before != playlist.items.len() {
+                mutated = true;
+            }
+            if mutated {
+                playlist.revise();
+                changed = true;
+            }
+        }
+        changed | self.reconcile_playlist_assignments()
+    }
+
+    fn reconcile_playlist_assignments(&mut self) -> bool {
+        if self.placement.default.playlist.is_none()
+            && self.placement.spaces.values().all(|assignment| assignment.playlist.is_none())
+        {
+            return false;
+        }
+        let playable: HashSet<ItemId> = self.items.iter().filter(|item| item.playable).map(|item| item.id).collect();
+        let members: HashMap<PlaylistId, HashSet<ItemId>> =
+            self.playlists.iter().map(|playlist| (playlist.id, playlist.items.iter().copied().collect())).collect();
+        let mut changed = false;
+        for assignment in std::iter::once(&mut self.placement.default).chain(self.placement.spaces.values_mut()) {
+            let Some(id) = assignment.playlist else { continue };
+            if let Some(members) = members.get(&id) {
+                if assignment.item.is_some_and(|item| !members.contains(&item) || !playable.contains(&item)) {
+                    // The runtime will choose an eligible member using the current privacy state.
+                    assignment.item = None;
+                    changed = true;
+                }
+            } else {
+                assignment.playlist = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn create_folder(&mut self, name: String) -> FolderId {
         let id = Uuid::new_v4();
         self.folders.push(Folder { id, name, icon: None, locked: false, hidden: false });
@@ -752,6 +1079,226 @@ mod tests {
             workshop: None,
             properties: BTreeMap::new(),
         };
+    }
+
+    fn playlist_fixture(count: usize) -> (Library, Vec<ItemId>) {
+        let mut library = Library::default();
+        let ids: Vec<ItemId> = (1..=count).map(|id| Uuid::from_u128(id as u128)).collect();
+        let template = sample_item();
+        library.items = ids.iter().map(|id| Item { id: *id, ..template.clone() }).collect();
+        (library, ids)
+    }
+
+    fn playlist_edit(name: &str, items: Vec<ItemId>) -> PlaylistEdit {
+        PlaylistEdit { name: Some(name.to_string()), items: Some(items), ..PlaylistEdit::default() }
+    }
+
+    #[test]
+    fn playlist_edits_preserve_order_and_reject_stale_or_invalid_requests_atomically() {
+        let (mut library, items) = playlist_fixture(4);
+        let id = library
+            .create_playlist(playlist_edit("  Evening  ", vec![items[2], items[1], items[2], items[0]]))
+            .unwrap();
+        let playlist = library.playlist(id).unwrap();
+        assert_eq!(playlist.name, "Evening");
+        assert_eq!(playlist.items, vec![items[2], items[1], items[0]]);
+        assert_eq!(playlist.interval_minutes, 30);
+        assert!(playlist.auto_rotate && !playlist.shuffle);
+        let revision = playlist.revision;
+
+        let old = library.clone();
+        let invalid = [
+            PlaylistEdit { name: Some(" ".into()), ..PlaylistEdit::default() },
+            PlaylistEdit { name: Some("я".repeat(MAX_PLAYLIST_NAME + 1)), ..PlaylistEdit::default() },
+            PlaylistEdit {
+                name: Some("Should not be saved".into()),
+                interval_minutes: Some(0),
+                ..PlaylistEdit::default()
+            },
+            PlaylistEdit { interval_minutes: Some(1441), ..PlaylistEdit::default() },
+            PlaylistEdit { items: Some(vec![items[0], Uuid::nil()]), ..PlaylistEdit::default() },
+        ];
+        for edit in invalid {
+            assert!(matches!(library.edit_playlist(id, Some(revision), edit), Err(PlaylistError::Invalid(_))));
+            assert_eq!(library, old, "invalid mutation must not affect any field, revision or assignment");
+        }
+        library
+            .edit_playlist(
+                id,
+                Some(revision),
+                PlaylistEdit {
+                    name: Some("Night".into()),
+                    interval_minutes: Some(5),
+                    shuffle: Some(true),
+                    auto_rotate: Some(false),
+                    items: Some(vec![items[0], items[3], items[0]]),
+                },
+            )
+            .unwrap();
+        let updated = library.playlist(id).unwrap();
+        assert_eq!(updated.revision, revision.wrapping_add(1));
+        assert_eq!(updated.items, vec![items[0], items[3]]);
+        assert!(updated.shuffle && !updated.auto_rotate);
+        let old = library.clone();
+        assert_eq!(
+            library.edit_playlist(id, Some(revision), playlist_edit("Stale", vec![])),
+            Err(PlaylistError::Conflict)
+        );
+        assert_eq!(library.delete_playlist(id, Some(revision)), Err(PlaylistError::Conflict));
+        library.edit_playlist(id, Some(revision.wrapping_add(1)), PlaylistEdit::default()).unwrap();
+        assert_eq!(library, old, "no-op edits do not increment the revision");
+    }
+
+    #[test]
+    fn playlist_cursor_and_eligibility_follow_membership_not_library_order_or_privacy() {
+        let (mut library, items) = playlist_fixture(4);
+        let folder = library.create_folder("Private".into());
+        library.folders[0].locked = true;
+        library.items[2].folder = Some(folder);
+        library.items[1].playable = false;
+        let id = library.create_playlist(playlist_edit("Mixed", vec![items[3], items[2], items[1], items[0]])).unwrap();
+        let revision = library.playlist(id).unwrap().revision;
+        let geometry = Geometry { x: 0.1, y: 0.2, zoom: 1.2 };
+        library.placement.default =
+            Assignment { item: Some(items[2]), playlist: Some(id), geometry_override: Some(geometry) };
+        library
+            .placement
+            .spaces
+            .insert("s".into(), Assignment { item: Some(items[3]), playlist: Some(id), ..Assignment::default() });
+        assert!(library.playlist_private(id));
+        assert_eq!(library.playlist_eligible(id, false), vec![items[3], items[0]]);
+        assert_eq!(library.playlist_eligible(id, true), vec![items[3], items[2], items[0]]);
+        assert!(!library.normalize_playlists());
+        assert_eq!(library.placement.default.item, Some(items[2]), "a privacy lock must not erase the raw cursor");
+        library
+            .edit_playlist(
+                id,
+                Some(revision),
+                PlaylistEdit { items: Some(vec![items[3], items[0]]), ..PlaylistEdit::default() },
+            )
+            .unwrap();
+        assert_eq!(library.placement.default.item, None);
+        assert_eq!(library.placement.default.playlist, Some(id));
+        assert_eq!(library.placement.default.geometry_override, Some(geometry));
+        assert!(!library.playlist_private(id));
+        assert_eq!(library.placement.spaces["s"].item, Some(items[3]));
+
+        library.items.retain(|item| item.id != items[3]);
+        assert!(library.forget_playlist_items(&[items[3]]));
+        assert_eq!(library.playlist(id).unwrap().items, vec![items[0]]);
+        assert_eq!(library.playlist(id).unwrap().revision, revision + 2);
+        assert_eq!(library.placement.spaces["s"].item, None);
+        library.placement.default.item = Some(items[0]);
+        library.delete_playlist(id, Some(revision + 2)).unwrap();
+        assert_eq!(library.placement.default.playlist, None);
+        assert_eq!(
+            library.placement.default.item,
+            Some(items[0]),
+            "deleting a list does not remove its current wallpaper"
+        );
+        assert_eq!(library.placement.default.geometry_override, Some(geometry));
+        assert_eq!(library.items.len(), 3);
+    }
+
+    #[test]
+    fn repairs_stale_playlist_memberships_without_touching_legacy_assignments() {
+        let (mut library, items) = playlist_fixture(3);
+        let id = Uuid::from_u128(111);
+        let missing = Uuid::from_u128(222);
+        let corrupt = Playlist {
+            id,
+            name: " ".into(),
+            items: vec![items[1], missing, items[1], items[0]],
+            interval_minutes: 0,
+            shuffle: false,
+            auto_rotate: true,
+            revision: u64::MAX,
+        };
+        library.playlists = vec![
+            corrupt.clone(),
+            corrupt,
+            Playlist {
+                id: Uuid::nil(),
+                name: "invalid".into(),
+                items: vec![],
+                interval_minutes: 2000,
+                shuffle: false,
+                auto_rotate: true,
+                revision: 0,
+            },
+        ];
+        library.placement.default = Assignment { item: Some(items[2]), ..Assignment::default() };
+        library.placement.spaces.insert(
+            "missing-list".into(),
+            Assignment { item: Some(items[0]), playlist: Some(missing), ..Assignment::default() },
+        );
+        library.placement.spaces.insert(
+            "stale-cursor".into(),
+            Assignment { item: Some(items[2]), playlist: Some(id), ..Assignment::default() },
+        );
+        library.items[1].playable = false;
+        library.placement.spaces.insert(
+            "unplayable-cursor".into(),
+            Assignment { item: Some(items[1]), playlist: Some(id), ..Assignment::default() },
+        );
+
+        assert!(library.normalize_playlists());
+        assert_eq!(library.playlists.len(), 1);
+        let fixed = library.playlist(id).unwrap();
+        assert_eq!(fixed.name, "Playlist");
+        assert_eq!(fixed.items, vec![items[1], items[0]]);
+        assert_eq!(fixed.revision, 0, "wrapped revisions still invalidate the previous edit token");
+        assert_eq!(fixed.interval_minutes, 1);
+        assert_eq!(library.placement.default.item, Some(items[2]));
+        assert_eq!(library.placement.spaces["missing-list"].playlist, None);
+        assert_eq!(library.placement.spaces["missing-list"].item, Some(items[0]));
+        assert_eq!(library.placement.spaces["stale-cursor"].playlist, Some(id));
+        assert_eq!(library.placement.spaces["stale-cursor"].item, None);
+        assert_eq!(library.placement.spaces["unplayable-cursor"].item, None);
+        assert!(!library.normalize_playlists(), "repair is idempotent");
+    }
+
+    #[test]
+    fn playlist_limits_and_revision_stress_match_the_ordered_reference_model() {
+        let (mut library, items) = playlist_fixture(MAX_PLAYLIST_ITEMS + 1);
+        assert!(matches!(
+            library.create_playlist(playlist_edit("Too large", items.clone())),
+            Err(PlaylistError::Invalid(_))
+        ));
+        let capped = items[..MAX_PLAYLIST_ITEMS].to_vec();
+        let full = library.create_playlist(playlist_edit("Full", capped.clone())).unwrap();
+        let other = library.create_playlist(playlist_edit("Another", capped.clone())).unwrap();
+        assert_eq!(library.playlist(full).unwrap().items.len(), MAX_PLAYLIST_ITEMS);
+        assert!(matches!(
+            library.create_playlist(playlist_edit("Aggregate overflow", vec![items[0]])),
+            Err(PlaylistError::Invalid(_))
+        ));
+        library.delete_playlist(other, None).unwrap();
+
+        // Larger ordered membership requests are deduplicated stably, stale
+        // editors never overwrite a later revision, and invalid input is atomic.
+        for turn in 0..1_000 {
+            let begin = turn % 500;
+            let order: Vec<_> = (0..100).map(|i| items[(begin + i * 19) % items.len()]).collect();
+            let requested: Vec<_> = order.iter().flat_map(|id| [*id, *id]).collect();
+            let revision = library.playlist(full).unwrap().revision;
+            library
+                .edit_playlist(full, Some(revision), PlaylistEdit { items: Some(requested), ..PlaylistEdit::default() })
+                .unwrap();
+            let current = library.playlist(full).unwrap();
+            assert_eq!(current.items, order);
+            assert_eq!(current.revision, revision.wrapping_add(1));
+            assert_eq!(
+                library.edit_playlist(full, Some(revision), PlaylistEdit::default()),
+                Err(PlaylistError::Conflict)
+            );
+        }
+
+        for n in 1..MAX_PLAYLISTS {
+            library.create_playlist(playlist_edit(&format!("List {n}"), vec![])).unwrap();
+        }
+        assert_eq!(library.playlists.len(), MAX_PLAYLISTS);
+        assert!(matches!(library.create_playlist(playlist_edit("One more", vec![])), Err(PlaylistError::Invalid(_))));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, ok};
 use crate::engine::still;
 use crate::media::thumb;
-use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, Privacy};
+use crate::model::{Folder, FolderId, Item, ItemId, Library, LockAssignment, PlaylistId, Privacy};
 use crate::paths::{DirKind, Paths, Visibility};
 
 #[derive(Serialize)]
@@ -18,18 +18,6 @@ pub struct LibraryView<'a> {
 }
 
 impl Library {
-    pub fn is_locked_folder(&self, folder: Option<FolderId>) -> bool {
-        return folder.is_some_and(|id| self.folders.iter().any(|candidate| candidate.id == id && candidate.locked));
-    }
-
-    pub fn is_private(&self, item: &Item) -> bool {
-        return self.is_locked_folder(item.folder);
-    }
-
-    pub fn is_private_id(&self, id: ItemId) -> bool {
-        return self.items.iter().find(|item| item.id == id).is_some_and(|item| self.is_private(item));
-    }
-
     pub fn visibility(&self, item: &Item) -> Visibility {
         return Visibility::from(self.is_private(item));
     }
@@ -70,14 +58,20 @@ impl Library {
 
     pub fn resolve(&self, space: Option<&str>, reveal: bool) -> Option<ItemId> {
         let scoped = space.and_then(|space| {
-            let item = self.placement.spaces.get(space)?.item?;
-            return Some((item, Some(space)));
+            let assignment = self.placement.spaces.get(space)?;
+            (assignment.item.is_some() || assignment.playlist.is_some()).then_some((assignment, Some(space)))
         });
-        let (assigned, key) = scoped.or_else(|| self.placement.default.item.map(|item| (item, None)))?;
+        let (assignment, key) = scoped.unwrap_or((&self.placement.default, None));
+        // An explicitly bound empty Space playlist is not an inherited default assignment.
+        let assigned = assignment.item?;
         if reveal || !self.is_private_id(assigned) {
             return Some(assigned);
         }
-        return self.replacement(key);
+        // Prefer a public eligible member of the same playlist before falling back to the usual safe wallpaper.
+        return assignment
+            .playlist
+            .and_then(|id| self.playlist_eligible(id, false).first().copied())
+            .or_else(|| self.replacement(key));
     }
 
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
@@ -85,7 +79,15 @@ impl Library {
     }
 
     pub fn blanked(&self, space: &str) -> bool {
-        return self.resolve(Some(space), false).is_none() && self.resolve(Some(space), true).is_some();
+        let assignment = self
+            .placement
+            .spaces
+            .get(space)
+            .filter(|assignment| assignment.item.is_some() || assignment.playlist.is_some())
+            .unwrap_or(&self.placement.default);
+        // Removing the final member of an active playlist must not retain an obsolete system still.
+        return (assignment.playlist.is_some() && assignment.item.is_none())
+            || (self.resolve(Some(space), false).is_none() && self.resolve(Some(space), true).is_some());
     }
 
     pub fn remember(&mut self, space: Option<&str>, item: Option<ItemId>) {
@@ -142,10 +144,16 @@ pub fn visible_folders(library: &Library, unlocked: bool) -> Vec<&Folder> {
 pub fn denies(library: &Library, request: &Request) -> bool {
     let item = |id: &String| id.parse::<ItemId>().is_ok_and(|id| library.is_private_id(id));
     let folder = |id: &String| id.parse::<FolderId>().is_ok_and(|id| library.is_locked_folder(Some(id)));
+    let playlist = |id: &String| id.parse::<PlaylistId>().is_ok_and(|id| library.playlist_private(id));
     return match request {
         Request::LibraryRemove { ids } => ids.iter().any(item),
         Request::LibraryMove { ids, folder: target } => ids.iter().any(item) || target.as_ref().is_some_and(folder),
         Request::LibraryAdd { folder: target, .. } => target.as_ref().is_some_and(folder),
+        Request::PlaylistCreate { items, .. } => items.iter().any(item),
+        Request::PlaylistUpdate { id, items, .. } => {
+            playlist(id) || items.as_ref().is_some_and(|ids| ids.iter().any(item))
+        }
+        Request::PlaylistDelete { id, .. } | Request::PlaylistAssign { playlist: Some(id), .. } => playlist(id),
         Request::LibraryRename { id, .. }
         | Request::Optimize { id }
         | Request::OptimizeCancel { id }
@@ -234,6 +242,10 @@ impl App {
     }
 
     pub fn refresh_visibility(&mut self) {
+        if self.repair_playlist_assignments() {
+            self.persist_library();
+        }
+        self.restart_rotation();
         if self.unlocked {
             self.reapply();
             return;
@@ -577,11 +589,11 @@ mod tests {
         assert_eq!(library.resolve(Some("S"), true), Some(hidden));
         assert_eq!(library.resolve(Some("S"), false), Some(spare));
         assert_eq!(library.resolve(None, false), Some(spare));
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), geometry_override: None });
+        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), ..Assignment::default() });
         library.placement.safe.insert("S".into(), open);
         assert_eq!(library.resolve(Some("S"), false), Some(open));
         assert_eq!(library.resolve(Some("T"), false), Some(spare));
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(spare), geometry_override: None });
+        library.placement.spaces.insert("S".into(), Assignment { item: Some(spare), ..Assignment::default() });
         assert_eq!(library.resolve(Some("S"), false), Some(spare));
     }
 
@@ -647,7 +659,7 @@ mod tests {
         assert_eq!(menu_title(&library, None, true, &Privacy::default()), Some(Title::Name("/hidden.png".into())));
         library.placement.default.item = Some(open);
         assert_eq!(menu_title(&library, None, false, &Privacy::default()), Some(Title::Name("/open.png".into())));
-        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), geometry_override: None });
+        library.placement.spaces.insert("S".into(), Assignment { item: Some(hidden), ..Assignment::default() });
         assert_eq!(menu_title(&library, Some("S"), false, &Privacy::default()), Some(Title::Private));
         assert_eq!(menu_title(&library, Some("T"), false, &Privacy::default()), Some(Title::Name("/open.png".into())));
         library.placement.default.item = None;

@@ -8,7 +8,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSButton, NSButtonType,
     NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
-    NSSavePanel, NSTextField, NSView,
+    NSSavePanel, NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSRunLoop, NSString};
@@ -29,9 +29,13 @@ const QUALITIES: [&str; 5] = ["Best Available", "4K", "1440p", "1080p", "720p"];
 const DEFAULT_QUALITY: isize = 3;
 const STEAM_CONSENT: &str = "LiveWall downloads from Steam with DepotDownloader, a free open-source tool (32 MB, from its GitHub page). You sign in with the Steam app on your phone; LiveWall never sees your password. Your account needs to own Wallpaper Engine.";
 
-fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+pub(super) fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    present(alert, UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)), done);
+}
+
+fn present(alert: &NSAlert, window: Option<Retained<NSWindow>>, done: impl Fn(NSModalResponse) + 'static) {
     alert.window().setPreventsApplicationTerminationWhenModal(false);
-    let Some(window) = UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)) else {
+    let Some(window) = window else {
         // Not from a block of the main queue: the whole queue, wallpapers included, would wait for the answer.
         let alert = alert.retain();
         let ask = RcBlock::new(move || done(alert.runModal()));
@@ -48,15 +52,57 @@ fn sentence(text: &str) -> String {
     return letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
 }
 
-pub fn notice(message: &str) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
+fn warning(mtm: MainThreadMarker, message: &str) -> Retained<NSAlert> {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&raw(&sentence(&tr(message))));
     alert.addButtonWithTitle(&ns("OK"));
-    sheet(&alert, |_| {});
+    return alert;
+}
+
+pub fn notice(message: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    sheet(&warning(mtm, message), |_| {});
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateParent {
+    Settings,
+    Library,
+}
+
+// Some(key) means a visible, non-minimized window that can accept a sheet.
+fn preferred_update_parent(settings: Option<bool>, library: Option<bool>) -> Option<UpdateParent> {
+    match (settings, library) {
+        (Some(true), _) => Some(UpdateParent::Settings),
+        (_, Some(true)) => Some(UpdateParent::Library),
+        (Some(false), _) => Some(UpdateParent::Settings),
+        (_, Some(false)) => Some(UpdateParent::Library),
+        (None, None) => None,
+    }
+}
+
+fn update_candidate(window: &NSWindow) -> Option<bool> {
+    (window.isVisible() && !window.isMiniaturized() && window.attachedSheet().is_none()).then(|| window.isKeyWindow())
+}
+
+// This action can come from the separate Settings window or the menu-bar-only app.
+pub(super) fn updater_notice(message: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let parent = UI.with_borrow(|ui| {
+        let ui = ui.as_ref()?;
+        let settings = ui.settings.as_ref().map(|settings| &*settings.window);
+        let library = &*ui.window;
+        match preferred_update_parent(settings.and_then(update_candidate), update_candidate(library))? {
+            UpdateParent::Settings => ui.settings.as_ref().map(|settings| settings.window.clone()),
+            UpdateParent::Library => Some(ui.window.clone()),
+        }
+    });
+    present(&warning(mtm, message), parent, |_| {});
 }
 
 fn agreed_request(request: &Request) -> Option<Request> {
@@ -578,6 +624,10 @@ pub fn delete_style() {
 }
 
 pub fn add_files(mtm: MainThreadMarker, directories: bool) {
+    if super::playlists::active() {
+        notice(super::playlists::IMPORT_FIRST);
+        return;
+    }
     let Some((window, target)) = UI.with_borrow(|slot| {
         let ui = slot.as_ref()?;
         Some((ui.window.clone(), ui.import_target()?))
@@ -643,6 +693,10 @@ pub fn choose_scene_files(mtm: MainThreadMarker) {
 }
 
 pub fn download_sheet(mtm: MainThreadMarker) {
+    if super::playlists::active() {
+        notice(super::playlists::IMPORT_FIRST);
+        return;
+    }
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&ns("Add from Video Link"));
     alert.setInformativeText(&ns(
@@ -678,6 +732,17 @@ pub fn download_sheet(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_warning_prefers_the_key_window_and_uses_standalone_when_neither_can_host_a_sheet() {
+        use UpdateParent::{Library, Settings};
+        assert_eq!(preferred_update_parent(Some(true), Some(false)), Some(Settings));
+        assert_eq!(preferred_update_parent(Some(false), Some(true)), Some(Library));
+        assert_eq!(preferred_update_parent(Some(false), Some(false)), Some(Settings));
+        assert_eq!(preferred_update_parent(Some(false), None), Some(Settings));
+        assert_eq!(preferred_update_parent(None, Some(false)), Some(Library));
+        assert_eq!(preferred_update_parent(None, None), None);
+    }
 
     #[test]
     fn folder_deletion_confirmation_tracks_members_and_privacy_not_their_order() {

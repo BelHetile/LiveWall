@@ -12,7 +12,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_foundation::{NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol};
 
-use crate::model::{FolderId, ItemId};
+use crate::model::{FolderId, ItemId, PlaylistId};
 use crate::ui::palette::Theme;
 use crate::ui::state::{
     Filter, Page, TAG_DELETE_FOLDER, TAG_HIDE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER, TAG_RENAME_FOLDER,
@@ -34,6 +34,9 @@ pub enum Place {
     Page(Page),
     Folder(FolderId),
     Folders,
+    Playlists,
+    Playlist(PlaylistId),
+    NewPlaylist,
 }
 
 pub struct Entry {
@@ -50,7 +53,7 @@ impl Entry {
     }
 
     fn heading(&self) -> bool {
-        return self.place == Place::Folders;
+        return matches!(self.place, Place::Folders | Place::Playlists);
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -134,12 +137,12 @@ define_class!(
 
         #[unsafe(method(tableView:shouldSelectRow:))]
         fn selectable(&self, _table: &NSTableView, row: NSInteger) -> bool {
-            self.place(row).is_some_and(|place| place != Place::Folders)
+            self.place(row).is_some_and(|place| !matches!(place, Place::Folders | Place::Playlists))
         }
 
         #[unsafe(method(tableView:heightOfRow:))]
         fn height(&self, _table: &NSTableView, row: NSInteger) -> CGFloat {
-            if self.place(row) == Some(Place::Folders) { HEADING } else { ROW }
+            if self.place(row).is_some_and(|place| matches!(place, Place::Folders | Place::Playlists)) { HEADING } else { ROW }
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
@@ -183,7 +186,9 @@ impl ListSource {
     }
 
     fn taker(&self, row: NSInteger) -> Option<(AcceptDrop, Place)> {
-        let place = self.place(row).filter(|place| matches!(place, Place::Folder(_) | Place::Page(Page::Library)))?;
+        let place = self
+            .place(row)
+            .filter(|place| matches!(place, Place::Folder(_) | Place::Playlist(_) | Place::Page(Page::Library)))?;
         return Some((self.ivars().manners.take?, place));
     }
 
@@ -355,9 +360,13 @@ impl Sidebar {
     }
 
     pub fn sync(&self, library: &Library, filter: &Filter, page: Page) {
-        let selected = match (page, filter.folder.and_then(|folder| library.folder_ids.get(folder)).copied()) {
-            (Page::Library, Some(folder)) => Place::Folder(folder),
-            (page, _) => Place::Page(page),
+        let selected = if matches!(page, Page::Library | Page::Stage) && filter.playlist.is_some() {
+            filter.playlist.map_or(Place::Page(Page::Library), Place::Playlist)
+        } else {
+            match (page, filter.folder.and_then(|folder| library.folder_ids.get(folder)).copied()) {
+                (Page::Library, Some(folder)) => Place::Folder(folder),
+                (page, _) => Place::Page(page),
+            }
         };
         self.list.fill(entries(library), selected);
     }
@@ -405,11 +414,30 @@ fn entries(library: &Library) -> Vec<Entry> {
         }
         entries.push(entry);
     }
+    entries.push(Entry::new(Place::Playlists, crate::i18n::tr("Playlists"), String::new(), "list.bullet"));
+    for list in &library.playlists {
+        entries.push(Entry::new(
+            Place::Playlist(list.id),
+            list.name.clone(),
+            count(list.items.len()),
+            "music.note.list",
+        ));
+    }
+    entries.push(Entry::new(Place::NewPlaylist, crate::i18n::tr("New Playlist…"), String::new(), "plus"));
     return entries;
 }
 
 fn choose(place: Place) {
-    later(move |ui, mtm| ui.go(mtm, place));
+    if place == Place::NewPlaylist {
+        later(|ui, _| ui.sidebar.sync(&ui.library, &ui.filter, ui.pages.page));
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                super::playlists::create(mtm, None);
+            }
+        });
+    } else {
+        later(move |ui, mtm| ui.go(mtm, place));
+    }
 }
 
 fn take(place: Place, item: ItemId) {
@@ -417,6 +445,11 @@ fn take(place: Place, item: ItemId) {
 }
 
 fn folder_menu(mtm: MainThreadMarker, place: Place) -> Vec<Retained<NSMenuItem>> {
+    if let Place::Playlist(id) = place {
+        return UI.with_borrow(|slot| {
+            slot.as_ref().map_or_else(Vec::new, |ui| super::playlists::list_menu(mtm, &ui.library, id, &ui.actions))
+        });
+    }
     let Place::Folder(folder) = place else { return Vec::new() };
     return UI.with_borrow(|ui| {
         let Some(ui) = ui.as_ref() else { return Vec::new() };

@@ -136,8 +136,8 @@ impl Toolbar {
     }
 
     // Sorting, the layout and the search are about the library; other pages have nothing to sort.
-    pub fn enable(&self, library: bool) {
-        self.sort.setEnabled(library);
+    pub fn enable(&self, library: bool, playlist: bool) {
+        self.sort.setEnabled(library && !playlist);
         self.layout.setEnabled(library);
         self.search.setEnabled(library);
     }

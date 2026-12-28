@@ -10,6 +10,8 @@ Builds LiveWall.app from source.
 
 LIVEWALL_VERSION=2.1.0 scripts/build.sh   sets the version shown in About.
 LIVEWALL_BUILD=42 scripts/build.sh        sets the build number (default: commit count).
+LIVEWALL_SPARKLE_ARCHIVE=/path/to/official.tar.xz  uses the pinned archive offline.
+LIVEWALL_SPARKLE_PUBLIC_KEY=<public-key>  enables the signed release appcast (default: disabled).
 EOF
 }
 
@@ -54,11 +56,20 @@ cp -R LICENSES "$APP/Contents/Resources/"
 iconutil -c icns resources/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
+# Native Sparkle is always bundled from the checksum-verified distribution.
+# Only an explicitly configured public key enables the fixed production feed.
+source scripts/sparkle.sh
+DISTRIBUTION="$(sparkle_prepare)"
+trap 'sparkle_cleanup "$DISTRIBUTION"' EXIT
+sparkle_embed "$APP" "$DISTRIBUTION"
+sparkle_configure "$APP/Contents/Info.plist"
+sparkle_cleanup "$DISTRIBUTION"
+trap - EXIT
 plutil -lint -s "$APP/Contents/Info.plist"
 
 codesign --force --sign - "$APP/Contents/MacOS/lwctl"
 codesign --force --sign - "$APP"
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict "$APP"
 echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 
 [[ "$INSTALL" == 1 ]] || exit 0

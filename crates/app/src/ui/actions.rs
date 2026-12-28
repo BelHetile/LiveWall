@@ -389,9 +389,41 @@ define_class!(
             }
         }
 
+        #[unsafe(method(newPlaylist:))]
+        fn new_playlist(&self, _sender: Option<&AnyObject>) {
+            super::playlists::create(self.mtm(), None);
+        }
+
+        #[unsafe(method(newPlaylistWithItem:))]
+        fn new_playlist_with_item(&self, sender: &NSMenuItem) {
+            if let Some(id) = widgets::menu_id(sender) {
+                super::playlists::create(self.mtm(), Some(id));
+            }
+        }
+
+        #[unsafe(method(playlistAction:))]
+        fn playlist_action(&self, sender: &NSMenuItem) {
+            super::playlists::handle(self.mtm(), sender);
+        }
+
+        #[unsafe(method(showPlaylistActions:))]
+        fn show_playlist_actions(&self, button: &NSButton) {
+            super::playlists::show_menu(button);
+        }
+
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: Option<&AnyObject>) {
             update(|ui, mtm| ui.show_settings(mtm, None));
+        }
+
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            super::updates::check(self.mtm());
+        }
+
+        #[unsafe(method(automaticUpdateChecks:))]
+        fn automatic_update_checks(&self, sender: &NSSwitch) {
+            super::updates::toggle(self.mtm(), sender);
         }
 
         #[unsafe(method(listen:))]
@@ -659,7 +691,11 @@ define_class!(
     unsafe impl NSMenuItemValidation for Actions {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            validate(item)
+            if item.action() == Some(sel!(checkForUpdates:)) {
+                super::updates::menu_enabled(self.mtm(), item)
+            } else {
+                validate(item)
+            }
         }
     }
 

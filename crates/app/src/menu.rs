@@ -1,9 +1,9 @@
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+    NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 use serde::Serialize;
@@ -13,6 +13,7 @@ use crate::i18n::Strings;
 
 const STATUS_ICON: &[u8] = include_bytes!("../../../resources/status-icon@2x.png");
 const STATUS_ICON_POINTS: f64 = 18.0;
+const CHECK_UPDATES_TAG: isize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(isize)]
@@ -55,7 +56,21 @@ define_class!(
 
     unsafe impl NSObjectProtocol for MenuTarget {}
 
+    unsafe impl NSMenuDelegate for MenuTarget {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            if let Some(item) = menu.itemWithTag(CHECK_UPDATES_TAG) {
+                item.setEnabled(crate::ui::updates::menu_enabled(self.mtm(), &item));
+            }
+        }
+    }
+
     impl MenuTarget {
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            crate::ui::updates::check(self.mtm());
+        }
+
         #[unsafe(method(menuAction:))]
         fn menu_action(&self, sender: Option<&NSMenuItem>) {
             if let Some(action) = sender.and_then(|item| MenuAction::from_tag(item.tag())) {
@@ -93,6 +108,7 @@ pub struct Menu {
     random: Retained<NSMenuItem>,
     mute: Retained<NSMenuItem>,
     login: Retained<NSMenuItem>,
+    updates: Retained<NSMenuItem>,
     quit: Retained<NSMenuItem>,
 }
 
@@ -104,6 +120,7 @@ impl Menu {
         let target = MenuTarget::new(mtm);
         let root = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("LiveWall"));
         root.setAutoenablesItems(false);
+        root.setDelegate(Some(ProtocolObject::from_ref(&*target)));
 
         let title = make_item(mtm, "", None, &target);
         title.setEnabled(false);
@@ -125,6 +142,14 @@ impl Menu {
         let login = make_item(mtm, "", Some(MenuAction::ToggleLaunchAtLogin), &target);
         root.addItem(&login);
         root.addItem(&NSMenuItem::separatorItem(mtm));
+        let updates = make_item(mtm, "", None, &target);
+        updates.setTag(CHECK_UPDATES_TAG);
+        unsafe {
+            updates.setTarget(Some(AsRef::<AnyObject>::as_ref(&*target)));
+            updates.setAction(Some(sel!(checkForUpdates:)));
+        }
+        updates.setEnabled(crate::ui::updates::menu_enabled(mtm, &updates));
+        root.addItem(&updates);
         let quit = make_quit_item(mtm, &target);
         root.addItem(&quit);
 
@@ -142,6 +167,7 @@ impl Menu {
             random,
             mute,
             login,
+            updates,
             quit,
         };
         menu.update(state, strings);
@@ -164,10 +190,12 @@ impl Menu {
         self.mute.setTitle(&NSString::from_str(&if state.muted { strings.get("Unmute") } else { strings.get("Mute") }));
         self.login.setTitle(&NSString::from_str(&strings.get("Launch at login")));
         self.login.setState(if state.launch_at_login { NSControlStateValueOn } else { NSControlStateValueOff });
+        self.updates.setTitle(&NSString::from_str(&strings.get("Check for Updates…")));
         self.quit.setTitle(&NSString::from_str(&strings.get("Quit LiveWall")));
     }
 
     pub fn report(&self) -> MenuReport {
+        self.updates.setEnabled(crate::ui::updates::menu_enabled(self.root.mtm(), &self.updates));
         let mut items = Vec::new();
         for item in &self.root.itemArray().to_vec() {
             if item.isSeparatorItem() {
@@ -247,5 +275,15 @@ fn set_status_icon(status_item: &NSStatusItem, mtm: MainThreadMarker) {
     image.setTemplate(true);
     if let Some(button) = status_item.button(mtm) {
         button.setImage(Some(&image));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updater_menu_tag_cannot_dispatch_a_wallpaper_action() {
+        assert_eq!(MenuAction::from_tag(CHECK_UPDATES_TAG), None);
     }
 }

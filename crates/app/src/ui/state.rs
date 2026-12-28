@@ -1,5 +1,5 @@
 use crate::i18n::{Arg, text, tr, trf};
-use crate::model::{FolderId, ItemId, ItemKind};
+use crate::model::{FolderId, ItemId, ItemKind, PlaylistId};
 use crate::ui::view::{Item, Library, Target};
 use crate::ui::wall::duration;
 
@@ -133,6 +133,7 @@ pub const KINDS: [(Option<ItemKind>, &str); 6] = [
 pub struct Filter {
     pub scope: Scope,
     pub folder: Option<usize>,
+    pub playlist: Option<PlaylistId>,
     pub sort: Sort,
     pub kind: Option<ItemKind>,
     pub query: String,
@@ -156,16 +157,39 @@ impl Filter {
         return self.matches(item, &self.query.trim().to_lowercase()).then_some(index);
     }
 
+    pub fn admits_playlist(&self, library: &Library, item: ItemId) -> bool {
+        self.playlist.is_none_or(|id| library.playlist(id).is_some_and(|list| list.items.contains(&item)))
+    }
+
     // How many wallpapers of every kind the folder and the search leave, whatever kind is chosen now.
     pub fn counts(&self, library: &Library) -> Vec<(Option<ItemKind>, usize)> {
         let query = self.query.trim().to_lowercase();
-        let kinds: Vec<ItemKind> =
-            library.items.iter().filter(|item| self.admits(item, &query)).map(|item| item.kind).collect();
+        let members = self.playlist.map(|id| {
+            library
+                .playlist(id)
+                .map(|list| list.items.iter().copied().collect::<std::collections::HashSet<_>>())
+                .unwrap_or_default()
+        });
+        let kinds: Vec<ItemKind> = library
+            .items
+            .iter()
+            .filter(|item| {
+                members.as_ref().is_none_or(|members| members.contains(&item.id)) && self.admits(item, &query)
+            })
+            .map(|item| item.kind)
+            .collect();
         return tally(&kinds, self.kind);
     }
 
     pub fn visible(&self, library: &Library) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
+        if let Some(id) = self.playlist {
+            let Some(list) = library.playlist(id) else { return Vec::new() };
+            return playlist_positions(&list.items, &library.items)
+                .into_iter()
+                .filter(|index| self.matches(&library.items[*index], &query))
+                .collect();
+        }
         let mut indices: Vec<usize> = library
             .items
             .iter()
@@ -184,6 +208,12 @@ impl Filter {
         }
         return indices;
     }
+}
+
+fn playlist_positions(order: &[ItemId], items: &[Item]) -> Vec<usize> {
+    let positions: std::collections::HashMap<_, _> =
+        items.iter().enumerate().map(|(index, item)| (item.id, index)).collect();
+    order.iter().filter_map(|id| positions.get(id).copied()).collect()
 }
 
 // Kinds nobody has are left out, except the chosen one: it must stay in sight to be switched off.
@@ -321,11 +351,26 @@ mod tests {
     }
 
     #[test]
+    fn playlist_order_uses_original_ids_and_omits_inaccessible_or_removed_members() {
+        let mut a = item("Zulu", ItemKind::Video, None);
+        let mut b = item("Alpha", ItemKind::Image, None);
+        let mut c = item("Middle", ItemKind::Gif, None);
+        a.id = uuid::Uuid::from_u128(1);
+        b.id = uuid::Uuid::from_u128(2);
+        c.id = uuid::Uuid::from_u128(3);
+        let order = [c.id, a.id, uuid::Uuid::new_v4(), b.id];
+        assert_eq!(playlist_positions(&order, &[a, b, c]), vec![2, 0, 1]);
+        let a = item("Same title", ItemKind::Video, None);
+        assert!(playlist_positions(&order, &[a]).is_empty(), "a replacement with the same title is not a member");
+    }
+
+    #[test]
     fn selection_survives_only_while_matching_the_library_filter() {
         let items = [item("Video fixture", ItemKind::Video, Some(0)), item("Image fixture", ItemKind::Image, Some(1))];
         let mut filter = Filter {
             scope: Scope::All,
             folder: None,
+            playlist: None,
             sort: Sort::NameAscending,
             kind: None,
             query: String::new(),

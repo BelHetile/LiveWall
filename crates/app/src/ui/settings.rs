@@ -361,6 +361,7 @@ pub struct Settings {
     idle: Vec<Retained<NSView>>,
     recorders: Vec<Retained<RecorderView>>,
     steam: SteamRows,
+    updates: UpdateRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
     placed: Cell<bool>,
@@ -373,8 +374,24 @@ struct SteamRows {
     sign_out: Retained<objc2_app_kit::NSButton>,
 }
 
+struct UpdateRows {
+    check: Retained<objc2_app_kit::NSButton>,
+    automatic: Retained<NSSwitch>,
+}
+
+impl UpdateRows {
+    fn sync(&self, mtm: MainThreadMarker) {
+        let preferences = super::updates::Preferences::read(mtm);
+        // Keep the manual check reachable after a busy session finishes, without polling Sparkle.
+        // The click handler checks current availability again.
+        self.check.setEnabled(preferences.available);
+        preferences.apply(&self.automatic);
+    }
+}
+
 struct General {
     page: Retained<NSView>,
+    updates: UpdateRows,
     pause: Vec<Retained<NSView>>,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
@@ -389,7 +406,7 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, pause, mut switches, mut popups } = general(mtm, location, target);
+        let General { page: general, pause, mut switches, mut popups, updates } = general(mtm, location, target);
         let (scenes, steam, scene_rate, listen, adaptive) = scenes(mtm, target);
         popups.push(scene_rate);
         switches.extend([listen, adaptive]);
@@ -453,6 +470,7 @@ impl Settings {
             idle,
             recorders,
             steam,
+            updates,
             tabs,
             height,
             placed: Cell::new(false),
@@ -460,6 +478,7 @@ impl Settings {
     }
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
+        self.updates.sync(self.window.mtm());
         if let Some(tab) = tab {
             self.tabs.setSelectedTabViewItemIndex(tab);
         }
@@ -869,6 +888,39 @@ fn pair(mtm: MainThreadMarker, knob: &Knob) -> Retained<NSView> {
     return widgets::view(&widgets::stack(mtm, &[&knob.0, &knob.1], false, 8.0));
 }
 
+fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, UpdateRows) {
+    let preferences = super::updates::Preferences::read(mtm);
+    let check = widgets::compact(mtm, "Check Now…", Some(sel!(checkForUpdates:)), Some(target));
+    check.setEnabled(preferences.available);
+    let automatic = NSSwitch::new(mtm);
+    automatic.setControlSize(NSControlSize::Small);
+    automatic.setToolTip(Some(&widgets::ns("Automatically Check for Updates")));
+    unsafe {
+        automatic.setTarget(Some(target));
+        automatic.setAction(Some(sel!(automaticUpdateChecks:)));
+    }
+    preferences.apply(&automatic);
+    let note = if preferences.available {
+        "Install updates only after confirmation."
+    } else {
+        "Updates are not configured for this build."
+    };
+    let card = form(
+        mtm,
+        "Software Updates",
+        &[
+            line(mtm, "Check for Updates", Some(note), &check),
+            line(
+                mtm,
+                "Automatically Check for Updates",
+                Some("Check in the background without installing."),
+                &automatic,
+            ),
+        ],
+    );
+    return (card, UpdateRows { check, automatic });
+}
+
 fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General {
     let login = switch(mtm, LOGIN, target);
     let open_library = switch(mtm, OPEN_LIBRARY, target);
@@ -923,8 +975,10 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(mtm, "Frame Rate Limit", None, &frame_rate),
         ],
     );
+    let (updates_card, updates) = updates_form(mtm, target);
     return General {
-        page: page(mtm, &[&startup, &power, &library]),
+        page: page(mtm, &[&startup, &updates_card, &power, &library]),
+        updates,
         pause,
         switches: vec![login, open_library, dock, master, fullscreen, covered, hot, optimize],
         popups: vec![language, release, frame_rate],

@@ -15,10 +15,19 @@ impl Ui {
         let page = match place {
             Place::Page(Page::Library) => {
                 self.filter.folder = None;
+                self.filter.playlist = None;
                 Page::Library
             }
             Place::Page(Page::Desks) => Page::Desks,
             Place::Page(Page::Workshop) => Page::Workshop,
+            Place::Playlist(id) => {
+                if self.library.playlist(id).is_none() {
+                    return;
+                }
+                self.filter.folder = None;
+                self.filter.playlist = Some(id);
+                Page::Library
+            }
             Place::Folder(id) => {
                 let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
                 if self.library.sealed(index) {
@@ -30,6 +39,7 @@ impl Ui {
                     return;
                 }
                 self.filter.folder = Some(index);
+                self.filter.playlist = None;
                 Page::Library
             }
             _ => return,
@@ -111,6 +121,10 @@ impl Ui {
         if self.library.position(item).is_none() {
             return;
         }
+        if let Place::Playlist(id) = place {
+            super::playlists::drop_item(self, id, item);
+            return;
+        }
         let folder = match place {
             Place::Page(Page::Library) => None,
             Place::Folder(id) => {
@@ -135,6 +149,7 @@ impl Ui {
             return;
         }
         self.filter.folder = None;
+        self.filter.playlist = None;
         self.filter.kind = None;
         self.filter.query.clear();
         self.toolbar.search.setStringValue(&widgets::raw(""));

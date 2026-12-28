@@ -38,6 +38,18 @@ impl ImportTarget {
         return Some(Self { folder: Some(id), visibility: Visibility::from(locked) });
     }
 
+    fn capture_selection(
+        playlist: bool,
+        folder: Option<usize>,
+        ids: &[FolderId],
+        locks: &[FolderLock],
+    ) -> Option<Self> {
+        if playlist {
+            return None;
+        }
+        Self::capture(folder, ids, locks)
+    }
+
     fn validate(self, app: &app::App) -> Result<(), Response> {
         return app::finish_import_destination(app.library(), app.is_unlocked(), self.folder, self.visibility)
             .map_err(|(code, message)| Response::err(code, message));
@@ -135,6 +147,9 @@ fn read(info: &ProtocolObject<dyn NSDraggingInfo>) -> Load {
 }
 
 pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+    if super::playlists::active() {
+        return NSDragOperation::None;
+    }
     let load = read(info);
     let welcome = |file: &String| import::accepts(Path::new(file)) || Path::new(file).is_dir();
     let any = !load.links.is_empty() || load.files.iter().any(welcome);
@@ -142,10 +157,18 @@ pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
 }
 
 pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    if super::playlists::active() {
+        report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
+        return false;
+    }
     return add(read(info), current_target(false));
 }
 
 pub fn open(urls: &[Retained<NSURL>]) {
+    if super::playlists::active() {
+        report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
+        return;
+    }
     add(sorted(urls), current_target(true));
 }
 
@@ -203,7 +226,12 @@ fn link_request(link: String, target: ImportTarget) -> Result<Request, &'static 
 
 impl Ui {
     pub(super) fn import_target(&self) -> Option<ImportTarget> {
-        return ImportTarget::capture(self.filter.folder, &self.library.folder_ids, &self.library.locks);
+        return ImportTarget::capture_selection(
+            self.playlist_page(),
+            self.filter.folder,
+            &self.library.folder_ids,
+            &self.library.locks,
+        );
     }
 
     pub(super) fn add_to(&mut self, paths: Vec<String>, target: ImportTarget) {
@@ -226,6 +254,12 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_playlist_never_captures_unfiled_import_target() {
+        assert_eq!(ImportTarget::capture_selection(true, None, &[], &[]), None);
+        assert_eq!(ImportTarget::capture_selection(false, None, &[], &[]), Some(ImportTarget::UNFILED));
+    }
 
     #[test]
     fn captured_import_destination_never_becomes_unfiled_after_filter_change() {

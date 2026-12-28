@@ -10,6 +10,8 @@ pub mod i18n;
 pub mod jobs;
 #[path = "../app/src/model.rs"]
 pub mod model;
+#[path = "../app/src/playlist.rs"]
+pub mod playlist;
 #[path = "../app/src/random.rs"]
 pub mod random;
 #[path = "../app/src/rules.rs"]

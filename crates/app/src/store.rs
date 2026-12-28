@@ -85,6 +85,50 @@ mod tests {
     }
 
     #[test]
+    fn legacy_library_and_named_playlist_cursor_survive_a_round_trip() {
+        use crate::model::{Assignment, PlaylistEdit};
+        use uuid::Uuid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let id = Uuid::from_u128(17);
+        let legacy = serde_json::json!({
+            "v": 1, "items": [{
+                "id": id, "kind": "image", "path": "wall.png", "title": "Wall",
+                "added_at": "1970-01-01T00:00:00Z"
+            }],
+            "placement": {"default": {"item": id}}
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (mut library, warning) = load::<Library>(&path);
+        assert!(warning.is_none());
+        assert!(!library.normalize_playlists());
+        assert!(library.playlists.is_empty());
+        assert_eq!(library.placement.default.item, Some(id));
+        assert!(library.placement.default.playlist.is_none());
+        let list = library
+            .create_playlist(PlaylistEdit {
+                name: Some("Weekend".into()),
+                items: Some(vec![id]),
+                auto_rotate: Some(false),
+                shuffle: Some(true),
+                interval_minutes: Some(7),
+            })
+            .unwrap();
+        library.placement.default = Assignment { item: Some(id), playlist: Some(list), ..Assignment::default() };
+        library
+            .edit_playlist(list, Some(0), PlaylistEdit { name: Some("Weekends".into()), ..PlaylistEdit::default() })
+            .unwrap();
+        save(&path, &library).unwrap();
+        let (mut loaded, warning) = load::<Library>(&path);
+        assert!(warning.is_none());
+        assert!(!loaded.normalize_playlists());
+        assert_eq!(loaded, library);
+        assert_eq!(loaded.playlist(list).unwrap().revision, 1);
+        assert_eq!(loaded.placement.default.playlist, Some(list));
+    }
+
+    #[test]
     fn settings_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");

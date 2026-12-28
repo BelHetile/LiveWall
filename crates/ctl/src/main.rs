@@ -58,6 +58,8 @@ enum Command {
     Library(LibraryCommand),
     #[command(subcommand)]
     Folder(FolderCommand),
+    #[command(subcommand, about = "Manage named wallpaper playlists and their desktop assignments")]
+    Playlist(PlaylistCommand),
     Apply {
         #[arg(long)]
         item: Option<String>,
@@ -215,6 +217,61 @@ enum LibraryCommand {
         ids: Vec<String>,
         #[arg(long)]
         folder: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaylistCommand {
+    List,
+    Create {
+        name: String,
+        #[arg(long = "item", help = "Wallpaper UUID; repeat in the desired playback order")]
+        items: Vec<String>,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        interval_minutes: u32,
+        #[arg(long)]
+        shuffle: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        auto_rotate: bool,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(
+            long = "item",
+            conflicts_with = "clear_items",
+            help = "Replace members with these UUIDs in order; repeat"
+        )]
+        items: Vec<String>,
+        #[arg(long, conflicts_with = "items", help = "Explicitly remove every member")]
+        clear_items: bool,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        interval_minutes: Option<u32>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        shuffle: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        auto_rotate: Option<bool>,
+        #[arg(long, help = "Reject stale changes when the playlist revision differs")]
+        expected_revision: Option<u64>,
+    },
+    Delete {
+        id: String,
+        #[arg(long, help = "Reject stale deletion when the playlist revision differs")]
+        expected_revision: Option<u64>,
+    },
+    Assign {
+        id: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[arg(long, help = "Explicitly assign the default playlist to all desktop targets")]
+        everywhere: bool,
+    },
+    Unassign {
+        #[command(flatten)]
+        target: TargetArgs,
+        #[arg(long, help = "Explicitly clear playlist assignment on all desktop targets")]
+        everywhere: bool,
     },
 }
 
@@ -419,6 +476,51 @@ fn connect() -> Result<UnixStream, u8> {
     return Ok(stream);
 }
 
+fn playlist_assignment(playlist: Option<String>, target: TargetArgs, everywhere: bool) -> Result<Request, String> {
+    if matches!(target.target, TargetKind::Default) && target.target_id.is_some() {
+        return Err("--target-id is only valid for --target space".into());
+    }
+    let target = target.build()?;
+    if everywhere && target != ApplyTarget::Default {
+        return Err("--everywhere requires --target default".into());
+    }
+    return Ok(Request::PlaylistAssign { playlist, target, everywhere });
+}
+
+fn playlist_request(command: PlaylistCommand) -> Result<Request, String> {
+    let request = match command {
+        PlaylistCommand::List => Request::PlaylistList,
+        PlaylistCommand::Create { name, items, interval_minutes, shuffle, auto_rotate } => {
+            Request::PlaylistCreate { name, items, interval_minutes, shuffle, auto_rotate }
+        }
+        PlaylistCommand::Update {
+            id,
+            name,
+            items,
+            clear_items,
+            interval_minutes,
+            shuffle,
+            auto_rotate,
+            expected_revision,
+        } => {
+            let items = if clear_items { Some(Vec::new()) } else { (!items.is_empty()).then_some(items) };
+            if name.is_none()
+                && items.is_none()
+                && interval_minutes.is_none()
+                && shuffle.is_none()
+                && auto_rotate.is_none()
+            {
+                return Err("playlist update requires at least one change".into());
+            }
+            Request::PlaylistUpdate { id, name, items, interval_minutes, shuffle, auto_rotate, expected_revision }
+        }
+        PlaylistCommand::Delete { id, expected_revision } => Request::PlaylistDelete { id, expected_revision },
+        PlaylistCommand::Assign { id, target, everywhere } => playlist_assignment(Some(id), target, everywhere)?,
+        PlaylistCommand::Unassign { target, everywhere } => playlist_assignment(None, target, everywhere)?,
+    };
+    return Ok(request);
+}
+
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
         Command::Pause => Request::Pause,
@@ -444,6 +546,7 @@ fn build_request(command: Command) -> Result<Request, String> {
             LibraryCommand::Rename { id, title } => Request::LibraryRename { id, title },
             LibraryCommand::Move { ids, folder } => Request::LibraryMove { ids, folder },
         },
+        Command::Playlist(command) => playlist_request(command)?,
         Command::Folder(command) => match command {
             FolderCommand::Create { name } => Request::FolderCreate { name },
             FolderCommand::Rename { id, name } => Request::FolderRename { id, name },
@@ -672,6 +775,85 @@ mod tests {
     fn request(words: &[&str]) -> Request {
         let words = std::iter::once("lwctl").chain(words.iter().copied());
         return build_request(Cli::try_parse_from(words).expect("parse").command).expect("request");
+    }
+
+    #[test]
+    fn playlist_commands_preserve_order_and_distinguish_partial_update_from_clear() {
+        assert_eq!(request(&["playlist", "list"]), Request::PlaylistList);
+        assert_eq!(
+            request(&["playlist", "create", "Rain"]),
+            Request::PlaylistCreate {
+                name: "Rain".into(),
+                items: vec![],
+                interval_minutes: 30,
+                shuffle: false,
+                auto_rotate: true
+            }
+        );
+        assert_eq!(
+            request(&[
+                "playlist",
+                "create",
+                "Night",
+                "--item",
+                "b",
+                "--item",
+                "a",
+                "--interval-minutes",
+                "5",
+                "--shuffle",
+                "--auto-rotate",
+                "false"
+            ]),
+            Request::PlaylistCreate {
+                name: "Night".into(),
+                items: vec!["b".into(), "a".into()],
+                interval_minutes: 5,
+                shuffle: true,
+                auto_rotate: false
+            }
+        );
+        assert_eq!(
+            request(&[
+                "playlist",
+                "update",
+                "p",
+                "--name",
+                "Renamed",
+                "--shuffle",
+                "false",
+                "--expected-revision",
+                "4"
+            ]),
+            Request::PlaylistUpdate {
+                id: "p".into(),
+                name: Some("Renamed".into()),
+                items: None,
+                interval_minutes: None,
+                shuffle: Some(false),
+                auto_rotate: None,
+                expected_revision: Some(4)
+            }
+        );
+        assert!(
+            matches!(request(&["playlist", "update", "p", "--clear-items"]), Request::PlaylistUpdate { items: Some(items), .. } if items.is_empty())
+        );
+        assert_eq!(
+            request(&["playlist", "delete", "p", "--expected-revision", "5"]),
+            Request::PlaylistDelete { id: "p".into(), expected_revision: Some(5) }
+        );
+        assert_eq!(
+            request(&["playlist", "assign", "p", "--everywhere"]),
+            Request::PlaylistAssign { playlist: Some("p".into()), target: ApplyTarget::Default, everywhere: true }
+        );
+        assert_eq!(
+            request(&["playlist", "unassign", "--target", "space", "--target-id", "s"]),
+            Request::PlaylistAssign {
+                playlist: None,
+                target: ApplyTarget::Space { space: "s".into() },
+                everywhere: false
+            }
+        );
     }
 
     #[test]

@@ -9,12 +9,14 @@ mod navigation;
 mod pages;
 pub(crate) mod palette;
 mod player;
+mod playlists;
 mod settings;
 mod sidebar;
 mod signin;
 mod stage;
 mod state;
 mod toolbar;
+pub(crate) mod updates;
 mod view;
 mod wall;
 mod widgets;
@@ -41,7 +43,7 @@ use serde_json::{Value, json};
 
 use crate::app::{self, App};
 use crate::i18n::{Arg, text, tr, trf};
-use crate::model::ItemId;
+use crate::model::{ItemId, PlaylistId};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::actions::Actions;
 use crate::ui::inspector::Inspector;
@@ -94,7 +96,37 @@ struct Ui {
     split: Retained<NSSplitViewController>,
 }
 
+// Visible IDs can disappear without transitioning from unlocked to locked:
+// a public member's folder may become private while the app is already locked.
+fn playlist_projection_lost(
+    unlocked: bool,
+    previous: impl IntoIterator<Item = PlaylistId>,
+    visible: impl IntoIterator<Item = PlaylistId>,
+) -> bool {
+    if unlocked {
+        return false;
+    }
+    let visible: HashSet<_> = visible.into_iter().collect();
+    previous.into_iter().any(|id| !visible.contains(&id))
+}
+
 impl Ui {
+    fn prepare_privacy_projection(&self, library: &Library) -> (bool, bool) {
+        let locked_now = self.library.unlocked && !library.unlocked;
+        let playlist_lost = playlist_projection_lost(
+            library.unlocked,
+            self.library.playlists.iter().map(|list| list.id),
+            library.playlists.iter().map(|list| list.id),
+        );
+        if locked_now || playlist_lost {
+            playlists::cancel_sheet(self);
+        }
+        if playlist_lost {
+            self.wall.discard_playlist_projection();
+        }
+        (locked_now, playlist_lost)
+    }
+
     fn reload(&mut self, mtm: MainThreadMarker) {
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
@@ -113,7 +145,7 @@ impl Ui {
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
         let known: Option<HashSet<ItemId>> =
             self.awaiting.then(|| self.library.items.iter().map(|item| item.id).collect());
-        let locked_now = self.library.unlocked && !library.unlocked;
+        let (locked_now, playlist_lost) = self.prepare_privacy_projection(&library);
         self.library = library;
         self.values = values;
         self.hotkeys = hotkeys;
@@ -121,6 +153,11 @@ impl Ui {
         self.filter.folder = folder
             .and_then(|id| self.library.folder_ids.iter().position(|other| *other == id))
             .filter(|index| !self.library.sealed(*index));
+        if self.filter.playlist.is_some_and(|id| self.library.playlist(id).is_none()) {
+            self.filter.playlist = None;
+            self.selected = None;
+            self.window.setSubtitle(&widgets::raw(""));
+        }
         self.filter.list = appearance.list;
         self.sync_dock(mtm);
         if let Scope::Space(space) = self.filter.scope
@@ -131,15 +168,17 @@ impl Ui {
         let fresh = known.and_then(|known| self.library.items.iter().position(|item| !known.contains(&item.id)));
         if let Some(index) = fresh {
             self.awaiting = false;
-            if self.library.items[index].folder != self.filter.folder {
-                self.filter.folder = None;
+            if self.filter.playlist.is_none() {
+                if self.library.items[index].folder != self.filter.folder {
+                    self.filter.folder = None;
+                }
+                self.filter.query.clear();
+                self.toolbar.search.setStringValue(&ns(""));
+                self.filter.kind = None;
+                self.pages.show(Page::Library);
+                self.selected = Some(index);
+                self.pending_reveal = Some(self.library.items[index].id);
             }
-            self.filter.query.clear();
-            self.toolbar.search.setStringValue(&ns(""));
-            self.filter.kind = None;
-            self.pages.show(Page::Library);
-            self.selected = Some(index);
-            self.pending_reveal = Some(self.library.items[index].id);
         }
         self.selected = self.visible_selection(self.selected);
         let selection_lost = selected.is_some() && self.selected.is_none();
@@ -154,12 +193,16 @@ impl Ui {
                 later(move |ui, mtm| ui.show_settings(mtm, Some(tab)));
             }
         }
-        if !self.seen && locked_now {
-            // Relocking must immediately discard old private artwork/previews, even
-            // when the app is covered. This rare refresh uses metadata only.
+        if !self.seen && (locked_now || playlist_lost) {
+            // Relocking or sealing a formerly visible playlist must immediately
+            // discard private artwork and stale controls even when covered.
             self.release_artwork();
             self.wall.reload(&self.library, &self.filter, &[], None, &self.look.colors);
             self.sidebar.sync(&self.library, &self.filter, self.pages.page);
+            if playlist_lost {
+                self.inspector.refresh(&self.library, &self.filter, &self.look.colors, None, &self.actions);
+                self.inspector_item.setCollapsed(true);
+            }
         } else if !self.seen && selection_lost {
             self.inspector.release_preview();
             self.pages.stage.clear();
@@ -260,11 +303,18 @@ impl Ui {
         }
     }
 
+    fn playlist_page(&self) -> bool {
+        self.filter.playlist.is_some() && matches!(self.pages.page, Page::Library | Page::Stage)
+    }
+
     fn visible_selection(&self, selected: Option<usize>) -> Option<usize> {
         if !matches!(self.pages.page, Page::Library | Page::Stage) {
             return None;
         }
-        return self.filter.visible_selection(&self.library.items, selected);
+        return self
+            .filter
+            .visible_selection(&self.library.items, selected)
+            .filter(|index| self.filter.admits_playlist(&self.library, self.library.items[*index].id));
     }
 
     fn refresh(&mut self, mtm: MainThreadMarker) {
@@ -285,10 +335,20 @@ impl Ui {
             self.pages.show(Page::Library);
         }
         let page = self.pages.page;
-        let subtitle = if page == Page::Desks { desks::summary(&self.library) } else { String::new() };
+        let subtitle = if page == Page::Desks {
+            desks::summary(&self.library)
+        } else if page == Page::Library {
+            self.filter
+                .playlist
+                .and_then(|id| self.library.playlist(id))
+                .map(|list| list.name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.window.setSubtitle(&widgets::raw(&subtitle));
         self.toolbar.sync(mtm, &self.filter, &self.look, &self.actions);
-        self.toolbar.enable(page == Page::Library);
+        self.toolbar.enable(page == Page::Library, self.filter.playlist.is_some());
         self.sidebar.sync(&self.library, &self.filter, page);
         self.pages.tint(&self.library, true);
         let muted = self.values.get("muted").and_then(Value::as_bool).unwrap_or(true);
@@ -781,9 +841,14 @@ fn initial_filter(library: &Library) -> Filter {
             _ => Scope::All,
         };
     let folder = env("LW_UI_FOLDER").and_then(|name| library.folders.iter().position(|folder| *folder == name));
+    let space = match scope {
+        Scope::All => library.current,
+        Scope::Space(space) => space,
+    };
     return Filter {
         scope,
         folder,
+        playlist: folder.is_none().then(|| library.effective_playlist(space)).flatten(),
         sort: Sort::NameAscending,
         kind: None,
         query: env("LW_UI_SEARCH").unwrap_or_default(),
@@ -925,6 +990,7 @@ pub fn relocalize() {
         let tab = old.settings.as_ref().filter(|settings| settings.window.isVisible()).map(settings::Settings::tab);
         let selected = old.selected.and_then(|index| old.library.items.get(index)).map(|item| item.id);
         let folder = old.filter.folder.and_then(|index| old.library.folder_ids.get(index)).copied();
+        let playlist = old.filter.playlist;
         let (scope, sort, kind, query) = (old.filter.scope, old.filter.sort, old.filter.kind, old.filter.query.clone());
         let workshop = old.workshop.as_ref().map(workshop::Workshop::snapshot);
         old.end_sheets();
@@ -948,6 +1014,7 @@ pub fn relocalize() {
             ui.filter.query.clone_from(&query);
             ui.toolbar.search.setStringValue(&widgets::raw(&query));
             ui.filter.folder = folder.and_then(|id| ui.library.folder_ids.iter().position(|other| *other == id));
+            ui.filter.playlist = playlist.filter(|id| ui.library.playlist(*id).is_some());
             ui.selected = selected.and_then(|id| ui.library.position(id));
             ui.inspector_item.setCollapsed(ui.selected.is_none());
             if let Some(snapshot) = workshop {
@@ -978,6 +1045,17 @@ pub fn reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_can_become_hidden_while_global_privacy_is_already_locked() {
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let replacement = uuid::Uuid::from_u128(3);
+        assert!(playlist_projection_lost(false, [a, b], [b, replacement]));
+        assert!(playlist_projection_lost(false, [a, b], [b]));
+        assert!(!playlist_projection_lost(false, [a, b], [b, a]));
+        assert!(!playlist_projection_lost(true, [a, b], [b]));
+    }
 
     #[test]
     fn progress_poll_only_when_a_user_can_observe_it() {

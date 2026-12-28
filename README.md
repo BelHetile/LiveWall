@@ -34,6 +34,13 @@ curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/ins
 The script downloads the latest release, checks it against the release's `SHA256SUMS.txt`, installs it to
 `/Applications` and launches it. Run it again to update.
 
+In an updater-enabled release, use **LiveWall → Check for Updates…** in the application or menu bar menu.
+**Settings → General → Software Updates** also offers a manual check and optional automatic background checks,
+which are off by default. Installation requires your confirmation. If the HTTPS update feed, public key for
+verifying signed update archives or bundled Sparkle framework is not configured, the controls are unavailable; update manually with the
+installer or DMG instead. An older version without the updater needs one manual update to an updater-enabled
+release first.
+
 Or from the DMG:
 
 1. Download `LiveWall.dmg` from the [latest release](https://github.com/BelHetile/LiveWall/releases/latest).
@@ -90,7 +97,13 @@ cd LiveWall
   LiveWall quits, unless **Settings → Privacy → Take Private Wallpapers off the Desktop** is on. Folders lock again when the screen
   locks, the display sleeps, after an idle time or with ⌃⌥⌘X, and can be hidden entirely while locked. This keeps
   wallpapers away from casual glances; the files are not encrypted.
-- **Automatic change:** a new wallpaper on a timer, in order or shuffled.
+- **Automatic change and playlists:** wallpapers can change on a timer, in order or shuffled. Use **New Playlist…**
+  in the sidebar or File menu, drag existing library wallpapers onto a playlist or use **Add to Playlist** from a
+  wallpaper's context menu. Playlist Actions lets you edit its interval (1–1440 minutes), shuffle and automatic
+  rotation and assign it to the default or a specific desktop. The list retains its member order; use Move
+  Earlier/Later in Playlist to reorder. Removing a member or deleting a playlist does not delete media.
+  Import new files into the library first. A playlist with private members is hidden and its rotation and Next/Previous/Random actions are paused while
+  they are locked. Unlocking resumes its rotation on a fresh interval; public-only lists continue.
 - **Menu bar and Dock:** a menu bar item and launch at login. The Dock icon shows only while the library window is
   open; turn off **Settings → General → Show in Dock** to keep LiveWall in the menu bar only.
 - **Appearance:** light, dark or system; six color themes plus a custom accent. Save your own styles, and import

@@ -34,14 +34,15 @@ use crate::platform::spaces::{self, SurfaceKey};
 use crate::platform::system::{self, LoginItemStatus};
 use crate::platform::{auth, cancel_timer, detect, schedule_timer};
 use crate::process;
-use crate::random;
 use crate::rules;
 use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
+mod playlists;
 mod privacy;
 
+pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
@@ -82,7 +83,9 @@ pub enum Event {
     },
     GeometryTick,
     IdleTick,
-    RotateTick,
+    RotateTick {
+        generation: Uuid,
+    },
     UnlockResult {
         success: bool,
         epoch: u64,
@@ -199,7 +202,7 @@ pub struct App {
     unlock_pending: Option<Retained<LAContext>>,
     unlock_epoch: u64,
     idle_timer: Option<Retained<NSTimer>>,
-    rotate_timer: Option<Retained<NSTimer>>,
+    rotation: playlists::Rotation,
     save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
@@ -358,7 +361,8 @@ fn app_name(bundle: &str) -> String {
 
 impl App {
     pub fn new(paths: &Paths, mtm: MainThreadMarker) -> (Self, Vec<store::Warning>) {
-        let (library, library_warning) = store::load::<Library>(&paths.library_file());
+        let (mut library, library_warning) = store::load::<Library>(&paths.library_file());
+        let normalized_playlists = library.normalize_playlists();
         let (mut settings, settings_warning) = store::load::<Settings>(&paths.settings_file());
         settings.normalize();
         settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
@@ -402,7 +406,7 @@ impl App {
             unlock_pending: None,
             unlock_epoch: 0,
             idle_timer: None,
-            rotate_timer: None,
+            rotation: playlists::Rotation::default(),
             save_timer: None,
             library,
             settings,
@@ -426,13 +430,15 @@ impl App {
             stopped: false,
             paths: paths.clone(),
         };
+        if app.repair_playlist_assignments() || normalized_playlists {
+            app.persist_library();
+        }
         app.refresh_wallpaper_tint();
         app.register_item_hotkeys();
         app.refresh_scene_files();
         app.sync(false);
         app.refresh_rules();
         app.sync_idle_timer();
-        app.restart_rotation();
         return (app, warnings);
     }
 
@@ -497,7 +503,7 @@ impl App {
             Event::Reply(request, response, serial) => crate::ui::reply(&request, &response, serial),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
-            Event::RotateTick => self.rotate_tick(),
+            Event::RotateTick { generation } => self.rotate_tick(generation),
             Event::VideoLoaded { item, generation } => {
                 let playback = self.playback();
                 if !self.engine.on_video_loaded(item, generation, &self.library, &playback) {
@@ -777,8 +783,10 @@ impl App {
         // Import producers have already validated the destination and assigned
         // it before inserting the item. Optimization never races with a move.
         self.library.items.extend(items);
+        self.repair_playlist_assignments();
         self.persist_library();
         self.reapply();
+        self.restart_rotation();
         for item in queue {
             let _ = self.on_optimize_requested(item);
         }
@@ -984,8 +992,10 @@ impl App {
                 }
             }
         }
+        self.repair_playlist_assignments();
         self.persist_library();
         self.reapply();
+        self.restart_rotation();
         // Release only after the actual optimized path and thumbnail ownership are reconciled.
         self.optimize.reconcile(item);
     }
@@ -1287,6 +1297,7 @@ impl App {
         if self.save_timer.take().is_some() {
             self.persist_library();
         }
+        self.rotation.stop();
         self.engine.stop();
         self.engine.restore_desktop();
         process::kill_all();
@@ -1387,6 +1398,7 @@ impl App {
         let playback = self.playback();
         self.engine.sync(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, force_desktop);
+        self.restart_rotation();
         crate::ui::changed();
     }
 
@@ -1552,11 +1564,12 @@ impl App {
         if everywhere {
             for assignment in self.library.placement.spaces.values_mut() {
                 assignment.item = None;
+                assignment.playlist = None;
             }
         }
         self.persist_library();
         self.reapply_with(transition);
-        self.restart_rotation();
+        self.restart_rotation_for(target);
         return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
     }
 
@@ -1593,6 +1606,10 @@ impl App {
             return;
         }
         self.unlocked = true;
+        if self.repair_playlist_assignments() {
+            self.persist_library();
+        }
+        self.restart_rotation();
         self.reapply();
         self.sync_idle_timer();
         self.sync_menu();
@@ -1617,32 +1634,6 @@ impl App {
 
     fn rotation_settings(&self) -> (bool, u32, bool) {
         return (self.settings.auto_rotate, self.settings.rotate_minutes, self.settings.shuffle);
-    }
-
-    fn restart_rotation(&mut self) {
-        cancel_timer(self.rotate_timer.take());
-        if self.settings.auto_rotate {
-            let interval = f64::from(self.settings.rotate_minutes) * 60.0;
-            self.rotate_timer = Some(schedule_timer(interval, true, || Event::RotateTick));
-        }
-    }
-
-    // Seconds until the wallpaper changes by itself.
-    pub fn next_change(&self) -> Option<f64> {
-        let timer = self.rotate_timer.as_ref().filter(|_| self.settings.auto_rotate)?;
-        return Some(timer.fireDate().timeIntervalSinceNow().max(0.0));
-    }
-
-    fn rotate_tick(&mut self) {
-        let eligible = self.selectable_ids().len();
-        if !rules::should_rotate(self.settings.auto_rotate, self.paused, &self.verdict, eligible) {
-            return;
-        }
-        if privacy::holds_private(&self.library, self.unlocked, &self.settings.privacy) {
-            return;
-        }
-        let selection = if self.settings.shuffle { Selection::Random } else { Selection::Next };
-        let _ = self.select_on(&ApplyTarget::Default, selection, None);
     }
 
     fn deny(&self, request: &Request) -> Option<Response> {
@@ -1940,6 +1931,7 @@ impl App {
                 let removed = self.remove_items(ids);
                 self.persist_library();
                 self.reapply();
+                self.restart_rotation();
                 ok(&serde_json::json!({ "removed": removed }))
             }
             Request::LibraryRename { id, title } => {
@@ -1977,6 +1969,24 @@ impl App {
                 ok(&serde_json::json!({ "id": id.to_string(), "name": name }))
             }
             Request::FolderDelete { id } => self.delete_folder(parse_folder(id)?),
+            Request::PlaylistList => self.playlist_list(),
+            Request::PlaylistCreate { name, items, interval_minutes, shuffle, auto_rotate } => {
+                self.playlist_create(name.clone(), items, *interval_minutes, *shuffle, *auto_rotate)?
+            }
+            Request::PlaylistUpdate { id, name, items, interval_minutes, shuffle, auto_rotate, expected_revision } => {
+                let edit = playlists::playlist_edit_fields(
+                    name.clone(),
+                    items.as_deref(),
+                    *interval_minutes,
+                    *shuffle,
+                    *auto_rotate,
+                )?;
+                self.playlist_edit(id, *expected_revision, edit)?
+            }
+            Request::PlaylistDelete { id, expected_revision } => self.playlist_delete(id, *expected_revision)?,
+            Request::PlaylistAssign { playlist, target, everywhere } => {
+                self.playlist_assign(playlist.as_deref(), target, *everywhere)?
+            }
             Request::FolderLock { id, locked, hidden } => self.set_folder_lock(parse_folder(id)?, *locked, *hidden),
             Request::Lock => {
                 self.lock();
@@ -2281,7 +2291,7 @@ impl App {
                 self.apply_target(next, &target);
                 self.persist_library();
                 self.reapply();
-                self.restart_rotation();
+                self.restart_rotation_for(&target);
             }
         }
         if let Some(lock) = plan.lock {
@@ -2317,7 +2327,11 @@ impl App {
         return self
             .current_space()
             .filter(|space| {
-                self.library.placement.spaces.get(space).is_some_and(|assignment| assignment.item.is_some())
+                self.library
+                    .placement
+                    .spaces
+                    .get(space)
+                    .is_some_and(|assignment| assignment.item.is_some() || assignment.playlist.is_some())
             })
             .map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space });
     }
@@ -2512,21 +2526,13 @@ impl App {
         self.library.placement.shortcut_lock_back =
             self.library.placement.shortcut_lock_back.filter(|lock| !parsed.contains(&lock.item));
         self.library.forget_safe(&parsed);
+        self.library.forget_playlist_items(&parsed);
+        self.repair_playlist_assignments();
         return before - self.library.items.len();
     }
 
     fn apply_target(&mut self, item: Option<ItemId>, target: &ApplyTarget) {
-        match target {
-            ApplyTarget::Default => {
-                self.library.placement.default.item = item;
-                self.library.remember(None, item);
-            }
-            ApplyTarget::Space { space } => {
-                let assignment = self.library.placement.spaces.entry(space.clone()).or_default();
-                assignment.item = item;
-                self.library.remember(Some(space), item);
-            }
-        }
+        self.set_rotation_cursor(item, target, true);
     }
 
     fn selectable_ids(&self) -> Vec<ItemId> {
@@ -2549,23 +2555,7 @@ impl App {
         selection: Selection,
         transition: Option<&proto::Transition>,
     ) -> Response {
-        let ids = self.selectable_ids();
-        if ids.is_empty() {
-            return Response::err(ErrorCode::NotFound, "library is empty");
-        }
-        let space = if let ApplyTarget::Space { space } = target { Some(space.as_str()) } else { None };
-        let current = self.library.resolve(space, self.unlocked);
-        let current = current.and_then(|id| ids.iter().position(|existing| *existing == id));
-        let index = match selection {
-            Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
-            Selection::Previous => current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len()),
-            Selection::Random => random::index_but(ids.len(), current),
-        };
-        self.apply_target(Some(ids[index]), target);
-        self.persist_library();
-        self.reapply_with(transition);
-        self.restart_rotation();
-        return ok(&serde_json::json!({ "item": ids[index].to_string() }));
+        return self.select_on_playlist_or_library(target, selection, transition);
     }
 }
 

@@ -1,0 +1,111 @@
+# Signed in-app updates (Sparkle 2)
+
+LiveWall packages the official Sparkle **2.11.1** framework, including its
+upstream license and third-party notices. `scripts/sparkle.sh prepare` obtains
+the fixed [upstream release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1),
+checks the SHA-256 from the [official release assets](https://github.com/sparkle-project/Sparkle/releases/expanded_assets/2.11.1),
+and validates the framework and signing tool. The framework's symlinks, original
+nested signatures and universal binary are kept intact in the application.
+The host is signed separately and the complete bundle is verified recursively.
+Use `LIVEWALL_SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.1.tar.xz` for an offline build;
+the same checksum is mandatory. The ordinary build caches the verified archive
+below the ignored `build/` directory, not in Git.
+
+## Maintainer setup (required before publishing signed updates)
+
+The default build includes Sparkle but leaves in-app updating **disabled**. No
+production key or production appcast is checked into this repository.
+
+1. On a trusted maintainer Mac, use the verified upstream `bin/generate_keys`
+   tool with a dedicated LiveWall account to provision a modern EdDSA signing
+   key. Follow the [official key setup](https://sparkle-project.org/documentation/)
+   and protect the offline backup. Use the `-x` export option only in a private
+   location when provisioning the release signer. Do not generate a new key
+   every release, use a test key in production, paste a private key into shell
+   arguments, or commit any private material.
+2. In GitHub repository settings, set repository variable
+   `LIVEWALL_SPARKLE_PUBLIC_KEY` to the canonical base64-encoded public key
+   (32 decoded bytes). The signed release build embeds **only this public key**.
+3. Set up a protected GitHub Actions environment named `sparkle-release`, with
+   required maintainer approval and deployment restricted to trusted release
+   tags. Store the exported canonical base64 modern **private seed** in that
+   environment's secret `LIVEWALL_SPARKLE_PRIVATE_KEY`. Do not use a repository-wide
+   signing secret for untrusted branch or PR jobs. Configure branch/tag protection
+   so only maintainers can create release tags on main. If these protections are
+   unavailable, do not enable the production signing job until a secure signer
+   is arranged. No GitHub permissions or settings are configured by the build.
+
+A configured public key without its matching private seed fails publication;
+there is no unsigned fallback. Missing public configuration keeps ordinary
+builds disabled; once the latest stable release contains a signed appcast,
+publication of a new unsigned stable release is refused so the feed cannot
+silently disappear. The signing key is supplied via standard input to the
+pinned Sparkle `sign_update` utility; CryptoKit derives the public key from the
+seed and the generator checks it against the packaged application's key before
+signing. No production keychain or plaintext key file is used by CI. The
+private-seed environment secret is scoped to the tag-only signing step, not the
+compilation, tests, upload artifacts or app bundle.
+
+## Publishing
+
+The production appcast is the fixed HTTPS URL:
+
+```
+https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml
+```
+
+This uses the existing GitHub Releases service; no GitHub Pages deployment or
+additional hosting permission is assumed. The signed appcast contains one stable
+release item, the exact version-pinned ZIP URL, archive length and EdDSA
+signature, internal build number and display version, minimum macOS 15,
+Apple Silicon requirement, and the LiveWall bundle identifier. A short signed
+description links to the full release notes on the corresponding GitHub release;
+JavaScript and package installers are disabled.
+
+* Bump the workspace and lockfile version, add release notes, and tag a validated
+  commit on main (`vMAJOR.MINOR.PATCH`). The app's numeric `CFBundleVersion` is
+  the full-history commit count in CI; never decrease it, rewrite history, or
+  reuse a version tag. Sparkle compares that build number, not just the display
+  version. The signing job requires the new version and build to increase over
+  the prior stable release and verifies the previous signed appcast when present.
+* The ordinary native build and regression job produces `LiveWall-macOS.zip`,
+  `LiveWall.dmg`, `SHA256SUMS.txt` and notes. When opted in, a separate
+  `sparkle-release` approval-gated job checks the exact tag, main ancestry,
+  archive hashes, extracted bundle identity/signature/architecture and prior
+  stable release. It signs and verifies the exact ZIP and appcast using the
+  official tool. It uploads assets into a **draft**, downloads and compares every
+  asset, and publishes as latest only once the complete draft is verified. It
+  refuses to overwrite an existing release or feed. Inspect any retained failed
+  draft before manually resolving it; do not retry an asset replacement over a
+  published signed release.
+* The earlier 2.3.0 build predates Sparkle. Users must manually install the first
+  correctly configured updater-enabled release once; that release can then check
+  for later updates in the app. A successful ordinary unsigned release does not
+  imply in-app updating is available.
+
+The app requires a signed feed bound to its bundle identifier and verifies each
+archive signature **before extraction**. Signed-feed verification failures never
+expire; key rotation and package updates are disabled. Automatic checks start
+off, silent install is disallowed, and system profiling is disabled. A user
+can opt into checking for updates but always approves installation in Sparkle's
+native UI. The signed archive is necessary even for ad-hoc-signed LiveWall
+builds; Developer ID signing/notarization remains a separate distribution
+prerequisite if desired. If the private key is lost, users need a verified
+manual reinstall with a new key; changing the old appcast alone cannot make
+existing installations trust a different key. Publishing a signed old feed can
+withhold an update; it does not authorize downgrading an installed newer build.
+
+## Offline regression fixtures
+
+`scripts/test-sparkle.sh --fixtures-only` tests generation/verification without
+launching or upgrading the production app. The fixture keys are public RFC
+Ed25519 vectors and never deployed. A normal `scripts/test-sparkle.sh` also
+checks the built application's framework, signature, runpath and security plist.
+Use the separate QA host for interactive updater experiments with disposable
+bundles and a local test feed. Never run update-install fixtures against the
+real installed LiveWall or user library.
+
+References: [Sparkle setup](https://sparkle-project.org/documentation/),
+[security customization](https://sparkle-project.org/documentation/customization/),
+[publishing](https://sparkle-project.org/documentation/publishing/), and the
+[pinned Sparkle source release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1).

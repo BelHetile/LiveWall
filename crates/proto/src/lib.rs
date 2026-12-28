@@ -455,6 +455,14 @@ pub fn parse_wave(text: &str) -> Result<[f64; 2], String> {
     return Ok(out);
 }
 
+fn playlist_interval_default() -> u32 {
+    return 30;
+}
+
+fn playlist_auto_rotate_default() -> bool {
+    return true;
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Request {
@@ -498,6 +506,45 @@ pub enum Request {
     LibraryMove {
         ids: Vec<String>,
         folder: Option<String>,
+    },
+    PlaylistList,
+    PlaylistCreate {
+        name: String,
+        #[serde(default)]
+        items: Vec<String>,
+        #[serde(default = "playlist_interval_default")]
+        interval_minutes: u32,
+        #[serde(default)]
+        shuffle: bool,
+        #[serde(default = "playlist_auto_rotate_default")]
+        auto_rotate: bool,
+    },
+    PlaylistUpdate {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        items: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shuffle: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_rotate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    PlaylistDelete {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    PlaylistAssign {
+        #[serde(default)]
+        playlist: Option<String>,
+        target: ApplyTarget,
+        #[serde(default)]
+        everywhere: bool,
     },
     FolderCreate {
         name: String,
@@ -734,8 +781,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn every_request() -> Vec<Request> {
+    fn playlist_requests() -> Vec<Request> {
         return vec![
+            Request::PlaylistList,
+            Request::PlaylistCreate {
+                name: "Evening".into(),
+                items: vec!["a".into(), "b".into()],
+                interval_minutes: 15,
+                shuffle: true,
+                auto_rotate: false,
+            },
+            Request::PlaylistUpdate {
+                id: "p".into(),
+                name: Some("Morning".into()),
+                items: Some(vec![]),
+                interval_minutes: Some(5),
+                shuffle: Some(false),
+                auto_rotate: Some(true),
+                expected_revision: Some(7),
+            },
+            Request::PlaylistUpdate {
+                id: "p".into(),
+                name: None,
+                items: None,
+                interval_minutes: None,
+                shuffle: None,
+                auto_rotate: None,
+                expected_revision: None,
+            },
+            Request::PlaylistDelete { id: "p".into(), expected_revision: Some(8) },
+            Request::PlaylistDelete { id: "p".into(), expected_revision: None },
+            Request::PlaylistAssign { playlist: Some("p".into()), target: ApplyTarget::Default, everywhere: true },
+            Request::PlaylistAssign {
+                playlist: None,
+                target: ApplyTarget::Space { space: "s".into() },
+                everywhere: false,
+            },
+        ];
+    }
+
+    fn every_request() -> Vec<Request> {
+        let mut requests = vec![
             Request::Pause,
             Request::Resume,
             Request::TogglePause,
@@ -832,6 +918,82 @@ mod tests {
             Request::WorkshopFiles { folder: None, consent: true },
             Request::WorkshopSignOut,
         ];
+        requests.extend(playlist_requests());
+        return requests;
+    }
+
+    #[test]
+    fn playlist_wire_defaults_and_ordered_partial_edits_are_additive() {
+        let create = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-create","name":"Rain"}"#).unwrap().request;
+        assert_eq!(
+            create,
+            Request::PlaylistCreate {
+                name: "Rain".into(),
+                items: vec![],
+                interval_minutes: 30,
+                shuffle: false,
+                auto_rotate: true
+            }
+        );
+        let update = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-update","id":"p","items":[],"shuffle":false,"auto-rotate":false,"expected-revision":2}"#).unwrap().request;
+        assert_eq!(
+            update,
+            Request::PlaylistUpdate {
+                id: "p".into(),
+                name: None,
+                items: Some(vec![]),
+                interval_minutes: None,
+                shuffle: Some(false),
+                auto_rotate: Some(false),
+                expected_revision: Some(2)
+            }
+        );
+        let unchanged = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-update","id":"p"}"#).unwrap().request;
+        assert!(matches!(unchanged, Request::PlaylistUpdate { items: None, shuffle: None, auto_rotate: None, .. }));
+        let assigned =
+            decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-assign","playlist":"p","target":"default"}"#)
+                .unwrap()
+                .request;
+        assert_eq!(
+            assigned,
+            Request::PlaylistAssign { playlist: Some("p".into()), target: ApplyTarget::Default, everywhere: false }
+        );
+        let clear = decode::<RequestEnvelope>(
+            br#"{"v":1,"cmd":"playlist-assign","playlist":null,"target":{"space":{"space":"s"}}}"#,
+        )
+        .unwrap()
+        .request;
+        assert_eq!(
+            clear,
+            Request::PlaylistAssign {
+                playlist: None,
+                target: ApplyTarget::Space { space: "s".into() },
+                everywhere: false
+            }
+        );
+        let reordered = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"playlist-update","id":"p","items":["b","a"]}"#)
+            .unwrap()
+            .request;
+        assert!(matches!(reordered, Request::PlaylistUpdate { items: Some(items), .. } if items == ["b", "a"]));
+        // Existing v1 request shapes are unchanged by adding named playlists.
+        assert_eq!(
+            decode::<RequestEnvelope>(br#"{"v":1,"cmd":"apply","item":null,"target":"default"}"#).unwrap().request,
+            Request::Apply { item: None, target: ApplyTarget::Default, transition: None }
+        );
+    }
+
+    #[test]
+    fn malformed_playlist_wire_fields_are_rejected() {
+        for wire in [
+            &br#"{"v":1,"cmd":"playlist-create","name":"x","items":"not-an-array"}"#[..],
+            &br#"{"v":1,"cmd":"playlist-create","name":"x","interval-minutes":-1}"#[..],
+            &br#"{"v":1,"cmd":"playlist-update","id":"p","expected-revision":-1}"#[..],
+            &br#"{"v":1,"cmd":"playlist-update","id":"p","shuffle":"false"}"#[..],
+            &br#"{"v":1,"cmd":"playlist-delete"}"#[..],
+            &br#"{"v":1,"cmd":"playlist-assign","playlist":"p","target":"invalid"}"#[..],
+        ] {
+            assert!(decode::<RequestEnvelope>(wire).is_err());
+        }
     }
 
     #[test]

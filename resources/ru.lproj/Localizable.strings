@@ -1558,5 +1558,111 @@
 	<string>Недопустимое время снимка обоев.</string>
 	<key>Scene snapshots cannot simulate more than 116 seconds.</key>
 	<string>При создании снимка сцены время симуляции не может превышать 116 секунд.</string>
+	<key>Check for Updates…</key>
+	<string>Проверить обновления…</string>
+	<key>Check for Updates</key>
+	<string>Проверить обновления</string>
+	<key>Check Now…</key>
+	<string>Проверить…</string>
+	<key>Automatically Check for Updates</key>
+	<string>Проверять обновления автоматически</string>
+	<key>Software Updates</key>
+	<string>Обновления приложения</string>
+	<key>Updates are not configured for this build.</key>
+	<string>В этой сборке обновления не настроены.</string>
+	<key>The updater is busy.</key>
+	<string>Уже выполняется проверка или обновление.</string>
+	<key>Install updates only after confirmation.</key>
+	<string>Установка только после подтверждения.</string>
+	<key>Check in the background without installing.</key>
+	<string>Проверка в фоне без установки.</string>
+	<key>%ld wallpapers · %@ · %@ · %@</key>
+	<string>Обоев: %ld · %@ · %@ · %@</string>
+	<key>Add files to the library first, then add them to a playlist.</key>
+	<string>Сначала добавьте файлы в библиотеку, затем в плейлист.</string>
+	<key>Add to Playlist</key>
+	<string>Добавить в плейлист</string>
+	<key>All Desktops (replace overrides)</key>
+	<string>Все рабочие столы (заменить назначения)</string>
+	<key>All-desktop assignment requires the default target.</key>
+	<string>Для назначения всем рабочим столам выберите цель по умолчанию.</string>
+	<key>Assign Playlist</key>
+	<string>Назначить плейлист</string>
+	<key>Choose an interval from 1 to 1440 minutes.</key>
+	<string>Выберите интервал от 1 до 1440 минут.</string>
+	<key>Default for Unassigned Desktops</key>
+	<string>По умолчанию для остальных столов</string>
+	<key>Delete Playlist…</key>
+	<string>Удалить плейлист…</string>
+	<key>Delete the playlist “%@”?</key>
+	<string>Удалить плейлист «%@»?</string>
+	<key>Drag wallpapers onto the playlist or use Add to Playlist.</key>
+	<string>Перетащите обои на плейлист или выберите «Добавить в плейлист».</string>
+	<key>Edit Playlist</key>
+	<string>Изменить плейлист</string>
+	<key>Edit Playlist…</key>
+	<string>Изменить плейлист…</string>
+	<key>Enter a playlist name of 1 to 128 characters.</key>
+	<string>Введите название плейлиста длиной от 1 до 128 символов.</string>
+	<key>Every %ld Minutes</key>
+	<string>Каждые %ld мин</string>
+	<key>In Order</key>
+	<string>По порядку</string>
+	<key>Invalid playlist ID.</key>
+	<string>Недопустимый идентификатор плейлиста.</string>
+	<key>Manual</key>
+	<string>Вручную</string>
+	<key>Minutes</key>
+	<string>Минуты</string>
+	<key>Move Earlier in Playlist</key>
+	<string>Переместить выше в плейлисте</string>
+	<key>Move Later in Playlist</key>
+	<string>Переместить ниже в плейлисте</string>
+	<key>New Playlist</key>
+	<string>Новый плейлист</string>
+	<key>New Playlist…</key>
+	<string>Новый плейлист…</string>
+	<key>No playable wallpapers are available.</key>
+	<string>Нет доступных для воспроизведения обоев.</string>
+	<key>No such desktop Space.</key>
+	<string>Этот рабочий стол не существует.</string>
+	<key>No such playlist.</key>
+	<string>Плейлист не найден.</string>
+	<key>Playlist Actions…</key>
+	<string>Действия плейлиста…</string>
+	<key>Playlist name</key>
+	<string>Название плейлиста</string>
+	<key>Playlists</key>
+	<string>Плейлисты</string>
+	<key>Remove from Playlist</key>
+	<string>Удалить из плейлиста</string>
+	<key>Rotate Automatically</key>
+	<string>Автосмена</string>
+	<key>Rotation Interval (minutes)</key>
+	<string>Интервал смены (мин)</string>
+	<key>The playlist changed. Try again.</key>
+	<string>Плейлист изменился. Повторите попытку.</string>
+	<key>The wallpapers stay in your library.</key>
+	<string>Обои останутся в библиотеке.</string>
+	<key>Unassign from %@</key>
+	<string>Снять назначение: %@</string>
+	<key>Unassign from Default</key>
+	<string>Снять назначение по умолчанию</string>
+	<key>Playlist name must contain 1–128 characters.</key>
+	<string>Название плейлиста должно содержать 1–128 символов.</string>
+	<key>Playlist interval must be between 1 and 1440 minutes.</key>
+	<string>Интервал плейлиста должен быть от 1 до 1440 минут.</string>
+	<key>Playlist contains a missing wallpaper.</key>
+	<string>В плейлисте есть отсутствующие обои.</string>
+	<key>Playlist has too many wallpapers.</key>
+	<string>В плейлисте слишком много обоев.</string>
+	<key>Playlist library has too many wallpaper memberships.</key>
+	<string>В библиотеке слишком много связанных с плейлистами обоев.</string>
+	<key>Too many playlists.</key>
+	<string>Слишком много плейлистов.</string>
+	<key>Assigned</key>
+	<string>Назначен</string>
+	<key>Not Assigned</key>
+	<string>Не назначен</string>
 </dict>
 </plist>

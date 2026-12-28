@@ -47,6 +47,7 @@ pub fn main_menu(mtm: MainThreadMarker, actions: &Actions) -> Retained<NSMenu> {
         "LiveWall",
         &[
             menu_item(mtm, "About LiveWall", sel!(orderFrontStandardAboutPanel:), None, 0, None),
+            menu_item(mtm, "Check for Updates…", sel!(checkForUpdates:), Some(target), 0, None),
             NSMenuItem::separatorItem(mtm),
             menu_item(mtm, "Settings…", sel!(showSettings:), Some(target), 0, Some((",", command))),
             menu_item(
@@ -81,6 +82,7 @@ pub fn main_menu(mtm: MainThreadMarker, actions: &Actions) -> Retained<NSMenu> {
             ),
             NSMenuItem::separatorItem(mtm),
             menu_item(mtm, "New Folder…", sel!(folder:), Some(target), TAG_NEW_FOLDER, Some(("n", shift))),
+            menu_item(mtm, "New Playlist…", sel!(newPlaylist:), Some(target), 0, None),
             menu_item(mtm, "Change Folder Icon…", sel!(folderLock:), Some(target), TAG_ICON_FOLDER, None),
             NSMenuItem::separatorItem(mtm),
             menu_item(mtm, "Close Window", sel!(performClose:), None, 0, Some(("w", command))),
@@ -250,6 +252,10 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         move_to.setTitle(&ns("Move to"));
         move_to.setSubmenu(Some(&folders));
         menu.addItem(&move_to);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        for entry in super::playlists::member_menu(mtm, ui, source.id) {
+            menu.addItem(&entry);
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item("Remove from Library…", sel!(delete:), 0));
         return Some(menu);
