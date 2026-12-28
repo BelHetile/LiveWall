@@ -117,6 +117,9 @@ impl App {
                 RECOVERY_REQUIRED
             });
         }
+        if status.error.is_none() {
+            status.error = self.update_install_warning();
+        }
         status
     }
 
@@ -182,6 +185,13 @@ impl App {
         if !self.verify_persistence_owner() {
             return Err(CommitFailure { cause: io::Error::other(RECOVERY_REQUIRED), replaced: false });
         }
+        // Last authority boundary, including callers not using IPC/dispatch.
+        if self.update_install_reserved() {
+            return Err(CommitFailure {
+                cause: io::Error::other(super::update_control::INSTALL_RESERVED),
+                replaced: false,
+            });
+        }
         #[cfg(not(feature = "test-support"))]
         let _ = document;
         #[cfg(feature = "test-support")]
@@ -213,7 +223,7 @@ impl App {
     }
 
     pub(super) fn persist_library_checked(&self) -> bool {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             self.persistence.set_dirty(Document::Library, true);
             self.persistence.save_failed(Document::Library);
             return false;
@@ -225,7 +235,7 @@ impl App {
     }
 
     pub(super) fn persist_settings_checked(&self) -> bool {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             self.persistence.set_dirty(Document::Settings, true);
             self.persistence.save_failed(Document::Settings);
             return false;
@@ -271,6 +281,9 @@ impl App {
     }
 
     pub(super) fn retry_persistence(&mut self) -> Response {
+        if let Some(error) = self.update_mutation_guard() {
+            return error;
+        }
         if self.persistence_status().recovery_required || !self.verify_persistence_owner() {
             return Response::err(ErrorCode::Busy, self.persistence_status().error.unwrap_or(RECOVERY_REQUIRED));
         }

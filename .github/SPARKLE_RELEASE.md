@@ -23,23 +23,26 @@ production key or production appcast is checked into this repository.
    location when provisioning the release signer. Do not generate a new key
    every release, use a test key in production, paste a private key into shell
    arguments, or commit any private material.
-2. In GitHub repository settings, set repository variable
-   `LIVEWALL_SPARKLE_PUBLIC_KEY` to the canonical base64-encoded public key
-   (32 decoded bytes). The signed release build embeds **only this public key**.
-3. Set up a protected GitHub Actions environment named `sparkle-release`, with
-   required maintainer approval and deployment restricted to trusted release
-   tags. Store the exported canonical base64 modern **private seed** in that
-   environment's secret `LIVEWALL_SPARKLE_PRIVATE_KEY`. Do not use a repository-wide
-   signing secret for untrusted branch or PR jobs. Configure branch/tag protection
-   so only maintainers can create release tags on main. If these protections are
-   unavailable, do not enable the production signing job until a secure signer
-   is arranged. No GitHub permissions or settings are configured by the build.
+2. Set up a protected GitHub Actions environment named `sparkle-release`, with
+   required maintainer approval, no administrator bypass and deployment restricted
+   to trusted release tags. Configure tag creation for maintainers only, prevent
+   release tag changes/deletion, and protect main history. After verifying the
+   offline encrypted backup and protections, store the exported canonical base64
+   modern **private seed** in that environment's secret
+   `LIVEWALL_SPARKLE_PRIVATE_KEY`. Never use a repository-wide signing secret.
+3. Only after the protected environment secret is configured, set the repository
+   variable `LIVEWALL_SPARKLE_PUBLIC_KEY` to the matching canonical base64-encoded
+   public key (32 decoded bytes). The signed release build embeds **only this
+   public key**. Do not publish until the signer and protections are verified.
+   No GitHub permissions or settings are configured by the build.
 
-A configured public key without its matching private seed fails publication;
-there is no unsigned fallback. Missing public configuration keeps ordinary
-builds disabled; once the latest stable release contains a signed appcast,
-publication of a new unsigned stable release is refused so the feed cannot
-silently disappear. The signing key is supplied via standard input to the
+The canonical `BelHetile/LiveWall` workflow refuses official publication
+without the configured public key or its matching private seed, including
+before the first signed release. There is no unsigned fallback. Only a
+stable version **tag push** can publish an official release; manual dispatch
+with an empty version remains a read-only test build with updating disabled.
+The optional legacy unsigned upload job is restricted to noncanonical forks.
+The signing key is supplied via standard input to the
 pinned Sparkle `sign_update` utility; CryptoKit derives the public key from the
 seed and the generator checks it against the packaged application's key before
 signing. No production keychain or plaintext key file is used by CI. The
@@ -68,8 +71,10 @@ JavaScript and package installers are disabled.
   reuse a version tag. Sparkle compares that build number, not just the display
   version. The signing job requires the new version and build to increase over
   the prior stable release and verifies the previous signed appcast when present.
-* The ordinary native build and regression job produces `LiveWall-macOS.zip`,
-  `LiveWall.dmg`, `SHA256SUMS.txt` and notes. When opted in, a separate
+* The native build and regression job has read-only repository permissions,
+  does not persist checkout credentials, and uploads `LiveWall-macOS.zip`,
+  `LiveWall.dmg`, `SHA256SUMS.txt` and notes. Only separate publication jobs
+  have repository write permission. For official releases, a separate
   `sparkle-release` approval-gated job checks the exact tag, main ancestry,
   archive hashes, extracted bundle identity/signature/architecture and prior
   stable release. It signs and verifies the exact ZIP and appcast using the
@@ -80,8 +85,8 @@ JavaScript and package installers are disabled.
   published signed release.
 * The earlier 2.3.0 build predates Sparkle. Users must manually install the first
   correctly configured updater-enabled release once; that release can then check
-  for later updates in the app. A successful ordinary unsigned release does not
-  imply in-app updating is available.
+  for later updates in the app. Legacy unsigned fork releases do not enable
+  the official updater.
 
 The app requires a signed feed bound to its bundle identifier and verifies each
 archive signature **before extraction**. Signed-feed verification failures never
@@ -92,8 +97,11 @@ native UI. The signed archive is necessary even for ad-hoc-signed LiveWall
 builds; Developer ID signing/notarization remains a separate distribution
 prerequisite if desired. If the private key is lost, users need a verified
 manual reinstall with a new key; changing the old appcast alone cannot make
-existing installations trust a different key. Publishing a signed old feed can
-withhold an update; it does not authorize downgrading an installed newer build.
+existing installations trust a different key. Immutable Git tags protect the
+source reference, not necessarily the GitHub release asset settings. Signed
+clients reject altered feeds and archives; publication of an old signed feed
+or removal of assets can still withhold an update. Neither authorizes
+downgrading an installed newer build.
 
 ## Offline regression fixtures
 

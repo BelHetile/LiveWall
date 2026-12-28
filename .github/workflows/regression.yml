@@ -50,6 +50,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      - name: Offline release policy and probe fixtures
+        run: |
+          ruby scripts/test-release-policy.rb
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
+
       - name: Strict portable lint
         run: cargo clippy --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --all-targets -- -D warnings
 

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish, e.g. 2.0.1 (empty = test build only)'
+        description: 'Legacy fork release version (empty = test build only; official releases require a tag push)'
         required: false
         default: ''
 
@@ -31,12 +31,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.value }}
       sparkle: ${{ steps.version.outputs.sparkle }}
+      unsigned: ${{ steps.version.outputs.unsigned }}
+    # Compilation, test dependencies and packaging never receive a write token.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Version
         id: version
@@ -45,21 +48,39 @@ jobs:
           SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
         run: |
           SPARKLE=false
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          UNSIGNED=false
+          # Never interpret a manual dispatch from a tag as permission to publish.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
             V="${GITHUB_REF_NAME#v}"
-            if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
-              [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]] || { echo "Signed releases use the canonical repository only." >&2; exit 1; }
-              [[ "$V" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Expected a stable version tag." >&2; exit 1; }
+            if [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]]; then
+              [[ -n "$SPARKLE_PUBLIC_KEY" ]] || { echo "Official releases require the configured signing key; no unsigned fallback." >&2; exit 1; }
+              [[ "$V" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "Expected a stable version tag." >&2; exit 1; }
               SPARKLE=true
+            else
+              [[ -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Signed releases use the canonical repository only." >&2; exit 1; }
+              UNSIGNED=true
             fi
-          elif [[ -n "$INPUT_VERSION" ]]; then
-            [[ -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Signed release publication requires a version tag, not manual dispatch." >&2; exit 1; }
-            V="${INPUT_VERSION#v}"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ -n "$INPUT_VERSION" ]]; then
+              [[ "$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Official release publication requires a signed version tag push, not manual dispatch." >&2; exit 1; }
+              V="${INPUT_VERSION#v}"
+              UNSIGNED=true
+            else
+              V="0.0.0-dev"
+            fi
           else
-            V="0.0.0-dev"
+            echo "Expected a release tag push or a manual test build." >&2
+            exit 1
+          fi
+          if [[ "$UNSIGNED" == true ]]; then
+            # Keep ordinary numeric/prerelease fork versions; prevent multiline
+            # output injection or unsafe tag/asset names from manual input.
+            LEGACY_VERSION='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            [[ ${#V} -le 128 && "$V" =~ $LEGACY_VERSION ]] || { echo "Expected a valid release version." >&2; exit 1; }
           fi
           echo "value=$V" >> "$GITHUB_OUTPUT"
           echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
+          echo "unsigned=$UNSIGNED" >> "$GITHUB_OUTPUT"
           echo "Version: $V; signed in-app updates: $SPARKLE"
 
       - name: Toolchain
@@ -70,6 +91,11 @@ jobs:
 
       - name: Format
         run: cargo fmt --all --check
+
+      - name: Offline release policy and probe fixtures
+        run: |
+          ruby scripts/test-release-policy.rb
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
 
       - name: Lint (including opt-in native test targets)
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
@@ -94,6 +120,8 @@ jobs:
         run: bash scripts/test-sparkle.sh
 
       - name: Check the bundle
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           APP=build/LiveWall.app
           ARCHS="$(lipo -archs "$APP/Contents/MacOS/LiveWall")"
@@ -101,7 +129,8 @@ jobs:
           [[ "$ARCHS" == arm64 ]] || { echo "Expected an arm64 binary"; exit 1; }
           codesign --verify --deep --strict "$APP"
           plutil -lint "$APP/Contents/Info.plist"
-          [[ -x "$APP/Contents/MacOS/lwctl" ]]
+          [[ -x "$APP/Contents/MacOS/lwctl" ]] || { echo "Missing executable lwctl." >&2; exit 1; }
+          [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")" == "$VERSION" && "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$(git rev-list --count HEAD)" ]] || { echo "Built version does not match the candidate." >&2; exit 1; }
 
       - name: Package
         run: |
@@ -138,46 +167,78 @@ jobs:
           } >> build/notes.md
           cat build/notes.md
 
-      - name: Publish GitHub release (in-app updates disabled)
-        if: ${{ steps.version.outputs.sparkle != 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.version != '') }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          TAG="v$VERSION"
-          FILES=(build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt)
-          TAG_SHA="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
-          if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-            echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to publish a different commit." >&2
-            exit 1
-          fi
-          # Never make the stable latest-download feed disappear after an
-          # update-enabled release. Missing signing configuration stops publish.
-          if [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]]; then
-            LATEST_ASSETS="$(gh release view --json assets --jq '.assets[].name')" || { echo "Cannot verify the current stable release." >&2; exit 1; }
-            if grep -Fxq appcast.xml <<< "$LATEST_ASSETS"; then
-              echo "A signed appcast already exists; configure the public key and release signer before publishing." >&2
-              exit 1
-            fi
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; refusing to overwrite published assets." >&2
-            exit 1
-          fi
-          gh release create "$TAG" "${FILES[@]}" \
-            --target "$GITHUB_SHA" \
-            --title "LiveWall $VERSION" \
-            --notes-file build/notes.md
-
       - name: Upload build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: LiveWall-${{ steps.version.outputs.value }}
+          if-no-files-found: error
           path: |
             build/LiveWall-macOS.zip
             build/LiveWall.dmg
             build/SHA256SUMS.txt
             build/notes.md
+
+  # Legacy unsigned publication is available only in noncanonical repositories.
+  # The build above is read-only even for these releases; write permission is
+  # granted only to this upload job, which does not build or run repository code.
+  publish-unsigned:
+    needs: release
+    if: ${{ needs.release.outputs.unsigned == 'true' && needs.release.outputs.sparkle != 'true' && github.repository != 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: LiveWall-${{ needs.release.outputs.version }}
+          path: build/release-candidate
+
+      - name: Validate and publish legacy fork release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Refusing unsigned publication." >&2; exit 1; }
+          LEGACY_VERSION='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ ${#VERSION} -le 128 && "$VERSION" =~ $LEGACY_VERSION ]] || { echo "Invalid release version." >&2; exit 1; }
+          TAG="v$VERSION"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo "Checkout does not match the candidate commit." >&2; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/$TAG" ]] || { echo "Release event tag does not match the candidate." >&2; exit 1; }
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$INPUT_VERSION" && "${INPUT_VERSION#v}" == "$VERSION" ]] || { echo "Manual fork version does not match the candidate." >&2; exit 1; }
+            [[ "$GITHUB_REF" != refs/tags/* || "$GITHUB_REF" == "refs/tags/$TAG" ]] || { echo "Manual fork ref does not match the release tag." >&2; exit 1; }
+          fi
+          TAG_SHA="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
+          if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+            echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to publish a different commit." >&2
+            exit 1
+          fi
+          [[ "$GITHUB_EVENT_NAME" != push || "$TAG_SHA" == "$GITHUB_SHA" ]] || { echo "Tag is missing or does not match the pushed commit." >&2; exit 1; }
+          cd build/release-candidate
+          for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md; do
+            [[ -f "$FILE" && ! -L "$FILE" && -s "$FILE" ]] || { echo "Missing release artifact: $FILE" >&2; exit 1; }
+          done
+          [[ $(wc -l < SHA256SUMS.txt) -eq 2 ]] &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall-macOS\.zip$' SHA256SUMS.txt &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall\.dmg$' SHA256SUMS.txt &&
+            shasum -a 256 -c SHA256SUMS.txt || { echo "Release artifact checksum manifest invalid." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite published assets." >&2
+            exit 1
+          fi
+          ARGS=(--target "$GITHUB_SHA" --title "LiveWall $VERSION" --notes-file notes.md)
+          if [[ -n "$TAG_SHA" ]]; then ARGS+=(--verify-tag); fi
+          gh release create "$TAG" LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt "${ARGS[@]}"
 
   # The private signing seed is an environment secret of this separate tag-only
   # publish job. Configure the sparkle-release environment with required
@@ -185,7 +246,7 @@ jobs:
   # to PR/branch builds, test steps, or arbitrary manual dispatches.
   publish-sparkle:
     needs: release
-    if: ${{ needs.release.outputs.sparkle == 'true' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
+    if: ${{ needs.release.outputs.sparkle == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
     runs-on: macos-15
     environment: sparkle-release
     permissions:
@@ -204,11 +265,12 @@ jobs:
       - name: Validate trusted tag, package and prior stable release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           TAG="v$VERSION"
-          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]] || { echo "Official tag, event, repository or checkout mismatch." >&2; exit 1; }
           [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" == "$VERSION" ]] || { echo "Tag and Cargo version mismatch." >&2; exit 1; }
           git fetch --no-tags --no-recurse-submodules origin refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Release tag must be on main." >&2; exit 1; }
@@ -221,7 +283,7 @@ jobs:
           (cd "$CANDIDATE" && [[ $(wc -l < SHA256SUMS.txt) -eq 2 ]] &&
             grep -Eq '^[0-9a-f]{64}  LiveWall-macOS\.zip$' SHA256SUMS.txt &&
             grep -Eq '^[0-9a-f]{64}  LiveWall\.dmg$' SHA256SUMS.txt &&
-            shasum -a 256 -c SHA256SUMS.txt)
+            shasum -a 256 -c SHA256SUMS.txt) || { echo "Release artifact checksum manifest invalid." >&2; exit 1; }
           # Validate every ZIP member, local header and contained symbolic link
           # before extraction in the protected signer environment.
           python3 scripts/sparkle-appcast.py --preflight-archive "$CANDIDATE/LiveWall-macOS.zip"
@@ -229,13 +291,13 @@ jobs:
           ditto -x -k "$CANDIDATE/LiveWall-macOS.zip" "$CANDIDATE/extracted"
           APP="$CANDIDATE/extracted/LiveWall.app"
           codesign --verify --deep --strict "$APP"
-          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]]
+          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]] || { echo "Extracted release binaries must be arm64." >&2; exit 1; }
           plutil -lint "$APP/Contents/Info.plist"
           [[ "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$(git rev-list --count HEAD)" ]] || { echo "Release build number must match the commit count." >&2; exit 1; }
           # The first update-enabled release follows an existing ordinary
           # release. Subsequent releases must also verify the prior signed feed.
           PRIOR_TAG="$(gh release view --json tagName --jq .tagName)"
-          [[ "$PRIOR_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$PRIOR_TAG" != "$TAG" ]]
+          [[ "$PRIOR_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$PRIOR_TAG" != "$TAG" ]] || { echo "Expected a different prior stable release tag." >&2; exit 1; }
           PRIOR_SHA="$(git rev-parse "refs/tags/$PRIOR_TAG^{commit}")"
           git merge-base --is-ancestor "$PRIOR_SHA" "$GITHUB_SHA" || { echo "Prior stable release is not an ancestor." >&2; exit 1; }
           printf '%s\n' "$PRIOR_TAG" > "$CANDIDATE/previous-tag.txt"
@@ -272,6 +334,7 @@ jobs:
       - name: Publish one immutable, complete signed release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail

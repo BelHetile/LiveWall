@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,30 @@ use tokio::task::JoinHandle;
 
 pub const ESCALATION: Duration = Duration::from_secs(3);
 const EVICT_AFTER: Duration = Duration::from_mins(10);
+
+/// Terminal reports alone do not prove a queued/cancelled worker has left
+/// its critical section. Count ownership from enqueue through actual task drop.
+#[derive(Default)]
+pub struct Flights(Arc<AtomicUsize>);
+
+pub struct Flight(Arc<AtomicUsize>);
+
+impl Flights {
+    pub fn begin(&self) -> Flight {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Flight(Arc::clone(&self.0))
+    }
+
+    pub fn idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub trait Lifecycle: Clone + Send + 'static {
     fn queued() -> Self;
@@ -54,6 +79,10 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
 
     pub fn status(&self, key: &K) -> Option<S> {
         return self.records.lock().ok()?.get(key).map(|record| record.state.clone());
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.records.lock().is_ok_and(|records| records.values().all(|record| record.state.is_terminal()))
     }
 
     pub fn snapshot(&self) -> Vec<(K, S)> {
@@ -223,6 +252,31 @@ mod tests {
         fn is_terminal(&self) -> bool {
             *self == Self::Cancelled
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_report_does_not_prove_queued_worker_has_exited() {
+        let jobs = Registry::<u8, State>::new(Handle::current());
+        let flights = Flights::default();
+        assert!(jobs.is_idle() && flights.idle());
+        assert!(jobs.insert(1));
+        let first = flights.begin();
+        assert!(!jobs.is_idle() && !flights.idle());
+        jobs.cancel(&1);
+        assert!(jobs.is_idle() && !flights.idle());
+        let second = flights.begin();
+        drop(first);
+        assert!(!flights.idle());
+        drop(second);
+        assert!(jobs.is_idle() && flights.idle());
+        assert!(jobs.insert(2));
+        let staged = flights.begin();
+        jobs.set_state(&2, State::Running);
+        drop(staged);
+        // Worker is done but its main-thread publication hasn't settled.
+        assert!(flights.idle() && !jobs.is_idle());
+        jobs.finish(&2, State::Cancelled);
+        assert!(flights.idle() && jobs.is_idle());
     }
 
     #[tokio::test]

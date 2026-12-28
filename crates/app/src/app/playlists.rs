@@ -511,7 +511,7 @@ fn report(library: &Library, unlocked: bool) -> Report<'_> {
 
 impl App {
     pub(super) fn repair_playlist_assignments(&mut self) -> bool {
-        repair_assignments(&mut self.library, self.unlocked)
+        !self.update_install_reserved() && repair_assignments(&mut self.library, self.unlocked)
     }
 
     fn rotation_plans(&self) -> BTreeMap<Target, Plan> {
@@ -519,7 +519,7 @@ impl App {
     }
 
     fn sync_rotations(&mut self, reset: &[Target]) -> bool {
-        if self.stopped || self.storage_busy() {
+        if self.stopped || self.mutation_busy() {
             return false;
         }
         let plans = self.rotation_plans();
@@ -713,13 +713,16 @@ impl App {
     pub(super) fn rotate_tick(&mut self, generation: Uuid) {
         let now = Instant::now();
         let Some(due) = self.rotation.due(generation, now) else { return };
-        if self.stopped || self.storage_busy() {
+        if self.stopped || self.mutation_busy() {
             return;
         }
         self.advance_rotations(due, now, None);
     }
 
     pub(super) fn playlist_video_ended(&mut self, token: ItemId) {
+        if self.mutation_busy() {
+            return;
+        }
         let target = self
             .rotation
             .slots
@@ -1055,7 +1058,7 @@ impl App {
     }
 
     pub(super) fn run_playlist_hotkey(&mut self, id: PlaylistId) {
-        if self.shortcut_recording || (!self.unlocked && self.library.playlist_private(id)) {
+        if self.mutation_busy() || self.shortcut_recording || (!self.unlocked && self.library.playlist_private(id)) {
             return;
         }
         let target = self.current_target();

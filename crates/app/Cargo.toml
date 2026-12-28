@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "LiveWall"
 path = "src/main.rs"
 
+[[bin]]
+name = "LiveWallStaging"
+path = "src/staging_main.rs"
+required-features = ["staging-support"]
+
 [[test]]
 name = "e2e_desktop"
 path = "tests/e2e_desktop.rs"
@@ -30,6 +35,8 @@ harness = false
 
 [features]
 test-support = []
+# Deliberately separate, non-production staging foundation.
+staging-support = ["test-support"]
 
 [lints]
 workspace = true

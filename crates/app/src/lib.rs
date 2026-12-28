@@ -19,6 +19,8 @@ mod playlist;
 mod process;
 mod random;
 mod rules;
+#[cfg(feature = "staging-support")]
+pub mod staging;
 mod steam;
 mod storage;
 mod store;

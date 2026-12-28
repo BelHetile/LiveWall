@@ -44,10 +44,14 @@ mod playlists;
 mod privacy;
 mod references;
 mod storage_control;
+mod update_control;
 
 pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
+pub(crate) use update_control::{
+    UpdateReadiness, UpdateReservation, release_update, reserve_update, update_readiness, update_reservation_ready,
+};
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
 const ICON_PX: usize = 128;
@@ -83,6 +87,10 @@ pub enum Event {
         outcome: Option<Result<crate::storage::StagedMigration, crate::storage::StorageError>>,
     },
     PersistenceRecovery,
+    ToolsInstallDone {
+        response: Response,
+        reply: oneshot::Sender<Response>,
+    },
     ReferenceReconcile,
     ReferenceTick,
     ReferenceChecked {
@@ -257,9 +265,11 @@ pub struct App {
     rotation: playlists::Rotation,
     storage: storage_control::StorageControl,
     persistence: persistence::Persistence,
+    update_control: update_control::UpdateControl,
     references: references::ReferenceWork,
     pending_imports: usize,
     pending_property_copies: usize,
+    pending_tool_installs: usize,
     pending_property_assets: std::collections::HashMap<(ItemId, String), Uuid>,
     save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
@@ -517,6 +527,7 @@ impl App {
             library,
             library_warning,
             storage_control::StorageControl::new(None, Uuid::new_v4()),
+            update_control::UpdateControl::default(),
         )
     }
 
@@ -525,8 +536,15 @@ impl App {
         control: Arc<crate::control::ControlLock>,
         mtm: MainThreadMarker,
     ) -> (Self, Vec<store::Warning>) {
-        let crate::control::Startup { paths, library, owner } = startup;
-        Self::from_parts(&paths, mtm, library, None, storage_control::StorageControl::new(Some(control), owner))
+        let crate::control::Startup { paths, library, owner, installation } = startup;
+        Self::from_parts(
+            &paths,
+            mtm,
+            library,
+            None,
+            storage_control::StorageControl::new(Some(control), owner),
+            update_control::UpdateControl::reopened(installation),
+        )
     }
 
     fn from_parts(
@@ -535,9 +553,10 @@ impl App {
         mut library: Library,
         library_warning: Option<store::Warning>,
         storage: storage_control::StorageControl,
+        update_control: update_control::UpdateControl,
     ) -> (Self, Vec<store::Warning>) {
-        let normalized_playlists = library.normalize_playlists();
-        let (mut settings, settings_warning) = storage.load_settings(&paths.settings_file());
+        let normalized_playlists = !update_control.active() && library.normalize_playlists();
+        let (mut settings, settings_warning) = storage.load_settings(&paths.settings_file(), update_control.active());
         let settings_recovery = settings_warning.as_ref().is_some_and(|warning| warning.backup.is_none());
         settings.normalize();
         settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
@@ -585,9 +604,11 @@ impl App {
             rotation: playlists::Rotation::default(),
             storage,
             persistence: persistence::Persistence::default(),
+            update_control,
             references: references::ReferenceWork::default(),
             pending_imports: 0,
             pending_property_copies: 0,
+            pending_tool_installs: 0,
             pending_property_assets: std::collections::HashMap::new(),
             save_timer: None,
             library,
@@ -620,7 +641,7 @@ impl App {
             app.enter_persistence_recovery();
             app.freeze_persistence();
         }
-        if !app.storage_busy() && (app.repair_playlist_assignments() || normalized_playlists) {
+        if !app.mutation_busy() && (app.repair_playlist_assignments() || normalized_playlists) {
             app.persist_library();
         }
         app.refresh_wallpaper_tint();
@@ -646,6 +667,11 @@ impl App {
             Event::StorageProgress { id } => self.storage_progress(id),
             Event::StorageMigrationDone { id, outcome } => self.finish_storage_migration(id, outcome),
             Event::PersistenceRecovery => self.freeze_persistence(),
+            Event::ToolsInstallDone { response, reply } => {
+                self.pending_tool_installs = self.pending_tool_installs.saturating_sub(1);
+                let _ = reply.send(response);
+                crate::ui::changed();
+            }
             Event::ReferenceReconcile => self.reconcile_reference_changes(),
             Event::ReferenceTick => self.refresh_active_references(),
             Event::ReferenceChecked { key, result } => {
@@ -702,7 +728,7 @@ impl App {
             }
             Event::SaveLibrary => {
                 cancel_timer(self.save_timer.take());
-                if !self.storage_busy() {
+                if !self.mutation_busy() {
                     self.persist_library();
                     self.engine.refresh_desktop(&self.library, false);
                 }
@@ -755,8 +781,15 @@ impl App {
                 }
             }
             Event::SteamAccount { name } => {
-                self.settings.scenes.steam_account = name;
-                self.persist_settings();
+                if self.update_install_reserved() {
+                    // Readiness checked the queue's account against settings.
+                    // Never let an unexpected queued result write under Install.
+                    return;
+                }
+                if self.settings.scenes.steam_account != name {
+                    self.settings.scenes.steam_account = name;
+                    self.persist_settings();
+                }
             }
             Event::Reply(request, response, serial) => crate::ui::reply(&request, &response, serial),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
@@ -950,6 +983,12 @@ impl App {
         }
         if !storage_control::request_allowed(&request)
             && let Some(error) = self.storage_guard()
+        {
+            let _ = reply.send(error);
+            return;
+        }
+        if !update_control::request_allowed(&request)
+            && let Some(error) = self.update_mutation_guard()
         {
             let _ = reply.send(error);
             return;
@@ -1597,11 +1636,13 @@ impl App {
             return;
         }
         let tools_dir = self.paths.tools_dir();
-        self.reply_with(reply, async move {
-            return match tools::install(kind, &tools_dir).await {
+        self.pending_tool_installs += 1;
+        self.handle.spawn(async move {
+            let response = match tools::install(kind, &tools_dir).await {
                 Ok(path) => ok(&serde_json::json!({ "tool": kind, "path": path.to_string_lossy() })),
                 Err(message) => Response::err(ErrorCode::ToolMissing, message),
             };
+            post(Event::ToolsInstallDone { response, reply });
         });
     }
 
@@ -1720,7 +1761,7 @@ impl App {
     }
 
     pub fn run_hotkey(&mut self, action: HotkeyAction) {
-        if self.storage_busy() && action != HotkeyAction::Lock {
+        if self.mutation_busy() && action != HotkeyAction::Lock {
             return;
         }
         match action {
@@ -1764,7 +1805,7 @@ impl App {
     }
 
     fn run_menu(&mut self, action: MenuAction) {
-        if self.storage_busy()
+        if self.mutation_busy()
             && !matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit)
         {
             return;
@@ -2097,7 +2138,7 @@ impl App {
             Binding::Visible(id) => choices.iter().find(|list| list.id == id).map(|list| list.title.clone()),
             _ => None,
         };
-        let busy = self.storage_busy();
+        let busy = self.mutation_busy();
         let transport = !busy
             && match active {
                 Binding::Sealed => false,
@@ -2610,7 +2651,7 @@ impl App {
     }
 
     pub fn request_unlock(&mut self) {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             return;
         }
         if self.unlocked || self.unlock_pending.is_some() {
@@ -2622,7 +2663,7 @@ impl App {
     }
 
     fn finish_unlock(&mut self, success: bool, epoch: u64) {
-        if epoch != self.unlock_epoch || self.unlock_pending.take().is_none() || !success {
+        if epoch != self.unlock_epoch || self.unlock_pending.take().is_none() || !success || self.mutation_busy() {
             return;
         }
         self.unlocked = true;
@@ -2735,15 +2776,23 @@ impl App {
         }
     }
 
-    pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> String {
+    pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let name = self.settings.appearance.add_style(style, reserved);
         self.settings.appearance.theme.clone_from(&name);
         self.refresh_wallpaper_tint();
-        self.persist_settings();
-        return name;
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
+        ok(&serde_json::json!({ "name": name }))
     }
 
     pub fn import_styles(&mut self, text: &str, reserved: &[&str]) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let styles = match crate::model::Style::import(text) {
             Ok(styles) => styles,
             Err(message) => return Response::err(ErrorCode::Invalid, message),
@@ -2754,17 +2803,27 @@ impl App {
             self.settings.appearance.theme.clone_from(last);
         }
         self.refresh_wallpaper_tint();
-        self.persist_settings();
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
         return ok(&serde_json::json!({ "imported": names }));
     }
 
-    pub fn delete_style(&mut self, name: &str, fallback: &str) -> bool {
+    pub fn delete_style(&mut self, name: &str, fallback: &str) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let removed = self.settings.appearance.remove_style(name, fallback);
         if removed {
             self.refresh_wallpaper_tint();
-            self.persist_settings();
+            if !self.persist_settings_checked() {
+                return Response::err(
+                    ErrorCode::Internal,
+                    self.persistence_status().error.unwrap_or(persistence::UNSAVED),
+                );
+            }
         }
-        return removed;
+        ok(&serde_json::json!({ "removed": removed }))
     }
 
     pub fn set_folder_icon(&mut self, id: FolderId, icon: Option<&str>) -> Response {
@@ -2788,8 +2847,10 @@ impl App {
     }
 
     pub fn import_icon(&self, path: &std::path::Path) -> Result<String, String> {
-        if self.storage_busy() {
-            return Err("Storage migration is in progress.".into());
+        if let Some(error) = self.storage_guard()
+            && let proto::ResponseBody::Err(error) = error.body
+        {
+            return Err(error.message);
         }
         let file = format!("{}.png", Uuid::new_v4());
         crate::media::orient::write_png(path, &self.paths.icons_dir().join(&file), ICON_PX)?;
@@ -2813,19 +2874,25 @@ impl App {
         return files.into_iter().map(|(_, value)| value).collect();
     }
 
-    pub fn remove_icon(&mut self, icon: &str) {
-        if self.storage_busy() {
-            return;
+    pub fn remove_icon(&mut self, icon: &str) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
         }
         let Some(crate::model::Icon::Image(file)) = crate::model::Icon::parse(icon) else {
-            return;
+            return Response::err(ErrorCode::Invalid, "icon must be symbol:<name> or image:<file>.png");
         };
         remove_quietly(&self.paths.icons_dir().join(file));
         if self.library.drop_icon(icon) > 0 {
-            self.persist_library();
+            if !self.persist_library_checked() {
+                return Response::err(
+                    ErrorCode::Internal,
+                    self.persistence_status().error.unwrap_or(persistence::UNSAVED),
+                );
+            }
         } else {
             crate::ui::changed();
         }
+        ok(&serde_json::json!({ "removed": true }))
     }
 
     pub fn reset_item(&mut self, id: ItemId) -> Response {
@@ -3035,6 +3102,11 @@ impl App {
         {
             return error;
         }
+        if !update_control::request_allowed(request)
+            && let Some(error) = self.update_mutation_guard()
+        {
+            return error;
+        }
         if let Some(denied) = self.deny(request) {
             return denied;
         }
@@ -3102,7 +3174,7 @@ impl App {
             Request::Unmute => self.set_muted(false),
             Request::Current => ok(&self.current_report()),
             Request::LibraryList => {
-                if !self.storage_busy() {
+                if !self.mutation_busy() {
                     self.check_list_references();
                 }
                 ok(&self.library_view())
@@ -3409,7 +3481,10 @@ impl App {
         };
     }
 
-    pub fn restore_hotkeys(&mut self) {
+    pub fn restore_hotkeys(&mut self) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let defaults = proto::Hotkeys::default();
         for action in HotkeyAction::ALL {
             let _ = self.apply_binding(action, None);
@@ -3417,10 +3492,16 @@ impl App {
         for action in HotkeyAction::ALL {
             let _ = self.apply_binding(action, defaults.get(action).cloned());
         }
-        self.persist_settings();
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
+        ok(&serde_json::json!({ "restored": true }))
     }
 
     pub fn record_hotkey(&mut self, recording: bool) {
+        if recording && self.mutation_busy() {
+            return;
+        }
         self.shortcut_recording = recording;
         for action in HotkeyAction::ALL {
             if recording {
@@ -3546,7 +3627,7 @@ impl App {
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             return;
         }
         if !self.source_ready(item) {

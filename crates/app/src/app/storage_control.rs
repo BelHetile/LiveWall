@@ -110,8 +110,9 @@ impl StorageControl {
     pub(super) fn load_settings(
         &self,
         path: &std::path::Path,
+        read_only: bool,
     ) -> (crate::model::Settings, Option<crate::store::Warning>) {
-        if let Some(lock) = &self.control { lock.load_settings(path) } else { crate::store::load(path) }
+        if let Some(lock) = &self.control { lock.load_settings(path, read_only) } else { crate::store::load(path) }
     }
 
     pub(super) fn conversion_owner(&self) -> Option<(Arc<ControlLock>, Uuid)> {
@@ -143,6 +144,50 @@ impl StorageControl {
 
     pub(super) fn blocked(&self) -> bool {
         self.phase.blocked()
+    }
+
+    pub(super) fn update_storage_idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle | Phase::Cancelled | Phase::Failed)
+            && self.job.is_none()
+            && self.planning.is_none()
+            && self.ready.is_none()
+    }
+
+    pub(super) fn update_marker(
+        &self,
+        generation: Uuid,
+        from_build: u64,
+        target_build: u64,
+    ) -> crate::control::InstallMarker {
+        crate::control::InstallMarker::new(self.owner, generation, from_build, target_build)
+    }
+
+    pub(super) fn record_update_marker(&self, marker: &crate::control::InstallMarker) -> Result<(), CommitFailure> {
+        let control = self.control.as_ref().ok_or_else(|| CommitFailure {
+            cause: std::io::Error::other("Missing update owner lock."),
+            replaced: false,
+        })?;
+        control.record_install_marker(marker)
+    }
+
+    pub(super) fn update_marker_matches(&self, expected: Option<&crate::control::InstallMarker>) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.install_marker().is_ok_and(|value| value.as_ref() == expected))
+    }
+
+    pub(super) fn clear_update_marker(&self, expected: &crate::control::InstallMarker) -> std::io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .clear_install_marker(expected)
+    }
+
+    pub(super) fn update_journals_clear(&self) -> bool {
+        self.control.as_ref().is_some_and(|control| {
+            control.media_journal::<Value>().is_ok_and(|journal| journal.is_none())
+                && control.privacy_journal::<Value>().is_ok_and(|journal| journal.is_none())
+        })
     }
 
     pub(super) fn cancel_on_shutdown(&self) {
@@ -224,7 +269,7 @@ impl App {
         if !self.verify_persistence_owner() {
             return Some(Response::err(ErrorCode::Internal, super::persistence::RECOVERY_REQUIRED));
         }
-        self.storage_busy().then(|| Response::err(ErrorCode::Busy, FROZEN))
+        self.update_mutation_guard().or_else(|| self.storage_busy().then(|| Response::err(ErrorCode::Busy, FROZEN)))
     }
 
     fn private_storage_locked(&self) -> bool {
@@ -234,23 +279,14 @@ impl App {
     fn storage_jobs_idle(&self) -> bool {
         self.pending_imports == 0
             && self.pending_property_copies == 0
+            && self.pending_tool_installs == 0
             && self.reference_jobs_idle()
             && self.preparing_downloads == 0
             && self.rotating.is_empty()
             && self.pending_thumbnails.borrow().is_empty()
             && self.optimize.is_idle()
-            && self.downloads.reports().iter().all(|job| {
-                matches!(
-                    job.state,
-                    crate::download::Phase::Done | crate::download::Phase::Failed | crate::download::Phase::Cancelled
-                )
-            })
-            && self.workshop.reports().iter().all(|job| {
-                matches!(
-                    job.state,
-                    crate::steam::Phase::Done | crate::steam::Phase::Failed | crate::steam::Phase::Cancelled
-                )
-            })
+            && self.downloads.is_idle()
+            && self.workshop.is_idle()
             && self.engine.storage_idle()
     }
 
@@ -292,7 +328,7 @@ impl App {
         if self.storage.control.is_none() {
             return fail(Response::err(ErrorCode::Internal, "Storage owner lock is unavailable."), reply);
         }
-        if self.storage_busy() || self.storage.phase == Phase::Planning || !self.storage_jobs_idle() {
+        if self.mutation_busy() || self.storage.phase == Phase::Planning || !self.storage_jobs_idle() {
             return fail(Response::err(ErrorCode::Busy, BUSY), reply);
         }
         if self.private_storage_locked() {
@@ -362,7 +398,7 @@ impl App {
             return Response::err(ErrorCode::ConsentRequired, "Review the storage plan and confirm the move.");
         }
         let Ok(id) = Uuid::parse_str(token) else { return Response::err(ErrorCode::Invalid, STALE) };
-        if self.storage_busy() || !self.storage_jobs_idle() {
+        if self.mutation_busy() || !self.storage_jobs_idle() {
             return Response::err(ErrorCode::Busy, BUSY);
         }
         if self.private_storage_locked() {

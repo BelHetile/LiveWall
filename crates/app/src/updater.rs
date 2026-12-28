@@ -4,6 +4,7 @@
 use std::cell::{Cell, OnceCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -14,6 +15,11 @@ use objc2_core_foundation::CFRetained;
 use objc2_foundation::{NSArray, NSBundle, NSError, NSNumber, NSString, NSURL};
 use objc2_security::{SecCSFlags, SecStaticCode, kSecCSCheckNestedCode, kSecCSStrictValidate};
 
+mod driver;
+
+// Public cancellation does not prove the external prepared helper has stopped.
+// Enable production only once the staging acceptance and restart protocol pass.
+const PRODUCTION_INSTALL_VERIFIED: bool = false;
 const SPARKLE_VERSION: &str = "2.11.1";
 const SPARKLE_ID: &str = "org.sparkle-project.Sparkle";
 const APP_ID: &str = "io.github.belhetile.livewall";
@@ -106,13 +112,30 @@ extern_protocol!(
         #[unsafe(method_family = none)]
         #[optional]
         fn profile_keys(&self, updater: &AnyObject) -> Option<Retained<NSArray<NSString>>>;
+
+        #[unsafe(method(updater:mayPerformUpdateCheck:error:))]
+        #[optional]
+        fn may_check(&self, updater: &AnyObject, check: isize, error: *mut *mut NSError) -> bool;
+
+        #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
+        #[optional]
+        fn may_offer(&self, updater: &AnyObject, item: &AnyObject, check: isize, error: *mut *mut NSError) -> bool;
+
+        #[unsafe(method(updater:didFinishUpdateCycleForUpdateCheck:error:))]
+        #[optional]
+        fn finished(&self, updater: &AnyObject, check: isize, error: Option<&NSError>);
     }
 );
+
+struct DelegateIvars {
+    feed: Retained<NSString>,
+    gate: Rc<driver::Gate>,
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Retained<NSString>]
+    #[ivars = DelegateIvars]
     struct FeedDelegate;
 
     unsafe impl NSObjectProtocol for FeedDelegate {}
@@ -121,19 +144,42 @@ define_class!(
         #[unsafe(method_id(feedURLStringForUpdater:))]
         fn feed_url(&self, _updater: &AnyObject) -> Option<Retained<NSString>> {
             // The packaged feed, never a legacy SUFeedURL user-default override.
-            Some(self.ivars().clone())
+            Some(self.ivars().feed.clone())
         }
 
         #[unsafe(method_id(allowedSystemProfileKeysForUpdater:))]
         fn profile_keys(&self, _updater: &AnyObject) -> Option<Retained<NSArray<NSString>>> {
             Some(NSArray::new())
         }
+
+        #[unsafe(method(updater:mayPerformUpdateCheck:error:))]
+        fn may_check(&self, _updater: &AnyObject, check: isize, error: *mut *mut NSError) -> bool {
+            if let Err(reason) = self.ivars().gate.begin(check) {
+                driver::set_error(error, reason);
+                return false.into();
+            }
+            true
+        }
+
+        #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
+        fn may_offer(&self, _updater: &AnyObject, _item: &AnyObject, _check: isize, error: *mut *mut NSError) -> bool {
+            if let Err(reason) = self.ivars().gate.ready_for_offer() {
+                driver::set_error(error, reason);
+                return false.into();
+            }
+            true
+        }
+
+        #[unsafe(method(updater:didFinishUpdateCycleForUpdateCheck:error:))]
+        fn finished(&self, _updater: &AnyObject, check: isize, _error: Option<&NSError>) {
+            self.ivars().gate.terminal(check);
+        }
     }
 );
 
 impl FeedDelegate {
-    fn new(mtm: MainThreadMarker, feed: &str) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(NSString::from_str(feed));
+    fn new(mtm: MainThreadMarker, feed: &str, gate: Rc<driver::Gate>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { feed: NSString::from_str(feed), gate });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -161,7 +207,10 @@ fn valid_policy(lookup: impl Fn(&str) -> Option<f64>) -> bool {
 }
 
 fn production_allowed(bundle_id: &str, profile_override: bool) -> bool {
-    bundle_id == APP_ID && !profile_override && !cfg!(any(test, feature = "test-support"))
+    PRODUCTION_INSTALL_VERIFIED
+        && bundle_id == APP_ID
+        && !profile_override
+        && !cfg!(any(test, feature = "test-support"))
 }
 
 #[cfg(feature = "test-support")]
@@ -234,11 +283,19 @@ fn has_local_signature(app: &Path) -> bool {
     unsafe { code.check_validity(flags, None) == 0 }
 }
 
+fn framework_class(root: &Path, name: &std::ffi::CStr) -> Option<&'static AnyClass> {
+    let class = AnyClass::get(name)?;
+    let bundle = unsafe { NSBundle::bundleForClass(class) };
+    let actual = PathBuf::from(bundle.bundlePath().to_string()).canonicalize().ok()?;
+    actual.starts_with(root).then_some(class)
+}
+
 struct Controller {
     // Retain every part of Sparkle's weak-delegate/controller graph until exit.
     _framework: Retained<NSBundle>,
     _delegate: Retained<FeedDelegate>,
-    standard: Retained<AnyObject>,
+    _driver: Retained<driver::UserDriver>,
+    gate: Rc<driver::Gate>,
     updater: Retained<AnyObject>,
 }
 
@@ -275,7 +332,7 @@ impl Controller {
             tracing::warn!(error = %error.localizedDescription(), "Sparkle could not be loaded");
             return Err("The embedded Sparkle framework could not be loaded.");
         }
-        Self::start(mtm, framework, &root, &feed)
+        Self::start(mtm, framework, &root, &feed, mode)
     }
 
     fn start(
@@ -283,35 +340,32 @@ impl Controller {
         framework: Retained<NSBundle>,
         root: &Path,
         feed: &str,
+        mode: Mode,
     ) -> Result<Self, &'static str> {
-        let class = AnyClass::get(c"SPUStandardUpdaterController").ok_or(UNAVAILABLE)?;
-        let actual = unsafe { NSBundle::bundleForClass(class) };
-        let actual = PathBuf::from(actual.bundlePath().to_string()).canonicalize().map_err(|_| UNAVAILABLE)?;
-        if !actual.starts_with(root)
-            || !class.responds_to(sel!(initWithStartingUpdater:updaterDelegate:userDriverDelegate:))
-            || !class.responds_to(sel!(updater))
-            || !class.responds_to(sel!(checkForUpdates:))
+        let class = framework_class(root, c"SPUUpdater").ok_or(UNAVAILABLE)?;
+        let standard = framework_class(root, c"SPUStandardUserDriver").ok_or(UNAVAILABLE)?;
+        if !class.responds_to(sel!(initWithHostBundle:applicationBundle:userDriver:delegate:))
+            || !class.responds_to(sel!(checkForUpdates))
         {
             return Err(UNAVAILABLE);
         }
-        let delegate = FeedDelegate::new(mtm, feed);
-        let nil: Option<&AnyObject> = None;
-        // SAFETY: selectors and ownership match the pinned Sparkle 2.11.1 API.
-        // Using startUpdater: on the underlying SPUUpdater returns errors instead of
-        // the controller's misconfigured-build alert on application launch.
+        let gate = driver::Gate::new(mode);
+        let delegate = FeedDelegate::new(mtm, feed, gate.clone());
+        let user_driver = driver::UserDriver::new(mtm, standard, gate.clone())?;
+        let bundle = NSBundle::mainBundle();
         let allocated: Allocated<AnyObject> = unsafe { msg_send![class, alloc] };
-        let controller: Option<Retained<AnyObject>> = unsafe {
-            msg_send![allocated, initWithStartingUpdater: false,
-                updaterDelegate: ProtocolObject::<dyn SPUUpdaterDelegate>::from_ref(&*delegate),
-                userDriverDelegate: nil]
+        // SAFETY: pinned public API, both main-thread delegate and driver retained.
+        let updater: Option<Retained<AnyObject>> = unsafe {
+            msg_send![allocated, initWithHostBundle: &*bundle, applicationBundle: &*bundle,
+                userDriver: ProtocolObject::<dyn driver::SPUUserDriver>::from_ref(&*user_driver),
+                delegate: ProtocolObject::<dyn SPUUpdaterDelegate>::from_ref(&*delegate)]
         };
-        let controller = controller.ok_or(UNAVAILABLE)?;
-        let updater: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, updater] };
         let updater = updater.ok_or(UNAVAILABLE)?;
         if [
             sel!(startUpdater:),
             sel!(feedURL),
             sel!(canCheckForUpdates),
+            sel!(sessionInProgress),
             sel!(automaticallyChecksForUpdates),
             sel!(setAutomaticallyChecksForUpdates:),
             sel!(allowsAutomaticUpdates),
@@ -346,11 +400,11 @@ impl Controller {
             }
             return Err("Sparkle could not start.");
         }
-        Ok(Self { _framework: framework, _delegate: delegate, standard: controller, updater })
+        Ok(Self { _framework: framework, _delegate: delegate, _driver: user_driver, gate, updater })
     }
 
     fn can_check(&self) -> bool {
-        unsafe { msg_send![&*self.updater, canCheckForUpdates] }
+        self.gate.checkable() && unsafe { msg_send![&*self.updater, canCheckForUpdates] }
     }
 
     fn automatically_checks(&self) -> bool {
@@ -367,8 +421,13 @@ impl Controller {
         if !self.can_check() {
             return Err(BUSY);
         }
-        let nil: Option<&AnyObject> = None;
-        let () = unsafe { msg_send![&*self.standard, checkForUpdates: nil] };
+        // An existing session may be brought into focus, but this property
+        // is never used as evidence that an external installer terminated.
+        let in_progress: bool = unsafe { msg_send![&*self.updater, sessionInProgress] };
+        if !in_progress {
+            self.gate.ready_for_offer()?;
+        }
+        let () = unsafe { msg_send![&*self.updater, checkForUpdates] };
         Ok(())
     }
 }
@@ -386,6 +445,13 @@ pub fn start(mtm: MainThreadMarker) {
 #[cfg(feature = "test-support")]
 pub fn start_test(mtm: MainThreadMarker) -> Result<(), &'static str> {
     UPDATER.with(|runtime| runtime.initialize(|| Controller::open(mtm, Mode::DisposableTest)))
+}
+
+/// Test-only simulated readiness for the validated disposable minimal host.
+/// Never authorizes a production bundle or the full product's App state.
+#[cfg(feature = "test-support")]
+pub fn set_test_install_ready(_mtm: MainThreadMarker, ready: bool) -> bool {
+    UPDATER.with(|runtime| runtime.current().is_some_and(|controller| controller.gate.set_test_ready(ready)))
 }
 
 /// Prevent new requests during `AppKit` termination without interrupting an

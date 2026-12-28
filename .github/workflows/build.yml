@@ -25,6 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Offline release policy and probe fixtures
+        run: |
+          ruby scripts/test-release-policy.rb
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
+
       - name: Portable core, Workshop, protocol and CLI integration tests
         run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --no-fail-fast -- --test-threads=1
 

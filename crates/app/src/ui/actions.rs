@@ -591,10 +591,7 @@ define_class!(
 
         #[unsafe(method(restoreShortcuts:))]
         fn restore_shortcuts(&self, _sender: Option<&AnyObject>) {
-            submit(|app| {
-                app.restore_hotkeys();
-                return None;
-            });
+            submit(|app| Some(app.restore_hotkeys()));
         }
 
         #[unsafe(method(mode:))]
@@ -638,8 +635,10 @@ define_class!(
 
         #[unsafe(method(removeIcon:))]
         fn remove_icon(&self, sender: &NSMenuItem) {
-            if let Some(icon) = dialogs::picked(sender.tag()) {
-                app::with(|app| app.remove_icon(&icon));
+            if let Some(icon) = dialogs::picked(sender.tag())
+                && let Some(response) = app::with(|app| app.remove_icon(&icon))
+            {
+                super::report(&response);
             }
             NSApplication::sharedApplication(self.mtm()).stopModalWithCode(dialogs::REOPEN_RESPONSE);
         }

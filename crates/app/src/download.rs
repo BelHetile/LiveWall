@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 
 use crate::app::{Event, post};
 use crate::import::{self, StagedDownload};
-use crate::jobs::{self, ESCALATION, Lifecycle, Registry};
+use crate::jobs::{self, ESCALATION, Flights, Lifecycle, Registry};
 use crate::media::probe;
 use crate::process::{PROGRESS_LINE_LIMIT, Process, progress_line};
 
@@ -226,11 +226,12 @@ fn yt_args(spec: &Spec, job_dir: &Path) -> Vec<OsString> {
 pub struct Queue {
     jobs: Registry<String, JobState>,
     handle: Handle,
+    flights: Flights,
 }
 
 impl Queue {
     pub fn new(handle: Handle) -> Self {
-        return Self { jobs: Registry::new(handle.clone()), handle };
+        return Self { jobs: Registry::new(handle.clone()), handle, flights: Flights::default() };
     }
 
     pub fn enqueue(&self, spec: Spec) -> String {
@@ -238,10 +239,16 @@ impl Queue {
         self.jobs.insert(id.clone());
         let jobs = self.jobs.clone();
         let task_id = id.clone();
+        let flight = self.flights.begin();
         self.handle.spawn(async move {
+            let _flight = flight;
             run_job(task_id, spec, jobs).await;
         });
         return id;
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.flights.idle() && self.jobs.is_idle()
     }
 
     pub fn status(&self, id: &str) -> Option<JobState> {

@@ -2350,5 +2350,33 @@
 	<string>Удаление не выполнено. Выберите другие обои и повторите попытку, когда изображения рабочего стола можно будет проверить.</string>
 	<key>macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.</key>
 	<string>macOS не предоставила проверяемый идентификатор рабочего пространства (Space). Живые обои могут продолжать работать, но обновление статичных изображений рабочего стола и экрана блокировки в этом пространстве недоступно.</string>
+	<key>Ready to update.</key>
+	<string>Готово к обновлению.</string>
+	<key>Save your changes before installing an update.</key>
+	<string>Сохраните изменения перед установкой обновления.</string>
+	<key>Resolve storage recovery before installing an update.</key>
+	<string>Завершите восстановление хранилища перед установкой обновления.</string>
+	<key>Finish active operations before installing an update.</key>
+	<string>Дождитесь завершения активных операций перед установкой обновления.</string>
+	<key>An update is being prepared. Finish or cancel the update before making changes.</key>
+	<string>Подготавливается обновление. Завершите или отмените обновление перед внесением изменений.</string>
+	<key>The prepared update could not be verified as stopped. Do not assume it has been cancelled.</key>
+	<string>Не удалось подтвердить остановку подготовленного обновления. Не считайте его отменённым.</string>
+	<key>Ready to Install</key>
+	<string>Готово к установке</string>
+	<key>Install and relaunch LiveWall now, or request cancellation of the prepared update.</key>
+	<string>Установите обновление и перезапустите LiveWall сейчас или запросите отмену подготовленного обновления.</string>
+	<key>Cancel Update</key>
+	<string>Отменить обновление</string>
+	<key>Install and Relaunch</key>
+	<string>Установить и перезапустить</string>
+	<key>Update Status</key>
+	<string>Состояние обновления</string>
+	<key>The update build could not be verified.</key>
+	<string>Не удалось проверить номер сборки обновления.</string>
+	<key>A previous update installation could not be verified. Changes are disabled until update recovery is verified.</key>
+	<string>Не удалось проверить предыдущую установку обновления. Внесение изменений отключено до подтверждения восстановления после обновления.</string>
+	<key>Missing update owner lock.</key>
+	<string>Отсутствует блокировка владельца обновления.</string>
 </dict>
 </plist>

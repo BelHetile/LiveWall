@@ -16,7 +16,7 @@ use workshop::{account, link};
 use crate::app::{self, Event, engine_root};
 use crate::http;
 use crate::import::{self, Transfer};
-use crate::jobs::{ESCALATION, Lifecycle, Registry};
+use crate::jobs::{ESCALATION, Flights, Lifecycle, Registry};
 use crate::media::{probe, thumb};
 use crate::model::{FolderId, Item};
 use crate::process::Process;
@@ -119,6 +119,7 @@ pub struct Queue {
     shared: Shared,
     handle: Handle,
     enqueue_lock: Mutex<()>,
+    flights: Flights,
 }
 
 /// Job-owned import scratch space. Dropping this value (including a cancelled or
@@ -266,7 +267,7 @@ impl Queue {
             account: Arc::new(Mutex::new(account)),
             turn: Arc::new(tokio::sync::Mutex::new(())),
         };
-        return Self { shared, handle, enqueue_lock: Mutex::new(()) };
+        return Self { shared, handle, enqueue_lock: Mutex::new(()), flights: Flights::default() };
     }
 
     pub fn enqueue(&self, spec: Spec) -> Result<String, &'static str> {
@@ -281,7 +282,11 @@ impl Queue {
         let (title, work, folder) = (spec.title.clone(), spec.work.clone(), spec.folder);
         self.shared.jobs.update(&id, |record| (record.title, record.work, record.folder) = (title, work, folder));
         let (shared, task) = (self.shared.clone(), id.clone());
-        self.handle.spawn(async move { run_job(&task, &spec, &shared).await });
+        let flight = self.flights.begin();
+        self.handle.spawn(async move {
+            let _flight = flight;
+            run_job(&task, &spec, &shared).await;
+        });
         return Ok(id);
     }
 
@@ -298,6 +303,14 @@ impl Queue {
 
     pub fn status(&self, id: &str) -> Option<JobReport> {
         return self.shared.jobs.status(&id.to_string()).map(|record| record.report(id));
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.flights.idle() && self.shared.jobs.is_idle()
+    }
+
+    pub(crate) fn account_matches(&self, expected: Option<&str>) -> bool {
+        self.shared.account.lock().is_ok_and(|stored| stored.as_deref() == expected)
     }
 
     pub fn reports(&self) -> Vec<JobReport> {

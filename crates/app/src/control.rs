@@ -24,6 +24,7 @@ const PRIVACY_JOURNAL_LIMIT: u64 = 8 * 1024 * 1024;
 const ARTIFACT_LEDGER: &str = "artifacts.json";
 const ARTIFACT_LEDGER_LIMIT: u64 = 16 * 1024 * 1024;
 const ARTIFACT_MARKER: &str = "artifacts.initialized";
+const INSTALL_MARKER: &str = "update-installation.json";
 const MODE: u32 = 0o600;
 const ROOT_MODE: u32 = 0o700;
 const OWNER_LIMIT: u64 = 4096;
@@ -148,14 +149,21 @@ impl ControlLock {
         if paths.control_dir().canonicalize()? != self.root {
             return Err(invalid("LiveWall control root does not match the locked directory."));
         }
+        // An update hold is never inferred from a missing/corrupt owner or a
+        // later version string. Verify the durable reservation before any
+        // initialization or transaction cleanup.
+        let installation = self.install_marker()?;
+        if let Some(marker) = installation {
+            self.verify_install_marker_owner(marker)?;
+        }
         let (library, owner) = self.load()?;
-        let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
-        paths.ensure()?;
         let conversion = self.media_journal::<serde_json::Value>()?.is_some();
         let privacy = self.privacy_journal::<serde_json::Value>()?.is_some();
-        if conversion && privacy {
-            return Err(invalid("Conflicting media transactions require recovery."));
+        if (conversion && privacy) || (installation.is_some() && (conversion || privacy)) {
+            return Err(invalid("Conflicting media or update transactions require recovery."));
         }
+        let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
+        paths.ensure()?;
         if privacy
             && (self.artifact_ledger::<serde_json::Value>()?.is_none()
                 || self.artifact_ledger_marker::<serde_json::Value>()?.is_none())
@@ -166,7 +174,7 @@ impl ControlLock {
         crate::media::transaction::recover(self, &paths, &library, owner)?;
         crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
         self.verify()?;
-        Ok(Startup { paths, library, owner })
+        Ok(Startup { paths, library, owner, installation })
     }
 
     /// Durable app writes use the same verified canonical directory that owns the lock.
@@ -184,6 +192,11 @@ impl ControlLock {
             self.verify()?;
             if path.parent() != Some(self.root()) {
                 return Err(invalid("LiveWall control write escaped the locked directory."));
+            }
+            if matches!(path.file_name().and_then(std::ffi::OsStr::to_str), Some(MANIFEST | "settings.json"))
+                && self.install_marker()?.is_some()
+            {
+                return Err(invalid("Update reservation prevents changing library or settings."));
             }
             extra()
         };
@@ -206,7 +219,9 @@ impl ControlLock {
 
     pub(crate) fn record_media_journal<T: Serialize>(&self, journal: &T) -> Result<(), CommitFailure> {
         // Never replace an unreconciled journal, including a malformed leaf.
-        if self.privacy_journal::<serde_json::Value>().map_or(true, |value| value.is_some()) {
+        if self.privacy_journal::<serde_json::Value>().map_or(true, |value| value.is_some())
+            || self.install_marker().map_or(true, |value| value.is_some())
+        {
             return Err(CommitFailure {
                 cause: invalid("Another media transaction requires recovery."),
                 replaced: false,
@@ -230,7 +245,9 @@ impl ControlLock {
     }
 
     pub(crate) fn record_privacy_journal<T: Serialize>(&self, journal: &T) -> Result<(), CommitFailure> {
-        if self.media_journal::<serde_json::Value>().map_or(true, |value| value.is_some()) {
+        if self.media_journal::<serde_json::Value>().map_or(true, |value| value.is_some())
+            || self.install_marker().map_or(true, |value| value.is_some())
+        {
             return Err(CommitFailure {
                 cause: invalid("Another media transaction requires recovery."),
                 replaced: false,
@@ -256,6 +273,61 @@ impl ControlLock {
             .transpose()
     }
 
+    pub(crate) fn install_marker(&self) -> io::Result<Option<InstallMarker>> {
+        let marker = self.private_control_document::<InstallMarker>(INSTALL_MARKER, OWNER_LIMIT)?;
+        if marker.is_some_and(|marker| !marker.valid_for(marker.owner)) {
+            return Err(invalid("Invalid update reservation."));
+        }
+        Ok(marker)
+    }
+
+    fn verify_install_marker_owner(&self, marker: InstallMarker) -> io::Result<()> {
+        self.verify()?;
+        let known_owner = |name| -> io::Result<Uuid> {
+            let bytes = read_owned(&self.root.join(name), OWNER_LIMIT)?
+                .ok_or_else(|| invalid("Update reservation owner is missing."))?;
+            serde_json::from_slice::<Owner>(&bytes)
+                .map(|value| value.id)
+                .map_err(|_| invalid("Update reservation owner is invalid."))
+        };
+        if !marker.valid_for(known_owner(OWNER_FILE)?) || marker.owner != known_owner(READY_FILE)? {
+            return Err(invalid("Update reservation belongs to a different storage owner."));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_install_marker(&self, marker: &InstallMarker) -> Result<(), CommitFailure> {
+        let before = |cause| CommitFailure { cause, replaced: false };
+        if self.install_marker().map_or(true, |v| v.is_some()) {
+            return Err(before(invalid("Another update reservation requires recovery.")));
+        }
+        let verify = || {
+            self.verify_install_marker_owner(*marker)?;
+            if self.media_journal::<serde_json::Value>()?.is_some()
+                || self.privacy_journal::<serde_json::Value>()?.is_some()
+            {
+                return Err(invalid("Another media transaction requires recovery."));
+            }
+            Ok(())
+        };
+        commit_guarded_mode(&self.root.join(INSTALL_MARKER), marker, verify, true)
+    }
+
+    pub(crate) fn clear_install_marker(&self, expected: &InstallMarker) -> io::Result<()> {
+        self.verify_install_marker_owner(*expected)?;
+        let path = self.root.join(INSTALL_MARKER);
+        let original = fs::symlink_metadata(&path)?;
+        if self.install_marker()?.as_ref() != Some(expected)
+            || identity(&fs::symlink_metadata(&path)?) != identity(&original)
+        {
+            return Err(invalid("Update reservation changed."));
+        }
+        self.verify()?;
+        fs::remove_file(path)?;
+        self.dir.sync_all()?;
+        self.verify()
+    }
+
     pub(crate) fn artifact_ledger<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
         self.private_control_document(ARTIFACT_LEDGER, ARTIFACT_LEDGER_LIMIT)
     }
@@ -272,7 +344,7 @@ impl ControlLock {
         self.commit(&self.root.join(ARTIFACT_MARKER), value)
     }
 
-    pub(crate) fn load_settings(&self, path: &Path) -> (Settings, Option<Warning>) {
+    pub(crate) fn load_settings(&self, path: &Path, read_only: bool) -> (Settings, Option<Warning>) {
         if self.verify().is_err() || path.parent() != Some(self.root()) {
             return (
                 Settings::default(),
@@ -281,6 +353,9 @@ impl ControlLock {
         }
         read_settings_with(path, |path| {
             self.verify()?;
+            if read_only {
+                return Err(invalid("Settings retained while an update reservation requires verification."));
+            }
             crate::store::damaged_backup(path)
         })
     }
@@ -348,6 +423,34 @@ pub struct Startup {
     pub paths: Paths,
     pub(crate) library: Library,
     pub(crate) owner: Uuid,
+    pub(crate) installation: Option<InstallMarker>,
+}
+
+/// Written before accepting Install. Same-build reopen (or even a newer
+/// bundle) alone does not prove a previously prepared installer has settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstallMarker {
+    schema: u8,
+    pub(crate) owner: Uuid,
+    pub(crate) generation: Uuid,
+    pub(crate) from_build: u64,
+    pub(crate) target_build: u64,
+}
+
+impl InstallMarker {
+    pub(crate) fn new(owner: Uuid, generation: Uuid, from_build: u64, target_build: u64) -> Self {
+        Self { schema: 1, owner, generation, from_build, target_build }
+    }
+
+    pub(crate) fn valid_for(self, owner: Uuid) -> bool {
+        self.schema == 1
+            && !owner.is_nil()
+            && self.owner == owner
+            && !self.generation.is_nil()
+            && self.from_build > 0
+            && self.target_build > self.from_build
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -449,7 +552,7 @@ fn commit_guarded_mode<T: Serialize>(
         Some(MEDIA_JOURNAL) => MEDIA_JOURNAL_LIMIT,
         Some(PRIVACY_JOURNAL) => PRIVACY_JOURNAL_LIMIT,
         Some(ARTIFACT_LEDGER) => ARTIFACT_LEDGER_LIMIT,
-        Some(OWNER_FILE | READY_FILE | ARTIFACT_MARKER) => OWNER_LIMIT,
+        Some(OWNER_FILE | READY_FILE | ARTIFACT_MARKER | INSTALL_MARKER) => OWNER_LIMIT,
         _ => MANIFEST_LIMIT,
     };
     commit_guarded_limit(path, value, verify, exclusive, limit)
@@ -488,7 +591,7 @@ fn commit_guarded_limit<T: Serialize>(
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
     if matches!(
         path.file_name().and_then(std::ffi::OsStr::to_str),
-        Some(PRIVACY_JOURNAL | ARTIFACT_LEDGER | ARTIFACT_MARKER)
+        Some(PRIVACY_JOURNAL | ARTIFACT_LEDGER | ARTIFACT_MARKER | INSTALL_MARKER)
     ) {
         crate::storage::owner_only_acl(temporary.as_file()).map_err(before)?;
     }
@@ -514,6 +617,87 @@ fn commit_guarded_limit<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_marker_is_owner_only_create_once_and_reopens_without_assuming_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let original = lock.bootstrap(&paths).unwrap();
+        let marker = InstallMarker::new(original.owner, Uuid::new_v4(), 107, 112);
+        let unrelated = InstallMarker::new(Uuid::new_v4(), marker.generation, 107, 112);
+        let backwards = InstallMarker::new(original.owner, Uuid::new_v4(), 112, 107);
+        assert!(lock.record_install_marker(&unrelated).is_err());
+        assert!(lock.record_install_marker(&backwards).is_err());
+        assert_eq!(lock.install_marker().unwrap(), None);
+        lock.record_install_marker(&marker).unwrap();
+        let path = lock.root().join(INSTALL_MARKER);
+        let durable = fs::read(&path).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(regular(&meta));
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let stale = InstallMarker::new(original.owner, Uuid::new_v4(), 107, 112);
+        assert!(lock.record_install_marker(&stale).is_err());
+        assert!(lock.clear_install_marker(&stale).is_err());
+        assert_eq!(fs::read(&path).unwrap(), durable);
+        let library_before = fs::read(lock.root().join(MANIFEST)).unwrap();
+        assert!(lock.commit(&lock.root().join(MANIFEST), &Library::default()).is_err());
+        assert!(lock.commit(&lock.root().join("settings.json"), &Settings::default()).is_err());
+        assert!(lock.record_media_journal(&serde_json::json!({"fixture":true})).is_err());
+        assert!(lock.record_privacy_journal(&serde_json::json!({"fixture":true})).is_err());
+        assert_eq!(fs::read(lock.root().join(MANIFEST)).unwrap(), library_before);
+        drop(lock);
+        let reopened = ControlLock::acquire(paths.control_dir()).unwrap();
+        let startup = reopened.bootstrap(&paths).unwrap();
+        assert_eq!(startup.installation, Some(marker));
+        assert_eq!(fs::read(reopened.root().join(MANIFEST)).unwrap(), library_before);
+        assert_eq!(fs::read(&path).unwrap(), durable);
+        // This helper is called only after the driver proves exact terminal
+        // ownership. Bootstrap never invokes it simply because a process exited.
+        reopened.clear_install_marker(&marker).unwrap();
+        assert_eq!(reopened.install_marker().unwrap(), None);
+        assert!(reopened.clear_install_marker(&marker).is_err());
+    }
+
+    #[test]
+    fn malformed_aliased_or_conflicting_update_marker_never_initializes_or_overwrites_authority() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let path = lock.root().join(INSTALL_MARKER);
+        let sentinel = dir.path().join("sentinel");
+        fs::write(&sentinel, b"unrelated").unwrap();
+        symlink(&sentinel, &path).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!lock.root().join(MANIFEST).exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"invalid marker").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!lock.root().join(MANIFEST).exists());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid marker");
+        fs::remove_file(&path).unwrap();
+        // A syntactically valid marker alone cannot invent a new control owner.
+        let orphan = InstallMarker::new(Uuid::new_v4(), Uuid::new_v4(), 10, 11);
+        lock.commit(&path, &orphan).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!lock.root().join(MANIFEST).exists());
+        fs::remove_file(&path).unwrap();
+        let startup = lock.bootstrap(&paths).unwrap();
+        let marker = InstallMarker::new(startup.owner, Uuid::new_v4(), 10, 11);
+        lock.record_install_marker(&marker).unwrap();
+        // The real API would never admit a concurrent journal. Simulate an
+        // unexpected on-disk conflict and ensure startup doesn't resolve it.
+        lock.commit(&lock.root().join(MEDIA_JOURNAL), &serde_json::json!({"fixture":true})).unwrap();
+        let old = fs::read(lock.root().join(MANIFEST)).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert_eq!(lock.install_marker().unwrap(), Some(marker));
+        assert_eq!(fs::read(lock.root().join(MANIFEST)).unwrap(), old);
+        assert!(lock.root().join(MEDIA_JOURNAL).exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+    }
 
     #[test]
     fn guarded_writer_refuses_snapshot_over_its_own_read_limit_without_replacing_authority() {

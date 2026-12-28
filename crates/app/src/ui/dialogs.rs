@@ -569,7 +569,9 @@ pub fn save_style(mtm: MainThreadMarker) {
         let palette = ui.look.palette();
         match crate::model::Style::new(&name, &palette.accent.to_hex(), &palette.canvas.to_hex()) {
             Ok(style) => {
-                app::with(|app| app.save_style(style, &crate::ui::palette::reserved_names()));
+                if let Some(response) = app::with(|app| app.save_style(style, &crate::ui::palette::reserved_names())) {
+                    super::report(&response);
+                }
             }
             // Once the window is free again: a notice looks for it.
             Err(message) => DispatchQueue::main().exec_async(move || notice(&message)),
@@ -639,7 +641,9 @@ pub fn delete_style() {
             return;
         };
         let fallback = crate::ui::palette::reserved_names()[0];
-        app::with(|app| app.delete_style(&name, fallback));
+        if let Some(response) = app::with(|app| app.delete_style(&name, fallback)) {
+            super::report(&response);
+        }
     });
 }
 

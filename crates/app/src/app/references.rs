@@ -273,6 +273,14 @@ impl App {
             && !self.references.reconcile_queued
     }
 
+    pub(super) fn reference_update_idle(&self) -> bool {
+        // Passive probes are safe to abandon: their matching completion
+        // releases the permit but cannot publish or re-probe a model row.
+        self.references.mutations.is_empty()
+            && self.references.lock_intent.is_none()
+            && !self.references.reconcile_queued
+    }
+
     pub(super) fn stop_reference_checks(&mut self) {
         cancel_timer(self.references.timer.take());
     }
@@ -290,7 +298,7 @@ impl App {
 
     pub(super) fn reconcile_reference_changes(&mut self) {
         let changed = self.references.take_reconcile();
-        if changed.is_empty() || self.storage_busy() || self.stopped {
+        if changed.is_empty() || self.mutation_busy() || self.stopped {
             return;
         }
         if reference_runtime_needed(&self.library.placement, self.settings.auto_rotate, || {
@@ -314,7 +322,7 @@ impl App {
     }
 
     pub fn request_reference_checks(&self, ids: &[ItemId]) {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             return;
         }
         let now = Instant::now();
@@ -380,7 +388,7 @@ impl App {
     }
 
     pub(super) fn refresh_active_references(&mut self) {
-        if self.storage_busy() || self.stopped {
+        if self.mutation_busy() || self.stopped {
             return;
         }
         let external: HashSet<_> = self
@@ -436,7 +444,7 @@ impl App {
     // Revalidate one candidate at the actual render/selection boundary. No
     // full-library file stat scan is performed as part of rotation.
     pub(super) fn source_ready(&mut self, id: ItemId) -> bool {
-        if self.storage_busy() {
+        if self.mutation_busy() {
             return false;
         }
         let Some(item) = self.library.items.iter().find(|item| item.id == id) else { return false };
@@ -515,7 +523,7 @@ impl App {
         if !self.references.owns_check(key) {
             return false;
         }
-        let old = if self.storage_busy() || self.references.mutations.contains(&key.id) {
+        let old = if self.mutation_busy() || self.references.mutations.contains(&key.id) {
             None
         } else {
             key.current(&self.library).cloned()
