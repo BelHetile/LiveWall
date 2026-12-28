@@ -325,6 +325,7 @@ impl Stage {
         let apply = widgets::button(mtm, "Set as Wallpaper", Some("photo.on.rectangle"), sel!(setWallpaper:), target);
         widgets::prominent(&apply, theme);
         let lock = widgets::button(mtm, "Lock Screen", Some("lock"), sel!(setLock:), target);
+        lock.setEnabled(!crate::staging_active());
         let close = widgets::button(mtm, "Close", Some("xmark"), sel!(leaveStage:), target);
         let buttons = widgets::stack(mtm, &[&apply, &lock, &close], false, 10.0);
         let words = widgets::stack(mtm, &[&meta, &title, &buttons], true, 6.0);
@@ -406,7 +407,7 @@ impl Stage {
             meta.push_str(&crate::i18n::tr("Preview image"));
         }
         self.meta.setStringValue(&widgets::raw(&meta));
-        self.apply.setEnabled(item.playable && available);
+        self.apply.setEnabled(!crate::staging_active() && item.playable && available);
         self.line_up(library, visible, index, selected_changed);
     }
 
@@ -453,14 +454,15 @@ impl Stage {
 
     fn play(&mut self, item: &Item) {
         let mtm = self.view.mtm();
-        let asset = (item.kind == ItemKind::Video && item.playable && source_matches(item))
+        let asset = (!crate::staging_active() && item.kind == ItemKind::Video && item.playable && source_matches(item))
             .then(|| preview_asset(&item.path))
             .flatten();
         let Some(asset) = asset else {
             // Scenes, pages and unavailable videos show their preview; never loop a bad video.
-            let whole = (matches!(item.kind, ItemKind::Image | ItemKind::Gif) && source_matches(item))
-                .then(|| static_preview(&item.path))
-                .flatten();
+            let whole = ((item.kind == ItemKind::Image || (!crate::staging_active() && item.kind == ItemKind::Gif))
+                && source_matches(item))
+            .then(|| static_preview(&item.path))
+            .flatten();
             let layer = CALayer::new();
             layer.setContentsGravity(unsafe { kCAGravityResize });
             if let Some(image) = whole.as_ref().or(item.image.as_ref()) {

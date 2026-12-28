@@ -37,7 +37,10 @@ impl Engine {
     }
 
     pub fn windows(&self) -> Vec<WindowReport> {
-        let level = desktop_icon_level();
+        if self.staging_unsupported() {
+            return Vec::new();
+        }
+        let Some(level) = desktop_icon_level() else { return Vec::new() };
         let mut reports = Vec::new();
         for (key, surface) in &self.surfaces {
             let (rate, ready) = match surface.item {

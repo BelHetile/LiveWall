@@ -62,8 +62,17 @@ struct Surface {
     item: Option<ItemId>,
 }
 
+const STAGING_RENDER_WARNING: &str = "Live wallpaper rendering is unavailable in staging.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effects {
+    Native,
+    Staging,
+}
+
 pub struct Engine {
     mtm: MainThreadMarker,
+    effects: Effects,
     cgs: spaces::Cgs,
     topology: spaces::Topology,
     display: Display,
@@ -107,11 +116,37 @@ impl Engine {
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
     ) -> Self {
-        let cgs = spaces::Cgs::load();
-        let display = Display::main(mtm);
-        let topology = cgs.topology(&display.uuid);
-        let api = crate::platform::desktop::DesktopApi::load();
-        let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
+        let effects = if crate::staging_active() { Effects::Staging } else { Effects::Native };
+        Self::with_effects(mtm, paths, owner, effects)
+    }
+
+    /// The caller can construct this only after the staging bundle/fixture
+    /// identity was validated. Even a direct call cannot load native effects.
+    #[cfg(feature = "staging-support")]
+    pub(crate) fn staging(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        _profile: &crate::staging::VerifiedProfile,
+    ) -> Self {
+        Self::with_effects(mtm, paths, owner, Effects::Staging)
+    }
+
+    fn with_effects(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        effects: Effects,
+    ) -> Self {
+        let inert = effects == Effects::Staging;
+        let (cgs, display, topology) = if inert {
+            (spaces::Cgs::disabled(), Display::synthetic(), spaces::staging_topology())
+        } else {
+            let cgs = spaces::Cgs::load();
+            let display = Display::main(mtm);
+            let topology = cgs.topology(&display.uuid);
+            (cgs, display, topology)
+        };
         let private =
             vec![paths.control_dir().join("private"), paths.dir_for(DirKind::Wallpapers, Visibility::Private)];
         let mut owned_paths = private.clone();
@@ -121,12 +156,20 @@ impl Engine {
             paths.control_dir().join("Wallpapers"),
         ]);
         let artifacts = owner.map(|(control, owner)| artifacts::Store::new(control, paths, owner));
-        let mut desktop = Desktop::new(mode, owned_paths, private, artifacts.clone());
-        desktop.recover(mtm);
+        let desktop = if inert {
+            Desktop::staging()
+        } else {
+            let api = crate::platform::desktop::DesktopApi::load();
+            let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
+            let mut desktop = Desktop::new(mode, owned_paths, private, artifacts.clone());
+            desktop.recover(mtm);
+            desktop
+        };
         let mut stills = Stills::new(paths);
         stills.set_artifacts(artifacts);
         return Self {
             mtm,
+            effects,
             cgs,
             topology,
             display,
@@ -151,6 +194,10 @@ impl Engine {
         };
     }
 
+    pub(crate) fn staging_unsupported(&self) -> bool {
+        self.effects == Effects::Staging || crate::staging_active()
+    }
+
     pub(crate) fn set_tint(&mut self, tint: Tint) {
         if self.tint != tint {
             self.tint = tint;
@@ -161,6 +208,11 @@ impl Engine {
     }
 
     pub fn sync(&mut self, library: &Library, playback: &Playback) {
+        if self.staging_unsupported() {
+            self.reveal = playback.reveal;
+            self.unlocked = playback.unlocked;
+            return;
+        }
         self.refresh();
         let plan = spaces::plan(&self.topology);
         for action in spaces::diff(&self.existing(), &plan) {
@@ -189,6 +241,9 @@ impl Engine {
     ) {
         self.reveal = playback.reveal;
         self.unlocked = playback.unlocked;
+        if self.staging_unsupported() {
+            return;
+        }
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
             self.apply_assignments(library, transition.is_some() || !scoped.is_empty(), playback.reveal);
@@ -199,6 +254,11 @@ impl Engine {
     }
 
     pub fn hide_private(&mut self, library: &Library, playback: &Playback) {
+        if self.staging_unsupported() {
+            self.reveal = playback.reveal;
+            self.unlocked = playback.unlocked;
+            return;
+        }
         if !playback.reveal {
             self.finish_transitions_over(|old| library.is_private_id(old));
         }
@@ -239,6 +299,9 @@ impl Engine {
     }
 
     pub fn problem(&self, item: ItemId) -> Option<&str> {
+        if self.staging_unsupported() {
+            return Some(STAGING_RENDER_WARNING);
+        }
         return self.nodes.get(&item).and_then(Node::problem).or_else(|| {
             (!self.nodes.contains_key(&item) && self.surfaces.values().any(|surface| surface.item == Some(item)))
                 .then_some("The wallpaper media could not be loaded.")
@@ -255,6 +318,9 @@ impl Engine {
     }
 
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.stills.set_scene_files(folder.clone());
         for scene in self.nodes.values_mut().filter_map(Node::scene_mut) {
             scene.set_engine(folder.as_deref());
@@ -267,9 +333,11 @@ impl Engine {
     pub(crate) fn prepare_privacy_move(&mut self, ids: &[ItemId]) -> std::io::Result<()> {
         // Only affirmative readback can settle a lease. A refused operation
         // never changes the desktop, or leaves an indefinite hidden hold.
-        self.desktop.observe_leases(self.mtm);
-        if let Some(observed) = self.desktop.exact_readbacks(self.mtm) {
-            self.stills.clear_known_legacy(ids, &observed)?;
+        if !self.staging_unsupported() {
+            self.desktop.observe_leases(self.mtm);
+            if let Some(observed) = self.desktop.exact_readbacks(self.mtm) {
+                self.stills.clear_known_legacy(ids, &observed)?;
+            }
         }
         self.stills.prepare_privacy(ids)
     }
@@ -335,6 +403,9 @@ impl Engine {
     }
 
     pub fn on_changed(&mut self, item: ItemId) -> Change {
+        if self.staging_unsupported() {
+            return Change::Nothing;
+        }
         // The first frame and the start of the transition that brings it reach the screen together.
         let change = layer::without_actions(|| {
             let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
@@ -360,6 +431,9 @@ impl Engine {
     }
 
     fn catch_clicks(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
         if self.held {
             // The window that got a press gets its release too, so the catcher waits for it, but not forever.
             if !pointer::is_down() {
@@ -369,7 +443,7 @@ impl Engine {
         }
         let grip = self.answering().find_map(|node| node.grip(self.display.frame));
         if grip.is_some() && self.catcher.is_none() {
-            self.catcher = Some(Catcher::new(self.mtm));
+            self.catcher = Catcher::new(self.mtm);
         }
         if let Some(catcher) = &self.catcher {
             catcher.cover(grip);
@@ -377,6 +451,9 @@ impl Engine {
     }
 
     pub fn press(&mut self, down: bool) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.held = down;
         self.answering().for_each(|node| node.press(down));
         if !down {
@@ -411,6 +488,9 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) -> bool {
+        if self.staging_unsupported() {
+            return false;
+        }
         if self.media_source(library, item).is_none() {
             self.forget(item);
             return false;
@@ -443,6 +523,9 @@ impl Engine {
     }
 
     pub fn separate_spaces(&self) -> bool {
+        if self.staging_unsupported() {
+            return false;
+        }
         return NSScreen::screensHaveSeparateSpaces(self.mtm);
     }
 
@@ -451,6 +534,9 @@ impl Engine {
     }
 
     pub fn usable_frame(&self) -> CGRect {
+        if self.staging_unsupported() {
+            return self.display.frame;
+        }
         return self.display.usable(self.mtm);
     }
 
@@ -496,6 +582,9 @@ impl Engine {
     }
 
     fn apply_action(&mut self, action: spaces::Action) {
+        if self.staging_unsupported() {
+            return;
+        }
         match action {
             spaces::Action::Create(spec) => self.create_surface(spec),
             spaces::Action::Remove(key) => self.remove_surface(&key),
@@ -515,8 +604,11 @@ impl Engine {
     }
 
     fn create_surface(&mut self, spec: spaces::SurfaceSpec) {
+        if self.staging_unsupported() {
+            return;
+        }
         let frame = self.display.frame;
-        let window = WallpaperWindow::create(self.mtm, frame, spec.can_join_all);
+        let Some(window) = WallpaperWindow::create(self.mtm, frame, spec.can_join_all) else { return };
         if let Some(space_id) = spec.space_id {
             self.cgs.pin_window(window.window_number(), space_id);
         }
@@ -647,6 +739,9 @@ impl Engine {
     // the decoder-specific states are reconciled consistently.
     #[allow(clippy::too_many_lines)]
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
+        if self.staging_unsupported() {
+            return;
+        }
         let states: HashMap<SurfaceKey, bool> =
             self.surfaces.iter().map(|(key, surface)| (key.clone(), surface.active)).collect();
         let should = |key: &SurfaceKey| -> bool {
@@ -772,12 +867,15 @@ impl Engine {
     }
 
     fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
+        if self.staging_unsupported() {
+            return None;
+        }
         let entry = library.items.iter().find(|entry| entry.id == item)?;
         let source = self.media_source(library, item)?;
         let path = source.path_str()?;
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         match entry.kind {
-            ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, path))),
+            ItemKind::Video => VideoNode::new(self.mtm, item, path).map(Node::Video),
             ItemKind::Gif => GifNode::new(item, path, max_px).map(Node::Gif),
             ItemKind::Image => ImageNode::new(path, self.display.max_px()).map(Node::Image),
             ItemKind::Scene | ItemKind::Web => {

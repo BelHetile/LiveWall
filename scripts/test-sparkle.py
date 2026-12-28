@@ -2,10 +2,14 @@
 """Offline Sparkle release and package fixtures. Never uses the installed app or Keychain."""
 import argparse
 import base64
+import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
+import shutil
 import subprocess
 import stat
 import sys
@@ -19,6 +23,7 @@ BUNDLE_ID = "io.github.belhetile.livewall"
 FEED = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml"
 RELEASE_URL = "https://github.com/BelHetile/LiveWall/releases/download/"
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+TARGET_NS = "https://github.com/BelHetile/LiveWall/xml-namespaces/livewall"
 # PUBLIC RFC 8032 examples, not secrets. Never configure a production bundle with
 # these public keys. Private fixture seeds are passed to sign_update via stdin only.
 FIXTURE_SEEDS = (
@@ -171,12 +176,55 @@ def write_fixture(directory, info, zip_info=None):
     plist = host / "Contents" / "Info.plist"
     plist.parent.mkdir(parents=True)
     plist.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+    resource = host / "Contents" / "Resources" / "TEST-ONLY.txt"
+    resource.parent.mkdir()
+    resource.write_text("Synthetic release fixture; never launch.")
+    # Real target-proof fixtures need a signed, single-architecture native
+    # executable. Compile one harmless tiny C fixture once, never run it, and
+    # independently ad-hoc sign each bundle after its test plist is written.
+    # Invalid build plists are deliberately refused before signature checking.
+    if re.fullmatch(r"[1-9][0-9]{0,17}", str(info.get("CFBundleVersion", ""))):
+        template = directory.parent / "fixture-arm64"
+        if not template.exists():
+            source = directory.parent / "fixture-arm64.c"
+            source.write_text("int main(void) { return 0; }\n")
+            subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-Os", str(source), "-o", str(template)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        executable = host / "Contents" / "MacOS" / "LiveWall"
+        executable.parent.mkdir()
+        shutil.copyfile(template, executable)
+        executable.chmod(0o700)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", str(host)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     archive = directory / "LiveWall-macOS.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
         entry = zipfile.ZipInfo("LiveWall.app/Contents/Info.plist", (2020, 1, 1, 0, 0, 0))
         out.writestr(entry, plist.read_bytes() if zip_info is None else plistlib.dumps(zip_info))
-        out.writestr("LiveWall.app/Contents/Resources/TEST-ONLY.txt", "Synthetic bytes; not an executable.")
+        for path in sorted(host.rglob("*")):
+            if path.is_file() and path != plist:
+                out.write(path, path.relative_to(directory))
     return host, archive, directory / "appcast.xml"
+
+
+def rewrite_archive_member(archive, name, transform):
+    replacement = archive.with_suffix(".replacement.zip")
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(replacement, "w") as destination:
+        found = False
+        for entry in source.infolist():
+            content = source.read(entry)
+            if entry.filename == name:
+                content = transform(content)
+                found = True
+            destination.writestr(entry, content)
+    require(found, "fixture did not contain target archive member")
+    os.replace(replacement, archive)
+
+
+def corrupt_executable(data):
+    require(len(data) > 4096, "fixture executable unexpectedly small")
+    changed = bytearray(data)
+    changed[4096] ^= 1
+    return bytes(changed)
 
 
 def appcast_command(host, archive, output, tool, tag, extra=()):
@@ -204,6 +252,16 @@ def verified_fixture(dist):
         require(item.findtext(f"{{{NS}}}shortVersionString") == "2.4.0", "wrong display version")
         require(item.findtext(f"{{{NS}}}minimumSystemVersion") == "15.0", "wrong minimum system")
         require(item.findtext(f"{{{NS}}}hardwareRequirements") == "arm64", "wrong hardware requirement")
+        proof = json.loads(run("strict native target identity from exact signed bundle + ZIP",
+                               [sys.executable, ROOT / "scripts" / "sparkle_target_digest.py",
+                                "--app", host, "--archive", archive, "--bundle-id", BUNDLE_ID,
+                                "--executable", "LiveWall", "--build", "108"]))
+        require(proof["archiveSHA256"] == hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "target proof archive SHA mismatch")
+        for field, size in (("bundleCDHash", 40), ("executableSHA256", 64)):
+            value = item.findtext(f"{{{TARGET_NS}}}{field}")
+            require(value == proof[field] and re.fullmatch(r"[0-9a-f]{%d}" % size, value),
+                    "signed target field differs from verified archive/bundle")
         enclosure = item.find("enclosure")
         require(enclosure is not None, "missing enclosure")
         require(enclosure.get("url") == RELEASE_URL + "v2.4.0/LiveWall-macOS.zip", "non-exact archive URL")
@@ -222,6 +280,15 @@ def verified_fixture(dist):
         require(changed != feed.read_bytes(), "tamper fixture did not change")
         altered.write_bytes(changed)
         run("tampered signed feed rejected", [tool, "--verify", "--ed-key-file", "-", altered], seed(0), success=False)
+        for field in ("bundleCDHash", "executableSHA256"):
+            value = proof[field].encode()
+            replacement = (b"1" if value[0:1] != b"1" else b"2") + value[1:]
+            target_tampered = temp / (field + "-tampered.xml")
+            original = feed.read_bytes()
+            require(original.count(value) == 1, "target field tamper fixture ambiguous")
+            target_tampered.write_bytes(original.replace(value, replacement, 1))
+            run("signed target digest tamper rejected: " + field,
+                [tool, "--verify", "--ed-key-file", "-", target_tampered], seed(0), success=False)
         unsigned = temp / "unsigned.xml"
         unsigned.write_bytes(ET.tostring(ET.parse(feed).getroot(), encoding="utf-8", xml_declaration=True))
         run("unsigned feed rejected", [tool, "--verify", "--ed-key-file", "-", unsigned], seed(0), success=False)
@@ -246,6 +313,58 @@ def verified_fixture(dist):
             run(label, appcast_command(fake_host, fake_archive, fake_feed, tool, tag, extra),
                 payload, success=False, timeout=180, expected_error=expected_error)
             require(not fake_feed.exists(), f"{label} published an output despite failure")
+
+        # A previous authentic feed may predate the target identity extension.
+        # It must be wholly legacy; a correctly signed malformed extension is
+        # rejected even though its EdDSA signature itself is authentic.
+        def previous_variant(name, modify):
+            root = ET.parse(feed).getroot()
+            target = root.find("channel/item")
+            require(target is not None, "missing fixture item")
+            modify(target)
+            path = temp / (name + ".xml")
+            ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+            run("sign prior feed fixture: " + name, [tool, "--ed-key-file", "-", path], seed(0))
+            run("verify prior feed fixture: " + name, [tool, "--verify", "--ed-key-file", "-", path], seed(0))
+            return path
+
+        def remove_fields(target):
+            for field in ("bundleCDHash", "executableSHA256"):
+                target.remove(target.find(f"{{{TARGET_NS}}}{field}"))
+
+        legacy = previous_variant("legacy-target-absent", remove_fields)
+        compatible_host, compatible_zip, compatible_feed = write_fixture(
+            temp / "legacy-compatible-newer", synthetic_plist(version="2.4.1", build="109"))
+        run("authentic wholly legacy prior feed upgrades to target identity",
+            appcast_command(compatible_host, compatible_zip, compatible_feed, tool, "v2.4.1",
+                            ("--previous-appcast", legacy)), seed(0), timeout=90)
+        run("verify compatible newer feed", [tool, "--verify", "--ed-key-file", "-", compatible_feed], seed(0))
+        # Newer than prior prevents the version check masking a malformed field.
+        for mode, modify in (
+            ("partial-target", lambda item: item.remove(item.find(f"{{{TARGET_NS}}}bundleCDHash"))),
+            ("duplicate-target", lambda item: ET.SubElement(item, f"{{{TARGET_NS}}}bundleCDHash").__setattr__("text", proof["bundleCDHash"])),
+            ("unknown-target", lambda item: ET.SubElement(item, f"{{{TARGET_NS}}}unexpected").__setattr__("text", "fixture")),
+            ("shadow-target", lambda item: ET.SubElement(item, "{urn:fixture}executableSHA256").__setattr__("text", proof["executableSHA256"])),
+        ):
+            prior = previous_variant(mode, modify)
+            next_host, next_zip, next_feed = write_fixture(
+                temp / ("reject-" + mode), synthetic_plist(version="2.4.1", build="109"))
+            run("authentic malformed prior target refused: " + mode,
+                appcast_command(next_host, next_zip, next_feed, tool, "v2.4.1", ("--previous-appcast", prior)),
+                seed(0), success=False, expected_error="target identity field")
+            require(not next_feed.exists(), "malformed target prior feed published an output")
+
+        bad_host, bad_zip, bad_feed = write_fixture(temp / "archive-executable-mismatch", synthetic_plist())
+        rewrite_archive_member(bad_zip, "LiveWall.app/Contents/MacOS/LiveWall", corrupt_executable)
+        run("archive executable differs despite matching plist", appcast_command(bad_host, bad_zip, bad_feed, tool, "v2.4.0"),
+            seed(0), success=False, expected_error="archive target executable differs")
+        require(not bad_feed.exists(), "mismatched archived executable published a feed")
+        unsigned_host, unsigned_zip, unsigned_feed = write_fixture(temp / "invalid-target-signature", synthetic_plist())
+        target_exec = unsigned_host / "Contents/MacOS/LiveWall"
+        target_exec.write_bytes(corrupt_executable(target_exec.read_bytes()))
+        run("tampered target code signature refused", appcast_command(unsigned_host, unsigned_zip, unsigned_feed, tool, "v2.4.0"),
+            seed(0), success=False, expected_error="strict code-signature verification failed")
+        require(not unsigned_feed.exists(), "invalid target signature published a feed")
 
         reject("wrong private fixture key rejected", "wrong-key", signing_key=seed(1),
                expected_error="private signing key does not match")

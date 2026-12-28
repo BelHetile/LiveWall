@@ -86,6 +86,7 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
+    Unavailable,
     TakenByOtherApp,
     Failed(i32),
 }
@@ -137,6 +138,7 @@ fn take_registration(next: &mut u32) -> Option<u32> {
 }
 
 pub struct Hotkeys {
+    disabled: bool,
     target: *mut c_void,
     handler: *mut c_void,
     refs: BTreeMap<HotkeyAction, *mut c_void>,
@@ -146,7 +148,22 @@ pub struct Hotkeys {
 }
 
 impl Hotkeys {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            disabled: true,
+            target: ptr::null_mut(),
+            handler: ptr::null_mut(),
+            refs: BTreeMap::new(),
+            combos: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            next_dynamic: hotkey::ITEM_BASE,
+        }
+    }
+
     pub fn install() -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let target = unsafe { GetApplicationEventTarget() };
         let mut handler: *mut c_void = ptr::null_mut();
         if !target.is_null() {
@@ -166,6 +183,7 @@ impl Hotkeys {
             }
         }
         return Self {
+            disabled: false,
             target,
             handler,
             refs: BTreeMap::new(),
@@ -176,6 +194,9 @@ impl Hotkeys {
     }
 
     pub fn register(&mut self, action: HotkeyAction, combo: &KeyCombo) -> Result<(), RegisterError> {
+        if self.disabled || crate::staging_active() {
+            return Err(RegisterError::Unavailable);
+        }
         if let Some(current) = self.combos.get(&action)
             && hotkey::same(current, combo)
         {
@@ -201,6 +222,9 @@ impl Hotkeys {
     }
 
     pub fn unregister(&mut self, action: HotkeyAction) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
         self.combos.remove(&action);
         if let Some(reference) = self.refs.remove(&action) {
             unsafe { UnregisterEventHotKey(reference) };
@@ -220,6 +244,9 @@ impl Hotkeys {
     }
 
     fn register_dynamic(&mut self, target: DynamicHotkey, combo: &KeyCombo) -> Result<(), RegisterError> {
+        if self.disabled || crate::staging_active() {
+            return Err(RegisterError::Unavailable);
+        }
         if self.dynamic.get(&target).is_some_and(|(_, _, current)| hotkey::same(current, combo)) {
             return Ok(());
         }
@@ -253,6 +280,9 @@ impl Hotkeys {
     }
 
     fn unregister_dynamic(&mut self, target: DynamicHotkey) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
         if let Some((_, reference, _)) = self.dynamic.remove(&target) {
             unsafe { UnregisterEventHotKey(reference) };
         }
@@ -285,6 +315,9 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
         for reference in std::mem::take(&mut self.refs).into_values() {
             unsafe { UnregisterEventHotKey(reference) };
         }
@@ -299,6 +332,9 @@ impl Drop for Hotkeys {
 
 #[cfg(feature = "test-support")]
 pub fn synthesize_press(action: HotkeyAction) -> bool {
+    if crate::staging_active() {
+        return false;
+    }
     return unsafe {
         let target = GetApplicationEventTarget();
         if target.is_null() {
@@ -330,6 +366,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disabled_hotkeys_deny_every_registration_without_native_refs_or_fake_success() {
+        let mut keys = Hotkeys::disabled();
+        let combo = KeyCombo::new("x", vec![proto::Modifier::Command]);
+        let id = ItemId::from_u128(42);
+        for action in HotkeyAction::ALL {
+            assert_eq!(keys.register(action, &combo), Err(RegisterError::Unavailable));
+            assert!(!keys.is_registered(action));
+            keys.unregister(action);
+        }
+        assert_eq!(keys.register_item(id, &combo), Err(RegisterError::Unavailable));
+        assert_eq!(keys.register_playlist(id, &combo), Err(RegisterError::Unavailable));
+        keys.unregister_item(id);
+        keys.unregister_playlist(id);
+        assert!(keys.registered_items().is_empty() && keys.registered_playlists().is_empty());
+        assert!(keys.target.is_null() && keys.handler.is_null());
+        assert!(keys.refs.is_empty() && keys.combos.is_empty() && keys.dynamic.is_empty());
+    }
+
+    #[test]
     fn dynamic_shortcuts_keep_typed_identity_and_never_reuse_registration() {
         let id = ItemId::from_u128(42);
         assert_ne!(DynamicHotkey::Item(id), DynamicHotkey::Playlist(id));
@@ -343,3 +398,7 @@ mod tests {
         assert_eq!(exhausted, u32::MAX);
     }
 }
+
+#[cfg(test)]
+#[path = "staging_hotkey_stress.rs"]
+mod staging_hotkey_stress;

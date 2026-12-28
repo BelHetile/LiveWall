@@ -204,7 +204,7 @@ define_class!(
     impl RecorderView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            true
+            !crate::staging_active()
         }
 
         #[unsafe(method(canBecomeKeyView))]
@@ -214,6 +214,7 @@ define_class!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if crate::staging_active() { return false.into(); }
             self.begin();
             true
         }
@@ -226,6 +227,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
+            if super::staging_denied() { return; }
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
             }
@@ -708,7 +710,7 @@ impl Settings {
         let palette = look.palette();
         self.accent.setColor(&palette.accent.color(1.0));
         self.canvas.setColor(&palette.canvas.color(1.0));
-        let custom = look.theme == look.custom_index();
+        let custom = look.theme == look.custom_index() && !crate::staging_active();
         self.accent.setEnabled(custom);
         self.canvas.setEnabled(custom);
         self.delete_style.setEnabled(look.is_saved(look.theme));
@@ -1124,6 +1126,7 @@ fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>,
 
 fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General {
     let login = switch(mtm, LOGIN, target);
+    login.setEnabled(!crate::staging_active());
     let open_library = switch(mtm, OPEN_LIBRARY, target);
     let dock = switch(mtm, DOCK, target);
     let language = choice(mtm, &LANGUAGES.map(|(title, _)| title), LANGUAGE, target);

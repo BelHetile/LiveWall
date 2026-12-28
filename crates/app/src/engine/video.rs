@@ -87,7 +87,10 @@ pub struct VideoNode {
 }
 
 impl VideoNode {
-    pub fn new(mtm: MainThreadMarker, item: ItemId, path: &str) -> Self {
+    pub fn new(mtm: MainThreadMarker, item: ItemId, path: &str) -> Option<Self> {
+        if crate::staging_active() {
+            return None;
+        }
         let url = file_url(path);
         let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
         let player = unsafe { AVQueuePlayer::new(mtm) };
@@ -111,7 +114,7 @@ impl VideoNode {
             looper: None,
         };
         node.load();
-        return node;
+        return Some(node);
     }
 
     fn load(&self) {
@@ -169,6 +172,9 @@ impl VideoNode {
     }
 
     pub fn apply_playback(&mut self, playing: bool, muted: bool, volume: f32, speed: f32) {
+        if crate::staging_active() {
+            return;
+        }
         let paced = speed.to_bits() != std::mem::replace(&mut self.speed, speed).to_bits();
         unsafe {
             self.player.setMuted(muted);

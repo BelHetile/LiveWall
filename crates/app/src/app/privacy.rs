@@ -472,6 +472,9 @@ impl App {
     }
 
     pub fn set_folder_lock(&mut self, id: FolderId, locked: Option<bool>, hidden: Option<bool>) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }

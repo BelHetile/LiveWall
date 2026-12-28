@@ -117,6 +117,13 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         .and_then(|object| object.downcast::<NSString>().ok())
         .and_then(|value| serde_json::from_str::<Choice>(&value.to_string()).ok());
     let Some(Choice { id, action }) = choice else { return };
+    if matches!(
+        action,
+        Action::Apply { .. } | Action::ApplyBoth { .. } | Action::LockScreen | Action::Finder | Action::Relink
+    ) && super::staging_denied()
+    {
+        return;
+    }
     if visible_index(id).is_none() {
         dialogs::notice(CHANGED);
         return;
@@ -297,10 +304,13 @@ fn reveal_path(id: ItemId) -> Option<String> {
 }
 
 pub(super) fn finder_available(id: ItemId) -> bool {
-    reveal_path(id).is_some()
+    !crate::staging_active() && reveal_path(id).is_some()
 }
 
 fn reveal(id: ItemId) {
+    if super::staging_denied() {
+        return;
+    }
     let Some(path) = reveal_path(id) else {
         dialogs::notice(CHANGED);
         return;

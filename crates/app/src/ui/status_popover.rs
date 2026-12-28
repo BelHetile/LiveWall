@@ -725,6 +725,7 @@ define_class!(
         #[unsafe(method(popoverAction:))]
         fn action(&self, button: &NSButton) {
             let Some(action) = popover_action(button.tag()) else { return };
+            if !matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings) && super::staging_denied() { return; }
             if matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings) {
                 self.ivars().popover.close();
             }
@@ -750,6 +751,7 @@ define_class!(
         }
         #[unsafe(method(popoverPlaylist:))]
         fn playlist(&self,sender:&NSPopUpButton){
+            if super::staging_denied() { return; }
             let Some(choice)=represented::<AssignChoice>(sender) else{return};
             if let Some(content)=self.ivars().content.borrow().as_ref() && let Some(state)=content.last.borrow().as_ref(){content.refresh_playlist(self,state);}
             crate::ui::submit(move|app|Some(app.popover_assign(choice)));
@@ -780,6 +782,7 @@ define_class!(
         }
         #[unsafe(method(popoverPrivateLock:))]
         fn private_lock(&self,sender:&NSButton){
+            if super::staging_denied() { return; }
             let expected=self.ivars().content.borrow().as_ref().and_then(|content|{
                 let bound=content.private.borrow();let (expected,control)=bound.as_ref()?;
                 std::ptr::eq(&raw const **control,sender).then_some(*expected)

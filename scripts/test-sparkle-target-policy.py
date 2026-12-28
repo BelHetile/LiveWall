@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Independent pure custom signed-appcast target-field structure fixtures.
+
+No signing tool, native executable, feed transport, real bundle, key, process
+or remote file is opened by these tests. A valid parsed pair alone is not
+proof that a feed was signed, fresh or authorized to install.
+"""
+import json
+import subprocess
+import unittest
+from unittest import mock
+import xml.etree.ElementTree as ET
+
+import sparkle_target_digest as policy
+
+CDHASH = "ab" * 20
+EXECUTABLE = "12" * 32
+PAIR = {"bundleCDHash": CDHASH, "executableSHA256": EXECUTABLE}
+NS = policy.LIVEWALL_NS
+QUAL = "{" + NS + "}"
+OTHER_NS = "urn:fixture:untrusted"
+HIDDEN_FIXTURE = "/fixture/never-echo-target"
+
+
+def item(pair=PAIR):
+    node = ET.Element("item")
+    if pair is not None:
+        for name, value in pair.items():
+            ET.SubElement(node, QUAL + name).text = value
+    return node
+
+
+def feed(*items):
+    root = ET.Element("rss")
+    channel = ET.SubElement(root, "channel")
+    for value in items:
+        channel.append(value)
+    return root
+
+
+class TargetPolicyFixtures(unittest.TestCase):
+    def setUp(self):
+        # Any accidental use of the native target digest/verification command
+        # while executing a pure parser fixture fails the test without running.
+        self.runner = mock.patch.object(subprocess, "run", side_effect=AssertionError("native execution forbidden"))
+        self.runner.start()
+        self.addCleanup(self.runner.stop)
+
+    def rejected(self, function, *args, **kwargs):
+        with self.assertRaises(policy.TargetDigestError) as caught:
+            function(*args, **kwargs)
+        self.assertNotIn(HIDDEN_FIXTURE, str(caught.exception))
+
+    def test_exact_hashes_and_namespace_identity(self):
+        self.assertEqual(policy.validate_target_hashes(PAIR), PAIR)
+        self.assertEqual(policy.parse_target_fields(item()), PAIR)
+        self.assertEqual(policy.validate_appcast_target_fields(feed(item())), [PAIR])
+        # Exact namespace, not a particular lexical prefix.
+        raw = f'<item xmlns:q="{NS}" xmlns:o="{OTHER_NS}"><o:unrelated>fixture</o:unrelated><q:bundleCDHash>{CDHASH}</q:bundleCDHash><q:executableSHA256>{EXECUTABLE}</q:executableSHA256></item>'
+        self.assertEqual(policy.parse_target_fields(ET.fromstring(raw)), PAIR)
+        other = {"bundleCDHash": "01" * 20, "executableSHA256": "cd" * 32}
+        self.assertEqual(policy.validate_appcast_target_fields(feed(item(), item(other))), [PAIR, other])
+        # Independent items need independently authenticated version checks;
+        # this structural helper is intentionally not a replay detector.
+
+    def test_hash_shape_type_nonzero_and_canonical_encoding(self):
+        for name, routine_length in zip(policy.TARGET_FIELDS, (40, 64)):
+            valid = PAIR[name]
+            bad_values = [
+                None, False, 42, valid.encode(), "", "0" * routine_length,
+                valid[:-1], valid + "a", valid.upper().replace("1", "A", 1),
+                " " + valid, valid + "\n", "g" + valid[1:], "Ｆ" + valid[1:],
+                HIDDEN_FIXTURE, {"not": "a string"},
+            ]
+            # An all-numeric valid digest has no uppercase alternative; the
+            # explicit invalid uppercase sample above still contains 'A'.
+            for bad in bad_values:
+                with self.subTest(field=name, value=str(bad)[:45]):
+                    self.rejected(policy.validate_target_hashes, {**PAIR, name: bad})
+        for malformed in [None, [], {}, {"bundleCDHash": CDHASH},
+                          {"executableSHA256": EXECUTABLE}, {**PAIR, "thirdDigest": CDHASH}]:
+            self.rejected(policy.validate_target_hashes, malformed)
+
+    def test_duplicate_wrong_namespace_nested_attribute_and_missing_field_refused(self):
+        for change in [
+            "duplicate", "wrong-namespace", "plain-field", "unknown-owned",
+            "nested", "attribute", "child", "missing", "extra-shadow", "blank",
+        ]:
+            with self.subTest(change=change):
+                current = item()
+                cd, sha = list(current)
+                if change == "duplicate":
+                    ET.SubElement(current, cd.tag).text = CDHASH
+                elif change == "wrong-namespace":
+                    cd.tag = "{" + OTHER_NS + "}bundleCDHash"
+                elif change == "plain-field":
+                    sha.tag = "executableSHA256"
+                elif change == "unknown-owned":
+                    ET.SubElement(current, QUAL + "unexpected").text = HIDDEN_FIXTURE
+                elif change == "nested":
+                    current.remove(cd)
+                    ET.SubElement(current, "description").append(cd)
+                elif change == "attribute":
+                    cd.set("algorithm", "sha1")
+                elif change == "child":
+                    ET.SubElement(sha, "nested")
+                elif change == "missing":
+                    current.remove(sha)
+                elif change == "extra-shadow":
+                    ET.SubElement(current, "{urn:fixture:fake}executableSHA256").text = EXECUTABLE
+                else:
+                    cd.text = None
+                self.rejected(policy.parse_target_fields, current, allow_legacy=True)
+                self.rejected(policy.validate_appcast_target_fields, feed(current), allow_legacy=True)
+
+    def test_legacy_requires_explicit_total_absence_and_homogeneous_items(self):
+        self.rejected(policy.parse_target_fields, item(None))
+        self.assertIsNone(policy.parse_target_fields(item(None), allow_legacy=True))
+        self.rejected(policy.validate_appcast_target_fields, feed(item(None)))
+        self.assertEqual(policy.validate_appcast_target_fields(feed(item(None), item(None)), allow_legacy=True),
+                         [None, None])
+        self.assertEqual(policy.validate_appcast_target_fields(feed(item(), item()), allow_legacy=True),
+                         [PAIR, PAIR])
+        self.rejected(policy.validate_appcast_target_fields, feed(item(None), item()), allow_legacy=True)
+        self.rejected(policy.validate_appcast_target_fields, feed(item(), item(None)), allow_legacy=True)
+        partial = item(None)
+        ET.SubElement(partial, QUAL + "bundleCDHash").text = CDHASH
+        self.rejected(policy.parse_target_fields, partial, allow_legacy=True)
+
+    def test_fields_outside_exact_direct_release_item_are_refused(self):
+        for location in ("root", "channel", "other-item", "nested-channel", "enclosure"):
+            with self.subTest(location=location):
+                root = feed(item())
+                channel = root.find("channel")
+                current = channel.find("item")
+                containers = {
+                    "root": root, "channel": channel,
+                    "other-item": ET.SubElement(channel, "not-item"),
+                    "nested-channel": ET.SubElement(ET.SubElement(root, "other"), "channel"),
+                    "enclosure": ET.SubElement(current, "enclosure"),
+                }
+                ET.SubElement(containers[location], QUAL + "bundleCDHash").text = CDHASH
+                self.rejected(policy.validate_appcast_target_fields, root, allow_legacy=True)
+        root = feed(item())
+        ET.SubElement(root, "channel")
+        self.rejected(policy.validate_appcast_target_fields, root)
+        self.rejected(policy.validate_appcast_target_fields, ET.Element("feed"))
+        self.rejected(policy.validate_appcast_target_fields, feed(), allow_legacy=True)
+
+    def test_redacted_diagnostic_for_synthetic_untrusted_target_values(self):
+        malformed = item({**PAIR, "bundleCDHash": HIDDEN_FIXTURE})
+        with self.assertRaises(policy.TargetDigestError) as caught:
+            policy.parse_target_fields(malformed)
+        self.assertNotIn(HIDDEN_FIXTURE, str(caught.exception))
+        # Verify the output of the pure validator, not a serialized key or
+        # a native execution. No secret-bearing field is returned.
+        self.assertEqual(set(json.loads(json.dumps(policy.validate_target_hashes(PAIR)))),
+                         set(policy.TARGET_FIELDS))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,6 +56,9 @@ fn commit(bundle: String, scope: Option<RuleScope>) {
 }
 
 fn available_apps() -> BTreeMap<String, String> {
+    if crate::staging_active() {
+        return BTreeMap::new();
+    }
     NSWorkspace::sharedWorkspace()
         .runningApplications()
         .to_vec()

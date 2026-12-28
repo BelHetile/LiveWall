@@ -483,6 +483,9 @@ impl Inspector {
     }
 
     pub fn toggle_listen(&mut self, item: &Item) {
+        if crate::staging_active() {
+            return;
+        }
         if self.tab == Tab::Lock || !self.seen || self.displayed_item() != Some(item.id) || self.player.is_none() {
             return;
         }
@@ -976,7 +979,7 @@ impl Inspector {
         controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
         let available = source_matches(item);
         controls.reset.setEnabled(item.changed && available);
-        controls.both.setEnabled(available && item.playable);
+        controls.both.setEnabled(!crate::staging_active() && available && item.playable);
         widgets::alpha(&controls.reset, if item.changed && available { 1.0 } else { 0.45 });
         if let Some((player, _)) = &self.player {
             #[allow(clippy::cast_possible_truncation)]
@@ -999,6 +1002,9 @@ impl Inspector {
     }
 
     pub fn toggle_play(&mut self) {
+        if crate::staging_active() {
+            return;
+        }
         if self.tab == Tab::Lock || !self.seen || self.player.is_none() {
             return;
         }
@@ -1069,7 +1075,8 @@ impl Inspector {
     }
 
     fn preview(&mut self, mtm: MainThreadMarker, item: &Item) -> Retained<NSView> {
-        let layer: Retained<CALayer> = if item.kind == ItemKind::Video
+        let layer: Retained<CALayer> = if !crate::staging_active()
+            && item.kind == ItemKind::Video
             && item.playable
             && source_matches(item)
             && let Some(asset) = preview_asset(&item.path)
@@ -1445,11 +1452,15 @@ fn facts(item: &Item) -> (String, String) {
 }
 
 fn reach(item: &Item) -> (f64, f64) {
-    let screen = MainThreadMarker::new().and_then(NSScreen::mainScreen).map_or(Size::new(3024.0, 1964.0), |screen| {
-        let frame = screen.frame();
-        let scale = screen.backingScaleFactor();
-        return Size::new(frame.size.width * scale, frame.size.height * scale);
-    });
+    let screen = if crate::staging_active() {
+        Size::new(1920.0, 1080.0)
+    } else {
+        MainThreadMarker::new().and_then(NSScreen::mainScreen).map_or(Size::new(3024.0, 1964.0), |screen| {
+            let frame = screen.frame();
+            let scale = screen.backingScaleFactor();
+            Size::new(frame.size.width * scale, frame.size.height * scale)
+        })
+    };
     let settings = &item.settings;
     let media = Size::new(f64::from(item.width), f64::from(item.height));
     let rect = geometry::resolve(settings.mode, Geometry { x: 0.0, y: 0.0, zoom: settings.zoom }, media, screen).rect;

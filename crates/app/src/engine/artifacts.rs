@@ -30,6 +30,16 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
 
+// The inert staging product never publishes native wallpaper artwork or
+// acquires a desktop lease. Reject even an apparently valid historical record
+// before it can grant authority over an unrelated real managed media root.
+fn require_native_artifact(staging: bool) -> io::Result<()> {
+    if staging {
+        return Err(invalid("Native desktop artwork authority is unavailable in staging."));
+    }
+    Ok(())
+}
+
 fn busy() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -104,6 +114,7 @@ struct Artifact {
 
 impl Artifact {
     fn owned_path(&self, paths: &Paths, path: &Path) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         let visibility = Visibility::from(self.private);
         let root = match self.kind {
             Kind::Still => paths.owned_cache_dir(DirKind::Stills, visibility)?,
@@ -189,6 +200,13 @@ impl Ledger {
     }
 
     fn validate(&self, owner: Uuid) -> io::Result<()> {
+        self.validate_for(owner, crate::staging_active())
+    }
+
+    fn validate_for(&self, owner: Uuid, staging: bool) -> io::Result<()> {
+        if staging && (!self.artifacts.is_empty() || !self.leases.is_empty()) {
+            return Err(invalid("Staging refuses nonempty native artwork or desktop lease records."));
+        }
         if self.version != VERSION || self.owner != owner || owner.is_nil() || self.leases.len() > MAX_TARGETS {
             return Err(invalid("Invalid artwork ledger authority."));
         }
@@ -353,6 +371,7 @@ impl Store {
     }
 
     pub(super) fn load_swap<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        require_native_artifact(crate::staging_active())?;
         self.control.verify()?;
         let path = self.paths.swap_state_file();
         match fs::symlink_metadata(&path) {
@@ -378,6 +397,7 @@ impl Store {
     }
 
     pub(super) fn save_swap<T: Serialize>(&self, value: &T) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         self.control.verify()?;
         let path = self.paths.swap_state_file();
         match fs::symlink_metadata(&path) {
@@ -394,6 +414,7 @@ impl Store {
     }
 
     pub(super) fn clear_swap(&self) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         self.control.verify()?;
         let path = self.paths.swap_state_file();
         let directory = owned_directory(self.control.root())?;
@@ -420,6 +441,7 @@ impl Store {
         stage: Option<&Path>,
         direct: bool,
     ) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         let mut ledger = load(&self.control, self.owner)?;
         let path_text = path.to_str().ok_or_else(|| invalid("Artwork path is not representable."))?.to_owned();
         let existing = ledger.artifacts.get(&path_text);
@@ -480,6 +502,7 @@ impl Store {
         artifact: Option<String>,
         expected: Option<String>,
     ) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         let mut ledger = load(&self.control, self.owner)?;
         if let Some(path) = &artifact {
             let record =
@@ -497,6 +520,7 @@ impl Store {
     }
 
     pub(super) fn confirm(&self, target: &LeaseTarget, token: Uuid, observed: &str) -> io::Result<bool> {
+        require_native_artifact(crate::staging_active())?;
         let mut ledger = load(&self.control, self.owner)?;
         if !ledger.confirm(target, token, observed) {
             return Ok(false);
@@ -562,6 +586,7 @@ impl Store {
     }
 
     pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
         let mut ledger = load(&self.control, self.owner)?;
         let visible = |path: &str| {
             observed.contains(path)
@@ -783,6 +808,9 @@ pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 fn remove_verified(paths: &Paths, path: &str, record: &Artifact) -> io::Result<()> {
+    // Refuse the staging capability before even opening a parent from a
+    // serialized retired record, not only before unlinking its leaf.
+    require_native_artifact(crate::staging_active())?;
     let parent = Path::new(path).parent().ok_or_else(|| invalid("Artifact directory missing."))?;
     let directory = owned_directory(parent)?;
     if verify_removal(paths, path, record)? {
@@ -811,6 +839,7 @@ pub(crate) fn retire_media(
     visibility: Visibility,
     path: &Path,
 ) -> io::Result<()> {
+    require_native_artifact(crate::staging_active())?;
     let mut ledger = load(control, owner)?;
     let path_text = path.to_str().ok_or_else(|| invalid("Retired media path is not representable."))?.to_owned();
     let stamp = proof(path)?;
@@ -885,6 +914,48 @@ mod tests {
             display_uuid: "physical-display-a".into(),
             space: "space-1".into(),
         }
+    }
+
+    #[test]
+    fn staging_ledger_rejects_all_native_artifacts_and_leases_before_any_owned_path_access() {
+        let owner = Uuid::new_v4();
+        let mut ledger = Ledger::new(owner, &Library::default());
+        assert!(ledger.validate_for(owner, true).is_ok());
+        assert!(require_native_artifact(true).is_err());
+        assert!(require_native_artifact(false).is_ok());
+        let item = Uuid::new_v4();
+        let revision = Uuid::new_v4();
+        let path = format!("/synthetic-outside-fixture/Wallpapers/{item}--{revision}.png");
+        ledger.artifacts.insert(
+            path.clone(),
+            Artifact {
+                item,
+                revision: Some(revision),
+                source: path.clone(),
+                fingerprint: None,
+                kind: Kind::Media,
+                private: false,
+                media_root: Some(MediaRoot {
+                    path: "/synthetic-outside-fixture".into(),
+                    owner: Uuid::new_v4(),
+                    generation: Uuid::new_v4(),
+                }),
+                proof: FileProof { device: 1, inode: 2, length: 3, modified: 4, nanos: 5, birth: None },
+                retired: true,
+                legacy_uncertain: false,
+            },
+        );
+        // The ordinary shape is valid; staging's explicit policy, rather than
+        // a guessed path or inode, rejects the entire native authority.
+        assert!(ledger.validate_for(owner, false).is_ok());
+        assert!(ledger.validate_for(owner, true).is_err());
+        assert!(ledger.artifacts.contains_key(&path));
+        ledger.artifacts.clear();
+        // Even a pending setter with no owned artifact is forbidden.
+        assert!(ledger.begin(target(), Uuid::new_v4(), None, Some("/synthetic-foreign.png".into())));
+        assert!(ledger.validate_for(owner, false).is_ok());
+        assert!(ledger.validate_for(owner, true).is_err());
+        assert_eq!(ledger.leases.len(), 1);
     }
 
     #[test]

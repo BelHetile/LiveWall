@@ -67,8 +67,20 @@ pub struct Observers {
 }
 
 impl Observers {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            subscriptions: Vec::new(),
+            _power_source: PowerObserver::disabled(),
+            lock_center: None,
+            lock_observer: None,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn install(mtm: MainThreadMarker) -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let mut subscriptions = Vec::new();
         let queue = NSOperationQueue::mainQueue();
 
@@ -245,5 +257,17 @@ impl Drop for Observers {
         if let (Some(center), Some(observer)) = (&self.lock_center, &self.lock_observer) {
             unsafe { center.removeObserver(AsRef::<AnyObject>::as_ref(&**observer)) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_observers_hold_no_system_subscriptions() {
+        let observers = Observers::disabled();
+        assert!(observers.subscriptions.is_empty());
+        assert!(observers.lock_center.is_none() && observers.lock_observer.is_none());
     }
 }

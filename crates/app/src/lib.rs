@@ -29,6 +29,8 @@ mod tools;
 pub mod ui;
 pub mod updater;
 
+#[cfg(feature = "staging-support")]
+pub use app::complete_staging_install;
 pub use app::{App, Event, install, post, with};
 pub use control::{ControlLock, Startup};
 pub use i18n::{Arg, Strings};
@@ -40,3 +42,17 @@ pub use platform::hotkeys::synthesize_press;
 pub use platform::sound;
 pub use proto;
 pub use store::{Warning, load, save};
+
+/// Process-wide read-only guard for low-level effect boundaries. A normal
+/// build never contains a staging activation path.
+#[must_use]
+pub fn staging_active() -> bool {
+    #[cfg(feature = "staging-support")]
+    {
+        staging::active_profile().is_some()
+    }
+    #[cfg(not(feature = "staging-support"))]
+    {
+        false
+    }
+}

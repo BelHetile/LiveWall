@@ -400,6 +400,9 @@ fn choose(
     message: &str,
     done: impl Fn(String) + 'static,
 ) {
+    if super::staging_denied() {
+        return;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseDirectories(directory);
     panel.setCanChooseFiles(!directory);
@@ -482,6 +485,9 @@ fn persistence_notice_state(state: crate::app::PersistenceStatus, busy: bool) ->
 }
 
 pub fn choose_storage(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let (state, allowed) = status();
     let Some(parent) = settings_window() else { return };
     if !allowed || !matches!(state.phase, Phase::Idle | Phase::Ready | Phase::Cancelled | Phase::Failed) {
@@ -507,6 +513,9 @@ pub fn choose_storage(mtm: MainThreadMarker) {
 }
 
 pub fn review_storage(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let (state, allowed) = status();
     let Some(plan) = ready(&state, allowed).cloned() else {
         dialogs::notice(CHANGED);
@@ -546,6 +555,9 @@ pub fn cancel_storage() {
 }
 
 pub fn finish_storage(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let phase = status().0.phase;
     if !matches!(phase, Phase::RestartRequired | Phase::RecoveryRequired) {
         return;
@@ -646,6 +658,9 @@ pub fn reference_button(mtm: MainThreadMarker, sender: &NSButton) {
 }
 
 pub fn relink(mtm: MainThreadMarker, id: ItemId) {
+    if super::staging_denied() {
+        return;
+    }
     let Some(expected) = reference(id) else {
         dialogs::notice(REFERENCE_CHANGED);
         return;

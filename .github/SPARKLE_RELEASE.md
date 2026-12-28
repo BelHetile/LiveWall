@@ -61,9 +61,18 @@ This uses the existing GitHub Releases service; no GitHub Pages deployment or
 additional hosting permission is assumed. The signed appcast contains one stable
 release item, the exact version-pinned ZIP URL, archive length and EdDSA
 signature, internal build number and display version, minimum macOS 15,
-Apple Silicon requirement, and the LiveWall bundle identifier. A short signed
-description links to the full release notes on the corresponding GitHub release;
-JavaScript and package installers are disabled.
+Apple Silicon requirement, and the LiveWall bundle identifier. Each new item
+also includes the exact ARM64 target's lowercase `livewall:bundleCDHash`
+(40 hexadecimal characters) and `livewall:executableSHA256` (64), in the
+`https://github.com/BelHetile/LiveWall/xml-namespaces/livewall` namespace.
+The checked helper computes these from the strictly verified, signed bundle
+and matching ZIP executable and Info.plist; it rechecks the full archive
+SHA-256 through signing. The identities, app ID and build are inside the
+EdDSA-signed feed, never unsigned sidecar metadata or caller-provided hashes.
+Earlier authentic signed feeds without either target field are accepted only
+as a prior-feed migration policy; partial, duplicated, misplaced or malformed
+identity fields fail publication. A short signed description links to the full
+release notes; JavaScript and package installers are disabled.
 
 * Bump the workspace and lockfile version, add release notes, and tag a validated
   commit on main (`vMAJOR.MINOR.PATCH`). The app's numeric `CFBundleVersion` is
@@ -77,8 +86,13 @@ JavaScript and package installers are disabled.
   have repository write permission. For official releases, a separate
   `sparkle-release` approval-gated job checks the exact tag, main ancestry,
   archive hashes, extracted bundle identity/signature/architecture and prior
-  stable release. It signs and verifies the exact ZIP and appcast using the
-  official tool. It uploads assets into a **draft**, downloads and compares every
+  stable release. Before receiving the signing seed, it mounts the exact DMG
+  read-only, verifies its code signature, target identity, build, `lwctl` and
+  bounded complete application tree against the verified ZIP, then detaches
+  only that image. It signs and verifies the exact ZIP and appcast using the
+  official tool. It rechecks both artifact hashes and the signed appcast
+  identity/hash against the prior verification before uploading a **draft**,
+  downloads and compares every
   asset, and publishes as latest only once the complete draft is verified. It
   refuses to overwrite an existing release or feed. Inspect any retained failed
   draft before manually resolving it; do not retry an asset replacement over a

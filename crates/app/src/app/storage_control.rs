@@ -153,13 +153,43 @@ impl StorageControl {
             && self.ready.is_none()
     }
 
-    pub(super) fn update_marker(
+    #[cfg(feature = "staging-support")]
+    pub(super) fn staging_marker(
         &self,
         generation: Uuid,
-        from_build: u64,
-        target_build: u64,
-    ) -> crate::control::InstallMarker {
-        crate::control::InstallMarker::new(self.owner, generation, from_build, target_build)
+        identity: crate::control::UpdateIdentity,
+        staging: crate::control::StagingBinding,
+    ) -> std::io::Result<crate::control::InstallMarker> {
+        Ok(crate::control::InstallMarker::with_staging(
+            self.owner,
+            generation,
+            identity,
+            staging,
+            self.update_documents()?,
+        ))
+    }
+
+    pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
+        self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?.update_documents()
+    }
+
+    pub(super) fn authorize_update_marker(
+        &self,
+        expected: &crate::control::InstallMarker,
+        next: &crate::control::InstallMarker,
+    ) -> Result<(), CommitFailure> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| CommitFailure {
+                cause: std::io::Error::other("Missing update owner lock."),
+                replaced: false,
+            })?
+            .authorize_install_marker(expected, next)
+    }
+
+    #[cfg(feature = "staging-support")]
+    pub(super) fn update_owner(&self) -> Uuid {
+        self.owner
     }
 
     pub(super) fn record_update_marker(&self, marker: &crate::control::InstallMarker) -> Result<(), CommitFailure> {
@@ -174,6 +204,18 @@ impl StorageControl {
         self.control
             .as_ref()
             .is_some_and(|control| control.install_marker().is_ok_and(|value| value.as_ref() == expected))
+    }
+
+    #[cfg(feature = "staging-support")]
+    pub(super) fn clear_staging_target(
+        &self,
+        expected: &crate::control::InstallMarker,
+        profile: &crate::staging::VerifiedProfile,
+    ) -> std::io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .clear_staging_target(expected, profile)
     }
 
     pub(super) fn clear_update_marker(&self, expected: &crate::control::InstallMarker) -> std::io::Result<()> {

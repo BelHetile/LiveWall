@@ -328,7 +328,8 @@ impl Ui {
 
     fn sync_workshop_activity(&mut self) {
         if let Some(workshop) = &mut self.workshop {
-            let active = self.seen && !self.recovery_required && self.pages.page == Page::Workshop;
+            let active =
+                !crate::staging_active() && self.seen && !self.recovery_required && self.pages.page == Page::Workshop;
             if !active {
                 workshop.set_active(false);
             }
@@ -347,6 +348,9 @@ impl Ui {
     }
 
     fn sync_steam(&mut self, mtm: MainThreadMarker) {
+        if crate::staging_active() {
+            return;
+        }
         self.sync_workshop_activity();
         let show = self.seen || self.settings_seen();
         let steam = &self.library.steam;
@@ -375,6 +379,9 @@ impl Ui {
     }
 
     fn show_workshop(&mut self, mtm: MainThreadMarker) {
+        if staging_denied() {
+            return;
+        }
         self.open(mtm);
         self.go(mtm, sidebar::Place::Page(Page::Workshop));
     }
@@ -1245,6 +1252,16 @@ fn current_notice_state() -> NoticeState {
     }).unwrap_or(NoticeState::Unavailable)
 }
 
+const STAGING_DENIED: &str = "This action is unavailable in the isolated update test.";
+
+fn staging_denied() -> bool {
+    if !crate::staging_active() {
+        return false;
+    }
+    queue_notice(STAGING_DENIED.to_owned());
+    true
+}
+
 fn queue_notice(message: String) {
     DispatchQueue::main().exec_async(move || {
         if current_notice_state().allows(&message) {
@@ -1315,6 +1332,9 @@ pub fn frame(count: isize) {
 }
 
 pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String> {
+    if crate::staging_active() {
+        return Err(STAGING_DENIED.to_owned());
+    }
     let response = match bind {
         settings::Bind::Action(action) => app::with(|app| app.set_hotkey(action, combo)),
         settings::Bind::Item(item) => {
@@ -1338,6 +1358,9 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
 }
 
 pub fn recording(on: bool) {
+    if crate::staging_active() {
+        return;
+    }
     later(move |ui, _| {
         app::with(|app| app.record_hotkey(on));
         if !on && let Some(settings) = &ui.settings {
@@ -1427,6 +1450,9 @@ fn refusal(report: &Value) -> Option<String> {
 }
 
 pub fn open_urls(urls: &[Retained<NSURL>]) {
+    if staging_denied() {
+        return;
+    }
     drop::open(urls);
     reopen();
 }

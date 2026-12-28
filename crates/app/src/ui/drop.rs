@@ -106,7 +106,20 @@ pub fn wallpaper() -> Retained<NSString> {
     return NSString::from_str("io.github.belhetile.livewall.wallpaper");
 }
 
+fn drag_source_allowed(staging: bool, same_application: bool) -> bool {
+    !staging || same_application
+}
+
+pub fn allowed_drag_source(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    // Do not inspect even the drag source in the ordinary unchanged path.
+    let staging = crate::staging_active();
+    drag_source_allowed(staging, staging && info.draggingSource().is_some())
+}
+
 pub fn carried(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<ItemId> {
+    if !allowed_drag_source(info) {
+        return None;
+    }
     return info.draggingPasteboard().stringForType(&wallpaper())?.to_string().parse().ok();
 }
 
@@ -116,11 +129,18 @@ pub fn playlist_order() -> Retained<NSString> {
 
 pub fn register_wall(view: &NSView) {
     let order = playlist_order();
+    if crate::staging_active() {
+        view.registerForDraggedTypes(&NSArray::from_slice(&[&*order]));
+        return;
+    }
     let types = unsafe { [NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeString, &order] };
     view.registerForDraggedTypes(&NSArray::from_slice(&types));
 }
 
 pub fn register(view: &NSView) {
+    if crate::staging_active() {
+        return;
+    }
     let types = unsafe { [NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeString] };
     view.registerForDraggedTypes(&NSArray::from_slice(&types));
 }
@@ -161,7 +181,7 @@ fn read_board(board: &NSPasteboard) -> Load {
 }
 
 pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-    if super::playlists::active() {
+    if crate::staging_active() || super::playlists::active() {
         return NSDragOperation::None;
     }
     let load = read(info);
@@ -171,6 +191,9 @@ pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
 }
 
 pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    if super::staging_denied() {
+        return false;
+    }
     if super::playlists::active() {
         report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
         return false;
@@ -180,6 +203,9 @@ pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
 
 // This is installed on WallView's responder only. Text fields keep native Paste.
 pub fn paste() {
+    if super::staging_denied() {
+        return;
+    }
     if super::playlists::active() {
         report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
         return;
@@ -193,6 +219,9 @@ pub fn paste() {
 }
 
 pub fn open(urls: &[Retained<NSURL>]) {
+    if super::staging_denied() {
+        return;
+    }
     if super::playlists::active() {
         report(&Response::err(ErrorCode::Invalid, super::playlists::IMPORT_FIRST));
         return;
@@ -285,6 +314,14 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_accepts_only_same_application_drag_sources() {
+        assert!(!drag_source_allowed(true, false));
+        assert!(drag_source_allowed(true, true));
+        assert!(drag_source_allowed(false, false));
+        assert!(drag_source_allowed(false, true));
+    }
 
     #[test]
     fn selecting_playlist_never_captures_unfiled_import_target() {

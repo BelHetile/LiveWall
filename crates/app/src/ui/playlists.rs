@@ -374,6 +374,9 @@ pub fn show_assignments(button: &NSButton) {
 }
 
 pub fn stop_selected() {
+    if super::staging_denied() {
+        return;
+    }
     if let Some(list) = selected_list() {
         let id = list.id;
         submit(move |app| Some(app.stop_playlist(id)));
@@ -496,6 +499,9 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
             }
         }
         Some(Choice::Assign { id, target, everywhere, assign }) => {
+            if super::staging_denied() {
+                return;
+            }
             submit(move |app| {
                 let model = app.library();
                 if model.playlist(id).is_none() || (!app.is_unlocked() && model.playlist_private(id)) {

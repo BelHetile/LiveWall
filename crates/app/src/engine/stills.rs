@@ -383,22 +383,34 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
+        if self.staging_unsupported() {
+            return;
+        }
         let (targets, stills) = self.desktop_stills(library);
         self.desktop.update(self.mtm, &targets, &stills, force);
         self.sweep_stills();
     }
 
     pub fn on_unlock(&mut self, library: &Library) {
+        if self.staging_unsupported() {
+            return;
+        }
         let (targets, stills) = self.desktop_stills(library);
         self.desktop.on_unlock(self.mtm, &targets, &stills);
         self.sweep_stills();
     }
 
     pub fn on_lock(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.desktop.on_lock();
     }
 
     pub fn on_desktop_verify(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.desktop.verify_tick(self.mtm);
         if self.desktop.settled() {
             self.sweep_stills();
@@ -414,10 +426,16 @@ impl Engine {
     }
 
     pub fn restore_desktop(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.desktop.restore(self.mtm);
     }
 
     pub fn desktop_targets(&self) -> Vec<Target> {
+        if self.staging_unsupported() {
+            return Vec::new();
+        }
         let mut targets: Vec<Target> = Vec::new();
         for surface in self.surfaces.values() {
             // NSScreen fallback can address only the actual active Space of
@@ -434,6 +452,9 @@ impl Engine {
     }
 
     pub fn on_still_ready(&mut self, item: ItemId, path: &Path, staged: NamedTempFile, library: &Library) {
+        if self.staging_unsupported() {
+            return;
+        }
         if let Err(error) = self.stills.complete(item, path, staged, library) {
             tracing::warn!(%item, %error, "cannot publish still");
             self.sweep_stills();

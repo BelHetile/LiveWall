@@ -191,6 +191,9 @@ fn run(
 }
 
 pub fn open(setup: &Setup) -> Result<(Rc<Gpu>, Renderer, Vec<Property>), String> {
+    if crate::staging_active() {
+        return Err("Scene rendering is unavailable in staging.".into());
+    }
     let gpu = Rc::new(Gpu::open().map_err(|error| error.to_string())?);
     gpu.device.on_uncaptured_error(Arc::new(|error: wgpu::Error| tracing::warn!(%error, "scene drawing failed")));
     let opened = bundle::load(&setup.path, setup.engine.clone()).map_err(|error| error.to_string())?;
@@ -280,8 +283,12 @@ impl Stage {
             self.renderer.point(view.place(point), self.pressed);
         }
         if self.pace.playing && self.pace.manner.listen && self.renderer.listens() {
-            let ear = self.ear.get_or_insert_with(Ear::open);
-            self.renderer.hear(ear.levels(passed.as_secs_f32()));
+            if self.ear.is_none() {
+                self.ear = Ear::open();
+            }
+            if let Some(ear) = &mut self.ear {
+                self.renderer.hear(ear.levels(passed.as_secs_f32()));
+            }
         }
         self.renderer.advance(if self.pace.playing { passed.as_secs_f32() * self.pace.speed } else { 0.0 });
         if self.pace.playing && self.pace.volume > 0.0 {

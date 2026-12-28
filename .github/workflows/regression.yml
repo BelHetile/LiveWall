@@ -54,6 +54,8 @@ jobs:
         run: |
           ruby scripts/test-release-policy.rb
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v
 
       - name: Strict portable lint
         run: cargo clippy --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --all-targets -- -D warnings

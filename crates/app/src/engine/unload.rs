@@ -190,7 +190,7 @@ impl Engine {
             self.forget(item);
             return;
         };
-        let video = VideoNode::new(self.mtm, item, path);
+        let Some(video) = VideoNode::new(self.mtm, item, path) else { return };
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
         };

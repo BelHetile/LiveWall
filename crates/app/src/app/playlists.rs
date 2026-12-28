@@ -519,7 +519,7 @@ impl App {
     }
 
     fn sync_rotations(&mut self, reset: &[Target]) -> bool {
-        if self.stopped || self.mutation_busy() {
+        if self.is_staging() || self.stopped || self.mutation_busy() {
             return false;
         }
         let plans = self.rotation_plans();
@@ -1030,6 +1030,9 @@ impl App {
     }
 
     pub(super) fn sync_playlist_hotkeys(&mut self) {
+        if self.is_staging() {
+            return;
+        }
         let visible: HashSet<_> = visible_playlists(&self.library, self.unlocked)
             .into_iter()
             .filter(|list| list.hotkey.is_some())
@@ -1058,6 +1061,9 @@ impl App {
     }
 
     pub(super) fn run_playlist_hotkey(&mut self, id: PlaylistId) {
+        if self.is_staging() {
+            return;
+        }
         if self.mutation_busy() || self.shortcut_recording || (!self.unlocked && self.library.playlist_private(id)) {
             return;
         }
@@ -1085,6 +1091,9 @@ impl App {
     /// Stop exactly this playlist at every bound target; unrelated list/legacy
     /// placements are untouched, and each target retains its current wallpaper.
     pub fn stop_playlist(&mut self, id: PlaylistId) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -1108,6 +1117,9 @@ impl App {
         target: &ApplyTarget,
         everywhere: bool,
     ) -> Result<Response, Response> {
+        if let Some(error) = self.staging_forbidden() {
+            return Err(error);
+        }
         let key = Target::from_apply(target);
         if everywhere && key != Target::Default {
             return Err(Response::err(ErrorCode::Invalid, "All-desktop assignment requires the default target."));

@@ -2378,5 +2378,29 @@
 	<string>Не удалось проверить предыдущую установку обновления. Внесение изменений отключено до подтверждения восстановления после обновления.</string>
 	<key>Missing update owner lock.</key>
 	<string>Отсутствует блокировка владельца обновления.</string>
+	<key>This action is unavailable in the isolated update test.</key>
+	<string>Это действие недоступно при изолированной проверке обновления.</string>
+	<key>Install build %@ and restart now?</key>
+	<string>Установить сборку %@ и перезапустить сейчас?</string>
+	<key>You can cancel while downloading. After preparation starts, installation may finish when LiveWall quits and cannot be reliably cancelled.</key>
+	<string>Отменить обновление можно во время скачивания. После начала подготовки установка может завершиться при выходе из LiveWall, и её отмену нельзя надёжно подтвердить.</string>
+	<key>Install &amp; Restart Now</key>
+	<string>Установить и перезапустить сейчас</string>
+	<key>This operation is unavailable in isolated update staging.</key>
+	<string>Эта операция недоступна в изолированной среде проверки обновления.</string>
+	<key>System hotkeys are unavailable in staging.</key>
+	<string>Системные горячие клавиши недоступны в тестовой среде.</string>
+	<key>Isolated staging: system wallpaper rendering unavailable.</key>
+	<string>Изолированная тестовая среда: отрисовка системных обоев недоступна.</string>
+	<key>Staging update completion could not be verified; changes remain disabled.</key>
+	<string>Не удалось подтвердить завершение тестового обновления; внесение изменений остаётся отключённым.</string>
+	<key>Staging must use its validated startup constructor.</key>
+	<string>Тестовая среда должна запускаться через проверенный механизм инициализации.</string>
+	<key>Missing verified staging startup authority.</key>
+	<string>Отсутствует подтверждённое разрешение на запуск тестовой среды.</string>
+	<key>Synthetic staging topology; no system Spaces operation.</key>
+	<string>Используется моделируемая конфигурация рабочих пространств; системные пространства не изменяются.</string>
+	<key>Isolated staging: no physical playback or system power measurements.</key>
+	<string>Изолированная тестовая среда: без фактического воспроизведения и измерений энергопотребления системы.</string>
 </dict>
 </plist>

@@ -126,6 +126,9 @@ define_class!(
 );
 
 fn open_page(id: u64) {
+    if super::staging_denied() {
+        return;
+    }
     if let Some(url) = NSURL::URLWithString(&widgets::raw(&link::page(id))) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
@@ -1264,6 +1267,9 @@ fn pending_matches(pending: Option<u64>, returned: u64) -> bool {
 }
 
 fn fetch_preview(key: &Key, detail: bool) -> Option<Pending> {
+    if crate::staging_active() {
+        return None;
+    }
     let serial = next_preview_serial();
     let key = key.clone();
     let url = sized_preview(&key.url, key.pixels);

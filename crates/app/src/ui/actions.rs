@@ -51,6 +51,7 @@ define_class!(
         #[unsafe(method(folderLock:))]
         fn folder_lock(&self, sender: &NSMenuItem) {
             let tag = sender.tag();
+            if matches!(tag, TAG_LOCK_FOLDER | TAG_UNLOCK_FOLDER | super::state::TAG_HIDE_FOLDER) && super::staging_denied() { return; }
             let Some((id, lock)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
                 let index = ui.filter.folder?;
@@ -71,6 +72,7 @@ define_class!(
 
         #[unsafe(method(togglePrivacy:))]
         fn toggle_privacy(&self, _sender: Option<&AnyObject>) {
+    if super::staging_denied() { return; }
             submit(|app| {
                 if app.is_unlocked() {
                     app.lock();
@@ -184,6 +186,7 @@ define_class!(
 
         #[unsafe(method(command:))]
         fn player_command(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
             if let Some(action) = usize::try_from(sender.tag()).ok().and_then(|i| HotkeyAction::ALL.get(i)).copied() {
                 post(Event::Hotkey(action));
             }
@@ -254,6 +257,7 @@ define_class!(
 
         #[unsafe(method(folderAt:))]
         fn folder_at(&self, sender: &NSMenuItem) {
+            if matches!(sender.tag(), TAG_LOCK_FOLDER | TAG_UNLOCK_FOLDER | super::state::TAG_HIDE_FOLDER) && super::staging_denied() { return; }
             let Some(id) = widgets::menu_id(sender) else { return };
             let Some((lock, sealed)) = UI.with_borrow(|slot| {
                 let ui = slot.as_ref()?;
@@ -550,6 +554,7 @@ define_class!(
 
         #[unsafe(method(listen:))]
         fn listen(&self, _sender: Option<&AnyObject>) {
+    if super::staging_denied() { return; }
             update(|ui, _| {
                 if let Some(item) = ui.selected.and_then(|index| ui.library.items.get(index)) {
                     ui.inspector.toggle_listen(item);
@@ -591,6 +596,7 @@ define_class!(
 
         #[unsafe(method(restoreShortcuts:))]
         fn restore_shortcuts(&self, _sender: Option<&AnyObject>) {
+    if super::staging_denied() { return; }
             submit(|app| Some(app.restore_hotkeys()));
         }
 
@@ -613,6 +619,7 @@ define_class!(
 
         #[unsafe(method(hotkeyScope:))]
         fn hotkey_scope(&self, sender: &NSPopUpButton) {
+    if super::staging_denied() { return; }
             let scope = inspector::scope_at(sender.indexOfSelectedItem());
             let Some((id, combo)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
@@ -694,6 +701,7 @@ define_class!(
 
         #[unsafe(method(setBoth:))]
         fn set_both(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(id) = ui.inspector.both_item(sender) else { return };
                 if inspector_target(ui) != Some(id) { return }
@@ -751,6 +759,7 @@ define_class!(
 
         #[unsafe(method(lockApply:))]
         fn lock_apply(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(choice) = ui.inspector.lock_choice(sender) else {
                     if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still at the requested time before applying."); }
@@ -806,6 +815,7 @@ define_class!(
 
         #[unsafe(method(run:))]
         fn run_command(&self, sender: &NSMenuItem) {
+    if super::staging_denied() { return; }
             if let Some(action) = HotkeyAction::ALL.get(tag_index(sender)) {
                 let action = *action;
                 submit(move |app| {
@@ -1103,6 +1113,9 @@ fn validate(item: &NSMenuItem) -> bool {
 }
 
 fn unlock() {
+    if super::staging_denied() {
+        return;
+    }
     submit(|app| {
         app.request_unlock();
         return None;
@@ -1122,7 +1135,13 @@ fn dragging(mtm: MainThreadMarker) -> bool {
 fn configure(tag: isize, input: &Input) {
     let request = match settings::change(tag, input) {
         Some(Change::Patch(patch)) => Request::SettingsSet { patch },
-        Some(Change::Login(enabled)) => Request::LoginItemSet { enabled },
+        Some(Change::Login(enabled)) => {
+            if super::staging_denied() {
+                later(|ui, _| ui.sync_settings());
+                return;
+            }
+            Request::LoginItemSet { enabled }
+        }
         None => return,
     };
     submit(move |app| Some(app.dispatch(&request)));
@@ -1224,6 +1243,9 @@ fn assign(ui: &Ui, scope: Scope, index: usize) {
 }
 
 fn lock(frame: bool) {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| {
         let Some(item) = ui.visible_selection(ui.selected).and_then(|index| ui.library.items.get(index)) else {
             return;
@@ -1285,6 +1307,9 @@ fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
 }
 
 pub fn apply_selection() {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| {
         if let Some(index) = ui.selected {
             assign(ui, ui.inspector.target.unwrap_or(ui.filter.scope), index);
@@ -1293,6 +1318,9 @@ pub fn apply_selection() {
 }
 
 pub fn place(item: Option<usize>, scope: Scope) {
+    if super::staging_denied() {
+        return;
+    }
     let valid = UI.with_borrow(|ui| {
         let Some(ui) = ui.as_ref() else {
             return false;
@@ -1313,6 +1341,9 @@ pub fn place(item: Option<usize>, scope: Scope) {
 }
 
 pub fn apply(index: usize) {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| assign(ui, ui.filter.scope, index));
 }
 

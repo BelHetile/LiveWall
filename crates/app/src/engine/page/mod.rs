@@ -172,7 +172,11 @@ impl PageNode {
             return;
         }
         let Some(host) = self.place.as_ref().and_then(|place| self.layers.view(place)) else { return };
-        self.view = Some(PageView::open(mtm, self.item, host, location, &greeting));
+        let Some(view) = PageView::open(mtm, self.item, host, location, &greeting) else {
+            self.problem = Some("Web wallpaper rendering is unavailable in staging.".into());
+            return;
+        };
+        self.view = Some(view);
         self.born = Instant::now();
         self.snapshot_failures = None;
         (self.shown, self.asked, self.listens, self.grip, self.pointer) = (false, None, false, None, None);
@@ -297,8 +301,13 @@ impl PageNode {
         if self.listens && passed >= HEAR {
             self.heard = Instant::now();
             // Pages move on with every call, so silence is told as well.
+            if self.pace.manner.listen && self.ear.is_none() {
+                self.ear = Ear::open();
+            }
             let levels = if self.pace.manner.listen {
-                page::hear(self.ear.get_or_insert_with(Ear::open).levels(passed.as_secs_f32()))
+                self.ear
+                    .as_mut()
+                    .map_or_else(|| page::hear(&Levels::default()), |ear| page::hear(ear.levels(passed.as_secs_f32())))
             } else {
                 page::hear(&Levels::default())
             };

@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::model::{Library, Settings};
@@ -146,6 +147,54 @@ impl ControlLock {
     /// The caller holds this lock through shutdown. Only after reading the
     /// authoritative manifest may Paths validate the configured media volume.
     pub fn bootstrap(&self, paths: &Paths) -> io::Result<Startup> {
+        self.bootstrap_checked(paths, |_, _| Ok(()))
+    }
+
+    #[cfg(feature = "staging-support")]
+    pub fn bootstrap_staging(&self, paths: &Paths, profile: &crate::staging::VerifiedProfile) -> io::Result<Startup> {
+        profile.verify_paths()?;
+        if self.root() != profile.data() || paths.control_dir() != self.root() || paths.media_root().is_some() {
+            return Err(invalid("Staging control root does not match the sealed fixture."));
+        }
+        let check_settings = || -> io::Result<()> {
+            if let Some(bytes) = read_owned_mode(&paths.settings_file(), SETTINGS_LIMIT, Some(MODE))? {
+                let settings: Settings = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                crate::app::staging_guard::validate_settings(&settings)?;
+            }
+            Ok(())
+        };
+        // Preflight legacy documents before even initializing owner metadata.
+        if let Some(bytes) = read_owned_mode(&paths.library_file(), MANIFEST_LIMIT, Some(MODE))? {
+            let library: Library = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            crate::app::staging_guard::validate_library(paths, &library)?;
+        }
+        check_settings()?;
+        let binding = StagingBinding::from_profile(profile)?;
+        if self.media_journal::<serde_json::Value>()?.is_some()
+            || self.privacy_journal::<serde_json::Value>()?.is_some()
+        {
+            return Err(invalid("Staging refuses unresolved media transactions."));
+        }
+        let mut startup = self.bootstrap_checked(paths, |library, installation| {
+            profile.verify_paths()?;
+            check_settings()?;
+            crate::app::staging_guard::validate_library(paths, library)?;
+            if let Some(marker) = installation
+                && marker.staging.is_some_and(|staging| staging != binding)
+            {
+                return Err(invalid("Update reservation belongs to a different staging profile."));
+            }
+            Ok(())
+        })?;
+        startup.staging = Some(binding);
+        Ok(startup)
+    }
+
+    fn bootstrap_checked(
+        &self,
+        paths: &Paths,
+        preflight: impl FnOnce(&Library, Option<InstallMarker>) -> io::Result<()>,
+    ) -> io::Result<Startup> {
         if paths.control_dir().canonicalize()? != self.root {
             return Err(invalid("LiveWall control root does not match the locked directory."));
         }
@@ -154,9 +203,10 @@ impl ControlLock {
         // initialization or transaction cleanup.
         let installation = self.install_marker()?;
         if let Some(marker) = installation {
-            self.verify_install_marker_owner(marker)?;
+            self.verify_install_marker_owner(&marker)?;
         }
         let (library, owner) = self.load()?;
+        preflight(&library, installation)?;
         let conversion = self.media_journal::<serde_json::Value>()?.is_some();
         let privacy = self.privacy_journal::<serde_json::Value>()?.is_some();
         if (conversion && privacy) || (installation.is_some() && (conversion || privacy)) {
@@ -174,7 +224,14 @@ impl ControlLock {
         crate::media::transaction::recover(self, &paths, &library, owner)?;
         crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
         self.verify()?;
-        Ok(Startup { paths, library, owner, installation })
+        Ok(Startup {
+            paths,
+            library,
+            owner,
+            installation,
+            #[cfg(feature = "staging-support")]
+            staging: None,
+        })
     }
 
     /// Durable app writes use the same verified canonical directory that owns the lock.
@@ -273,6 +330,15 @@ impl ControlLock {
             .transpose()
     }
 
+    pub(crate) fn update_documents(&self) -> io::Result<UpdateDocuments> {
+        self.verify()?;
+        let library = digest_owned(&self.root.join(MANIFEST), MANIFEST_LIMIT)?
+            .ok_or_else(|| invalid("Missing update library proof."))?;
+        let settings = digest_owned(&self.root.join("settings.json"), SETTINGS_LIMIT)?;
+        self.verify()?;
+        Ok(UpdateDocuments { library, settings })
+    }
+
     pub(crate) fn install_marker(&self) -> io::Result<Option<InstallMarker>> {
         let marker = self.private_control_document::<InstallMarker>(INSTALL_MARKER, OWNER_LIMIT)?;
         if marker.is_some_and(|marker| !marker.valid_for(marker.owner)) {
@@ -281,7 +347,7 @@ impl ControlLock {
         Ok(marker)
     }
 
-    fn verify_install_marker_owner(&self, marker: InstallMarker) -> io::Result<()> {
+    fn verify_install_marker_owner(&self, marker: &InstallMarker) -> io::Result<()> {
         self.verify()?;
         let known_owner = |name| -> io::Result<Uuid> {
             let bytes = read_owned(&self.root.join(name), OWNER_LIMIT)?
@@ -302,28 +368,105 @@ impl ControlLock {
             return Err(before(invalid("Another update reservation requires recovery.")));
         }
         let verify = || {
-            self.verify_install_marker_owner(*marker)?;
+            self.verify_install_marker_owner(marker)?;
             if self.media_journal::<serde_json::Value>()?.is_some()
                 || self.privacy_journal::<serde_json::Value>()?.is_some()
+                || marker
+                    .documents
+                    .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
             {
-                return Err(invalid("Another media transaction requires recovery."));
+                return Err(invalid("Another media transaction or changed document requires recovery."));
             }
             Ok(())
         };
         commit_guarded_mode(&self.root.join(INSTALL_MARKER), marker, verify, true)
     }
 
+    pub(crate) fn authorize_install_marker(
+        &self,
+        expected: &InstallMarker,
+        next: &InstallMarker,
+    ) -> Result<(), CommitFailure> {
+        let before = |cause| CommitFailure { cause, replaced: false };
+        if expected.authorized().as_ref() != Some(next) {
+            return Err(before(invalid("Invalid final update authorization.")));
+        }
+        let verify = |marker: &InstallMarker| {
+            self.verify_install_marker_owner(marker)?;
+            if self.install_marker()?.as_ref() != Some(marker)
+                || marker.documents != Some(self.update_documents()?)
+                || self.media_journal::<serde_json::Value>()?.is_some()
+                || self.privacy_journal::<serde_json::Value>()?.is_some()
+            {
+                return Err(invalid("Update reservation proof changed."));
+            }
+            Ok(())
+        };
+        // Exact OLD marker before rename and exact NEW marker after sync.
+        commit_guarded_limit_phases(
+            &self.root.join(INSTALL_MARKER),
+            next,
+            || verify(expected),
+            || verify(next),
+            false,
+            OWNER_LIMIT,
+        )
+    }
+
     pub(crate) fn clear_install_marker(&self, expected: &InstallMarker) -> io::Result<()> {
-        self.verify_install_marker_owner(*expected)?;
+        if expected.final_authorized {
+            return Err(invalid("Final-authorized update requires verified target recovery."));
+        }
+        self.clear_exact_install_marker(expected)
+    }
+
+    #[cfg(feature = "staging-support")]
+    pub(crate) fn clear_staging_target(
+        &self,
+        expected: &InstallMarker,
+        profile: &crate::staging::VerifiedProfile,
+    ) -> io::Result<()> {
+        profile.verify_current()?;
+        let actual = profile.identity();
+        if crate::staging::active_profile().is_none_or(|active| !std::ptr::eq(std::sync::Arc::as_ptr(active), profile))
+            || self.root() != profile.data()
+            || actual.current_build != actual.target_build
+            || expected.from_build != actual.from_build
+            || expected.target_build != actual.target_build
+            || !expected.matches_target(
+                expected.owner,
+                StagingBinding::from_profile(profile)?,
+                actual.current_build,
+                decode_hex(&actual.bundle_cdhash).ok_or_else(|| invalid("Invalid target signature digest."))?,
+                decode_hex(&actual.executable_sha256).ok_or_else(|| invalid("Invalid target executable digest."))?,
+                self.update_documents()?,
+            )
+        {
+            return Err(invalid("Staging target proof is not verified."));
+        }
+        self.clear_exact_install_marker(expected)
+    }
+
+    fn clear_exact_install_marker(&self, expected: &InstallMarker) -> io::Result<()> {
+        self.verify_install_marker_owner(expected)?;
         let path = self.root.join(INSTALL_MARKER);
         let original = fs::symlink_metadata(&path)?;
         if self.install_marker()?.as_ref() != Some(expected)
             || identity(&fs::symlink_metadata(&path)?) != identity(&original)
+            || expected
+                .documents
+                .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
+            || self.media_journal::<serde_json::Value>()?.is_some()
+            || self.privacy_journal::<serde_json::Value>()?.is_some()
         {
             return Err(invalid("Update reservation changed."));
         }
         self.verify()?;
-        fs::remove_file(path)?;
+        // Anchor removal to the same owned root descriptor; a retargeted
+        // named control directory cannot redirect this exact marker cleanup.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c"update-installation.json".as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.dir.sync_all()?;
         self.verify()
     }
@@ -424,6 +567,8 @@ pub struct Startup {
     pub(crate) library: Library,
     pub(crate) owner: Uuid,
     pub(crate) installation: Option<InstallMarker>,
+    #[cfg(feature = "staging-support")]
+    pub(crate) staging: Option<StagingBinding>,
 }
 
 /// Written before accepting Install. Same-build reopen (or even a newer
@@ -436,26 +581,243 @@ pub(crate) struct InstallMarker {
     pub(crate) generation: Uuid,
     pub(crate) from_build: u64,
     pub(crate) target_build: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity: Option<UpdateIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staging: Option<StagingBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) documents: Option<UpdateDocuments>,
+    #[serde(default)]
+    pub(crate) final_authorized: bool,
 }
 
 impl InstallMarker {
+    #[cfg(test)]
     pub(crate) fn new(owner: Uuid, generation: Uuid, from_build: u64, target_build: u64) -> Self {
-        Self { schema: 1, owner, generation, from_build, target_build }
+        Self {
+            schema: 1,
+            owner,
+            generation,
+            from_build,
+            target_build,
+            identity: None,
+            staging: None,
+            documents: None,
+            final_authorized: false,
+        }
+    }
+
+    #[cfg(any(test, feature = "staging-support"))]
+    pub(crate) fn with_staging(
+        owner: Uuid,
+        generation: Uuid,
+        identity: UpdateIdentity,
+        staging: StagingBinding,
+        documents: UpdateDocuments,
+    ) -> Self {
+        Self {
+            schema: 2,
+            owner,
+            generation,
+            from_build: identity.from_build,
+            target_build: identity.target_build,
+            identity: Some(identity),
+            staging: Some(staging),
+            documents: Some(documents),
+            final_authorized: false,
+        }
     }
 
     pub(crate) fn valid_for(self, owner: Uuid) -> bool {
-        self.schema == 1
-            && !owner.is_nil()
+        !owner.is_nil()
             && self.owner == owner
             && !self.generation.is_nil()
             && self.from_build > 0
             && self.target_build > self.from_build
+            && match self.schema {
+                1 => {
+                    self.identity.is_none()
+                        && self.staging.is_none()
+                        && self.documents.is_none()
+                        && !self.final_authorized
+                }
+                2 => {
+                    self.identity.is_some_and(|identity| {
+                        identity.valid()
+                            && identity.from_build == self.from_build
+                            && identity.target_build == self.target_build
+                    }) && self.staging.is_some_and(StagingBinding::valid)
+                        && self.documents.is_some_and(|documents| {
+                            documents.library != [0; 32] && documents.settings.is_none_or(|digest| digest != [0; 32])
+                        })
+                }
+                _ => false,
+            }
     }
+
+    #[cfg(any(test, feature = "staging-support"))]
+    pub(crate) fn matches_target(
+        self,
+        owner: Uuid,
+        staging: StagingBinding,
+        build: u64,
+        cdhash: [u8; 20],
+        executable: [u8; 32],
+        documents: UpdateDocuments,
+    ) -> bool {
+        self.valid_for(owner)
+            && self.final_authorized
+            && self.staging == Some(staging)
+            && self.documents == Some(documents)
+            && self.identity.is_some_and(|id| {
+                id.target_build == build && id.target_cdhash == cdhash && id.target_executable == executable
+            })
+    }
+
+    pub(crate) fn authorized(self) -> Option<Self> {
+        (self.schema == 2 && self.valid_for(self.owner) && !self.final_authorized)
+            .then_some(Self { final_authorized: true, ..self })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateIdentity {
+    pub from_build: u64,
+    pub target_build: u64,
+    pub from_cdhash: [u8; 20],
+    pub target_cdhash: [u8; 20],
+    pub from_executable: [u8; 32],
+    pub target_executable: [u8; 32],
+}
+impl UpdateIdentity {
+    pub(crate) fn valid(self) -> bool {
+        self.from_build > 0
+            && self.target_build > self.from_build
+            && self.from_cdhash != [0; 20]
+            && self.target_cdhash != [0; 20]
+            && self.from_cdhash != self.target_cdhash
+            && self.from_executable != [0; 32]
+            && self.target_executable != [0; 32]
+            && self.from_executable != self.target_executable
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StagingBinding {
+    pub nonce: [u8; 16],
+    pub root_dev: u64,
+    pub root_ino: u64,
+    pub data_dev: u64,
+    pub data_ino: u64,
+    pub sources_dev: u64,
+    pub sources_ino: u64,
+    pub key_sha256: [u8; 32],
+    pub feed_sha256: [u8; 32],
+}
+impl StagingBinding {
+    fn valid(self) -> bool {
+        self.nonce != [0; 16]
+            && self.root_dev != 0
+            && self.root_dev == self.data_dev
+            && self.root_dev == self.sources_dev
+            && self.root_ino != 0
+            && self.data_ino != 0
+            && self.sources_ino != 0
+            && self.root_ino != self.data_ino
+            && self.root_ino != self.sources_ino
+            && self.data_ino != self.sources_ino
+            && self.key_sha256 != [0; 32]
+            && self.feed_sha256 != [0; 32]
+    }
+    #[cfg(feature = "staging-support")]
+    pub(crate) fn from_profile(profile: &crate::staging::VerifiedProfile) -> io::Result<Self> {
+        use base64::Engine as _;
+        let id = profile.identity();
+        let nonce = decode_hex(&id.nonce).ok_or_else(|| invalid("Invalid staging nonce."))?;
+        let key = base64::engine::general_purpose::STANDARD.decode(&id.public_key).map_err(io::Error::other)?;
+        let binding = Self {
+            nonce,
+            root_dev: id.root_dev,
+            root_ino: id.root_ino,
+            data_dev: id.data_dev,
+            data_ino: id.data_ino,
+            sources_dev: id.sources_dev,
+            sources_ino: id.sources_ino,
+            key_sha256: Sha256::digest(key).into(),
+            feed_sha256: Sha256::digest(id.feed.as_bytes()).into(),
+        };
+        if binding.valid() { Ok(binding) } else { Err(invalid("Invalid staging identity.")) }
+    }
+}
+
+#[cfg(any(test, feature = "staging-support"))]
+pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 || !text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return None;
+    }
+    let mut result = [0; N];
+    for (index, slot) in result.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(result)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateDocuments {
+    pub library: [u8; 32],
+    pub settings: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Owner {
     id: Uuid,
+}
+
+fn digest_owned(path: &Path, limit: u64) -> io::Result<Option<[u8; 32]>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let before = file.metadata()?;
+    if !regular(&before) || before.mode() & 0o777 != MODE || before.len() > limit {
+        return Err(invalid("Invalid update document proof."));
+    }
+    crate::storage::owner_only_acl(&file)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        bytes += u64::try_from(count).map_err(io::Error::other)?;
+        if bytes > limit {
+            return Err(invalid("Update document exceeds size limit."));
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    if bytes != before.len()
+        || stamp(&before) != stamp(&file.metadata()?)
+        || stamp(&before) != stamp(&fs::symlink_metadata(path)?)
+    {
+        return Err(invalid("Update document changed."));
+    }
+    Ok(Some(hasher.finalize().into()))
 }
 
 fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -583,10 +945,21 @@ fn commit_guarded_limit<T: Serialize>(
     exclusive: bool,
     limit: u64,
 ) -> Result<(), CommitFailure> {
+    commit_guarded_limit_phases(path, value, &verify, &verify, exclusive, limit)
+}
+
+fn commit_guarded_limit_phases<T: Serialize>(
+    path: &Path,
+    value: &T,
+    verify_before: impl Fn() -> io::Result<()>,
+    verify_after: impl Fn() -> io::Result<()>,
+    exclusive: bool,
+    limit: u64,
+) -> Result<(), CommitFailure> {
     let before = |cause| CommitFailure { cause, replaced: false };
     let after = |cause| CommitFailure { cause, replaced: true };
     let parent = path.parent().ok_or_else(|| before(invalid("Invalid LiveWall control path.")))?;
-    verify().map_err(before)?;
+    verify_before().map_err(before)?;
     let directory = open_directory(parent).map_err(before)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
     if matches!(
@@ -601,7 +974,7 @@ fn commit_guarded_limit<T: Serialize>(
         writer.write_all(b"\n").map_err(before)?;
     }
     temporary.as_file_mut().sync_all().map_err(before)?;
-    verify().map_err(before)?;
+    verify_before().map_err(before)?;
     if identity(&directory.metadata().map_err(before)?) != identity(&fs::symlink_metadata(parent).map_err(before)?) {
         return Err(before(invalid("LiveWall control directory changed during save.")));
     }
@@ -611,12 +984,62 @@ fn commit_guarded_limit<T: Serialize>(
         temporary.persist(path).map_err(|error| before(error.error))?;
     }
     directory.sync_all().map_err(after)?;
-    verify().map_err(after)
+    verify_after().map_err(after)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_authorized_marker_transition_is_atomic_exact_and_requires_target_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let (_, owner) = lock.load().unwrap();
+        let identity = UpdateIdentity {
+            from_build: 9001,
+            target_build: 9002,
+            from_cdhash: [1; 20],
+            target_cdhash: [2; 20],
+            from_executable: [3; 32],
+            target_executable: [4; 32],
+        };
+        let binding = StagingBinding {
+            nonce: [7; 16],
+            root_dev: 1,
+            root_ino: 2,
+            data_dev: 1,
+            data_ino: 3,
+            sources_dev: 1,
+            sources_ino: 4,
+            key_sha256: [5; 32],
+            feed_sha256: [6; 32],
+        };
+        let documents = lock.update_documents().unwrap();
+        assert_eq!(decode_hex::<2>("012f"), Some([1, 47]));
+        assert_eq!(decode_hex::<2>("01AF"), None);
+        let marker = InstallMarker::with_staging(owner, Uuid::new_v4(), identity, binding, documents);
+        assert!(marker.valid_for(owner));
+        let next = marker.authorized().unwrap();
+        lock.record_install_marker(&marker).unwrap();
+        let original = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
+        assert!(lock.authorize_install_marker(&marker, &InstallMarker { generation: Uuid::new_v4(), ..next }).is_err());
+        let settings = lock.root().join("settings.json");
+        // A changed document from outside the advisory owner lock is never
+        // silently accepted as the old install's authority.
+        fs::write(&settings, b"{}\n").unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(lock.authorize_install_marker(&marker, &next).is_err());
+        assert_eq!(fs::read(lock.root().join(INSTALL_MARKER)).unwrap(), original);
+        fs::remove_file(settings).unwrap();
+        lock.authorize_install_marker(&marker, &next).unwrap();
+        assert_eq!(lock.install_marker().unwrap(), Some(next));
+        assert!(lock.authorize_install_marker(&marker, &next).is_err());
+        assert!(lock.clear_install_marker(&next).is_err());
+        assert!(next.matches_target(owner, binding, 9002, [2; 20], [4; 32], documents));
+        assert!(!next.matches_target(owner, binding, 9001, [1; 20], [3; 32], documents));
+        assert_eq!(lock.install_marker().unwrap(), Some(next));
+    }
 
     #[test]
     fn install_marker_is_owner_only_create_once_and_reopens_without_assuming_terminal_state() {

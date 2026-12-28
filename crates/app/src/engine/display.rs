@@ -1,6 +1,6 @@
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNumber, NSString};
 
 pub struct Display {
@@ -12,6 +12,9 @@ pub struct Display {
 
 impl Display {
     pub fn main(mtm: MainThreadMarker) -> Self {
+        if crate::staging_active() {
+            return Self::synthetic();
+        }
         let screens = NSScreen::screens(mtm);
         if screens.count() == 0 {
             return Self { uuid: String::new(), id: 0, frame: CGRect::ZERO, scale: 1.0 };
@@ -25,8 +28,20 @@ impl Display {
         };
     }
 
+    pub(super) fn synthetic() -> Self {
+        Self {
+            uuid: "qa-staging-display".into(),
+            id: 0, // never an actual native display authority
+            frame: CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0)),
+            scale: 1.0,
+        }
+    }
+
     // The menu bar and the Dock can change at any time, so this is read fresh instead of cached.
     pub fn usable(&self, mtm: MainThreadMarker) -> CGRect {
+        if crate::staging_active() || self.id == 0 && self.uuid == "qa-staging-display" {
+            return self.frame;
+        }
         let screens = NSScreen::screens(mtm);
         if screens.count() == 0 {
             return self.frame;
@@ -59,6 +74,9 @@ fn screen_number(screen: &NSScreen) -> Option<u32> {
 /// A lease must identify the actual physical display, not a localized name
 /// or a guessed/reused numerical ID. Disconnected displays are unknown.
 pub(super) fn lease_uuid(mtm: MainThreadMarker, display: u32) -> Option<String> {
+    if crate::staging_active() {
+        return None;
+    }
     let screens = NSScreen::screens(mtm);
     let identifier = (0..screens.count())
         .find_map(|index| screen_number(&screens.objectAtIndex(index)).filter(|identifier| *identifier == display))?;
@@ -67,6 +85,9 @@ pub(super) fn lease_uuid(mtm: MainThreadMarker, display: u32) -> Option<String> 
 }
 
 pub(super) fn lease_displays(mtm: MainThreadMarker) -> Option<Vec<(u32, String)>> {
+    if crate::staging_active() {
+        return None;
+    }
     let screens = NSScreen::screens(mtm);
     (0..screens.count())
         .map(|index| {
@@ -84,4 +105,18 @@ fn uuid(screen: &NSScreen) -> String {
         }
     }
     return screen.localizedName().to_string();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_display_geometry_has_no_native_display_authority() {
+        let display = Display::synthetic();
+        assert_eq!(display.id, 0);
+        assert_eq!(display.uuid, "qa-staging-display");
+        assert_eq!(display.max_px(), 1920);
+        assert_eq!(display.frame.size, CGSize::new(1920.0, 1080.0));
+    }
 }

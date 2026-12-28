@@ -13,10 +13,16 @@ use crate::platform::detect;
 
 // Counted from the top left corner of the main screen.
 pub fn location() -> Option<CGPoint> {
+    if crate::staging_active() {
+        return None;
+    }
     return Some(CGEvent::location(Some(&*CGEvent::new(None)?)));
 }
 
 pub fn is_down() -> bool {
+    if crate::staging_active() {
+        return false;
+    }
     return NSEvent::pressedMouseButtons() & 1 != 0;
 }
 
@@ -34,6 +40,9 @@ pub struct Watch {
 
 impl Watch {
     pub fn start() -> Self {
+        if crate::staging_active() {
+            return Self { monitor: None };
+        }
         let told = RcBlock::new(|event: NonNull<NSEvent>| {
             let pressed = unsafe { event.as_ref() }.r#type() == NSEventType::LeftMouseDown;
             if !pressed {

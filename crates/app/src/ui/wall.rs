@@ -1073,6 +1073,7 @@ define_class!(
         fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             widgets::reveal(&self.ivars().target, false);
             self.ivars().reorder_line.setHidden(true);
+            if !drop::allowed_drag_source(info) { return false.into(); }
             if info.draggingPasteboard().stringForType(&drop::playlist_order()).is_some() {
                 if let Some((ticket, anchor, before, _)) = self.reorder_target(info) {
                     super::playlists::complete_reorder(ticket, anchor, before);
@@ -1584,6 +1585,9 @@ impl WallView {
     }
 
     fn drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        if !drop::allowed_drag_source(info) {
+            return NSDragOperation::None;
+        }
         if info.draggingPasteboard().stringForType(&drop::playlist_order()).is_some() {
             widgets::reveal(&self.ivars().target, false);
             if let Some((_, _, _, frame)) = self.reorder_target(info) {

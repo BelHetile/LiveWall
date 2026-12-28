@@ -53,6 +53,12 @@ impl Paths {
         return Self { base: data_dir(), media: None };
     }
 
+    #[cfg(feature = "staging-support")]
+    pub fn for_staging(profile: &crate::staging::VerifiedProfile) -> io::Result<Self> {
+        profile.verify_paths()?;
+        Ok(Self { base: profile.data(), media: None })
+    }
+
     #[cfg(test)]
     pub fn at(base: PathBuf) -> Self {
         return Self { base, media: None };

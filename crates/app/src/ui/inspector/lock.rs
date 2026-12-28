@@ -474,6 +474,15 @@ impl Panel {
     }
 
     pub fn sync(&mut self, library: &Library, item: &Item, active: bool, current_time: Option<f64>) {
+        if crate::staging_active() {
+            self.release();
+            if active {
+                self.image.setImage(item.image.as_deref());
+                self.state.setStringValue(&widgets::ns(crate::ui::STAGING_DENIED));
+                self.help.setStringValue(&widgets::ns(crate::ui::STAGING_DENIED));
+            }
+            return;
+        }
         if !active {
             if self.active {
                 self.release();
@@ -632,6 +641,9 @@ impl Panel {
     }
 
     pub fn choose_other(&mut self, sender: &NSButton, window: &NSWindow) {
+        if crate::ui::staging_denied() {
+            return;
+        }
         if !self.active
             || !self.other.isEnabled()
             || self.chooser.is_some()
@@ -807,6 +819,9 @@ impl Panel {
     }
 
     pub fn generate_scene(&mut self, sender: &NSButton) {
+        if crate::ui::staging_denied() {
+            return;
+        }
         if !self.active || self.kind != Some(ItemKind::Scene) || !std::ptr::eq(sender, &raw const *self.scene_generate)
         {
             return;

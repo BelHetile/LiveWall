@@ -117,6 +117,10 @@ fn is_managed_hardlink(metadata: &fs::Metadata, roots: &[Root]) -> Result<bool, 
 
 impl Source {
     fn capture(input: &Path, roots: &[Root]) -> Result<Self, ImportError> {
+        #[cfg(feature = "staging-support")]
+        if crate::staging_active() && !crate::app::staging_guard::source_allowed(input) {
+            return Err(ImportError::Protected);
+        }
         let original = std::path::absolute(input).map_err(|_| ImportError::Changed)?;
         let canonical = resolved_candidate(&original);
         if crate::storage::marked_ancestor(&canonical)
@@ -171,6 +175,9 @@ impl Guard {
     }
 }
 
+#[cfg(feature = "staging-support")]
+type StagingInputs = (Vec<String>, Vec<(String, String)>);
+
 pub struct StagedUserImport {
     media_directory: tempfile::TempDir,
     thumb_directory: tempfile::TempDir,
@@ -196,14 +203,47 @@ impl StagedUserImport {
     pub async fn stage(paths: Paths, inputs: Vec<String>, policy: probe::Policy) -> Result<Self, ImportError> {
         // Network volumes and directories may delay metadata reads. Capture the
         // protected roots before any importer can open or copy the input.
-        let (mut staged, inputs) = tokio::task::spawn_blocking(move || {
+        let (mut staged, inputs, originals) = tokio::task::spawn_blocking(move || {
             let staged = Self::begin(&paths, &inputs)?;
-            return Ok::<_, ImportError>((staged, inputs));
+            #[cfg(feature = "staging-support")]
+            let (inputs, originals) =
+                if crate::staging_active() { staged.snapshot_staging_inputs(inputs)? } else { (inputs, Vec::new()) };
+            #[cfg(not(feature = "staging-support"))]
+            let originals: Vec<(String, String)> = Vec::new();
+            return Ok::<_, ImportError>((staged, inputs, originals));
         })
         .await
         .map_err(|_| ImportError::Staging)??;
         staged.report = super::run(&inputs, &staged.media(), &staged.thumbs(), policy, Transfer::Copy).await;
+        // Report the selected source, not a disposable internal copy path.
+        for result in
+            staged.report.results.iter_mut().chain(staged.report.imported.iter_mut().map(|entry| &mut entry.result))
+        {
+            if let Some((_, original)) = originals.iter().find(|(snapshot, _)| snapshot == &result.path) {
+                result.path.clone_from(original);
+            }
+        }
         return Ok(staged);
+    }
+
+    #[cfg(feature = "staging-support")]
+    fn snapshot_staging_inputs(&self, inputs: Vec<String>) -> Result<StagingInputs, ImportError> {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = self.media().join("staging-inputs");
+        std::fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_| ImportError::Staging)?;
+        let mut snapshots = Vec::with_capacity(inputs.len());
+        let mut originals = Vec::with_capacity(inputs.len());
+        for (index, original) in inputs.into_iter().enumerate() {
+            let dir = root.join(index.to_string());
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|_| ImportError::Staging)?;
+            let source = Path::new(&original);
+            let target = dir.join(source.file_name().ok_or(ImportError::Changed)?);
+            crate::app::staging_guard::copy_source(source, &target).map_err(|_| ImportError::Changed)?;
+            let name = target.to_str().ok_or(ImportError::Changed)?.to_owned();
+            originals.push((name.clone(), original));
+            snapshots.push(name);
+        }
+        Ok((snapshots, originals))
     }
 
     fn media(&self) -> PathBuf {

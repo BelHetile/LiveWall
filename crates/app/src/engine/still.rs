@@ -432,6 +432,9 @@ pub(super) fn generate_scene(
     longest: u32,
     dest: Destination,
 ) -> Vec<PathBuf> {
+    if crate::staging_active() {
+        return vec![dest.path];
+    }
     let (start, mut discarded) = {
         let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let job = SceneJob { item, setup, time, longest, dest };
@@ -475,6 +478,9 @@ pub(crate) fn request_scene_preview(
     longest: u32,
     done: impl FnOnce(Option<Frame>) + Send + 'static,
 ) -> bool {
+    if crate::staging_active() {
+        return false;
+    }
     if !seconds.is_finite() || !(0.0..=scene::MAX_SNAPSHOT_TIME).contains(&seconds) || longest == 0 || longest > 1024 {
         return false;
     }

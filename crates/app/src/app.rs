@@ -43,14 +43,20 @@ mod persistence;
 mod playlists;
 mod privacy;
 mod references;
+#[cfg(any(test, feature = "staging-support"))]
+pub(crate) mod staging_guard;
 mod storage_control;
 mod update_control;
+#[cfg(feature = "staging-support")]
+pub use update_control::complete_staging_install;
 
+pub(crate) use crate::control::UpdateIdentity;
 pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 pub(crate) use update_control::{
-    UpdateReadiness, UpdateReservation, release_update, reserve_update, update_readiness, update_reservation_ready,
+    UpdateReadiness, UpdateReservation, authorize_update_final, release_update, reserve_update, update_readiness,
+    update_reservation_ready,
 };
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
@@ -274,7 +280,9 @@ pub struct App {
     save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
-    _observers: Observers,
+    _observers: Option<Observers>,
+    #[cfg(feature = "staging-support")]
+    staging_profile: Option<Arc<crate::staging::VerifiedProfile>>,
     hotkeys: Hotkeys,
     hotkey_failures: std::collections::BTreeMap<HotkeyAction, String>,
     strings: Strings,
@@ -508,6 +516,9 @@ fn remove_quietly(path: &std::path::Path) {
 }
 
 fn app_name(bundle: &str) -> String {
+    if crate::staging_active() {
+        return bundle.to_string();
+    }
     return objc2_app_kit::NSWorkspace::sharedWorkspace()
         .runningApplications()
         .to_vec()
@@ -528,6 +539,8 @@ impl App {
             library_warning,
             storage_control::StorageControl::new(None, Uuid::new_v4()),
             update_control::UpdateControl::default(),
+            #[cfg(feature = "staging-support")]
+            None,
         )
     }
 
@@ -536,7 +549,8 @@ impl App {
         control: Arc<crate::control::ControlLock>,
         mtm: MainThreadMarker,
     ) -> (Self, Vec<store::Warning>) {
-        let crate::control::Startup { paths, library, owner, installation } = startup;
+        assert!(!crate::staging_active(), "Staging must use its validated startup constructor.");
+        let crate::control::Startup { paths, library, owner, installation, .. } = startup;
         Self::from_parts(
             &paths,
             mtm,
@@ -544,9 +558,98 @@ impl App {
             None,
             storage_control::StorageControl::new(Some(control), owner),
             update_control::UpdateControl::reopened(installation),
+            #[cfg(feature = "staging-support")]
+            None,
         )
     }
 
+    #[cfg(feature = "staging-support")]
+    pub fn from_staging(
+        startup: crate::control::Startup,
+        control: Arc<crate::control::ControlLock>,
+        mtm: MainThreadMarker,
+        profile: Arc<crate::staging::VerifiedProfile>,
+    ) -> std::io::Result<(Self, Vec<store::Warning>)> {
+        profile.verify_current()?;
+        let binding = crate::control::StagingBinding::from_profile(&profile)?;
+        if crate::staging::active_profile().is_none_or(|active| !Arc::ptr_eq(active, &profile))
+            || startup.staging != Some(binding)
+            || startup.paths.control_dir() != profile.data()
+            || control.root() != profile.data()
+        {
+            return Err(std::io::Error::other("Missing verified staging startup authority."));
+        }
+        control.verify()?;
+        Ok(Self::from_parts(
+            &startup.paths,
+            mtm,
+            startup.library,
+            None,
+            storage_control::StorageControl::new(Some(control), startup.owner),
+            update_control::UpdateControl::reopened(startup.installation),
+            Some(profile),
+        ))
+    }
+
+    pub fn is_staging(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        {
+            self.staging_profile.is_some()
+        }
+        #[cfg(not(feature = "staging-support"))]
+        {
+            false
+        }
+    }
+
+    fn staging_forbidden(&self) -> Option<Response> {
+        self.is_staging()
+            .then(|| Response::err(ErrorCode::Invalid, "This operation is unavailable in isolated update staging."))
+    }
+
+    fn verify_staging_paths(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            return self.paths.control_dir() == profile.data()
+                && crate::staging::active_profile().is_some_and(|active| Arc::ptr_eq(active, profile))
+                && profile.verify_paths().is_ok();
+        }
+        !self.is_staging()
+    }
+
+    fn staging_request_guard(&self, request: &Request) -> Option<Response> {
+        if !self.is_staging() {
+            return None;
+        }
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            if profile.verify_paths().is_err() {
+                self.enter_persistence_recovery();
+                if matches!(request, Request::Quit | Request::Lock | Request::PersistenceGet) {
+                    return None;
+                }
+                return Some(Response::err(ErrorCode::Busy, persistence::RECOVERY_REQUIRED));
+            }
+            if !staging_guard::request_allowed(request) {
+                return self.staging_forbidden();
+            }
+            if let Request::LibraryAdd { paths, .. } = request
+                && (!self.settings.copy_added_files
+                    || paths.is_empty()
+                    || paths.iter().any(|path| !staging_guard::source_allowed(std::path::Path::new(path))))
+            {
+                return self.staging_forbidden();
+            }
+        }
+        #[cfg(not(feature = "staging-support"))]
+        let _ = request;
+        None
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one shared ordered startup with explicit native or verified staging adapters"
+    )]
     fn from_parts(
         paths: &Paths,
         mtm: MainThreadMarker,
@@ -554,19 +657,26 @@ impl App {
         library_warning: Option<store::Warning>,
         storage: storage_control::StorageControl,
         update_control: update_control::UpdateControl,
+        #[cfg(feature = "staging-support")] staging_profile: Option<Arc<crate::staging::VerifiedProfile>>,
     ) -> (Self, Vec<store::Warning>) {
+        let staging = crate::staging_active();
         let normalized_playlists = !update_control.active() && library.normalize_playlists();
-        let (mut settings, settings_warning) = storage.load_settings(&paths.settings_file(), update_control.active());
+        let (mut settings, settings_warning) =
+            storage.load_settings(&paths.settings_file(), staging || update_control.active());
         let settings_recovery = settings_warning.as_ref().is_some_and(|warning| warning.backup.is_none());
         settings.normalize();
-        settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        if !staging {
+            settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        }
         let warnings = library_warning.into_iter().chain(settings_warning).collect();
 
-        let language = i18n::select_language(settings.language, &system::preferred_languages());
+        let language =
+            i18n::select_language(settings.language, &if staging { Vec::new() } else { system::preferred_languages() });
         i18n::set_active(language);
         let strings = Strings::new(language);
-        let (hotkeys, hotkey_failures) = register_all(&settings.hotkeys);
-        let unlocked = test_unlocked();
+        let (hotkeys, hotkey_failures) =
+            if staging { (Hotkeys::disabled(), BTreeMap::new()) } else { register_all(&settings.hotkeys) };
+        let unlocked = !staging && test_unlocked();
         let menu = Menu::install(
             mtm,
             &MenuState {
@@ -584,16 +694,24 @@ impl App {
         let downloads = Arc::new(download::Queue::new(handle.clone()));
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
         let artifact_owner = storage.conversion_owner();
+        #[cfg(feature = "staging-support")]
+        let engine = if let Some(profile) = &staging_profile {
+            Engine::staging(mtm, paths, artifact_owner, profile)
+        } else {
+            Engine::new(mtm, paths, artifact_owner)
+        };
+        #[cfg(not(feature = "staging-support"))]
+        let engine = Engine::new(mtm, paths, artifact_owner);
         let mut app = Self {
             mtm,
             paused: false,
             display_asleep: false,
             screen_locked: false,
             screensaver: false,
-            displays: system::online_display_count(),
-            low_power: system::low_power_mode(),
-            limited_power: crate::platform::power::limited(),
-            thermal_hot: system::thermal_hot(),
+            displays: if staging { 0 } else { system::online_display_count() },
+            low_power: !staging && system::low_power_mode(),
+            limited_power: !staging && crate::platform::power::limited(),
+            thermal_hot: !staging && system::thermal_hot(),
             snapshot: rules::Snapshot::default(),
             verdict: rules::Verdict::default(),
             geometry_timer: None,
@@ -613,9 +731,11 @@ impl App {
             save_timer: None,
             library,
             settings,
-            engine: Engine::new(mtm, paths, artifact_owner),
+            engine,
             nap: system::AppNap::new(),
-            _observers: Observers::install(mtm),
+            _observers: (!staging).then(|| Observers::install(mtm)),
+            #[cfg(feature = "staging-support")]
+            staging_profile,
             hotkeys,
             hotkey_failures,
             strings,
@@ -977,6 +1097,10 @@ impl App {
     }
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.staging_request_guard(&request) {
+            let _ = reply.send(error);
+            return;
+        }
         if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
             let _ = reply.send(Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED));
             return;
@@ -1054,6 +1178,15 @@ impl App {
     }
 
     fn start_import(&mut self, paths: Vec<String>, folder: Option<&str>, reply: oneshot::Sender<Response>) {
+        #[cfg(feature = "staging-support")]
+        if self.is_staging()
+            && (!self.settings.copy_added_files
+                || paths.is_empty()
+                || paths.iter().any(|path| !staging_guard::source_allowed(std::path::Path::new(path))))
+        {
+            let _ = reply.send(self.staging_forbidden().expect("staging"));
+            return;
+        }
         if let Some(error) = self.media_mutation_guard() {
             let _ = reply.send(error);
             return;
@@ -1105,6 +1238,9 @@ impl App {
         if let Some(error) = self.storage_guard() {
             return error;
         }
+        if self.is_staging() && visibility != Visibility::Public {
+            return self.staging_forbidden().expect("staging");
+        }
         if let Err((code, message)) = finish_import_destination(&self.library, self.unlocked, folder, visibility) {
             return Response::err(code, message);
         }
@@ -1149,7 +1285,7 @@ impl App {
         for item in &mut items {
             item.volume = self.settings.volume;
             item.speed = self.settings.speed;
-            if !item.is_external() && item.needs_optimize && self.settings.optimize_on_import {
+            if !self.is_staging() && !item.is_external() && item.needs_optimize && self.settings.optimize_on_import {
                 queue.push(item.id);
             }
         }
@@ -1356,6 +1492,9 @@ impl App {
     }
 
     pub fn choose_scene_files(&mut self, folder: &str) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -1371,6 +1510,11 @@ impl App {
         url: String,
         done: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        if self.is_staging() {
+            return self.handle.spawn(async move {
+                done(None);
+            });
+        }
         return self.handle.spawn(async move {
             let bytes =
                 crate::http::preview(&url).await.inspect_err(|error| tracing::info!(%error, "cannot load a preview"));
@@ -1647,6 +1791,9 @@ impl App {
     }
 
     fn on_optimize_requested(&self, item: ItemId) -> Result<(), (ErrorCode, String)> {
+        if self.is_staging() {
+            return Err((ErrorCode::Invalid, "This operation is unavailable in isolated update staging.".into()));
+        }
         if let Some(error) = self.media_mutation_guard()
             && let proto::ResponseBody::Err(error) = error.body
         {
@@ -1761,6 +1908,9 @@ impl App {
     }
 
     pub fn run_hotkey(&mut self, action: HotkeyAction) {
+        if self.is_staging() && action != HotkeyAction::Lock {
+            return;
+        }
         if self.mutation_busy() && action != HotkeyAction::Lock {
             return;
         }
@@ -1805,6 +1955,14 @@ impl App {
     }
 
     fn run_menu(&mut self, action: MenuAction) {
+        if self.is_staging()
+            && !matches!(
+                action,
+                MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit | MenuAction::ToggleMute
+            )
+        {
+            return;
+        }
         if self.mutation_busy()
             && !matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit)
         {
@@ -1866,10 +2024,12 @@ impl App {
         }
         self.engine.stop();
         // Never address swap-state through an externally replaced control root.
-        if self.storage.verify_owner(self.paths.control_dir()).is_ok() {
+        if !self.is_staging() && self.storage.verify_owner(self.paths.control_dir()).is_ok() {
             self.engine.restore_desktop();
         }
-        process::kill_all();
+        if !self.is_staging() {
+            process::kill_all();
+        }
         crate::ui::dismiss_sheets();
     }
 
@@ -1940,6 +2100,9 @@ impl App {
 
     pub(crate) fn popover_assign(&mut self, choice: crate::ui::status_popover::AssignChoice) -> Response {
         use crate::ui::status_popover::Binding;
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2228,6 +2391,9 @@ impl App {
     }
 
     pub fn set_previewing(&mut self, item: Option<ItemId>) {
+        if self.is_staging() {
+            return;
+        }
         if self.storage_busy() {
             return;
         }
@@ -2241,6 +2407,9 @@ impl App {
     }
 
     fn detect(&self) -> rules::Snapshot {
+        if self.is_staging() {
+            return rules::Snapshot::default();
+        }
         let to_rect = |value: objc2_core_foundation::CGRect| {
             return rules::Rect::new(value.origin.x, value.origin.y, value.size.width, value.size.height);
         };
@@ -2258,7 +2427,7 @@ impl App {
     }
 
     fn refresh_rules(&mut self) {
-        if self.storage_busy() {
+        if self.is_staging() || self.storage_busy() {
             return;
         }
         self.snapshot = self.detect();
@@ -2275,7 +2444,7 @@ impl App {
     }
 
     fn refresh_power(&mut self) {
-        if self.storage_busy() {
+        if self.is_staging() || self.storage_busy() {
             self.nap.end();
             cancel_timer(self.geometry_timer.take());
             return;
@@ -2529,6 +2698,9 @@ impl App {
         everywhere: bool,
         transition: Option<&proto::Transition>,
     ) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2581,6 +2753,9 @@ impl App {
         expected_modified: Option<std::time::SystemTime>,
         transition: Option<&proto::Transition>,
     ) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2651,7 +2826,7 @@ impl App {
     }
 
     pub fn request_unlock(&mut self) {
-        if self.mutation_busy() {
+        if self.is_staging() || self.mutation_busy() {
             return;
         }
         if self.unlocked || self.unlock_pending.is_some() {
@@ -2659,7 +2834,7 @@ impl App {
         }
         self.unlock_epoch += 1;
         let reason = self.strings.get(UNLOCK_REASON);
-        self.unlock_pending = Some(auth::evaluate(&reason, self.unlock_epoch));
+        self.unlock_pending = auth::evaluate(&reason, self.unlock_epoch);
     }
 
     fn finish_unlock(&mut self, success: bool, epoch: u64) {
@@ -2679,7 +2854,7 @@ impl App {
     }
 
     fn sync_idle_timer(&mut self) {
-        let needed = self.unlocked && self.settings.privacy.lock_on_idle;
+        let needed = !self.is_staging() && self.unlocked && self.settings.privacy.lock_on_idle;
         match (needed, self.idle_timer.is_some()) {
             (true, false) => self.idle_timer = Some(schedule_timer(IDLE_POLL_SECONDS, true, || Event::IdleTick)),
             (false, true) => cancel_timer(self.idle_timer.take()),
@@ -2711,6 +2886,9 @@ impl App {
         item: Option<ItemId>,
         private: Option<bool>,
     ) -> Result<Uuid, Response> {
+        if self.is_staging() && private.is_some() {
+            return Err(self.staging_forbidden().expect("staging"));
+        }
         if let Some(error) = self.storage_guard() {
             return Err(error);
         }
@@ -2739,6 +2917,9 @@ impl App {
     }
 
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2790,6 +2971,9 @@ impl App {
     }
 
     pub fn import_styles(&mut self, text: &str, reserved: &[&str]) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2827,6 +3011,11 @@ impl App {
     }
 
     pub fn set_folder_icon(&mut self, id: FolderId, icon: Option<&str>) -> Response {
+        if self.is_staging()
+            && icon.is_some_and(|value| matches!(crate::model::Icon::parse(value), Some(crate::model::Icon::Image(_))))
+        {
+            return self.staging_forbidden().expect("staging");
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2847,6 +3036,9 @@ impl App {
     }
 
     pub fn import_icon(&self, path: &std::path::Path) -> Result<String, String> {
+        if self.is_staging() {
+            return Err("This operation is unavailable in isolated update staging.".into());
+        }
         if let Some(error) = self.storage_guard()
             && let proto::ResponseBody::Err(error) = error.body
         {
@@ -2875,6 +3067,9 @@ impl App {
     }
 
     pub fn remove_icon(&mut self, icon: &str) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2981,6 +3176,9 @@ impl App {
     }
 
     pub fn set_property(&mut self, id: ItemId, name: &str, value: Option<Value>) -> Result<Response, Response> {
+        if let Some(error) = self.staging_forbidden() {
+            return Err(error);
+        }
         if let Some(error) = self.storage_guard() {
             return Err(error);
         }
@@ -3080,6 +3278,9 @@ impl App {
     }
 
     pub fn scene_files(&self) -> Option<PathBuf> {
+        if self.is_staging() {
+            return None;
+        }
         let chosen = self.settings.scenes.engine_folder.as_ref().map(PathBuf::from);
         return chosen.into_iter().chain([self.paths.engine_dir()]).find_map(|folder| engine_root(&folder));
     }
@@ -3094,6 +3295,9 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
+        if let Some(error) = self.staging_request_guard(request) {
+            return error;
+        }
         if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
             return Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED);
         }
@@ -3166,6 +3370,7 @@ impl App {
                 pause_reason: self.pause_reason().map(|reason| reason.english()),
                 locked: !self.unlocked,
                 artwork: self.artwork_metrics(),
+                staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
             }),
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
@@ -3336,10 +3541,13 @@ impl App {
             Request::SetItem { item, volume, speed, muted, still_time } => {
                 self.set_item(item, *volume, *speed, *muted, *still_time)
             }
-            Request::Spaces => ok(&serde_json::json!({
-                "separate_spaces": self.engine.separate_spaces(),
-                "topology": self.engine.spaces(),
-            })),
+            Request::Spaces => {
+                let mut data = serde_json::json!({"separate_spaces":self.engine.separate_spaces(),"topology":self.engine.spaces()});
+                if self.is_staging() {
+                    data["staging"] = Value::String("Synthetic staging topology; no system Spaces operation.".into());
+                }
+                ok(&data)
+            }
             Request::Windows => ok(&serde_json::json!({
                 "windows": self.engine.windows(),
                 "nodes": self.engine.node_summary(),
@@ -3469,6 +3677,9 @@ impl App {
     }
 
     pub fn set_hotkey(&mut self, action: HotkeyAction, combo: Option<String>) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -3482,6 +3693,9 @@ impl App {
     }
 
     pub fn restore_hotkeys(&mut self) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -3499,6 +3713,9 @@ impl App {
     }
 
     pub fn record_hotkey(&mut self, recording: bool) {
+        if self.is_staging() {
+            return;
+        }
         if recording && self.mutation_busy() {
             return;
         }
@@ -3523,6 +3740,9 @@ impl App {
     }
 
     fn register_item_hotkeys(&mut self) {
+        if self.is_staging() {
+            return;
+        }
         self.item_hotkey_failures.clear();
         let bound: Vec<(ItemId, KeyCombo)> = self
             .library
@@ -3542,6 +3762,9 @@ impl App {
     }
 
     pub fn set_item_hotkey(&mut self, item: ItemId, combo: Option<&str>, scope: proto::HotkeyScope) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -3588,7 +3811,7 @@ impl App {
                     "%@ is already used by another app. Press another combination.",
                     &[i18n::Arg::Text(hotkey::display(&combo))],
                 ),
-                RegisterError::Failed(_) => register_message(error),
+                RegisterError::Failed(_) | RegisterError::Unavailable => register_message(error),
             };
             return Response::err(ErrorCode::Invalid, message);
         }
@@ -3627,6 +3850,9 @@ impl App {
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
+        if self.is_staging() {
+            return;
+        }
         if self.mutation_busy() {
             return;
         }
@@ -3770,6 +3996,9 @@ impl App {
     }
 
     fn set_login_item(&mut self, enabled: bool) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         let status = match system::set_login_item(enabled) {
             Ok(status) => status,
             Err(message) => return Response::err(ErrorCode::Internal, message),
@@ -3811,6 +4040,9 @@ impl App {
     }
 
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
+        if self.is_staging() {
+            return None;
+        }
         if self.persistence.privacy_recovery_required() {
             return None;
         }
@@ -3858,6 +4090,9 @@ impl App {
             gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
             geometry_polling: self.geometry_timer.is_some(),
             app_nap_token: self.nap.active(),
+            staging: self
+                .is_staging()
+                .then_some("Isolated staging: no physical playback or system power measurements."),
         };
     }
 
@@ -3874,6 +4109,7 @@ impl App {
             rate,
             ready,
             surfaces: self.engine.windows().len(),
+            staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
         };
     }
 
@@ -4105,6 +4341,7 @@ fn conflicting_item_shortcut<'a>(
 
 fn register_message(error: RegisterError) -> String {
     return match error {
+        RegisterError::Unavailable => "System hotkeys are unavailable in staging.".to_string(),
         RegisterError::TakenByOtherApp => "taken by another app".to_string(),
         RegisterError::Failed(code) => format!("registration failed ({code})"),
     };
@@ -4156,6 +4393,8 @@ struct StatusReport {
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     artwork: Option<crate::ui::ArtworkMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -4170,6 +4409,8 @@ struct RulesReport<'a> {
     gif_fps_limit: Option<u32>,
     geometry_polling: bool,
     app_nap_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -4205,6 +4446,8 @@ struct CurrentReport {
     rate: f64,
     ready: bool,
     surfaces: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 fn ok<T: Serialize>(value: &T) -> Response {

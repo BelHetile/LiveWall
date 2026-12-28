@@ -49,6 +49,8 @@ enum Mode {
     Production,
     #[cfg(feature = "test-support")]
     DisposableTest,
+    #[cfg(feature = "staging-support")]
+    ProductStaging,
 }
 
 // The settings are intentionally not mirrored in LiveWall's settings file. Sparkle
@@ -162,8 +164,10 @@ define_class!(
         }
 
         #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
-        fn may_offer(&self, _updater: &AnyObject, _item: &AnyObject, _check: isize, error: *mut *mut NSError) -> bool {
-            if let Err(reason) = self.ivars().gate.ready_for_offer() {
+        fn may_offer(&self, _updater: &AnyObject, item: &AnyObject, _check: isize, error: *mut *mut NSError) -> bool {
+            if let Err(reason) =
+                self.ivars().gate.ready_for_offer().and_then(|()| self.ivars().gate.validate_offer(item))
+            {
                 driver::set_error(error, reason);
                 return false.into();
             }
@@ -247,8 +251,17 @@ fn allowed(mode: Mode, app: &Path, id: &str, feed: &str) -> bool {
                 .iter()
                 .filter_map(|path| path.canonicalize().ok())
                 .any(|temp| qa_location(app, id, &temp));
-            in_temp && qa_feed(feed)
+            !crate::staging_active() && in_temp && qa_feed(feed)
         }
+        #[cfg(feature = "staging-support")]
+        Mode::ProductStaging => crate::staging::active_profile().is_some_and(|profile| {
+            let identity = profile.identity();
+            profile.app_path() == app
+                && identity.bundle_id == id
+                && identity.feed == feed
+                && qa_feed(feed)
+                && profile.verify_current().is_ok()
+        }),
     }
 }
 
@@ -310,6 +323,12 @@ impl Controller {
         let feed = string(&bundle, "SUFeedURL").ok_or(UNAVAILABLE)?;
         let key = string(&bundle, "SUPublicEDKey").ok_or(UNAVAILABLE)?;
         if !allowed(mode, &app, &id, &feed) || !valid_key(&key) || !valid_policy(|key| number(&bundle, key)) {
+            return Err(UNAVAILABLE);
+        }
+        #[cfg(feature = "staging-support")]
+        if matches!(mode, Mode::ProductStaging)
+            && crate::staging::active_profile().is_none_or(|profile| profile.identity().public_key != key)
+        {
             return Err(UNAVAILABLE);
         }
         let (root, executable) = framework_location(&app).ok_or("The embedded Sparkle framework is missing.")?;
@@ -392,6 +411,9 @@ impl Controller {
         if sends_profile {
             let () = unsafe { msg_send![&*updater, setSendsSystemProfile: false] };
         }
+        if gate.product_staging() {
+            let () = unsafe { msg_send![&*updater, setAutomaticallyChecksForUpdates: false] };
+        }
         let mut error: *mut NSError = std::ptr::null_mut();
         let started: bool = unsafe { msg_send![&*updater, startUpdater: &raw mut error] };
         if !started {
@@ -447,6 +469,15 @@ pub fn start_test(mtm: MainThreadMarker) -> Result<(), &'static str> {
     UPDATER.with(|runtime| runtime.initialize(|| Controller::open(mtm, Mode::DisposableTest)))
 }
 
+/// Activate only the separately validated full-product staging runtime.
+#[cfg(feature = "staging-support")]
+pub fn start_staging(mtm: MainThreadMarker) -> Result<(), &'static str> {
+    if !crate::staging_active() || !crate::app::with(|app| app.is_staging()).unwrap_or(false) {
+        return Err(UNAVAILABLE);
+    }
+    UPDATER.with(|runtime| runtime.initialize(|| Controller::open(mtm, Mode::ProductStaging)))
+}
+
 /// Test-only simulated readiness for the validated disposable minimal host.
 /// Never authorizes a production bundle or the full product's App state.
 #[cfg(feature = "test-support")]
@@ -479,6 +510,9 @@ pub fn automatically_checks(_mtm: MainThreadMarker) -> bool {
 pub fn set_automatically_checks(_mtm: MainThreadMarker, on: bool) -> Result<(), &'static str> {
     UPDATER.with(|runtime| {
         let controller = runtime.current().ok_or(UNAVAILABLE)?;
+        if on && controller.gate.product_staging() {
+            return Err(UNAVAILABLE);
+        }
         controller.set_automatically_checks(on);
         Ok(())
     })

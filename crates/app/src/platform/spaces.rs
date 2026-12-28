@@ -8,6 +8,16 @@ use crate::cf::{cf_i64, cf_ref, cf_string, cf_u64, downcast_array, downcast_dict
 
 pub const ALL_SPACES: &str = "*";
 
+/// Local logical assignment fixture, not a physical CGS Space.
+pub(crate) fn staging_topology() -> Topology {
+    let name = "qa-staging-space".to_owned();
+    Topology {
+        current: name.clone(),
+        spaces: vec![Space { uuid: name, id: 1, kind: SpaceKind::User }],
+        fallback: false,
+    }
+}
+
 const CORE_GRAPHICS: &std::ffi::CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -142,8 +152,15 @@ pub struct Cgs {
 
 impl Cgs {
     pub fn load() -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let ptrs = *SYMBOLS.get_or_init(resolve);
         return Self { ptrs };
+    }
+
+    pub(crate) const fn disabled() -> Self {
+        Self { ptrs: None }
     }
 
     #[cfg(test)]
@@ -157,6 +174,9 @@ impl Cgs {
     }
 
     pub fn topology(&self, main_uuid: &str) -> Topology {
+        if crate::staging_active() {
+            return staging_topology();
+        }
         let Some(ptrs) = self.ptrs else {
             return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
         };
@@ -182,6 +202,9 @@ impl Cgs {
     }
 
     fn move_windows(&self, windows: &[u32], spaces: &[u64], add: bool) {
+        if crate::staging_active() {
+            return;
+        }
         let Some(ptrs) = self.ptrs else { return };
         let cid = self.connection();
         let window_numbers: Vec<CFRetained<CFNumber>> =
@@ -205,6 +228,9 @@ impl Cgs {
 }
 
 fn resolve() -> Option<FnPtrs> {
+    if crate::staging_active() {
+        return None;
+    }
     unsafe {
         let handle = libc::dlopen(CORE_GRAPHICS.as_ptr(), libc::RTLD_LAZY);
         if handle.is_null() {
@@ -304,6 +330,22 @@ mod tests {
             spaces: spaces.iter().map(|(uuid, id, kind)| space(uuid, *id, *kind)).collect(),
             fallback: false,
         };
+    }
+
+    #[test]
+    fn staging_topology_is_logical_only_and_disabled_cgs_has_no_symbols() {
+        let topology = staging_topology();
+        assert!(!topology.fallback);
+        assert!(topology.is_active("qa-staging-space"));
+        assert_eq!(topology.spaces.len(), 1);
+        assert_eq!(plan(&topology).len(), 1);
+        let cgs = Cgs::disabled();
+        assert!(!cgs.is_available());
+        // With no resolved native pointers even direct fixture calls cannot
+        // pin windows or query a physical topology.
+        cgs.pin_window(7, 42);
+        cgs.unpin_window(7, 42);
+        assert!(cgs.topology("not-a-display").fallback);
     }
 
     #[test]

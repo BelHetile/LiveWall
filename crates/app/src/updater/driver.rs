@@ -8,11 +8,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, extern_protocol, msg_send, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
+#[cfg(feature = "staging-support")]
+use objc2_foundation::NSURL;
 use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString};
 
 use super::{Mode, UNAVAILABLE};
-use crate::app::{self, UpdateReadiness, UpdateReservation};
-use crate::i18n::tr;
+use crate::app::{self, UpdateIdentity, UpdateReadiness, UpdateReservation};
+use crate::i18n::{text, tr, trf};
 
 // SPUUserUpdateChoice and SPUUserUpdateStage are NSInteger, not int/BOOL.
 const SKIP: isize = 0;
@@ -25,6 +27,9 @@ const CANCEL_TITLE: &str = "Cancel Update";
 const INSTALL_TITLE: &str = "Install and Relaunch";
 const BLOCKED_TITLE: &str = "Update Status";
 const INVALID_BUILD: &str = "The update build could not be verified.";
+const CONFIRM_TITLE: &str = "Install build %@ and restart now?";
+const CONFIRM_NOTE: &str = "You can cancel while downloading. After preparation starts, installation may finish when LiveWall quits and cannot be reliably cancelled.";
+const CONFIRM_INSTALL: &str = "Install & Restart Now";
 
 fn build_number(value: &str) -> Option<u64> {
     let number = value.parse::<u64>().ok()?;
@@ -41,6 +46,99 @@ fn offered_build(item: &AnyObject) -> Option<(u64, u64)> {
     let current = super::string(&NSBundle::mainBundle(), "CFBundleVersion")?;
     let target: Option<Retained<NSString>> = unsafe { msg_send![item, versionString] };
     build_pair(&current, &target?.to_string())
+}
+
+#[cfg(any(test, feature = "staging-support"))]
+fn strict_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 || !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut result = [0; N];
+    for (out, pair) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+        let nibble = |byte: u8| if byte.is_ascii_digit() { byte - b'0' } else { byte - b'a' + 10 };
+        *out = (nibble(pair[0]) << 4) | nibble(pair[1]);
+    }
+    result.iter().any(|byte| *byte != 0).then_some(result)
+}
+
+#[cfg(any(test, feature = "staging-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetProof {
+    cdhash: [u8; 20],
+    executable: [u8; 32],
+}
+
+#[cfg(any(test, feature = "staging-support"))]
+fn target_proof(status: isize, cdhash: &str, executable: &str) -> Option<TargetProof> {
+    // SPUAppcastSigningValidationStatusSucceeded is NSInteger 1. Skipped and
+    // failed feeds cannot authenticate custom fields, even if they parse.
+    if status != 1 {
+        return None;
+    }
+    Some(TargetProof { cdhash: strict_hex(cdhash)?, executable: strict_hex(executable)? })
+}
+
+#[derive(Clone, Copy)]
+struct Offer {
+    target_build: u64,
+    identity: Option<UpdateIdentity>,
+}
+
+#[cfg(feature = "staging-support")]
+fn staging_offer(item: &AnyObject, builds: (u64, u64)) -> Result<UpdateIdentity, &'static str> {
+    let profile = crate::staging::active_profile().ok_or("profile-missing")?;
+    profile.verify_current().map_err(|_| "current-profile-proof")?;
+    let current = profile.identity();
+    if builds != (current.from_build, current.target_build) || current.current_build != current.from_build {
+        return Err("profile-build-pair");
+    }
+    let file: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURL] };
+    let info: Option<Retained<NSURL>> = unsafe { msg_send![item, infoURL] };
+    let release: Option<Retained<NSURL>> = unsafe { msg_send![item, releaseNotesURL] };
+    let full: Option<Retained<NSURL>> = unsafe { msg_send![item, fullReleaseNotesURL] };
+    let description: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescription] };
+    let format: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescriptionFormat] };
+    let install_type: Retained<NSString> = unsafe { msg_send![item, installationType] };
+    let expected_archive =
+        format!("{}/update.zip", current.feed.strip_suffix("/appcast.xml").ok_or("profile-feed-shape")?);
+    if file.and_then(|url| url.absoluteString()).as_deref().map(ToString::to_string).as_deref()
+        != Some(expected_archive.as_str())
+    {
+        return Err("archive-url");
+    }
+    if info.is_some() || release.is_some() || full.is_some() {
+        return Err("external-release-link");
+    }
+    if install_type.to_string() != "application" {
+        return Err("installation-type");
+    }
+    if let Some(value) = &description {
+        if value.to_string() != "Disposable local full-product staging fixture." {
+            return Err("description-text");
+        }
+        if format.as_deref().map(ToString::to_string).as_deref() != Some("plain-text") {
+            return Err("description-format");
+        }
+    }
+    let status: isize = unsafe { msg_send![item, signingValidationStatus] };
+    if status != 1 {
+        return Err("appcast-signature-status");
+    }
+    let properties: Retained<NSDictionary<NSString, AnyObject>> = unsafe { msg_send![item, propertiesDictionary] };
+    let field = |key| {
+        properties.objectForKey(&NSString::from_str(key))?.downcast::<NSString>().ok().map(|value| value.to_string())
+    };
+    let cdhash = field("livewall:bundleCDHash").ok_or("target-cdhash-field")?;
+    let executable = field("livewall:executableSHA256").ok_or("target-executable-field")?;
+    let proof = target_proof(status, &cdhash, &executable).ok_or("target-digest-format")?;
+    Ok(UpdateIdentity {
+        from_build: builds.0,
+        target_build: builds.1,
+        from_cdhash: strict_hex(&current.bundle_cdhash).ok_or("source-cdhash-format")?,
+        target_cdhash: proof.cdhash,
+        from_executable: strict_hex(&current.executable_sha256).ok_or("source-executable-format")?,
+        target_executable: proof.executable,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +173,7 @@ enum Phase {
     Offer,
     Reserved,
     MayBePrepared,
+    FinalAuthorized,
     Installed,
 }
 
@@ -138,7 +237,9 @@ impl<R: Copy> Flow<R> {
 
     fn prepared(&mut self) {
         if let Some(cycle) = &mut self.active {
-            cycle.phase = Phase::MayBePrepared;
+            if matches!(cycle.phase, Phase::Offer | Phase::Reserved) {
+                cycle.phase = Phase::MayBePrepared;
+            }
             if cycle.token.is_none() {
                 self.uncertain = true;
             }
@@ -151,23 +252,55 @@ impl<R: Copy> Flow<R> {
         if !self.current(generation) {
             return None;
         }
-        self.active.filter(|cycle| cycle.phase == Phase::MayBePrepared)?.token
+        self.active.filter(|cycle| matches!(cycle.phase, Phase::MayBePrepared | Phase::FinalAuthorized))?.token
+    }
+
+    fn can_authorize(&self, generation: u64) -> bool {
+        self.current(generation)
+            && self.active.is_some_and(|cycle| cycle.phase == Phase::MayBePrepared && cycle.token.is_some())
+    }
+
+    fn can_retry_install(&self, generation: u64) -> bool {
+        self.current(generation)
+            && self.active.is_some_and(|cycle| cycle.phase == Phase::FinalAuthorized && cycle.token.is_some())
+    }
+
+    fn authorize(&mut self, generation: u64) -> bool {
+        if !self.can_authorize(generation) {
+            return false;
+        }
+        if let Some(cycle) = &mut self.active {
+            cycle.phase = Phase::FinalAuthorized;
+        }
+        true
     }
 
     fn installed(&mut self) {
         if !self.uncertain
             && let Some(cycle) = &mut self.active
-            && cycle.phase == Phase::MayBePrepared
+            && cycle.phase == Phase::FinalAuthorized
             && cycle.token.is_some()
         {
             cycle.phase = Phase::Installed;
         }
     }
 
+    // A successful callback in the outgoing product process is not authority
+    // to clear its durable marker. The exact incoming staged app verifies it.
+    fn hold_installed(&mut self, check: isize) -> bool {
+        let matching = self
+            .active
+            .is_some_and(|cycle| cycle.check == check && cycle.phase == Phase::Installed && cycle.token.is_some());
+        if matching {
+            self.uncertain = true;
+        }
+        matching
+    }
+
     fn terminal(&mut self, check: isize) -> Option<R> {
         let cycle = self.active.filter(|cycle| cycle.check == check)?;
         self.active = None;
-        if self.uncertain || cycle.phase == Phase::MayBePrepared {
+        if self.uncertain || matches!(cycle.phase, Phase::MayBePrepared | Phase::FinalAuthorized) {
             self.uncertain = true;
             self.held = cycle.token.or(self.held);
             None
@@ -204,6 +337,8 @@ impl Gate {
     fn readiness(&self) -> UpdateReadiness {
         match self.mode {
             Mode::Production => app::update_readiness(),
+            #[cfg(feature = "staging-support")]
+            Mode::ProductStaging => app::update_readiness(),
             #[cfg(feature = "test-support")]
             Mode::DisposableTest => {
                 if self.test_ready.get() {
@@ -228,17 +363,77 @@ impl Gate {
         if ready == UpdateReadiness::Ready { Ok(()) } else { Err(ready.message()) }
     }
 
+    pub fn product_staging(&self) -> bool {
+        match self.mode {
+            #[cfg(feature = "staging-support")]
+            Mode::ProductStaging => true,
+            _ => false,
+        }
+    }
+
+    fn offer(&self, item: &AnyObject) -> Result<Offer, &'static str> {
+        let Some(builds) = offered_build(item) else {
+            #[cfg(feature = "staging-support")]
+            if self.product_staging() {
+                tracing::warn!(category = "noncanonical-build", "isolated staging offer refused");
+            }
+            return Err(INVALID_BUILD);
+        };
+        let identity = match self.mode {
+            // Production remains disabled. Its future identity gate must be
+            // independently verified rather than using a fixture capability.
+            Mode::Production => None,
+            #[cfg(feature = "staging-support")]
+            Mode::ProductStaging => Some(staging_offer(item, builds).map_err(|category| {
+                // Fixed category only: never emit the received URL, content,
+                // version, digest, signing key, profile path or error object.
+                tracing::warn!(category, "isolated staging offer refused");
+                INVALID_BUILD
+            })?),
+            #[cfg(feature = "test-support")]
+            Mode::DisposableTest => None,
+        };
+        Ok(Offer { target_build: builds.1, identity })
+    }
+
+    pub fn validate_offer(&self, item: &AnyObject) -> Result<(), &'static str> {
+        if self.product_staging() { self.offer(item).map(|_| ()) } else { Ok(()) }
+    }
+
+    fn confirm_initial(&self, generation: u64, offer: Offer) -> bool {
+        if !self.product_staging() {
+            return true;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&trf(CONFIRM_TITLE, &[text(offer.target_build.to_string())])));
+        alert.setInformativeText(&NSString::from_str(&tr(CONFIRM_NOTE)));
+        alert.addButtonWithTitle(&NSString::from_str(&tr(CONFIRM_INSTALL)));
+        let cancel = alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
+        cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        alert.runModal() == NSAlertFirstButtonReturn && self.flow.borrow().can_reserve(generation)
+    }
+
     fn generation(&self) -> Option<u64> {
         self.flow.borrow().active.map(|cycle| cycle.generation)
     }
 
-    fn reserve(&self, generation: u64, builds: (u64, u64)) -> Result<(), &'static str> {
+    fn reserve(&self, generation: u64, offer: Offer) -> Result<(), &'static str> {
         if !self.flow.borrow().can_reserve(generation) {
             return Err(UNCERTAIN);
         }
         self.ready_for_offer()?;
+        if !self.profile_valid() {
+            return Err(UNAVAILABLE);
+        }
         let token = match self.mode {
-            Mode::Production => Token::App(app::reserve_update(builds.0, builds.1).map_err(UpdateReadiness::message)?),
+            Mode::Production => {
+                Token::App(app::reserve_update(offer.identity.ok_or(INVALID_BUILD)?).map_err(UpdateReadiness::message)?)
+            }
+            #[cfg(feature = "staging-support")]
+            Mode::ProductStaging => {
+                Token::App(app::reserve_update(offer.identity.ok_or(INVALID_BUILD)?).map_err(UpdateReadiness::message)?)
+            }
             #[cfg(feature = "test-support")]
             Mode::DisposableTest => Token::Disposable,
         };
@@ -251,7 +446,22 @@ impl Gate {
         }
     }
 
+    fn profile_valid(&self) -> bool {
+        match self.mode {
+            Mode::Production => false,
+            #[cfg(feature = "staging-support")]
+            Mode::ProductStaging => {
+                crate::staging::active_profile().is_some_and(|profile| profile.verify_current().is_ok())
+            }
+            #[cfg(feature = "test-support")]
+            Mode::DisposableTest => true,
+        }
+    }
+
     fn final_ready(&self, generation: u64) -> bool {
+        if !self.profile_valid() {
+            return false;
+        }
         let token = self.flow.borrow().prepared_token(generation);
         match token {
             Some(Token::App(token)) => app::update_reservation_ready(token),
@@ -259,6 +469,27 @@ impl Gate {
             Some(Token::Disposable) => self.test_ready.get(),
             None => false,
         }
+    }
+
+    fn retry_install_ready(&self, generation: u64) -> bool {
+        // Retry termination only after the explicit final Install authorization.
+        // Merely reaching extraction/preparation is not permission to quit.
+        let authorized = self.flow.borrow().can_retry_install(generation);
+        authorized && self.final_ready(generation)
+    }
+
+    fn authorize_final(&self, generation: u64) -> bool {
+        if !self.flow.borrow().can_authorize(generation) || !self.final_ready(generation) {
+            return false;
+        }
+        let token = self.flow.borrow().prepared_token(generation);
+        let allowed = match token {
+            Some(Token::App(token)) => app::authorize_update_final(token),
+            #[cfg(feature = "test-support")]
+            Some(Token::Disposable) => self.test_ready.get(),
+            None => false,
+        };
+        allowed && self.flow.borrow_mut().authorize(generation)
     }
 
     fn release(&self, token: Token) {
@@ -285,8 +516,11 @@ impl Gate {
         let (token, became_uncertain) = {
             let mut flow = self.flow.borrow_mut();
             let was_uncertain = flow.uncertain;
+            let relaunch_pending = self.product_staging() && flow.hold_installed(check);
             let token = flow.terminal(check);
-            (token, !was_uncertain && flow.uncertain)
+            // Successful old-process completion is not an update cancellation
+            // failure. Keep the token for the verified target startup instead.
+            (token, !was_uncertain && flow.uncertain && !relaunch_pending)
         };
         if let Some(token) = token {
             self.release(token);
@@ -455,7 +689,7 @@ define_class!(
             let generation = gate.generation();
             let retry = retry.copy();
             let guarded = RcBlock::new(move || {
-                if !terminated && generation.is_some_and(|generation| gate.final_ready(generation)) {
+                if !terminated && generation.is_some_and(|generation| gate.retry_install_ready(generation)) {
                     retry.call(());
                 } else if !terminated {
                     warning(UNCERTAIN);
@@ -537,7 +771,14 @@ impl UserDriver {
             return;
         };
         let information_only: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
-        let builds = offered_build(item);
+        let offer = gate.offer(item);
+        if gate.product_staging()
+            && let Err(reason) = offer
+        {
+            reply.call((DISMISS,));
+            warning(reason);
+            return;
+        }
         let reply = reply.copy();
         let consumed = Cell::new(false);
         let guarded = RcBlock::new(move |choice: isize| {
@@ -546,8 +787,13 @@ impl UserDriver {
             }
             let choice = match choice {
                 INSTALL if !information_only => {
-                    match builds.ok_or(INVALID_BUILD).and_then(|builds| gate.reserve(generation, builds)) {
-                        Ok(()) => INSTALL,
+                    match offer.and_then(|offer| {
+                        if !gate.confirm_initial(generation, offer) {
+                            return Ok(DISMISS);
+                        }
+                        gate.reserve(generation, offer).map(|()| INSTALL)
+                    }) {
+                        Ok(choice) => choice,
                         Err(reason) => {
                             warning(reason);
                             DISMISS
@@ -568,6 +814,19 @@ impl UserDriver {
         let gate = &self.ivars().gate;
         gate.flow.borrow_mut().prepared();
         let generation = gate.generation();
+        if gate.product_staging() {
+            // The exact initial Install & Restart Now was explicit consent.
+            // No Later or prepared waiting window: durably authorize final now,
+            // or request Skip and retain the unresolved marker.
+            if generation.is_some_and(|generation| gate.authorize_final(generation)) {
+                reply.call((INSTALL,));
+            } else {
+                gate.cancel_prepared();
+                reply.call((SKIP,));
+                warning(UNCERTAIN);
+            }
+            return;
+        }
         if generation.is_none_or(|generation| !gate.final_ready(generation)) {
             gate.cancel_prepared();
             reply.call((SKIP,));
@@ -588,7 +847,7 @@ impl UserDriver {
         if !gate.flow.borrow().current(generation) {
             return;
         }
-        if response == NSAlertFirstButtonReturn && gate.final_ready(generation) {
+        if response == NSAlertFirstButtonReturn && gate.authorize_final(generation) {
             reply.call((INSTALL,));
         } else {
             // Skip requests cancellation; it does not prove that the external
@@ -605,6 +864,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_target_proof_rejects_unsigned_invalid_and_noncanonical_digests() {
+        let cdhash = "ab".repeat(20);
+        let sha = "12".repeat(32);
+        assert_eq!(target_proof(1, &cdhash, &sha), Some(TargetProof { cdhash: [0xab; 20], executable: [0x12; 32] }));
+        for status in [-1, 0, 2, 3] {
+            assert!(target_proof(status, &cdhash, &sha).is_none());
+        }
+        for invalid in ["00".repeat(20), cdhash.to_uppercase(), format!(" {cdhash}"), "ab".repeat(19), "gz".repeat(20)]
+        {
+            assert!(target_proof(1, &invalid, &sha).is_none());
+        }
+        assert!(target_proof(1, &cdhash, &sha[..62]).is_none());
+    }
+
+    #[test]
     fn offered_builds_must_be_canonical_positive_and_strictly_increasing() {
         assert_eq!(build_pair("114", "115"), Some((114, 115)));
         for (current, target) in [
@@ -619,6 +893,40 @@ mod tests {
         ] {
             assert_eq!(build_pair(current, target), None);
         }
+    }
+
+    #[test]
+    fn outgoing_product_success_does_not_release_the_final_reservation() {
+        let mut flow = Flow::default();
+        assert!(flow.begin(0));
+        assert!(flow.reserve(flow.generation, 1));
+        flow.prepared();
+        assert!(flow.authorize(flow.generation));
+        flow.installed();
+        assert!(!flow.hold_installed(1));
+        assert!(flow.hold_installed(0));
+        assert_eq!(flow.terminal(0), None);
+        assert_eq!(flow.held, Some(1));
+        assert!(!flow.begin(0));
+    }
+
+    #[test]
+    fn termination_retry_requires_current_final_authorization() {
+        let mut flow = Flow::default();
+        assert!(flow.begin(0));
+        let generation = flow.generation;
+        assert!(!flow.can_retry_install(generation));
+        assert!(flow.reserve(generation, 1));
+        assert!(!flow.can_retry_install(generation));
+        flow.prepared();
+        assert!(!flow.can_retry_install(generation));
+        assert!(flow.authorize(generation));
+        assert!(flow.can_retry_install(generation));
+        assert!(!flow.can_retry_install(generation + 1));
+        flow.uncertain = true;
+        assert!(!flow.can_retry_install(generation));
+        assert_eq!(flow.terminal(0), None);
+        assert!(!flow.can_retry_install(generation));
     }
 
     #[test]
@@ -664,7 +972,13 @@ mod tests {
         assert!(flow.begin(0));
         assert!(flow.reserve(flow.generation, 3));
         flow.prepared();
+        assert!(flow.authorize(flow.generation));
+        assert!(!flow.authorize(flow.generation));
         flow.installed();
         assert_eq!(flow.terminal(0), Some(3));
     }
 }
+
+#[cfg(test)]
+#[path = "driver_stress.rs"]
+mod driver_stress;

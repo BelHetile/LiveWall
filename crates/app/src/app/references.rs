@@ -388,6 +388,9 @@ impl App {
     }
 
     pub(super) fn refresh_active_references(&mut self) {
+        if self.is_staging() {
+            return;
+        }
         if self.mutation_busy() || self.stopped {
             return;
         }
@@ -444,6 +447,9 @@ impl App {
     // Revalidate one candidate at the actual render/selection boundary. No
     // full-library file stat scan is performed as part of rotation.
     pub(super) fn source_ready(&mut self, id: ItemId) -> bool {
+        if self.is_staging() && !self.source_path_available(id) {
+            return false;
+        }
         if self.mutation_busy() {
             return false;
         }
@@ -810,6 +816,9 @@ impl App {
     }
 
     pub fn reset_author_properties(&mut self, id: ItemId) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -854,6 +863,9 @@ impl App {
         expected_path: Option<&str>,
         expected_modified: Option<SystemTime>,
     ) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -903,12 +915,18 @@ impl App {
     }
 
     pub fn source_path_available(&self, id: ItemId) -> bool {
+        if !self.verify_staging_paths() {
+            return false;
+        }
         if self.storage_busy() {
             return false;
         }
         let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
             return false;
         };
+        if self.is_staging() && (item.is_external() || item.kind != ItemKind::Image || self.library.is_private(item)) {
+            return false;
+        }
         if item.availability == Availability::Unavailable || (!self.unlocked && self.library.is_private(item)) {
             return false;
         }
@@ -923,6 +941,9 @@ impl App {
     }
 
     pub fn import_lock_image(&mut self, path: String) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         if let Some(error) = self.media_mutation_guard() {
             return error;
         }

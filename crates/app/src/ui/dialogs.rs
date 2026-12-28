@@ -112,6 +112,9 @@ fn active_dialog_parent() -> Option<Retained<NSWindow>> {
 pub(super) fn confirm_lock_follow(
     expected: (Option<crate::model::LockAssignment>, u64, Option<crate::model::MediaRoot>),
 ) {
+    if super::staging_denied() {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&ns("Use Desktop Wallpaper on Lock Screen?"));
@@ -539,6 +542,9 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
 }
 
 fn choose_icon_image(mtm: MainThreadMarker) -> Option<Result<String, String>> {
+    if super::staging_denied() {
+        return None;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
@@ -580,6 +586,9 @@ pub fn save_style(mtm: MainThreadMarker) {
 }
 
 pub fn import_style(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
@@ -608,6 +617,9 @@ pub fn import_style(mtm: MainThreadMarker) {
 }
 
 pub fn export_style(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let Some((name, palette)) = UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
         return ui.look.themes.get(ui.look.theme).map(|(name, palette)| (name.clone(), *palette));
@@ -648,6 +660,9 @@ pub fn delete_style() {
 }
 
 pub fn add_files(mtm: MainThreadMarker, directories: bool) {
+    if super::staging_denied() {
+        return;
+    }
     if super::playlists::active() {
         notice(super::playlists::IMPORT_FIRST);
         return;
@@ -682,6 +697,9 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
 }
 
 pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
+    if super::staging_denied() {
+        return;
+    }
     let folder = property.control == Control::Folder;
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(!folder);
@@ -699,6 +717,9 @@ pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
 }
 
 pub fn choose_scene_files(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(false);
     panel.setCanChooseDirectories(true);
@@ -717,6 +738,9 @@ pub fn choose_scene_files(mtm: MainThreadMarker) {
 }
 
 pub fn download_sheet(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     if super::playlists::active() {
         notice(super::playlists::IMPORT_FIRST);
         return;

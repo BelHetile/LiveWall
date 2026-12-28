@@ -17,6 +17,8 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTORE_POLL: Duration = Duration::from_millis(50);
 
+const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavailable in staging.";
+
 const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.";
 
 // The API's raw empty token can be returned for the default desktop even
@@ -190,6 +192,7 @@ struct Pending {
 pub struct Desktop {
     api: ffi::DesktopApi,
     mode: Mode,
+    inert: bool,
     swap_blocked: bool,
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
@@ -211,9 +214,30 @@ impl Desktop {
         private: Vec<PathBuf>,
         artifacts: Option<artifacts::Store>,
     ) -> Self {
+        if crate::staging_active() {
+            return Self::staging();
+        }
+        Self::with_api(ffi::DesktopApi::load(), mode, owned, private, artifacts, false)
+    }
+
+    pub(super) fn staging() -> Self {
+        // No API resolution, native identity, historical swap recovery, or
+        // desktop artifact lease authority can enter an inert fixture.
+        Self::with_api(ffi::DesktopApi::disabled(), Mode::Screen, Vec::new(), Vec::new(), None, true)
+    }
+
+    fn with_api(
+        api: ffi::DesktopApi,
+        mode: Mode,
+        owned: Vec<PathBuf>,
+        private: Vec<PathBuf>,
+        artifacts: Option<artifacts::Store>,
+        inert: bool,
+    ) -> Self {
         return Self {
-            api: ffi::DesktopApi::load(),
+            api,
             mode,
+            inert,
             swap_blocked: false,
             owned: root_paths(owned),
             private: root_paths(private),
@@ -225,11 +249,18 @@ impl Desktop {
             verify_started: None,
             timer: None,
             locked: false,
-            last_error: None,
+            last_error: inert.then(|| STAGING_WARNING.to_owned()),
         };
     }
 
+    fn unavailable(&self) -> bool {
+        self.inert || crate::staging_active()
+    }
+
     pub fn recover(&mut self, mtm: MainThreadMarker) {
+        if self.unavailable() {
+            return;
+        }
         let Some(artifacts) = &self.artifacts else {
             return;
         };
@@ -258,7 +289,7 @@ impl Desktop {
         stills: &BTreeMap<String, String>,
         force: bool,
     ) {
-        if self.artifacts.is_none() || self.swap_blocked {
+        if self.unavailable() || self.artifacts.is_none() || self.swap_blocked {
             return;
         }
         self.observe_leases(mtm);
@@ -296,11 +327,11 @@ impl Desktop {
     }
 
     pub(super) fn can_request(&self, target: &Target) -> bool {
-        setter_space(self.mode, &target.space)
+        !self.unavailable() && setter_space(self.mode, &target.space)
     }
 
     pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
-        identity_warning(self.mode, targets)
+        if self.unavailable() { Some(STAGING_WARNING) } else { identity_warning(self.mode, targets) }
     }
 
     fn lease_target(&self, mtm: MainThreadMarker, target: &Target) -> Option<artifacts::LeaseTarget> {
@@ -339,6 +370,9 @@ impl Desktop {
     /// Only actual readback on the same display and Space can release a
     /// predecessor. No timeout, lack of a screen, or missing URL is a release.
     pub(super) fn observe_leases(&self, mtm: MainThreadMarker) {
+        if self.unavailable() {
+            return;
+        }
         let Some(store) = &self.artifacts else {
             return;
         };
@@ -375,7 +409,12 @@ impl Desktop {
     pub(super) fn exact_readbacks(&self, mtm: MainThreadMarker) -> Option<std::collections::HashSet<String>> {
         // NSScreen fallback cannot verify every inactive Space. Do not infer
         // that any legacy file was released from a single visible screen.
-        if self.swap_blocked || self.mode != Mode::PerSpace || !self.pending.is_empty() || !self.deferred.is_empty() {
+        if self.unavailable()
+            || self.swap_blocked
+            || self.mode != Mode::PerSpace
+            || !self.pending.is_empty()
+            || !self.deferred.is_empty()
+        {
             return None;
         }
         let displays = display::lease_displays(mtm)?;
@@ -411,7 +450,9 @@ impl Desktop {
     }
 
     pub fn on_lock(&mut self) {
-        self.locked = true;
+        if !self.unavailable() {
+            self.locked = true;
+        }
     }
 
     pub fn settled(&self) -> bool {
@@ -429,6 +470,9 @@ impl Desktop {
     }
 
     pub fn on_unlock(&mut self, mtm: MainThreadMarker, targets: &[Target], stills: &BTreeMap<String, String>) {
+        if self.unavailable() {
+            return;
+        }
         self.locked = false;
         self.update(mtm, targets, stills, true);
     }
@@ -524,7 +568,10 @@ impl Desktop {
         match self.mode {
             Mode::PerSpace => {
                 let config = ffi::still_config(&still);
-                self.api.set(target.display_id, &config, &target.space);
+                if !self.api.set(target.display_id, &config, &target.space) {
+                    self.last_error = Some("The native desktop picture setter is unavailable.".into());
+                    return;
+                }
             }
             Mode::Screen => {
                 if let Err(error) = ffi::screen_set(mtm, target.display_id, &still) {
@@ -546,6 +593,9 @@ impl Desktop {
     }
 
     pub fn verify_tick(&mut self, mtm: MainThreadMarker) {
+        if self.unavailable() {
+            return;
+        }
         self.observe_leases(mtm);
         let timed_out = self.verify_started.is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
         let settled: Vec<String> = self
@@ -586,6 +636,9 @@ impl Desktop {
     }
 
     pub fn restore(&mut self, mtm: MainThreadMarker) {
+        if self.unavailable() {
+            return;
+        }
         self.stop_verify();
         if self.swap_blocked || self.artifacts.is_none() {
             return;
@@ -641,6 +694,9 @@ impl Desktop {
     }
 
     pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
+        if self.unavailable() {
+            return;
+        }
         let Protection { targets, spaces, safe, neutral } = protection;
         let durable_private = self.durable_private_surfaces();
         for space in spaces {
@@ -724,6 +780,9 @@ impl Desktop {
     }
 
     pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
+        if self.unavailable() {
+            return;
+        }
         for space in spaces {
             let applied = self.applied.remove(space).is_some();
             let pending = self.pending.remove(space).is_some();
@@ -797,7 +856,9 @@ impl Desktop {
                 if !self.begin_lease(mtm, &target, None, original.url.clone()) {
                     return false;
                 }
-                self.api.set(original.display_id, &config, &original.space);
+                if !self.api.set(original.display_id, &config, &original.space) {
+                    return false;
+                }
                 self.observe_leases(mtm);
                 true
             }
@@ -863,6 +924,15 @@ impl Desktop {
     }
 
     pub fn report(&self, mtm: MainThreadMarker, targets: &[Target]) -> DesktopReport {
+        if self.unavailable() {
+            return DesktopReport {
+                mode: self.mode,
+                per_space_available: false,
+                locked: false,
+                error: Some(STAGING_WARNING.into()),
+                surfaces: Vec::new(),
+            };
+        }
         let mut surfaces = Vec::new();
         for target in targets {
             let surface = target.key(self.mode);
@@ -979,6 +1049,22 @@ mod tests {
             url: Some("/a.jpg".into()),
             taken_at: jiff::Timestamp::UNIX_EPOCH,
         };
+    }
+
+    #[test]
+    fn inert_staging_desktop_has_no_native_authority_even_for_exact_nonempty_target() {
+        let desktop = Desktop::staging();
+        assert!(desktop.unavailable());
+        assert!(!desktop.api.per_space());
+        assert!(desktop.artifacts.is_none());
+        assert!(desktop.recorded.is_empty() && desktop.applied.is_empty());
+        assert!(desktop.pending.is_empty() && desktop.deferred.is_empty());
+        assert!(desktop.timer.is_none());
+        assert!(desktop.stills_in_use().next().is_none());
+        for target in [target("S1"), target(""), target("*")] {
+            assert!(!desktop.can_request(&target));
+            assert_eq!(desktop.identity_warning(&[target]), Some(STAGING_WARNING));
+        }
     }
 
     #[test]

@@ -15,6 +15,9 @@ impl Ui {
         if self.recovery_required {
             return;
         }
+        if place == Place::Page(Page::Workshop) && super::staging_denied() {
+            return;
+        }
         let page = match place {
             Place::Page(Page::Library) => {
                 self.filter.folder = None;
@@ -34,6 +37,9 @@ impl Ui {
             Place::Folder(id) => {
                 let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
                 if self.library.sealed(index) {
+                    if super::staging_denied() {
+                        return;
+                    }
                     submit(|app| {
                         app.request_unlock();
                         None
@@ -206,6 +212,9 @@ impl Ui {
     }
 
     pub(super) fn change_desk(&self, item: Option<ItemId>, target: Target) {
+        if super::staging_denied() {
+            return;
+        }
         if item.is_some_and(|id| self.library.position(id).is_none()) {
             return;
         }
@@ -240,6 +249,9 @@ impl Ui {
     }
 
     pub(super) fn lock_follow_displayed(displayed_follows: bool) {
+        if super::staging_denied() {
+            return;
+        }
         let actual_custom = crate::app::with(|app| app.lock_image_revision().0.is_some());
         if !actual_custom.is_some_and(|custom| follow_intent_matches(displayed_follows, custom)) {
             super::report(&proto::Response::err(
@@ -252,6 +264,9 @@ impl Ui {
     }
 
     pub(super) fn lock_follow() {
+        if super::staging_denied() {
+            return;
+        }
         let Some(expected) = crate::app::with(|app| app.lock_image_revision()) else { return };
         if expected.0.is_some() {
             dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::confirm_lock_follow(expected));

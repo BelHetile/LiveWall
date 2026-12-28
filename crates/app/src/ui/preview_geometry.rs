@@ -116,6 +116,9 @@ pub fn source_matches(item: &Item) -> bool {
 }
 
 pub fn screen_size(mtm: MainThreadMarker) -> Size {
+    if crate::staging_active() {
+        return Size::new(1920.0, 1080.0);
+    }
     NSScreen::mainScreen(mtm).map_or(Size::new(1920.0, 1200.0), |screen| {
         let frame = screen.frame();
         let scale = screen.backingScaleFactor();

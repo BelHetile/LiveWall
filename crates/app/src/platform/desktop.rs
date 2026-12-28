@@ -35,14 +35,24 @@ pub struct DesktopApi {
 
 impl DesktopApi {
     pub fn load() -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         return Self { space: *SYMBOLS.get_or_init(resolve) };
     }
 
+    pub(crate) const fn disabled() -> Self {
+        Self { space: None }
+    }
+
     pub fn per_space(&self) -> bool {
-        return self.space.is_some();
+        return !crate::staging_active() && self.space.is_some();
     }
 
     pub fn copy(&self, display: u32, space: &str) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+        if crate::staging_active() {
+            return None;
+        }
         let fns = self.space?;
         let space = CFString::from_str(space);
         let raw = unsafe { (fns.copy)(display, 0, CFRetained::as_ptr(&space).as_ptr().cast()) };
@@ -51,22 +61,34 @@ impl DesktopApi {
         return Some(unsafe { CFRetained::cast_unchecked(config) });
     }
 
-    pub fn set(&self, display: u32, config: &CFDictionary<CFString, CFType>, space: &str) {
-        let Some(fns) = self.space else { return };
+    /// True means the native void setter was actually invoked, never that
+    /// macOS confirmed the requested wallpaper. Staging cannot invoke it.
+    pub fn set(&self, display: u32, config: &CFDictionary<CFString, CFType>, space: &str) -> bool {
+        if crate::staging_active() {
+            return false;
+        }
+        let Some(fns) = self.space else { return false };
         let space = CFString::from_str(space);
         unsafe {
             (fns.set)(display, std::ptr::from_ref(config).cast(), 0, 0, CFRetained::as_ptr(&space).as_ptr().cast());
         }
+        true
     }
 }
 
 pub fn screen_path(mtm: MainThreadMarker, display: u32) -> Option<String> {
+    if crate::staging_active() {
+        return None;
+    }
     let screen = screen_for(mtm, display)?;
     let url = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen)?;
     return url.path().map(|value| value.to_string());
 }
 
 pub fn screen_set(mtm: MainThreadMarker, display: u32, path: &str) -> Result<(), String> {
+    if crate::staging_active() {
+        return Err("System wallpaper setters are unavailable in staging.".into());
+    }
     let screen = screen_for(mtm, display).ok_or_else(|| format!("no screen for display {display}"))?;
     let url = file_url(path);
     let options = NSDictionary::<NSWorkspaceDesktopImageOptionKey, AnyObject>::new();
@@ -77,6 +99,9 @@ pub fn screen_set(mtm: MainThreadMarker, display: u32, path: &str) -> Result<(),
 }
 
 fn resolve() -> Option<SpaceFns> {
+    if crate::staging_active() {
+        return None;
+    }
     unsafe {
         let handle = libc::dlopen(HI_SERVICES.as_ptr(), libc::RTLD_LAZY);
         if handle.is_null() {
@@ -164,6 +189,15 @@ mod tests {
     #[test]
     fn symbols_resolve_on_this_machine() {
         assert!(DesktopApi::load().per_space(), "HIServices desktop-picture symbols did not resolve");
+    }
+
+    #[test]
+    fn disabled_native_desktop_api_never_reads_or_reports_setter_invocation() {
+        let api = DesktopApi::disabled();
+        assert!(!api.per_space());
+        assert!(api.copy(42, "S1").is_none());
+        let config = still_config("/synthetic-not-opened.png");
+        assert!(!api.set(42, &config, "S1"));
     }
 
     #[test]

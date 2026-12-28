@@ -14,6 +14,7 @@ module ReleasePolicy
   FORK_IF = "${{ needs.release.outputs.unsigned == 'true' && needs.release.outputs.sparkle != 'true' && github.repository != 'BelHetile/LiveWall' }}".freeze
   PRIVATE_REF = '${{ secrets.LIVEWALL_SPARKLE_PRIVATE_KEY }}'.freeze
   VALIDATE = 'Validate trusted tag, package and prior stable release'.freeze
+  DMG = 'Verify read-only DMG matches signed target'.freeze
   SIGN = 'Sign and verify exact archive and signed appcast'.freeze
   PUBLISH = 'Publish one immutable, complete signed release'.freeze
   FORK = 'Validate and publish legacy fork release'.freeze
@@ -92,7 +93,9 @@ module ReleasePolicy
     require_policy(!fixture.key?('if') && !fixture['continue-on-error'], 'offline policy fixtures may skip or ignore failure')
     require_policy(fixture.fetch('run').lines.map(&:strip) == [
       'ruby scripts/test-release-policy.rb',
-      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v'
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v'
     ], 'offline policy fixtures are missing or execute additional work')
   end
 
@@ -173,17 +176,24 @@ module ReleasePolicy
                                    'gh release view "$TAG"', 'gh release create "$TAG"'], 'unsigned fork trust checks')
 
     signed_run = steps(signed).select { |s| s['run'] }
-    require_policy(signed_run.map { |s| s['name'] } == [VALIDATE, SIGN, PUBLISH], 'signed trust/sign/publish order changed')
+    require_policy(signed_run.map { |s| s['name'] } == [VALIDATE, DMG, SIGN, PUBLISH], 'signed trust/manual-install/sign/publish order changed')
     signed_run.each { |step| strict_step(step) }
-    validate, sign, publish = signed_run
+    validate, dmg, sign, publish = signed_run
     ordered(validate['run'], ['git rev-parse HEAD', 'git merge-base --is-ancestor', 'shasum -a 256 -c SHA256SUMS.txt',
                               'scripts/sparkle-appcast.py --preflight-archive', 'ditto -x -k', 'codesign --verify --deep --strict',
                               'plutil -extract CFBundleVersion', 'PRIOR_TAG='], 'signed validation')
+    require_policy(!dmg.key?('env'), 'manual-install DMG mount step must not receive token or secret environment')
+    ordered(dmg['run'], ['scripts/sparkle_target_digest.py --app "$CANDIDATE/extracted/LiveWall.app"',
+                         '--archive "$CANDIDATE/LiveWall-macOS.zip"', '--bundle-id io.github.belhetile.livewall',
+                         '--build "$(git rev-list --count HEAD)"', '--manual-install-dmg "$CANDIDATE/LiveWall.dmg"',
+                         '> "$CANDIDATE/manual-install-proof.json"'], 'exact manual installer proof before signing')
     ordered(sign['run'], ['set +x', 'seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"', 'unset LIVEWALL_SPARKLE_PRIVATE_KEY',
                           '[[ -n "$seed" ]]', 'scripts/sparkle.sh prepare', 'printf \'%s\' "$seed" | python3 scripts/sparkle-appcast.py',
-                          'unset seed'], 'private signing scope')
-    ordered(publish['run'], ['gh release view --json tagName', 'git ls-remote --tags', 'gh release create "$TAG"',
+                          'unset seed', 'shasum -a 256 appcast.xml > signed-appcast.sha256'], 'private signing scope')
+    ordered(publish['run'], ['gh release view --json tagName', 'git ls-remote --tags',
+                             'scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"', 'gh release create "$TAG"',
                              '--verify-tag --draft', 'gh release download "$TAG"', 'cmp -s "$FILE"',
+                             'scripts/sparkle_target_digest.py" --verify-release-candidate .',
                              'gh release view --json tagName', 'gh release edit "$TAG" --draft=false --latest'],
             'draft verification before publication')
     refs = references(workflow)
@@ -243,6 +253,31 @@ class ReleasePolicyTest < Minitest::Test
       s['run'] = s['run'].sub('cmp -s "$FILE"', 'true "$FILE"')
     end
     assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload build')['with']['if-no-files-found'] = 'warn' }
+  end
+
+  def test_manual_install_proof_cannot_be_removed_skipped_or_moved_after_signing
+    assert_refused { |d| d['jobs']['publish-sparkle']['steps'].reject! { |step| step['name'] == ReleasePolicy::DMG } }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)['continue-on-error'] = true }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)['env'] = {'GH_TOKEN' => 'fixture-token'} }
+    assert_refused do |d|
+      steps = d['jobs']['publish-sparkle']['steps']
+      dmg = steps.find_index { |step| step['name'] == ReleasePolicy::DMG }
+      signing = steps.find_index { |step| step['name'] == ReleasePolicy::SIGN }
+      steps[dmg], steps[signing] = steps[signing], steps[dmg]
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)
+      step['run'] = step['run'].sub('--manual-install-dmg', '--unknown-unverified-dmg')
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::SIGN)
+      step['run'] = step['run'].sub('shasum -a 256 appcast.xml > signed-appcast.sha256', 'true')
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::PUBLISH)
+      proof = 'python3 scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"'
+      step['run'] = step['run'].sub(proof, 'true') + "\n#{proof}\n"
+    end
   end
 
   def test_duplicate_mapping_keys_refused

@@ -47,6 +47,9 @@ impl Voice {
     }
 
     fn begin(&mut self, sound: &Sound, level: f32, renderer: &Renderer) {
+        if crate::staging_active() {
+            return;
+        }
         let count = sound.files.len();
         let file = &sound.files[pick(sound.playlist, self.turn, count, chance())];
         self.turn += 1;
@@ -99,6 +102,9 @@ impl Voice {
 
 impl Voices {
     pub fn update(&mut self, renderer: &Renderer, volume: f32) {
+        if crate::staging_active() {
+            return;
+        }
         for sound in renderer.sounds() {
             self.list.entry(sound.object).or_default().update(&sound, volume, renderer);
         }

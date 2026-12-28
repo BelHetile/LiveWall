@@ -151,7 +151,7 @@ impl App {
         if self.persistence.recovery_required() {
             return false;
         }
-        if self.storage.verify_owner(self.paths.control_dir()).is_err() {
+        if !self.verify_staging_paths() || self.storage.verify_owner(self.paths.control_dir()).is_err() {
             self.enter_persistence_recovery();
             return false;
         }
@@ -223,6 +223,12 @@ impl App {
     }
 
     pub(super) fn persist_library_checked(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        if self.is_staging() && super::staging_guard::validate_library(&self.paths, &self.library).is_err() {
+            self.persistence.set_dirty(Document::Library, true);
+            self.persistence.save_failed(Document::Library);
+            return false;
+        }
         if self.mutation_busy() {
             self.persistence.set_dirty(Document::Library, true);
             self.persistence.save_failed(Document::Library);
@@ -235,6 +241,12 @@ impl App {
     }
 
     pub(super) fn persist_settings_checked(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        if self.is_staging() && super::staging_guard::validate_settings(&self.settings).is_err() {
+            self.persistence.set_dirty(Document::Settings, true);
+            self.persistence.save_failed(Document::Settings);
+            return false;
+        }
         if self.mutation_busy() {
             self.persistence.set_dirty(Document::Settings, true);
             self.persistence.save_failed(Document::Settings);
@@ -265,6 +277,11 @@ impl App {
         next: &Library,
         extra: impl Fn() -> io::Result<()>,
     ) -> Result<(), CommitFailure> {
+        #[cfg(feature = "staging-support")]
+        if self.is_staging() {
+            super::staging_guard::validate_library(&self.paths, next)
+                .map_err(|cause| CommitFailure { cause, replaced: false })?;
+        }
         let result = self.save_document_checked(Document::Library, &self.paths.library_file(), next, extra);
         match &result {
             Ok(()) => self.persistence.set_dirty(Document::Library, false),
@@ -322,6 +339,11 @@ enum Fault {
 #[cfg(feature = "test-support")]
 fn test_fault(base: &Path, document: Document) -> Option<Fault> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(feature = "staging-support")]
+    if crate::staging_active() {
+        return staging_fault(base, document);
+    }
+
     if std::env::var("LIVEWALL_TEST_SAVE_FAULTS").ok().as_deref() != Some("1")
         || std::env::var_os("LIVEWALL_SOCKET").is_none()
         || std::env::var_os("LIVEWALL_DATA_DIR")
@@ -350,6 +372,55 @@ fn test_fault(base: &Path, document: Document) -> Option<Fault> {
         return None;
     };
     std::fs::remove_file(marker).ok()?;
+    Some(fault)
+}
+
+/// One-shot fault fixture only inside the sealed staging data root; no
+/// ambient environment switch and no production profile access.
+#[cfg(feature = "staging-support")]
+fn staging_fault(base: &Path, document: Document) -> Option<Fault> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let profile = crate::staging::active_profile()?;
+    profile.verify_paths().ok()?;
+    if base != profile.data() {
+        return None;
+    }
+    let path = base.join("staging-save-fault");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > 64
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o600
+    {
+        return None;
+    }
+    crate::storage::owner_only_acl(&file).ok()?;
+    let mut value = String::new();
+    (&mut file).take(65).read_to_string(&mut value).ok()?;
+    let name = match document {
+        Document::Library => "library",
+        Document::Settings => "settings",
+    };
+    let fault = if value.trim() == format!("{name}-before") {
+        Fault::Before
+    } else if value.trim() == format!("{name}-after") {
+        Fault::After
+    } else {
+        return None;
+    };
+    let named = std::fs::symlink_metadata(&path).ok()?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) || value.len() as u64 != meta.len() {
+        return None;
+    }
+    profile.verify_paths().ok()?;
+    std::fs::remove_file(path).ok()?;
     Some(fault)
 }
 

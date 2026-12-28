@@ -6,7 +6,7 @@ use proto::{ErrorCode, Request, Response};
 use uuid::Uuid;
 
 use super::App;
-use crate::control::InstallMarker;
+use crate::control::{InstallMarker, UpdateIdentity};
 
 pub(crate) const INSTALL_RESERVED: &str =
     "An update is being prepared. Finish or cancel the update before making changes.";
@@ -67,6 +67,10 @@ pub(super) struct UpdateControl {
 }
 
 impl UpdateControl {
+    #[allow(
+        clippy::large_types_passed_by_value,
+        reason = "one cold startup ownership transfer into the retained control state"
+    )]
     pub(super) fn reopened(marker: Option<InstallMarker>) -> Self {
         Self { active: marker.map(|marker| UpdateReservation(marker.generation)), marker, reopened: marker.is_some() }
     }
@@ -153,12 +157,57 @@ impl App {
         self.update_install_warning().map(|message| Response::err(ErrorCode::Busy, message))
     }
 
+    fn make_staging_install_marker(
+        &self,
+        token: UpdateReservation,
+        identity: UpdateIdentity,
+    ) -> Result<InstallMarker, UpdateReadiness> {
+        if !self.is_staging() {
+            return Err(UpdateReadiness::Busy);
+        }
+        // No real App can authorize installation yet. The disposable full
+        // product is the only mode with the verified sealed proof.
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            let id = profile.identity();
+            if !identity.valid()
+                || profile.verify_current().is_err()
+                || id.current_build != identity.from_build
+                || id.from_build != identity.from_build
+                || id.target_build != identity.target_build
+                || crate::control::decode_hex(&id.bundle_cdhash) != Some(identity.from_cdhash)
+                || crate::control::decode_hex(&id.executable_sha256) != Some(identity.from_executable)
+            {
+                return Err(UpdateReadiness::Recovery);
+            }
+            let binding =
+                crate::control::StagingBinding::from_profile(profile).map_err(|_| UpdateReadiness::Recovery)?;
+            return self.storage.staging_marker(token.0, identity, binding).map_err(|_| UpdateReadiness::Recovery);
+        }
+        let _ = (token, identity);
+        Err(UpdateReadiness::Busy)
+    }
+
+    fn verify_install_bundle(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            return profile.verify_current().is_ok();
+        }
+        let _ = self;
+        false
+    }
+
     fn update_facts(&self) -> ReadinessFacts {
         let status = self.persistence_status();
-        let recovery = status.recovery_required
-            || !self.verify_persistence_owner()
-            || !self.storage.update_journals_clear()
-            || !self.storage.update_marker_matches(self.update_control.marker.as_ref());
+        let recovery =
+            status.recovery_required
+                || !self.verify_persistence_owner()
+                || !self.storage.update_journals_clear()
+                || !self.storage.update_marker_matches(self.update_control.marker.as_ref())
+                || !self.verify_staging_paths()
+                || self.update_control.marker.and_then(|marker| marker.documents).is_some_and(|documents| {
+                    self.storage.update_documents().map_or(true, |actual| actual != documents)
+                });
         ReadinessFacts {
             recovery,
             dirty: status.library_dirty || status.settings_dirty || self.save_timer.is_some(),
@@ -187,15 +236,17 @@ pub(crate) fn update_readiness() -> UpdateReadiness {
     super::with(|app| app.update_control.readiness(app.update_facts())).unwrap_or(UpdateReadiness::Busy)
 }
 
-pub(crate) fn reserve_update(from_build: u64, target_build: u64) -> Result<UpdateReservation, UpdateReadiness> {
+pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservation, UpdateReadiness> {
     super::with(|app| {
         let facts = app.update_facts();
         let token = app.update_control.reserve(facts)?;
-        let marker = app.storage.update_marker(token.0, from_build, target_build);
-        if !marker.valid_for(marker.owner) {
-            app.update_control.release(token);
-            return Err(UpdateReadiness::Busy);
-        }
+        let marker = match app.make_staging_install_marker(token, identity) {
+            Ok(marker) => marker,
+            Err(error) => {
+                app.update_control.release(token);
+                return Err(error);
+            }
+        };
         if let Err(error) = app.storage.record_update_marker(&marker) {
             if error.replaced || !app.storage.update_marker_matches(None) {
                 // No Install reply was forwarded. Retain the uncertain hold
@@ -208,6 +259,10 @@ pub(crate) fn reserve_update(from_build: u64, target_build: u64) -> Result<Updat
             return Err(UpdateReadiness::Recovery);
         }
         app.update_control.marker = Some(marker);
+        if !app.storage.update_marker_matches(Some(&marker)) {
+            app.enter_persistence_recovery();
+            return Err(UpdateReadiness::Recovery);
+        }
         // Drop queued deadlines/waits, not the persisted cursor. No missed
         // tick is replayed after cancel. Passive playback and privacy remain.
         app.rotation.stop();
@@ -220,8 +275,79 @@ pub(crate) fn reserve_update(from_build: u64, target_build: u64) -> Result<Updat
 }
 
 pub(crate) fn update_reservation_ready(token: UpdateReservation) -> bool {
-    super::with(|app| app.update_control.marker.is_some() && app.update_control.ready(token, app.update_facts()))
-        .unwrap_or(false)
+    super::with(|app| {
+        app.update_control.marker.is_some()
+            && app.verify_install_bundle()
+            && app.update_control.ready(token, app.update_facts())
+    })
+    .unwrap_or(false)
+}
+
+/// The exact durable `FinalAuthorized` checkpoint precedes the final Sparkle
+/// Install reply. A failed or ambiguous transition keeps the mutation fence.
+pub(crate) fn authorize_update_final(token: UpdateReservation) -> bool {
+    super::with(|app| {
+        if !app.verify_install_bundle() || !app.update_control.ready(token, app.update_facts()) {
+            return false;
+        }
+        let Some(expected) = app.update_control.marker else { return false };
+        let Some(next) = expected.authorized() else { return false };
+        if let Err(error) = app.storage.authorize_update_marker(&expected, &next) {
+            // Retain whichever exact marker can be verified; never authorize
+            // Install when durability/result is uncertain.
+            if error.replaced && app.storage.update_marker_matches(Some(&next)) {
+                app.update_control.marker = Some(next);
+            }
+            app.enter_persistence_recovery();
+            return false;
+        }
+        app.update_control.marker = Some(next);
+        app.storage.update_marker_matches(Some(&next)) && app.update_control.ready(token, app.update_facts())
+    })
+    .unwrap_or(false)
+}
+
+/// Called only after real staged `AppKit`/IPC startup of the verified target.
+/// Numeric build, process exit or a retained marker alone cannot clear it.
+#[cfg(feature = "staging-support")]
+pub fn complete_staging_install() -> std::io::Result<bool> {
+    let invalid = || std::io::Error::other("Staging update completion could not be verified; changes remain disabled.");
+    super::with(|app| {
+        let profile = app.staging_profile.as_ref().ok_or_else(invalid)?;
+        profile.verify_current()?;
+        let Some(marker) = app.update_control.marker else { return Ok(false) };
+        let actual = profile.identity();
+        let binding = crate::control::StagingBinding::from_profile(profile)?;
+        let cdhash = crate::control::decode_hex(&actual.bundle_cdhash).ok_or_else(invalid)?;
+        let executable = crate::control::decode_hex(&actual.executable_sha256).ok_or_else(invalid)?;
+        if !app.update_control.reopened
+            || actual.current_build != actual.target_build
+            || marker.from_build != actual.from_build
+            || marker.target_build != actual.target_build
+            || !marker.matches_target(
+                app.storage.update_owner(),
+                binding,
+                actual.current_build,
+                cdhash,
+                executable,
+                app.storage.update_documents()?,
+            )
+            || app.update_facts().evaluate() != UpdateReadiness::Ready
+        {
+            return Err(invalid());
+        }
+        crate::app::staging_guard::validate_library(&app.paths, &app.library)?;
+        crate::app::staging_guard::validate_settings(&app.settings)?;
+        if app.storage.clear_staging_target(&marker, profile).is_err() || !app.storage.update_marker_matches(None) {
+            app.enter_persistence_recovery();
+            return Err(invalid());
+        }
+        app.update_control = UpdateControl::default();
+        app.sync_menu();
+        crate::ui::changed();
+        Ok(true)
+    })
+    .ok_or_else(invalid)?
 }
 
 /// Called only after the driver proves no prepared installation can execute.
@@ -232,6 +358,9 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
             return false;
         }
         let Some(marker) = app.update_control.marker else { return false };
+        if marker.final_authorized {
+            return false;
+        }
         if app.storage.clear_update_marker(&marker).is_err() {
             app.enter_persistence_recovery();
             return false;
@@ -323,4 +452,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "update_control_stress.rs"]
-mod update_control_stress;
+pub(super) mod update_control_stress;
