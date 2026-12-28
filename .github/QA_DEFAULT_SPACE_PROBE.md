@@ -57,7 +57,21 @@ WindowServer restart, or topology changes.
   console/login user, boot session UUID, unique system WindowServer process and
   start epoch, one awake nonmirrored physical display with the same main,
   online, active and NSScreen identity, and matching physical display UUID.
-  Inability to read any required epoch is uncertainty, not proof.
+  Inability to read any required epoch is uncertainty, not proof. The public
+  `kCGSessionConsoleSetKey` identifies a hardware set, not the Security login
+  session. An omitted key is represented explicitly as a typed absence in the
+  authority comparison. A present value must be a nonnegative UInt32; malformed
+  values and changes between absent/present or differing numbers are rejected.
+  The actual matching console/login user, graphical nonremote Security session,
+  physical display UUID, boot and WindowServer epoch requirements remain strict.
+  The targeted, SDK-public, read-only `KERN_PROC_PID` query must return exactly
+  one complete `kinfo_proc` record with the requested positive PID, exact
+  `WindowServer` name, positive start seconds and valid microseconds. The
+  independent `proc_pidpath` system executable check is bracketed by matching
+  process records, so a recycled PID cannot silently combine different
+  processes' identities. The wrapper repeats unique process enumeration,
+  and the entire native authority is rechecked on both sides of each read.
+  A missing/denied/partial/contradictory record is never an invented epoch.
 - Parse the real CGS dictionary with no fallback. Exactly one display entry,
   one explicit User (`type=0`) Space, empty raw current/list UUID and matching
   positive independent current/list `id64`. A missing/invalid/contradictory
@@ -105,10 +119,90 @@ run succeeded. No actual user-session/native wallpaper read was performed by
 the fixture invocation, and no setter or Lock Screen test was performed.
 The read-only host probe requires the separate supervised gate above.
 
+## Supervised read-only host verification
+
+A separately approved run with the actual GUI operator present, battery 80%,
+nominal thermal state, matching console owner, and no competing build or staging
+process initially returned `gui-session-unverified`. A second narrowly scoped,
+read-only public-API boolean diagnostic established the exact missing field:
+`kCGSessionConsoleSetKey` was absent. The ordinary effective UID, matching
+console owner, Quartz GUI session dictionary, on-console status, completed
+login and matching user, no explicit lock flag, and a distinct nonzero,
+graphical, nonroot, nonremote Security session all passed. It did not read the
+wallpaper or any raw session values into the report.
+
+The pinned CoreGraphics SDK describes the console-set number as a UInt32 set of
+hardware composing a console. The probe now represents this missing hardware
+field as a typed absence, rather than inventing an ID, and validates present
+values strictly. New native pure fixtures check absent, zero, UInt32 maximum,
+invalid types/ranges, and stable/different typed digests. Source audit, all five
+Python fixtures, and the actual strict native compile, binary audit and native
+fixture run passed.
+
+One fresh approved corrected read-only invocation, again with battery 80%,
+nominal thermal state, matching console owner and no competing work, advanced
+past GUI-session and boot verification but returned
+`windowserver-epoch-unverified` (`setter_semantics: untested`). The required
+unprivileged WindowServer identity/start-epoch proof was unavailable. The
+probe stopped **before display/topology and native/public wallpaper reads**;
+no substitute authority, relaxed epoch guard, retry, setter, application launch
+or quit, wallpaper change, user data or system configuration change occurred.
+No raw IDs, paths, configurations or keyed digests were printed. A subsequent,
+separately approved standalone read-only boolean/status diagnostic identified
+why the epoch could not be established: the unique WindowServer process was
+found and `proc_pidpath` verified its exact expected system executable class,
+but both `proc_name` and `proc_pidinfo(PROC_PIDTBSDINFO)` returned permission
+denial. Thus the original libproc-based epoch path was blocked. No user-identity
+elevation, raw process metadata output or wallpaper access occurred in that
+separate diagnostic.
+
+A final separately authorized public-API read-only diagnostic verified the
+alternative targeted `KERN_PROC_PID` SDK contract on the same awake console:
+the full process record, exact requested PID, expected process name and valid
+start epoch all passed. It did not enumerate process metadata beyond the
+selected WindowServer and did not output any raw identity or read the wallpaper.
+The probe now uses that public process query, retains the independently verified
+system executable path, and brackets the path proof with matching process
+records. Native synthetic fixtures cover exact/partial/oversize records,
+wrong/zero PID, null data, wrong/unterminated name, zero/negative seconds,
+negative/out-of-range microseconds and changed epoch identity. The source
+and actual Mach-O imports audit requires the public query and path reader.
+Five Python protocol fixtures, strict native compile, actual binary audit
+and native pure fixtures passed.
+
+One fresh approved final read-only run with battery 80%, nominal thermal state,
+matching current console owner and no competing work returned:
+
+```json
+{
+  "status": "candidate",
+  "setter_semantics": "untested",
+  "launches": 2,
+  "samples_per_launch": 3,
+  "same_epoch_across_launches": true,
+  "coherent_native_default_identity": true,
+  "dual_readback_equal": true,
+  "native_config_roundtrip": true,
+  "public_options_roundtrip": true,
+  "same_readback_across_launches": true
+}
+```
+
+This is six matching actual, read-only observations across two launches of
+an independently checked sole User Space with raw-empty native token, exact
+session/display/process epoch, matching private/public wallpaper-file metadata,
+and representable native configuration/public options. No raw fields or
+HMAC values were emitted. It establishes a **read-only identity candidate**,
+not permission or proof of a setter, exact original-state restoration,
+Lock Screen integration, or safe release of a durable lease. The installed
+application and shipping guards were unchanged; there was no setter, actual
+wallpaper change, app launch/quit, system lock, real user-data or configuration
+change. Separate authorization and a guarded synthetic trial are still needed.
+
 ## Remaining release block
 
-Even if the read-only host probe later returns `candidate`, a separate scoped
-synthetic A → B → original trial is required with the user explicitly present
+The read-only host probe has now returned `candidate`; a separate scoped
+synthetic A → B → original trial is still required with the user explicitly present
 and authorizing temporary wallpaper changes. Use only a signed isolated test
 candidate and disposable generated images, preserve the actual original full
 native configuration and public options/URL, require durable lease-before-call,

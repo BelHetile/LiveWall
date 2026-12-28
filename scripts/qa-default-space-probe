@@ -45,7 +45,7 @@ REQUIRED_READS = (
     "CGSessionCopyCurrentDictionary", "SessionGetInfo", "CGGetOnlineDisplayList",
     "CGGetActiveDisplayList", "CGMainDisplayID", "CGDisplayIsAsleep",
     "CGDisplayCreateUUIDFromDisplayID", "desktopImageURLForScreen:",
-    "desktopImageOptionsForScreen:", "proc_pidinfo", "sysctlbyname",
+    "desktopImageOptionsForScreen:", "proc_pidpath", "sysctl", "sysctlbyname",
 )
 # Defense in depth: reviewed source + exact dynamic lookup allowlist + actual
 # binary string/import audit. Not a general-purpose malicious-program sandbox.
@@ -172,6 +172,8 @@ def audit_binary_text(symbols, strings):
     if (any(name.encode() in combined for name in FORBIDDEN)
             or any(name.encode() not in combined for name in READ_SYMBOLS)
             or any(name.encode() not in combined for name in REQUIRED_READS)
+            or not re.search(rb"(?:^|\s)_sysctl(?:\s|$)", symbols)
+            or not re.search(rb"(?:^|\s)_proc_pidpath(?:\s|$)", symbols)
             or re.search(rb"(?:^|\s)_(?:system|popen|exec\w*|fork|kill|unlink\w*|rename\w*|mkdir\w*|"
                          rb"chmod\w*|chown\w*|fopen|open|connect|socket)(?:\s|$)", symbols)):
         raise ProbeError("binary-audit-failed")

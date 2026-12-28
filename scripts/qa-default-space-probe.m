@@ -18,7 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/proc_info.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -111,6 +111,17 @@ static NSString *bootEpoch(void) {
     return uuidString([NSString stringWithUTF8String:value]);
 }
 
+// The optional hardware-set number is not the graphical Security session ID.
+// Modern macOS may omit it. Represent absence with a distinct typed plist
+// tag, never a made-up numeric value. Present values retain the documented
+// UInt32 type/range guard and cannot be substituted for physical UUID proof.
+static NSArray *consoleSetIdentity(id value) {
+    if (!value) return @[@"absent"];
+    int64_t number = -1;
+    if (!integer(value, &number) || number < 0 || number > UINT32_MAX) return nil;
+    return @[@"present", @(number)];
+}
+
 static NSDictionary *guiEpoch(void) {
     if (getuid() == 0 || getuid() != geteuid()) return nil;
     struct stat console = {0};
@@ -123,12 +134,13 @@ static NSDictionary *guiEpoch(void) {
     }
     NSDictionary *session = CFBridgingRelease(raw);
     BOOL onConsole = NO, login = NO, locked = NO;
-    int64_t user = -1, consoleSet = -1;
+    int64_t user = -1;
     if (!boolean(session[(__bridge NSString *)kCGSessionOnConsoleKey], &onConsole) || !onConsole
         || !boolean(session[(__bridge NSString *)kCGSessionLoginDoneKey], &login) || !login
         || !integer(session[(__bridge NSString *)kCGSessionUserIDKey], &user)
-        || user != (int64_t)getuid()
-        || !integer(session[(__bridge NSString *)kCGSessionConsoleSetKey], &consoleSet) || consoleSet < 0) return nil;
+        || user != (int64_t)getuid()) return nil;
+    NSArray *consoleSet = consoleSetIdentity(session[(__bridge NSString *)kCGSessionConsoleSetKey]);
+    if (!consoleSet) return nil;
     // This optional native flag is not an unlock mechanism. A present
     // operator is independently required by the wrapper; any explicit
     // locked/unrecognized flag blocks the probe.
@@ -139,28 +151,43 @@ static NSDictionary *guiEpoch(void) {
     if (SessionGetInfo(callerSecuritySession, &loginID, &flags) != errSecSuccess
         || loginID == noSecuritySession || loginID == callerSecuritySession
         || !(flags & sessionHasGraphicAccess) || (flags & (sessionIsRoot | sessionIsRemote))) return nil;
-    return @{@"login": @(loginID), @"user": @(user), @"console": @(consoleSet)};
+    return @{@"login": @(loginID), @"user": @(user), @"console": consoleSet};
+}
+
+// SDK-public, targeted read-only KERN_PROC_PID metadata. Do not query all
+// processes or substitute a guessed PID/start time when the OS denies it.
+static NSDictionary *windowServerIdentity(pid_t pid, const struct kinfo_proc *info, size_t size) {
+    if (pid <= 0 || !info || size != sizeof(*info) || info->kp_proc.p_pid != pid
+        || !memchr(info->kp_proc.p_comm, '\0', sizeof(info->kp_proc.p_comm))
+        || strcmp(info->kp_proc.p_comm, "WindowServer") != 0
+        || info->kp_proc.p_starttime.tv_sec <= 0 || info->kp_proc.p_starttime.tv_usec < 0
+        || info->kp_proc.p_starttime.tv_usec >= 1000000) return nil;
+    return @{@"pid": @(pid), @"start_seconds": @(info->kp_proc.p_starttime.tv_sec),
+             @"start_microseconds": @(info->kp_proc.p_starttime.tv_usec)};
+}
+
+static NSDictionary *windowServerProcess(pid_t pid) {
+    if (pid <= 0) return nil;
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    struct kinfo_proc info = {0};
+    size_t size = sizeof(info);
+    if (sysctl(query, 4, &info, &size, NULL, 0) != 0) return nil;
+    return windowServerIdentity(pid, &info, size);
 }
 
 static NSDictionary *windowServerEpoch(pid_t pid) {
-    if (pid <= 0) return nil;
-    char name[256] = {0};
+    NSDictionary *before = windowServerProcess(pid);
+    if (!before) return nil;
     char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
-    struct proc_bsdinfo info = {0};
-    if (proc_name(pid, name, (uint32_t)sizeof(name)) <= 0
-        || !memchr(name, '\0', sizeof(name)) || strcmp(name, "WindowServer") != 0
-        || proc_pidpath(pid, path, (uint32_t)sizeof(path)) <= 0
-        || !memchr(path, '\0', sizeof(path))
-        || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info)
-        || info.pbi_pid != (uint32_t)pid || info.pbi_start_tvsec == 0
-        || info.pbi_start_tvusec >= 1000000) return nil;
+    if (proc_pidpath(pid, path, (uint32_t)sizeof(path)) <= 0
+        || !memchr(path, '\0', sizeof(path))) return nil;
     NSString *executable = [NSString stringWithUTF8String:path];
-    // Do not assume a numeric PID is eternal or accept an unrelated local
-    // executable with the same name. Lack of unprivileged process epoch
-    // information is uncertainty, not a reason to request elevation.
+    // Independent system executable proof. Bracket this with exact process
+    // epochs so a recycled PID cannot join a previous name to a new path.
     if (![executable hasPrefix:@"/System/Library/"]
         || ![executable.lastPathComponent isEqualToString:@"WindowServer"]) return nil;
-    return @{@"pid": @(pid), @"start_seconds": @(info.pbi_start_tvsec), @"start_microseconds": @(info.pbi_start_tvusec)};
+    NSDictionary *after = windowServerProcess(pid);
+    return [before isEqual:after] ? before : nil;
 }
 
 static NSDictionary *authority(ReadApis apis, pid_t pid, NSScreen **screenOut, NSString **reason) {
@@ -437,6 +464,43 @@ static NSDictionary *fixtureDisplay(NSString *physical, NSArray *spaces, NSDicti
 // Pure synthetic dictionary and option fixtures. Do not call any native
 // session, display, process, wallpaper, filesystem or symbol readers here.
 static int fixtureTests(void) {
+    NSArray *absentConsole = consoleSetIdentity(nil);
+    NSArray *zeroConsole = consoleSetIdentity(@0);
+    NSArray *maxConsole = consoleSetIdentity(@(UINT32_MAX));
+    if (![absentConsole isEqual:@[@"absent"]] || ![zeroConsole isEqual:@[@"present", @0]]
+        || ![maxConsole isEqual:@[@"present", @(UINT32_MAX)]]
+        || consoleSetIdentity(@(-1)) || consoleSetIdentity(@((uint64_t)UINT32_MAX + 1))
+        || consoleSetIdentity(@YES) || consoleSetIdentity(@0.0) || consoleSetIdentity(@"0")
+        || consoleSetIdentity([NSNull null])) return 1;
+    struct kinfo_proc server = {0};
+    server.kp_proc.p_pid = 42;
+    memcpy(server.kp_proc.p_comm, "WindowServer", sizeof("WindowServer"));
+    server.kp_proc.p_starttime.tv_sec = 123;
+    server.kp_proc.p_starttime.tv_usec = 456;
+    NSDictionary *serverEpoch = windowServerIdentity(42, &server, sizeof(server));
+    if (![serverEpoch isEqual:@{@"pid": @42, @"start_seconds": @123, @"start_microseconds": @456}]
+        || ![serverEpoch isEqual:windowServerIdentity(42, &server, sizeof(server))]
+        || windowServerIdentity(0, &server, sizeof(server)) || windowServerIdentity(1, &server, sizeof(server))
+        || windowServerIdentity(42, NULL, sizeof(server)) || windowServerIdentity(42, &server, 0)
+        || windowServerIdentity(42, &server, sizeof(server)-1)
+        || windowServerIdentity(42, &server, sizeof(server)+1)) return 1;
+    struct kinfo_proc changedServer = server;
+    changedServer.kp_proc.p_starttime.tv_usec++;
+    if ([serverEpoch isEqual:windowServerIdentity(42, &changedServer, sizeof(changedServer))]) return 1;
+    changedServer.kp_proc.p_starttime.tv_usec = 1000000;
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
+    changedServer.kp_proc.p_starttime.tv_usec = -1;
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
+    changedServer = server;
+    changedServer.kp_proc.p_starttime.tv_sec = 0;
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
+    changedServer.kp_proc.p_starttime.tv_sec = -1;
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
+    changedServer = server;
+    changedServer.kp_proc.p_comm[0] = 'X';
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
+    memset(changedServer.kp_proc.p_comm, 'x', sizeof(changedServer.kp_proc.p_comm));
+    if (windowServerIdentity(42, &changedServer, sizeof(changedServer))) return 1;
     NSString *physical = @"12345678-9ABC-4DEF-8123-456789ABCDEF";
     NSDictionary *row = @{@"uuid": @"", @"id64": @42, @"type": @0};
     NSDictionary *current = @{@"uuid": @"", @"id64": @42};
@@ -486,6 +550,12 @@ static int fixtureTests(void) {
         || publicOptions(@{NSWorkspaceDesktopImageFillColorKey: @"not a color"})
         || !publicOptions(@{NSWorkspaceDesktopImageFillColorKey: [NSColor colorWithSRGBRed:0.1 green:0.2 blue:0.3 alpha:1.0]})) return 1;
     uint8_t key[32] = {1};
+    NSString *absentDigest = digest(absentConsole, key, "console");
+    NSString *zeroDigest = digest(zeroConsole, key, "console");
+    NSString *maxDigest = digest(maxConsole, key, "console");
+    if (absentDigest.length != 64 || zeroDigest.length != 64 || maxDigest.length != 64
+        || ![absentDigest isEqual:digest(consoleSetIdentity(nil), key, "console")]
+        || [absentDigest isEqual:zeroDigest] || [zeroDigest isEqual:maxDigest]) return 1;
     NSString *one = digest(native, key, "domain");
     NSDictionary *reordered = @{@"Placement": @"FillScreen", @"ImageFilePath": @"/synthetic-not-opened/a.png"};
     if (one.length != 64 || ![one isEqual:digest(native, key, "domain")]
