@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
-use objc2_core_foundation::{CFMutableData, CFRetained, CFString};
+use objc2_core_foundation::{CFDictionary, CFMutableData, CFRetained, CFString};
 use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimeZero};
 use objc2_foundation::NSError;
@@ -20,9 +20,9 @@ use tempfile::NamedTempFile;
 use crate::app::{Event, post};
 use crate::cf::{cf_file_url, file_url};
 use crate::engine::scene::{self, Setup};
-use crate::media::av::CM_TIMESCALE;
+use crate::media::av::{CM_TIMESCALE, thumbnail_options};
 use crate::media::orient;
-use crate::model::{Item, ItemId, ItemKind};
+use crate::model::{Item, ItemId, ItemKind, SourceFingerprint};
 
 const PNG_TYPE: &str = "public.png";
 const SETTLE: Duration = Duration::from_millis(1500);
@@ -103,12 +103,78 @@ struct SceneJob {
     dest: Destination,
 }
 
+/// A visible preview has one latest queued request. It shares the persistent
+/// scene renderer worker, so resizing/seeking cannot start parallel renderers.
+struct PreviewQueue<T> {
+    pending: Option<(ItemId, T)>,
+    active: Option<(ItemId, bool)>, // token, canceled
+}
+
+impl<T> PreviewQueue<T> {
+    const fn new() -> Self {
+        Self { pending: None, active: None }
+    }
+
+    fn replace(&mut self, token: ItemId, value: T) -> Option<T> {
+        if let Some((_, canceled)) = self.active.as_mut() {
+            *canceled = true;
+        }
+        self.pending.replace((token, value)).map(|(_, old)| old)
+    }
+
+    fn take(&mut self) -> Option<(ItemId, T)> {
+        if self.active.is_some() {
+            return None;
+        }
+        let (token, value) = self.pending.take()?;
+        self.active = Some((token, false));
+        Some((token, value))
+    }
+
+    fn cancel(&mut self, token: ItemId) -> Option<T> {
+        if let Some((current, canceled)) = self.active.as_mut()
+            && *current == token
+        {
+            *canceled = true;
+        }
+        if self.pending.as_ref().is_some_and(|(current, _)| *current == token) {
+            return self.pending.take().map(|(_, value)| value);
+        }
+        None
+    }
+
+    fn settle(&mut self, token: ItemId) -> bool {
+        if self.active.is_none_or(|(current, _)| current != token) {
+            return false;
+        }
+        self.active.take().is_some_and(|(_, canceled)| !canceled)
+    }
+
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.active.is_some()
+    }
+}
+
+struct ScenePreview {
+    setup: Setup,
+    seconds: f32,
+    longest: u32,
+    done: Box<dyn FnOnce(Option<Frame>) + Send>,
+}
+
+enum SceneTask {
+    Still(SceneJob),
+    Preview(ItemId, ScenePreview),
+}
+
 struct SceneWork {
     queue: SceneQueue<SceneJob>,
+    preview: PreviewQueue<ScenePreview>,
     active: bool,
 }
 
-static SCENES: Mutex<SceneWork> = Mutex::new(SceneWork { queue: SceneQueue::new(), active: false });
+static SCENES: Mutex<SceneWork> =
+    Mutex::new(SceneWork { queue: SceneQueue::new(), preview: PreviewQueue::new(), active: false });
 static SCENE_CHANGED: Condvar = Condvar::new();
 
 const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "tif", "tiff"];
@@ -137,6 +203,22 @@ pub fn cache_key(path: &str, mtime: i64, still_time: f64) -> String {
 }
 
 pub fn item_key(item: &Item, mtime: i64, still_time: f64) -> String {
+    if let Some(fingerprint) = item.source_fingerprint() {
+        let version = serde_json::to_string(fingerprint).unwrap_or_default();
+        // Full external identity and nanosecond mtime, plus item identity. An
+        // old applied still may remain as a rollback image, but cannot be
+        // mistaken for a newly revalidated or relinked reference.
+        return cache_key(
+            &format!("reference:{}\n{}\n{version}", item.id, item.path),
+            fingerprint.modified.seconds,
+            still_time,
+        );
+    }
+    if item.kind == ItemKind::Gif && still_time > 0.0 {
+        // Earlier releases rendered the first GIF frame for every time.
+        // Never reuse such a cached picture as an actual timed snapshot.
+        return cache_key(&format!("gif-timed-v2\n{}", item.path), mtime, still_time);
+    }
     if item.properties.is_empty() {
         return cache_key(&item.path, mtime, still_time);
     }
@@ -170,12 +252,23 @@ impl Destination {
     }
 }
 
-pub fn generate(item: ItemId, kind: ItemKind, path: &str, still_time: f64, dest: Destination) {
-    match kind {
-        ItemKind::Video => generate_video(item, path, still_time, dest),
-        ItemKind::Gif | ItemKind::Image => spawn_frame(item, path, dest),
+pub fn generate(item: &Item, still_time: f64, longest: u32, dest: Destination) {
+    let source = item.source_fingerprint().copied();
+    if !source_current(&item.path, source.as_ref()) {
+        failed(&dest.path);
+        return;
+    }
+    match item.kind {
+        ItemKind::Video => generate_video(item.id, &item.path, still_time, source, dest),
+        ItemKind::Gif | ItemKind::Image => {
+            spawn_frame(item.id, item.kind, &item.path, still_time, longest, source, dest);
+        }
         ItemKind::Scene | ItemKind::Web => failed(&dest.path),
     }
+}
+
+fn source_current(path: &str, expected: Option<&SourceFingerprint>) -> bool {
+    expected.is_none_or(|fingerprint| crate::import::reference_matches(Path::new(path), fingerprint))
 }
 
 pub struct Frame(CFRetained<CGImage>);
@@ -204,10 +297,11 @@ pub fn generate_cover(item: ItemId, path: PathBuf, longest: u32, dest: Destinati
     });
 }
 
-fn generate_video(item: ItemId, path: &str, still_time: f64, dest: Destination) {
+fn generate_video(item: ItemId, path: &str, still_time: f64, source: Option<SourceFingerprint>, dest: Destination) {
     // Desktop/lock-screen stills retain the existing lossless PNG cache.
+    let current = path.to_owned();
     let _generator = video_frame(path, still_time, move |image| {
-        if let Some(image) = image {
+        if let Some(image) = image.filter(|_| source_current(&current, source.as_ref())) {
             finish(item, &image, &dest);
         } else {
             tracing::warn!(item = %item, "still generation failed");
@@ -251,9 +345,21 @@ fn video_frame(
     });
 }
 
-fn spawn_frame(item: ItemId, path: &str, dest: Destination) {
-    let path = path.to_string();
+fn spawn_frame(
+    item: ItemId,
+    kind: ItemKind,
+    path: &str,
+    time: f64,
+    longest: u32,
+    expected: Option<SourceFingerprint>,
+    dest: Destination,
+) {
+    let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
+        if !source_current(&path, expected.as_ref()) {
+            failed(&dest.path);
+            return;
+        }
         let Some(url) = cf_file_url(&path) else {
             failed(&dest.path);
             return;
@@ -262,7 +368,26 @@ fn spawn_frame(item: ItemId, path: &str, dest: Destination) {
             failed(&dest.path);
             return;
         };
-        let Some(image) = (unsafe { source.image_at_index(0, None) }) else {
+        let index = if kind == ItemKind::Gif {
+            let Some(index) = super::gif::frame_at_time(&source, time) else {
+                failed(&dest.path);
+                return;
+            };
+            index
+        } else {
+            0
+        };
+        // For an external reference, produce an owned display-sized,
+        // orientation-aware image instead of handing macOS the original path.
+        let image = if expected.is_some() {
+            let max_px = usize::try_from(longest).unwrap_or(4096).clamp(1, 8192);
+            let options = thumbnail_options(max_px);
+            let options_ref: &CFDictionary = unsafe { (*options).cast_unchecked() };
+            unsafe { source.thumbnail_at_index(index, Some(options_ref)) }
+        } else {
+            unsafe { source.image_at_index(index, None) }
+        };
+        let Some(image) = image.filter(|_| source_current(&path, expected.as_ref())) else {
             failed(&dest.path);
             return;
         };
@@ -288,14 +413,70 @@ pub fn generate_scene(
         (start, discarded)
     };
     SCENE_CHANGED.notify_one();
-    if start
-        && std::thread::Builder::new().name("scene still".to_string()).stack_size(STACK).spawn(scene_worker).is_err()
-    {
-        let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        work.active = false;
-        discarded.extend(work.queue.retain(|_| false));
+    if start && !start_scene_worker() {
+        let (queued, preview) = abandon_worker();
+        discarded.extend(queued);
+        complete_preview(preview, None);
     }
     return discarded.into_iter().map(|job| job.dest.path).collect();
+}
+
+fn start_scene_worker() -> bool {
+    std::thread::Builder::new().name("scene still".to_string()).stack_size(STACK).spawn(scene_worker).is_ok()
+}
+
+fn abandon_worker() -> (Vec<SceneJob>, Option<ScenePreview>) {
+    let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    work.active = false;
+    (work.queue.retain(|_| false), work.preview.pending.take().map(|(_, preview)| preview))
+}
+
+fn complete_preview(preview: Option<ScenePreview>, frame: Option<Frame>) {
+    let Some(preview) = preview else { return };
+    // A client callback cannot strand the shared persistent queue if it panics.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (preview.done)(frame)));
+}
+
+/// Request an actual rendered scene frame using the same serialized worker as
+/// persistent stills. No cover fallback pretends to show the selected time.
+/// One latest queued preview; cancellation discards an already-running result.
+pub fn request_scene_preview(
+    token: ItemId,
+    setup: Setup,
+    seconds: f32,
+    longest: u32,
+    done: impl FnOnce(Option<Frame>) + Send + 'static,
+) -> bool {
+    if !seconds.is_finite() || !(0.0..=scene::MAX_SNAPSHOT_TIME).contains(&seconds) || longest == 0 || longest > 1024 {
+        return false;
+    }
+    let (start, discarded) = {
+        let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let discarded = work.preview.replace(token, ScenePreview { setup, seconds, longest, done: Box::new(done) });
+        let start = !std::mem::replace(&mut work.active, true);
+        (start, discarded)
+    };
+    complete_preview(discarded, None);
+    SCENE_CHANGED.notify_one();
+    if start && !start_scene_worker() {
+        let (queued, preview) = abandon_worker();
+        for job in queued {
+            failed(&job.dest.path);
+        }
+        complete_preview(preview, None);
+        return false;
+    }
+    true
+}
+
+pub fn cancel_scene_preview(token: ItemId) {
+    let canceled = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preview.cancel(token);
+    complete_preview(canceled, None);
+    SCENE_CHANGED.notify_one();
+}
+
+pub(super) fn scene_preview_busy() -> bool {
+    SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preview.busy()
 }
 
 // A full desktop resolution pass tells us which cache keys are still needed.
@@ -310,12 +491,15 @@ pub fn retain_scene_requests(desired: &HashSet<PathBuf>) -> Vec<PathBuf> {
     return discarded.into_iter().map(|job| job.dest.path).collect();
 }
 
-fn next_scene_job() -> Option<SceneJob> {
+fn next_scene_job() -> Option<SceneTask> {
     let mut work = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
+        if let Some((token, preview)) = work.preview.take() {
+            return Some(SceneTask::Preview(token, preview));
+        }
         let now = Instant::now();
         if let Some(job) = work.queue.take_due(now) {
-            return Some(job);
+            return Some(SceneTask::Still(job));
         }
         let Some(due) = work.queue.next_due() else {
             work.active = false;
@@ -329,16 +513,30 @@ fn next_scene_job() -> Option<SceneJob> {
 }
 
 fn scene_worker() {
-    while let Some(job) = next_scene_job() {
-        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match scene_image(&job.setup, job.time, job.longest) {
-                Some(image) => finish(job.item, &image, &job.dest),
-                None => failed(&job.dest.path),
+    while let Some(task) = next_scene_job() {
+        match task {
+            SceneTask::Still(job) => {
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match scene_image(&job.setup, job.time, job.longest) {
+                        Some(image) => finish(job.item, &image, &job.dest),
+                        None => failed(&job.dest.path),
+                    }
+                }));
+                if drawn.is_err() {
+                    tracing::warn!(item = %job.item, "scene still worker caught a failure");
+                    failed(&job.dest.path);
+                }
             }
-        }));
-        if drawn.is_err() {
-            tracing::warn!(item = %job.item, "scene still worker caught a failure");
-            failed(&job.dest.path);
+            SceneTask::Preview(token, preview) => {
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let actual = scene::still(&preview.setup, preview.seconds, preview.longest).ok()?;
+                    orient::image_from_pixels(actual.width, actual.height, &actual.pixels).map(Frame)
+                }))
+                .ok()
+                .flatten();
+                let accepted = SCENES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preview.settle(token);
+                complete_preview(Some(preview), if accepted { frame } else { None });
+            }
         }
     }
 }
@@ -388,6 +586,31 @@ fn write_png(image: &CFRetained<CGImage>, staging: &Path) -> io::Result<NamedTem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_preview_queue_keeps_only_latest_and_cancels_stale_active_generation() {
+        let a = ItemId::new_v4();
+        let b = ItemId::new_v4();
+        let c = ItemId::new_v4();
+        let mut queue = PreviewQueue::new();
+        assert!(!queue.busy());
+        assert_eq!(queue.replace(a, "a"), None);
+        assert_eq!(queue.take(), Some((a, "a")));
+        assert!(queue.busy());
+        assert_eq!(queue.replace(b, "b"), None);
+        assert_eq!(queue.replace(c, "c"), Some("b"));
+        assert!(!queue.settle(b), "stale queued generation cannot settle active");
+        assert!(!queue.settle(a), "active was canceled by replacement");
+        assert_eq!(queue.take(), Some((c, "c")));
+        assert_eq!(queue.cancel(c), None, "running work is canceled, not dropped");
+        assert!(queue.busy());
+        assert!(!queue.settle(c));
+        assert!(!queue.busy());
+        assert_eq!(queue.replace(a, "again"), None);
+        assert_eq!(queue.cancel(a), Some("again"));
+        assert!(queue.take().is_none());
+        assert!(!queue.busy());
+    }
 
     #[test]
     fn scene_still_debouncing_keeps_distinct_desktop_and_lock_frames() {

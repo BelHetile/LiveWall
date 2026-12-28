@@ -13,6 +13,13 @@ pub struct Occlusion {
     timer: Option<Retained<NSTimer>>,
 }
 
+impl Occlusion {
+    pub(super) fn clear(&mut self) {
+        cancel_timer(self.timer.take());
+        self.occluded = false;
+    }
+}
+
 impl Engine {
     pub fn occluded(&self) -> bool {
         return self.occlusion.occluded;

@@ -1,5 +1,6 @@
 mod app;
 mod cf;
+mod control;
 mod download;
 mod engine;
 mod geometry;
@@ -19,6 +20,7 @@ mod process;
 mod random;
 mod rules;
 mod steam;
+mod storage;
 mod store;
 mod tint;
 mod tools;
@@ -26,6 +28,7 @@ pub mod ui;
 pub mod updater;
 
 pub use app::{App, Event, install, post, with};
+pub use control::{ControlLock, Startup};
 pub use i18n::{Arg, Strings};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
 pub use model::Language;

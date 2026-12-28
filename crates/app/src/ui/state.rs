@@ -270,6 +270,9 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
     if targets.contains(&Target::Lock) {
         out.push(Marker { icon: "lock.fill", text: tr("Lock"), tip: lock_tip(library), active: false });
     }
+    if let Some(badge) = library.items.get(item).and_then(super::storage_ui::storage_badge) {
+        out.push(Marker { icon: "link", text: tr(badge), tip: tr(badge), active: false });
+    }
     return out;
 }
 
@@ -316,6 +319,9 @@ mod tests {
             modes: std::collections::BTreeMap::new(),
             changed: false,
             playable: true,
+            reference: false,
+            availability: crate::model::Availability::Available,
+            source_fingerprint: None,
             optimizable: false,
             progress: None,
             width: 0,

@@ -12,7 +12,7 @@ use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
 use crate::engine::page::PageNode;
 use crate::engine::{Engine, scene, still};
-use crate::model::{Item, ItemId, ItemKind, Library};
+use crate::model::{Availability, Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
 const STILL_EXTENSION: &str = "png";
@@ -77,7 +77,9 @@ impl Stills {
     }
 
     fn place(&self, item: &Item, time: f64, visibility: Visibility) -> (PathBuf, String) {
-        let key = still::item_key(item, still::mtime_secs(&item.path), time);
+        let mtime =
+            item.source_fingerprint().map_or_else(|| still::mtime_secs(&item.path), |value| value.modified.seconds);
+        let key = still::item_key(item, mtime, time);
         let dir = match visibility {
             Visibility::Public => &self.public_dir,
             Visibility::Private => &self.private_dir,
@@ -131,6 +133,10 @@ impl Stills {
         self.finish_scene_pass();
     }
 
+    pub(super) fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub fn ensure(
         &mut self,
         item: &Item,
@@ -139,8 +145,11 @@ impl Stills {
         longest: u32,
         slot: still::SceneSlot,
     ) -> Still {
-        if item.kind == ItemKind::Image && still::accepts(&item.path) {
-            return Still::Ready(item.path.clone());
+        if !reference_current(item) {
+            return Still::Pending;
+        }
+        if let Some(path) = direct_image_path(item) {
+            return Still::Ready(path);
         }
         let (dest, path) = self.place(item, time, visibility);
         if dest.exists() {
@@ -165,7 +174,7 @@ impl Stills {
             return Still::Pending;
         }
         if let Some(dest) = self.request(item.id, time, dest, path) {
-            still::generate(item.id, item.kind, &item.path, time, dest);
+            still::generate(item, time, longest, dest);
         }
         return Still::Pending;
     }
@@ -184,6 +193,9 @@ impl Stills {
         }
         let Some(pending) = self.pending.remove(key.as_ref()) else { return Ok(false) };
         let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return Ok(false) };
+        if !reference_current(entry) {
+            return Ok(false);
+        }
         let (expected, _) = self.place(entry, pending.time, library.visibility(entry));
         if expected != path {
             return Ok(false);
@@ -202,6 +214,22 @@ impl Stills {
             sweep_dir(dir, &keep);
         }
     }
+}
+
+pub(super) fn reference_current(item: &Item) -> bool {
+    item.availability != Availability::Unavailable
+        && item.source_fingerprint().is_none_or(|fingerprint| {
+            item.availability == Availability::Available
+                && item.kind.supports_reference()
+                && crate::import::reference_matches(Path::new(&item.path), fingerprint)
+        })
+}
+
+fn direct_image_path(item: &Item) -> Option<String> {
+    // Managed images may continue using their existing native path. A linked
+    // external image can disappear or be replaced without our knowledge:
+    // always use an owned, fingerprint-addressed still for the OS.
+    (!item.is_external() && item.kind == ItemKind::Image && still::accepts(&item.path)).then(|| item.path.clone())
 }
 
 fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
@@ -389,6 +417,8 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             kind: ItemKind::Video,
             path: path.to_string(),
+            storage: crate::model::MediaStorage::Managed,
+            availability: Availability::Unknown,
             title: path.to_string(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,
@@ -513,6 +543,48 @@ mod tests {
         fs::write(staged.path(), b"current picture").expect("fixture");
         assert!(stills.complete(id, &current, staged, &library).expect("published"));
         assert_eq!(fs::read(current).expect("private still"), b"current picture");
+    }
+
+    #[test]
+    fn reference_stills_are_owned_and_reject_late_replaced_source_output() {
+        use crate::model::MediaStorage;
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let original = temp.path().join("source.jpg");
+        fs::write(&original, b"old").expect("external original");
+        let captured = crate::import::capture_reference(&paths, &original).expect("reference");
+        let mut item = entry(&captured.path, 0.0);
+        item.kind = ItemKind::Image;
+        assert_eq!(direct_image_path(&item), Some(captured.path.clone()));
+        item.storage = MediaStorage::ExternalReference { fingerprint: captured.fingerprint };
+        item.availability = Availability::Available;
+        assert!(direct_image_path(&item).is_none());
+        let id = item.id;
+        let mut library = Library { items: vec![item], ..Library::default() };
+        let mut stills = Stills::new(&paths);
+        let (old, key) = stills.place(&library.items[0], 0.0, Visibility::Public);
+        assert!(old.starts_with(&stills.public_dir) && old != original);
+        assert!(stills.request(id, 0.0, old.clone(), key).is_some());
+        assert!(!stills.idle());
+        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        fs::write(staged.path(), b"old snapshot").expect("picture");
+        let parked = temp.path().join("parked.jpg");
+        fs::rename(&original, &parked).expect("preserve original");
+        fs::write(&original, b"new").expect("replacement");
+        assert!(!stills.complete(id, &old, staged, &library).expect("reject late stale output"));
+        assert!(!old.exists() && stills.idle());
+        let captured = crate::import::capture_reference(&paths, &original).expect("explicit relink");
+        library.items[0].storage = MediaStorage::ExternalReference { fingerprint: captured.fingerprint };
+        let (new, key) = stills.place(&library.items[0], 0.0, Visibility::Public);
+        assert_ne!(old, new);
+        assert!(stills.request(id, 0.0, new.clone(), key).is_some());
+        let staged = NamedTempFile::new_in(&stills.private_dir).expect("staged");
+        fs::write(staged.path(), b"new snapshot").expect("picture");
+        assert!(stills.complete(id, &new, staged, &library).expect("publish current"));
+        assert_eq!(fs::read(new).unwrap(), b"new snapshot");
+        assert_eq!(fs::read(parked).unwrap(), b"old");
+        assert_eq!(fs::read(original).unwrap(), b"new");
     }
 
     #[test]

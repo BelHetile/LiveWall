@@ -12,12 +12,14 @@ pub(crate) mod palette;
 mod player;
 mod playlist_editor;
 mod playlists;
+mod preview_geometry;
 mod settings;
 mod sidebar;
 mod signin;
 mod stage;
 mod state;
 pub(crate) mod status_popover;
+mod storage_ui;
 mod toolbar;
 pub(crate) mod updates;
 mod view;
@@ -151,6 +153,7 @@ impl Ui {
             self.awaiting.then(|| self.library.items.iter().map(|item| item.id).collect());
         let (locked_now, playlist_lost) = self.prepare_privacy_projection(&library);
         library_actions::cancel_hidden_sheet(self, &library);
+        storage_ui::cancel_hidden_sheets(&library);
         cancel_timer(self.countdown_ticker.take());
         self.library = library;
         self.values = values;
@@ -236,6 +239,7 @@ impl Ui {
         let Some(settings) = &self.settings else { return };
         settings.sync_look(&self.look);
         settings.sync(&self.values);
+        settings.sync_storage();
         settings.sync_steam(&self.library.steam);
         settings.sync_shortcuts(&self.hotkeys);
     }
@@ -381,6 +385,10 @@ impl Ui {
         );
         let muted = self.values.get("muted").and_then(Value::as_bool).unwrap_or(true);
         self.pages.player.sync(&self.library, &self.filter, theme, muted, &self.actions);
+        // Release the outgoing preview before constructing the Stage player.
+        if page == Page::Stage && self.inspector.displayed_item().is_some() {
+            self.inspector.release_preview();
+        }
         match page {
             Page::Library => self.wall.reload(&self.library, &self.filter, &visible, self.selected, theme),
             Page::Desks => self.pages.desks.sync(&self.library, theme, &self.actions),
@@ -393,8 +401,8 @@ impl Ui {
             Page::Workshop => {}
         }
         let inspected = self.selected.filter(|_| page == Page::Library);
-        self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
         self.inspector.set_seen(self.seen && page == Page::Library);
+        self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
         self.fit_inspector();
         if let Some(id) = self.pending_reveal.take()
             && page == Page::Library
@@ -484,6 +492,7 @@ impl Ui {
     }
 
     fn end_sheets(&self) {
+        storage_ui::cancel_for_parent(&self.window);
         if let Some(settings) = &self.settings {
             settings.close();
         }
@@ -838,6 +847,9 @@ pub fn recording(on: bool) {
 pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
     let (request, response) = (request.clone(), response.clone());
     DispatchQueue::main().exec_async(move || {
+        if storage_ui::handle_reply(&request, &response) {
+            return;
+        }
         if matches!(request, Request::WorkshopSearch { .. }) {
             update(|ui, mtm| {
                 if let Some(workshop) = &mut ui.workshop {

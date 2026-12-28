@@ -151,26 +151,14 @@ pub fn consent_sheet(request: &Request, message: &str) {
 }
 
 pub fn confirm_delete(mtm: MainThreadMarker, index: Option<usize>) {
-    let Some((id, title)) = UI.with_borrow(|ui| {
-        let ui = ui.as_ref()?;
+    let id = UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
         let index = ui.visible_selection(index.or(ui.selected))?;
-        return ui.library.items.get(index).map(|item| (item.id, item.title.clone()));
-    }) else {
-        return;
-    };
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&raw(&trf("Remove “%@” from the library?", &[text(title)])));
-    alert.setInformativeText(&ns("LiveWall deletes its copy. Your original file isn’t affected."));
-    let remove = alert.addButtonWithTitle(&ns("Remove"));
-    remove.setHasDestructiveAction(true);
-    alert.addButtonWithTitle(&ns("Cancel"));
-    sheet(&alert, move |response| {
-        if response == NSAlertFirstButtonReturn {
-            let request = Request::LibraryRemove { ids: vec![id.to_string()] };
-            submit(move |app| Some(app.dispatch(&request)));
-        }
+        ui.library.items.get(index).map(|item| item.id)
     });
+    if let Some(id) = id {
+        super::library_actions::confirm_remove(mtm, id);
+    }
 }
 
 pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {

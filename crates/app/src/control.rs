@@ -1,0 +1,338 @@
+//! The control root owns the authoritative manifest independently of the IPC socket.
+//! Keep the lock inode for the process lifetime; unlinking it permits split-brain writers.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::model::Library;
+use crate::paths::Paths;
+
+const OWNER_FILE: &str = "control-owner.json";
+const READY_FILE: &str = "manifest.initialized";
+const MANIFEST: &str = "library.json";
+const MODE: u32 = 0o600;
+const ROOT_MODE: u32 = 0o700;
+const OWNER_LIMIT: u64 = 4096;
+// Metadata is bounded separately from media bytes. Existing library JSON can be
+// large, but an invalid or oversized manifest is never replaced with an empty one.
+const MANIFEST_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn owner_uid() -> u32 {
+    // SAFETY: no parameters or side effects.
+    unsafe { libc::geteuid() }
+}
+
+fn identity(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn regular(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && metadata.uid() == owner_uid() && metadata.nlink() == 1
+}
+
+fn directory(metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() && metadata.uid() == owner_uid()
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)
+}
+
+fn create_control(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if directory(&metadata) => Ok(()),
+        Ok(_) => Err(invalid("LiveWall control root must be a real directory owned by this user.")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or_else(|| invalid("Invalid LiveWall control root."))?;
+            fs::create_dir_all(parent)?;
+            match fs::DirBuilder::new().mode(ROOT_MODE).create(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Held until all workers are shut down, not just until the socket is removed.
+pub struct ControlLock {
+    root: PathBuf,
+    dir: File,
+    lock: File,
+}
+
+impl ControlLock {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        create_control(path)?;
+        let requested = fs::symlink_metadata(path)?;
+        if !directory(&requested) {
+            return Err(invalid("LiveWall control root is not an owned real directory."));
+        }
+        let root = path.canonicalize()?;
+        let dir = open_directory(&root)?;
+        let metadata = dir.metadata()?;
+        if !directory(&metadata) || identity(&metadata) != identity(&requested) {
+            return Err(invalid("LiveWall control root changed during acquisition."));
+        }
+        // Anchor the lock relative to the verified directory descriptor. Never
+        // follow a symlink, reuse a hardlink, or unlink somebody else's inode.
+        let raw = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c"owner.lock".as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a unique owned descriptor.
+        let lock = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let lock_meta = lock.metadata()?;
+        if !regular(&lock_meta) || lock_meta.mode() & 0o777 != MODE {
+            return Err(invalid("LiveWall owner lock must be an owned regular 0600 file."));
+        }
+        // SAFETY: lock descriptor is live and close releases the advisory lock.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = Self { root, dir, lock };
+        guard.verify()?;
+        // The control root alone is app-owned. Never chmod a selected media parent.
+        guard.dir.set_permissions(fs::Permissions::from_mode(ROOT_MODE))?;
+        Ok(guard)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        let root = fs::symlink_metadata(&self.root)?;
+        let lock = fs::symlink_metadata(self.root.join("owner.lock"))?;
+        if !directory(&root)
+            || identity(&root) != identity(&self.dir.metadata()?)
+            || !regular(&lock)
+            || lock.mode() & 0o777 != MODE
+            || identity(&lock) != identity(&self.lock.metadata()?)
+        {
+            return Err(invalid("LiveWall control root or owner lock was replaced."));
+        }
+        Ok(())
+    }
+
+    /// The caller holds this lock through shutdown. Only after reading the
+    /// authoritative manifest may Paths validate the configured media volume.
+    pub fn bootstrap(&self, paths: &Paths) -> io::Result<Startup> {
+        if paths.control_dir().canonicalize()? != self.root {
+            return Err(invalid("LiveWall control root does not match the locked directory."));
+        }
+        let (library, owner) = self.load()?;
+        let paths = paths.with_media_root(library.media_root.as_ref());
+        paths.ensure()?;
+        self.verify()?;
+        Ok(Startup { paths, library, owner })
+    }
+
+    /// Strictly load before any cleanup. The generic historical recovery path
+    /// must never replace a missing/corrupt authoritative manifest with defaults.
+    pub(crate) fn load(&self) -> io::Result<(Library, Uuid)> {
+        self.verify()?;
+        let manifest = self.root.join(MANIFEST);
+        let ready = self.root.join(READY_FILE);
+        let ready_owner = read_owned(&ready, OWNER_LIMIT)?
+            .map(|bytes| {
+                serde_json::from_slice::<Owner>(&bytes)
+                    .map(|marker| marker.id)
+                    .map_err(|_| invalid("LiveWall manifest initialization record is invalid."))
+            })
+            .transpose()?;
+        let initialized = ready_owner.is_some();
+        let existing = read_owned(&manifest, MANIFEST_LIMIT)?;
+        if initialized && existing.is_none() {
+            return Err(invalid(
+                "LiveWall library manifest is missing. Restore the original library before opening LiveWall.",
+            ));
+        }
+        let library = match existing {
+            Some(bytes) => serde_json::from_slice::<Library>(&bytes)
+                .map_err(|_| invalid("LiveWall library manifest is invalid. The original file has been retained; restore a valid backup."))?,
+            None => Library::default(),
+        };
+        let owner_path = self.root.join(OWNER_FILE);
+        let owner = if let Some(bytes) = read_owned(&owner_path, OWNER_LIMIT)? {
+            serde_json::from_slice::<Owner>(&bytes)
+                .map_err(|_| invalid("LiveWall storage owner record is invalid."))?
+                .id
+        } else {
+            if library.media_root.is_some() || initialized {
+                return Err(invalid("LiveWall storage owner record is missing. Restore the original control files."));
+            }
+            let id = Uuid::new_v4();
+            durable_save(&owner_path, &Owner { id })?;
+            id
+        };
+        if owner.is_nil()
+            || ready_owner.is_some_and(|id| id != owner)
+            || library.media_root.as_ref().is_some_and(|media| media.owner != owner)
+        {
+            return Err(invalid("LiveWall configured media belongs to a different storage owner."));
+        }
+        // A new installation gets a durable manifest before a marker that says
+        // one must exist. A crash between those writes is recoverable on startup.
+        if !manifest.exists() {
+            durable_save(&manifest, &library)?;
+        }
+        if !initialized {
+            durable_save(&ready, &Owner { id: owner })?;
+        }
+        self.verify()?;
+        Ok((library, owner))
+    }
+}
+
+/// Loaded once under the owner lock. App initialization must not reload the
+/// manifest with fallback recovery or construct a different Paths base.
+pub struct Startup {
+    pub paths: Paths,
+    pub(crate) library: Library,
+    pub(crate) owner: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Owner {
+    id: Uuid,
+}
+
+fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !regular(&meta) || meta.len() > limit {
+        return Err(invalid("Invalid LiveWall control file."));
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
+        return Err(invalid("LiveWall control file is too large."));
+    }
+    if identity(&fs::symlink_metadata(path)?) != identity(&meta) {
+        return Err(invalid("LiveWall control file was replaced."));
+    }
+    Ok(Some(bytes))
+}
+
+/// Atomic manifest commit. The old file remains authoritative until the rename;
+/// sync the containing directory so the rename itself survives interruption.
+pub(crate) fn durable_save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    commit_manifest(path, value).map_err(|error| error.cause)
+}
+
+#[derive(Debug)]
+pub(crate) struct CommitFailure {
+    pub cause: io::Error,
+    pub replaced: bool,
+}
+
+pub(crate) fn commit_manifest<T: Serialize>(path: &Path, value: &T) -> Result<(), CommitFailure> {
+    let before = |cause| CommitFailure { cause, replaced: false };
+    let after = |cause| CommitFailure { cause, replaced: true };
+    let parent = path.parent().ok_or_else(|| before(invalid("Invalid LiveWall control path.")))?;
+    let directory = open_directory(parent).map_err(before)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
+    serde_json::to_writer_pretty(&mut temporary, value).map_err(io::Error::other).map_err(before)?;
+    temporary.write_all(b"\n").map_err(before)?;
+    temporary.as_file_mut().sync_all().map_err(before)?;
+    temporary.persist(path).map_err(|error| before(error.error))?;
+    directory.sync_all().map_err(after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_lock_excludes_independent_openers_and_never_unlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let first = ControlLock::acquire(&root).unwrap();
+        assert_eq!(ControlLock::acquire(&root).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        let inode = identity(&fs::metadata(root.join("owner.lock")).unwrap());
+        drop(first);
+        let second = ControlLock::acquire(&root).unwrap();
+        assert_eq!(identity(&fs::metadata(root.join("owner.lock")).unwrap()), inode);
+        second.verify().unwrap();
+    }
+
+    #[test]
+    fn owner_lock_rejects_symlink_hardlink_and_replaced_inode() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        fs::create_dir(&root).unwrap();
+        let sentinel = dir.path().join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        symlink(&sentinel, root.join("owner.lock")).unwrap();
+        assert!(ControlLock::acquire(&root).is_err());
+        fs::remove_file(root.join("owner.lock")).unwrap();
+        fs::hard_link(&sentinel, root.join("owner.lock")).unwrap();
+        assert!(ControlLock::acquire(&root).is_err());
+        fs::remove_file(root.join("owner.lock")).unwrap();
+        let guard = ControlLock::acquire(&root).unwrap();
+        fs::rename(root.join("owner.lock"), root.join("renamed.lock")).unwrap();
+        fs::write(root.join("owner.lock"), b"new").unwrap();
+        assert!(guard.verify().is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn control_manifest_fifo_is_refused_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&dir.path().join("control")).unwrap();
+        let path = guard.root().join(MANIFEST);
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(guard.load().is_err());
+        assert!(std::fs::symlink_metadata(path).is_ok());
+    }
+
+    #[test]
+    fn initialized_manifest_cannot_silently_disappear_or_be_replaced_by_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&dir.path().join("control")).unwrap();
+        let (_, owner) = guard.load().unwrap();
+        assert_eq!(guard.load().unwrap().1, owner);
+        let manifest = guard.root().join(MANIFEST);
+        fs::write(&manifest, b"{bad").unwrap();
+        assert!(guard.load().is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), b"{bad");
+        fs::remove_file(&manifest).unwrap();
+        assert!(guard.load().is_err());
+        assert!(!manifest.exists());
+    }
+}

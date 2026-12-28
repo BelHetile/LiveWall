@@ -1,25 +1,28 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSButton, NSColor, NSEvent, NSImage, NSScrollView, NSTextField, NSView,
+    NSAppearanceCustomization, NSButton, NSClipView, NSColor, NSEvent, NSImage, NSScrollView, NSTextField, NSView,
 };
-use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
-};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
+use objc2_core_foundation::{CFDictionary, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSArray;
-use objc2_quartz_core::{CAAutoresizingMask, CAGradientLayer, CALayer, CATransaction, kCAGravityResizeAspectFill};
+use objc2_image_io::CGImageSource;
+use objc2_quartz_core::{CAGradientLayer, CALayer, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill};
 
 use crate::engine::video::preview_asset;
 use crate::model::{ItemId, ItemKind};
 use crate::tint::TintView;
 use crate::ui::later;
 use crate::ui::palette::Theme;
+use crate::ui::preview_geometry::{Crop, screen_size, source_matches};
 use crate::ui::view::{Item, Library};
 use crate::ui::wall::{TILE_ASPECT, meta_line};
 use crate::ui::widgets::{self, Weight};
@@ -42,6 +45,8 @@ struct PreviewRevision {
     kind: ItemKind,
     path: PathBuf,
     modified: Option<SystemTime>,
+    source: Option<crate::model::SourceFingerprint>,
+    managed: Option<super::preview_geometry::SourceStamp>,
     bytes: u64,
     playable: bool,
     thumbnail: Option<Retained<NSImage>>,
@@ -54,6 +59,8 @@ impl PreviewRevision {
             kind: item.kind,
             path: item.path.clone(),
             modified: item.modified,
+            source: item.source_fingerprint,
+            managed: (!item.reference).then(|| super::preview_geometry::managed_stamp(&item.path)).flatten(),
             bytes: item.bytes,
             playable: item.playable,
             thumbnail: if item.kind == ItemKind::Video { None } else { item.image.clone() },
@@ -65,6 +72,8 @@ impl PreviewRevision {
             && self.kind == item.kind
             && self.path == item.path
             && self.modified == item.modified
+            && self.source == item.source_fingerprint
+            && self.managed == (!item.reference).then(|| super::preview_geometry::managed_stamp(&item.path)).flatten()
             && self.bytes == item.bytes
             && self.playable == item.playable
             && (item.kind == ItemKind::Video || same_image(self.thumbnail.as_ref(), item.image.as_ref()));
@@ -157,8 +166,55 @@ mod keys {
 
 pub struct StageIvars {
     host: Retained<CALayer>,
+    clip: Retained<CALayer>,
+    media: RefCell<Option<Retained<CALayer>>>,
+    crop: Cell<Option<Crop>>,
     shade: Retained<CAGradientLayer>,
 }
+
+impl StageIvars {
+    fn layout_media(&self) {
+        if let Some((crop, media)) = self.crop.get().zip(self.media.borrow().as_ref()) {
+            crop.apply(&self.clip, media, self.host.bounds().size);
+        }
+    }
+}
+
+static STRIP_PENDING: AtomicBool = AtomicBool::new(false);
+const MAX_STRIP_VIEWS: usize = 64;
+
+fn strip_window(count: usize, left: f64, width: f64) -> Range<usize> {
+    let count_f64 = f64::from(u32::try_from(count).unwrap_or(u32::MAX));
+    let stride = THUMB + GAP;
+    let left = if left.is_finite() { left.max(0.0) } else { 0.0 };
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let start = ((left - 16.0) / stride - 2.0).floor().clamp(0.0, count_f64) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let end = ((left + width - 16.0) / stride + 2.0).ceil().clamp(0.0, count_f64) as usize;
+    start..end.min(start.saturating_add(MAX_STRIP_VIEWS)).max(start)
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    struct StripScroll;
+
+    impl StripScroll {
+        #[unsafe(method(reflectScrolledClipView:))]
+        fn reflect(&self, clip: &NSClipView) {
+            let () = unsafe { msg_send![super(self), reflectScrolledClipView: clip] };
+            if STRIP_PENDING.swap(true, Ordering::SeqCst) { return }
+            later(|ui, _| {
+                STRIP_PENDING.store(false, Ordering::SeqCst);
+                if ui.seen && ui.pages.page == super::state::Page::Stage {
+                    let selected = ui.selected.and_then(|index| ui.library.items.get(index)).map(|item| item.id);
+                    ui.pages.stage.reflow(&ui.library, selected);
+                }
+            });
+        }
+    }
+);
 
 define_class!(
     // One wallpaper across the whole window, with the others in a strip below it.
@@ -183,6 +239,7 @@ define_class!(
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             self.ivars().host.setFrame(bounds);
+            self.ivars().layout_media();
             let height = (bounds.size.height * 0.6).min(460.0);
             self.ivars().shade.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(bounds.size.width, height)));
             CATransaction::commit();
@@ -210,7 +267,9 @@ pub struct Stage {
     meta: Retained<NSTextField>,
     apply: Retained<NSButton>,
     document: Retained<NSView>,
-    thumbs: RefCell<Vec<Retained<ThumbView>>>,
+    scroll: Retained<StripScroll>,
+    order: RefCell<Vec<ItemId>>,
+    thumbs: RefCell<HashMap<ItemId, Retained<ThumbView>>>,
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
     shown: Option<PreviewRevision>,
     seen: Cell<bool>,
@@ -235,7 +294,16 @@ impl Stage {
         let objects: Vec<&AnyObject> =
             colors.iter().map(|color| unsafe { &*std::ptr::from_ref(&**color).cast::<AnyObject>() }).collect();
         unsafe { shade.setColors(Some(&NSArray::from_slice(&objects))) };
-        let view = StageView::alloc(mtm).set_ivars(StageIvars { host, shade });
+        let clip = CALayer::new();
+        clip.setMasksToBounds(true);
+        host.addSublayer(&clip);
+        let view = StageView::alloc(mtm).set_ivars(StageIvars {
+            host,
+            clip,
+            media: RefCell::new(None),
+            crop: Cell::new(None),
+            shade,
+        });
         let view: Retained<StageView> = unsafe { msg_send![super(view), init] };
         parent.addSubview(&view);
         widgets::pin(&view, parent, 0.0);
@@ -260,7 +328,7 @@ impl Stage {
         words.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
         words.setCustomSpacing_afterView(14.0, &title);
 
-        let scroll = NSScrollView::new(mtm);
+        let scroll: Retained<StripScroll> = unsafe { msg_send![StripScroll::alloc(mtm), init] };
         scroll.setDrawsBackground(false);
         scroll.setHasHorizontalScroller(false);
         scroll.setHasVerticalScroller(false);
@@ -295,7 +363,9 @@ impl Stage {
             meta,
             apply,
             document,
-            thumbs: RefCell::new(Vec::new()),
+            scroll,
+            order: RefCell::new(Vec::new()),
+            thumbs: RefCell::new(HashMap::new()),
             player: None,
             shown: None,
             seen: Cell::new(false),
@@ -310,14 +380,29 @@ impl Stage {
     pub fn show(&mut self, library: &Library, visible: &[usize], index: usize) {
         let Some(item) = library.items.get(index) else { return };
         let selected_changed = self.shown.as_ref().is_none_or(|revision| revision.id != item.id);
-        if self.shown.as_ref().is_none_or(|revision| !revision.matches(item)) {
+        let available = source_matches(item);
+        if !available {
+            self.shown = None;
+            self.set_layer(None);
+        } else if self.shown.as_ref().is_none_or(|revision| !revision.matches(item)) {
             self.shown = Some(PreviewRevision::capture(item));
             widgets::fade(&self.view);
             self.play(item);
         }
+        self.view.ivars().crop.set(Some(Crop::from_item(item, screen_size(self.view.mtm()))));
+        self.view.ivars().layout_media();
         self.title.setStringValue(&widgets::raw(&item.title));
-        self.meta.setStringValue(&widgets::raw(&meta_line(item)));
-        self.apply.setEnabled(item.playable);
+        let mut meta = meta_line(item);
+        if let Some(badge) = super::storage_ui::storage_badge(item) {
+            meta.push_str(" · ");
+            meta.push_str(&crate::i18n::tr(badge));
+        }
+        if matches!(item.kind, ItemKind::Gif | ItemKind::Scene | ItemKind::Web) {
+            meta.push_str(" · ");
+            meta.push_str(&crate::i18n::tr("Preview image"));
+        }
+        self.meta.setStringValue(&widgets::raw(&meta));
+        self.apply.setEnabled(item.playable && available);
         self.line_up(library, visible, index, selected_changed);
     }
 
@@ -328,25 +413,22 @@ impl Stage {
         // A dismissed stage must not retain an entire strip of private images or old labels.
         self.title.setStringValue(&widgets::raw(""));
         self.meta.setStringValue(&widgets::raw(""));
-        for thumb in self.thumbs.get_mut().drain(..) {
+        for (_, thumb) in self.thumbs.get_mut().drain() {
             thumb.removeFromSuperview();
         }
+        self.order.get_mut().clear();
         self.document.setFrameSize(CGSize::ZERO);
     }
 
     // The window is covered or closed: nobody sees the video, so it rests.
-    pub fn set_seen(&self, seen: bool) {
+    pub fn set_seen(&mut self, seen: bool) {
         if self.seen.replace(seen) == seen {
             return;
         }
-        if let Some((player, _)) = &self.player {
-            unsafe {
-                if seen {
-                    player.play();
-                } else {
-                    player.pause();
-                }
-            }
+        if !seen {
+            self.clear();
+        } else if let Some((player, _)) = &self.player {
+            unsafe { player.play() };
         }
     }
 
@@ -354,25 +436,29 @@ impl Stage {
         if let Some((player, _)) = self.player.take() {
             unsafe { player.pause() };
         }
-        let host = &self.view.ivars().host;
-        unsafe { host.setSublayers(None) };
+        let ivars = self.view.ivars();
+        unsafe { ivars.clip.setSublayers(None) };
+        *ivars.media.borrow_mut() = layer.map(objc2::Message::retain);
         if let Some(layer) = layer {
-            layer.setFrame(host.bounds());
-            layer.setAutoresizingMask(CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable);
-            host.addSublayer(layer);
+            ivars.clip.addSublayer(layer);
+            ivars.layout_media();
+        } else {
+            ivars.crop.set(None);
         }
     }
 
     fn play(&mut self, item: &Item) {
         let mtm = self.view.mtm();
-        let asset = (item.kind == ItemKind::Video && item.playable).then(|| preview_asset(&item.path)).flatten();
+        let asset = (item.kind == ItemKind::Video && item.playable && source_matches(item))
+            .then(|| preview_asset(&item.path))
+            .flatten();
         let Some(asset) = asset else {
             // Scenes, pages and unavailable videos show their preview; never loop a bad video.
-            let whole = matches!(item.kind, ItemKind::Image | ItemKind::Gif)
-                .then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &widgets::raw(&item.path.to_string_lossy())))
+            let whole = (matches!(item.kind, ItemKind::Image | ItemKind::Gif) && source_matches(item))
+                .then(|| static_preview(&item.path))
                 .flatten();
             let layer = CALayer::new();
-            layer.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
+            layer.setContentsGravity(unsafe { kCAGravityResize });
             if let Some(image) = whole.as_ref().or(item.image.as_ref()) {
                 unsafe { layer.setContents(Some(image)) };
             }
@@ -383,7 +469,7 @@ impl Stage {
         let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
         let layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
-        if let Some(gravity) = unsafe { AVLayerVideoGravityResizeAspectFill } {
+        if let Some(gravity) = unsafe { AVLayerVideoGravityResize } {
             unsafe { layer.setVideoGravity(gravity) };
         }
         unsafe {
@@ -398,36 +484,67 @@ impl Stage {
 
     fn line_up(&self, library: &Library, visible: &[usize], index: usize, selected_changed: bool) {
         let wanted: Vec<ItemId> = visible.iter().map(|index| library.items[*index].id).collect();
-        let fits = self.thumbs.borrow().iter().map(|thumb| thumb.ivars().ident).eq(wanted.iter().copied());
-        let height = THUMB * TILE_ASPECT;
-        if !fits {
-            for thumb in self.thumbs.borrow_mut().drain(..) {
-                thumb.removeFromSuperview();
-            }
-            let mut left = 16.0;
-            for index in visible {
-                let thumb = ThumbView::new(self.view.mtm(), &library.items[*index]);
-                let origin = CGPoint::new(left, (STRIP - height) / 2.0);
-                thumb.setFrame(CGRect::new(origin, CGSize::new(THUMB, height)));
-                self.document.addSubview(&thumb);
-                self.thumbs.borrow_mut().push(thumb);
-                left += THUMB + GAP;
-            }
-            self.document.setFrameSize(CGSize::new(left + 16.0 - GAP, STRIP));
+        let changed = *self.order.borrow() != wanted;
+        *self.order.borrow_mut() = wanted;
+        if changed {
+            let count = f64::from(u32::try_from(visible.len()).unwrap_or(u32::MAX));
+            self.document.setFrameSize(CGSize::new((32.0 + count * (THUMB + GAP) - GAP).max(0.0), STRIP));
         }
-        for (thumb, position) in self.thumbs.borrow().iter().zip(visible) {
-            thumb.content(&library.items[*position]);
-            thumb.mark(*position == index);
-            if *position == index && (selected_changed || !fits) {
-                let frame = thumb.frame();
-                let margin = THUMB + GAP;
-                self.document.scrollRectToVisible(CGRect::new(
-                    CGPoint::new(frame.origin.x - margin, 0.0),
-                    CGSize::new(frame.size.width + margin * 2.0, 1.0),
-                ));
-            }
+        if (changed || selected_changed)
+            && let Some(at) = visible.iter().position(|candidate| *candidate == index)
+        {
+            let frame = thumb_frame(at);
+            let margin = THUMB + GAP;
+            self.document.scrollRectToVisible(CGRect::new(
+                CGPoint::new((frame.origin.x - margin).max(0.0), 0.0),
+                CGSize::new(frame.size.width + margin * 2.0, 1.0),
+            ));
         }
+        self.reflow(library, Some(library.items[index].id));
     }
+
+    pub fn reflow(&self, library: &Library, selected: Option<ItemId>) {
+        let order = self.order.borrow();
+        let viewport = self.scroll.contentView().bounds();
+        let range = strip_window(order.len(), viewport.origin.x, viewport.size.width);
+        let mut thumbs = self.thumbs.borrow_mut();
+        let mut previous = std::mem::take(&mut *thumbs);
+        for at in range {
+            let id = order[at];
+            let Some(item) = library.position(id).and_then(|index| library.items.get(index)) else { continue };
+            let thumb = previous.remove(&id).unwrap_or_else(|| {
+                let thumb = ThumbView::new(self.view.mtm(), item);
+                self.document.addSubview(&thumb);
+                thumb
+            });
+            thumb.setFrame(thumb_frame(at));
+            thumb.content(item);
+            thumb.mark(selected == Some(id));
+            thumbs.insert(id, thumb);
+        }
+        for thumb in previous.into_values() {
+            thumb.removeFromSuperview();
+        }
+        // Keep accessibility traversal aligned with visual order, including
+        // after filtering or moving the selected wallpaper.
+        let ordered: Vec<_> = order.iter().filter_map(|id| thumbs.get(id)).map(|thumb| widgets::view(thumb)).collect();
+        self.document.setSubviews(&NSArray::from_retained_slice(&ordered));
+    }
+}
+
+fn thumb_frame(index: usize) -> CGRect {
+    let height = THUMB * TILE_ASPECT;
+    let index = f64::from(u32::try_from(index).unwrap_or(u32::MAX));
+    CGRect::new(CGPoint::new(16.0 + index * (THUMB + GAP), (STRIP - height) / 2.0), CGSize::new(THUMB, height))
+}
+
+fn static_preview(path: &std::path::Path) -> Option<Retained<NSImage>> {
+    let url = crate::cf::cf_file_url(path)?;
+    let source = unsafe { CGImageSource::with_url(&url, None) }?;
+    let options = crate::media::av::thumbnail_options(2048);
+    let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
+    let image = unsafe { source.thumbnail_at_index(0, Some(options)) }?;
+    Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, CGSize::ZERO))
 }
 
 #[cfg(test)]
@@ -455,6 +572,9 @@ mod tests {
             modes: std::collections::BTreeMap::new(),
             changed: false,
             playable: true,
+            reference: false,
+            availability: crate::model::Availability::Available,
+            source_fingerprint: None,
             optimizable: false,
             progress: None,
             width: 0,
@@ -471,6 +591,17 @@ mod tests {
             properties: std::collections::BTreeMap::new(),
             problem: None,
         }
+    }
+
+    #[test]
+    fn filmstrip_keeps_visible_range_and_bounded_margin() {
+        let start = strip_window(10_000, 0.0, 700.0);
+        assert_eq!(start.start, 0);
+        assert!(start.len() <= 10);
+        let far = strip_window(10_000, 100_000.0, 700.0);
+        assert!(far.start > 600);
+        assert!(far.len() <= 12);
+        assert!(strip_window(10_000, 0.0, 1_000_000.0).len() <= MAX_STRIP_VIEWS);
     }
 
     #[test]

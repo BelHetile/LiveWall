@@ -2,8 +2,10 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+use crate::model::{Item, ItemKind, MediaRoot};
 
 const DIR_MODE: u32 = 0o700;
 pub const CONVERTING: &str = ".optimize.";
@@ -41,16 +43,38 @@ pub enum DirKind {
 #[derive(Debug, Clone)]
 pub struct Paths {
     base: PathBuf,
+    media: Option<MediaRoot>,
 }
 
 impl Paths {
     pub fn detect() -> Self {
-        return Self { base: data_dir() };
+        return Self { base: data_dir(), media: None };
     }
 
     #[cfg(test)]
     pub fn at(base: PathBuf) -> Self {
-        return Self { base };
+        return Self { base, media: None };
+    }
+
+    #[must_use]
+    pub fn with_media_root(&self, media: Option<&MediaRoot>) -> Self {
+        return Self { base: self.base.clone(), media: media.cloned() };
+    }
+
+    pub fn control_dir(&self) -> &Path {
+        return &self.base;
+    }
+
+    pub fn media_root(&self) -> Option<&MediaRoot> {
+        return self.media.as_ref();
+    }
+
+    pub fn media_base(&self) -> &Path {
+        return self.media.as_ref().map_or(self.base.as_path(), |media| Path::new(&media.path));
+    }
+
+    fn media_private_dir(&self) -> PathBuf {
+        return self.media_base().join("private");
     }
 
     fn join(&self, name: &str) -> PathBuf {
@@ -91,9 +115,10 @@ impl Paths {
             DirKind::Thumbs => "Thumbs",
             DirKind::Stills => "Stills",
         };
+        let base = if kind == DirKind::Wallpapers { self.media_base() } else { &self.base };
         return match visibility {
-            Visibility::Public => self.join(name),
-            Visibility::Private => self.private_dir().join(name),
+            Visibility::Public => base.join(name),
+            Visibility::Private => base.join("private").join(name),
         };
     }
 
@@ -105,6 +130,74 @@ impl Paths {
     /// tree until their source and exact destination are revalidated.
     pub fn private_incoming_dir(&self) -> PathBuf {
         return self.private_dir().join("Incoming");
+    }
+
+    /// Same-volume scratch for managed media; caches stay at the control root.
+    pub fn media_incoming_dir(&self) -> PathBuf {
+        return self.media_private_dir().join("Incoming");
+    }
+
+    /// Guard both active and default retained storage. A marked old relocation
+    /// root is also rejected by the source importer, even after another move.
+    pub fn protected_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![
+            self.join("Wallpapers"),
+            self.private_dir(),
+            self.thumbs_dir(),
+            self.stills_dir(),
+            self.incoming_dir(),
+            self.private_incoming_dir(),
+            self.wallpapers_dir(),
+            self.media_private_dir(),
+            self.dir_for(DirKind::Wallpapers, Visibility::Private),
+            self.dir_for(DirKind::Thumbs, Visibility::Private),
+            self.dir_for(DirKind::Stills, Visibility::Private),
+            self.media_incoming_dir(),
+        ];
+        if self.media.is_some() {
+            roots.push(self.media_base().to_path_buf());
+            roots.push(self.private_dir().join("Wallpapers"));
+        }
+        roots.sort();
+        roots.dedup();
+        return roots;
+    }
+
+    /// A legacy absolute path is never, by itself, authority to mutate media.
+    /// Reject external references, aliases, a stale owner marker, unexpected
+    /// filename, kind or multiply-linked file before destructive operations.
+    pub fn managed_item_path(&self, item: &Item, visibility: Visibility) -> io::Result<PathBuf> {
+        if item.is_external() {
+            return Err(io::Error::other("external reference is not managed media"));
+        }
+        if let Some(media) = &self.media {
+            crate::storage::validate_root(media)?;
+        }
+        let root = self.dir_for(DirKind::Wallpapers, visibility);
+        let root_meta = fs::symlink_metadata(&root)?;
+        // SAFETY: no parameters or side effects.
+        let owner = unsafe { libc::geteuid() };
+        if !root_meta.is_dir() || root_meta.uid() != owner || root_meta.mode() & 0o777 != DIR_MODE {
+            return Err(io::Error::other("managed media root is not an owned real directory"));
+        }
+        let root = root.canonicalize()?;
+        let path = Path::new(&item.path);
+        let name = path.file_name().ok_or_else(|| io::Error::other("managed wallpaper has no name"))?;
+        let id = item.id.to_string();
+        if !path.is_absolute()
+            || path.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
+            || path.parent().and_then(|parent| parent.canonicalize().ok()).as_ref() != Some(&root)
+        {
+            return Err(io::Error::other("wallpaper is outside its owned UUID path"));
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        let valid_kind =
+            if item.kind == ItemKind::Web { metadata.is_dir() } else { metadata.is_file() && metadata.nlink() == 1 };
+        let canonical = path.canonicalize()?;
+        if !valid_kind || metadata.uid() != owner || canonical != root.join(name) {
+            return Err(io::Error::other("invalid managed wallpaper file identity"));
+        }
+        return Ok(canonical);
     }
 
     pub fn tools_dir(&self) -> PathBuf {
@@ -119,20 +212,16 @@ impl Paths {
         return self.join("Wallpaper Engine");
     }
 
-    pub fn ensure(&self) -> io::Result<()> {
-        // Preflight exact private/scratch leaves before *any* chmod or create.
-        // An existing symlink is never treated as application-owned storage.
+    pub fn ensure_control(&self) -> io::Result<()> {
         let guarded = [self.private_dir(), self.incoming_dir(), self.private_incoming_dir()];
         for dir in &guarded {
             check_real_directory(dir)?;
         }
         for dir in [
             self.base.clone(),
-            self.wallpapers_dir(),
             self.thumbs_dir(),
             self.stills_dir(),
             self.private_dir(),
-            self.dir_for(DirKind::Wallpapers, Visibility::Private),
             self.dir_for(DirKind::Thumbs, Visibility::Private),
             self.dir_for(DirKind::Stills, Visibility::Private),
             self.incoming_dir(),
@@ -146,10 +235,26 @@ impl Paths {
                 create_private_dir(&dir)?;
             }
         }
-        hide(&self.private_dir())?;
-        let marker = self.private_dir().join(".metadata_never_index");
-        if !marker.exists() {
-            fs::write(marker, b"")?;
+        protect_private(&self.private_dir())?;
+        return Ok(());
+    }
+
+    pub fn ensure(&self) -> io::Result<()> {
+        if let Some(root) = &self.media {
+            // Never manufacture a missing configured volume or fall back to an
+            // empty default library. Validate the existing generation first.
+            crate::storage::validate_root(root)?;
+        }
+        self.ensure_control()?;
+        if self.media.is_none() {
+            for dir in [self.wallpapers_dir(), self.dir_for(DirKind::Wallpapers, Visibility::Private)] {
+                check_real_directory(&dir)?;
+                create_owned_leaf(&dir)?;
+            }
+        } else if !check_real_directory(&self.media_incoming_dir())? {
+            // Only a missing dedicated scratch leaf may be recreated under an
+            // already verified owner/generation; never recreate media roots.
+            create_owned_leaf(&self.media_incoming_dir())?;
         }
         return Ok(());
     }
@@ -169,21 +274,50 @@ impl Paths {
     }
 
     pub fn reset_incoming(&self) -> io::Result<()> {
-        // Validate *both* scratch leaves and their private parent before any
-        // cleanup. Never reset a directory alias or traverse a private alias.
+        if let Some(root) = &self.media {
+            crate::storage::validate_root(root)?;
+        }
         check_real_directory(&self.private_dir())?;
-        let scratch = [self.incoming_dir(), self.private_incoming_dir()];
+        check_real_directory(&self.media_private_dir())?;
+        let mut scratch = vec![self.incoming_dir(), self.private_incoming_dir(), self.media_incoming_dir()];
+        scratch.sort();
+        scratch.dedup();
         for dir in &scratch {
             check_real_directory(dir)?;
         }
         for dir in scratch {
             if check_real_directory(&dir)? {
-                fs::remove_dir_all(&dir)?;
+                // Leave the authoritative generation's scratch root in place;
+                // interruption during cleanup cannot make its layout disappear.
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            } else {
+                create_owned_leaf(&dir)?;
             }
-            create_owned_leaf(&dir)?;
         }
         return Ok(());
     }
+}
+
+fn protect_private(dir: &Path) -> io::Result<()> {
+    hide(dir)?;
+    let marker = dir.join(".metadata_never_index");
+    match fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(marker)?.is_file() {
+                return Err(io::Error::other("invalid private index marker"));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    return Ok(());
 }
 
 fn data_dir() -> PathBuf {
@@ -241,7 +375,7 @@ mod tests {
 
     fn paths() -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths { base: dir.path().join("data") };
+        let paths = Paths { base: dir.path().join("data"), media: None };
         return (dir, paths);
     }
 

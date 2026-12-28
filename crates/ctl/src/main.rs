@@ -56,6 +56,8 @@ enum Command {
     Lock,
     #[command(subcommand)]
     Library(LibraryCommand),
+    #[command(subcommand, about = "Plan and copy managed wallpaper storage; retain the old library")]
+    Storage(StorageCommand),
     #[command(subcommand)]
     Folder(FolderCommand),
     #[command(subcommand, about = "Manage named wallpaper playlists and their desktop assignments")]
@@ -220,6 +222,36 @@ enum LibraryCommand {
         ids: Vec<String>,
         #[arg(long)]
         folder: Option<String>,
+    },
+    #[command(about = "Copy an external reference into owned storage without changing its original")]
+    MakeManaged {
+        id: String,
+        #[arg(long)]
+        consent: bool,
+    },
+    #[command(about = "Explicitly relink an unavailable external reference to an existing local file")]
+    Relink {
+        id: String,
+        path: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCommand {
+    #[command(alias = "get")]
+    Status,
+    #[command(about = "Read-only plan for a fresh library child under the selected folder")]
+    Plan {
+        parent: std::path::PathBuf,
+    },
+    #[command(about = "Confirm the exact plan ID; the existing storage remains as backup")]
+    Migrate {
+        plan: String,
+        #[arg(long)]
+        consent: bool,
+    },
+    Cancel {
+        plan: String,
     },
 }
 
@@ -633,6 +665,35 @@ fn playlist_request(command: PlaylistCommand) -> Result<Request, String> {
     return Ok(request);
 }
 
+fn absolute_path(path: std::path::PathBuf) -> Result<String, String> {
+    let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+    return path.into_os_string().into_string().map_err(|_| "path is not valid UTF-8".into());
+}
+
+fn library_request(command: LibraryCommand) -> Result<Request, String> {
+    return Ok(match command {
+        LibraryCommand::List => Request::LibraryList,
+        LibraryCommand::Add { paths, folder } => Request::LibraryAdd {
+            paths: paths.into_iter().map(|path| absolute_path(path.into())).collect::<Result<Vec<_>, _>>()?,
+            folder,
+        },
+        LibraryCommand::Remove { ids } => Request::LibraryRemove { ids },
+        LibraryCommand::Rename { id, title } => Request::LibraryRename { id, title },
+        LibraryCommand::Move { ids, folder } => Request::LibraryMove { ids, folder },
+        LibraryCommand::MakeManaged { id, consent } => Request::LibraryMakeManaged { id, consent },
+        LibraryCommand::Relink { id, path } => Request::LibraryRelink { id, path: absolute_path(path)? },
+    });
+}
+
+fn storage_request(command: StorageCommand) -> Result<Request, String> {
+    return Ok(match command {
+        StorageCommand::Status => Request::StorageGet,
+        StorageCommand::Plan { parent } => Request::StoragePlan { parent: absolute_path(parent)? },
+        StorageCommand::Migrate { plan, consent } => Request::StorageMigrate { plan, consent },
+        StorageCommand::Cancel { plan } => Request::StorageCancel { plan },
+    });
+}
+
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
         Command::Pause => Request::Pause,
@@ -651,13 +712,8 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::Desktop => Request::Desktop,
         Command::Rules => Request::Rules,
         Command::Lock => Request::Lock,
-        Command::Library(command) => match command {
-            LibraryCommand::List => Request::LibraryList,
-            LibraryCommand::Add { paths, folder } => Request::LibraryAdd { paths, folder },
-            LibraryCommand::Remove { ids } => Request::LibraryRemove { ids },
-            LibraryCommand::Rename { id, title } => Request::LibraryRename { id, title },
-            LibraryCommand::Move { ids, folder } => Request::LibraryMove { ids, folder },
-        },
+        Command::Library(command) => library_request(command)?,
+        Command::Storage(command) => storage_request(command)?,
         Command::Playlist(command) => playlist_request(*command)?,
         Command::Folder(command) => match command {
             FolderCommand::Create { name } => Request::FolderCreate { name },
@@ -1043,6 +1099,33 @@ mod tests {
             request(&["playlist", "update", "p", "--schedule", "timer"]),
             Request::PlaylistUpdate { schedule: Some(PlaylistSchedule::Timer), .. }
         ));
+    }
+
+    #[test]
+    fn storage_and_reference_commands_preserve_explicit_consent_and_selected_identity() {
+        assert_eq!(request(&["storage", "status"]), Request::StorageGet);
+        assert_eq!(
+            request(&["storage", "plan", "/Volumes/Test"]),
+            Request::StoragePlan { parent: "/Volumes/Test".into() }
+        );
+        assert_eq!(request(&["storage", "migrate", "p"]), Request::StorageMigrate { plan: "p".into(), consent: false });
+        assert_eq!(
+            request(&["storage", "migrate", "p", "--consent"]),
+            Request::StorageMigrate { plan: "p".into(), consent: true }
+        );
+        assert_eq!(request(&["storage", "cancel", "p"]), Request::StorageCancel { plan: "p".into() });
+        assert_eq!(
+            request(&["library", "make-managed", "i"]),
+            Request::LibraryMakeManaged { id: "i".into(), consent: false }
+        );
+        assert_eq!(
+            request(&["library", "make-managed", "i", "--consent"]),
+            Request::LibraryMakeManaged { id: "i".into(), consent: true }
+        );
+        assert_eq!(
+            request(&["library", "relink", "i", "/external/image.png"]),
+            Request::LibraryRelink { id: "i".into(), path: "/external/image.png".into() }
+        );
     }
 
     #[test]

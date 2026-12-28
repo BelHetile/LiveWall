@@ -306,7 +306,7 @@ impl Player {
         self.desktop.setToolTip(Some(&widgets::raw(&name)));
         self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
         self.lock.setToolTip(Some(&widgets::raw(&lock_tip(library))));
-        let follows = library.find(Target::Lock).is_none();
+        let follows = !library.lock_explicit;
         let tint = if follows { theme.accent.clone() } else { NSColor::tertiaryLabelColor() };
         self.link.setContentTintColor(Some(&tint));
         self.link.setToolTip(Some(&widgets::ns(if follows {
@@ -325,6 +325,13 @@ impl Player {
 fn next_in(seconds: f64) -> String {
     #[allow(clippy::cast_possible_truncation)]
     let minutes = (seconds / 60.0).ceil().max(1.0) as i64;
+    let (days, hours, remainder) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        return trf("next in %ld d %ld h", &[Arg::Int(days), Arg::Int(hours)]);
+    }
+    if hours > 0 {
+        return trf("next in %ld h %ld min", &[Arg::Int(hours), Arg::Int(remainder)]);
+    }
     return trf("next in %ld min", &[Arg::Int(minutes)]);
 }
 

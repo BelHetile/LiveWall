@@ -12,7 +12,7 @@ use crate::engine::node::Node;
 use crate::engine::still::{self, Frame};
 use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::video::VideoNode;
-use crate::engine::{Engine, Playback};
+use crate::engine::{Engine, Playback, stills};
 use crate::model::{ItemId, Library};
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -72,6 +72,20 @@ impl Unload {
         self.cancel(item);
         self.unloaded.remove(&item);
         self.uncover(item);
+    }
+
+    pub(super) fn clear(&mut self) {
+        let ids: std::collections::HashSet<_> = self
+            .unloaded
+            .keys()
+            .chain(self.waiting.keys())
+            .chain(self.timers.keys())
+            .chain(self.covers.keys())
+            .copied()
+            .collect();
+        for item in ids {
+            self.forget(item);
+        }
     }
 
     pub fn uncover(&mut self, item: ItemId) {
@@ -139,6 +153,15 @@ impl Engine {
         playback: &Playback,
     ) {
         let Some(time) = self.unload.take_waiting(item, generation) else { return };
+        if !library
+            .items
+            .iter()
+            .find(|entry| entry.id == item)
+            .is_some_and(|entry| entry.is_playable() && stills::reference_current(entry))
+        {
+            self.forget(item);
+            return;
+        }
         let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
         if video.is_playing() {
             return;
@@ -163,6 +186,10 @@ impl Engine {
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
         let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
+        if !entry.is_playable() || !stills::reference_current(entry) {
+            self.forget(item);
+            return;
+        }
         let video = VideoNode::new(self.mtm, item, &entry.path);
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
@@ -196,6 +223,10 @@ impl Engine {
             return;
         }
         let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { return };
+        if !entry.is_playable() || !stills::reference_current(entry) {
+            self.forget(item);
+            return;
+        }
         let generation = ItemId::new_v4();
         let generator = still::freeze_video(item, generation, &entry.path, time);
         self.unload.waiting.insert(item, Waiting { generation, time, generator: Some(generator) });

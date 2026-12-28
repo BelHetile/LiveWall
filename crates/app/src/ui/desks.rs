@@ -113,7 +113,10 @@ fn title(target: Target) -> String {
 }
 
 fn note(library: &Library, target: Target) -> String {
-    let own = library.find(target).is_some();
+    let own = if target == Target::Lock { library.lock_explicit } else { library.find(target).is_some() };
+    if target == Target::Lock && own && library.lock.is_none() {
+        return tr("Custom Lock Screen (private)");
+    }
     let name = library.shown(target).map(|index| library.items[index].title.clone());
     match library.effective_binding(target) {
         super::view::PlaylistBinding::Sealed => return tr("Private Playlist Locked"),
@@ -268,7 +271,8 @@ impl DeskView {
             ivars.note.setStringValue(&widgets::raw(&line));
             ivars.change.setHidden(false);
             ivars.reset.setHidden(
-                library.find(ivars.target).is_none()
+                !(ivars.target == Target::Lock && library.lock_explicit)
+                    && library.find(ivars.target).is_none()
                     && library.playlist_for(ivars.target) == super::view::PlaylistBinding::Unbound,
             );
         }

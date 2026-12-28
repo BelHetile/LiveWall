@@ -43,6 +43,7 @@ jobs:
           echo "LIVEWALL_QA_SEED=$seed" >> "$GITHUB_ENV"
           echo "Calendar property seed=$seed"
           echo "Reproduce: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_calendar_edits_and_restarts_match_the_minute_oracle -- --nocapture"
+          echo "Reproduce references: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_mixed_reference_availability_persistence_and_playlist_eligibility -- --nocapture"
 
       - name: Format
         run: cargo fmt --all --check
@@ -70,6 +71,7 @@ jobs:
           echo "LIVEWALL_QA_SEED=$seed" >> "$GITHUB_ENV"
           echo "Calendar property seed=$seed"
           echo "Reproduce: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_calendar_edits_and_restarts_match_the_minute_oracle -- --nocapture"
+          echo "Reproduce references: LIVEWALL_QA_SEED=$seed cargo test --locked -p livewall-core-tests --test portable_core seeded_mixed_reference_availability_persistence_and_playlist_eligibility -- --nocapture"
 
       - name: Format
         run: cargo fmt --all --check

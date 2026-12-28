@@ -39,6 +39,79 @@ impl ItemKind {
     pub fn turns(self) -> bool {
         return matches!(self, Self::Video | Self::Image);
     }
+
+    /// Only ordinary local media can remain an external read-only reference.
+    pub fn supports_reference(self) -> bool {
+        matches!(self, Self::Video | Self::Gif | Self::Image)
+    }
+}
+
+/// A full-resolution file timestamp. Independent of platform-specific stat APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTime {
+    pub seconds: i64,
+    pub nanoseconds: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    pub device: u64,
+    pub inode: u64,
+    /// Birth time distinguishes inode reuse where the filesystem supports it.
+    pub birth: Option<FileTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFingerprint {
+    pub identity: SourceIdentity,
+    pub size: u64,
+    pub modified: FileTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceChange {
+    Missing,
+    Replaced,
+    Modified,
+    Unchanged,
+}
+
+impl SourceFingerprint {
+    /// Compare a freshly validated regular-file observation with the last
+    /// accepted source. A changed identity always requires an explicit relink;
+    /// changed content of the same identity requires a new probe/cache.
+    pub fn classify(&self, observed: Option<&Self>) -> ReferenceChange {
+        let Some(observed) = observed else { return ReferenceChange::Missing };
+        if self.identity != observed.identity {
+            ReferenceChange::Replaced
+        } else if self != observed {
+            ReferenceChange::Modified
+        } else {
+            ReferenceChange::Unchanged
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum MediaStorage {
+    /// Also the legacy JSON default. This flag alone never authorizes a
+    /// filesystem write or deletion; native ownership validation is required.
+    #[default]
+    Managed,
+    ExternalReference {
+        fingerprint: SourceFingerprint,
+    },
+}
+
+/// Transient external source status; never trusted from a saved manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Availability {
+    #[default]
+    Unknown,
+    Available,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +120,10 @@ pub struct Item {
     pub id: ItemId,
     pub kind: ItemKind,
     pub path: String,
+    #[serde(default)]
+    pub storage: MediaStorage,
+    #[serde(skip)]
+    pub availability: Availability,
     pub title: String,
     pub added_at: jiff::Timestamp,
     #[serde(default)]
@@ -145,6 +222,25 @@ impl<'a> Icon<'a> {
 }
 
 impl Item {
+    pub fn is_external(&self) -> bool {
+        matches!(self.storage, MediaStorage::ExternalReference { .. })
+    }
+
+    pub fn source_fingerprint(&self) -> Option<&SourceFingerprint> {
+        match &self.storage {
+            MediaStorage::Managed => None,
+            MediaStorage::ExternalReference { fingerprint } => Some(fingerprint),
+        }
+    }
+
+    /// Intrinsic codec/decode support stays durable. Availability of a linked
+    /// file is independent, and unvalidated/replaced sources are never played.
+    pub fn is_playable(&self) -> bool {
+        self.playable
+            && self.availability != Availability::Unavailable
+            && (!self.is_external() || (self.kind.supports_reference() && self.availability == Availability::Available))
+    }
+
     pub fn geometry(&self) -> Geometry {
         return self.modes.get(&self.mode).copied().unwrap_or_default();
     }
@@ -540,10 +636,22 @@ pub struct Placement {
     pub shortcut_lock_back: Option<LockAssignment>,
 }
 
+/// Authoritative managed-media location (only media, not the bootstrap
+/// settings/manifest/locks or caches). The owner marker and generation must
+/// be verified by storage before use; no fallback to another path on failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaRoot {
+    pub path: String,
+    pub owner: Uuid,
+    pub generation: Uuid,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
     pub v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_root: Option<MediaRoot>,
     pub items: Vec<Item>,
     pub folders: Vec<Folder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -555,6 +663,7 @@ impl Default for Library {
     fn default() -> Self {
         return Self {
             v: LIBRARY_VERSION,
+            media_root: None,
             items: Vec::new(),
             folders: Vec::new(),
             playlists: Vec::new(),
@@ -607,7 +716,7 @@ impl Library {
         let usable: HashSet<ItemId> = self
             .items
             .iter()
-            .filter(|item| item.playable && (unlocked || item.folder.is_none_or(|id| !locked.contains(&id))))
+            .filter(|item| item.is_playable() && (unlocked || item.folder.is_none_or(|id| !locked.contains(&id))))
             .map(|item| item.id)
             .collect();
         playlist.items.iter().copied().filter(|id| usable.contains(id)).collect()
@@ -1141,6 +1250,7 @@ pub struct Settings {
     pub workshop_show_mature_results: bool,
     pub app_rules: Vec<AppRule>,
     pub optimize_on_import: bool,
+    pub copy_added_files: bool,
     pub optimize_fps_limit: u32,
     pub stop_after_seconds: u32,
     pub adaptive_fps: bool,
@@ -1173,6 +1283,7 @@ impl Default for Settings {
             workshop_show_mature_results: false,
             app_rules: Vec::new(),
             optimize_on_import: true,
+            copy_added_files: true,
             optimize_fps_limit: 30,
             stop_after_seconds: 30,
             adaptive_fps: false,
@@ -1331,12 +1442,109 @@ mod tests {
         assert!(library.placement.spaces.contains_key("S"));
     }
 
+    fn fingerprint() -> SourceFingerprint {
+        SourceFingerprint {
+            identity: SourceIdentity { device: 42, inode: 9, birth: Some(FileTime { seconds: 100, nanoseconds: 2 }) },
+            size: 128,
+            modified: FileTime { seconds: 100, nanoseconds: 500 },
+        }
+    }
+
+    #[test]
+    fn media_ownership_and_copy_policy_migrate_without_trusting_saved_availability() {
+        let legacy = serde_json::json!({"v":1, "items":[{
+            "id":Uuid::from_u128(42),"kind":"video","path":"/tmp/legacy.mp4","title":"Legacy",
+            "added_at":"1970-01-01T00:00:00Z"
+        }]});
+        let mut library: Library = serde_json::from_value(legacy).expect("legacy");
+        assert!(library.media_root.is_none());
+        assert_eq!(library.items[0].storage, MediaStorage::Managed);
+        assert!(library.items[0].is_playable());
+        library.items[0].availability = Availability::Unavailable;
+        assert!(!library.items[0].is_playable());
+        library.items[0].availability = Availability::Unknown;
+        assert!(Settings::default().copy_added_files);
+        assert!(serde_json::from_str::<Settings>("{}").expect("legacy settings").copy_added_files);
+        let mut settings = Settings::default();
+        apply_patch(&mut settings, &serde_json::json!({"copy_added_files":false})).expect("settings patch");
+        assert!(!serde_json::from_value::<Settings>(serde_json::to_value(settings).unwrap()).unwrap().copy_added_files);
+
+        library.media_root = Some(MediaRoot {
+            path: "/tmp/owned-root".into(),
+            owner: Uuid::from_u128(11),
+            generation: Uuid::from_u128(12),
+        });
+        library.items[0].storage = MediaStorage::ExternalReference { fingerprint: fingerprint() };
+        library.items[0].availability = Availability::Available;
+        assert!(library.items[0].is_external() && library.items[0].is_playable());
+        let serialized = serde_json::to_value(&library).expect("serialize");
+        assert_eq!(serialized["items"][0]["storage"]["kind"], "external-reference");
+        assert!(serialized["items"][0].get("availability").is_none());
+        let mut injected = serialized;
+        injected["items"][0]["availability"] = serde_json::json!("available");
+        let loaded: Library = serde_json::from_value(injected).expect("load");
+        assert_eq!(loaded.media_root, library.media_root);
+        let restored = &loaded.items[0];
+        assert_eq!(restored.source_fingerprint(), Some(&fingerprint()));
+        assert_eq!(restored.availability, Availability::Unknown);
+        assert!(restored.playable && !restored.is_playable());
+    }
+
+    #[test]
+    fn source_fingerprint_requires_relink_for_identity_change_not_content_edit() {
+        let known = fingerprint();
+        assert_eq!(known.classify(None), ReferenceChange::Missing);
+        assert_eq!(known.classify(Some(&known)), ReferenceChange::Unchanged);
+        let mut changed = known;
+        changed.modified.nanoseconds += 1;
+        assert_eq!(known.classify(Some(&changed)), ReferenceChange::Modified);
+        changed = known;
+        changed.size += 1;
+        assert_eq!(known.classify(Some(&changed)), ReferenceChange::Modified);
+        for identity in [
+            SourceIdentity { inode: 10, ..known.identity },
+            SourceIdentity { device: 43, ..known.identity },
+            SourceIdentity { birth: Some(FileTime { seconds: 101, nanoseconds: 2 }), ..known.identity },
+            SourceIdentity { birth: None, ..known.identity },
+        ] {
+            changed = SourceFingerprint { identity, ..known };
+            assert_eq!(known.classify(Some(&changed)), ReferenceChange::Replaced);
+        }
+    }
+
+    #[test]
+    fn unavailable_reference_is_not_a_candidate_but_preserves_membership_and_cursor() {
+        let (mut library, ids) = playlist_fixture(2);
+        let reference = ids[0];
+        library.items[0].storage = MediaStorage::ExternalReference { fingerprint: fingerprint() };
+        let list = library.create_playlist(playlist_edit("Reference", ids.clone())).expect("playlist");
+        library.placement.default.playlist = Some(list);
+        library.placement.default.item = Some(reference);
+        assert_eq!(library.playlist_eligible(list, true), vec![ids[1]]);
+        for availability in [Availability::Unknown, Availability::Unavailable] {
+            library.items[0].availability = availability;
+            assert_eq!(library.playlist_eligible(list, true), vec![ids[1]]);
+            assert!(!library.normalize_playlists());
+            assert_eq!(library.playlist(list).unwrap().items, ids);
+            assert_eq!(library.placement.default.item, Some(reference));
+        }
+        library.items[0].availability = Availability::Available;
+        assert_eq!(library.playlist_eligible(list, true), ids);
+        library.items[0].kind = ItemKind::Web;
+        assert!(!library.items[0].is_playable(), "unsupported external kind");
+        library.items[0].kind = ItemKind::Video;
+        library.items[0].playable = false;
+        assert!(!library.items[0].is_playable(), "intrinsic decode failure");
+    }
+
     #[test]
     fn item_round_trips() {
         let item = Item {
             id: Uuid::nil(),
             kind: ItemKind::Video,
             path: "/tmp/a.mp4".into(),
+            storage: MediaStorage::Managed,
+            availability: Availability::Unknown,
             title: "A".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,
@@ -1371,6 +1579,8 @@ mod tests {
             id: Uuid::new_v4(),
             kind: ItemKind::Video,
             path: "/tmp/a.mp4".into(),
+            storage: MediaStorage::Managed,
+            availability: Availability::Unknown,
             title: "A".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,

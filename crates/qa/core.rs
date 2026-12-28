@@ -20,6 +20,7 @@ pub mod rules;
 pub mod store;
 
 mod calendar_stress;
+mod reference_stress;
 
 use model::{Settings, WallpaperTint, apply_patch};
 use serde_json::json;

@@ -185,6 +185,42 @@ fn recurring_playlist_controls_reach_the_socket_and_return_real_errors() {
 }
 
 #[test]
+fn storage_and_reference_commands_reach_ipc_without_implicit_consent() {
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "plan", "/Volumes/Test"],
+        proto::encode(&proto::Response::ok(json!({"id":"p","files":2,"bytes":400,"free-bytes":100_000_000}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-plan","parent":"/Volumes/Test"}));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["id"], "p");
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "migrate", "p"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::ConsentRequired, "confirmation required")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-migrate","plan":"p","consent":false}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "cancel", "p"],
+        proto::encode(&proto::Response::ok(json!({"cancelled":true}))),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-cancel","plan":"p"}));
+    assert!(out.status.success());
+    let (out, wire) = fake_reply(
+        &["--json", "library", "make-managed", "i", "--consent"],
+        proto::encode(&proto::Response::ok(json!({"id":"i","managed":true}))),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"library-make-managed","id":"i","consent":true}));
+    assert!(out.status.success());
+    let (out, wire) = fake_reply(
+        &["--json", "library", "relink", "i", "/external/new.png"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Invalid, "source changed")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"library-relink","id":"i","path":"/external/new.png"}));
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");

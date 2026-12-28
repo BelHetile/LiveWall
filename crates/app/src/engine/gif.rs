@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -21,6 +22,9 @@ use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 const FRAME_CACHE_BUDGET: usize = 512 * 1024 * 1024;
+const MAX_SAMPLE_FRAMES_SCAN: usize = 50_000;
+const MAX_SAMPLES: usize = 16;
+const MAX_SAMPLE_PX: usize = 1024;
 static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
 
 pub struct GifNode {
@@ -268,6 +272,72 @@ impl Timeline {
     }
 }
 
+fn sample_timeline(source: &CGImageSource) -> Option<Timeline> {
+    let count = unsafe { source.count() };
+    if count == 0 || count > MAX_SAMPLE_FRAMES_SCAN {
+        return None;
+    }
+    let timeline = Timeline::new(&frame_delays(source));
+    let total = timeline.boundaries.last().copied()?;
+    (total.is_finite() && total > 0.0).then_some(timeline)
+}
+
+/// Match the actual looping GIF clock used by the desktop renderer. Time
+/// zero remains available as a static first-frame cover even for huge GIFs.
+pub fn frame_at_time(source: &CGImageSource, time: f64) -> Option<usize> {
+    if !time.is_finite() || time < 0.0 {
+        return None;
+    }
+    if time == 0.0 {
+        return (unsafe { source.count() } > 0).then_some(0);
+    }
+    let timeline = sample_timeline(source)?;
+    Some(timeline.frame(timeline.phase(time)))
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sample_time(timeline: &Timeline, index: usize) -> Option<f32> {
+    // Persist an actual representable instant *inside* the selected frame.
+    // Rounding its exact start to f32 could land in the preceding frame.
+    let start = *timeline.boundaries.get(index)?;
+    let end = *timeline.boundaries.get(index + 1)?;
+    let time = (start + (end - start) / 2.0) as f32;
+    (time.is_finite() && time <= 31_536_000.0 && timeline.frame(timeline.phase(f64::from(time))) == index)
+        .then_some(time)
+}
+
+pub type GifSamples = (f64, Vec<(f32, CFRetained<CGImage>)>);
+
+/// Decode a small filmstrip at distinct real frame times, with the original
+/// loop duration. Consumers call this off the main thread and discard stale
+/// generations; no media or cache files are written here.
+pub fn sample_frames(path: &Path, count: usize, max_px: usize) -> Option<GifSamples> {
+    if count == 0 || max_px == 0 {
+        return None;
+    }
+    let url = cf_file_url(path)?;
+    let source = unsafe { CGImageSource::with_url(&url, None) }?;
+    let timeline = sample_timeline(&source)?;
+    let duration = *timeline.boundaries.last()?;
+    let count = u32::try_from(count.min(MAX_SAMPLES)).ok()?;
+    let options = thumbnail_options(max_px.min(MAX_SAMPLE_PX));
+    let options_ref: &CFDictionary = unsafe { (*options).cast_unchecked() };
+    let mut previous = None;
+    let mut frames = Vec::new();
+    for at in 0..count {
+        let phase = duration * f64::from(at) / f64::from(count);
+        let index = timeline.frame(phase);
+        if previous == Some(index) {
+            continue;
+        }
+        previous = Some(index);
+        let Some(time) = sample_time(&timeline, index) else { continue };
+        let Some(image) = (unsafe { source.thumbnail_at_index(index, Some(options_ref)) }) else { continue };
+        frames.push((time, image));
+    }
+    (!frames.is_empty()).then_some((duration, frames))
+}
+
 fn next_delay(to_boundary: f64, since_presentation: f64, limit: Option<u32>) -> f64 {
     let throttle = limit.map_or(0.0, |fps| 1.0 / f64::from(fps.max(1)) - since_presentation);
     to_boundary.max(throttle).max(0.001)
@@ -348,6 +418,34 @@ mod tests {
         for path in [&missing, &corrupt] {
             assert!(GifNode::new(ItemId::new_v4(), &path.to_string_lossy(), 480).is_none());
         }
+    }
+
+    #[test]
+    fn real_gif_filmstrip_and_saved_frame_use_the_same_variable_delay_timeline() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let path = dir.path().join("two.gif");
+        // Two one-pixel frames (black/white) with 5cs and 25cs delays.
+        let bytes = [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x21, 0xf9, 4, 0, 5, 0,
+            0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x21, 0xf9, 4, 0, 25, 0, 0, 0, 0x2c, 0, 0, 0, 0,
+            1, 0, 1, 0, 0, 2, 2, 0x4c, 1, 0, 0x3b,
+        ];
+        std::fs::write(&path, bytes).expect("gif");
+        let url = cf_file_url(&path).expect("url");
+        let source = unsafe { CGImageSource::with_url(&url, None) }.expect("source");
+        assert_eq!(frame_at_time(&source, 0.0), Some(0));
+        assert_eq!(frame_at_time(&source, 0.03), Some(0));
+        assert_eq!(frame_at_time(&source, 0.15), Some(1));
+        assert_eq!(frame_at_time(&source, 0.31), Some(0));
+        assert_eq!(frame_at_time(&source, f64::NAN), None);
+        let (duration, frames) = sample_frames(&path, 5, 64).expect("filmstrip");
+        assert!((duration - 0.3).abs() < 0.001);
+        assert_eq!(frames.len(), 2);
+        for (index, (time, image)) in frames.iter().enumerate() {
+            assert_eq!(frame_at_time(&source, f64::from(*time)), Some(index));
+            assert_eq!(CGImage::width(Some(image)), 1);
+        }
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

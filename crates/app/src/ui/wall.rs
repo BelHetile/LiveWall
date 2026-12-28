@@ -557,7 +557,9 @@ impl TileView {
         } else {
             item.added.to_zoned(jiff::tz::TimeZone::system()).strftime("%-d.%m.%Y").to_string()
         };
-        for (label, value) in details.columns.iter().zip([tr(kind_name(item.kind)), folder, size, added]) {
+        let kind = super::storage_ui::storage_badge(item)
+            .map_or_else(|| tr(kind_name(item.kind)), |badge| format!("{} · {}", tr(kind_name(item.kind)), tr(badge)));
+        for (label, value) in details.columns.iter().zip([kind, folder, size, added]) {
             if label.stringValue().to_string() != value {
                 label.setStringValue(&widgets::raw(&value));
             }

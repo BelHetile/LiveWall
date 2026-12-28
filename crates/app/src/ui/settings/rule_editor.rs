@@ -60,7 +60,7 @@ fn available_apps() -> BTreeMap<String, String> {
         .runningApplications()
         .to_vec()
         .into_iter()
-        .filter(|app| app.activationPolicy() != NSApplicationActivationPolicy::Prohibited && !app.isTerminated())
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular && !app.isTerminated())
         .filter_map(|app| {
             let bundle = app.bundleIdentifier()?.to_string();
             if bundle.is_empty() || bundle == crate::rules::SELF_BUNDLE_ID {
@@ -238,7 +238,9 @@ impl Editor {
             let hint =
                 widgets::label(mtm, "No application rules", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
             let row = widgets::stack(mtm, &[&hint], false, 0.0);
-            row.setEdgeInsets(widgets::insets(10.0, 12.0, 10.0, 12.0));
+            row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
+            row.heightAnchor().constraintGreaterThanOrEqualToConstant(42.0).setActive(true);
+            row.setHuggingPriority_forOrientation(999.0, objc2_app_kit::NSLayoutConstraintOrientation::Vertical);
             rows.addArrangedSubview(&row);
             row.leadingAnchor().constraintEqualToAnchor(&rows.leadingAnchor()).setActive(true);
             row.trailingAnchor().constraintEqualToAnchor(&rows.trailingAnchor()).setActive(true);

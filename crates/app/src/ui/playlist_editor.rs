@@ -7,11 +7,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSMenuItem,
-    NSPopUpButton, NSScrollView, NSSegmentedControl, NSStackView, NSSwitch, NSTextField, NSView,
+    NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSLayoutAttribute, NSMenu,
+    NSMenuItem, NSPopUpButton, NSScrollView, NSSegmentedControl, NSStackView, NSSwitch, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_quartz_core::{CALayer, CATransaction};
 use proto::{KeyCombo, Transition, TransitionKind};
 use uuid::Uuid;
 
@@ -222,6 +223,107 @@ fn title(members: &[Member], id: ItemId) -> String {
     members.iter().find(|member| member.id == id).map_or_else(|| tr("No Wallpaper"), |member| member.name.clone())
 }
 
+const TIMELINE_COLUMNS: usize = 240;
+const TIMELINE_WIDTH: f64 = 490.0;
+const TIMELINE_HEIGHT: f64 = 26.0;
+
+fn slot_at(slots: &[DailySlot], minute: u16) -> Option<usize> {
+    slots.partition_point(|slot| slot.start_minute <= minute.min(1439)).checked_sub(1)
+}
+
+fn timeline_runs(slots: &[DailySlot]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for column in 0..TIMELINE_COLUMNS {
+        let minute = u16::try_from(column * 1440 / TIMELINE_COLUMNS).unwrap_or_default();
+        let Some(slot) = slot_at(slots, minute) else { continue };
+        if let Some(last) = runs.last_mut()
+            && last.2 == slot
+        {
+            last.1 = column + 1;
+        } else {
+            runs.push((column, column + 1, slot));
+        }
+    }
+    runs
+}
+
+define_class!(
+    #[unsafe(super(NSControl))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<u16>]
+    struct Timeline;
+
+    impl Timeline {
+        #[unsafe(method(mouseDown:))]
+        fn click(&self, event: &NSEvent) {
+            let at = self.convertPoint_fromView(event.locationInWindow(), None).x;
+            let fraction = (at / self.bounds().size.width.max(1.0)).clamp(0.0, 0.999_999);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            self.ivars().set((fraction * 1440.0).floor() as u16);
+            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+    }
+);
+
+impl Timeline {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::new(0));
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.setWantsLayer(true);
+        this.widthAnchor().constraintEqualToConstant(TIMELINE_WIDTH).setActive(true);
+        this.heightAnchor().constraintEqualToConstant(TIMELINE_HEIGHT).setActive(true);
+        this.setToolTip(Some(&widgets::ns("Select a segment on the daily timeline")));
+        if let Some(layer) = this.layer() {
+            layer.setMasksToBounds(true);
+            layer.setCornerRadius(7.0);
+            layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+        }
+        this
+    }
+
+    fn render(&self, slots: &[DailySlot], selected: usize) {
+        let Some(host) = self.layer() else { return };
+        let mtm = self.mtm();
+        let scale = TIMELINE_WIDTH / f64::from(u32::try_from(TIMELINE_COLUMNS).unwrap_or_default());
+        let index = |value: usize| f64::from(u32::try_from(value).unwrap_or_default());
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        unsafe { host.setSublayers(None) };
+        for (start, end, at) in timeline_runs(slots) {
+            let tile = CALayer::new();
+            let opacity = if at == selected {
+                0.95
+            } else if at % 2 == 0 {
+                0.45
+            } else {
+                0.25
+            };
+            tile.setBackgroundColor(Some(&widgets::cg(
+                mtm,
+                &NSColor::controlAccentColor().colorWithAlphaComponent(opacity),
+            )));
+            tile.setFrame(CGRect::new(
+                CGPoint::new(index(start) * scale, 0.0),
+                CGSize::new((index(end - start) * scale - 0.8).max(1.0), TIMELINE_HEIGHT),
+            ));
+            host.addSublayer(&tile);
+        }
+        if let Some(slot) = slots.get(selected) {
+            let end = slots.get(selected + 1).map_or(1440, |next| next.start_minute);
+            let unit = TIMELINE_WIDTH / 1440.0;
+            let outline = CALayer::new();
+            outline.setBorderColor(Some(&widgets::cg(mtm, &NSColor::labelColor())));
+            outline.setBorderWidth(1.5);
+            outline.setFrame(CGRect::new(
+                CGPoint::new(f64::from(slot.start_minute) * unit, 0.0),
+                CGSize::new((f64::from(end - slot.start_minute) * unit).max(1.0), TIMELINE_HEIGHT),
+            ));
+            host.addSublayer(&outline);
+        }
+        CATransaction::commit();
+    }
+}
+
 struct ScheduleIvars {
     draft: RefCell<Draft>,
     members: Vec<Member>,
@@ -235,6 +337,11 @@ struct ScheduleIvars {
     remove: Retained<NSButton>,
     equal: Retained<NSButton>,
     choices_row: Retained<NSView>,
+    timeline: Retained<Timeline>,
+    timeline_row: Retained<NSView>,
+    weekdays: [Retained<NSButton>; 7],
+    week_row: Retained<NSView>,
+    open_day: Cell<Option<usize>>,
     member_row: Retained<NSView>,
     boundary_row: Retained<NSView>,
     tools: Retained<NSView>,
@@ -292,6 +399,45 @@ define_class!(
             }
             let index = usize::try_from(sender.indexOfSelectedItem()).unwrap_or(0);
             self.ivars().draft.borrow_mut().selected = index;
+            self.render();
+        }
+
+        #[unsafe(method(timelineClicked:))]
+        fn timeline_clicked(&self, sender: &Timeline) {
+            if self.ivars().rendering.get() || !std::ptr::eq(sender, &raw const *self.ivars().timeline) { return }
+            if self.capture().is_err() { return }
+            let mut draft = self.ivars().draft.borrow_mut();
+            if draft.mode != Mode::Daily { return }
+            if let Some(at) = slot_at(&draft.daily, sender.ivars().get()) { draft.selected = at; }
+            drop(draft);
+            self.render();
+        }
+
+        #[unsafe(method(weekDay:))]
+        fn week_day(&self, sender: &NSButton) {
+            let ivars = self.ivars();
+            let Ok(day) = usize::try_from(sender.tag()) else { return };
+            let Some(button) = ivars.weekdays.get(day) else { return };
+            if ivars.rendering.get() || !std::ptr::eq(sender, &raw const **button)
+                || ivars.draft.borrow().mode != Mode::Weekly { return }
+            let menu = self.week_menu();
+            let current = ivars.draft.borrow().weekly[day];
+            let selected = menu.itemArray().iter().find(|entry| widgets::menu_id(entry) == current);
+            ivars.open_day.set(Some(day));
+            menu.popUpMenuPositioningItem_atLocation_inView(selected.as_deref(), CGPoint::ZERO, Some(sender));
+            ivars.open_day.set(None);
+        }
+
+        #[unsafe(method(weekChosen:))]
+        fn week_chosen(&self, sender: &NSMenuItem) {
+            let ivars = self.ivars();
+            let Some(day) = ivars.open_day.get() else { return };
+            let mut draft = ivars.draft.borrow_mut();
+            if draft.mode != Mode::Weekly { return }
+            let member = widgets::menu_id(sender);
+            if member.is_some_and(|id| !ivars.members.iter().any(|entry| entry.id == id)) { return }
+            if let Some(value) = draft.weekly.get_mut(day) { *value = member; }
+            drop(draft);
             self.render();
         }
 
@@ -357,22 +503,33 @@ impl ScheduleControl {
                     Err(INVALID_BOUNDARY)
                 }
             }
-            Mode::Weekly => {
-                if let Some(day) = draft.weekly.get_mut(at) {
-                    *day = selected_member(&ivars.member);
-                }
-                Ok(())
-            }
             _ => Ok(()),
         };
         ivars.error.setStringValue(&widgets::ns(result.err().unwrap_or("")));
         result
     }
 
-    fn menu_for_members(&self, weekly: bool) -> Retained<NSMenu> {
+    fn daily_members(&self) -> Retained<NSMenu> {
         let ivars = self.ivars();
-        let slot = if weekly { &ivars.weekly_menu } else { &ivars.daily_menu };
-        slot.borrow_mut().get_or_insert_with(|| member_menu(self.mtm(), &ivars.members, weekly)).clone()
+        ivars.daily_menu.borrow_mut().get_or_insert_with(|| member_menu(self.mtm(), &ivars.members, false)).clone()
+    }
+
+    fn week_menu(&self) -> Retained<NSMenu> {
+        let ivars = self.ivars();
+        ivars
+            .weekly_menu
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let menu = member_menu(self.mtm(), &ivars.members, true);
+                for item in menu.itemArray() {
+                    unsafe {
+                        item.setTarget(Some(self));
+                        item.setAction(Some(sel!(weekChosen:)));
+                    }
+                }
+                menu
+            })
+            .clone()
     }
 
     fn render(&self) {
@@ -383,9 +540,10 @@ impl ScheduleControl {
         let daily = draft.mode == Mode::Daily;
         let weekly = draft.mode == Mode::Weekly;
         let has_slot = draft.daily.get(draft.selected).is_some();
-        let calendar = daily || weekly;
-        ivars.choices_row.setHidden(!calendar);
-        ivars.member_row.setHidden(!(weekly || daily && has_slot));
+        ivars.choices_row.setHidden(!daily);
+        ivars.timeline_row.setHidden(!daily);
+        ivars.week_row.setHidden(!weekly);
+        ivars.member_row.setHidden(!daily || !has_slot);
         ivars.boundary_row.setHidden(!daily || !has_slot);
         ivars.tools.setHidden(!daily);
         ivars.interval.setEnabled(draft.mode == Mode::Timer);
@@ -408,6 +566,7 @@ impl ScheduleControl {
                 item.setTitle(&widgets::raw(&label));
                 choices.addItem(&item);
             }
+            ivars.timeline.render(&draft.daily, draft.selected);
             ivars.hint.setStringValue(&widgets::ns(if has_slot {
                 "Edit a segment start; its end is the next start or midnight."
             } else {
@@ -416,19 +575,16 @@ impl ScheduleControl {
             if let Some(slot) = draft.daily.get(draft.selected) {
                 ivars.start.setStringValue(&widgets::raw(&time(slot.start_minute)));
                 ivars.start.setEnabled(draft.selected != 0);
-                ivars.member.setMenu(Some(&self.menu_for_members(false)));
+                ivars.member.setMenu(Some(&self.daily_members()));
                 select_member(&ivars.member, Some(slot.item));
             }
         } else if weekly {
-            for (at, day) in WEEKDAYS.iter().enumerate() {
-                let label =
+            for (at, button) in ivars.weekdays.iter().enumerate() {
+                let name =
                     draft.weekly[at].map_or_else(|| tr("No wallpaper scheduled"), |id| title(&ivars.members, id));
-                let item = NSMenuItem::new(mtm);
-                item.setTitle(&widgets::raw(&format!("{}  {}", tr(day), label)));
-                choices.addItem(&item);
+                button.setTitle(&widgets::raw(&name));
+                button.setToolTip(Some(&widgets::raw(&format!("{} · {name}", tr(WEEKDAYS[at])))));
             }
-            ivars.member.setMenu(Some(&self.menu_for_members(true)));
-            select_member(&ivars.member, draft.weekly[draft.selected.min(6)]);
             ivars.hint.setStringValue(&widgets::ns(
                 "An unscheduled weekday keeps the current playlist wallpaper, or the system background.",
             ));
@@ -522,7 +678,27 @@ impl Editor {
         let add = widgets::compact(mtm, "Add Segment", None, None);
         let remove = widgets::compact(mtm, "Remove Segment", None, None);
         let equal = widgets::compact(mtm, "Divide Day Equally", None, None);
-        let choices_row = row(mtm, "Segment or Day", &choices);
+        let choices_row = row(mtm, "Segment", &choices);
+        let timeline = Timeline::new(mtm);
+        let hour_labels = ["00:00", "06:00", "12:00", "18:00", "24:00"]
+            .map(|hour| widgets::raw_label(mtm, hour, 10.0, &Weight::Regular, &NSColor::secondaryLabelColor()));
+        let hour_views: Vec<_> = hour_labels.iter().map(|label| widgets::view(label)).collect();
+        let hour_refs: Vec<&NSView> = hour_views.iter().map(|label| &**label).collect();
+        let ticks = widgets::stack(mtm, &hour_refs, false, 0.0);
+        ticks.setDistribution(objc2_app_kit::NSStackViewDistribution::EqualSpacing);
+        ticks.widthAnchor().constraintEqualToConstant(TIMELINE_WIDTH).setActive(true);
+        let timeline_row = widgets::stack(mtm, &[&timeline, &ticks], true, 3.0);
+        let weekdays = std::array::from_fn(|day| {
+            let control = widgets::compact(mtm, "No wallpaper scheduled", None, None);
+            control.setImage(widgets::symbol("chevron.down", 10.0).as_deref());
+            control.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageTrailing);
+            control.setTag(isize::try_from(day).unwrap_or_default());
+            control.widthAnchor().constraintEqualToConstant(305.0).setActive(true);
+            control
+        });
+        let week_rows = std::array::from_fn::<_, 7, _>(|day| row(mtm, WEEKDAYS[day], &weekdays[day]));
+        let weekday_refs: Vec<&NSView> = week_rows.iter().map(|row| &***row).collect();
+        let week_row = widgets::stack(mtm, &weekday_refs, true, 4.0);
         let member_row = row(mtm, "Wallpaper", &member);
         let boundary_row = row(mtm, "Start Time", &start);
         let tools = widgets::stack(mtm, &[&add, &remove, &equal], false, 8.0);
@@ -568,6 +744,8 @@ impl Editor {
             &[
                 &mode,
                 &hint,
+                &timeline_row,
+                &week_row,
                 &choices_row,
                 &member_row,
                 &boundary_row,
@@ -611,6 +789,11 @@ impl Editor {
             remove: remove.clone(),
             equal: equal.clone(),
             choices_row: widgets::view(&choices_row),
+            timeline: timeline.clone(),
+            timeline_row: widgets::view(&timeline_row),
+            weekdays: weekdays.clone(),
+            week_row: widgets::view(&week_row),
+            open_day: Cell::new(None),
             member_row: widgets::view(&member_row),
             boundary_row: widgets::view(&boundary_row),
             tools: widgets::view(&tools),
@@ -631,6 +814,10 @@ impl Editor {
         let target: &AnyObject = &controller;
         assign_control(&mode, target, sel!(modeChanged:));
         assign_control(&choices, target, sel!(slotChanged:));
+        assign_control(&timeline, target, sel!(timelineClicked:));
+        for day in &weekdays {
+            assign_control(day, target, sel!(weekDay:));
+        }
         assign_control(&add, target, sel!(addSegment:));
         assign_control(&remove, target, sel!(removeSegment:));
         assign_control(&equal, target, sel!(equalSegments:));
@@ -701,6 +888,21 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeline_selects_real_contiguous_slot_and_visual_work_is_bounded() {
+        let id = Uuid::new_v4();
+        let slots: Vec<_> =
+            (0..1440).map(|start_minute| DailySlot { id: Uuid::new_v4(), start_minute, item: id }).collect();
+        assert_eq!(slot_at(&slots, 0), Some(0));
+        assert_eq!(slot_at(&slots, 1439), Some(1439));
+        assert_eq!(slot_at(&slots, 1440), Some(1439));
+        assert_eq!(slot_at(&[], 300), None);
+        let runs = timeline_runs(&slots);
+        assert!(runs.len() <= TIMELINE_COLUMNS);
+        assert_eq!(runs.first().unwrap().0, 0);
+        assert_eq!(runs.last().unwrap().1, TIMELINE_COLUMNS);
+    }
+
     #[test]
     fn daily_boundaries_parse_strictly_and_never_overlap() {
         assert_eq!(parse_minute("06:30"), Some(390));

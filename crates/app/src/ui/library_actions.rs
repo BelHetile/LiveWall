@@ -3,6 +3,8 @@
 
 use std::cell::RefCell;
 
+use block2::RcBlock;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -31,6 +33,8 @@ pub enum Action {
     Optimize,
     Rename,
     Finder,
+    Relink,
+    MakeManagedCopy,
     Delete,
 }
 
@@ -119,14 +123,25 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         }),
         Action::Rename => rename(mtm, id),
         Action::Finder => reveal(id),
+        Action::Relink => super::storage_ui::relink(mtm, id),
+        Action::MakeManagedCopy => super::storage_ui::managed_copy(mtm, id, false),
         Action::Delete => confirm_remove(mtm, id),
+        Action::LockScreen => {
+            let expected = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                let source = ui.library.position(id).and_then(|index| ui.library.items.get(index))?;
+                Some((source.path.clone(), source.modified))
+            });
+            let Some((path, modified)) = expected else { return };
+            submit(move |app| Some(app.set_lock_checked(Some(id), None, path.to_str(), modified)));
+        }
         action => submit(move |app| {
             if visible(app, id).is_none() {
                 return Some(changed());
             }
             let response = match action {
                 Action::Apply { target, everywhere } => app.apply(Some(&id.to_string()), &target, everywhere, None),
-                Action::LockScreen => app.set_lock(Some((id, None))),
                 Action::Optimize => app.dispatch(&Request::Optimize { id: id.to_string() }),
                 Action::Rotate { turns } => {
                     app.submit(Request::Rotate { id: id.to_string(), turns });
@@ -140,17 +155,18 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
 }
 
 fn sheet(alert: &NSAlert, id: ItemId, done: impl Fn(NSModalResponse) + 'static) {
-    let can_present = UI.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|ui| {
-            ui.window.isVisible() && !ui.window.isMiniaturized() && ui.window.attachedSheet().is_none()
-        })
+    let parent = UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
+        (ui.window.isVisible() && !ui.window.isMiniaturized() && ui.window.attachedSheet().is_none())
+            .then(|| ui.window.clone())
     });
-    if !can_present {
-        return;
-    }
+    let Some(parent) = parent else { return };
     let window = alert.window();
+    window.setPreventsApplicationTerminationWhenModal(false);
     SHEET.with_borrow_mut(|slot| *slot = Some((id, window.clone())));
-    dialogs::sheet(alert, move |response| {
+    // Bind the sheet to the same parent that owns its privacy guard, even
+    // when Settings happens to be the active window.
+    let block = RcBlock::new(move |response| {
         SHEET.with_borrow_mut(|slot| {
             if slot.as_ref().is_some_and(|(_, open)| *open == window) {
                 slot.take();
@@ -158,6 +174,7 @@ fn sheet(alert: &NSAlert, id: ItemId, done: impl Fn(NSModalResponse) + 'static) 
         });
         done(response);
     });
+    alert.beginSheetModalForWindow_completionHandler(&parent, Some(&block));
 }
 
 // A retained rename/delete sheet must not show a newly hidden private title.
@@ -206,21 +223,32 @@ fn rename(mtm: MainThreadMarker, id: ItemId) {
     });
 }
 
-fn confirm_remove(mtm: MainThreadMarker, id: ItemId) {
-    let Some(title) = app::with(|app| visible(app, id).map(|item| item.title.clone())).flatten() else { return };
+pub(super) fn confirm_remove(mtm: MainThreadMarker, id: ItemId) {
+    let Some((title, path, storage)) =
+        app::with(|app| visible(app, id).map(|item| (item.title.clone(), item.path.clone(), item.storage))).flatten()
+    else {
+        return;
+    };
+    let reference = matches!(storage, crate::model::MediaStorage::ExternalReference { .. });
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&widgets::raw(&trf("Remove “%@” from the library?", &[text(title.clone())])));
-    alert.setInformativeText(&widgets::ns("LiveWall deletes its copy. Your original file isn’t affected."));
+    alert.setInformativeText(&widgets::ns(if reference {
+        "Only the reference is removed. Your original file is not deleted."
+    } else {
+        "LiveWall deletes its copy. Your original file isn’t affected."
+    }));
     alert.addButtonWithTitle(&widgets::ns("Remove")).setHasDestructiveAction(true);
     alert.addButtonWithTitle(&widgets::ns("Cancel"));
     sheet(&alert, id, move |response| {
         if response != NSAlertFirstButtonReturn {
             return;
         }
-        let original = title.clone();
+        let (original, path) = (title.clone(), path.clone());
         submit(move |app| {
-            if visible(app, id).is_none_or(|item| item.title != original) {
+            if visible(app, id)
+                .is_none_or(|item| item.title != original || item.path != path || item.storage != storage)
+            {
                 return Some(changed());
             }
             Some(app.dispatch(&Request::LibraryRemove { ids: vec![id.to_string()] }))
@@ -228,11 +256,30 @@ fn confirm_remove(mtm: MainThreadMarker, id: ItemId) {
     });
 }
 
+fn source_can_reveal(reference: bool, availability: crate::model::Availability, owned_or_valid: bool) -> bool {
+    use crate::model::Availability;
+    owned_or_valid
+        && availability != Availability::Unavailable
+        && (!reference || availability == Availability::Available)
+}
+
+fn reveal_path(id: ItemId) -> Option<String> {
+    // Visibility and source authority are current, not captured from a stale
+    // menu or inferred from the serialized managed/reference flag.
+    app::with(|app| {
+        let item = visible(app, id)?;
+        source_can_reveal(item.is_external(), item.availability, app.source_path_available(id))
+            .then(|| item.path.clone())
+    })
+    .flatten()
+}
+
+pub(super) fn finder_available(id: ItemId) -> bool {
+    reveal_path(id).is_some()
+}
+
 fn reveal(id: ItemId) {
-    // Read the current path only after proving current visibility; never trust a
-    // path captured before a private-folder move or lock.
-    let path = app::with(|app| visible(app, id).map(|item| item.path.clone())).flatten();
-    let Some(path) = path.filter(|path| std::path::Path::new(path).exists()) else {
+    let Some(path) = reveal_path(id) else {
         dialogs::notice(CHANGED);
         return;
     };
@@ -243,6 +290,17 @@ fn reveal(id: ItemId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finder_denies_unavailable_or_unverified_sources() {
+        use crate::model::Availability::{Available, Unavailable, Unknown};
+        assert!(!source_can_reveal(false, Available, false));
+        assert!(!source_can_reveal(false, Unavailable, true));
+        assert!(!source_can_reveal(true, Available, false));
+        assert!(!source_can_reveal(true, Unknown, true));
+        assert!(source_can_reveal(false, Available, true));
+        assert!(source_can_reveal(true, Available, true));
+    }
+
     #[test]
     fn context_choice_preserves_wallpaper_and_space_uuid() {
         let choice = Choice {

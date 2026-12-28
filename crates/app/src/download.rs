@@ -10,10 +10,9 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use crate::app::{Event, post};
-use crate::import::{self, Transfer};
+use crate::import::{self, StagedDownload};
 use crate::jobs::{self, ESCALATION, Lifecycle, Registry};
 use crate::media::probe;
-use crate::model::Item;
 use crate::process::{PROGRESS_LINE_LIMIT, Process, progress_line};
 
 pub const MIN_HEIGHT: u32 = 720;
@@ -195,8 +194,8 @@ pub struct Spec {
     pub ffmpeg: PathBuf,
     pub deno: Option<PathBuf>,
     pub incoming: PathBuf,
-    pub wallpapers: PathBuf,
-    pub thumbs: PathBuf,
+    pub media_incoming: PathBuf,
+    pub thumb_incoming: PathBuf,
     pub policy: probe::Policy,
     pub height: u32,
     pub av1_hw: bool,
@@ -255,6 +254,10 @@ impl Queue {
 
     pub fn complete(&self, id: &str, state: JobState) {
         self.jobs.finish(&id.to_string(), state);
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        return self.jobs.is_cancelled(&id.to_string());
     }
 
     pub fn cancel(&self, id: &str) {
@@ -329,21 +332,17 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
 
     jobs.set_state(&id, JobState::Importing);
     let inputs = vec![file.to_string_lossy().into_owned()];
-    let report = import::run(&inputs, &spec.wallpapers, &spec.thumbs, spec.policy, Transfer::Move).await;
+    let staged = StagedDownload::stage(&spec.media_incoming, &spec.thumb_incoming, &inputs, spec.policy).await;
     let _ = std::fs::remove_dir_all(&job_dir);
-
-    let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
-    if items.is_empty() {
-        let reason = report
-            .results
-            .into_iter()
-            .next()
-            .and_then(|result| result.reason)
-            .unwrap_or_else(|| "import failed".to_string());
-        fail(&jobs, &id, reason);
+    if jobs.is_cancelled(&id) {
+        jobs.finish(&id, JobState::Cancelled);
+        crate::ui::changed();
         return;
     }
-    post(Event::DownloadImported { job: id, items });
+    match staged {
+        Ok(staged) => post(Event::DownloadImported { job: id, staged }),
+        Err(reason) => fail(&jobs, &id, reason),
+    }
 }
 
 fn spawn_progress(

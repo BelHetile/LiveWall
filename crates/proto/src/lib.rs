@@ -600,6 +600,27 @@ pub enum Request {
         ids: Vec<String>,
         folder: Option<String>,
     },
+    LibraryMakeManaged {
+        id: String,
+        #[serde(default)]
+        consent: bool,
+    },
+    LibraryRelink {
+        id: String,
+        path: String,
+    },
+    StorageGet,
+    StoragePlan {
+        parent: String,
+    },
+    StorageMigrate {
+        plan: String,
+        #[serde(default)]
+        consent: bool,
+    },
+    StorageCancel {
+        plan: String,
+    },
     PlaylistList,
     PlaylistCreate {
         name: String,
@@ -967,6 +988,19 @@ mod tests {
         ];
     }
 
+    fn storage_requests() -> Vec<Request> {
+        return vec![
+            Request::LibraryMakeManaged { id: "item".into(), consent: true },
+            Request::LibraryMakeManaged { id: "item".into(), consent: false },
+            Request::LibraryRelink { id: "item".into(), path: "/external/picture.png".into() },
+            Request::StorageGet,
+            Request::StoragePlan { parent: "/Volumes/Fixtures".into() },
+            Request::StorageMigrate { plan: "plan".into(), consent: true },
+            Request::StorageMigrate { plan: "plan".into(), consent: false },
+            Request::StorageCancel { plan: "plan".into() },
+        ];
+    }
+
     fn every_request() -> Vec<Request> {
         let mut requests = vec![
             Request::Pause,
@@ -1066,6 +1100,7 @@ mod tests {
             Request::WorkshopSignOut,
         ];
         requests.extend(playlist_requests());
+        requests.extend(storage_requests());
         return requests;
     }
 
@@ -1234,6 +1269,26 @@ mod tests {
         ] {
             let wire = encode(&json!({"v":1,"cmd":"playlist-create","name":"x","schedule":schedule}));
             assert!(decode::<RequestEnvelope>(&wire).is_err(), "{schedule}");
+        }
+    }
+
+    #[test]
+    fn storage_mutations_never_default_to_consent_and_old_add_shape_remains_valid() {
+        let migrate = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"storage-migrate","plan":"p"}"#).unwrap().request;
+        assert_eq!(migrate, Request::StorageMigrate { plan: "p".into(), consent: false });
+        let make = decode::<RequestEnvelope>(br#"{"v":1,"cmd":"library-make-managed","id":"i"}"#).unwrap().request;
+        assert_eq!(make, Request::LibraryMakeManaged { id: "i".into(), consent: false });
+        let old =
+            decode::<RequestEnvelope>(br#"{"v":1,"cmd":"library-add","paths":["/external/a.png"]}"#).unwrap().request;
+        assert_eq!(old, Request::LibraryAdd { paths: vec!["/external/a.png".into()], folder: None });
+        for wire in [
+            &br#"{"v":1,"cmd":"storage-plan"}"#[..],
+            &br#"{"v":1,"cmd":"storage-migrate","plan":123,"consent":true}"#[..],
+            &br#"{"v":1,"cmd":"storage-migrate","plan":"p","consent":"true"}"#[..],
+            &br#"{"v":1,"cmd":"storage-cancel"}"#[..],
+            &br#"{"v":1,"cmd":"library-relink","id":"i"}"#[..],
+        ] {
+            assert!(decode::<RequestEnvelope>(wire).is_err());
         }
     }
 

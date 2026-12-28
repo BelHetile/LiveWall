@@ -41,6 +41,8 @@ use crate::tools;
 
 mod playlists;
 mod privacy;
+mod references;
+mod storage_control;
 
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
@@ -65,6 +67,45 @@ const NOT_SHOWABLE: &str = "LiveWall can’t show this wallpaper: it was removed
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
+    StoragePlanReady {
+        request: Uuid,
+        signature: [u8; 32],
+        outcome: Option<Result<crate::storage::MigrationPlan, crate::storage::StorageError>>,
+        reply: oneshot::Sender<Response>,
+    },
+    StorageProgress {
+        id: Uuid,
+    },
+    StorageMigrationDone {
+        id: Uuid,
+        outcome: Option<Result<crate::storage::StagedMigration, crate::storage::StorageError>>,
+    },
+    ReferenceTick,
+    ReferenceChecked {
+        key: references::ReferenceKey,
+        result: references::Observed,
+    },
+    ReferenceImportDone {
+        staged: Result<import::StagedReferences, import::ImportError>,
+        folder: Option<FolderId>,
+        reply: oneshot::Sender<Response>,
+    },
+    MakeManagedReady {
+        key: references::ReferenceKey,
+        staged: Result<import::StagedUserImport, import::ImportError>,
+        reply: oneshot::Sender<Response>,
+    },
+    RelinkReady {
+        key: references::ReferenceKey,
+        staged: Result<import::StagedReferences, import::ImportError>,
+        reply: oneshot::Sender<Response>,
+    },
+    LockImageReady {
+        token: Uuid,
+        expected: Option<crate::model::LockAssignment>,
+        epoch: u64,
+        staged: Result<import::StagedUserImport, import::ImportError>,
+    },
     Quit,
     DisplayChanged,
     SpacesChanged,
@@ -158,7 +199,7 @@ pub enum Event {
     },
     DownloadImported {
         job: String,
-        items: Vec<Item>,
+        staged: import::StagedDownload,
     },
     DownloadResolved,
     DownloadFailed {
@@ -177,7 +218,10 @@ pub enum Event {
         item: ItemId,
         name: String,
         folder: PathBuf,
-        result: Result<String, String>,
+        visibility: Visibility,
+        token: Uuid,
+        epoch: u64,
+        result: Result<import::StagedExternalAsset, import::ImportError>,
     },
     SteamAccount {
         name: Option<String>,
@@ -207,6 +251,11 @@ pub struct App {
     unlock_epoch: u64,
     idle_timer: Option<Retained<NSTimer>>,
     rotation: playlists::Rotation,
+    storage: storage_control::StorageControl,
+    references: references::ReferenceWork,
+    pending_imports: usize,
+    pending_property_copies: usize,
+    pending_property_assets: std::collections::HashMap<(ItemId, String), Uuid>,
     save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
@@ -303,24 +352,27 @@ impl PauseReason {
 }
 
 fn discard_media(paths: &Paths, item: &Item) {
-    let file = std::path::Path::new(&item.path);
-    let managed = [Visibility::Public, Visibility::Private]
+    if let Some(file) = [Visibility::Public, Visibility::Private]
         .into_iter()
-        .any(|visibility| file.parent() == Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path()));
-    if managed && item.kind == ItemKind::Web {
-        if let Err(error) = std::fs::remove_dir_all(file) {
-            tracing::warn!(%error, path = %file.display(), "cannot delete the folder of a removed page");
+        .find_map(|visibility| paths.managed_item_path(item, visibility).ok())
+    {
+        if item.kind == ItemKind::Web {
+            if let Err(error) = std::fs::remove_dir_all(&file) {
+                tracing::warn!(%error,"cannot delete owned page folder");
+            }
+            crate::engine::page::forget(item.id);
+        } else {
+            remove_quietly(&file);
         }
-        crate::engine::page::forget(item.id);
-    } else if managed {
-        remove_quietly(file);
     }
     discard_thumbnails(paths, item.id);
 }
 
 fn discard_thumbnails(paths: &Paths, item: ItemId) {
     for visibility in [Visibility::Public, Visibility::Private] {
-        remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item));
+        if let Err(error) = thumb::discard_owned(&paths.dir_for(DirKind::Thumbs, visibility), item) {
+            tracing::warn!(%error,"cannot discard owned thumbnail cache");
+        }
     }
 }
 
@@ -343,8 +395,34 @@ fn app_name(bundle: &str) -> String {
 }
 
 impl App {
+    #[cfg(feature = "test-support")]
     pub fn new(paths: &Paths, mtm: MainThreadMarker) -> (Self, Vec<store::Warning>) {
-        let (mut library, library_warning) = store::load::<Library>(&paths.library_file());
+        let (library, library_warning) = store::load::<Library>(&paths.library_file());
+        Self::from_parts(
+            paths,
+            mtm,
+            library,
+            library_warning,
+            storage_control::StorageControl::new(None, Uuid::new_v4()),
+        )
+    }
+
+    pub fn from_startup(
+        startup: crate::control::Startup,
+        control: Arc<crate::control::ControlLock>,
+        mtm: MainThreadMarker,
+    ) -> (Self, Vec<store::Warning>) {
+        let crate::control::Startup { paths, library, owner } = startup;
+        Self::from_parts(&paths, mtm, library, None, storage_control::StorageControl::new(Some(control), owner))
+    }
+
+    fn from_parts(
+        paths: &Paths,
+        mtm: MainThreadMarker,
+        mut library: Library,
+        library_warning: Option<store::Warning>,
+        storage: storage_control::StorageControl,
+    ) -> (Self, Vec<store::Warning>) {
         let normalized_playlists = library.normalize_playlists();
         let (mut settings, settings_warning) = store::load::<Settings>(&paths.settings_file());
         settings.normalize();
@@ -390,6 +468,11 @@ impl App {
             unlock_epoch: 0,
             idle_timer: None,
             rotation: playlists::Rotation::default(),
+            storage,
+            references: references::ReferenceWork::default(),
+            pending_imports: 0,
+            pending_property_copies: 0,
+            pending_property_assets: std::collections::HashMap::new(),
             save_timer: None,
             library,
             settings,
@@ -415,6 +498,7 @@ impl App {
             stopped: false,
             paths: paths.clone(),
         };
+        app.validate_startup_sources();
         if app.repair_playlist_assignments() || normalized_playlists {
             app.persist_library();
         }
@@ -424,6 +508,7 @@ impl App {
         app.refresh_scene_files();
         app.verdict = rules::evaluate(&app.detect(), &rules::Config::from_settings(&app.settings));
         app.sync(false);
+        app.refresh_active_references();
         app.refresh_rules();
         app.sync_idle_timer();
         return (app, warnings);
@@ -434,6 +519,23 @@ impl App {
         match event {
             Event::Quit => self.shutdown(),
             Event::Request(request, reply) => self.request(request, reply),
+            Event::StoragePlanReady { request, signature, outcome, reply } => {
+                self.finish_storage_plan(request, signature, outcome, reply);
+            }
+            Event::StorageProgress { id } => self.storage_progress(id),
+            Event::StorageMigrationDone { id, outcome } => self.finish_storage_migration(id, outcome),
+            Event::ReferenceTick => self.refresh_active_references(),
+            Event::ReferenceChecked { key, result } => self.reference_checked(&key, result),
+            Event::ReferenceImportDone { staged, folder, reply } => {
+                self.pending_imports = self.pending_imports.saturating_sub(1);
+                let response = self.finish_reference_import(staged, folder);
+                let _ = reply.send(response);
+            }
+            Event::MakeManagedReady { key, staged, reply } => self.finish_make_managed(&key, staged, reply),
+            Event::RelinkReady { key, staged, reply } => self.finish_relink(&key, staged, reply),
+            Event::LockImageReady { token, expected, epoch, staged } => {
+                self.finish_lock_image(token, expected, epoch, staged);
+            }
             Event::Hotkey(action) => self.run_hotkey(action),
             Event::DynamicHotkey(id) => match self.hotkeys.dynamic_for(id) {
                 Some(DynamicHotkey::Item(item)) => self.toggle_item(item),
@@ -442,6 +544,7 @@ impl App {
             },
             Event::Menu(action) => self.run_menu(action),
             Event::ImportDone { staged, folder, visibility, reply } => {
+                self.pending_imports = self.pending_imports.saturating_sub(1);
                 let response = match staged {
                     Ok(staged) => self.finish_import(staged, folder, visibility),
                     Err(error) => error.response(),
@@ -457,7 +560,7 @@ impl App {
                 let response = self.finish_rotate(item, result);
                 let _ = reply.send(response);
             }
-            Event::DownloadImported { job, items } => self.finish_download_import(&job, items),
+            Event::DownloadImported { job, staged } => self.finish_download_import(&job, staged),
             Event::DownloadResolved => {
                 self.preparing_downloads = self.preparing_downloads.saturating_sub(1);
                 crate::ui::changed();
@@ -472,18 +575,54 @@ impl App {
             }
             Event::SaveLibrary => {
                 cancel_timer(self.save_timer.take());
-                self.persist_library();
-                self.engine.refresh_desktop(&self.library, false);
+                if !self.storage_busy() {
+                    self.persist_library();
+                    self.engine.refresh_desktop(&self.library, false);
+                }
             }
-            Event::FileTaken { item, name, folder, result } => {
-                let home = |entry: &Item| entry.id == item && std::path::Path::new(&entry.path) == folder;
-                match result {
-                    Ok(value) if self.library.items.iter().any(home) => {
-                        let _ = self.set_property(item, &name, Some(value.into()));
+            Event::FileTaken { item, name, folder, visibility, token, epoch, result } => {
+                self.pending_property_copies = self.pending_property_copies.saturating_sub(1);
+                crate::ui::changed();
+                let key = (item, name.clone());
+                if self.pending_property_assets.get(&key) != Some(&token) {
+                    return;
+                }
+                self.pending_property_assets.remove(&key);
+                let response = (|| -> Result<(), Response> {
+                    if self.storage_busy()
+                        || self.unlock_epoch != epoch
+                        || (visibility == Visibility::Private && !self.unlocked)
+                    {
+                        return Err(Response::err(ErrorCode::Locked, LOCKED));
                     }
-                    // The wallpaper was moved or removed meanwhile, and nobody will look for the copy.
-                    Ok(value) => page::discard(&folder, &value.into()),
-                    Err(reason) => crate::ui::file_failed(&reason),
+                    let entry = self
+                        .library
+                        .items
+                        .iter()
+                        .find(|entry| entry.id == item && self.library.visibility(entry) == visibility)
+                        .ok_or_else(|| Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."))?;
+                    let current = self.paths.managed_item_path(entry, visibility).map_err(|_| {
+                        Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.")
+                    })?;
+                    if current != folder {
+                        return Err(Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."));
+                    }
+                    let (project, _) = self.project(item)?;
+                    if !project.properties.iter().any(|property| property.name == name && property.is_given()) {
+                        return Err(Response::err(ErrorCode::Invalid, "The wallpaper setting changed; try again."));
+                    }
+                    let staged = result.map_err(import::ImportError::response)?;
+                    let value = Value::String(staged.publish(&current).map_err(import::ImportError::response)?);
+                    if let Err(error) = self.set_property(item, &name, Some(value.clone())) {
+                        page::discard(&current, &value);
+                        return Err(error);
+                    }
+                    Ok(())
+                })();
+                if let Err(response) = response
+                    && let proto::ResponseBody::Err(error) = response.body
+                {
+                    crate::ui::file_failed(&error.message);
                 }
             }
             Event::SteamAccount { name } => {
@@ -565,9 +704,10 @@ impl App {
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
             }
-            Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token),
+            Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token, &self.library),
             Event::DisplayChanged => self.on_display_changed(),
             Event::SpacesChanged => {
+                self.refresh_active_references();
                 self.sync(true);
                 self.refresh_rules();
             }
@@ -659,7 +799,16 @@ impl App {
     }
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+        if !storage_control::request_allowed(&request)
+            && let Some(error) = self.storage_guard()
+        {
+            let _ = reply.send(error);
+            return;
+        }
         match request {
+            Request::StoragePlan { parent } => self.start_storage_plan(parent, reply),
+            Request::LibraryMakeManaged { id, consent } => self.start_make_managed(&id, consent, reply),
+            Request::LibraryRelink { id, path } => self.start_relink(&id, path, reply),
             Request::LibraryAdd { paths, folder } => self.start_import(paths, folder.as_deref(), reply),
             Request::Probe { path } => self.start_probe(path, reply),
             Request::Tools => self.start_tools(reply),
@@ -731,13 +880,27 @@ impl App {
                 return;
             }
         };
-        // User-selected files first go to job-owned scratch. A stale/locked
-        // destination or source alias is rejected before media publication.
+        // Capture the copy/reference preference and exact destination now;
+        // neither changes the interpretation of a pending async import.
+        let copy = self.settings.copy_added_files;
+        if !copy && visibility == Visibility::Private {
+            let _ = reply.send(Response::err(
+                ErrorCode::Invalid,
+                "Enable Copy Added Files into Library before importing into a private folder.",
+            ));
+            return;
+        }
         let storage = self.paths.clone();
         let policy = self.probe_policy();
+        self.pending_imports += 1;
         self.handle.spawn(async move {
-            let staged = import::StagedUserImport::stage(storage, paths, policy).await;
-            post(Event::ImportDone { staged, folder, visibility, reply });
+            if copy {
+                let staged = import::StagedUserImport::stage(storage, paths, policy).await;
+                post(Event::ImportDone { staged, folder, visibility, reply });
+            } else {
+                let staged = import::StagedReferences::stage(storage, paths, policy).await;
+                post(Event::ReferenceImportDone { staged, folder, reply });
+            }
         });
     }
 
@@ -787,7 +950,7 @@ impl App {
         for item in &mut items {
             item.volume = self.settings.volume;
             item.speed = self.settings.speed;
-            if item.needs_optimize && self.settings.optimize_on_import {
+            if !item.is_external() && item.needs_optimize && self.settings.optimize_on_import {
                 queue.push(item.id);
             }
         }
@@ -803,12 +966,35 @@ impl App {
         }
     }
 
-    fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
+    fn finish_download_import(&mut self, job: &str, staged: import::StagedDownload) {
+        if self.downloads.is_cancelled(job) || self.storage_busy() {
+            self.downloads.complete(job, download::JobState::Cancelled);
+            return;
+        }
+        if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
+            self.downloads.complete(
+                job,
+                download::JobState::Failed { reason: "Configured media storage is unavailable.".into() },
+            );
+            return;
+        }
+        if staged.item_ids().any(|id| self.library.items.iter().any(|item| item.id == id)) {
+            self.downloads
+                .complete(job, download::JobState::Failed { reason: "Cannot publish duplicate wallpaper ID.".into() });
+            return;
+        }
+        let Ok(items) = staged.publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir()) else {
+            self.downloads
+                .complete(job, download::JobState::Failed { reason: "Cannot publish downloaded wallpaper.".into() });
+            return;
+        };
         let done =
             items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
         self.add_items(items);
         if let Some(state) = done {
             self.downloads.complete(job, state);
+        } else {
+            self.downloads.complete(job, download::JobState::Failed { reason: "No wallpaper was saved.".into() });
         }
     }
 
@@ -838,6 +1024,7 @@ impl App {
             title,
             tools: self.paths.tools_dir(),
             incoming: self.paths.incoming_dir(),
+            media_incoming: self.paths.media_incoming_dir(),
             folder: None,
             files: self.paths.engine_dir(),
             policy: self.probe_policy(),
@@ -897,6 +1084,10 @@ impl App {
     }
 
     fn finish_workshop_import(&mut self, job: &str, staged: steam::StagedImport) {
+        if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
+            self.workshop.fail(job, "Configured media storage is unavailable.".into());
+            return;
+        }
         if self.workshop.is_cancelled(job) {
             self.workshop.finish_cancelled(job);
             return;
@@ -939,6 +1130,9 @@ impl App {
     }
 
     pub fn choose_scene_files(&mut self, folder: &str) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if engine_root(std::path::Path::new(folder)).is_none() {
             return Response::err(ErrorCode::NotFound, NO_SCENE_FILES);
         }
@@ -994,7 +1188,7 @@ impl App {
                 tracing::info!(%item, "optimize complete");
             }
             Err(reason) => {
-                let playable = self.library.items.iter().any(|entry| entry.id == item && entry.playable);
+                let playable = self.library.items.iter().any(|entry| entry.id == item && entry.is_playable());
                 if playable {
                     tracing::warn!(%item, %reason, "optimize failed; keeping original");
                 } else {
@@ -1028,6 +1222,15 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
             return;
         };
+        if entry.is_external() {
+            let _ =
+                reply.send(Response::err(ErrorCode::Invalid, "Make a managed copy before rotating this wallpaper."));
+            return;
+        }
+        let Ok(input) = self.paths.managed_item_path(entry, self.library.visibility(entry)) else {
+            let _ = reply.send(Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."));
+            return;
+        };
         if !(1..=3).contains(&turns) {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "turns must be 1, 2 or 3"));
             return;
@@ -1040,7 +1243,7 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::Busy, BEING_CONVERTED));
             return;
         }
-        let (input, kind) = (PathBuf::from(&entry.path), entry.kind);
+        let kind = entry.kind;
         self.handle.spawn(async move {
             let task = tokio::task::spawn_blocking(move || {
                 let target = crate::media::orient::rotate_file(&input, kind, turns)?;
@@ -1141,6 +1344,14 @@ impl App {
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
+        if entry.is_external() {
+            return Err((ErrorCode::Invalid, "Make a managed copy before optimizing this wallpaper.".into()));
+        }
+        let input = self
+            .paths
+            .managed_item_path(entry, self.library.visibility(entry))
+            .map_err(|_| (ErrorCode::Invalid, "Wallpaper is not at its verified managed path.".into()))?;
+
         if !entry.needs_optimize {
             return Err((ErrorCode::Media, "item does not need optimization".to_string()));
         }
@@ -1174,7 +1385,7 @@ impl App {
         let job = optimize::Job {
             item,
             kind: entry.kind,
-            input: PathBuf::from(&entry.path),
+            input,
             thumbs_dir: self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry)),
             ffmpeg,
             fps_limit: self.settings.optimize_fps_limit,
@@ -1232,6 +1443,9 @@ impl App {
     }
 
     pub fn run_hotkey(&mut self, action: HotkeyAction) {
+        if self.storage_busy() && action != HotkeyAction::Lock {
+            return;
+        }
         match action {
             HotkeyAction::Next => {
                 let _ = self.select(Selection::Next, None);
@@ -1269,6 +1483,11 @@ impl App {
     }
 
     fn run_menu(&mut self, action: MenuAction) {
+        if self.storage_busy()
+            && !matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit)
+        {
+            return;
+        }
         match action {
             MenuAction::TogglePause => {
                 let paused = self.paused;
@@ -1306,9 +1525,13 @@ impl App {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
-        if self.save_timer.take().is_some() {
+        self.storage.cancel_on_shutdown();
+        self.stop_reference_checks();
+        let pending_save = self.save_timer.take();
+        if pending_save.is_some() && !self.storage_busy() {
             self.persist_library();
         }
+        cancel_timer(pending_save);
         self.rotation.stop();
         for id in self.hotkeys.registered_playlists() {
             self.hotkeys.unregister_playlist(id);
@@ -1364,7 +1587,7 @@ impl App {
                     self.library
                         .items
                         .iter()
-                        .any(|item| item.playable && (self.unlocked || !self.library.is_private(item)))
+                        .any(|item| item.is_playable() && (self.unlocked || !self.library.is_private(item)))
                 },
                 |id| !self.library.playlist_eligible(id, self.unlocked).is_empty(),
             );
@@ -1390,7 +1613,7 @@ impl App {
         };
         let thumbnail = current.and_then(|item| {
             public_art(self.library.is_private(item), || {
-                let path = thumb::file(&self.paths.dir_for(DirKind::Thumbs, Visibility::Public), item.id);
+                let path = thumb::item_file(&self.paths.dir_for(DirKind::Thumbs, Visibility::Public), item);
                 let image = Thumbnail::existing(path);
                 if request_missing && image.is_none() {
                     self.ensure_thumbnail(item);
@@ -1429,6 +1652,9 @@ impl App {
     }
 
     pub fn set_previewing(&mut self, item: Option<ItemId>) {
+        if self.storage_busy() {
+            return;
+        }
         if self.previewing == item {
             return;
         }
@@ -1456,6 +1682,9 @@ impl App {
     }
 
     fn refresh_rules(&mut self) {
+        if self.storage_busy() {
+            return;
+        }
         self.snapshot = self.detect();
         let config = rules::Config::from_settings(&self.settings);
         let was_running = self.verdict.action.keeps_running();
@@ -1470,6 +1699,11 @@ impl App {
     }
 
     fn refresh_power(&mut self) {
+        if self.storage_busy() {
+            self.nap.end();
+            cancel_timer(self.geometry_timer.take());
+            return;
+        }
         if self.engine.any_playing() {
             self.nap.begin();
         } else {
@@ -1492,6 +1726,9 @@ impl App {
     }
 
     fn sync(&mut self, force_desktop: bool) {
+        if self.storage_busy() {
+            return;
+        }
         let playback = self.playback();
         self.engine.sync(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, force_desktop);
@@ -1504,15 +1741,22 @@ impl App {
     }
 
     fn reapply_with(&mut self, request: Option<&proto::Transition>) {
+        if self.storage_busy() {
+            return;
+        }
         let playback = self.playback();
         let transition = crate::engine::transition::resolve(&self.settings.transition, request);
         self.engine.reapply(&self.library, &playback, Some(&transition));
         self.engine.refresh_desktop(&self.library, false);
+        self.refresh_active_references();
         self.refresh_power();
         self.publish_status();
     }
 
     fn persist_library(&self) {
+        if self.storage_busy() {
+            return;
+        }
         if let Err(error) = store::save(&self.paths.library_file(), &self.library) {
             tracing::warn!(%error, "cannot save library");
         }
@@ -1584,11 +1828,20 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
+        if self.storage_busy() || (item.is_external() && !item.is_playable()) {
+            return;
+        }
         self.queue_thumbnail(item, 0);
     }
 
     fn queue_thumbnail(&self, item: &Item, retry: u8) {
-        let target = thumb::file(&self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item)), item.id);
+        if self.storage_busy()
+            || item.availability == crate::model::Availability::Unavailable
+            || !self.source_path_available(item.id)
+        {
+            return;
+        }
+        let target = thumb::item_file(&self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item)), item);
         if target.is_file() || !self.pending_thumbnails.borrow_mut().insert(item.id) {
             return;
         }
@@ -1650,17 +1903,31 @@ impl App {
         everywhere: bool,
         transition: Option<&proto::Transition>,
     ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let item = match item.map(parse_item).transpose() {
             Ok(item) => item,
             Err(response) => return response,
         };
         if let Some(id) = item {
+            if !self.unlocked && self.library.is_private_id(id) {
+                return Response::err(ErrorCode::Locked, LOCKED);
+            }
             let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
-            if !entry.playable {
-                let reason = entry.optimize_reason.clone();
-                let reason = reason.unwrap_or_else(|| "media is not playable until optimized".to_string());
+            let reason = entry.optimize_reason.clone();
+            let external = entry.is_external();
+            if !self.source_ready(id) {
+                if external {
+                    return Response::err(
+                        ErrorCode::Media,
+                        "Referenced file is unavailable or has changed. Relink it to continue.",
+                    );
+                }
+                let reason =
+                    reason.unwrap_or_else(|| "media is unavailable or not playable until optimized".to_string());
                 return Response::err(ErrorCode::Media, reason);
             }
         }
@@ -1690,6 +1957,7 @@ impl App {
             return;
         }
         self.unlocked = false;
+        self.storage_relocked();
         self.refresh_visibility();
         self.sync_idle_timer();
         self.sync_menu();
@@ -1697,6 +1965,9 @@ impl App {
     }
 
     pub fn request_unlock(&mut self) {
+        if self.storage_busy() {
+            return;
+        }
         if self.unlocked || self.unlock_pending.is_some() {
             return;
         }
@@ -1754,6 +2025,9 @@ impl App {
         item: Option<ItemId>,
         private: Option<bool>,
     ) -> Result<Uuid, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
         if let Some(item) = item {
             let busy = self.optimizing_item(item) || self.is_rotating(item);
             new_folder_member(&self.library, self.unlocked, item, private.is_some(), busy)
@@ -1782,7 +2056,11 @@ impl App {
     }
 
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let Some((item, time)) = lock else {
+            self.invalidate_lock_image_intent();
             self.library.placement.lock = None;
             self.persist_library();
             self.reapply();
@@ -1795,6 +2073,7 @@ impl App {
             Ok(time) => time,
             Err(message) => return Response::err(ErrorCode::Invalid, message),
         };
+        self.invalidate_lock_image_intent();
         self.library.placement.lock = Some(LockAssignment { item, time });
         self.persist_library();
         self.reapply();
@@ -1834,6 +2113,9 @@ impl App {
     }
 
     pub fn set_folder_icon(&mut self, id: FolderId, icon: Option<&str>) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if let Some(value) = icon {
             match crate::model::Icon::parse(value) {
                 None => return Response::err(ErrorCode::Invalid, "icon must be symbol:<name> or image:<file>.png"),
@@ -1851,6 +2133,9 @@ impl App {
     }
 
     pub fn import_icon(&self, path: &std::path::Path) -> Result<String, String> {
+        if self.storage_busy() {
+            return Err("Storage migration is in progress.".into());
+        }
         let file = format!("{}.png", Uuid::new_v4());
         crate::media::orient::write_png(path, &self.paths.icons_dir().join(&file), ICON_PX)?;
         return Ok(format!("{}{file}", crate::model::IMAGE_PREFIX));
@@ -1874,6 +2159,9 @@ impl App {
     }
 
     pub fn remove_icon(&mut self, icon: &str) {
+        if self.storage_busy() {
+            return;
+        }
         let Some(crate::model::Icon::Image(file)) = crate::model::Icon::parse(icon) else {
             return;
         };
@@ -1886,6 +2174,18 @@ impl App {
     }
 
     pub fn reset_item(&mut self, id: ItemId) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        if self.library.items.iter().find(|entry| entry.id == id).is_some_and(|entry| {
+            !entry.properties.is_empty() && self.paths.managed_item_path(entry, self.library.visibility(entry)).is_err()
+        }) {
+            return Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.");
+        }
+        self.pending_property_assets.retain(|(item, _), _| *item != id);
         let (volume, speed) = (self.settings.volume, self.settings.speed);
         let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
@@ -1918,7 +2218,14 @@ impl App {
         if !entry.kind.has_settings() {
             return Err(Response::err(ErrorCode::Media, "only scenes and web pages have settings of their own"));
         }
-        let cover = bundle::cover(std::path::Path::new(&entry.path));
+        if !self.unlocked && self.library.is_private(entry) {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
+        }
+        let path = self
+            .paths
+            .managed_item_path(entry, self.library.visibility(entry))
+            .map_err(|_| Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."))?;
+        let cover = bundle::cover(&path);
         let mut project = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?.project;
         project.translate(i18n::code());
         return Ok((project, entry.properties.clone()));
@@ -1952,23 +2259,46 @@ impl App {
     }
 
     pub fn set_property(&mut self, id: ItemId, name: &str, value: Option<Value>) -> Result<Response, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
         let (project, _) = self.project(id)?;
         let Some(property) = project.properties.iter().find(|property| property.name == name) else {
             return Err(Response::err(ErrorCode::NotFound, "no such setting"));
         };
         let value = value.unwrap_or_else(|| property.value.clone());
         let given = property.is_given();
+        let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
+        let entry = self
+            .library
+            .items
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+        let visibility = self.library.visibility(entry);
+        let folder = self
+            .paths
+            .managed_item_path(entry, visibility)
+            .map_err(|_| Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."))?;
+        if let Some(source) = source {
+            import::validate_external_asset(&self.paths, &source).map_err(import::ImportError::response)?;
+            let name = name.to_string();
+            let token = Uuid::new_v4();
+            let epoch = self.unlock_epoch;
+            self.pending_property_assets.insert((id, name.clone()), token);
+            self.pending_property_copies += 1;
+            let paths = self.paths.clone();
+            self.handle.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || import::StagedExternalAsset::stage(&paths, &source))
+                    .await
+                    .unwrap_or(Err(import::ImportError::Staging));
+                post(Event::FileTaken { item: id, name, folder, visibility, token, epoch, result });
+            });
+            crate::ui::changed();
+            return Ok(ok(&serde_json::json!({"item":id.to_string(),"copying":true})));
+        }
+        self.pending_property_assets.remove(&(id, name.to_string()));
         if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
-            let folder = PathBuf::from(&entry.path);
-            let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
-            if let Some(source) = source {
-                let name = name.to_string();
-                self.handle.spawn_blocking(move || {
-                    let result = page::take(&folder, &source).map_err(|error| error.to_string());
-                    post(Event::FileTaken { item: id, name, folder, result });
-                });
-                return Ok(ok(&serde_json::json!({ "item": id.to_string(), "copying": true })));
-            }
             let old = if property.data(&value) == property.data(&property.value) {
                 entry.properties.remove(name)
             } else {
@@ -2003,6 +2333,11 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
+        if !storage_control::request_allowed(request)
+            && let Some(error) = self.storage_guard()
+        {
+            return error;
+        }
         if let Some(denied) = self.deny(request) {
             return denied;
         }
@@ -2042,6 +2377,9 @@ impl App {
     #[allow(clippy::too_many_lines)]
     fn route(&mut self, request: &Request) -> Result<Response, Response> {
         return Ok(match request {
+            Request::StorageGet => self.storage_status(),
+            Request::StorageMigrate { plan, consent } => self.begin_storage_migration(plan, *consent),
+            Request::StorageCancel { plan } => self.cancel_storage(plan),
             Request::Status => ok(&StatusReport {
                 version: env!("CARGO_PKG_VERSION"),
                 paused: self.paused,
@@ -2061,7 +2399,12 @@ impl App {
             Request::Mute => self.set_muted(true),
             Request::Unmute => self.set_muted(false),
             Request::Current => ok(&self.current_report()),
-            Request::LibraryList => ok(&self.library_view()),
+            Request::LibraryList => {
+                if !self.storage_busy() {
+                    self.check_list_references();
+                }
+                ok(&self.library_view())
+            }
             Request::LibraryRemove { ids } => {
                 let removed = self.remove_items(ids);
                 self.persist_library();
@@ -2276,6 +2619,9 @@ impl App {
             Request::Downloads => self.download_reports(),
             Request::Quit => ok(&serde_json::json!({})),
             Request::LibraryAdd { .. }
+            | Request::StoragePlan { .. }
+            | Request::LibraryMakeManaged { .. }
+            | Request::LibraryRelink { .. }
             | Request::Tools
             | Request::ToolsInstall { .. }
             | Request::Probe { .. }
@@ -2303,6 +2649,9 @@ impl App {
         muted: Option<bool>,
         still_time: Option<f32>,
     ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let id = match parse_item(item) {
             Ok(id) => id,
             Err(response) => return response,
@@ -2332,6 +2681,9 @@ impl App {
     }
 
     pub fn set_hotkey(&mut self, action: HotkeyAction, combo: Option<String>) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let Some(text) = combo else {
             return self.bind_hotkey(action, None);
         };
@@ -2393,6 +2745,9 @@ impl App {
     }
 
     pub fn set_item_hotkey(&mut self, item: ItemId, combo: Option<&str>, scope: proto::HotkeyScope) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if let Err((code, message)) = item_shortcut_edit_target(&self.library, self.unlocked, item) {
             return Response::err(code, message);
         }
@@ -2475,7 +2830,13 @@ impl App {
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item && entry.playable) else {
+        if self.storage_busy() {
+            return;
+        }
+        if !self.source_ready(item) {
+            return;
+        }
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item && entry.is_playable()) else {
             return;
         };
         let scope = entry.hotkey.as_ref().map_or(proto::HotkeyScope::Desktop, |bound| bound.scope);
@@ -2718,6 +3079,7 @@ impl App {
 
     fn remove_items(&mut self, ids: &[String]) -> usize {
         let parsed: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
+        self.pending_property_assets.retain(|(item, _), _| !parsed.contains(item));
         for item in &parsed {
             self.hotkeys.unregister_item(*item);
             self.item_hotkey_failures.remove(item);
@@ -2751,7 +3113,7 @@ impl App {
             .library
             .items
             .iter()
-            .filter(|item| item.playable && (self.unlocked || !self.library.is_private(item)))
+            .filter(|item| item.is_playable() && (self.unlocked || !self.library.is_private(item)))
             .map(|item| item.id)
             .collect();
     }
@@ -3105,8 +3467,8 @@ async fn resolve_download(
         ffmpeg,
         deno,
         incoming: paths.incoming_dir(),
-        wallpapers: paths.wallpapers_dir(),
-        thumbs: paths.thumbs_dir(),
+        media_incoming: paths.media_incoming_dir(),
+        thumb_incoming: paths.private_incoming_dir(),
         policy,
         height,
         av1_hw,

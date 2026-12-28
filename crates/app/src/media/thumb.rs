@@ -10,6 +10,7 @@ use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimePositiveInfinity};
 use objc2_foundation::NSError;
 use objc2_image_io::{CGImageDestination, CGImageSource};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 use crate::cf::{cf_file_url, file_url};
 use crate::media::av::{CM_TIMESCALE, thumbnail_options};
 use crate::media::limiter;
-use crate::model::{Item, ItemKind, Library};
+use crate::model::{Availability, Item, ItemKind, Library, SourceFingerprint};
 use crate::paths::{DirKind, Paths};
 
 const MAX_PX: u16 = 480;
@@ -27,6 +28,44 @@ const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn file(thumbs_dir: &Path, id: Uuid) -> PathBuf {
     return thumbs_dir.join(format!("{id}.jpg"));
+}
+
+/// External references can change without altering their item UUID. Include
+/// the accepted full fingerprint in the cache filename so a restart or
+/// interrupted relink cannot accidentally reuse the old source's thumbnail.
+pub fn item_file(thumbs_dir: &Path, item: &Item) -> PathBuf {
+    let Some(fingerprint) = item.source_fingerprint() else { return file(thumbs_dir, item.id) };
+    let bytes = serde_json::to_vec(fingerprint).unwrap_or_default();
+    let digest = Sha256::digest(bytes);
+    thumbs_dir.join(format!("{}-{digest:x}.jpg", item.id))
+}
+
+/// Only delete filenames generated for this item, never a referenced original
+/// or an unrelated cache entry. The caller supplies an app-owned cache dir.
+pub fn discard_owned(thumbs_dir: &Path, id: Uuid) -> io::Result<()> {
+    let remove = |path: PathBuf| match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    remove(file(thumbs_dir, id))?;
+    let prefix = format!("{id}-");
+    let entries = match std::fs::read_dir(thumbs_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".jpg")) else {
+            continue;
+        };
+        if stamp.len() == 64 && stamp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            remove(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn generate_sync(id: Uuid, kind: ItemKind, path: &Path, duration: f64, thumbs_dir: &Path) -> Option<PathBuf> {
@@ -58,31 +97,65 @@ pub struct RenderRequest {
     path: PathBuf,
     duration: f64,
     stamp: Option<Stamp>,
+    reference: Option<SourceFingerprint>,
+    allowed: bool,
     retry: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
+    canonical: PathBuf,
     modified: SystemTime,
     length: u64,
     device: u64,
     inode: u64,
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    return Some(Stamp { modified: meta.modified().ok()?, length: meta.len(), device: meta.dev(), inode: meta.ino() });
+fn stamp(path: &Path, kind: ItemKind) -> Option<Stamp> {
+    let valid = |meta: &std::fs::Metadata| {
+        if kind == ItemKind::Web { meta.is_dir() } else { meta.is_file() && meta.nlink() == 1 }
+    };
+    // Never follow a replaced leaf symlink. Canonicalizing also records the
+    // resolved ancestry so a subsequent parent alias cannot reuse this stamp.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !valid(&meta) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    let resolved = std::fs::symlink_metadata(&canonical).ok()?;
+    let modified = meta.modified().ok()?;
+    if !valid(&resolved)
+        || (meta.dev(), meta.ino(), meta.len(), modified)
+            != (resolved.dev(), resolved.ino(), resolved.len(), resolved.modified().ok()?)
+    {
+        return None;
+    }
+    Some(Stamp { canonical, modified, length: meta.len(), device: meta.dev(), inode: meta.ino() })
 }
 
 impl RenderRequest {
     pub fn new(item: &Item, retry: u8) -> Self {
         let path = PathBuf::from(&item.path);
-        let stamp = stamp(&path);
-        Self { id: item.id, kind: item.kind, path, duration: item.duration, stamp, retry }
+        let reference = item.source_fingerprint().copied();
+        let stamp = if reference.is_none() { stamp(&path, item.kind) } else { None };
+        let allowed = item.availability != Availability::Unavailable
+            && (!item.is_external()
+                || (item.kind.supports_reference() && item.availability == Availability::Available));
+        Self { id: item.id, kind: item.kind, path, duration: item.duration, stamp, reference, allowed, retry }
     }
 
     pub fn next_retry(&self) -> Option<u8> {
         (self.retry < 2).then_some(self.retry + 1)
+    }
+
+    fn current_source(&self) -> bool {
+        self.allowed
+            && match &self.reference {
+                Some(fingerprint) => crate::import::reference_matches(&self.path, fingerprint),
+                None => {
+                    self.stamp.as_ref().is_some_and(|expected| stamp(&self.path, self.kind).as_ref() == Some(expected))
+                }
+            }
     }
 
     fn matches(&self, item: &Item) -> bool {
@@ -90,8 +163,10 @@ impl RenderRequest {
             && self.kind == item.kind
             && self.path == Path::new(&item.path)
             && self.duration.to_bits() == item.duration.to_bits()
-            && self.stamp.is_some()
-            && self.stamp == stamp(&self.path)
+            && self.reference.as_ref() == item.source_fingerprint()
+            && item.availability != Availability::Unavailable
+            && (!item.is_external() || item.availability == Availability::Available)
+            && self.current_source()
     }
 }
 
@@ -108,8 +183,12 @@ pub async fn render(request: RenderRequest) -> Rendered {
     };
     let snapshot = request.clone();
     let bytes = tokio::task::spawn_blocking(move || {
+        if !snapshot.current_source() {
+            return None;
+        }
         let image = image(snapshot.kind, &snapshot.path, snapshot.duration).ok()?;
-        return jpeg_bytes(&image).ok();
+        let bytes = jpeg_bytes(&image).ok()?;
+        snapshot.current_source().then_some(bytes)
     })
     .await
     .ok()
@@ -129,7 +208,23 @@ impl Rendered {
         let Some(item) = library.items.iter().find(|item| item.id == self.request.id) else {
             return Publication::Discard;
         };
-        let target = file(&paths.dir_for(DirKind::Thumbs, library.visibility(item)), item.id);
+        if item.availability == Availability::Unavailable
+            || (item.is_external() && item.availability != Availability::Available)
+        {
+            return Publication::Discard;
+        }
+        let visibility = library.visibility(item);
+        // A stored Managed flag is not ownership authority. Revalidate the
+        // actual UUID media path and visibility before making artwork visible.
+        if !item.is_external() && paths.managed_item_path(item, visibility).is_err() {
+            return Publication::Discard;
+        }
+        let target = item_file(&paths.dir_for(DirKind::Thumbs, visibility), item);
+        // For a reference, validate the exact source even if this cache name
+        // exists. No stale render or replacement path may be published.
+        if item.is_external() && !self.request.matches(item) {
+            return Publication::Retry;
+        }
         if target.is_file() {
             return Publication::Ready;
         }
@@ -247,7 +342,7 @@ mod tests {
         use serde_json::json;
         let mut library = Library::default();
         let folder = library.create_folder("Private later".into());
-        let file = paths.wallpapers_dir().join("wallpaper.jpg");
+        let file = paths.wallpapers_dir().join(format!("{}.jpg", Uuid::nil()));
         let image = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]).expect("image");
         let bytes = jpeg_bytes(&image).expect("jpeg");
         std::fs::write(&file, &bytes).expect("wallpaper");
@@ -274,7 +369,7 @@ mod tests {
         // Hold the worker's already-decoded result until after the privacy transition.
         let late = rendered(&library.items[0], bytes.clone());
         let folder = library.items[0].folder.expect("folder");
-        let private = paths.dir_for(DirKind::Wallpapers, crate::paths::Visibility::Private).join("wallpaper.jpg");
+        let private = paths.dir_for(DirKind::Wallpapers, crate::paths::Visibility::Private).join(format!("{id}.jpg"));
         std::fs::rename(&library.items[0].path, &private).expect("relocate wallpaper");
         library.items[0].path = private.to_string_lossy().into_owned();
         assert!(library.set_folder_flags(folder, Some(true), Some(true)));
@@ -313,6 +408,90 @@ mod tests {
         library.items.clear();
         assert_eq!(latest.publish(&paths, &library), Publication::Discard);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn managed_thumbnail_refuses_symlink_or_hardlink_replacement_without_reading_or_publishing_it() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("directories");
+        let (library, bytes) = test_library(&paths);
+        let item = &library.items[0];
+        let source = PathBuf::from(&item.path);
+        let parked = temp.path().join("preserved.jpg");
+        let foreign = temp.path().join("outside.jpg");
+        std::fs::write(&foreign, b"outside original").expect("foreign original");
+        let queued = rendered(item, bytes.clone());
+        assert!(queued.request.current_source());
+        std::fs::rename(&source, &parked).expect("preserve original");
+        std::os::unix::fs::symlink(&foreign, &source).expect("replace with alias");
+        assert!(!queued.request.current_source());
+        let alias = rendered(item, bytes.clone());
+        assert!(!alias.request.current_source());
+        assert_eq!(queued.publish(&paths, &library), Publication::Discard);
+        assert_eq!(alias.publish(&paths, &library), Publication::Discard);
+        let target = item_file(&paths.thumbs_dir(), item);
+        assert!(!target.exists());
+        std::fs::remove_file(&source).expect("remove only alias");
+        std::fs::hard_link(&foreign, &source).expect("hardlink alias");
+        let alias = rendered(item, bytes.clone());
+        assert!(!alias.request.current_source());
+        assert_eq!(alias.publish(&paths, &library), Publication::Discard);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"outside original");
+        std::fs::remove_file(&source).expect("remove only hardlink");
+        std::fs::rename(&parked, &source).expect("restore managed file");
+        let valid = rendered(item, bytes.clone());
+        assert!(valid.request.current_source());
+        assert_eq!(valid.publish(&paths, &library), Publication::Ready);
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        assert_eq!(std::fs::read(foreign).unwrap(), b"outside original");
+    }
+
+    #[test]
+    fn external_thumbnail_key_and_publication_follow_accepted_identity_only() {
+        use crate::model::MediaStorage;
+        let temp = tempfile::tempdir().expect("fixture");
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().expect("data directories");
+        let source = temp.path().join("original.jpg");
+        std::fs::write(&source, b"first").expect("external original");
+        let snapshot = crate::import::capture_reference(&paths, &source).expect("reference");
+        let mut item: Item = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(), "kind":"image", "path":snapshot.path, "title":"external",
+            "added_at":"1970-01-01T00:00:00Z"
+        }))
+        .expect("item");
+        item.storage = MediaStorage::ExternalReference { fingerprint: snapshot.fingerprint };
+        item.availability = Availability::Available;
+        let mut library = Library { items: vec![item], ..Library::default() };
+        let original_thumb = item_file(&paths.thumbs_dir(), &library.items[0]);
+        let old = rendered(&library.items[0], b"old thumbnail".to_vec());
+        assert_eq!(old.publish(&paths, &library), Publication::Ready);
+        let parked = temp.path().join("parked.jpg");
+        std::fs::rename(&source, &parked).expect("preserve original");
+        std::fs::write(&source, b"other").expect("replacement");
+        assert_eq!(old.publish(&paths, &library), Publication::Retry);
+        library.items[0].availability = Availability::Unavailable;
+        assert_eq!(old.publish(&paths, &library), Publication::Discard);
+
+        // Only explicit relink changes the accepted source identity.
+        let replacement = crate::import::capture_reference(&paths, &source).expect("replacement reference");
+        library.items[0].storage = MediaStorage::ExternalReference { fingerprint: replacement.fingerprint };
+        library.items[0].availability = Availability::Available;
+        let new_thumb = item_file(&paths.thumbs_dir(), &library.items[0]);
+        assert_ne!(original_thumb, new_thumb);
+        assert_eq!(old.publish(&paths, &library), Publication::Retry);
+        assert!(!new_thumb.exists());
+        let next = rendered(&library.items[0], b"new thumbnail".to_vec());
+        assert_eq!(next.publish(&paths, &library), Publication::Ready);
+        let sentinel = paths.thumbs_dir().join("unrelated.jpg");
+        std::fs::write(&sentinel, b"keep").expect("sentinel");
+        discard_owned(&paths.thumbs_dir(), library.items[0].id).expect("owned cache cleanup");
+        assert!(!original_thumb.exists() && !new_thumb.exists());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+        assert_eq!(std::fs::read(parked).unwrap(), b"first");
+        assert_eq!(std::fs::read(source).unwrap(), b"other");
     }
 
     #[test]

@@ -1,11 +1,14 @@
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use livewall::{
-    App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, sound, ui, updater, with,
+    App, BindOutcome, ControlLock, Event, Paths, cleanup, install, post, prepare, proto, serve, sound, ui, updater,
+    with,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -79,12 +82,22 @@ fn main() -> ExitCode {
     };
 
     let paths = Paths::detect();
-    if let Err(error) = paths.ensure() {
-        tracing::error!(%error, "cannot create data directory");
-        return ExitCode::FAILURE;
-    }
-
     let socket_path = proto::socket_path();
+    let control = match ControlLock::acquire(paths.control_dir()) {
+        Ok(lock) => Arc::new(lock),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            if running_socket(&socket_path) {
+                println!("already running");
+                return ExitCode::SUCCESS;
+            }
+            tracing::error!("LiveWall data directory is already in use by another process.");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot acquire LiveWall data directory owner lock");
+            return ExitCode::FAILURE;
+        }
+    };
     let _ = SOCKET_PATH.set(socket_path.clone());
 
     let listener = match prepare(&socket_path) {
@@ -98,7 +111,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Not before it is certain that no other LiveWall is downloading there.
+    let _socket_guard = SocketGuard(socket_path.clone());
+    let startup = match control.bootstrap(&paths) {
+        Ok(startup) => startup,
+        Err(error) => {
+            tracing::error!(%error, "LiveWall storage is unavailable; reconnect the configured media volume or restore the original library manifest. No data was reset.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let paths = &startup.paths;
+    // Not before manifest/root ownership and the socket have both been validated.
     if let Err(error) = paths.reset_incoming() {
         tracing::warn!(%error, "cannot reset the incoming directory");
     }
@@ -126,7 +148,7 @@ fn main() -> ExitCode {
 
     {
         let _guard = runtime.enter();
-        let (app, warnings) = App::new(&paths, mtm);
+        let (app, warnings) = App::from_startup(startup, Arc::clone(&control), mtm);
         install(app);
         for warning in warnings {
             tracing::warn!(%warning, "store");
@@ -149,6 +171,20 @@ fn main() -> ExitCode {
     cleanup(&socket_path);
     runtime.shutdown_timeout(Duration::from_secs(2));
     return ExitCode::SUCCESS;
+}
+
+// Preserve the existing second launch behavior without ever binding/unlinking
+// a socket when another process owns the control root.
+fn running_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        && std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+struct SocketGuard(PathBuf);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        cleanup(&self.0);
+    }
 }
 
 async fn watch_signals() {

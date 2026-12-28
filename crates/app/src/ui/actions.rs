@@ -412,6 +412,17 @@ define_class!(
             super::library_actions::handle(self.mtm(), sender);
         }
 
+        #[unsafe(method(chooseStorage:))]
+        fn choose_storage(&self, _sender: &NSButton) { super::storage_ui::choose_storage(self.mtm()); }
+        #[unsafe(method(reviewStorage:))]
+        fn review_storage(&self, _sender: &NSButton) { super::storage_ui::review_storage(self.mtm()); }
+        #[unsafe(method(cancelStorage:))]
+        fn cancel_storage(&self, _sender: &NSButton) { super::storage_ui::cancel_storage(); }
+        #[unsafe(method(finishStorage:))]
+        fn finish_storage(&self, _sender: &NSButton) { super::storage_ui::finish_storage(self.mtm()); }
+        #[unsafe(method(storageReferenceAction:))]
+        fn storage_reference(&self, sender: &NSButton) { super::storage_ui::reference_button(self.mtm(), sender); }
+
         #[unsafe(method(playlistAction:))]
         fn playlist_action(&self, sender: &NSMenuItem) {
             super::playlists::handle(self.mtm(), sender);
@@ -612,6 +623,92 @@ define_class!(
             lock(true);
         }
 
+        #[unsafe(method(inspectorTab:))]
+        fn inspector_tab(&self, sender: &NSSegmentedControl) {
+            update(|ui, _| {
+                let Some(id) = inspector_target(ui) else { return };
+                let Some(item) = ui.library.position(id).and_then(|index| ui.library.items.get(index)) else { return };
+                ui.inspector.switch_tab(sender, &ui.library, item);
+            });
+        }
+
+        #[unsafe(method(lockScrub:))]
+        fn lock_scrub(&self, sender: &NSSlider) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scrub(sender); } });
+        }
+
+        #[unsafe(method(lockSample:))]
+        fn lock_sample(&self, sender: &NSButton) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_sample(sender); } });
+        }
+
+        #[unsafe(method(lockSceneTime:))]
+        fn lock_scene_time(&self, sender: &objc2_app_kit::NSTextField) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scene_time(sender); } });
+        }
+
+        #[unsafe(method(lockSceneGenerate:))]
+        fn lock_scene_generate(&self, sender: &NSButton) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scene_generate(sender); } });
+        }
+
+        #[unsafe(method(lockApply:))]
+        fn lock_apply(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(choice) = ui.inspector.lock_choice(sender) else {
+                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still at the requested time before applying."); }
+                    return
+                };
+                if inspector_target(ui) != Some(choice.revision.id) { return }
+                if let Some(response) = app::with(|app| {
+                    if !choice.revision.still_visible(app) {
+                        return proto::Response::err(proto::ErrorCode::Invalid, "The wallpaper changed or is no longer available. Try again.");
+                    }
+                    app.set_lock_checked(Some(choice.revision.id), choice.time,
+                        choice.revision.path.to_str(), choice.revision.modified)
+                }) { report(&response); }
+            });
+        }
+
+        #[unsafe(method(lockOther:))]
+        fn lock_other(&self, sender: &NSButton) {
+            update(|ui, _| {
+                if inspector_target(ui).is_some() {
+                    ui.inspector.choose_lock_other(sender, &ui.window);
+                }
+            });
+        }
+
+        #[unsafe(method(lockFollowSelected:))]
+        fn lock_follow_selected(&self, sender: &NSButton) {
+            update(|ui, _| {
+                if inspector_target(ui).is_none() || !ui.inspector.lock_follows(sender) { return }
+                if let Some(response) = app::with(|app| app.set_lock_checked(None, None, None, None)) {
+                    report(&response);
+                }
+            });
+        }
+
+        #[unsafe(method(resetAuthor:))]
+        fn reset_author(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(id) = ui.inspector.author_reset_item(sender) else { return };
+                if inspector_target(ui) == Some(id)
+                    && let Some(response) = app::with(|app| app.reset_author_properties(id))
+                { report(&response); }
+            });
+        }
+
+        #[unsafe(method(resetView:))]
+        fn reset_view(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(id) = ui.inspector.view_reset_item(sender) else { return };
+                if inspector_target(ui) == Some(id)
+                    && let Some(response) = app::with(|app| app.reset_view_properties(id))
+                { report(&response); }
+            });
+        }
+
         #[unsafe(method(run:))]
         fn run_command(&self, sender: &NSMenuItem) {
             if let Some(action) = HotkeyAction::ALL.get(tag_index(sender)) {
@@ -701,6 +798,8 @@ define_class!(
                 return;
             };
             update(|ui, _| {
+                let Some(id) = ui.inspector.fill_item(sender) else { return };
+                if inspector_target(ui) != Some(id) { return }
                 let Some(item) = selected_item(ui) else {
                     return;
                 };
@@ -806,8 +905,30 @@ fn validate(item: &NSMenuItem) -> bool {
         ]
         .contains(&action)
     }) {
-        let selected =
-            UI.with(|ui| ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.selected.is_some())));
+        let selected = UI.with(|slot| {
+            let Ok(slot) = slot.try_borrow() else { return false };
+            let Some(ui) = slot.as_ref() else { return false };
+            let Some(source) = ui.visible_selection(ui.selected).and_then(|index| ui.library.items.get(index)) else {
+                return false;
+            };
+            let available = || super::preview_geometry::source_matches(source);
+            match action {
+                Some(action) if [sel!(setWallpaper:), sel!(setLock:), sel!(applyTo:)].contains(&action) => {
+                    source.playable && available()
+                }
+                Some(action) if action == sel!(lockFrame:) => {
+                    source.kind == crate::model::ItemKind::Video && source.playable && available()
+                }
+                Some(action) if action == sel!(rotate:) => {
+                    !source.reference && source.kind.turns() && source.playable && available()
+                }
+                Some(action) if action == sel!(optimize:) => {
+                    !source.reference && source.optimizable && source.progress.is_none() && available()
+                }
+                Some(action) if [sel!(resetSettings:), sel!(previewWallpaper:)].contains(&action) => available(),
+                _ => true,
+            }
+        });
         if !selected {
             return false;
         }
@@ -969,13 +1090,22 @@ fn assign(ui: &Ui, scope: Scope, index: usize) {
 
 fn lock(frame: bool) {
     update(|ui, _| {
-        let Some(item) = ui.selected.and_then(|index| ui.library.items.get(index)) else {
+        let Some(item) = ui.visible_selection(ui.selected).and_then(|index| ui.library.items.get(index)) else {
             return;
         };
         let id = item.id;
         #[allow(clippy::cast_possible_truncation)]
-        let time = frame.then(|| ui.inspector.time()).flatten().map(|time| time as f32);
-        if let Some(response) = app::with(|app| app.set_lock(Some((id, time)))) {
+        let time = if frame {
+            if inspector_target(ui) != Some(id) {
+                return;
+            }
+            let Some(time) = ui.inspector.time() else { return };
+            Some(time as f32)
+        } else {
+            None
+        };
+        if let Some(response) = app::with(|app| app.set_lock_checked(Some(id), time, item.path.to_str(), item.modified))
+        {
             report(&response);
         }
     });
@@ -984,6 +1114,19 @@ fn lock(frame: bool) {
 fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
     if choice.destination == FolderDestination::NewFolder {
         dialogs::new_folder(mtm, Some(choice.item));
+        return;
+    }
+    let private_reference = UI.with_borrow(|slot| {
+        let Some(ui) = slot.as_ref() else { return false };
+        let Some(index) = ui.visible_selection(ui.library.position(choice.item)) else { return false };
+        let FolderDestination::Folder(id) = choice.destination else { return false };
+        let Some(folder) = folder_position(&ui.library.folder_ids, id) else { return false };
+        ui.library.items.get(index).is_some_and(|item| item.reference)
+            && ui.library.locks.get(folder).is_some_and(|lock| lock.locked)
+            && !ui.library.sealed(folder)
+    });
+    if private_reference {
+        super::storage_ui::managed_copy(mtm, choice.item, true);
         return;
     }
     update(|ui, _| {

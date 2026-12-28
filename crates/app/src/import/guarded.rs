@@ -11,7 +11,7 @@ use proto::{ErrorCode, Response};
 
 use super::{Report, Transfer, probe, thumb};
 use crate::model::ItemKind;
-use crate::paths::{DirKind, Paths, Visibility};
+use crate::paths::Paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportError {
@@ -50,18 +50,19 @@ impl Identity {
 struct Root {
     original: PathBuf,
     canonical: PathBuf,
-    identity: Identity,
+    identity: Option<Identity>,
 }
 
 impl Root {
     fn capture(original: PathBuf) -> Result<Self, ImportError> {
         let original = std::path::absolute(original).map_err(|_| ImportError::Changed)?;
-        let canonical = original.canonicalize().map_err(|_| ImportError::Changed)?;
-        let metadata = fs::metadata(&canonical).map_err(|_| ImportError::Changed)?;
-        if !metadata.is_dir() {
-            return Err(ImportError::Changed);
-        }
-        return Ok(Self { original, canonical, identity: Identity::of(&metadata) });
+        let canonical = resolved_candidate(&original);
+        let identity = match fs::metadata(&canonical) {
+            Ok(metadata) if metadata.is_dir() => Some(Identity::of(&metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            _ => return Err(ImportError::Changed),
+        };
+        return Ok(Self { original, canonical, identity });
     }
 }
 
@@ -98,6 +99,9 @@ fn is_managed_hardlink(metadata: &fs::Metadata, roots: &[Root]) -> Result<bool, 
         return Ok(false);
     }
     for root in roots {
+        if root.identity.is_none() {
+            continue;
+        }
         for entry in fs::read_dir(&root.canonical).map_err(|_| ImportError::Changed)? {
             let entry = entry.map_err(|_| ImportError::Changed)?;
             if entry.file_type().map_err(|_| ImportError::Changed)?.is_file() {
@@ -115,7 +119,9 @@ impl Source {
     fn capture(input: &Path, roots: &[Root]) -> Result<Self, ImportError> {
         let original = std::path::absolute(input).map_err(|_| ImportError::Changed)?;
         let canonical = resolved_candidate(&original);
-        if roots.iter().any(|root| overlaps(&original, &root.original) || overlaps(&canonical, &root.canonical)) {
+        if crate::storage::marked_ancestor(&canonical)
+            || roots.iter().any(|root| overlaps(&original, &root.original) || overlaps(&canonical, &root.canonical))
+        {
             return Err(ImportError::Protected);
         }
         let metadata = fs::metadata(&canonical).ok();
@@ -130,37 +136,27 @@ impl Source {
     }
 }
 
-struct Guard {
+pub(super) struct Guard {
     roots: Vec<Root>,
     sources: Vec<Source>,
+    media_root: Option<crate::model::MediaRoot>,
 }
 
 impl Guard {
-    fn capture(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
-        // Include private previews and scratch too: a pasted Finder URL can
-        // otherwise bypass a locked folder by feeding its backing file to Add.
-        let private_media = paths.dir_for(DirKind::Wallpapers, Visibility::Private);
-        let private_root = private_media.parent().ok_or(ImportError::Changed)?.to_path_buf();
-        let roots = [
-            paths.wallpapers_dir(),
-            paths.thumbs_dir(),
-            paths.stills_dir(),
-            private_root,
-            private_media,
-            paths.dir_for(DirKind::Thumbs, Visibility::Private),
-            paths.dir_for(DirKind::Stills, Visibility::Private),
-            paths.incoming_dir(),
-            paths.private_incoming_dir(),
-        ]
-        .into_iter()
-        .map(Root::capture)
-        .collect::<Result<Vec<_>, _>>()?;
+    pub(super) fn capture(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
+        if let Some(root) = paths.media_root() {
+            crate::storage::validate_root(root).map_err(|_| ImportError::Changed)?;
+        }
+        let roots = paths.protected_roots().into_iter().map(Root::capture).collect::<Result<Vec<_>, _>>()?;
         let sources =
             inputs.iter().map(|path| Source::capture(Path::new(path), &roots)).collect::<Result<Vec<_>, _>>()?;
-        return Ok(Self { roots, sources });
+        return Ok(Self { roots, sources, media_root: paths.media_root().cloned() });
     }
 
-    fn validate(&self) -> Result<(), ImportError> {
+    pub(super) fn validate(&self) -> Result<(), ImportError> {
+        if let Some(root) = &self.media_root {
+            crate::storage::validate_root(root).map_err(|_| ImportError::Changed)?;
+        }
         for root in &self.roots {
             if Root::capture(root.original.clone())? != *root {
                 return Err(ImportError::Changed);
@@ -176,7 +172,8 @@ impl Guard {
 }
 
 pub struct StagedUserImport {
-    directory: tempfile::TempDir,
+    media_directory: tempfile::TempDir,
+    thumb_directory: tempfile::TempDir,
     guard: Guard,
     report: Report,
 }
@@ -185,13 +182,15 @@ impl StagedUserImport {
     fn begin(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
         let guard = Guard::capture(paths, inputs)?;
         guard.validate()?;
-        let directory = tempfile::Builder::new()
-            .prefix("user-import-")
+        let media_directory = tempfile::Builder::new()
+            .prefix("user-import-media-")
+            .tempdir_in(paths.media_incoming_dir())
+            .map_err(|_| ImportError::Staging)?;
+        let thumb_directory = tempfile::Builder::new()
+            .prefix("user-import-thumbs-")
             .tempdir_in(paths.private_incoming_dir())
             .map_err(|_| ImportError::Staging)?;
-        fs::create_dir(directory.path().join("media")).map_err(|_| ImportError::Staging)?;
-        fs::create_dir(directory.path().join("thumbs")).map_err(|_| ImportError::Staging)?;
-        return Ok(Self { directory, guard, report: Report::default() });
+        return Ok(Self { media_directory, thumb_directory, guard, report: Report::default() });
     }
 
     pub async fn stage(paths: Paths, inputs: Vec<String>, policy: probe::Policy) -> Result<Self, ImportError> {
@@ -208,11 +207,51 @@ impl StagedUserImport {
     }
 
     fn media(&self) -> PathBuf {
-        return self.directory.path().join("media");
+        return self.media_directory.path().to_path_buf();
     }
 
     fn thumbs(&self) -> PathBuf {
-        return self.directory.path().join("thumbs");
+        return self.thumb_directory.path().to_path_buf();
+    }
+
+    /// Re-key the newly staged copy of one external reference without ever
+    /// touching that original. The app preserves its existing item metadata.
+    pub(super) fn rekey_one(&mut self, id: uuid::Uuid) -> Result<(), ImportError> {
+        if self.report.imported.len() != 1 || self.report.results.len() != 1 {
+            return Err(ImportError::Staging);
+        }
+        let media = self.media();
+        let thumbs = self.thumbs();
+        let imported = &mut self.report.imported[0];
+        let old_id = imported.item.id;
+        let from = PathBuf::from(&imported.item.path);
+        if from.parent() != Some(media.as_path()) {
+            return Err(ImportError::Staging);
+        }
+        let extension = from.extension().and_then(std::ffi::OsStr::to_str).ok_or(ImportError::Staging)?;
+        let to = media.join(format!("{id}.{extension}"));
+        rename_exclusive(&from, &to).map_err(|_| ImportError::Staging)?;
+        let before = thumb::file(&thumbs, old_id);
+        let after = thumb::file(&thumbs, id);
+        if before.is_file() {
+            rename_exclusive(&before, &after).map_err(|_| ImportError::Staging)?;
+            imported.result.thumbnail = Some(after.to_string_lossy().into_owned());
+        }
+        imported.item.id = id;
+        imported.item.path = to.to_string_lossy().into_owned();
+        imported.result.id = Some(id.to_string());
+        self.report.results[0] = imported.result.clone();
+        return Ok(());
+    }
+
+    pub fn is_single_kind(&self, kind: ItemKind) -> bool {
+        return self.report.imported.len() == 1
+            && self.report.results.len() == 1
+            && self.report.imported[0].item.kind == kind;
+    }
+
+    pub fn is_single_image(&self) -> bool {
+        return self.is_single_kind(ItemKind::Image);
     }
 
     pub fn item_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
@@ -222,71 +261,122 @@ impl StagedUserImport {
     /// Called only on the app's main thread, after checking the destination.
     /// A rejected source or a stale destination drops the job's scratch tree;
     /// neither media nor a preview becomes publicly visible in the library.
-    pub fn publish(mut self, wallpapers: &Path, thumbs: &Path) -> Result<Report, ImportError> {
+    pub fn publish(self, wallpapers: &Path, thumbs: &Path) -> Result<Report, ImportError> {
         self.guard.validate()?;
         let media = self.media();
         let previews = self.thumbs();
-        let mut moves = Vec::new();
-        for imported in &mut self.report.imported {
-            let item = &mut imported.item;
-            let from = PathBuf::from(&item.path);
-            let id = item.id.to_string();
-            if from.parent() != Some(media.as_path())
-                || from.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
-            {
-                return Err(ImportError::Staging);
-            }
-            let kind = fs::symlink_metadata(&from).map_err(|_| ImportError::Staging)?.file_type();
-            if !(kind.is_file() || (item.kind == ItemKind::Web && kind.is_dir())) {
-                return Err(ImportError::Staging);
-            }
-            let name = from.file_name().ok_or(ImportError::Staging)?;
-            let to = wallpapers.join(name);
-            moves.push((from, to.clone()));
-            item.path = to.to_string_lossy().into_owned();
-            let preview = thumb::file(&previews, item.id);
-            match fs::symlink_metadata(&preview) {
-                Ok(metadata) if metadata.is_file() => {
-                    let to = thumb::file(thumbs, item.id);
-                    imported.result.thumbnail = Some(to.to_string_lossy().into_owned());
-                    moves.push((preview, to));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => imported.result.thumbnail = None,
-                _ => return Err(ImportError::Staging),
-            }
-        }
-        // Preflight everything, then also use an atomic no-replace rename.
-        // An existing destination (even a broken symlink) is never overwritten.
-        for (_, to) in &moves {
-            if !matches!(fs::symlink_metadata(to), Err(error) if error.kind() == io::ErrorKind::NotFound) {
-                return Err(ImportError::Staging);
-            }
-        }
-        for (index, (from, to)) in moves.iter().enumerate() {
-            if rename_exclusive(from, to).is_err() {
-                for (source, published) in moves[..index].iter().rev() {
-                    if rename_exclusive(published, source).is_err() {
-                        // Never delete an unknown/replaced destination to
-                        // recover a failed import. Leave it unreferenced.
-                        tracing::warn!("cannot roll back staged user import file");
-                    }
-                }
-                return Err(ImportError::Staging);
-            }
-        }
-        // Update result thumbnails without changing input order/title/status.
-        let by_id: std::collections::BTreeMap<_, _> =
-            self.report.imported.iter().map(|entry| (entry.item.id.to_string(), &entry.result.thumbnail)).collect();
-        for result in &mut self.report.results {
-            if let Some(thumbnail) = result.id.as_ref().and_then(|id| by_id.get(id)) {
-                result.thumbnail = (*thumbnail).clone();
-            }
-        }
-        return Ok(std::mem::take(&mut self.report));
+        return publish_report(self.report, &media, &previews, wallpapers, thumbs);
     }
 }
 
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+/// Downloaded media is already in job-owned scratch; its path is not a user
+/// reference. Keep new media/previews private until the main-thread job check.
+pub struct StagedDownload {
+    media: tempfile::TempDir,
+    thumbs: tempfile::TempDir,
+    report: Report,
+}
+
+impl StagedDownload {
+    pub async fn stage(
+        media_incoming: &Path,
+        thumb_incoming: &Path,
+        inputs: &[String],
+        policy: probe::Policy,
+    ) -> Result<Self, String> {
+        let media = tempfile::Builder::new()
+            .prefix("download-media-")
+            .tempdir_in(media_incoming)
+            .map_err(|error| error.to_string())?;
+        let thumbs = tempfile::Builder::new()
+            .prefix("download-thumbs-")
+            .tempdir_in(thumb_incoming)
+            .map_err(|error| error.to_string())?;
+        let report = super::run(inputs, media.path(), thumbs.path(), policy, Transfer::Move).await;
+        if report.imported.is_empty() {
+            return Err(report
+                .results
+                .into_iter()
+                .next()
+                .and_then(|result| result.reason)
+                .unwrap_or_else(|| "import failed".into()));
+        }
+        return Ok(Self { media, thumbs, report });
+    }
+    pub fn item_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+        return self.report.imported.iter().map(|entry| entry.item.id);
+    }
+    pub fn publish(self, wallpapers: &Path, thumbs: &Path) -> Result<Vec<crate::model::Item>, ImportError> {
+        let report = publish_report(self.report, self.media.path(), self.thumbs.path(), wallpapers, thumbs)?;
+        return Ok(report.imported.into_iter().map(|entry| entry.item).collect());
+    }
+}
+
+fn publish_report(
+    mut report: Report,
+    media: &Path,
+    previews: &Path,
+    wallpapers: &Path,
+    thumbs: &Path,
+) -> Result<Report, ImportError> {
+    let mut moves = Vec::new();
+    for imported in &mut report.imported {
+        let item = &mut imported.item;
+        let from = PathBuf::from(&item.path);
+        let id = item.id.to_string();
+        if from.parent() != Some(media) || from.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str()) {
+            return Err(ImportError::Staging);
+        }
+        let kind = fs::symlink_metadata(&from).map_err(|_| ImportError::Staging)?.file_type();
+        if !(kind.is_file() || (item.kind == ItemKind::Web && kind.is_dir())) {
+            return Err(ImportError::Staging);
+        }
+        let name = from.file_name().ok_or(ImportError::Staging)?;
+        let to = wallpapers.join(name);
+        moves.push((from, to.clone()));
+        item.path = to.to_string_lossy().into_owned();
+        let preview = thumb::file(previews, item.id);
+        match fs::symlink_metadata(&preview) {
+            Ok(metadata) if metadata.is_file() => {
+                let to = thumb::file(thumbs, item.id);
+                imported.result.thumbnail = Some(to.to_string_lossy().into_owned());
+                moves.push((preview, to));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => imported.result.thumbnail = None,
+            _ => return Err(ImportError::Staging),
+        }
+    }
+    // Preflight everything, then also use an atomic no-replace rename.
+    // An existing destination (even a broken symlink) is never overwritten.
+    for (_, to) in &moves {
+        if !matches!(fs::symlink_metadata(to), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            return Err(ImportError::Staging);
+        }
+    }
+    for (index, (from, to)) in moves.iter().enumerate() {
+        if rename_exclusive(from, to).is_err() {
+            for (source, published) in moves[..index].iter().rev() {
+                if rename_exclusive(published, source).is_err() {
+                    // Never delete an unknown/replaced destination to
+                    // recover a failed import. Leave it unreferenced.
+                    tracing::warn!("cannot roll back staged user import file");
+                }
+            }
+            return Err(ImportError::Staging);
+        }
+    }
+    // Update result thumbnails without changing input order/title/status.
+    let by_id: std::collections::BTreeMap<_, _> =
+        report.imported.iter().map(|entry| (entry.item.id.to_string(), &entry.result.thumbnail)).collect();
+    for result in &mut report.results {
+        if let Some(thumbnail) = result.id.as_ref().and_then(|id| by_id.get(id)) {
+            result.thumbnail = (*thumbnail).clone();
+        }
+    }
+    return Ok(report);
+}
+
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: both paths are owned, NUL-terminated C strings for this call.
@@ -300,6 +390,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::import::{ImportedItem, PathResult, PathStatus};
+    use crate::paths::{DirKind, Visibility};
 
     fn fixture() -> (tempfile::TempDir, Paths) {
         let temp = tempfile::tempdir().unwrap();

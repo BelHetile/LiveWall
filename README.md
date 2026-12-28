@@ -71,12 +71,12 @@ cd LiveWall
 - **Wallpaper Engine:** search the Workshop in the app, download scenes, videos and web wallpapers, and play them
   natively, without Windows or a virtual machine ([details](#wallpaper-engine)).
 - **Library:** add files and folders with a button or by dropping them on the library or the Dock icon (files are
-  copied into the library), or
+  copied by default; supported local media can also be linked without a copy), or
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
   New files land in the folder you are viewing. Folders (created private right away if you like, renamed,
   deleted and given an SF Symbol or your own image as icon from the folder menu), search, grid and list views;
   Delete removes the wallpaper under the pointer. Rename changes its library title, not the original filename;
-  Show in Finder reveals the currently accessible copy. Paste uses the selected import destination.
+  Show in Finder reveals the currently accessible file. Paste uses the selected import destination.
   Files already inside LiveWall's managed storage (including aliases) cannot be imported again; use the existing
   wallpaper or Move to Folder. External originals can still be imported again.
 - **Per-wallpaper settings:** **Fill, Fit, Stretch, Center** or **Custom** (position and zoom), volume, mute and
@@ -204,7 +204,8 @@ ln -s /Applications/LiveWall.app/Contents/MacOS/lwctl /usr/local/bin/lwctl
 ```
 pause  resume  toggle-pause  mute  unmute  next  previous  random  lock
 status  current  quit  spaces  windows  desktop  rules
-library {list,add [--folder ID],remove,rename,move}
+library {list,add [--folder ID],remove,rename,move,make-managed ID [--consent],relink ID PATH}
+storage {status,plan FOLDER,migrate PLAN_ID [--consent],cancel PLAN_ID}
 playlist {list,create,update,delete,assign,unassign}
 folder {create,rename,delete,lock,icon ID [symbol:NAME|image:FILE]}
 rotate ID [--turns 1|2|3]
@@ -253,22 +254,64 @@ lwctl next -t wipe --angle 90 --duration 0.8
 lwctl settings set '{"transition":{"kind":"grow","pos":"bottom-left"}}'
 ```
 
+## Library storage and external references
+
+**Change storage location.** In **Settings → General → Library → Location → Change…**, choose an existing folder
+outside LiveWall's storage. LiveWall reviews the exact new child directory, managed media size, and free space
+before asking for confirmation. Unlock private folders first and wait for imports, downloads, conversion and
+previews to finish. A fresh owner-marked `LiveWall Library-…` directory is created only after confirmation; the
+selected parent is not replaced or taken over. LiveWall copies and verifies the managed files into separate public
+and hidden private directories. It refuses incompatible permissions, inherited access ACLs, unsafe aliases, and
+missing space rather than sharing private bytes or overwriting another file. External references, settings,
+account/tools data, and caches are not moved.
+
+Follow the progress in Settings. Cancel before the manifest commits and the old library remains authoritative.
+When the move completes, **quit and reopen LiveWall** to use the new location. The old media is **retained as a
+backup**, not deleted automatically. If the disk is unavailable afterwards, reconnect it and reopen the app; do not
+remove the old backup or edit the storage marker/manifest manually. LiveWall will not silently create an empty
+replacement library on another volume. Keep both copies until the new storage has been checked.
+
+**Copy Added Files into Library** (on by default) affects future ordinary file imports only. Turn it off to add
+regular local images, GIFs or videos as read-only external references instead of duplicating their media. References
+cannot point to LiveWall's own storage, symlink or multiply-linked files, private destinations or unsupported
+project types. Turn copying back on for scene/web projects; Workshop, web downloads, and the separate lock-screen
+image import remain managed copies. LiveWall owns its thumbnail/still caches, not the referenced original.
+
+An unavailable/replaced original is skipped, rather than silently following a changed path. Use **Relink…** to
+select the original or another supported file of the same kind; the item ID and playlist memberships stay intact.
+In-place edits to a file with the same identity are rechecked. To rotate, optimize or move a reference to a private
+folder, choose **Make Managed Copy…** first. This makes an independent managed copy while the original stays where
+it is, including when you later make the copy private. Removing a reference removes it from the library, not the
+original. Private folders are a convenience lock, not disk encryption or an OS-level security boundary.
+
+The command-line equivalents are `lwctl storage plan FOLDER`, `lwctl storage migrate PLAN_ID --consent`,
+`lwctl storage status` (including progress and restart-required), and `lwctl storage cancel PLAN_ID`. Plans are
+short-lived and invalidated by library changes. After `restart-required`, use `lwctl quit` and reopen the app.
+`lwctl settings set '{"copy_added_files":false}'` selects reference imports;
+`lwctl library make-managed ITEM_ID --consent` and `lwctl library relink ITEM_ID PATH` perform the explicit actions.
+
 ## Data
 
-Everything lives in `~/Library/Application Support/LiveWall/`:
+The fixed control root is `~/Library/Application Support/LiveWall/`, also the default media location:
 
 | Path | Contents |
 | --- | --- |
-| `library.json` | wallpapers, folders, what is shown where |
+| `library.json` | wallpapers, folders, playlists, placements, managed media location |
 | `settings.json` | settings and hotkeys |
 | `swap-state.json` | your original desktop pictures, while LiveWall replaces them |
-| `Wallpapers/`, `Thumbs/`, `Stills/` | media (a web wallpaper is a folder), thumbnails, still frames |
-| `private/` | the same for locked folders (hidden, owner-only) |
+| `Thumbs/`, `Stills/` | app-owned thumbnails and still frames |
+| `private/` | hidden owner-only private caches and temporary staging |
+| `Wallpapers/`, `private/Wallpapers/` | default managed media (a web wallpaper is a folder) |
 | `Icons/` | folder icons made from your images |
 | `Wallpaper Engine/` | shaders and textures scenes share, from your copy of Wallpaper Engine |
 | `Tools/` | DepotDownloader, and your own ffmpeg, yt-dlp or deno, used before Homebrew's |
 | `Incoming/` | downloads in progress |
-| `private/Incoming/` | temporary ordinary imports, published only after validation |
+| `private/Incoming/` | temporary ordinary import previews, and media staging at the default location |
+
+When a custom location is committed, only managed media directories (`Wallpapers/`, `private/Wallpapers/`) and
+same-volume private media staging use the selected owned media root. The library manifest, fixed control-root
+lock, settings, tools, icons and image caches remain at the control root. Older media directories are retained
+until you decide what to do with the backup. External originals remain at their own paths.
 
 What web wallpapers remember is kept by WebKit in `~/Library/WebKit/io.github.belhetile.livewall/`, apart for each one,
 and goes when you remove the wallpaper.
@@ -278,6 +321,8 @@ and goes when you remove the wallpaper.
 Quit LiveWall from the menu bar (this puts your desktop picture back), then delete
 `/Applications/LiveWall.app`. To remove your wallpapers and settings too, delete
 `~/Library/Application Support/LiveWall` and `~/Library/WebKit/io.github.belhetile.livewall`.
+Custom managed storage and retained backups outside those paths are not removed automatically; review their exact
+locations separately if you choose to remove them. Do not delete the selected parent or your external originals.
 
 ## License
 

@@ -211,9 +211,13 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         wallpaper.setSubmenu(Some(&destinations));
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
-        menu.addItem(&stable("Preview Wallpaper", Action::Preview));
-        menu.addItem(&stable("Set as Lock Screen", Action::LockScreen));
-        let turnable = ui.library.items.get(index).is_some_and(|entry| entry.kind.turns());
+        let preview = stable("Preview Wallpaper", Action::Preview);
+        preview.setEnabled(source.playable);
+        menu.addItem(&preview);
+        let lock = stable("Set as Lock Screen", Action::LockScreen);
+        lock.setEnabled(source.playable);
+        menu.addItem(&lock);
+        let turnable = source.kind.turns() && !source.reference && source.playable;
         for (title, turns) in [("Rotate 90° Clockwise", 1), ("Rotate 90° Counterclockwise", 3)] {
             let rotate = stable(title, Action::Rotate { turns });
             rotate.setEnabled(turnable);
@@ -261,9 +265,20 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&stable("Rename…", Action::Rename));
-        menu.addItem(&stable("Show in Finder", Action::Finder));
+        let finder = stable("Show in Finder", Action::Finder);
+        finder.setEnabled(super::library_actions::finder_available(source.id));
+        menu.addItem(&finder);
+        if source.reference {
+            menu.addItem(&stable("Relink…", Action::Relink));
+            let copy = stable("Make Managed Copy…", Action::MakeManagedCopy);
+            copy.setEnabled(source.availability == crate::model::Availability::Available);
+            menu.addItem(&copy);
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&stable("Remove from Library…", Action::Delete));
+        menu.addItem(&stable(
+            if source.reference { "Remove Reference…" } else { "Remove from Library…" },
+            Action::Delete,
+        ));
         return Some(menu);
     });
 }

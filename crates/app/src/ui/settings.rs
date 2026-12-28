@@ -68,6 +68,7 @@ const FOCUSED: isize = 30;
 const LOW_POWER: isize = 31;
 const WINDOW_TINT: isize = 32;
 const MATURE_RESULTS: isize = 33;
+const COPY_ADDED: isize = 34;
 const TINT_OPTIONS: [(&str, &str); 3] =
     [("Original Colors", "original"), ("macOS Accent", "macos-accent"), ("LiveWall Theme", "theme")];
 const RELEASES: [(&str, u32); 5] = [
@@ -125,6 +126,7 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         (LOW_POWER, Input::Flag(on)) => patch(json!({ "pause_when_low_power": on })),
         (WINDOW_TINT, Input::Flag(on)) => patch(json!({ "appearance": { "tint_window": on } })),
         (MATURE_RESULTS, Input::Flag(on)) => patch(json!({ "workshop_show_mature_results": on })),
+        (COPY_ADDED, Input::Flag(on)) => patch(json!({ "copy_added_files": on })),
         (OPTIMIZE, Input::Flag(on)) => patch(json!({ "optimize_on_import": on })),
         (SOUND, Input::Flag(on)) => patch(json!({ "muted": !on })),
         (SHUFFLE, Input::Flag(on)) => patch(json!({ "shuffle": on })),
@@ -391,6 +393,7 @@ pub struct Settings {
     recorders: Vec<Retained<RecorderView>>,
     steam: SteamRows,
     updates: UpdateRows,
+    storage: super::storage_ui::Rows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
     placed: Cell<bool>,
@@ -421,6 +424,7 @@ impl UpdateRows {
 struct General {
     page: Retained<NSView>,
     updates: UpdateRows,
+    storage: super::storage_ui::Rows,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
 }
@@ -434,7 +438,7 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, mut switches, mut popups, updates } = general(mtm, location, target);
+        let General { page: general, mut switches, mut popups, updates, storage } = general(mtm, location, target);
         let (scenes, workshop, steam, scene_rate, listen, adaptive, mature) = scenes(mtm, target);
         popups.push(scene_rate);
         switches.extend([listen, adaptive, mature]);
@@ -507,6 +511,7 @@ impl Settings {
             recorders,
             steam,
             updates,
+            storage,
             tabs,
             height,
             placed: Cell::new(false),
@@ -515,6 +520,7 @@ impl Settings {
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
         self.updates.sync(self.window.mtm());
+        self.storage.sync();
         self.app_rules.refresh_apps();
         if let Some(tab) = tab
             .filter(|index| usize::try_from(*index).is_ok_and(|index| index < self.tabs.childViewControllers().count()))
@@ -579,6 +585,7 @@ impl Settings {
     }
 
     pub fn close(&self) {
+        super::storage_ui::cancel_for_parent(&self.window);
         if self.window.isVisible() {
             self.window.close();
         }
@@ -597,6 +604,10 @@ impl Settings {
         self.accent.setEnabled(custom);
         self.canvas.setEnabled(custom);
         self.delete_style.setEnabled(look.is_saved(look.theme));
+    }
+
+    pub fn sync_storage(&self) {
+        self.storage.sync();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -623,6 +634,7 @@ impl Settings {
                 LOW_POWER => flag("pause_when_low_power"),
                 WINDOW_TINT => values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true),
                 MATURE_RESULTS => flag("workshop_show_mature_results"),
+                COPY_ADDED => values.get("copy_added_files").and_then(Value::as_bool).unwrap_or(true),
                 OPTIMIZE => flag("optimize_on_import"),
                 SOUND => !flag("muted"),
                 TRANSITION => animate,
@@ -1009,12 +1021,11 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(mtm, "Language", None, &language),
         ],
     );
-    // Storage is managed by the app. Show the actual location and fixed import
-    // behavior as information rather than disabled decorative controls.
-    let place = widgets::raw_label(mtm, location, 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
-    place.setToolTip(Some(&widgets::raw(location)));
-    place.widthAnchor().constraintLessThanOrEqualToConstant(245.0).setActive(true);
-    let always = widgets::label(mtm, "Always", 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+    let storage = super::storage_ui::Rows::new(mtm, location, target);
+    let copy_added = switch(mtm, COPY_ADDED, target);
+    copy_added.setToolTip(Some(&widgets::ns(
+        "Off: reference future regular local public images, GIFs and videos. Turn copying on before adding other local types or importing into private folders. Downloads remain managed.",
+    )));
     let optimize = switch(mtm, OPTIMIZE, target);
     let frame_rate =
         choice(mtm, &FRAME_RATES.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), FRAME_RATE, target);
@@ -1022,8 +1033,14 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
         mtm,
         "Library",
         &[
-            line(mtm, "Location", None, &place),
-            line(mtm, "Copy Added Files into Library", None, &always),
+            line(mtm, "Location", None, &storage.location_control(mtm)),
+            storage.status_view(mtm),
+            line(
+                mtm,
+                "Copy Added Files into Library",
+                Some("Off: reference local public media. Other local imports require copying."),
+                &copy_added,
+            ),
             line(mtm, "Optimize on Import", Some("Convert videos that need it for smooth playback"), &optimize),
             line(mtm, "Frame Rate Limit", None, &frame_rate),
         ],
@@ -1032,7 +1049,8 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
     return General {
         page: page(mtm, &[&startup, &updates_card, &library]),
         updates,
-        switches: vec![login, open_library, dock, optimize],
+        storage,
+        switches: vec![login, open_library, dock, optimize, copy_added],
         popups: vec![language, frame_rate],
     };
 }
@@ -1413,6 +1431,7 @@ mod tint_tests {
                 (LOW_POWER, json!({"pause_when_low_power":on})),
                 (WINDOW_TINT, json!({"appearance":{"tint_window":on}})),
                 (MATURE_RESULTS, json!({"workshop_show_mature_results":on})),
+                (COPY_ADDED, json!({"copy_added_files":on})),
             ] {
                 let Some(Change::Patch(patch)) = change(tag, &Input::Flag(on)) else { panic!("missing setting patch") };
                 assert_eq!(patch, expected);

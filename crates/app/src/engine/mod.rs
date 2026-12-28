@@ -239,6 +239,42 @@ impl Engine {
         self.scene_files = folder;
     }
 
+    /// Refuse a media-root switch while a persistent still job can still
+    /// read old media. The caller also checks import/conversion/preview jobs.
+    pub fn storage_idle(&self) -> bool {
+        self.stills.idle() && !still::scene_preview_busy()
+    }
+
+    /// Release all live wallpaper windows, decoders, and path-bound timers
+    /// while preserving the system desktop's already-applied owned stills.
+    /// The caller can rebuild via `sync()` on a failed migration, or restart
+    /// after a successful manifest switch (old media is retained for rollback).
+    pub fn quiesce_storage(&mut self) -> bool {
+        if !self.storage_idle() {
+            return false;
+        }
+        self.stop();
+        self.finish_transitions_over(|_| true);
+        for video in self.nodes.values_mut().filter_map(Node::video_mut) {
+            video.release();
+        }
+        let keys: Vec<_> = self.surfaces.keys().cloned().collect();
+        for key in keys {
+            self.remove_surface(&key);
+        }
+        self.pending_starts.clear();
+        self.prune_orphans();
+        self.nodes.clear();
+        self.unload.clear();
+        self.wake.clear();
+        self.occlusion.clear();
+        self.catcher.take();
+        self.watch.take();
+        self.held = false;
+        self.playing = 0;
+        true
+    }
+
     pub fn stop(&mut self) {
         self.stills.cancel_scene_queue();
         for node in self.nodes.values_mut() {
@@ -324,6 +360,8 @@ impl Engine {
             node.layers_mut().clear();
         }
         self.prune_orphans();
+        self.unload.forget(item);
+        self.wake.forget(item);
     }
 
     pub fn on_video_loaded(
@@ -333,6 +371,15 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) -> bool {
+        if !library
+            .items
+            .iter()
+            .find(|entry| entry.id == item)
+            .is_some_and(|entry| entry.is_playable() && stills::reference_current(entry))
+        {
+            self.forget(item);
+            return false;
+        }
         if !self
             .nodes
             .get_mut(&item)
@@ -674,6 +721,9 @@ impl Engine {
 
     fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
         let entry = library.items.iter().find(|entry| entry.id == item)?;
+        if !entry.is_playable() || !stills::reference_current(entry) {
+            return None;
+        }
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         return match entry.kind {
             ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
@@ -750,6 +800,8 @@ mod tests {
             id: ItemId::nil(),
             kind: ItemKind::Video,
             path: "/a.mp4".into(),
+            storage: crate::model::MediaStorage::Managed,
+            availability: crate::model::Availability::Unknown,
             title: "a".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,

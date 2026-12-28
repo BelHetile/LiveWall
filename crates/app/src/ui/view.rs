@@ -43,6 +43,9 @@ pub struct Item {
     pub modes: BTreeMap<FillMode, Geometry>,
     pub changed: bool,
     pub playable: bool,
+    pub reference: bool,
+    pub availability: model::Availability,
+    pub source_fingerprint: Option<model::SourceFingerprint>,
     pub optimizable: bool,
     pub progress: Option<f64>,
     pub width: u32,
@@ -173,9 +176,13 @@ pub enum PlaylistBinding {
     Visible(PlaylistId),
 }
 
+// Independent privacy, lock assignment and playback projection flags.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Library {
     pub items: Vec<Item>,
     pub lock: Option<Lock>,
+    // Generic existence only; a sealed custom lock never exposes its item ID.
+    pub lock_explicit: bool,
     pub folders: Vec<String>,
     pub folder_ids: Vec<Uuid>,
     pub playlists: Vec<Playlist>,
@@ -291,13 +298,16 @@ impl Library {
         return match target {
             Target::All => self.find(Target::All),
             Target::Desktop(space) => self.effective(space),
-            Target::Lock => self.find(Target::Lock).or_else(|| self.effective(self.current)),
+            Target::Lock if self.lock_explicit => self.find(Target::Lock),
+            Target::Lock => self.effective(self.current),
         };
     }
 
     pub fn picture(&self, target: Target) -> Option<&NSImage> {
-        let own = self.lock.as_ref().filter(|_| target == Target::Lock).and_then(|lock| lock.image.as_deref());
-        return own.or_else(|| self.shown(target).and_then(|index| self.items[index].image.as_deref()));
+        if target == Target::Lock && self.lock_explicit {
+            return self.lock.as_ref().and_then(|lock| lock.image.as_deref());
+        }
+        return self.shown(target).and_then(|index| self.items[index].image.as_deref());
     }
 
     pub fn position(&self, id: ItemId) -> Option<usize> {
@@ -316,9 +326,9 @@ impl Library {
 
 #[derive(Default)]
 pub struct Thumbs {
-    images: HashMap<ItemId, (SystemTime, Retained<NSImage>)>,
+    images: HashMap<ItemId, (PathBuf, SystemTime, Retained<NSImage>)>,
     lock: Option<(PathBuf, Retained<NSImage>)>,
-    requested: HashSet<ItemId>,
+    requested: HashMap<ItemId, PathBuf>,
     weights: HashMap<ItemId, (Option<SystemTime>, u64)>,
 }
 
@@ -330,40 +340,73 @@ impl Thumbs {
     }
 
     fn image(&mut self, app: &App, item: &model::Item) -> Option<Retained<NSImage>> {
-        let file = thumb::file(&app.paths().dir_for(DirKind::Thumbs, app.library().visibility(item)), item.id);
-        let Ok(stamp) = fs::metadata(&file).and_then(|meta| meta.modified()) else {
-            if self.requested.insert(item.id) {
+        if !source_available(item.is_external(), item.availability) {
+            self.images.remove(&item.id);
+            self.requested.remove(&item.id);
+            return None;
+        }
+        let file = thumb::item_file(&app.paths().dir_for(DirKind::Thumbs, app.library().visibility(item)), item);
+        let Ok(stamp) = fs::symlink_metadata(&file).and_then(|meta| {
+            if meta.is_file() { meta.modified() } else { Err(std::io::Error::other("not a regular thumbnail")) }
+        }) else {
+            self.images.remove(&item.id);
+            if self.requested.get(&item.id) != Some(&file) {
+                self.requested.insert(item.id, file);
                 app.ensure_thumbnail(item);
             }
             return None;
         };
-        if let Some((seen, image)) = self.images.get(&item.id)
+        if let Some((cached, seen, image)) = self.images.get(&item.id)
+            && *cached == file
             && *seen == stamp
         {
             return Some(image.clone());
         }
         let image = load(&file)?;
-        self.images.insert(item.id, (stamp, image.clone()));
-        return Some(image);
+        self.images.insert(item.id, (file, stamp, image.clone()));
+        Some(image)
     }
 
     // Counting the files of a folder takes a while, so it is done once per change.
-    fn weight(&mut self, item: &model::Item) -> (Option<SystemTime>, u64) {
-        let Ok(note) = fs::metadata(&item.path) else { return (None, 0) };
+    fn weight(&mut self, app: &App, item: &model::Item) -> (Option<SystemTime>, u64) {
+        // Never follow a serialized external/forged directory. Verify the
+        // current managed UUID path and owner before even reading its size.
+        if item.is_external() || !source_available(false, item.availability) {
+            self.weights.remove(&item.id);
+            return (None, 0);
+        }
+        let Ok(path) = app.paths().managed_item_path(item, app.library().visibility(item)) else {
+            self.weights.remove(&item.id);
+            return (None, 0);
+        };
+        let Ok(note) = fs::symlink_metadata(&path) else { return (None, 0) };
         let modified = note.modified().ok();
         if !note.is_dir() {
             return (modified, note.len());
         }
         let known = self.weights.get(&item.id).copied().filter(|(seen, _)| *seen == modified);
         return known.unwrap_or_else(|| {
-            let counted = (modified, scene::bundle::weight(Path::new(&item.path)));
+            let counted = (modified, scene::bundle::weight(&path));
             self.weights.insert(item.id, counted);
             return counted;
         });
     }
 
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
-        let key = still::item_key(item, still::mtime_secs(&item.path), f64::from(time));
+        if !source_available(item.is_external(), item.availability) {
+            self.lock = None;
+            return None;
+        }
+        let mtime = if let Some(fingerprint) = item.source_fingerprint() {
+            fingerprint.modified.seconds
+        } else {
+            let Ok(path) = app.paths().managed_item_path(item, app.library().visibility(item)) else {
+                self.lock = None;
+                return None;
+            };
+            still::mtime_secs(&path.to_string_lossy())
+        };
+        let key = still::item_key(item, mtime, f64::from(time));
         let file = still::cache_file(&app.paths().dir_for(DirKind::Stills, app.library().visibility(item)), &key);
         if let Some((_, image)) = self.lock.as_ref().filter(|(known, _)| *known == file) {
             return Some(image.clone());
@@ -377,13 +420,29 @@ impl Thumbs {
         let known: HashSet<ItemId> = shown.iter().map(|item| item.id).collect();
         self.images.retain(|id, _| known.contains(id));
         self.weights.retain(|id, _| known.contains(id));
-        self.requested.retain(|id| known.contains(id));
+        self.requested.retain(|id, _| known.contains(id));
     }
+}
+
+fn source_available(external: bool, availability: model::Availability) -> bool {
+    availability != model::Availability::Unavailable && (!external || availability == model::Availability::Available)
+}
+
+fn fingerprint_time(time: model::FileTime) -> Option<SystemTime> {
+    use std::time::Duration;
+    let whole = Duration::from_secs(time.seconds.unsigned_abs());
+    let nanos = Duration::from_nanos(u64::from(time.nanoseconds));
+    let base = if time.seconds >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(whole)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(whole)
+    }?;
+    base.checked_add(nanos)
 }
 
 const MENU_ICON: f64 = 16.0;
 
-pub fn icon_image(icon: &str, icons_dir: &std::path::Path, size: f64) -> Option<Retained<NSImage>> {
+pub fn icon_image(icon: &str, icons_dir: &Path, size: f64) -> Option<Retained<NSImage>> {
     let image = match model::Icon::parse(icon)? {
         model::Icon::Symbol(name) => widgets::symbol(name, size * 0.8)?,
         model::Icon::Image(file) => load(&icons_dir.join(file))?,
@@ -395,7 +454,10 @@ pub fn icon_image(icon: &str, icons_dir: &std::path::Path, size: f64) -> Option<
     return Some(image);
 }
 
-fn load(file: &std::path::Path) -> Option<Retained<NSImage>> {
+fn load(file: &Path) -> Option<Retained<NSImage>> {
+    if !fs::symlink_metadata(file).is_ok_and(|note| note.is_file()) {
+        return None;
+    }
     return NSImage::initWithContentsOfFile(NSImage::alloc(), &widgets::raw(&file.to_string_lossy()));
 }
 
@@ -423,12 +485,28 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 || item.speed.to_bits() != defaults.speed.to_bits()
                 || !item.muted
                 || item.mode != FillMode::Fill
-                || item.modes.values().any(|stored| *stored != Geometry::default())
-                || !item.properties.is_empty();
+                || item.modes.values().any(|stored| *stored != Geometry::default());
             let scene = item.kind == ItemKind::Scene;
-            let (modified, bytes) = if artwork { thumbs.weight(item) } else { (None, 0) };
-            let problem =
-                if scene && !files { Some(Problem::NoFiles) } else { app.problem(item.id).map(Problem::Failed) };
+            let fingerprint = item.source_fingerprint().copied();
+            let available = source_available(item.is_external(), item.availability);
+            // Linked sources are validated by the reference worker, not by
+            // synchronously stat'ing the entire library on every UI refresh.
+            let (modified, bytes) = if !available {
+                (None, 0)
+            } else if let Some(fingerprint) = fingerprint {
+                (fingerprint_time(fingerprint.modified), fingerprint.size)
+            } else if artwork {
+                thumbs.weight(app, item)
+            } else {
+                (None, 0)
+            };
+            let problem = if item.availability == model::Availability::Unavailable {
+                Some(Problem::Failed("The wallpaper file is missing or is no longer safe to access.".into()))
+            } else if scene && !files {
+                Some(Problem::NoFiles)
+            } else {
+                app.problem(item.id).map(Problem::Failed)
+            };
             return Item {
                 id: item.id,
                 title: item.title.clone(),
@@ -448,9 +526,14 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 },
                 modes: item.modes.clone(),
                 changed,
-                playable: item.playable,
-                optimizable: item.needs_optimize,
-                progress: item.needs_optimize.then(|| app.optimize_progress(item.id)).flatten(),
+                playable: item.is_playable(),
+                reference: item.is_external(),
+                availability: item.availability,
+                source_fingerprint: fingerprint,
+                optimizable: available && !item.is_external() && item.needs_optimize,
+                progress: (available && !item.is_external() && item.needs_optimize)
+                    .then(|| app.optimize_progress(item.id))
+                    .flatten(),
                 width: item.width,
                 height: item.height,
                 fps: item.fps,
@@ -544,6 +627,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
     return Library {
         items,
         lock,
+        lock_explicit: placement.lock.is_some(),
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         folder_ids,
         playlists,
@@ -581,19 +665,30 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_sources_never_authorize_artwork_or_metadata() {
+        use model::Availability::{Available, Unavailable, Unknown};
+        assert!(!source_available(false, Unavailable));
+        assert!(!source_available(true, Unavailable));
+        assert!(!source_available(true, Unknown));
+        assert!(source_available(true, Available));
+        assert!(source_available(false, Available));
+        assert!(source_available(false, Unknown));
+    }
+
+    #[test]
     fn closing_library_drops_artwork_but_keeps_thumbnail_job_bookkeeping() {
         let id = Uuid::new_v4();
         let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
         let mut thumbs = Thumbs::default();
-        thumbs.images.insert(id, (SystemTime::UNIX_EPOCH, image.clone()));
+        thumbs.images.insert(id, (PathBuf::from("thumb"), SystemTime::UNIX_EPOCH, image.clone()));
         thumbs.lock = Some((PathBuf::from("still"), image));
-        thumbs.requested.insert(id);
+        thumbs.requested.insert(id, PathBuf::from("thumb"));
         thumbs.weights.insert(id, (Some(SystemTime::UNIX_EPOCH), 42));
 
         thumbs.release_artwork();
         assert!(thumbs.images.is_empty());
         assert!(thumbs.lock.is_none());
-        assert!(thumbs.requested.contains(&id));
+        assert!(thumbs.requested.contains_key(&id));
         assert_eq!(thumbs.weights[&id].1, 42);
     }
 }

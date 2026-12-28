@@ -1,0 +1,916 @@
+//! External references are read-only sources, not managed assets. A transient
+//! unavailability never removes their UUID, options, or playlist membership.
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+
+use objc2::rc::Retained;
+use objc2_foundation::NSTimer;
+use proto::{ErrorCode, Response, ResponseBody};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use super::{AddReport, App, Event, LOCKED, NO_SUCH_ITEM, ok, parse_item, post};
+use crate::control::commit_manifest;
+use crate::import::{self, ImportError, StagedReferences, StagedUserImport};
+use crate::media::thumb;
+use crate::model::{Availability, FolderId, Item, ItemId, ItemKind, LockAssignment, SourceFingerprint};
+use crate::paths::Visibility;
+use crate::platform::{cancel_timer, schedule_timer};
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_PENDING: usize = 16;
+const MANAGED_ONLY: &str =
+    "Make a managed copy of this reference before changing its media or keeping it in a private folder.";
+
+#[derive(Default)]
+pub(super) struct ReferenceWork {
+    pending: RefCell<HashSet<ItemId>>,
+    checked: RefCell<HashMap<ItemId, Instant>>,
+    mutations: HashSet<ItemId>,
+    timer: Option<Retained<NSTimer>>,
+    lock_intent: Option<Uuid>,
+    scan_cursor: usize,
+    manual_scan_cursor: usize,
+    invalidated: HashSet<ItemId>,
+}
+
+pub enum Observed {
+    Unchanged,
+    Reprobed(StagedReferences),
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceKey {
+    id: ItemId,
+    path: String,
+    fingerprint: SourceFingerprint,
+}
+
+impl ReferenceKey {
+    fn capture(item: &Item) -> Option<Self> {
+        Some(Self { id: item.id, path: item.path.clone(), fingerprint: *item.source_fingerprint()? })
+    }
+    fn matches(&self, item: &Item) -> bool {
+        self.id == item.id && self.path == item.path && item.source_fingerprint() == Some(&self.fingerprint)
+    }
+}
+
+fn normalized_sample_time(kind: ItemKind, duration: f64, time: f32) -> f32 {
+    if matches!(kind, ItemKind::Video | ItemKind::Gif)
+        && duration.is_finite()
+        && duration > 0.0
+        && time.is_finite()
+        && time >= 0.0
+        && f64::from(time) < duration
+    {
+        time
+    } else {
+        0.0
+    }
+}
+
+fn normalize_assignment_samples(placement: &mut crate::model::Placement, item: &Item) {
+    for lock in [&mut placement.lock, &mut placement.shortcut_lock_back].into_iter().flatten() {
+        if lock.item == item.id {
+            lock.time = normalized_sample_time(item.kind, item.duration, lock.time);
+        }
+    }
+}
+
+// A fresh media probe replaces only the media/source fields. All existing
+// wallpaper identity, user settings, folder and named playlist references stay.
+fn preserve(mut media: Item, old: &Item) -> Item {
+    media.id = old.id;
+    media.title.clone_from(&old.title);
+    media.added_at = old.added_at;
+    media.folder = old.folder;
+    media.mode = old.mode;
+    media.modes.clone_from(&old.modes);
+    media.volume = old.volume;
+    media.speed = old.speed;
+    media.muted = old.muted;
+    media.still_time = normalized_sample_time(media.kind, media.duration, old.still_time);
+    media.hotkey.clone_from(&old.hotkey);
+    media.properties.clone_from(&old.properties);
+    media.workshop = old.workshop;
+    media
+}
+
+fn single(report: import::Report, kind: ItemKind) -> Result<Item, Response> {
+    let mut items = report.imported.into_iter();
+    let item = items
+        .next()
+        .map(|imported| imported.item)
+        .ok_or_else(|| Response::err(ErrorCode::Media, "The selected file is not a supported playable source."))?;
+    if item.kind != kind || items.next().is_some() {
+        return Err(Response::err(ErrorCode::Invalid, "Select one file of the same wallpaper type."));
+    }
+    Ok(item)
+}
+
+fn bounded_candidates(ids: &[ItemId], states: &HashMap<ItemId, Availability>, cursor: usize) -> Vec<ItemId> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let cursor = cursor % ids.len();
+    let ordered = || ids[cursor..].iter().chain(&ids[..cursor]).copied();
+    let mut checked = HashSet::new();
+    ordered()
+        .filter(|id| states.get(id) == Some(&Availability::Unknown))
+        .chain(ordered().filter(|id| states.get(id) == Some(&Availability::Unavailable)))
+        .filter(|id| checked.insert(*id))
+        .take(MAX_PENDING)
+        .collect()
+}
+
+fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
+    item.kind.supports_reference()
+        && item.source_fingerprint().is_some_and(|expected| {
+            if item.availability == Availability::Available {
+                import::reference_matches(Path::new(&item.path), expected)
+            } else {
+                import::validate_reference(paths, item).is_ok_and(|observed| observed.fingerprint == *expected)
+            }
+        })
+}
+
+impl App {
+    pub(super) fn validate_startup_sources(&mut self) {
+        let private: HashSet<_> =
+            self.library.folders.iter().filter(|folder| folder.locked).map(|folder| folder.id).collect();
+        for item in &mut self.library.items {
+            if item.is_external() {
+                // References use an independent availability probe after load.
+                // A reference illegally placed into a sealed folder must never render.
+                item.availability = if item.folder.is_some_and(|id| private.contains(&id)) {
+                    Availability::Unavailable
+                } else {
+                    Availability::Unknown
+                };
+            } else {
+                let visibility = Visibility::from(item.folder.is_some_and(|id| private.contains(&id)));
+                item.availability = if self.paths.managed_item_path(item, visibility).is_ok() {
+                    Availability::Available
+                } else {
+                    Availability::Unavailable
+                };
+            }
+        }
+    }
+
+    pub(super) fn reference_jobs_idle(&self) -> bool {
+        self.references.pending.borrow().is_empty() && self.references.mutations.is_empty()
+    }
+
+    pub(super) fn stop_reference_checks(&mut self) {
+        cancel_timer(self.references.timer.take());
+    }
+
+    pub fn request_reference_checks(&self, ids: &[ItemId]) {
+        if self.storage_busy() {
+            return;
+        }
+        let now = Instant::now();
+        let mut pending = self.references.pending.borrow_mut();
+        let checked = self.references.checked.borrow();
+        let external: HashMap<_, _> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.is_external() && !self.library.is_private(item))
+            .map(|item| (item.id, item))
+            .collect();
+        for id in ids {
+            if pending.len() >= MAX_PENDING {
+                break;
+            }
+            if pending.contains(id)
+                || self.references.mutations.contains(id)
+                || checked.get(id).is_some_and(|time| now.saturating_duration_since(*time) < CHECK_INTERVAL)
+            {
+                continue;
+            }
+            let Some(item) = external.get(id).map(|item| (*item).clone()) else {
+                continue;
+            };
+            let Some(key) = ReferenceKey::capture(&item) else { continue };
+            if !pending.insert(*id) {
+                continue;
+            }
+            let paths = self.paths.clone();
+            let policy = self.probe_policy();
+            self.handle.spawn(async move {
+                let paths_for_check = paths.clone();
+                let item_for_check = item.clone();
+                let found =
+                    tokio::task::spawn_blocking(move || import::validate_reference(&paths_for_check, &item_for_check))
+                        .await;
+                let result = match found {
+                    Ok(Ok(snapshot)) if snapshot.fingerprint == key.fingerprint => Observed::Unchanged,
+                    Ok(Ok(snapshot)) => match StagedReferences::stage(paths, vec![snapshot.path], policy).await {
+                        Ok(staged) => Observed::Reprobed(staged),
+                        Err(_) => Observed::Unavailable,
+                    },
+                    _ => Observed::Unavailable,
+                };
+                post(Event::ReferenceChecked { key, result });
+            });
+        }
+    }
+
+    pub(super) fn refresh_active_references(&mut self) {
+        if self.storage_busy() || self.stopped {
+            return;
+        }
+        let external: HashSet<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.is_external() && !self.library.is_private(item))
+            .map(|item| item.id)
+            .collect();
+        if external.is_empty() {
+            self.stop_reference_checks();
+            return;
+        }
+        let mut active = Vec::new();
+        active.extend(self.library.placement.default.item);
+        if let Some(space) = self.current_space() {
+            active.extend(self.library.placement.spaces.get(&space).and_then(|entry| entry.item));
+        }
+        active.extend(self.library.placement.lock.map(|lock| lock.item));
+        active.retain(|id| external.contains(id));
+        let target = self.current_target();
+        let assignment = match &target {
+            proto::ApplyTarget::Default => Some(&self.library.placement.default),
+            proto::ApplyTarget::Space { space } => self.library.placement.spaces.get(space),
+        };
+        let mut scan = Vec::new();
+        if let Some(list) = assignment.and_then(|entry| entry.playlist).and_then(|id| self.library.playlist(id)) {
+            if self.unlocked || !self.library.playlist_private(list.id) {
+                active.extend(self.scheduled_playlist_member(list.id).filter(|id| external.contains(id)));
+                scan.extend(list.items.iter().copied().filter(|id| external.contains(id)));
+            }
+        } else if matches!(target, proto::ApplyTarget::Default) && self.settings.auto_rotate {
+            scan.extend(self.library.items.iter().filter(|item| external.contains(&item.id)).map(|item| item.id));
+        }
+        let any = !active.is_empty() || !scan.is_empty();
+        let len = scan.len();
+        if len > 0 {
+            let start = self.references.scan_cursor % len;
+            active.extend((0..len.min(MAX_PENDING)).map(|offset| scan[(start + offset) % len]));
+            self.references.scan_cursor = (start + MAX_PENDING) % len;
+        }
+        self.request_reference_checks(&active);
+        match (any, self.references.timer.is_some()) {
+            (true, false) => {
+                self.references.timer =
+                    Some(schedule_timer(CHECK_INTERVAL.as_secs_f64(), true, || Event::ReferenceTick));
+            }
+            (false, true) => self.stop_reference_checks(),
+            _ => {}
+        }
+    }
+
+    // Revalidate one candidate at the actual render/selection boundary. No
+    // full-library file stat scan is performed as part of rotation.
+    pub(super) fn source_ready(&mut self, id: ItemId) -> bool {
+        if self.storage_busy() {
+            return false;
+        }
+        let Some(item) = self.library.items.iter().find(|item| item.id == id) else { return false };
+        let valid = if item.is_external() {
+            !self.library.is_private(item) && reference_source_valid(&self.paths, item)
+        } else {
+            self.paths.managed_item_path(item, self.library.visibility(item)).is_ok()
+        };
+        let external = item.is_external();
+        let desired = if valid { Availability::Available } else { Availability::Unavailable };
+        let previous = item.availability;
+        if let Some(item) = self.library.items.iter_mut().find(|item| item.id == id) {
+            item.availability = desired;
+        }
+        if !valid {
+            let newly_invalidated = self.references.invalidated.insert(id);
+            self.engine.forget(id);
+            let active = self.library.placement.default.item == Some(id)
+                || self.library.placement.spaces.values().any(|entry| entry.item == Some(id))
+                || self.library.placement.lock.is_some_and(|lock| lock.item == id);
+            if active && (newly_invalidated || previous != desired) {
+                self.reapply();
+            }
+            if external {
+                self.references.checked.borrow_mut().remove(&id);
+                self.request_reference_checks(&[id]);
+            }
+        }
+        if valid {
+            self.references.invalidated.remove(&id);
+        }
+        if previous != desired {
+            crate::ui::changed();
+        }
+        self.library.items.iter().find(|item| item.id == id).is_some_and(Item::is_playable)
+    }
+
+    pub(super) fn check_list_references(&mut self) {
+        // Explicit CLI/UI list queries validate a bounded first batch now and
+        // enqueue further visible metadata checks asynchronously.
+        let ids: Vec<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.is_external() && !self.library.is_private(item))
+            .map(|item| item.id)
+            .collect();
+        for id in ids.iter().take(MAX_PENDING) {
+            self.source_ready(*id);
+        }
+        self.request_reference_checks(&ids);
+    }
+
+    pub(super) fn prepare_reference_candidates(&mut self, ids: &[ItemId]) {
+        let states: HashMap<_, _> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| {
+                item.is_external() && !self.library.is_private(item) && item.availability != Availability::Available
+            })
+            .map(|item| (item.id, item.availability))
+            .collect();
+        let chosen = bounded_candidates(ids, &states, self.references.manual_scan_cursor);
+        if !ids.is_empty() {
+            self.references.manual_scan_cursor = (self.references.manual_scan_cursor + MAX_PENDING) % ids.len();
+        }
+        for id in chosen {
+            self.source_ready(id);
+        }
+        self.request_reference_checks(ids);
+    }
+
+    pub(super) fn reference_checked(&mut self, key: &ReferenceKey, result: Observed) {
+        self.references.pending.borrow_mut().remove(&key.id);
+        self.references.checked.borrow_mut().insert(key.id, Instant::now());
+        if self.storage_busy() || self.references.mutations.contains(&key.id) {
+            return;
+        }
+        let Some(old) =
+            self.library.items.iter().find(|item| key.matches(item) && !self.library.is_private(item)).cloned()
+        else {
+            return;
+        };
+        let desired = match result {
+            Observed::Unchanged if import::reference_matches(Path::new(&key.path), &key.fingerprint) => {
+                Availability::Available
+            }
+            Observed::Reprobed(staged) => {
+                let replacement = staged.publish(&self.paths).ok().and_then(|report| single(report, old.kind).ok());
+                if let Some(media) = replacement.filter(|item| {
+                    item.path == old.path
+                        && item.source_fingerprint().is_some_and(|new| new.identity == key.fingerprint.identity)
+                }) {
+                    let updated = preserve(media, &old);
+                    if self.commit_reference(&old, updated).is_ok() {
+                        return;
+                    }
+                }
+                Availability::Unavailable
+            }
+            _ => Availability::Unavailable,
+        };
+        if old.availability != desired {
+            if let Some(item) = self.library.items.iter_mut().find(|item| key.matches(item)) {
+                item.availability = desired;
+            }
+            if desired == Availability::Available {
+                self.references.invalidated.remove(&key.id);
+            } else {
+                self.references.invalidated.insert(key.id);
+            }
+            self.engine.forget(key.id);
+            if self.repair_playlist_assignments() {
+                self.persist_library();
+            }
+            self.restart_rotation();
+            self.reapply();
+            crate::ui::changed();
+        }
+    }
+
+    fn commit_reference(&mut self, old: &Item, replacement: Item) -> Result<Response, Response> {
+        let mut next = self.library.clone();
+        let Some(item) = next
+            .items
+            .iter_mut()
+            .find(|item| item.id == old.id && item.storage == old.storage && item.path == old.path)
+        else {
+            return Err(Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."));
+        };
+        *item = replacement;
+        normalize_assignment_samples(&mut next.placement, item);
+        match commit_manifest(&self.paths.library_file(), &next) {
+            Ok(()) => self.library = next,
+            Err(error) if error.replaced => {
+                // Manifest may already contain the new source. Never save the
+                // stale old metadata over it; both source versions stay intact.
+                self.library = next;
+                self.engine.forget(old.id);
+                self.reapply();
+                crate::ui::changed();
+                return Err(Response::err(ErrorCode::Internal, "Cannot fully synchronize the updated library."));
+            }
+            Err(_) => return Err(Response::err(ErrorCode::Internal, "Cannot save the updated library.")),
+        }
+        // Fingerprint-versioned thumb files and stills prevent stale workers
+        // from showing the previous data; cleanup only app-owned UUID caches.
+        if self.library.items.iter().find(|item| item.id == old.id).is_some_and(Item::is_external) {
+            let _ = thumb::discard_owned(&self.paths.thumbs_dir(), old.id);
+        }
+        self.references.invalidated.remove(&old.id);
+        self.engine.forget(old.id);
+        if self.repair_playlist_assignments() {
+            self.persist_library();
+        }
+        self.restart_rotation();
+        self.reapply();
+        crate::ui::changed();
+        Ok(ok(&json!({"item":old.id.to_string()})))
+    }
+
+    pub(super) fn start_make_managed(&mut self, id: &str, consent: bool, reply: oneshot::Sender<Response>) {
+        if !consent {
+            let _ = reply.send(Response::err(
+                ErrorCode::ConsentRequired,
+                "Confirm making a managed copy; the original stays where it is.",
+            ));
+            return;
+        }
+        let (old, key) = match self.reference_for_mutation(id) {
+            Ok(value) => value,
+            Err(response) => {
+                let _ = reply.send(response);
+                return;
+            }
+        };
+        if !self.references.mutations.insert(old.id) {
+            let _ = reply.send(Response::err(ErrorCode::Busy, "A reference operation is already running."));
+            return;
+        }
+        let paths = self.paths.clone();
+        let policy = self.probe_policy();
+        self.handle.spawn(async move {
+            let staged = import::stage_managed_copy(paths, old, policy).await;
+            post(Event::MakeManagedReady { key, staged, reply });
+        });
+    }
+
+    pub(super) fn start_relink(&mut self, id: &str, path: String, reply: oneshot::Sender<Response>) {
+        let (old, key) = match self.reference_for_mutation(id) {
+            Ok(value) => value,
+            Err(response) => {
+                let _ = reply.send(response);
+                return;
+            }
+        };
+        if !self.references.mutations.insert(old.id) {
+            let _ = reply.send(Response::err(ErrorCode::Busy, "A reference operation is already running."));
+            return;
+        }
+        let paths = self.paths.clone();
+        let policy = self.probe_policy();
+        self.handle.spawn(async move {
+            let staged = StagedReferences::stage(paths, vec![path], policy).await;
+            post(Event::RelinkReady { key, staged, reply });
+        });
+    }
+
+    fn reference_for_mutation(&self, id: &str) -> Result<(Item, ReferenceKey), Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
+        let id = parse_item(id)?;
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
+        }
+        let old = self
+            .library
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+            .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+        let key = ReferenceKey::capture(&old)
+            .ok_or_else(|| Response::err(ErrorCode::Invalid, "This wallpaper is already managed."))?;
+        if self.library.is_private(&old) {
+            return Err(Response::err(ErrorCode::Invalid, MANAGED_ONLY));
+        }
+        Ok((old, key))
+    }
+
+    fn mutation_target(&self, key: &ReferenceKey) -> Result<Item, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
+        self.library
+            .items
+            .iter()
+            .find(|item| key.matches(item) && !self.library.is_private(item))
+            .cloned()
+            .ok_or_else(|| Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."))
+    }
+
+    pub(super) fn finish_make_managed(
+        &mut self,
+        key: &ReferenceKey,
+        staged: Result<StagedUserImport, ImportError>,
+        reply: oneshot::Sender<Response>,
+    ) {
+        self.references.mutations.remove(&key.id);
+        let result = (|| -> Result<Response, Response> {
+            let old = self.mutation_target(key)?;
+            let staged = staged.map_err(ImportError::response)?;
+            if !staged.is_single_kind(old.kind) {
+                return Err(Response::err(ErrorCode::Media, "Cannot copy this wallpaper type."));
+            }
+            // Old public reference variants must not outlive a conversion which
+            // could subsequently be placed in a private folder.
+            thumb::discard_owned(&self.paths.thumbs_dir(), old.id)
+                .map_err(|_| Response::err(ErrorCode::Internal, "Cannot clear reference artwork before conversion."))?;
+            let report = staged
+                .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
+                .map_err(ImportError::response)?;
+            let media = single(report, old.kind)?;
+            let managed = preserve(media, &old);
+            let result = self.commit_reference(&old, managed.clone());
+            if result.is_err() && self.library.items.iter().any(|item| key.matches(item)) {
+                // The old reference is still authoritative, so remove only the
+                // exact new owned UUID output. Never touch the external source.
+                super::discard_media(&self.paths, &managed);
+            }
+            result
+        })();
+        let _ = reply.send(result.unwrap_or_else(|error| error));
+    }
+
+    pub(super) fn finish_relink(
+        &mut self,
+        key: &ReferenceKey,
+        staged: Result<StagedReferences, ImportError>,
+        reply: oneshot::Sender<Response>,
+    ) {
+        self.references.mutations.remove(&key.id);
+        let result = (|| -> Result<Response, Response> {
+            let old = self.mutation_target(key)?;
+            let media = single(
+                staged.map_err(ImportError::response)?.publish(&self.paths).map_err(ImportError::response)?,
+                old.kind,
+            )?;
+            self.commit_reference(&old, preserve(media, &old))
+        })();
+        let _ = reply.send(result.unwrap_or_else(|error| error));
+    }
+
+    pub(super) fn finish_reference_import(
+        &mut self,
+        staged: Result<StagedReferences, ImportError>,
+        folder: Option<FolderId>,
+    ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if let Err((code, message)) =
+            super::finish_import_destination(&self.library, self.unlocked, folder, Visibility::Public)
+        {
+            return Response::err(code, message);
+        }
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(error) => return error.response(),
+        };
+        if staged.item_ids().any(|id| self.library.items.iter().any(|item| item.id == id)) {
+            return ImportError::Staging.response();
+        }
+        let report = match staged.publish(&self.paths) {
+            Ok(report) => report,
+            Err(error) => return error.response(),
+        };
+        let added = report.imported.len();
+        let items = report
+            .imported
+            .into_iter()
+            .map(|imported| {
+                let mut item = imported.item;
+                item.folder = folder;
+                item
+            })
+            .collect();
+        self.add_items(items);
+        ok(&AddReport { added, skipped: report.skipped, results: &report.results })
+    }
+
+    pub fn reset_view_properties(&mut self, id: ItemId) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        let Some(item) = self.library.items.iter_mut().find(|item| item.id == id) else {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        };
+        item.volume = self.settings.volume;
+        item.speed = self.settings.speed;
+        item.muted = true;
+        item.mode = proto::FillMode::Fill;
+        item.modes.clear();
+        self.persist_library();
+        self.reapply();
+        ok(&json!({"item":id}))
+    }
+
+    pub fn reset_author_properties(&mut self, id: ItemId) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        let Some(candidate) = self.library.items.iter().find(|item| item.id == id) else {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        };
+        let Ok(path) = self.paths.managed_item_path(candidate, self.library.visibility(candidate)) else {
+            return Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.");
+        };
+        let Some(item) = self.library.items.iter_mut().find(|item| item.id == id) else {
+            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        };
+        if !item.kind.has_settings() || item.is_external() {
+            return Response::err(ErrorCode::Invalid, "This wallpaper has no author properties.");
+        }
+        let Ok(bundle) = scene::bundle::cover(&path) else {
+            return Response::err(ErrorCode::Media, "Cannot read the author properties.");
+        };
+        self.pending_property_assets.retain(|(item, _), _| *item != id);
+        let changed = std::mem::take(&mut item.properties);
+        let project = bundle.project;
+        for property in &project.properties {
+            if let Some(value) = changed.get(&property.name) {
+                if property.is_given() {
+                    scene::page::discard(&path, value);
+                }
+                self.engine.set_property(id, &property.name, &property.value);
+            }
+        }
+        self.persist_library();
+        self.reapply();
+        ok(&json!({"item":id}))
+    }
+
+    pub fn set_lock_checked(
+        &mut self,
+        id: Option<ItemId>,
+        time: Option<f32>,
+        expected_path: Option<&str>,
+        expected_modified: Option<SystemTime>,
+    ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if let Some(id) = id {
+            if !self.unlocked && self.library.is_private_id(id) {
+                return Response::err(ErrorCode::Locked, LOCKED);
+            }
+            let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
+                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+            };
+            if expected_modified.is_none()
+                || expected_path != Some(item.path.as_str())
+                || std::fs::metadata(&item.path).and_then(|metadata| metadata.modified()).ok() != expected_modified
+            {
+                return Response::err(ErrorCode::Invalid, "Wallpaper changed; choose the frame again.");
+            }
+            if let Some(time) = time
+                && (!time.is_finite()
+                    || time < 0.0
+                    || (matches!(item.kind, ItemKind::Video | ItemKind::Gif)
+                        && item.duration > 0.0
+                        && f64::from(time) >= item.duration))
+            {
+                return Response::err(ErrorCode::Invalid, "Select a valid frame within the wallpaper duration.");
+            }
+            if !self.source_ready(id) {
+                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
+            }
+            self.references.lock_intent = None;
+            self.set_lock(Some((id, time)))
+        } else {
+            self.references.lock_intent = None;
+            self.set_lock(None)
+        }
+    }
+
+    pub fn lock_image_revision(&self) -> (Option<LockAssignment>, u64, Option<crate::model::MediaRoot>) {
+        (self.library.placement.lock, self.unlock_epoch, self.library.media_root.clone())
+    }
+
+    pub fn lock_image_pending(&self) -> bool {
+        self.references.lock_intent.is_some()
+    }
+
+    pub(super) fn invalidate_lock_image_intent(&mut self) {
+        self.references.lock_intent = None;
+    }
+
+    pub fn source_path_available(&self, id: ItemId) -> bool {
+        if self.storage_busy() {
+            return false;
+        }
+        let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
+            return false;
+        };
+        if item.availability == Availability::Unavailable || (!self.unlocked && self.library.is_private(item)) {
+            return false;
+        }
+        if item.is_external() {
+            return item.availability == Availability::Available
+                && item.kind.supports_reference()
+                && item
+                    .source_fingerprint()
+                    .is_some_and(|expected| import::reference_matches(Path::new(&item.path), expected));
+        }
+        self.paths.managed_item_path(item, self.library.visibility(item)).is_ok()
+    }
+
+    pub fn import_lock_image(&mut self, path: String) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if import::kind_for(Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or(""))
+            != Some(ItemKind::Image)
+        {
+            return Response::err(ErrorCode::Invalid, "Choose a supported still image.");
+        }
+        if self.references.lock_intent.is_some() {
+            return Response::err(ErrorCode::Busy, "A lock screen image is already being imported.");
+        }
+        let token = Uuid::new_v4();
+        self.references.lock_intent = Some(token);
+        crate::ui::changed();
+        let expected = self.library.placement.lock;
+        let epoch = self.unlock_epoch;
+        self.pending_imports += 1;
+        let paths = self.paths.clone();
+        let policy = self.probe_policy();
+        self.handle.spawn(async move {
+            let staged = StagedUserImport::stage(paths, vec![path], policy).await;
+            post(Event::LockImageReady { token, expected, epoch, staged });
+        });
+        ok(&json!({"copying":true}))
+    }
+
+    pub(super) fn finish_lock_image(
+        &mut self,
+        token: Uuid,
+        expected: Option<LockAssignment>,
+        epoch: u64,
+        staged: Result<StagedUserImport, ImportError>,
+    ) {
+        self.pending_imports = self.pending_imports.saturating_sub(1);
+        crate::ui::changed();
+        if self.references.lock_intent != Some(token) {
+            return;
+        }
+        self.references.lock_intent = None;
+        let result = (|| -> Result<(), Response> {
+            if self.storage_busy() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
+                return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
+            }
+            let staged = staged.map_err(ImportError::response)?;
+            if !staged.is_single_kind(ItemKind::Image) {
+                return Err(Response::err(ErrorCode::Media, "Choose a supported still image."));
+            }
+            if staged.item_ids().any(|id| self.library.items.iter().any(|item| item.id == id)) {
+                return Err(Response::err(ErrorCode::Internal, "Cannot save imported image."));
+            }
+            let report = staged
+                .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
+                .map_err(ImportError::response)?;
+            let media = single(report, ItemKind::Image)?;
+            let id = media.id;
+            let mut next = self.library.clone();
+            next.items.push(media.clone());
+            next.placement.lock = Some(LockAssignment { item: id, time: 0.0 });
+            match commit_manifest(&self.paths.library_file(), &next) {
+                Ok(()) => {
+                    self.library = next;
+                    self.reapply();
+                    crate::ui::changed();
+                    Ok(())
+                }
+                Err(error) if error.replaced => {
+                    self.library = next;
+                    self.reapply();
+                    crate::ui::changed();
+                    Err(Response::err(ErrorCode::Internal, "Cannot fully synchronize the imported image."))
+                }
+                Err(_) => {
+                    super::discard_media(&self.paths, &media);
+                    Err(Response::err(ErrorCode::Internal, "Cannot save the imported image."))
+                }
+            }
+        })();
+        if let Err(response) = result
+            && let ResponseBody::Err(error) = response.body
+        {
+            crate::ui::file_failed(&error.message);
+        }
+    }
+}
+
+use serde_json::json;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_candidates_do_not_starve_later_unknown_references() {
+        let ids: Vec<_> = (1..=34).map(Uuid::from_u128).collect();
+        let mut states: HashMap<_, _> = ids.iter().copied().map(|id| (id, Availability::Unavailable)).collect();
+        states.insert(ids[20], Availability::Unknown);
+        let first = bounded_candidates(&ids, &states, 0);
+        assert_eq!(first.len(), MAX_PENDING);
+        assert_eq!(first[0], ids[20]);
+        states.insert(ids[20], Availability::Unavailable);
+        assert_ne!(bounded_candidates(&ids, &states, 0), bounded_candidates(&ids, &states, 16));
+    }
+
+    #[test]
+    fn persisted_unknown_reference_cannot_promote_a_managed_private_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("data"));
+        paths.ensure().unwrap();
+        let original = dir.path().join("original.png");
+        std::fs::write(&original, b"synthetic bytes").unwrap();
+        let snapshot = import::capture_reference(&paths, &original).unwrap();
+        let id = Uuid::new_v4();
+        let protected = paths.dir_for(crate::paths::DirKind::Wallpapers, Visibility::Private).join(format!("{id}.png"));
+        std::fs::rename(original, &protected).unwrap();
+        let protected = protected.canonicalize().unwrap();
+        let forged:Item=serde_json::from_value(json!({"id":id,"kind":"image","path":protected,"title":"fixture","added_at":"2024-01-01T00:00:00Z","storage":{"kind":"external-reference","fingerprint":snapshot.fingerprint}})).unwrap();
+        assert_eq!(forged.availability, Availability::Unknown);
+        assert!(import::reference_matches(Path::new(&forged.path), forged.source_fingerprint().unwrap()));
+        assert!(!reference_source_valid(&paths, &forged));
+        assert_eq!(std::fs::read(protected).unwrap(), b"synthetic bytes");
+    }
+
+    #[test]
+    fn shorter_relinked_media_resets_only_out_of_range_saved_samples() {
+        let mut old:Item=serde_json::from_value(json!({"id":Uuid::new_v4(),"kind":"video","path":"/old","title":"Mine","added_at":"2024-01-01T00:00:00Z","duration":20.0,"still_time":12.0})).unwrap();
+        let mut new = old.clone();
+        new.duration = 5.0;
+        let updated = preserve(new.clone(), &old);
+        assert_eq!(updated.still_time.to_bits(), 0.0_f32.to_bits());
+        let mut placement = crate::model::Placement {
+            lock: Some(LockAssignment { item: old.id, time: 19.0 }),
+            shortcut_lock_back: Some(LockAssignment { item: old.id, time: 2.0 }),
+            ..Default::default()
+        };
+        normalize_assignment_samples(&mut placement, &updated);
+        assert_eq!(placement.lock.unwrap().time.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(placement.shortcut_lock_back.unwrap().time.to_bits(), 2.0_f32.to_bits());
+        old.still_time = 3.0;
+        assert_eq!(preserve(new, &old).still_time.to_bits(), 3.0_f32.to_bits());
+        assert_eq!(normalized_sample_time(ItemKind::Gif, 3.0, 3.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(normalized_sample_time(ItemKind::Gif, 3.0, 1.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(normalized_sample_time(ItemKind::Image, 0.0, 2.0).to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn external_replacement_preserves_uuid_and_user_options() {
+        let mut old: Item = serde_json::from_value(
+            json!({"id":Uuid::new_v4(),"kind":"image","path":"/old","title":"Mine","added_at":"2024-01-01T00:00:00Z"}),
+        )
+        .unwrap();
+        old.volume = 0.25;
+        old.speed = 1.5;
+        old.mode = proto::FillMode::Fit;
+        old.still_time = 2.0;
+        let mut new = old.clone();
+        new.id = Uuid::new_v4();
+        new.path = "/new".into();
+        new.width = 300;
+        new.title = "new".into();
+        let result = preserve(new, &old);
+        assert_eq!(result.id, old.id);
+        assert_eq!(result.title, old.title);
+        assert_eq!(result.volume.to_bits(), old.volume.to_bits());
+        assert_eq!(result.mode, old.mode);
+        assert_eq!(result.path, "/new");
+        assert_eq!(result.width, 300);
+    }
+}

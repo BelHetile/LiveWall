@@ -1916,5 +1916,299 @@
 	<string>Ср</string>
 	<key>Wednesday</key>
 	<string>Среда</string>
+	<key>Storage state changed. Review the current plan again.</key>
+	<string>Состояние хранилища изменилось. Проверьте текущий план снова.</string>
+	<key>Unlock private folders before moving storage.</key>
+	<string>Перед переносом хранилища разблокируйте личные папки.</string>
+	<key>%@ bytes</key>
+	<string>%@ байт</string>
+	<key>New storage: %@</key>
+	<string>Новое хранилище: %@</string>
+	<key>Managed data: %@</key>
+	<string>Управляемые данные: %@</string>
+	<key>Available space: %@</key>
+	<string>Свободное место: %@</string>
+	<key>Old storage retained as a backup: %@</key>
+	<string>Старое хранилище останется резервной копией: %@</string>
+	<key>Choose a destination to review the move. No files change until confirmation.</key>
+	<string>Выберите назначение, чтобы проверить план переноса. Без подтверждения файлы не изменятся.</string>
+	<key>Checking storage and available space…</key>
+	<string>Проверка хранилища и свободного места…</string>
+	<key>Moving managed files…</key>
+	<string>Перенос управляемых файлов…</string>
+	<key>Moving managed files: %@ of %@</key>
+	<string>Перенос управляемых файлов: %@ из %@</string>
+	<key>Storage move cancelled. Original storage is unchanged.</key>
+	<string>Перенос отменён. Исходное хранилище не изменилось.</string>
+	<key>Storage move failed. Original storage is retained.</key>
+	<string>Не удалось перенести хранилище. Исходное хранилище сохранено.</string>
+	<key>Storage move failed: %@</key>
+	<string>Не удалось перенести хранилище: %@</string>
+	<key>Storage move completed. Quit and reopen LiveWall to finish. Old storage is retained as a backup.</key>
+	<string>Перенос завершён. Закройте и снова откройте LiveWall. Старое хранилище сохранено как резервная копия.</string>
+	<key>Storage needs recovery. Reconnect the storage volume if disconnected and reopen LiveWall. Do not delete the old storage.</key>
+	<string>Хранилище требует восстановления. Если том отключён, подключите его и снова откройте LiveWall. Не удаляйте старое хранилище.</string>
+	<key>Storage status is unavailable.</key>
+	<string>Состояние хранилища недоступно.</string>
+	<key>Review &amp; Move…</key>
+	<string>Проверить и перенести…</string>
+	<key>Cancel Move</key>
+	<string>Отменить перенос</string>
+	<key>Choose the parent folder. LiveWall creates a new dedicated storage folder only after confirmation.</key>
+	<string>Выберите родительскую папку. LiveWall создаст отдельную папку хранилища только после подтверждения.</string>
+	<key>Move LiveWall Library?</key>
+	<string>Перенести медиатеку LiveWall?</string>
+	<key>Keep the old storage as a backup. LiveWall must be reopened after the move.</key>
+	<string>Сохраните старое хранилище как резервную копию. После переноса потребуется снова открыть LiveWall.</string>
+	<key>Move Library</key>
+	<string>Перенести медиатеку</string>
+	<key>Quit and reopen LiveWall?</key>
+	<string>Закрыть и снова открыть LiveWall?</string>
+	<key>Open LiveWall again to finish moving storage. Keep the old storage as a backup.</key>
+	<string>Снова откройте LiveWall, чтобы завершить перенос. Сохраните старое хранилище как резервную копию.</string>
+	<key>External reference</key>
+	<string>Внешняя ссылка</string>
+	<key>Checking original…</key>
+	<string>Проверка оригинала…</string>
+	<key>Original unavailable</key>
+	<string>Оригинал недоступен</string>
+	<key>Relink…</key>
+	<string>Указать файл…</string>
+	<key>Make Managed Copy…</key>
+	<string>Создать копию…</string>
+	<key>Choose the original or replacement file. LiveWall never writes to the original.</key>
+	<string>Выберите оригинал или заменяющий файл. LiveWall не изменяет оригинал.</string>
+	<key>Make a managed copy?</key>
+	<string>Создать управляемую копию?</string>
+	<key>Make a managed copy before moving a reference into a private folder. The original remains outside LiveWall. Move the copy after it is created.</key>
+	<string>Перед переносом ссылки в личную папку создайте управляемую копию. Оригинал останется вне LiveWall. Переместите копию после её создания.</string>
+	<key>Creates a managed copy in LiveWall. The original file stays where it is. This is required before editing the file or moving it into a private folder.</key>
+	<string>Создаёт управляемую копию в LiveWall. Оригинал останется на своём месте. Это нужно перед изменением файла или переносом в личную папку.</string>
+	<key>Make Managed Copy</key>
+	<string>Создать управляемую копию</string>
+	<key>Off: future local public images, GIFs and videos are referenced. Other imports use managed copies.</key>
+	<string>Выкл.: новые общедоступные локальные изображения, GIF и видео добавляются по ссылке. Остальное копируется.</string>
+	<key>Off: link future local public media. Other imports are copied.</key>
+	<string>Выкл.: ссылки на новые локальные общедоступные медиа. Остальное копируется.</string>
+	<key>Only the reference is removed. Your original file is not deleted.</key>
+	<string>Удалится только ссылка. Исходный файл не будет удалён.</string>
+	<key>Remove Reference…</key>
+	<string>Удалить ссылку…</string>
+	<key>Off: reference future regular local public images, GIFs and videos. Turn copying on before adding other local types or importing into private folders. Downloads remain managed.</key>
+	<string>Выкл.: ссылками добавляются новые обычные локальные общедоступные изображения, GIF и видео. Включите копирование для других локальных типов и импорта в личные папки. Загрузки по-прежнему управляемые.</string>
+	<key>Off: reference local public media. Other local imports require copying.</key>
+	<string>Выкл.: ссылки на локальные общедоступные медиа. Для остальных локальных файлов нужно копирование.</string>
+	<key>A managed wallpaper is missing or unsafe to move.</key>
+	<string>Управляемые обои отсутствуют или их небезопасно переносить.</string>
+	<key>Author preview until generated. Enter 0–116 seconds and generate an actual scene still.</key>
+	<string>До создания кадра показано авторское превью. Введите от 0 до 116 секунд и создайте кадр сцены.</string>
+	<key>Author preview. LiveWall generates a still for Lock Screen; animated playback is not supported there.</key>
+	<string>Авторское превью. LiveWall создаёт статичный кадр для экрана блокировки; анимация там не воспроизводится.</string>
+	<key>Cannot prepare or verify the new library storage. The original library remains intact.</key>
+	<string>Не удалось подготовить или проверить новое хранилище. Исходная библиотека не изменена.</string>
+	<key>Choose a sampled GIF frame. Only the still is used on Lock Screen.</key>
+	<string>Выберите кадр GIF. На экране блокировки используется только статичное изображение.</string>
+	<key>Choose a video frame. Only the still is used on Lock Screen.</key>
+	<string>Выберите кадр видео. На экране блокировки используется только статичное изображение.</string>
+	<key>Choose an existing folder outside LiveWall storage.</key>
+	<string>Выберите существующую папку вне хранилища LiveWall.</string>
+	<key>Clock illustration only</key>
+	<string>Часы показаны для примера</string>
+	<key>Could not generate the scene still. Try again.</key>
+	<string>Не удалось создать кадр сцены. Повторите попытку.</string>
+	<key>Could not sample GIF frames. The first frame can still be used.</key>
+	<string>Не удалось получить кадры GIF. Можно использовать первый кадр.</string>
+	<key>Could not sample this frame. Choose another time.</key>
+	<string>Не удалось получить этот кадр. Выберите другое время.</string>
+	<key>Custom Lock Screen</key>
+	<string>Собственные обои экрана блокировки</string>
+	<key>Custom Lock Screen (private)</key>
+	<string>Собственные обои экрана блокировки (приватные)</string>
+	<key>Destination does not provide verified owner-only access. Choose a folder without inherited access permissions.</key>
+	<string>Не удалось подтвердить, что доступ к папке назначения есть только у владельца. Выберите папку без наследуемых разрешений.</string>
+	<key>Enable Copy Added Files into Library to import this type.</key>
+	<string>Для импорта этого типа включите копирование добавляемых файлов в библиотеку.</string>
+	<key>Enter a scene time from 0 to 116 seconds.</key>
+	<string>Введите время сцены от 0 до 116 секунд.</string>
+	<key>Follow Desktop</key>
+	<string>Как на рабочем столе</string>
+	<key>Frame at %@</key>
+	<string>Кадр в %@</string>
+	<key>Generate Still</key>
+	<string>Создать кадр</string>
+	<key>Generate a still at the requested time before applying.</key>
+	<string>Создайте кадр на выбранном времени перед применением.</string>
+	<key>Generating scene still…</key>
+	<string>Создание кадра сцены…</string>
+	<key>Library storage changed; plan the move again.</key>
+	<string>Хранилище библиотеки изменилось. Составьте план переноса заново.</string>
+	<key>Lock Screen follows the desktop</key>
+	<string>Экран блокировки повторяет рабочий стол</string>
+	<key>Make a managed copy before optimizing this wallpaper.</key>
+	<string>Перед оптимизацией создайте управляемую копию этих обоев.</string>
+	<key>Make a managed copy before rotating this wallpaper.</key>
+	<string>Перед поворотом создайте управляемую копию этих обоев.</string>
+	<key>Make a managed copy before using a private folder.</key>
+	<string>Перед добавлением в приватную папку создайте управляемую копию.</string>
+	<key>No editable author properties</key>
+	<string>Нет изменяемых авторских параметров</string>
+	<key>Not enough free space to copy the library and retain the original.</key>
+	<string>Недостаточно места для копии библиотеки с сохранением оригинала.</string>
+	<key>Preview frame</key>
+	<string>Предпросмотр кадра</string>
+	<key>Preview image</key>
+	<string>Изображение предпросмотра</string>
+	<key>Referenced file is unavailable or has changed. Relink it to continue.</key>
+	<string>Исходный файл недоступен или изменился. Укажите его заново.</string>
+	<key>References require a regular local image, GIF or video. Enable Copy Added Files into Library for other types.</key>
+	<string>Ссылки требуют обычного локального изображения, GIF или видео. Для остальных типов включите копирование добавляемых файлов в библиотеку.</string>
+	<key>Reset Author Properties</key>
+	<string>Сбросить авторские параметры</string>
+	<key>Sampling GIF frames…</key>
+	<string>Получение кадров GIF…</string>
+	<key>Sampling frame…</key>
+	<string>Получение кадра…</string>
+	<key>Scene assets are unavailable. A lock-screen frame cannot be generated.</key>
+	<string>Файлы сцены недоступны. Создать кадр для экрана блокировки невозможно.</string>
+	<key>Seconds</key>
+	<string>Секунды</string>
+	<key>Segment</key>
+	<string>Сегмент</string>
+	<key>Select a segment on the daily timeline</key>
+	<string>Выберите сегмент на суточной шкале времени</string>
+	<key>Still at %@</key>
+	<string>Кадр в %@</string>
+	<key>Still ready</key>
+	<string>Кадр готов</string>
+	<key>Storage migration cancelled. The original library remains intact.</key>
+	<string>Перенос хранилища отменён. Исходная библиотека не изменена.</string>
+	<key>Storage migration is in progress.</key>
+	<string>Перенос хранилища уже выполняется.</string>
+	<key>The storage migration exceeds its safety limits.</key>
+	<string>Перенос хранилища превышает допустимые ограничения.</string>
+	<key>This wallpaper is assigned to Lock Screen</key>
+	<string>Эти обои назначены экрану блокировки</string>
+	<key>Use This Still</key>
+	<string>Использовать этот кадр</string>
+	<key>Use this image as a Lock Screen still.</key>
+	<string>Используйте это изображение как статичные обои экрана блокировки.</string>
+	<key>Video frame selection is unavailable for this wallpaper.</key>
+	<string>Выбор кадра видео для этих обоев недоступен.</string>
+	<key>Wallpaper is not at its verified managed path.</key>
+	<string>Обои находятся вне проверенного управляемого пути.</string>
+	<key>next in %ld d %ld h</key>
+	<string>смена через %ld д %ld ч</string>
+	<key>next in %ld h %ld min</key>
+	<string>смена через %ld ч %ld мин</string>
+	<key>The wallpaper file is missing or is no longer safe to access.</key>
+	<string>Файл обоев отсутствует или больше не доступен для безопасного использования.</string>
+	<key>A lock screen image is already being imported.</key>
+	<string>Изображение для экрана блокировки уже импортируется.</string>
+	<key>A managed copy is added to the public library and assigned to Lock Screen.</key>
+	<string>Управляемая копия добавляется в общую библиотеку и назначается экрану блокировки.</string>
+	<key>A reference operation is already running.</key>
+	<string>Операция со ссылкой уже выполняется.</string>
+	<key>Cannot clear reference artwork before conversion.</key>
+	<string>Не удалось очистить миниатюры ссылки перед преобразованием.</string>
+	<key>Cannot copy this wallpaper type.</key>
+	<string>Этот тип обоев нельзя скопировать.</string>
+	<key>Cannot fully synchronize the imported image.</key>
+	<string>Не удалось полностью синхронизировать импортированное изображение.</string>
+	<key>Cannot fully synchronize the updated library.</key>
+	<string>Не удалось полностью синхронизировать обновлённую библиотеку.</string>
+	<key>Cannot publish downloaded wallpaper.</key>
+	<string>Не удалось сохранить загруженные обои.</string>
+	<key>Cannot publish duplicate wallpaper ID.</key>
+	<string>Не удалось сохранить обои с повторяющимся идентификатором.</string>
+	<key>Cannot read the author properties.</key>
+	<string>Не удалось прочитать авторские параметры.</string>
+	<key>Cannot save imported image.</key>
+	<string>Не удалось сохранить импортированное изображение.</string>
+	<key>Cannot save the current library; no migration started.</key>
+	<string>Не удалось сохранить текущую библиотеку. Перенос не начат.</string>
+	<key>Cannot save the imported image.</key>
+	<string>Не удалось сохранить импортированное изображение.</string>
+	<key>Cannot save the new library. Original and copied media are retained.</key>
+	<string>Не удалось сохранить новую библиотеку. Оригинальные и скопированные медиафайлы сохранены.</string>
+	<key>Cannot save the updated library.</key>
+	<string>Не удалось сохранить обновлённую библиотеку.</string>
+	<key>Cannot verify the library manifest.</key>
+	<string>Не удалось проверить манифест библиотеки.</string>
+	<key>Choose Other Image from a public wallpaper to add a public managed copy.</key>
+	<string>Выберите другое изображение из общедоступных обоев, чтобы добавить общедоступную управляемую копию.</string>
+	<key>Choose Other Image…</key>
+	<string>Выбрать другое изображение…</string>
+	<key>Choose a supported still image.</key>
+	<string>Выберите поддерживаемое статичное изображение.</string>
+	<key>Configured media storage is unavailable.</key>
+	<string>Настроенное хранилище медиафайлов недоступно.</string>
+	<key>Confirm making a managed copy; the original stays where it is.</key>
+	<string>Подтвердите создание управляемой копии. Оригинал останется на своём месте.</string>
+	<key>Enable Copy Added Files into Library before importing into a private folder.</key>
+	<string>Перед импортом в приватную папку включите «Копировать добавляемые файлы в библиотеку».</string>
+	<key>Importing image…</key>
+	<string>Импорт изображения…</string>
+	<key>LiveWall storage owner lock was replaced.</key>
+	<string>Блокировка владельца хранилища LiveWall была заменена.</string>
+	<key>Lock screen selection changed; import cancelled.</key>
+	<string>Обои экрана блокировки изменились. Импорт отменён.</string>
+	<key>Make a managed copy of this reference before changing its media or keeping it in a private folder.</key>
+	<string>Создайте управляемую копию ссылки перед изменением медиафайла или добавлением в приватную папку.</string>
+	<key>No matching cancellable storage plan.</key>
+	<string>Нет соответствующего отменяемого плана переноса.</string>
+	<key>No wallpaper was saved.</key>
+	<string>Обои не были сохранены.</string>
+	<key>Review the storage plan and confirm the move.</key>
+	<string>Проверьте план переноса хранилища и подтвердите перемещение.</string>
+	<key>Select a valid frame within the wallpaper duration.</key>
+	<string>Выберите допустимый кадр в пределах длительности обоев.</string>
+	<key>Select one file of the same wallpaper type.</key>
+	<string>Выберите один файл того же типа обоев.</string>
+	<key>Storage commit could not be fully synchronized. Close and reopen LiveWall; both media directories have been retained.</key>
+	<string>Не удалось полностью синхронизировать перенос. Закройте и снова откройте LiveWall. Обе папки с медиафайлами сохранены.</string>
+	<key>Storage copying was interrupted; the original library was retained.</key>
+	<string>Копирование хранилища прервано. Исходная библиотека сохранена.</string>
+	<key>Storage migration cancelled; the original library was retained.</key>
+	<string>Перенос хранилища отменён. Исходная библиотека сохранена.</string>
+	<key>Storage migration failed.</key>
+	<string>Не удалось перенести хранилище.</string>
+	<key>Storage migration is in progress or requires restarting LiveWall.</key>
+	<string>Перенос хранилища выполняется или требует перезапуска LiveWall.</string>
+	<key>Storage operation is unavailable while private folders are locked.</key>
+	<string>Операция с хранилищем недоступна, пока приватные папки заблокированы.</string>
+	<key>Storage owner lock is unavailable.</key>
+	<string>Блокировка владельца хранилища недоступна.</string>
+	<key>Storage plan closed because private folders locked.</key>
+	<string>План переноса закрыт из-за блокировки приватных папок.</string>
+	<key>Storage planning was interrupted.</key>
+	<string>Подготовка плана переноса прервана.</string>
+	<key>The ready media root could not be verified; the original library was retained.</key>
+	<string>Не удалось проверить подготовленное хранилище. Исходная библиотека сохранена.</string>
+	<key>The selected file is not a supported playable source.</key>
+	<string>Выбранный файл не поддерживается для воспроизведения.</string>
+	<key>The storage plan expired or the library changed. Review a new plan.</key>
+	<string>Срок плана переноса истёк или библиотека изменилась. Проверьте новый план.</string>
+	<key>This wallpaper has no author properties.</key>
+	<string>У этих обоев нет авторских параметров.</string>
+	<key>This wallpaper is already managed.</key>
+	<string>Эти обои уже управляемые.</string>
+	<key>Unavailable</key>
+	<string>Недоступно</string>
+	<key>Unlock private folders before moving the library.</key>
+	<string>Разблокируйте приватные папки перед переносом библиотеки.</string>
+	<key>Wait for imports, downloads, conversion, and previews to finish before moving storage.</key>
+	<string>Перед переносом хранилища дождитесь завершения импорта, загрузок, преобразования и предпросмотра.</string>
+	<key>Wallpaper changed; choose the frame again.</key>
+	<string>Обои изменились. Выберите кадр заново.</string>
+	<key>Wallpaper changed; try again.</key>
+	<string>Обои изменились. Повторите попытку.</string>
+	<key>Wallpaper media is unavailable.</key>
+	<string>Файлы обоев недоступны.</string>
+	<key>The wallpaper setting changed; try again.</key>
+	<string>Настройка обоев изменилась. Повторите попытку.</string>
+	<key>LiveWall storage owner lock was replaced. Close and reopen LiveWall.</key>
+	<string>Блокировка хранилища LiveWall была заменена. Закройте и снова откройте LiveWall.</string>
+	<key>Configured storage is unavailable or its owner changed. Close and reopen LiveWall.</key>
+	<string>Настроенное хранилище недоступно или его владелец изменился. Закройте и снова откройте LiveWall.</string>
 </dict>
 </plist>

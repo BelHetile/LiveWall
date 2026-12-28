@@ -380,7 +380,7 @@ fn rotation_plans(
             && library
                 .items
                 .iter()
-                .filter(|item| item.playable && (unlocked || !library.is_private(item)))
+                .filter(|item| item.is_playable() && (unlocked || !library.is_private(item)))
                 .take(2)
                 .count()
                 >= 2
@@ -519,7 +519,7 @@ impl App {
     }
 
     fn sync_rotations(&mut self, reset: &[Target]) -> bool {
-        if self.stopped {
+        if self.stopped || self.storage_busy() {
             return false;
         }
         let plans = self.rotation_plans();
@@ -538,6 +538,11 @@ impl App {
 
     pub(super) fn restart_rotation_for(&mut self, target: &ApplyTarget) {
         self.sync_rotations(&[Target::from_apply(target)]);
+    }
+
+    pub(super) fn scheduled_playlist_member(&self, id: PlaylistId) -> Option<ItemId> {
+        let list = self.library.playlist(id)?;
+        CivilNow::current().occurrence(&list.schedule).and_then(|(_, item)| item)
     }
 
     pub(super) fn calendar_clock_changed(&mut self) {
@@ -587,8 +592,22 @@ impl App {
             }
             slot.manual_override = None;
             let current = target.assignment(&self.library).and_then(|assignment| assignment.item);
+            let scheduled = occurrence.and_then(|(_, item)| item);
+            if let Some(item) = scheduled {
+                self.prepare_reference_candidates(&[item]);
+            }
             let eligible = self.library.playlist_eligible(id, self.unlocked);
-            let next = calendar_choice(current, &eligible, occurrence.and_then(|(_, item)| item));
+            let mut next = calendar_choice(current, &eligible, scheduled);
+            if next.is_none()
+                && current.is_some_and(|id| {
+                    self.library.items.iter().any(|item| item.id == id && item.is_external() && !item.is_playable())
+                })
+            {
+                next = current;
+            }
+            if next.is_some_and(|id| Some(id) != current && !self.source_ready(id)) {
+                next = current.filter(|id| eligible.contains(id));
+            }
             if current != next {
                 self.set_rotation_cursor(next, &target.apply(), false);
                 changed.push(target);
@@ -694,7 +713,7 @@ impl App {
     pub(super) fn rotate_tick(&mut self, generation: Uuid) {
         let now = Instant::now();
         let Some(due) = self.rotation.due(generation, now) else { return };
-        if self.stopped {
+        if self.stopped || self.storage_busy() {
             return;
         }
         self.advance_rotations(due, now, None);
@@ -811,7 +830,9 @@ impl App {
             } else {
                 playlist::ordered(&ids, current, Direction::Next)
             };
-            if let Some(item) = next.filter(|item| Some(*item) != current) {
+            if let Some(item) = next.filter(|item| Some(*item) != current)
+                && self.source_ready(item)
+            {
                 self.set_rotation_cursor(Some(item), &target.apply(), false);
                 changed.push(target);
             }
@@ -850,13 +871,41 @@ impl App {
         if sealed_playlist(&self.library, self.unlocked, &key) {
             return Response::err(ErrorCode::Locked, LOCKED);
         }
-        let ids = self.rotation_ids(&key);
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        let raw: Vec<_> = key
+            .assignment(&self.library)
+            .and_then(|entry| entry.playlist)
+            .and_then(|id| self.library.playlist(id))
+            .map_or_else(
+                || {
+                    self.library
+                        .items
+                        .iter()
+                        .filter(|item| self.unlocked || !self.library.is_private(item))
+                        .map(|item| item.id)
+                        .collect()
+                },
+                |list| list.items.clone(),
+            );
+        self.prepare_reference_candidates(&raw);
+        let mut ids = self.rotation_ids(&key);
         let current = self.library.resolve(key.space(), self.unlocked);
-        let next = match selection {
-            Selection::Next => playlist::ordered(&ids, current, Direction::Next),
-            Selection::Previous => playlist::ordered(&ids, current, Direction::Previous),
-            Selection::Random => playlist::random(&ids, current, random::index),
-        };
+        let mut next = None;
+        for _ in 0..ids.len().min(16) {
+            let candidate = match selection {
+                Selection::Next => playlist::ordered(&ids, current, Direction::Next),
+                Selection::Previous => playlist::ordered(&ids, current, Direction::Previous),
+                Selection::Random => playlist::random(&ids, current, random::index),
+            };
+            let Some(candidate) = candidate else { break };
+            if self.source_ready(candidate) {
+                next = Some(candidate);
+                break;
+            }
+            ids.retain(|id| *id != candidate);
+        }
         let Some(item) = next else {
             let reason = if key.assignment(&self.library).is_some_and(|assignment| assignment.playlist.is_some()) {
                 NO_PLAYABLE
@@ -1033,6 +1082,9 @@ impl App {
     /// Stop exactly this playlist at every bound target; unrelated list/legacy
     /// placements are untouched, and each target retains its current wallpaper.
     pub fn stop_playlist(&mut self, id: PlaylistId) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if self.library.playlist(id).is_none() {
             return Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST);
         }
@@ -1068,8 +1120,20 @@ impl App {
             if !self.unlocked && self.library.playlist_private(id) {
                 return Err(Response::err(ErrorCode::Locked, LOCKED));
             }
+            let mut raw = list.items.clone();
+            if let Some(scheduled) = self.scheduled_playlist_member(id) {
+                raw.insert(0, scheduled);
+            }
+            self.prepare_reference_candidates(&raw);
+            self.request_reference_checks(&raw);
+            let list = self.library.playlist(id).ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
             let eligible = self.library.playlist_eligible(id, self.unlocked);
-            if eligible.is_empty() {
+            let checking = raw.iter().any(|id| {
+                self.library.items.iter().any(|item| {
+                    item.id == *id && item.is_external() && item.availability == crate::model::Availability::Unknown
+                })
+            });
+            if eligible.is_empty() && !checking {
                 return Err(Response::err(ErrorCode::NotFound, NO_PLAYABLE));
             }
             let current = self.library.resolve(key.space(), self.unlocked);
@@ -1084,6 +1148,7 @@ impl App {
             } else {
                 current.filter(|item| eligible.contains(item)).or_else(|| eligible.first().copied())
             };
+            let item = item.filter(|id| self.source_ready(*id));
             key.assignment_mut(&mut self.library).playlist = Some(id);
             self.set_rotation_cursor(item, target, false);
             if everywhere {

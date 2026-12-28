@@ -135,6 +135,22 @@ impl Ui {
                 if self.library.sealed(index) {
                     return;
                 }
+                let private_reference = self.library.locks.get(index).is_some_and(|lock| lock.locked)
+                    && self
+                        .library
+                        .position(item)
+                        .and_then(|index| self.library.items.get(index))
+                        .is_some_and(|item| item.reference);
+                if private_reference {
+                    // The drag callback already borrows Ui. Present the explicit
+                    // copy confirmation after it returns, never within that borrow.
+                    dispatch2::DispatchQueue::main().exec_async(move || {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            super::storage_ui::managed_copy(mtm, item, true);
+                        }
+                    });
+                    return;
+                }
                 Some(id.to_string())
             }
             _ => return,
@@ -183,7 +199,17 @@ impl Ui {
             return;
         }
         if target == Target::Lock {
-            submit(move |app| Some(app.set_lock(item.map(|id| (id, None)))));
+            let expected = item
+                .and_then(|id| self.library.position(id))
+                .map(|index| (self.library.items[index].path.clone(), self.library.items[index].modified));
+            if item.is_some() && expected.is_none() {
+                return;
+            }
+            submit(move |app| {
+                let (path, modified) =
+                    expected.as_ref().map_or((None, None), |(path, modified)| (path.to_str(), *modified));
+                Some(app.set_lock_checked(item, None, path, modified))
+            });
             return;
         }
         let everywhere = target == Target::All;
@@ -199,7 +225,7 @@ impl Ui {
     }
 
     pub(super) fn lock_follow(&self) {
-        if self.library.find(Target::Lock).is_some() {
+        if self.library.lock_explicit {
             self.change_desk(None, Target::Lock);
         } else if let Some(index) = self.library.effective(self.library.current) {
             self.put(self.library.items[index].id, Target::Lock);

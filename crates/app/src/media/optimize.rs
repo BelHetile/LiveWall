@@ -195,6 +195,10 @@ impl Queue {
         true
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.shared.flights.lock().is_ok_and(|flights| flights.is_empty())
+    }
+
     pub fn busy(&self, item: ItemId) -> bool {
         return self.shared.flights.lock().map_or(true, |flights| flights.contains_key(&item));
     }
