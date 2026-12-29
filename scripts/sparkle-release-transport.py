@@ -20,7 +20,7 @@ import time
 
 sys.dont_write_bytecode = True
 import sparkle_publisher_proof as proof
-from sparkle_target_digest import CHUNK, MAX_XML, TargetDigestError, _opened_regular, _unchanged, require
+from sparkle_target_digest import CHUNK, MAX_XML, TargetDigestError, _opened_regular, _proof_bytes, _unchanged, require
 
 PROOF_NAME = "validated-release-proof.json"
 APPCAST_NAME = "appcast.xml"
@@ -40,11 +40,13 @@ STAGES = {
 }
 API_VERSION = "2022-11-28"
 MAX_METADATA = 1024 * 1024
+MAX_RECEIPT = 16384
+RECEIPT_NAME = "transport-receipt.json"
 MAX_SAFE_ID = (1 << 53) - 1
 
 
-def context(env, stage):
-    require(stage in STAGES and env.get("GITHUB_REPOSITORY") == proof.REPOSITORY
+def workflow_identity(env):
+    require(env.get("GITHUB_REPOSITORY") == proof.REPOSITORY
             and env.get("GITHUB_SERVER_URL") == "https://github.com",
             "release transport must use the canonical repository")
     commit = env.get("GITHUB_SHA")
@@ -53,6 +55,13 @@ def context(env, stage):
     rid = proof.artifact_id(env.get("GITHUB_RUN_ID"))
     repo_id = proof.artifact_id(env.get("GITHUB_REPOSITORY_ID"))
     attempt = proof.positive_decimal(env.get("GITHUB_RUN_ATTEMPT"), MAX_SAFE_ID)
+    return {"run": int(rid), "repo": int(repo_id), "attempt": int(attempt), "commit": commit}
+
+
+def context(env, stage):
+    require(stage in STAGES, "invalid raw artifact consumer stage")
+    identity = workflow_identity(env)
+    attempt = str(identity["attempt"])
     attempts = ["BUILD_ATTEMPT"]
     if stage in ("signer", "publisher"):
         attempts.append("PROOF_ATTEMPT")
@@ -67,7 +76,14 @@ def context(env, stage):
         require(ident not in seen, "duplicate release artifact identifier")
         seen.add(ident)
         refs[name] = (ident, proof.transport_digest(env.get(name + "_DIGEST")))
-    return {"run": int(rid), "repo": int(repo_id), "commit": commit}, refs
+    return identity, refs
+
+
+def transport_filename(identity, name):
+    # archive:false uses the physical basename, ignoring the action's name.
+    # Trusted run+attempt prevents name reuse on a complete rerun, without
+    # permitting overwrite or accepting arbitrary remote filenames.
+    return f"livewall-{identity['run']}-{identity['attempt']}-{SLOTS[name][1]}"
 
 
 def gh_bytes(endpoint, limit, *, binary=False):
@@ -110,7 +126,8 @@ def gh_json(endpoint):
 
 
 def verify_artifact_metadata(value, identity, name, ident, digest):
-    _, filename, limit = SLOTS[name]
+    _, _, limit = SLOTS[name]
+    filename = transport_filename(identity, name)
     require(isinstance(value, dict), "invalid release artifact metadata object")
     run = value.get("workflow_run")
     require(type(value.get("id")) is int and value["id"] == int(ident)
@@ -144,25 +161,64 @@ def fresh_dir(path):
 
 def prepare_downloads(env, stage):
     identity, refs = context(env, stage)
+    records = {}
     for name, (ident, digest) in refs.items():
         value = gh_json(f"repos/{proof.REPOSITORY}/actions/artifacts/{ident}")
         verify_artifact_metadata(value, identity, name, ident, digest)
+        records[name] = {"id": ident, "sha256": digest, "size": value["size_in_bytes"]}
     root = stage_root(env, stage)
     fresh_dir(root)
     fresh_dir(root / "in")
     fresh_dir(root / "candidate")
     for name in STAGES[stage][1]:
         fresh_dir(root / "in" / SLOTS[name][0])
+        if name == "PROOF":
+            fresh_dir(root / "proof")
+        elif name == "APPCAST":
+            fresh_dir(root / "signed-input")
+    # Store only checked metadata before download. Never derive the expected
+    # raw digest or size from a subsequently downloaded file or manifest.
+    receipt = proof.canonical_json({"identity": identity, "records": records})
+    require(len(receipt) <= MAX_RECEIPT, "transport receipt exceeds bound")
+    proof.fresh_write(root / RECEIPT_NAME, receipt)
     return root
 
 
-def downloaded(root, name):
-    slot, filename, limit = SLOTS[name]
+def checked_receipt(env, stage, root):
+    identity, refs = context(env, stage)
+    raw = _proof_bytes(root / RECEIPT_NAME, MAX_RECEIPT)
+    try:
+        value = json.loads(raw, object_pairs_hook=proof._unique_pairs, parse_constant=proof._invalid_constant)
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise TargetDigestError("invalid raw transport receipt") from error
+    require(isinstance(value, dict) and set(value) == {"identity", "records"}
+            and isinstance(value["identity"], dict) and value["identity"] == identity
+            and all(type(value["identity"].get(name)) is int for name in ("run", "repo", "attempt"))
+            and isinstance(value["records"], dict) and set(value["records"]) == set(refs),
+            "raw transport receipt differs from trusted workflow context")
+    records = value["records"]
+    for name, (ident, digest) in refs.items():
+        record = records[name]
+        require(isinstance(record, dict) and set(record) == {"id", "sha256", "size"}
+                and record["id"] == ident and record["sha256"] == digest
+                and type(record["size"]) is int and 0 < record["size"] <= SLOTS[name][2],
+                "raw transport receipt artifact identity or size mismatch")
+    require(proof.canonical_json(value) == raw, "raw transport receipt serialization is not canonical")
+    return {name: {key: record[key] for key in ("sha256", "size")} for name, record in records.items()}
+
+
+def downloaded(root, identity, name, expected):
+    slot, _, limit = SLOTS[name]
+    filename = transport_filename(identity, name)
     directory = root / "in" / slot
     private_dir(directory)
     proof.exact_file_inventory(directory, (filename,))
     path = directory / filename
     record = proof.raw_record(path, limit)
+    # Pinned archive:false uploads and skip-decompress downloads are intended
+    # to be the exact raw object. Fail closed if the provider reports different
+    # digest/size semantics; never try a wrapped archive fallback.
+    require(record == expected, "downloaded raw bytes differ from provider digest or size")
     return path, record
 
 
@@ -190,22 +246,60 @@ def copy_unaliased(source, destination, limit):
 
 
 def collect_downloads(env, stage):
-    context(env, stage)
+    identity, _ = context(env, stage)
     root = stage_root(env, stage)
     private_dir(root)
     private_dir(root / "in")
     private_dir(root / "candidate")
-    proof.exact_file_inventory(root, ("in", "candidate"))
+    extra = (["proof"] if "PROOF" in STAGES[stage][1] else []) + (["signed-input"] if "APPCAST" in STAGES[stage][1] else [])
+    proof.exact_file_inventory(root, ("in", "candidate", RECEIPT_NAME, *extra))
     proof.exact_file_inventory(root / "in", (SLOTS[name][0] for name in STAGES[stage][1]))
     proof.exact_file_inventory(root / "candidate", ())
+    for directory in extra:
+        private_dir(root / directory)
+        proof.exact_file_inventory(root / directory, ())
+    expected = checked_receipt(env, stage, root)
     for name in STAGES[stage][1]:
-        path, record = downloaded(root, name)
-        if name in BUILD_SLOTS:
-            require(copy_unaliased(path, root / "candidate" / SLOTS[name][1], SLOTS[name][2]) == record,
-                    "raw artifact changed after download inventory")
+        path, record = downloaded(root, identity, name, expected[name])
+        # Normalize the checked physical transport name into fixed logical
+        # filenames; no path comes from provider or artifact contents.
+        directory = "proof" if name == "PROOF" else ("signed-input" if name == "APPCAST" else "candidate")
+        require(copy_unaliased(path, root / directory / SLOTS[name][1], SLOTS[name][2]) == record,
+                "raw artifact changed after download inventory")
     proof.exact_file_inventory(root / "candidate",
                                (SLOTS[name][1] for name in STAGES[stage][1] if name in BUILD_SLOTS))
+    if "PROOF" in STAGES[stage][1]:
+        proof.exact_file_inventory(root / "proof", (PROOF_NAME,))
+    if "APPCAST" in STAGES[stage][1]:
+        proof.exact_file_inventory(root / "signed-input", (APPCAST_NAME,))
     return root
+
+
+def prepare_uploads(env, stage):
+    identity = workflow_identity(env)
+    if stage == "build":
+        workspace = pathlib.Path(env["GITHUB_WORKSPACE"])
+        require(workspace.is_absolute() and workspace.is_dir() and not workspace.is_symlink(),
+                "invalid release build workspace")
+        source = workspace / "build"
+        require(source.is_dir() and not source.is_symlink(), "invalid release build directory")
+        destination = stage_root(env, "build-out")
+        names = BUILD_SLOTS
+    else:
+        require(stage in ("validator", "signer"), "invalid raw upload producer stage")
+        context(env, stage)
+        root = stage_root(env, stage)
+        private_dir(root)
+        source = root / ("proof-out" if stage == "validator" else "signed")
+        private_dir(source)
+        destination = root / "out"
+        names = ("PROOF",) if stage == "validator" else ("APPCAST",)
+        proof.exact_file_inventory(source, (SLOTS[name][1] for name in names))
+    fresh_dir(destination)
+    for name in names:
+        _, logical, limit = SLOTS[name]
+        copy_unaliased(source / logical, destination / transport_filename(identity, name), limit)
+    proof.exact_file_inventory(destination, (transport_filename(identity, name) for name in names))
 
 
 def assemble_publication(env, expected_appcast_sha256):
@@ -215,15 +309,22 @@ def assemble_publication(env, expected_appcast_sha256):
     raw = root / "candidate"
     private_dir(raw)
     proof.exact_file_inventory(raw, proof.FILE_LIMITS)
-    source, record = downloaded(root, "APPCAST")
-    require(record["sha256"] == proof.validate_archive_hash(expected_appcast_sha256),
+    expected = checked_receipt(env, "publisher", root)
+    private_dir(root / "signed-input")
+    proof.exact_file_inventory(root / "signed-input", (APPCAST_NAME,))
+    source = root / "signed-input" / APPCAST_NAME
+    record = proof.raw_record(source, MAX_XML)
+    require(record == expected["APPCAST"]
+            and record["sha256"] == proof.validate_archive_hash(expected_appcast_sha256),
             "signed appcast differs from signer output")
     # Keep the four-file raw inventory intact for an independent proof reread
     # after assembly. Publish only a fresh fixed-name copy of verified assets.
     candidate = root / "publish"
     fresh_dir(candidate)
-    for name, limit in proof.FILE_LIMITS.items():
-        copy_unaliased(raw / name, candidate / name, limit)
+    for slot in BUILD_SLOTS:
+        _, name, limit = SLOTS[slot]
+        require(copy_unaliased(raw / name, candidate / name, limit) == expected[slot],
+                "publication asset copy differs from exact raw artifact")
     require(copy_unaliased(source, candidate / APPCAST_NAME, MAX_XML) == record,
             "signed appcast changed during publication assembly")
     copy_unaliased(root / "manual-install-proof.json", candidate / "manual-install-proof.json", 4096)
@@ -293,8 +394,8 @@ def recheck_prior(env, tag, commit, build, expected_id, expected_sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("metadata", "collect", "assemble", "fetch-prior", "recheck-prior"))
-    parser.add_argument("--stage", required=True, choices=STAGES)
+    parser.add_argument("operation", choices=("prepare-upload", "metadata", "collect", "assemble", "fetch-prior", "recheck-prior"))
+    parser.add_argument("--stage", required=True, choices=(*STAGES, "build"))
     parser.add_argument("--appcast-sha256")
     parser.add_argument("--prior-tag")
     parser.add_argument("--prior-commit")
@@ -304,10 +405,11 @@ def main():
     args = parser.parse_args()
     prior = (args.prior_tag, args.prior_commit, args.prior_build)
     expected_prior = (args.expected_prior_asset_id, args.expected_prior_sha256)
-    if args.operation in ("metadata", "collect"):
+    if args.operation in ("prepare-upload", "metadata", "collect"):
         require(args.appcast_sha256 is None and all(value is None for value in (*prior, *expected_prior)),
                 "unexpected release transport arguments")
-        (prepare_downloads if args.operation == "metadata" else collect_downloads)(os.environ, args.stage)
+        action = {"prepare-upload": prepare_uploads, "metadata": prepare_downloads, "collect": collect_downloads}[args.operation]
+        action(os.environ, args.stage)
     elif args.operation == "assemble":
         require(args.stage == "publisher" and args.appcast_sha256 is not None
                 and all(value is None for value in (*prior, *expected_prior)),

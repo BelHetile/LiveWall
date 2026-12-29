@@ -2,6 +2,7 @@
 """Synthetic raw-release transport fixtures; no real gh/action/network/signing."""
 import copy
 import hashlib
+import json
 import importlib.util
 import os
 import pathlib
@@ -35,21 +36,21 @@ class TransportTests(unittest.TestCase):
             "GITHUB_REPOSITORY_ID": "42", "GITHUB_SHA": "12" * 20,
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "RUNNER_TEMP": str(self.root),
             "BUILD_ATTEMPT": "1", "PROOF_ATTEMPT": "1", "SIGN_ATTEMPT": "1",
+            "GITHUB_WORKSPACE": str(self.root / "workspace"),
         }
         self.payload = {}
         for index, (name, (_, filename, _)) in enumerate(transport.SLOTS.items(), start=1):
             self.env[name + "_ID"] = str(index)
-            # Transport digest is intentionally separate from independently
-            # measured raw payload bytes until a real no-secret CI proves it.
-            self.env[name + "_DIGEST"] = sha(filename.encode())
             self.payload[name] = ("synthetic raw " + filename).encode()
+            self.env[name + "_DIGEST"] = sha(self.payload[name])
         native = patch.object(subprocess, "Popen", side_effect=AssertionError("real command forbidden"))
         native.start()
         self.addCleanup(native.stop)
 
     def metadata(self, name):
         return {
-            "id": int(self.env[name + "_ID"]), "name": transport.SLOTS[name][1],
+            "id": int(self.env[name + "_ID"]),
+            "name": transport.transport_filename(transport.workflow_identity(self.env), name),
             "digest": "sha256:" + self.env[name + "_DIGEST"], "expired": False,
             "size_in_bytes": len(self.payload[name]),
             "workflow_run": {"id": 123, "repository_id": 42, "head_repository_id": 42,
@@ -71,7 +72,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual({entry.name for entry in (root / "in").iterdir()},
                          {transport.SLOTS[name][0] for name in transport.STAGES[stage][1]})
         for name in transport.STAGES[stage][1]:
-            slot, filename, _ = transport.SLOTS[name]
+            slot, _, _ = transport.SLOTS[name]
+            filename = transport.transport_filename(transport.workflow_identity(self.env), name)
             (root / "in" / slot / filename).write_bytes(self.payload[name])
         return root
 
@@ -87,6 +89,29 @@ class TransportTests(unittest.TestCase):
         signer = transport.stage_root(self.env, "signer")
         self.assertEqual({entry.name for entry in (signer / "candidate").iterdir()}, {proof.ARCHIVE})
         self.assertEqual({entry.name for entry in (signer / "in").iterdir()}, {"zip", "proof"})
+
+    def test_raw_upload_basename_is_attempt_unique_and_bytes_preserved(self):
+        workspace = pathlib.Path(self.env["GITHUB_WORKSPACE"])
+        workspace.mkdir()
+        (workspace / "build").mkdir()
+        for name in transport.BUILD_SLOTS:
+            (workspace / "build" / transport.SLOTS[name][1]).write_bytes(self.payload[name])
+        identity = transport.workflow_identity(self.env)
+        transport.prepare_uploads(self.env, "build")
+        outbound = transport.stage_root(self.env, "build-out")
+        for name in transport.BUILD_SLOTS:
+            filename = transport.transport_filename(identity, name)
+            self.assertEqual((outbound / filename).read_bytes(), self.payload[name])
+            self.assertNotEqual(filename, transport.transport_filename({**identity, "attempt": 2}, name))
+        with self.assertRaises(FileExistsError):
+            transport.prepare_uploads(self.env, "build")
+        for stage, name, directory in (("validator", "PROOF", "proof-out"), ("signer", "APPCAST", "signed")):
+            root = self.prepare(stage)
+            output = root / directory
+            transport.fresh_dir(output)
+            (output / transport.SLOTS[name][1]).write_bytes(self.payload[name])
+            transport.prepare_uploads(self.env, stage)
+            self.assertEqual((root / "out" / transport.transport_filename(identity, name)).read_bytes(), self.payload[name])
 
     def test_missing_duplicate_malformed_refs_and_rerun_refuse_before_metadata(self):
         for key, changed in (("ZIP_ID", ""), ("ZIP_ID", self.env["DMG_ID"]), ("ZIP_ID", "1junk"),
@@ -124,7 +149,7 @@ class TransportTests(unittest.TestCase):
 
     def test_collect_refuses_extra_aliased_wrong_name_before_copy(self):
         root = self.prepare("signer")
-        raw = root / "in" / "zip" / proof.ARCHIVE
+        raw = root / "in" / "zip" / transport.transport_filename(transport.workflow_identity(self.env), "ZIP")
         extra = raw.parent / "unexpected"
         extra.write_bytes(b"fixture")
         with self.assertRaises(TargetDigestError):
@@ -151,6 +176,29 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(TargetDigestError):
             transport.collect_downloads(self.env, "signer")
 
+    def test_raw_digest_size_and_transport_receipt_must_match_before_copy(self):
+        root = self.prepare("signer")
+        raw = root / "in" / "zip" / transport.transport_filename(transport.workflow_identity(self.env), "ZIP")
+        original = self.payload["ZIP"]
+        raw.write_bytes(b"!" + original[1:])
+        with self.assertRaisesRegex(TargetDigestError, "provider digest or size"):
+            transport.collect_downloads(self.env, "signer")
+        self.assertEqual(list((root / "candidate").iterdir()), [])
+        raw.write_bytes(original)
+        receipt_path = root / transport.RECEIPT_NAME
+        receipt = receipt_path.read_bytes()
+        value = json.loads(receipt)
+        value["records"]["ZIP"]["size"] += 1
+        receipt_path.write_bytes(proof.canonical_json(value))
+        with self.assertRaisesRegex(TargetDigestError, "provider digest or size"):
+            transport.collect_downloads(self.env, "signer")
+        value["records"]["ZIP"]["sha256"] = "f" * 64
+        receipt_path.write_bytes(proof.canonical_json(value))
+        with self.assertRaisesRegex(TargetDigestError, "receipt artifact identity"):
+            transport.collect_downloads(self.env, "signer")
+        receipt_path.write_bytes(receipt)
+        transport.collect_downloads(self.env, "signer")
+
     def test_publication_copy_keeps_raw_inventory_and_binds_signer_sha(self):
         root = self.prepare("publisher")
         transport.collect_downloads(self.env, "publisher")
@@ -170,6 +218,16 @@ class TransportTests(unittest.TestCase):
             self.assertEqual((publication / transport.SLOTS[name][1]).read_bytes(), self.payload[name])
         with self.assertRaises(FileExistsError):
             transport.assemble_publication(self.env, sha(self.payload["APPCAST"]))
+
+    def test_publication_refuses_changed_final_notes_copy(self):
+        root = self.prepare("publisher")
+        transport.collect_downloads(self.env, "publisher")
+        (root / "manual-install-proof.json").write_bytes(b'{"synthetic":"proof"}')
+        notes = root / "candidate" / proof.NOTES
+        notes.write_bytes(b"!" + self.payload["NOTES"][1:])
+        with self.assertRaisesRegex(TargetDigestError, "publication asset copy"):
+            transport.assemble_publication(self.env, sha(self.payload["APPCAST"]))
+        self.assertFalse((root / "publish" / "signed-appcast.sha256").exists())
 
     def test_prior_exact_asset_id_digest_and_bootstrap_policy(self):
         self.prepare("signer")
