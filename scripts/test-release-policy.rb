@@ -13,12 +13,30 @@ module ReleasePolicy
   SIGNED_IF = "${{ needs.release.outputs.sparkle == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}".freeze
   FORK_IF = "${{ needs.release.outputs.unsigned == 'true' && needs.release.outputs.sparkle != 'true' && github.repository != 'BelHetile/LiveWall' }}".freeze
   PRIVATE_REF = '${{ secrets.LIVEWALL_SPARKLE_PRIVATE_KEY }}'.freeze
-  VALIDATE = 'Validate trusted tag, package and prior stable release'.freeze
+  VALIDATE = 'Validate trusted tag and source'.freeze
+  META = 'Verify artifact metadata before downloads'.freeze
+  COLLECT = 'Collect exact raw release artifacts'.freeze
+  PREPARE_TOOL = 'Prepare pinned signing tool before key'.freeze
+  PRIOR = 'Read pinned prior stable release asset'.freeze
+  PRECHECK = 'Independently verify raw publisher proof before key'.freeze
+  ASSEMBLE = 'Verify full publisher proof and assemble exact assets'.freeze
+  CLEANUP = 'Cleanup pinned signing tool'.freeze
+  BUILD_RAW = 'Prepare raw release asset uploads'.freeze
+  PROOF_RAW = 'Prepare raw publisher proof upload'.freeze
+  APPCAST_RAW = 'Prepare raw signed appcast upload'.freeze
+  BUILD_LEGACY_IF = "${{ steps.version.outputs.sparkle != 'true' }}".freeze
+  UPLOAD_PIN = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'.freeze
+  DOWNLOAD_PIN = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'.freeze
+  CHECKOUT_PIN = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'.freeze
+  RAW_FILES = {'ZIP' => ['zip', 'LiveWall-macOS.zip'], 'DMG' => ['dmg', 'LiveWall.dmg'],
+               'SUMS' => ['sums', 'SHA256SUMS.txt'], 'NOTES' => ['notes', 'notes.md'],
+               'PROOF' => ['proof', 'validated-release-proof.json'], 'APPCAST' => ['appcast', 'appcast.xml']}.freeze
+  BUILD_SLOTS = %w[ZIP DMG SUMS NOTES].freeze
   BUILD_ACTIVATION = 'Require production updater activation'.freeze
   SIGNER_ACTIVATION = 'Independently verify production updater activation'.freeze
   BUILD_ACTIVATION_IF = "${{ steps.version.outputs.sparkle == 'true' }}".freeze
   ACTIVATION_COMMAND = 'bash scripts/assert-production-updater.sh'.freeze
-  DMG = 'Verify read-only DMG matches signed target'.freeze
+  DMG = 'Validate package and create publisher proof'.freeze
   SIGN = 'Sign and verify exact archive and signed appcast'.freeze
   PUBLISH = 'Publish one immutable, complete signed release'.freeze
   FORK = 'Validate and publish legacy fork release'.freeze
@@ -70,7 +88,8 @@ module ReleasePolicy
 
   def strict_step(step)
     require_policy(!step.key?('if') && !step['continue-on-error'], 'trust step may not skip or ignore failure')
-    require_policy(step.fetch('run').include?('set -euo pipefail'), 'trust step lacks fail-fast shell')
+    require_policy(step['run'].is_a?(String) && step['run'].lines.first.to_s.strip == 'set -euo pipefail',
+                   'trust step lacks fail-fast shell before commands')
   end
 
   def ordered(text, fragments, label)
@@ -100,6 +119,8 @@ module ReleasePolicy
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-publisher-proof.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-release-transport.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-trial.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v'
@@ -122,19 +143,167 @@ module ReleasePolicy
     end
   end
 
+  def expr(body)
+    "${{ #{body} }}"
+  end
+
+  def raw_upload(job, name, id, logical, directory, condition = nil)
+    step = named(job, name)
+    expected = {'name' => name, 'id' => id, 'uses' => UPLOAD_PIN,
+                'with' => {'path' => "#{expr('runner.temp')}/#{directory}/livewall-#{expr('github.run_id')}-#{expr('github.run_attempt')}-#{logical}",
+                           'archive' => false, 'overwrite' => false, 'if-no-files-found' => 'error'}}
+    expected['if'] = condition unless condition.nil?
+    require_policy(step == expected, 'raw upload must use exact immutable attempt-specific basename and pin')
+  end
+
+  def raw_download(job, stage, slot)
+    slug, = RAW_FILES.fetch(slot)
+    ref = if slot == 'PROOF'
+            'needs.validate-sparkle.outputs.proof_id'
+          elsif slot == 'APPCAST'
+            'needs.sign-sparkle.outputs.appcast_id'
+          else
+            "needs.release.outputs.#{slug}_id"
+          end
+    step = named(job, "Download exact raw #{slot}")
+    require_policy(step == {'name' => "Download exact raw #{slot}", 'uses' => DOWNLOAD_PIN,
+                            'with' => {'artifact-ids' => expr(ref),
+                                       'path' => "#{expr('runner.temp')}/livewall-release-#{stage}/in/#{slug}",
+                                       'skip-decompress' => true, 'digest-mismatch' => 'error'}},
+                   'raw download must use one exact ID, private slot, no decompression and fatal digest mismatch')
+  end
+
+  def public_signed_env(stage)
+    env = {'VERSION' => expr('needs.release.outputs.version'),
+           'SPARKLE_PUBLIC_KEY' => expr('vars.LIVEWALL_SPARKLE_PUBLIC_KEY'),
+           'BUILD_ATTEMPT' => expr('needs.release.outputs.build_attempt')}
+    BUILD_SLOTS.each do |slot|
+      slug, = RAW_FILES.fetch(slot)
+      env["#{slot}_ID"] = expr("needs.release.outputs.#{slug}_id")
+      env["#{slot}_DIGEST"] = expr("needs.release.outputs.#{slug}_digest")
+    end
+    unless stage == 'validator'
+      env.merge!('PROOF_ATTEMPT' => expr('needs.validate-sparkle.outputs.proof_attempt'),
+                 'PROOF_ID' => expr('needs.validate-sparkle.outputs.proof_id'),
+                 'PROOF_DIGEST' => expr('needs.validate-sparkle.outputs.proof_digest'),
+                 'PROOF_SHA256' => expr('needs.validate-sparkle.outputs.proof_sha256'))
+    end
+    if stage == 'publisher'
+      env.merge!('SIGN_ATTEMPT' => expr('needs.sign-sparkle.outputs.sign_attempt'),
+                 'APPCAST_ID' => expr('needs.sign-sparkle.outputs.appcast_id'),
+                 'APPCAST_DIGEST' => expr('needs.sign-sparkle.outputs.appcast_digest'),
+                 'APPCAST_SHA256' => expr('needs.sign-sparkle.outputs.appcast_sha256'))
+      %w[TAG COMMIT BUILD ASSET_ID SHA256].each do |field|
+        env["PRIOR_#{field}"] = expr("needs.sign-sparkle.outputs.prior_#{field.downcase}")
+      end
+    end
+    env
+  end
+
+  def gh_env
+    {'GH_TOKEN' => expr('github.token'), 'GH_REPO' => expr('github.repository')}
+  end
+
+  def prior_env
+    env = {'DIST' => expr('steps.prepare_tool.outputs.dist')}
+    %w[TAG COMMIT BUILD ASSET_ID SHA256].each do |field|
+      env["PRIOR_#{field}"] = expr("steps.prior.outputs.prior_#{field.downcase}")
+    end
+    env
+  end
+
+  def exact_shell(step, lines, env: nil)
+    strict_step(step)
+    require_policy(step.fetch('run').lines.map(&:strip) == lines, 'trust helper command changed')
+    require_policy(env.nil? ? !step.key?('env') : step['env'] == env, 'trust step environment widened')
+  end
+
+  def check_activation(step)
+    exact_shell(step, [
+      'set -euo pipefail',
+      '[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }',
+      'git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null',
+      'git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }',
+      ACTIVATION_COMMAND
+    ])
+  end
+
+  def check_trust_tag(step)
+    strict_step(step)
+    require_policy(step['env'] == gh_env, 'tag validation token scope changed')
+    ordered(step.fetch('run'), [
+      '"$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall',
+      '"$GITHUB_REF" == "refs/tags/$TAG"', 'git rev-parse HEAD', 'refs/tags/$TAG^{commit}',
+      'Cargo.toml', 'git fetch --no-tags --no-recurse-submodules origin refs/heads/main',
+      'git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main',
+      'gh release view "$TAG"'
+    ], 'signed tag/source validation')
+  end
+
+  def check_common_proof_args(script)
+    ordered(script, [
+      '--source-commit "$GITHUB_SHA"', '--run-id "$GITHUB_RUN_ID"', '--run-attempt "$GITHUB_RUN_ATTEMPT"',
+      '--tag "$TAG"', '--expected-build "$BUILD"', '--expected-public-key "$SPARKLE_PUBLIC_KEY"',
+      '--artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"',
+      '--artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"',
+      '--artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"',
+      '--artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST"'
+    ], 'exact trusted publisher context and raw artifact references')
+  end
+
+  def check_receipt_args(script)
+    check_common_proof_args(script)
+    ordered(script, [
+      '--publisher-proof "$ROOT/proof/validated-release-proof.json"',
+      '--expected-proof-sha256 "$PROOF_SHA256"', '--candidate-dir "$ROOT/candidate"', '"${COMMON[@]}"'
+    ], 'exact validator receipt')
+  end
+
+  def check_prior_args(script)
+    ordered(script, [
+      '--previous-tag "$PRIOR_TAG"', '--previous-commit "$PRIOR_COMMIT"',
+      '--previous-version "${PRIOR_TAG#v}"', '--previous-build "$PRIOR_BUILD"',
+      '[[ -n "$PRIOR_ASSET_ID" ]]', '[[ -n "$PRIOR_SHA256" ]]',
+      '--previous-appcast "$ROOT/prior/appcast.xml"', '--previous-asset-id "$PRIOR_ASSET_ID"',
+      '--previous-appcast-sha256 "$PRIOR_SHA256"', '[[ -z "$PRIOR_SHA256" ]]'
+    ], 'exact pinned prior release argument selection')
+  end
+
+  def check_signed_stage(job, stage, slots, after, activation: false)
+    begin_names = [nil, VALIDATE]
+    begin_names << SIGNER_ACTIVATION if activation
+    expected_names = begin_names + [META] + slots.map { |slot| "Download exact raw #{slot}" } + [COLLECT] + after
+    require_policy(steps(job).map { |s| s['name'] } == expected_names, 'signed stage ordering or steps changed')
+    require_policy(steps(job).first == {'uses' => CHECKOUT_PIN,
+                                        'with' => {'fetch-depth' => 0, 'persist-credentials' => false}},
+                   'signed stage checkout pin or credentials changed')
+    check_trust_tag(named(job, VALIDATE))
+    check_activation(named(job, SIGNER_ACTIVATION)) if activation
+    exact_shell(named(job, META), ['set -euo pipefail', "python3 scripts/sparkle-release-transport.py metadata --stage #{stage}"], env: gh_env)
+    slots.each { |slot| raw_download(job, stage, slot) }
+    exact_shell(named(job, COLLECT), ['set -euo pipefail', "python3 scripts/sparkle-release-transport.py collect --stage #{stage}"])
+    require_policy(job['env'] == public_signed_env(stage), 'signed stage public environment widened or changed')
+  end
+
+
   def check_release(workflow)
     require_policy(workflow['permissions'] == {'contents' => 'read'}, 'release workflow default not read-only')
     triggers = workflow['on'] || workflow[true] # Psych 1.1 may parse on as boolean.
     require_policy(triggers.is_a?(Hash) && triggers.keys.sort == %w[push workflow_dispatch], 'unexpected release trigger')
     require_policy(triggers['push'] == {'tags' => ['v*']}, 'release push must be tags only')
-    require_policy(workflow['concurrency']['cancel-in-progress'] == false, 'release cancellation may interrupt publication')
+    require_policy(workflow['concurrency'] == {'group' => 'livewall-release', 'cancel-in-progress' => false},
+                   'release concurrency/cancellation may interrupt publication')
+    require_policy(workflow['env'] == {'CARGO_INCREMENTAL' => '0', 'CARGO_PROFILE_DEV_DEBUG' => '0', 'CARGO_PROFILE_TEST_DEBUG' => '0'},
+                   'unexpected release-wide environment')
+    require_policy(workflow.keys.map { |key| key == true ? 'on' : key }.sort == %w[concurrency env jobs name on permissions],
+                   'unexpected release workflow-wide configuration')
     jobs = workflow.fetch('jobs')
-    require_policy(jobs.keys.sort == %w[publish-sparkle publish-unsigned release], 'unexpected release job')
-    build, fork, signed = %w[release publish-unsigned publish-sparkle].map { |name| jobs.fetch(name) }
+    require_policy(jobs.keys.sort == %w[publish-sparkle publish-unsigned release sign-sparkle validate-sparkle], 'unexpected release job')
+    build, fork, validator, signer, publisher = %w[release publish-unsigned validate-sparkle sign-sparkle publish-sparkle].map { |name| jobs.fetch(name) }
     require_policy(build['permissions'] == {'contents' => 'read'}, 'build job can write repository')
-    require_policy(!build.key?('environment'), 'build job may access deployment environment')
+    require_policy(!build.key?('environment') && !build.key?('env'), 'build job may access deployment environment or unexpected variables')
     require_policy(!build.key?('if'), 'build job can skip required validation')
-    [build, fork, signed].each { |job| pinned_actions(job, require_no_checkout_credentials: true) }
+    [build, fork, validator, signer, publisher].each { |job| pinned_actions(job, require_no_checkout_credentials: true) }
 
     build_script = steps(build).map { |s| s['run'].to_s }.join("\n")
     require_policy(!build_script.match?(/\bgh\s+release\s+(create|edit|upload|delete)\b/), 'read-only build publishes release')
@@ -144,7 +313,7 @@ module ReleasePolicy
                       'Unit and offline integration tests', 'Installer rollback fixtures',
                       'Compile native E2E tests (never run against the CI desktop)',
                       'Build LiveWall.app', 'Sparkle package and offline signed-update fixtures',
-                      'Check the bundle', 'Package', 'Upload build']
+                      'Check the bundle', 'Package', 'Release notes', 'Upload build', BUILD_RAW] + BUILD_SLOTS.map { |slot| "Upload raw #{slot}" }
     indices = required_order.map { |name| names.index(name) }
     require_policy(!indices.include?(nil) && indices == indices.sort && indices.uniq == indices, 'build gate/test order changed')
     required_order.each do |name|
@@ -154,6 +323,10 @@ module ReleasePolicy
                        'official activation assertion may be skipped or receive credentials')
         require_policy(step.fetch('run').lines.map(&:strip) == ['set -euo pipefail', ACTIVATION_COMMAND],
                        'official activation assertion command changed')
+      elsif name == 'Upload build'
+        require_policy(step['if'] == BUILD_LEGACY_IF && !step['continue-on-error'], 'legacy build artifact condition changed')
+      elsif name == BUILD_RAW || name.start_with?('Upload raw ')
+        require_policy(step['if'] == BUILD_ACTIVATION_IF && !step['continue-on-error'], 'signed raw artifact condition changed')
       else
         require_policy(!step.key?('if') && !step['continue-on-error'], 'build validation may skip or ignore failure')
       end
@@ -163,25 +336,33 @@ module ReleasePolicy
                    version.include?('"$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY"') &&
                    version.include?('"$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v*'),
                    'canonical release/version fail-closed checks missing')
-    output = named(build, 'Upload build').fetch('with')
-    require_policy(output['if-no-files-found'] == 'error', 'missing build artifacts may be ignored')
-    require_policy(output['path'].split.sort == %w[build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt build/notes.md].sort,
+    output = named(build, 'Upload build')
+    require_policy(output['uses'] == UPLOAD_PIN && output['with'].keys.sort == %w[if-no-files-found name path]
+                   && output['with']['if-no-files-found'] == 'error', 'legacy artifact upload scope changed')
+    require_policy(output['with']['path'].split.sort == %w[build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt build/notes.md].sort,
                    'unexpected artifact upload contents')
-    require_policy(output['name'] == 'LiveWall-${{ steps.version.outputs.value }}', 'artifact identity mismatch')
+    require_policy(output['with']['name'] == 'LiveWall-${{ steps.version.outputs.value }}', 'legacy artifact identity mismatch')
+    prepare = named(build, BUILD_RAW)
+    require_policy(prepare['run'].lines.map(&:strip) ==
+                   ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage build']
+                   && !prepare.key?('env'), 'raw build preparation changed')
+    build_outputs = {'version' => expr('steps.version.outputs.value'), 'sparkle' => expr('steps.version.outputs.sparkle'),
+                     'unsigned' => expr('steps.version.outputs.unsigned'), 'build_attempt' => expr('github.run_attempt')}
+    BUILD_SLOTS.each do |slot|
+      slug, logical = RAW_FILES.fetch(slot)
+      raw_upload(build, "Upload raw #{slot}", "upload_#{slug}", logical, 'livewall-release-build-out', BUILD_ACTIVATION_IF)
+      build_outputs["#{slug}_id"] = expr("steps.upload_#{slug}.outputs.artifact-id")
+      build_outputs["#{slug}_digest"] = expr("steps.upload_#{slug}.outputs.artifact-digest")
+    end
+    require_policy(build['outputs'] == build_outputs, 'build artifact ID/digest/attempt output changed')
 
     require_policy(fork['needs'] == 'release' && fork['if'] == FORK_IF, 'unsigned fork publication gate widened')
-    require_policy(signed['needs'] == 'release' && signed['if'] == SIGNED_IF, 'signed tag/canonical publication gate widened')
-    [fork, signed].each do |job|
-      require_policy(job['permissions'] == {'contents' => 'write'}, 'publisher permissions not narrowly scoped')
-      downloader = steps(job).select { |step| step['uses'].to_s.start_with?('actions/download-artifact@') }
-      require_policy(downloader.length == 1, 'publisher must download exact candidate once')
-      require_policy(downloader.first['with'] == {'name' => 'LiveWall-${{ needs.release.outputs.version }}', 'path' => 'build/release-candidate'},
-                     'publisher artifact identity/path mismatch')
-      require_policy(!job.key?('env'), 'publisher job-level environment disallowed')
-    end
-    require_policy(!fork.key?('environment'), 'unsigned fork granted protected environment')
-    require_policy(signed['environment'] == 'sparkle-release', 'signed publisher missing protected environment')
-
+    require_policy(fork['permissions'] == {'contents' => 'write'} && !fork.key?('environment') && !fork.key?('env'),
+                   'unsigned fork permissions or environment widened')
+    downloader = steps(fork).select { |step| step['uses'].to_s.start_with?('actions/download-artifact@') }
+    require_policy(downloader.length == 1 && downloader.first['uses'] == DOWNLOAD_PIN, 'legacy fork download pin changed')
+    require_policy(downloader.first['with'] == {'name' => 'LiveWall-${{ needs.release.outputs.version }}', 'path' => 'build/release-candidate'},
+                   'legacy fork artifact identity/path mismatch')
     fork_run = steps(fork).select { |s| s['run'] }
     require_policy(fork_run.map { |s| s['name'] } == [FORK], 'fork publisher runs unexpected code')
     strict_step(fork_run.first)
@@ -189,40 +370,144 @@ module ReleasePolicy
                                    'git rev-parse HEAD', 'refs/tags/$TAG', 'shasum -a 256 -c SHA256SUMS.txt',
                                    'gh release view "$TAG"', 'gh release create "$TAG"'], 'unsigned fork trust checks')
 
-    signed_run = steps(signed).select { |s| s['run'] }
-    require_policy(signed_run.map { |s| s['name'] } == [VALIDATE, SIGNER_ACTIVATION, DMG, SIGN, PUBLISH], 'signed trust/activation/manual-install/sign/publish order changed')
-    signed_run.each { |step| strict_step(step) }
-    validate, activation, dmg, sign, publish = signed_run
-    require_policy(!activation.key?('env'), 'protected activation assertion must not receive token or secret environment')
-    require_policy(activation.fetch('run').lines.map(&:strip) == [
-      'set -euo pipefail',
-      '[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }',
-      'git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null',
-      'git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }',
-      ACTIVATION_COMMAND
-    ], 'protected activation assertion does not verify exact tracked checkout and compile same gate')
-    ordered(validate['run'], ['git rev-parse HEAD', 'git merge-base --is-ancestor', 'shasum -a 256 -c SHA256SUMS.txt',
+    require_policy(validator['needs'] == 'release' && signer['needs'] == %w[release validate-sparkle]
+                   && publisher['needs'] == %w[release validate-sparkle sign-sparkle],
+                   'signed validator/signer/publisher dependency separation changed')
+    [validator, signer, publisher].each do |job|
+      require_policy(job['if'] == SIGNED_IF && job['runs-on'] == 'macos-15',
+                     'signed tag/canonical gate or runner changed')
+      steps(job).each do |step|
+        next unless step['run']
+        permitted = %w[name id env run]
+        permitted += ['if'] if step['name'] == CLEANUP
+        require_policy((step.keys - permitted).empty?, 'signed stage shell or failure policy widened')
+      end
+    end
+    require_policy(validator.keys.sort == %w[env if needs outputs permissions runs-on steps]
+                   && signer.keys.sort == %w[env environment if needs outputs permissions runs-on steps]
+                   && publisher.keys.sort == %w[env if needs permissions runs-on steps],
+                   'signed stage job configuration widened')
+    require_policy(validator['permissions'] == {'contents' => 'read', 'actions' => 'read'} &&
+                   signer['permissions'] == {'contents' => 'read', 'actions' => 'read'} &&
+                   publisher['permissions'] == {'contents' => 'write', 'actions' => 'read'},
+                   'validator/signer/publication permissions widened')
+    require_policy(!validator.key?('environment') && signer['environment'] == 'sparkle-release' && !publisher.key?('environment'),
+                   'protected signing environment must be signer only')
+    require_policy(validator['outputs'] == {
+      'proof_id' => expr('steps.upload_proof.outputs.artifact-id'),
+      'proof_digest' => expr('steps.upload_proof.outputs.artifact-digest'),
+      'proof_sha256' => expr('steps.receipt.outputs.sha256'), 'proof_attempt' => expr('github.run_attempt')
+    }, 'validator proof artifact identity outputs changed')
+    signer_outputs = {'appcast_id' => expr('steps.upload_appcast.outputs.artifact-id'),
+                      'appcast_digest' => expr('steps.upload_appcast.outputs.artifact-digest'),
+                      'appcast_sha256' => expr('steps.sign.outputs.sha256'), 'sign_attempt' => expr('github.run_attempt')}
+    %w[tag commit build asset_id sha256].each { |f| signer_outputs["prior_#{f}"] = expr("steps.prior.outputs.prior_#{f}") }
+    require_policy(signer['outputs'] == signer_outputs, 'signed appcast or prior identity outputs changed')
+
+    check_signed_stage(validator, 'validator', BUILD_SLOTS, [DMG, PROOF_RAW, 'Upload raw publisher proof'], activation: true)
+    dmg = named(validator, DMG)
+    strict_step(dmg)
+    require_policy(dmg['id'] == 'receipt' && !dmg.key?('env'), 'manual-install proof must run without key or token environment')
+    ordered(dmg.fetch('run'), ['shasum -a 256 LiveWall-macOS.zip LiveWall.dmg', 'cmp -s "$ROOT/expected-sums" "$CANDIDATE/SHA256SUMS.txt"',
                               'scripts/sparkle-appcast.py --preflight-archive', 'ditto -x -k', 'codesign --verify --deep --strict',
-                              'plutil -extract CFBundleVersion', 'PRIOR_TAG='], 'signed validation')
-    require_policy(!dmg.key?('env'), 'manual-install DMG mount step must not receive token or secret environment')
-    ordered(dmg['run'], ['DIST="$(scripts/sparkle.sh prepare)"', 'scripts/sparkle.sh cleanup "$DIST"',
-                         'scripts/sparkle_target_digest.py --app "$CANDIDATE/extracted/LiveWall.app"',
-                         '--archive "$CANDIDATE/LiveWall-macOS.zip"', '--bundle-id io.github.belhetile.livewall',
-                         '--build "$(git rev-list --count HEAD)"', '--official-framework "$DIST/Sparkle.framework"',
-                         '--source-root "$GITHUB_WORKSPACE"', '--manual-install-dmg "$CANDIDATE/LiveWall.dmg"',
-                         '> "$CANDIDATE/manual-install-proof.json"'], 'exact manual installer proof before signing')
-    ordered(sign['run'], ['set +x', 'seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"', 'unset LIVEWALL_SPARKLE_PRIVATE_KEY',
-                          '[[ -n "$seed" ]]', 'scripts/sparkle.sh prepare', 'printf \'%s\' "$seed" | python3 scripts/sparkle-appcast.py',
-                          'unset seed', 'shasum -a 256 appcast.xml > signed-appcast.sha256'], 'private signing scope')
-    ordered(publish['run'], ['gh release view --json tagName', 'git ls-remote --tags',
-                             'scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"', 'gh release create "$TAG"',
-                             '--verify-tag --draft', 'gh release download "$TAG"', 'cmp -s "$FILE"',
-                             'scripts/sparkle_target_digest.py" --verify-release-candidate .',
-                             'gh release view --json tagName', 'gh release edit "$TAG" --draft=false --latest'],
+                              'lipo -archs', 'plutil -extract CFBundleVersion', 'DIST="$(scripts/sparkle.sh prepare)"',
+                              'scripts/sparkle.sh cleanup "$DIST"', '--create-publisher-proof "$ROOT/proof-out/validated-release-proof.json"',
+                              '--candidate-dir "$CANDIDATE"', '--app "$APP"', '--official-framework "$DIST/Sparkle.framework"',
+                              '--source-root "$GITHUB_WORKSPACE"', 'printf \'sha256=%s\\n\' "$RECEIPT_SHA"'],
+            'no-secret package/DMG/layout validation and publisher proof')
+    check_common_proof_args(dmg.fetch('run'))
+    exact_shell(named(validator, PROOF_RAW), ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage validator'])
+    raw_upload(validator, 'Upload raw publisher proof', 'upload_proof', RAW_FILES['PROOF'][1], 'livewall-release-validator/out')
+
+    check_signed_stage(signer, 'signer', %w[ZIP PROOF], [PREPARE_TOOL, PRIOR, PRECHECK, SIGN, APPCAST_RAW, 'Upload raw signed appcast', CLEANUP], activation: true)
+    tool = named(signer, PREPARE_TOOL)
+    strict_step(tool)
+    require_policy(tool['id'] == 'prepare_tool' && !tool.key?('env'), 'pinned tool preparation may not access credentials')
+    ordered(tool.fetch('run'), ['DIST="$(scripts/sparkle.sh prepare)"', 'shasum -a 256 "$DIST/bin/sign_update"',
+                               '43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b',
+                               'printf \'dist=%s\\n\' "$DIST"'], 'pinned signer preparation before key')
+    prior = named(signer, PRIOR)
+    strict_step(prior)
+    require_policy(prior['id'] == 'prior' && prior['env'] == gh_env, 'prior asset read token scope changed')
+    ordered(prior.fetch('run'), ['gh release view --json tagName --jq .tagName', 'git rev-parse "refs/tags/$PRIOR_TAG^{commit}"',
+                                'git merge-base --is-ancestor "$PRIOR_SHA" "$GITHUB_SHA"', 'git rev-list --count "$PRIOR_SHA"',
+                                'scripts/sparkle-release-transport.py fetch-prior --stage signer',
+                                '--prior-tag "$PRIOR_TAG" --prior-commit "$PRIOR_SHA" --prior-build "$PRIOR_BUILD"'],
+            'exact prior stable release asset lookup before key')
+    precheck = named(signer, PRECHECK)
+    strict_step(precheck)
+    require_policy(precheck['id'] == 'precheck' && precheck['env'] == prior_env, 'raw proof precheck may not receive key/token')
+    check_receipt_args(precheck.fetch('run'))
+    check_prior_args(precheck.fetch('run'))
+    ordered(precheck.fetch('run'), ['--check-publisher-proof --sign-tool "$DIST/bin/sign_update"',
+                                    '"${PROOF_ARGS[@]}" "${PRIOR_ARGS[@]}"', 'mkdir -m 700 "$ROOT/signed"',
+                                    'printf \'build=%s\\n\' "$BUILD"'], 'raw proof and keyless signer precheck')
+    sign = named(signer, SIGN)
+    strict_step(sign)
+    require_policy(sign['id'] == 'sign' && sign['env'] == prior_env.merge(
+      'BUILD' => expr('steps.precheck.outputs.build'), 'LIVEWALL_SPARKLE_PRIVATE_KEY' => PRIVATE_REF),
+                   'private key environment widened')
+    sign_script = sign.fetch('run')
+    check_receipt_args(sign_script)
+    check_prior_args(sign_script)
+    ordered(sign_script, ['set +x', 'set +a', 'unset seed', 'seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"',
+                          'unset LIVEWALL_SPARKLE_PRIVATE_KEY', '[[ -n "$seed" ]]',
+                          'printf \'%s\' "$seed" | python3 scripts/sparkle-appcast.py "${PROOF_ARGS[@]}" "${PRIOR_ARGS[@]}"',
+                          '--sign-tool "$DIST/bin/sign_update" --output "$ROOT/signed/appcast.xml"',
+                          'unset seed', 'shasum -a 256 "$ROOT/signed/appcast.xml"', 'printf \'sha256=%s\\n\' "$APPCAST_SHA"'], 'private signing scope')
+    require_policy(sign_script.scan('python3 scripts/sparkle-appcast.py').length == 1
+                   && !sign_script.match?(/\b(?:gh|git|curl|wget|ditto|hdiutil|unzip|tar)\s|scripts\/sparkle\.sh prepare|--app(?:\s|=)|--preflight-archive|--create-publisher-proof/),
+                   'key-bearing step runs unrelated tool, network or inner archive parser')
+    exact_shell(named(signer, APPCAST_RAW), ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage signer'])
+    raw_upload(signer, 'Upload raw signed appcast', 'upload_appcast', RAW_FILES['APPCAST'][1], 'livewall-release-signer/out')
+    cleanup = named(signer, CLEANUP)
+    require_policy(cleanup == {'name' => CLEANUP, 'if' => expr("always() && steps.prepare_tool.outcome == 'success'"),
+                               'env' => {'DIST' => expr('steps.prepare_tool.outputs.dist')},
+                               'run' => "set -euo pipefail\nscripts/sparkle.sh cleanup \"$DIST\"\n"},
+                   'pinned tool cleanup key scope or ordering changed')
+    [validator, signer].each do |job|
+      require_policy(steps(job).none? { |s| s['run'].to_s.match?(/\bgh\s+release\s+(create|edit|upload|delete)\b/) },
+                     'read-only signed stage publishes')
+    end
+    require_policy(steps(signer).none? { |s| s['run'].to_s.match?(/\b(?:ditto|hdiutil|unzip)\s|--preflight-archive|--create-publisher-proof|--app(?:\s|=)/) },
+                   'key-bearing signer parses or extracts the inner candidate')
+
+    check_signed_stage(publisher, 'publisher', [*BUILD_SLOTS, 'PROOF', 'APPCAST'], [ASSEMBLE, PUBLISH])
+    assemble = named(publisher, ASSEMBLE)
+    strict_step(assemble)
+    require_policy(!assemble.key?('env'), 'publisher proof assembly unexpected credentials')
+    check_receipt_args(assemble.fetch('run'))
+    ordered(assemble.fetch('run'), ['--check-publisher-proof-all "${PROOF_ARGS[@]}" --materialize-manual-proof',
+                                    'scripts/sparkle-release-transport.py assemble --stage publisher --appcast-sha256 "$APPCAST_SHA256"',
+                                    '--check-publisher-proof-all "${PROOF_ARGS[@]}"',
+                                    'for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md',
+                                    'cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE"', '"$APPCAST_SHA256"',
+                                    'scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"'],
+            'full raw proof, copied notes/assets and exact signed feed validation')
+    publish = named(publisher, PUBLISH)
+    strict_step(publish)
+    require_policy(publish['env'] == gh_env, 'publisher credential scope changed')
+    check_receipt_args(publish.fetch('run'))
+    ordered(publish.fetch('run'), ['gh release view --json tagName', 'git rev-parse "refs/tags/$PRIOR_TAG^{commit}"',
+                                  'git rev-list --count "$PRIOR_COMMIT"', 'git merge-base --is-ancestor "$PRIOR_COMMIT" "$GITHUB_SHA"',
+                                  'git ls-remote --tags origin "refs/tags/$PRIOR_TAG^{}"', '"$PRIOR_REMOTE" == "$PRIOR_COMMIT"',
+                                  'scripts/sparkle-release-transport.py recheck-prior --stage publisher',
+                                  '--expected-prior-asset-id "$PRIOR_ASSET_ID" --expected-prior-sha256 "$PRIOR_SHA256"',
+                                  'git ls-remote --tags', 'gh release view "$TAG"',
+                                  '--check-publisher-proof-all', 'cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE"', '"$APPCAST_SHA256"',
+                                  'scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"', 'gh release create "$TAG"',
+                                  '--verify-tag --draft', 'gh release download "$TAG"', 'cmp -s "$FILE"',
+                                  '--check-publisher-proof-all', 'cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE"', '"$APPCAST_SHA256"',
+                                  'scripts/sparkle_target_digest.py" --verify-release-candidate "$CANDIDATE"',
+                                  'gh release view --json tagName', 'git rev-parse "refs/tags/$PRIOR_TAG^{commit}"',
+                                  'git merge-base --is-ancestor "$PRIOR_COMMIT" "$GITHUB_SHA"',
+                                  'git ls-remote --tags origin "refs/tags/$PRIOR_TAG^{}"',
+                                  'scripts/sparkle-release-transport.py recheck-prior --stage publisher',
+                                  'git ls-remote --tags', 'gh release edit "$TAG" --draft=false --latest'],
             'draft verification before publication')
     refs = references(workflow)
-    sign_index = steps(signed).index(sign)
-    require_policy(refs == [[['jobs', 'publish-sparkle', 'steps', sign_index, 'env', 'LIVEWALL_SPARKLE_PRIVATE_KEY'], PRIVATE_REF]],
+    sign_index = steps(signer).index(sign)
+    require_policy(refs == [[['jobs', 'sign-sparkle', 'steps', sign_index, 'env', 'LIVEWALL_SPARKLE_PRIVATE_KEY'], PRIVATE_REF]],
                    'production secret scope widened or missing')
     true
   end
@@ -251,14 +536,23 @@ class ReleasePolicyTest < Minitest::Test
   def test_privilege_and_secret_scope_cannot_widen
     assert_refused { |d| d['jobs']['release']['permissions']['contents'] = 'write' }
     assert_refused { |d| d['jobs']['release']['env'] = {'LEAK' => ReleasePolicy::PRIVATE_REF} }
-    assert_refused { |d| d['jobs']['publish-sparkle']['environment'] = 'unprotected' }
-    assert_refused { |d| d['jobs']['publish-sparkle']['steps'][0]['with']['persist-credentials'] = true }
+    assert_refused { |d| d['jobs']['sign-sparkle']['environment'] = 'unprotected' }
+    assert_refused { |d| d['jobs']['validate-sparkle']['environment'] = 'sparkle-release' }
+    assert_refused { |d| d['jobs']['publish-sparkle']['environment'] = 'sparkle-release' }
+    assert_refused { |d| d['jobs']['sign-sparkle']['permissions']['contents'] = 'write' }
+    assert_refused { |d| d['jobs']['validate-sparkle']['permissions']['contents'] = 'write' }
+    assert_refused { |d| d['jobs']['sign-sparkle']['steps'][0]['with']['persist-credentials'] = true }
     assert_refused { |d| d['jobs']['publish-sparkle']['steps'][0]['uses'] = 'actions/checkout@main' }
     assert_refused { |d| d['jobs']['publish-sparkle']['steps'].last['env']['LEAK'] = ReleasePolicy::PRIVATE_REF }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::PRECHECK)['env']['LEAK'] = ReleasePolicy::PRIVATE_REF }
   end
 
   def test_widened_release_event_or_repository_is_refused
     assert_refused { |d| d['jobs']['publish-sparkle']['if'] = '${{ true }}' }
+    assert_refused { |d| d['jobs']['sign-sparkle']['if'] = '${{ true }}' }
+    assert_refused { |d| d['jobs']['validate-sparkle']['if'] = '${{ true }}' }
+    assert_refused { |d| d['jobs']['sign-sparkle']['needs'] = 'release' }
+    assert_refused { |d| d['jobs']['publish-sparkle']['needs'] = %w[release validate-sparkle] }
     assert_refused { |d| d['jobs']['publish-unsigned']['if'] = d['jobs']['publish-unsigned']['if'].sub(" != 'BelHetile/LiveWall'", " == 'BelHetile/LiveWall'") }
     assert_refused { |d| (d['on'] || d[true])['pull_request'] = {} }
     assert_refused { |d| (d['on'] || d[true])['push'] = {'branches' => ['main']} }
@@ -267,6 +561,8 @@ class ReleasePolicyTest < Minitest::Test
   def test_validation_never_skipped_and_draft_never_published_early
     assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Unit and offline integration tests')['continue-on-error'] = true }
     assert_refused { |d| ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::VALIDATE)['if'] = '${{ false }}' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['validate-sparkle'], ReleasePolicy::DMG)['if'] = '${{ false }}' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::PRECHECK)['continue-on-error'] = true }
     assert_refused { |d| d['jobs']['publish-sparkle']['steps'][-2], d['jobs']['publish-sparkle']['steps'][-1] = d['jobs']['publish-sparkle']['steps'][-1], d['jobs']['publish-sparkle']['steps'][-2] }
     assert_refused do |d|
       s = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::PUBLISH)
@@ -280,29 +576,29 @@ class ReleasePolicyTest < Minitest::Test
   end
 
   def test_manual_install_proof_cannot_be_removed_skipped_or_moved_after_signing
-    assert_refused { |d| d['jobs']['publish-sparkle']['steps'].reject! { |step| step['name'] == ReleasePolicy::DMG } }
-    assert_refused { |d| ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)['continue-on-error'] = true }
-    assert_refused { |d| ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)['env'] = {'GH_TOKEN' => 'fixture-token'} }
+    assert_refused { |d| d['jobs']['validate-sparkle']['steps'].reject! { |step| step['name'] == ReleasePolicy::DMG } }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['validate-sparkle'], ReleasePolicy::DMG)['continue-on-error'] = true }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['validate-sparkle'], ReleasePolicy::DMG)['env'] = {'GH_TOKEN' => 'fixture-token'} }
     assert_refused do |d|
-      steps = d['jobs']['publish-sparkle']['steps']
+      steps = d['jobs']['validate-sparkle']['steps']
       dmg = steps.find_index { |step| step['name'] == ReleasePolicy::DMG }
-      signing = steps.find_index { |step| step['name'] == ReleasePolicy::SIGN }
-      steps[dmg], steps[signing] = steps[signing], steps[dmg]
+      upload = steps.find_index { |step| step['name'] == ReleasePolicy::PROOF_RAW }
+      steps[dmg], steps[upload] = steps[upload], steps[dmg]
     end
     assert_refused do |d|
-      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)
-      step['run'] = step['run'].sub('--manual-install-dmg', '--unknown-unverified-dmg')
+      step = ReleasePolicy.named(d['jobs']['validate-sparkle'], ReleasePolicy::DMG)
+      step['run'] = step['run'].sub('--create-publisher-proof', '--unknown-unverified-dmg')
     end
     ['DIST="$(scripts/sparkle.sh prepare)"', 'scripts/sparkle.sh cleanup "$DIST"',
      '--official-framework "$DIST/Sparkle.framework"', '--source-root "$GITHUB_WORKSPACE"'].each do |required|
       assert_refused do |d|
-        step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)
+        step = ReleasePolicy.named(d['jobs']['validate-sparkle'], ReleasePolicy::DMG)
         step['run'] = step['run'].sub(required, 'omitted-layout-proof')
       end
     end
     assert_refused do |d|
-      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::SIGN)
-      step['run'] = step['run'].sub('shasum -a 256 appcast.xml > signed-appcast.sha256', 'true')
+      step = ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::SIGN)
+      step['run'] = step['run'].sub('shasum -a 256 "$ROOT/signed/appcast.xml"', 'true')
     end
     assert_refused do |d|
       step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::PUBLISH)
@@ -311,9 +607,60 @@ class ReleasePolicyTest < Minitest::Test
     end
   end
 
+  def test_raw_transport_and_fresh_signer_cannot_fallback_or_skip_checks
+    assert_refused { |d| d['jobs']['release']['outputs']['zip_id'] = 'LiveWall-macOS.zip' }
+    assert_refused { |d| d['jobs']['release']['outputs'].delete('build_attempt') }
+    assert_refused { |d| d['env']['BASH_ENV'] = 'fixture' }
+    assert_refused { |d| d['defaults'] = {'run' => {'shell' => 'fixture'}} }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload raw ZIP')['with']['archive'] = true }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload raw ZIP')['with']['overwrite'] = true }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload raw ZIP')['with']['if-no-files-found'] = 'warn' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload raw ZIP')['with']['path'] = 'build/LiveWall-macOS.zip' }
+    %w[validate-sparkle sign-sparkle publish-sparkle].each do |job|
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP')['with']['name'] = 'fallback' }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP')['with']['artifact-ids'] = '' }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP')['with']['skip-decompress'] = false }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP')['with']['digest-mismatch'] = 'warn' }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP')['with']['path'] = 'build/release-candidate' }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], ReleasePolicy::META)['run'] = 'set -euo pipefail' }
+      assert_refused { |d| ReleasePolicy.named(d['jobs'][job], ReleasePolicy::COLLECT)['continue-on-error'] = true }
+      assert_refused do |d|
+        steps = d['jobs'][job]['steps']
+        metadata = steps.index(ReleasePolicy.named(d['jobs'][job], ReleasePolicy::META))
+        download = steps.index(ReleasePolicy.named(d['jobs'][job], 'Download exact raw ZIP'))
+        steps[metadata], steps[download] = steps[download], steps[metadata]
+      end
+    end
+    assert_refused { |d| d['jobs']['validate-sparkle']['outputs'].delete('proof_sha256') }
+    assert_refused { |d| d['jobs']['sign-sparkle']['outputs'].delete('appcast_sha256') }
+    assert_refused { |d| d['jobs']['sign-sparkle']['steps'].reject! { |s| s['name'] == ReleasePolicy::PRECHECK } }
+    assert_refused { |d| d['jobs']['sign-sparkle']['steps'].reject! { |s| s['name'] == ReleasePolicy::PREPARE_TOOL } }
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::SIGN)
+      step['run'] = step['run'].sub('--publisher-proof', '--app')
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::SIGN)
+      step['run'] = step['run'].sub('--previous-commit "$PRIOR_COMMIT"', '--previous-commit invalid')
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['sign-sparkle'], ReleasePolicy::SIGN)
+      step['run'] = step['run'].sub("unset seed\nAPPCAST_SHA=", "gh release view\nunset seed\nAPPCAST_SHA=")
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::PUBLISH)
+      step['run'] = step['run'].sub('--expected-prior-asset-id "$PRIOR_ASSET_ID"', '--expected-prior-asset-id invalid')
+    end
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::ASSEMBLE)
+      step['run'] = step['run'].sub('--appcast-sha256 "$APPCAST_SHA256"', '--appcast-sha256 invalid')
+    end
+  end
+
   def test_production_activation_gate_cannot_be_bypassed_or_leak_into_fork
     build = 'release'
-    signed = 'publish-sparkle'
+    signed = 'sign-sparkle'
+    assert_refused { |d| d['jobs']['validate-sparkle']['steps'].reject! { |s| s['name'] == ReleasePolicy::SIGNER_ACTIVATION } }
     assert_refused { |d| d['jobs'][build]['steps'].reject! { |s| s['name'] == ReleasePolicy::BUILD_ACTIVATION } }
     assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['if'] = '${{ false }}' }
     assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['continue-on-error'] = true }
