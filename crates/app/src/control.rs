@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::engine::restore_debt::RestoreDebtLatch;
 use crate::model::{Library, Settings};
 use crate::paths::Paths;
 use crate::store::Warning;
@@ -75,6 +76,14 @@ fn create_control(path: &Path) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+// Private cleanup purpose: a cancelled reservation is not a successful install.
+enum InstallMarkerClear<'a> {
+    Cancellation,
+    #[cfg(feature = "staging-support")]
+    StagingCompletion,
+    ProductionCompletion(&'a RestoreDebtLatch),
 }
 
 /// Held until all workers are shut down, not just until the socket is removed.
@@ -434,54 +443,76 @@ impl ControlLock {
         Ok(binding)
     }
 
-    pub(crate) fn record_install_marker(&self, marker: &InstallMarker) -> Result<(), CommitFailure> {
+    // The App's memory admission has already been checked. Independently
+    // recheck durable debt under this same owner lock and the SAME process
+    // latch at every marker transaction boundary. Never acquire a new lock.
+    fn verify_install_restore_debt(&self, marker: &InstallMarker, latch: &RestoreDebtLatch) -> io::Result<()> {
+        if marker.production.is_some()
+            && !latch.permits_update(false, true, || {
+                crate::engine::artifacts::update_restore_debt_clear_locked(self, marker.owner)
+            })
+        {
+            return Err(invalid("Unresolved desktop restoration prevents installing an update."));
+        }
+        Ok(())
+    }
+
+    fn verify_record_install_marker(&self, marker: &InstallMarker, latch: &RestoreDebtLatch) -> io::Result<()> {
+        self.verify_install_marker_owner(marker)?;
+        if self.media_journal::<serde_json::Value>()?.is_some()
+            || self.privacy_journal::<serde_json::Value>()?.is_some()
+            || self.load_static::<serde_json::Value>()?.is_some()
+            || marker
+                .documents
+                .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
+        {
+            return Err(invalid("Another media transaction or changed document requires recovery."));
+        }
+        self.verify_install_restore_debt(marker, latch)
+    }
+
+    pub(crate) fn record_install_marker(
+        &self,
+        marker: &InstallMarker,
+        latch: &RestoreDebtLatch,
+    ) -> Result<(), CommitFailure> {
         let before = |cause| CommitFailure { cause, replaced: false };
         if self.install_marker().map_or(true, |v| v.is_some()) {
             return Err(before(invalid("Another update reservation requires recovery.")));
         }
-        let verify = || {
-            self.verify_install_marker_owner(marker)?;
-            if self.media_journal::<serde_json::Value>()?.is_some()
-                || self.privacy_journal::<serde_json::Value>()?.is_some()
-                || self.load_static::<serde_json::Value>()?.is_some()
-                || marker
-                    .documents
-                    .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
-            {
-                return Err(invalid("Another media transaction or changed document requires recovery."));
-            }
-            Ok(())
-        };
+        let verify = || self.verify_record_install_marker(marker, latch);
         commit_guarded_mode(&self.root.join(INSTALL_MARKER), marker, verify, true)
+    }
+
+    fn verify_authorize_install_marker(&self, marker: &InstallMarker, latch: &RestoreDebtLatch) -> io::Result<()> {
+        self.verify_install_marker_owner(marker)?;
+        if self.install_marker()?.as_ref() != Some(marker)
+            || marker.documents != Some(self.update_documents()?)
+            || self.media_journal::<serde_json::Value>()?.is_some()
+            || self.privacy_journal::<serde_json::Value>()?.is_some()
+            || self.load_static::<serde_json::Value>()?.is_some()
+        {
+            return Err(invalid("Update reservation proof changed."));
+        }
+        self.verify_install_restore_debt(marker, latch)
     }
 
     pub(crate) fn authorize_install_marker(
         &self,
         expected: &InstallMarker,
         next: &InstallMarker,
+        latch: &RestoreDebtLatch,
     ) -> Result<(), CommitFailure> {
         let before = |cause| CommitFailure { cause, replaced: false };
         if expected.authorized().as_ref() != Some(next) {
             return Err(before(invalid("Invalid final update authorization.")));
         }
-        let verify = |marker: &InstallMarker| {
-            self.verify_install_marker_owner(marker)?;
-            if self.install_marker()?.as_ref() != Some(marker)
-                || marker.documents != Some(self.update_documents()?)
-                || self.media_journal::<serde_json::Value>()?.is_some()
-                || self.privacy_journal::<serde_json::Value>()?.is_some()
-                || self.load_static::<serde_json::Value>()?.is_some()
-            {
-                return Err(invalid("Update reservation proof changed."));
-            }
-            Ok(())
-        };
         // Exact OLD marker before rename and exact NEW marker after sync.
         commit_guarded_limit_phases(
             &self.root.join(INSTALL_MARKER),
             next,
-            || verify(expected),
-            || verify(next),
+            || self.verify_authorize_install_marker(expected, latch),
+            || self.verify_authorize_install_marker(next, latch),
             false,
             OWNER_LIMIT,
         )
@@ -491,7 +522,7 @@ impl ControlLock {
         if expected.final_authorized {
             return Err(invalid("Final-authorized update requires verified target recovery."));
         }
-        self.clear_exact_install_marker(expected)
+        self.clear_exact_install_marker(expected, InstallMarkerClear::Cancellation)
     }
 
     #[cfg(feature = "staging-support")]
@@ -518,10 +549,10 @@ impl ControlLock {
         {
             return Err(invalid("Staging target proof is not verified."));
         }
-        self.clear_exact_install_marker(expected)
+        self.clear_exact_install_marker(expected, InstallMarkerClear::StagingCompletion)
     }
 
-    pub(crate) fn clear_production_target(&self, expected: &InstallMarker) -> io::Result<()> {
+    pub(crate) fn clear_production_target(&self, expected: &InstallMarker, latch: &RestoreDebtLatch) -> io::Result<()> {
         // Always independently capture the actual running image immediately
         // before clearing. A caller cannot supply a fabricated image/path.
         let actual = crate::update_identity::production_image()?;
@@ -536,10 +567,21 @@ impl ControlLock {
         ) {
             return Err(invalid("Production target proof is not verified."));
         }
-        self.clear_exact_install_marker(expected)
+        self.clear_exact_install_marker(expected, InstallMarkerClear::ProductionCompletion(latch))
     }
 
-    fn clear_exact_install_marker(&self, expected: &InstallMarker) -> io::Result<()> {
+    fn clear_exact_install_marker(&self, expected: &InstallMarker, purpose: InstallMarkerClear<'_>) -> io::Result<()> {
+        let production_latch = match purpose {
+            InstallMarkerClear::Cancellation if !expected.final_authorized => None,
+            #[cfg(feature = "staging-support")]
+            InstallMarkerClear::StagingCompletion if expected.final_authorized && expected.staging.is_some() => None,
+            InstallMarkerClear::ProductionCompletion(latch)
+                if expected.final_authorized && expected.production.is_some() =>
+            {
+                Some(latch)
+            }
+            _ => return Err(invalid("Update reservation cleanup purpose does not match the marker.")),
+        };
         self.verify_install_marker_owner(expected)?;
         let path = self.root.join(INSTALL_MARKER);
         let original = fs::symlink_metadata(&path)?;
@@ -555,6 +597,18 @@ impl ControlLock {
             return Err(invalid("Update reservation changed."));
         }
         self.verify()?;
+        if let Some(latch) = production_latch {
+            // Successful installation is different from a verified cancellation.
+            // A cancellation removes only its uncommitted marker, never debt.
+            // Revalidate the exact marker after the bounded durable inspection.
+            self.verify_install_restore_debt(expected, latch)?;
+            if self.install_marker()?.as_ref() != Some(expected)
+                || identity(&fs::symlink_metadata(&path)?) != identity(&original)
+            {
+                return Err(invalid("Update reservation changed."));
+            }
+            self.verify()?;
+        }
         // Anchor removal to the same owned root descriptor; a retargeted
         // named control directory cannot redirect this exact marker cleanup.
         if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c"update-installation.json".as_ptr(), 0) } != 0 {
@@ -1209,6 +1263,7 @@ mod tests {
 
     #[test]
     fn static_screen_journal_is_owner_only_bounded_exact_and_missing_ledger_never_reseeded() {
+        let latch = RestoreDebtLatch::default();
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().join("control"));
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
@@ -1224,7 +1279,7 @@ mod tests {
         assert!(lock.save_static(&oversized).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
         let update = InstallMarker::new(startup.owner, Uuid::new_v4(), 107, 108);
-        assert!(lock.record_install_marker(&update).is_err());
+        assert!(lock.record_install_marker(&update, &latch).is_err());
         assert!(lock.install_marker().unwrap().is_none());
         let scratch = startup.paths.incoming_dir().join("sentinel");
         fs::write(&scratch, b"retained").unwrap();
@@ -1260,8 +1315,211 @@ mod tests {
         assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
     }
 
+    const FIXTURE_SWAP: &[u8] = br#"{"v":1,"mode":"per-space","surfaces":{"":{"space":"","display_id":17,"config":null,"url":"/fixture/original.png","taken_at":"1970-01-01T00:00:00Z"}}}"#;
+
+    fn production_marker_fixture() -> (tempfile::TempDir, Paths, ControlLock, InstallMarker) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let startup = lock.bootstrap(&paths).unwrap();
+        let meta = lock.dir.metadata().unwrap();
+        let binding = ProductionBinding {
+            control_dev: meta.dev(),
+            control_ino: meta.ino(),
+            parent_dev: meta.dev(),
+            parent_ino: meta.ino().wrapping_add(1).max(1),
+            app_path_sha256: [1; 32],
+            bundle_id_sha256: [2; 32],
+            key_sha256: [3; 32],
+            feed_sha256: [4; 32],
+        };
+        let identity = UpdateIdentity {
+            from_build: 107,
+            target_build: 108,
+            from_cdhash: [5; 20],
+            target_cdhash: [6; 20],
+            from_executable: [7; 32],
+            target_executable: [8; 32],
+        };
+        // This is a unit-test marker, not a proof of a running product image.
+        let marker = InstallMarker::with_production(
+            startup.owner,
+            Uuid::new_v4(),
+            identity,
+            binding,
+            lock.update_documents().unwrap(),
+        );
+        assert!(marker.valid_for(startup.owner));
+        (temp, paths, lock, marker)
+    }
+
+    fn plant_swap_debt(lock: &ControlLock) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(MODE)
+            .open(lock.root().join("swap-state.json"))
+            .unwrap();
+        file.write_all(FIXTURE_SWAP).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn production_record_refuses_legacy_debt_and_latches_even_if_the_leaf_disappears() {
+        let (_temp, _, lock, marker) = production_marker_fixture();
+        let latch = RestoreDebtLatch::default();
+        plant_swap_debt(&lock);
+        let error = lock.record_install_marker(&marker, &latch).unwrap_err();
+        assert!(!error.replaced);
+        assert!(lock.install_marker().unwrap().is_none());
+        let swap = lock.root().join("swap-state.json");
+        assert_eq!(fs::read(&swap).unwrap(), FIXTURE_SWAP);
+        // Only a test fixture removes its own leaf. This is not a restoration.
+        fs::remove_file(swap).unwrap();
+        assert!(!lock.record_install_marker(&marker, &latch).unwrap_err().replaced);
+        assert!(lock.install_marker().unwrap().is_none());
+    }
+
+    #[test]
+    fn production_record_refuses_missing_ledger_without_creating_a_marker() {
+        let (_temp, _, lock, marker) = production_marker_fixture();
+        let ledger = lock.root().join(ARTIFACT_LEDGER);
+        fs::remove_file(&ledger).unwrap();
+        let error = lock.record_install_marker(&marker, &RestoreDebtLatch::default()).unwrap_err();
+        assert!(!error.replaced);
+        assert!(!ledger.exists());
+        assert!(lock.install_marker().unwrap().is_none());
+    }
+
+    #[test]
+    fn production_authorize_refuses_new_foreign_pending_lease_but_cancel_preserves_the_debt() {
+        let (_temp, _, lock, marker) = production_marker_fixture();
+        let latch = RestoreDebtLatch::default();
+        lock.record_install_marker(&marker, &latch).unwrap();
+        let path = lock.root().join(INSTALL_MARKER);
+        let prior = fs::read(&path).unwrap();
+        // Valid synthetic ledger entry: even a pending foreign original
+        // without an owned artifact is an outstanding native request.
+        let token = Uuid::new_v4();
+        let mut ledger: serde_json::Value = lock.artifact_ledger().unwrap().unwrap();
+        ledger["leases"] = serde_json::json!([{
+            "target": {"mode":"per-space","display_id":1,"display_uuid":"fixture-display","space":"fixture-space"},
+            "confirmed":null,"uncertain":[],
+            "pending":{"token":token,"artifact":null,"expected":"/fixture/original.png"},
+            "latest":token,
+        }]);
+        lock.commit_artifact_ledger(&ledger).unwrap();
+        let ledger_path = lock.root().join(ARTIFACT_LEDGER);
+        let debt = fs::read(&ledger_path).unwrap();
+        let next = marker.authorized().unwrap();
+        assert!(!lock.authorize_install_marker(&marker, &next, &latch).unwrap_err().replaced);
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        assert_eq!(fs::read(&ledger_path).unwrap(), debt);
+        // In the actual app the caller must first prove no prepared helper
+        // can execute. This private fixture has no helper or live app.
+        lock.clear_install_marker(&marker).unwrap();
+        assert!(lock.install_marker().unwrap().is_none());
+        assert_eq!(fs::read(&ledger_path).unwrap(), debt);
+        assert!(!latch.permits_update(false, true, || panic!("a cancellation is not a restoration")));
+    }
+
+    #[test]
+    fn production_marker_guard_refuses_debt_at_each_atomic_write_boundary() {
+        use std::cell::Cell;
+
+        for authorizing in [false, true] {
+            for after_rename in [false, true] {
+                let (_temp, _, lock, marker) = production_marker_fixture();
+                let latch = RestoreDebtLatch::default();
+                if authorizing {
+                    lock.record_install_marker(&marker, &latch).unwrap();
+                }
+                let path = lock.root().join(INSTALL_MARKER);
+                let next = if authorizing { marker.authorized().unwrap() } else { marker };
+                let calls = Cell::new(0);
+                // Exercise the exact production verifier methods and atomic
+                // write primitive with deterministic fixture-only interposition.
+                let before = || {
+                    let count = calls.get();
+                    calls.set(count + 1);
+                    if !after_rename && count == 1 {
+                        plant_swap_debt(&lock);
+                    }
+                    if authorizing {
+                        lock.verify_authorize_install_marker(&marker, &latch)
+                    } else {
+                        lock.verify_record_install_marker(&marker, &latch)
+                    }
+                };
+                let after = || {
+                    if after_rename {
+                        plant_swap_debt(&lock);
+                    }
+                    if authorizing {
+                        lock.verify_authorize_install_marker(&next, &latch)
+                    } else {
+                        lock.verify_record_install_marker(&next, &latch)
+                    }
+                };
+                let error =
+                    commit_guarded_limit_phases(&path, &next, before, after, !authorizing, OWNER_LIMIT).unwrap_err();
+                assert_eq!(calls.get(), 2);
+                assert_eq!(error.replaced, after_rename);
+                let expected = if after_rename {
+                    Some(next)
+                } else if authorizing {
+                    Some(marker)
+                } else {
+                    None
+                };
+                assert_eq!(lock.install_marker().unwrap(), expected);
+                assert_eq!(fs::read(lock.root().join("swap-state.json")).unwrap(), FIXTURE_SWAP);
+                assert!(!latch.permits_update(false, true, || Ok(true)));
+            }
+        }
+    }
+
+    #[test]
+    fn production_completion_refuses_debt_after_reopen_and_never_uses_cancellation() {
+        let (_temp, paths, lock, marker) = production_marker_fixture();
+        let latch = RestoreDebtLatch::default();
+        lock.record_install_marker(&marker, &latch).unwrap();
+        let next = marker.authorized().unwrap();
+        lock.authorize_install_marker(&marker, &next, &latch).unwrap();
+        let before = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
+        plant_swap_debt(&lock);
+        drop(lock);
+        let reopened = ControlLock::acquire(paths.control_dir()).unwrap();
+        let startup = reopened.bootstrap(&paths).unwrap();
+        assert_eq!(startup.installation, Some(next));
+        let latch = RestoreDebtLatch::default();
+        // Test the PRIVATE deletion boundary only. The public production
+        // completion path still requires the actual signed running image;
+        // this fixture cannot and does not supply or impersonate one.
+        assert!(reopened.clear_exact_install_marker(&next, InstallMarkerClear::ProductionCompletion(&latch)).is_err());
+        assert!(reopened.clear_install_marker(&next).is_err());
+        assert_eq!(fs::read(reopened.root().join(INSTALL_MARKER)).unwrap(), before);
+        assert_eq!(fs::read(reopened.root().join("swap-state.json")).unwrap(), FIXTURE_SWAP);
+        assert!(!latch.permits_update(false, true, || Ok(true)));
+    }
+
+    #[test]
+    fn legacy_marker_cleanup_remains_distinct_from_production_completion() {
+        let (_temp, _, lock, marker) = production_marker_fixture();
+        let legacy = InstallMarker::new(marker.owner, Uuid::new_v4(), 107, 108);
+        let latch = RestoreDebtLatch::default();
+        lock.record_install_marker(&legacy, &latch).unwrap();
+        plant_swap_debt(&lock);
+        assert!(lock.clear_exact_install_marker(&legacy, InstallMarkerClear::ProductionCompletion(&latch)).is_err());
+        assert_eq!(lock.install_marker().unwrap(), Some(legacy));
+        lock.clear_install_marker(&legacy).unwrap();
+        assert_eq!(fs::read(lock.root().join("swap-state.json")).unwrap(), FIXTURE_SWAP);
+        assert!(lock.install_marker().unwrap().is_none());
+    }
+
     #[test]
     fn production_update_hold_binds_control_inode_and_never_resets_existing_storage() {
+        let latch = RestoreDebtLatch::default();
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().join("control"));
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
@@ -1292,19 +1550,19 @@ mod tests {
             production: Some(ProductionBinding { control_ino: binding.control_ino.wrapping_add(2).max(1), ..binding }),
             ..marker
         };
-        assert!(lock.record_install_marker(&wrong).is_err());
+        assert!(lock.record_install_marker(&wrong, &latch).is_err());
         assert!(lock.install_marker().unwrap().is_none());
         let scratch = initial.paths.incoming_dir().join("sentinel");
         fs::write(&scratch, b"retained").unwrap();
-        lock.record_install_marker(&marker).unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
         let after = marker.authorized().unwrap();
-        lock.authorize_install_marker(&marker, &after).unwrap();
+        lock.authorize_install_marker(&marker, &after, &latch).unwrap();
         assert!(!marker.matches_production_target(initial.owner, binding, 108, [6; 20], [8; 32], documents));
         assert!(after.matches_production_target(initial.owner, binding, 108, [6; 20], [8; 32], documents));
         assert!(!after.matches_production_target(initial.owner, binding, 107, [5; 20], [7; 32], documents));
         assert!(lock.clear_install_marker(&after).is_err());
         // A unit-test build may never present fabricated native production proof.
-        assert!(lock.clear_production_target(&after).is_err());
+        assert!(lock.clear_production_target(&after, &latch).is_err());
         let marker_bytes = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
         drop(lock);
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
@@ -1326,6 +1584,7 @@ mod tests {
 
     #[test]
     fn product_bootstrap_rejects_staging_schema_before_touching_scratch() {
+        let latch = RestoreDebtLatch::default();
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().join("control"));
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
@@ -1351,7 +1610,7 @@ mod tests {
         };
         let docs = lock.update_documents().unwrap();
         let marker = InstallMarker::with_staging(startup.owner, Uuid::new_v4(), id, binding, docs);
-        lock.record_install_marker(&marker).unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
         let scratch = startup.paths.incoming_dir().join("sentinel");
         fs::write(&scratch, b"retained").unwrap();
         assert!(lock.bootstrap(&paths).is_err());
@@ -1362,6 +1621,7 @@ mod tests {
 
     #[test]
     fn final_authorized_marker_transition_is_atomic_exact_and_requires_target_recovery() {
+        let latch = RestoreDebtLatch::default();
         let temp = tempfile::tempdir().unwrap();
         let lock = ControlLock::acquire(&temp.path().join("control")).unwrap();
         let (_, owner) = lock.load().unwrap();
@@ -1390,20 +1650,23 @@ mod tests {
         let marker = InstallMarker::with_staging(owner, Uuid::new_v4(), identity, binding, documents);
         assert!(marker.valid_for(owner));
         let next = marker.authorized().unwrap();
-        lock.record_install_marker(&marker).unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
         let original = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
-        assert!(lock.authorize_install_marker(&marker, &InstallMarker { generation: Uuid::new_v4(), ..next }).is_err());
+        assert!(
+            lock.authorize_install_marker(&marker, &InstallMarker { generation: Uuid::new_v4(), ..next }, &latch)
+                .is_err()
+        );
         let settings = lock.root().join("settings.json");
         // A changed document from outside the advisory owner lock is never
         // silently accepted as the old install's authority.
         fs::write(&settings, b"{}\n").unwrap();
         fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(lock.authorize_install_marker(&marker, &next).is_err());
+        assert!(lock.authorize_install_marker(&marker, &next, &latch).is_err());
         assert_eq!(fs::read(lock.root().join(INSTALL_MARKER)).unwrap(), original);
         fs::remove_file(settings).unwrap();
-        lock.authorize_install_marker(&marker, &next).unwrap();
+        lock.authorize_install_marker(&marker, &next, &latch).unwrap();
         assert_eq!(lock.install_marker().unwrap(), Some(next));
-        assert!(lock.authorize_install_marker(&marker, &next).is_err());
+        assert!(lock.authorize_install_marker(&marker, &next, &latch).is_err());
         assert!(lock.clear_install_marker(&next).is_err());
         assert!(next.matches_target(owner, binding, 9002, [2; 20], [4; 32], documents));
         assert!(!next.matches_target(owner, binding, 9001, [1; 20], [3; 32], documents));
@@ -1412,6 +1675,7 @@ mod tests {
 
     #[test]
     fn install_marker_is_owner_only_create_once_and_reopens_without_assuming_terminal_state() {
+        let latch = RestoreDebtLatch::default();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("control"));
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
@@ -1419,17 +1683,17 @@ mod tests {
         let marker = InstallMarker::new(original.owner, Uuid::new_v4(), 107, 112);
         let unrelated = InstallMarker::new(Uuid::new_v4(), marker.generation, 107, 112);
         let backwards = InstallMarker::new(original.owner, Uuid::new_v4(), 112, 107);
-        assert!(lock.record_install_marker(&unrelated).is_err());
-        assert!(lock.record_install_marker(&backwards).is_err());
+        assert!(lock.record_install_marker(&unrelated, &latch).is_err());
+        assert!(lock.record_install_marker(&backwards, &latch).is_err());
         assert_eq!(lock.install_marker().unwrap(), None);
-        lock.record_install_marker(&marker).unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
         let path = lock.root().join(INSTALL_MARKER);
         let durable = fs::read(&path).unwrap();
         let meta = fs::symlink_metadata(&path).unwrap();
         assert!(regular(&meta));
         assert_eq!(meta.mode() & 0o777, 0o600);
         let stale = InstallMarker::new(original.owner, Uuid::new_v4(), 107, 112);
-        assert!(lock.record_install_marker(&stale).is_err());
+        assert!(lock.record_install_marker(&stale, &latch).is_err());
         assert!(lock.clear_install_marker(&stale).is_err());
         assert_eq!(fs::read(&path).unwrap(), durable);
         let library_before = fs::read(lock.root().join(MANIFEST)).unwrap();
@@ -1453,6 +1717,7 @@ mod tests {
 
     #[test]
     fn malformed_aliased_or_conflicting_update_marker_never_initializes_or_overwrites_authority() {
+        let latch = RestoreDebtLatch::default();
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("control"));
@@ -1479,7 +1744,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let startup = lock.bootstrap(&paths).unwrap();
         let marker = InstallMarker::new(startup.owner, Uuid::new_v4(), 10, 11);
-        lock.record_install_marker(&marker).unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
         // The real API would never admit a concurrent journal. Simulate an
         // unexpected on-disk conflict and ensure startup doesn't resolve it.
         lock.commit(&lock.root().join(MEDIA_JOURNAL), &serde_json::json!({"fixture":true})).unwrap();

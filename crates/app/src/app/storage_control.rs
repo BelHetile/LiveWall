@@ -200,7 +200,7 @@ impl StorageControl {
         self.control
             .as_ref()
             .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_production_target(expected)
+            .clear_production_target(expected, &self.restore_debt)
     }
 
     pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
@@ -218,7 +218,7 @@ impl StorageControl {
                 cause: std::io::Error::other("Missing update owner lock."),
                 replaced: false,
             })?
-            .authorize_install_marker(expected, next)
+            .authorize_install_marker(expected, next, &self.restore_debt)
     }
 
     pub(super) fn update_owner(&self) -> Uuid {
@@ -230,7 +230,7 @@ impl StorageControl {
             cause: std::io::Error::other("Missing update owner lock."),
             replaced: false,
         })?;
-        control.record_install_marker(marker)
+        control.record_install_marker(marker, &self.restore_debt)
     }
 
     pub(super) fn update_marker_matches(&self, expected: Option<&crate::control::InstallMarker>) -> bool {

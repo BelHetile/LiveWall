@@ -339,6 +339,15 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         // The shared observer and renderer are now retired. Do not retain
         // geometry polling or an App Nap assertion while the hold is active.
         app.refresh_power();
+        // Recheck the same process latch and durable boundary after the hold
+        // is established, before the driver receives a token. If anything
+        // changed, retain the exact marker; do not authorize or clean debt.
+        if marker.production.is_some()
+            && (!app.verify_install_bundle() || !app.update_control.ready(token, app.update_facts()))
+        {
+            app.enter_persistence_recovery();
+            return Err(UpdateReadiness::Recovery);
+        }
         app.sync_menu();
         crate::ui::changed();
         Ok(token)
