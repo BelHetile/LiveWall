@@ -114,6 +114,7 @@ impl Library {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn verified_legacy_protected(&self, raw: Option<&str>, unlocked: bool) -> bool {
         if unlocked {
             return false;

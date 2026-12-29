@@ -9,9 +9,7 @@ use uuid::Uuid;
 mod legacy_assignment;
 #[path = "model/scoped_assignment.rs"]
 pub mod scoped_assignment;
-// Pure typed projection is exercised by model fixtures. This phase only
-// persists and cleans up dormant rows; no production renderer/UI route.
-#[cfg(test)]
+// Exact typed live projection; native setter authority remains separate.
 #[path = "model/scoped_privacy.rs"]
 pub(crate) mod scoped_privacy;
 

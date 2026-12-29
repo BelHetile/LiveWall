@@ -2698,5 +2698,63 @@
 	<string>Независимое назначение плейлиста на этот экран недоступно.</string>
 	<key>Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged.</key>
 	<string>В проверенном многоэкранном режиме длина большей стороны буфера изображения ограничена 1448 пикселями, а переходы отключены. Рендеринг на одном экране не меняется.</string>
+	<key>Default Wallpaper</key>
+	<string>Обои по умолчанию</string>
+	<key>Set Default Wallpaper (preserve individual overrides)</key>
+	<string>Обои по умолчанию (сохранить индивидуальные назначения)</string>
+	<key>Default for This Display</key>
+	<string>По умолчанию для этого экрана</string>
+	<key>%@ · Current desktop</key>
+	<string>%@ · Текущий рабочий стол</string>
+	<key>Replace All Saved Assignments…</key>
+	<string>Заменить все сохранённые назначения…</string>
+	<key>Individual Display Assignments Unavailable</key>
+	<string>Индивидуальные назначения экранов недоступны</string>
+	<key>Direct display assignments require a public playable image or GIF and verified display identity.</key>
+	<string>Для индивидуального назначения нужны доступное изображение или GIF из общей папки и проверенная идентификация экрана.</string>
+	<key>Clear Saved Override?</key>
+	<string>Удалить сохранённое индивидуальное назначение?</string>
+	<key>This display or desktop will inherit the next applicable saved assignment. The wallpaper remains in the library.</key>
+	<string>Этот экран или рабочий стол будет использовать следующее применимое сохранённое назначение. Обои останутся в медиатеке.</string>
+	<key>Clear Override</key>
+	<string>Удалить назначение</string>
+	<key>Clear Saved Override…</key>
+	<string>Удалить сохранённое назначение…</string>
+	<key>Replace All Saved Wallpaper Assignments?</key>
+	<string>Заменить все сохранённые назначения обоев?</string>
+	<key>Set this wallpaper as the saved default and remove individual display and desktop overrides, including disconnected displays. Lock Preview is unchanged.</key>
+	<string>Установить эти обои по умолчанию и удалить индивидуальные назначения экранов и рабочих столов, включая отключённые экраны. Локальный предпросмотр блокировки не изменится.</string>
+	<key>Replace All</key>
+	<string>Заменить все</string>
+	<key>Saves the legacy primary desktop assignment; a direct display override takes precedence.</key>
+	<string>Сохраняет прежнее назначение основного рабочего стола; индивидуальное назначение экрана имеет приоритет.</string>
+	<key>%@ · inherited from default</key>
+	<string>%@ · унаследовано из настроек по умолчанию</string>
+	<key>Saved direct assignments are separate from current live overlays. Choose public images or GIFs in the Library.</key>
+	<string>Сохранённые индивидуальные назначения отображаются отдельно от текущих живых обоев. Выберите изображение или GIF из общей части медиатеки.</string>
+	<key>Saved legacy desktop cards below may be overridden by direct display assignments.</key>
+	<string>Сохранённые прежние назначения рабочих столов ниже могут быть переопределены индивидуальными назначениями экранов.</string>
+	<key>Saved direct override</key>
+	<string>Индивидуальное назначение сохранено</string>
+	<key>No visible direct override</key>
+	<string>Нет видимого индивидуального назначения</string>
+	<key>Saved Legacy Desktop %ld</key>
+	<string>Сохранённое прежнее назначение рабочего стола %ld</string>
+	<key>Display or assignment changed. Open the selection and try again.</key>
+	<string>Экран или назначение изменилось. Откройте список выбора и повторите попытку.</string>
+	<key>The direct assignment is unavailable. Choose a public image or GIF and try again.</key>
+	<string>Индивидуальное назначение недоступно. Выберите изображение или GIF из общей папки и повторите попытку.</string>
+	<key>Saved display assignment capacity reached.</key>
+	<string>Достигнут предел сохранённых назначений экранов.</string>
+	<key>Replace All requires explicit confirmation.</key>
+	<string>Для замены всех назначений требуется явное подтверждение.</string>
+	<key>This display assignment has no playlist controls.</key>
+	<string>Для этого назначения экрана управление плейлистом недоступно.</string>
+	<key>Display assignment</key>
+	<string>Назначение экрана</string>
+	<key>Sets this display&apos;s default, preserving its individual desktop overrides.</key>
+	<string>Устанавливает обои по умолчанию для этого экрана, сохраняя индивидуальные назначения его рабочих столов.</string>
+	<key>Saves an assignment for this verified desktop. Current live status is shown separately.</key>
+	<string>Сохраняет назначение для этого проверенного рабочего стола. Текущее состояние живых обоев отображается отдельно.</string>
 </dict>
 </plist>

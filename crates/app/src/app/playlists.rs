@@ -567,6 +567,20 @@ impl App {
         self.sync_rotations(&[]);
     }
 
+    /// A typed logical mutation may reconcile the scheduler's admitted
+    /// origins, but cannot publish calendar changes or invoke a system setter
+    /// in this call. The normal next scheduler event evaluates its own proof.
+    pub(super) fn restart_rotation_after_direct_assignment(&mut self) {
+        if self.is_staging() || self.stopped || self.mutation_busy() {
+            return;
+        }
+        let plans = self.rotation_plans();
+        let now = Instant::now();
+        self.rotation.reconcile(plans, &[], now);
+        self.sync_wait_policy(now);
+        self.rotation.arm(now);
+    }
+
     pub(super) fn restart_rotation_for(&mut self, target: &ApplyTarget) {
         self.sync_rotations(&[Target::from_apply(target)]);
     }
@@ -1131,7 +1145,8 @@ impl App {
 
     pub(super) fn playlist_delete(&mut self, id: &str, expected_revision: Option<u64>) -> Result<Response, Response> {
         let id = parse_playlist(id)?;
-        let bound = assigned_targets(&self.library).any(|(_, assignment)| assignment.playlist == Some(id));
+        let bound = assigned_targets(&self.library).any(|(_, assignment)| assignment.playlist == Some(id))
+            || self.library.placement.display_targets.assignments().any(|assignment| assignment.playlist == Some(id));
         self.library.delete_playlist(id, expected_revision).map_err(model_error)?;
         self.hotkeys.unregister_playlist(id);
         self.playlist_hotkey_failures.remove(&id);

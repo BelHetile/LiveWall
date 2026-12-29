@@ -214,6 +214,63 @@ pub enum ApplyTarget {
     Space { space: String },
 }
 
+/// Separate additive logical assignment route; never a system setter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum DirectAssignmentTarget {
+    GlobalDefault,
+    Display { display: String },
+    DisplaySpace { display: String, space: String },
+    ReplaceAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DirectAssignmentTicket {
+    pub target: DirectAssignmentTarget,
+    pub observation: Option<String>,
+    pub assignment_revision: String,
+}
+
+impl DirectAssignmentTicket {
+    /// Resource and canonical-shape guard only; App verifies actual authority.
+    pub fn valid_shape(&self) -> bool {
+        let typed = match &self.target {
+            DirectAssignmentTarget::GlobalDefault | DirectAssignmentTarget::ReplaceAll => false,
+            DirectAssignmentTarget::Display { display } => {
+                if !canonical_scope_uuid(display) {
+                    return false;
+                }
+                true
+            }
+            DirectAssignmentTarget::DisplaySpace { display, space } => {
+                if !canonical_scope_uuid(display) || !canonical_scope_uuid(space) {
+                    return false;
+                }
+                true
+            }
+        };
+        canonical_scope_uuid(&self.assignment_revision)
+            && if typed { self.observation.as_deref().is_some_and(direct_digest) } else { self.observation.is_none() }
+    }
+}
+
+fn canonical_scope_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+        && value.bytes().any(|byte| byte != b'0' && byte != b'-')
+}
+
+pub fn direct_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
@@ -594,6 +651,19 @@ pub enum Request {
     Desktop,
     /// Independent, explicitly consented one-screen static system route.
     StaticBaselineStatus,
+    /// Cached typed destinations and optional explicitly captured source token.
+    DirectAssignmentTargets {
+        #[serde(default)]
+        item: Option<String>,
+    },
+    /// None means inherit only for a typed display or Space. No native setter.
+    DirectAssignment {
+        item: Option<String>,
+        ticket: DirectAssignmentTicket,
+        source_revision: Option<String>,
+        #[serde(default)]
+        replace_all_confirmed: bool,
+    },
     StaticBaselinePlan {
         item: String,
     },
@@ -916,6 +986,26 @@ impl Request {
             {
                 return Err("Workshop search text/category exceeds its 2048/256-byte limit.");
             }
+            Self::DirectAssignmentTargets { item } if item.as_deref().is_some_and(|id| !canonical_scope_uuid(id)) => {
+                return Err("The direct assignment selection is invalid.");
+            }
+            Self::DirectAssignment { item, ticket, source_revision, replace_all_confirmed }
+                if !ticket.valid_shape()
+                    || item.as_deref().is_some_and(|id| !canonical_scope_uuid(id))
+                    || match (item, source_revision) {
+                        (Some(_), Some(proof)) => !direct_digest(proof),
+                        (None, None) => false,
+                        _ => true,
+                    }
+                    || (item.is_none()
+                        && matches!(
+                            ticket.target,
+                            DirectAssignmentTarget::GlobalDefault | DirectAssignmentTarget::ReplaceAll
+                        ))
+                    || *replace_all_confirmed != matches!(ticket.target, DirectAssignmentTarget::ReplaceAll) =>
+            {
+                return Err("The direct assignment selection or proof is invalid.");
+            }
             Self::StaticBaselineApply { proof, .. }
                 if proof.is_empty() || proof.len() > 128 || !proof.bytes().all(|byte| byte.is_ascii_graphic()) =>
             {
@@ -1186,6 +1276,17 @@ mod tests {
             Request::PersistenceGet,
             Request::PersistenceRetry,
             Request::StaticBaselineStatus,
+            Request::DirectAssignmentTargets { item: None },
+            Request::DirectAssignment {
+                item: None,
+                ticket: DirectAssignmentTicket {
+                    target: DirectAssignmentTarget::Display { display: "00000000-0000-4000-8000-000000000001".into() },
+                    observation: Some("a".repeat(64)),
+                    assignment_revision: "00000000-0000-4000-8000-000000000002".into(),
+                },
+                source_revision: None,
+                replace_all_confirmed: false,
+            },
             Request::StaticBaselinePlan { item: "a".into() },
             Request::StaticBaselineApply { item: "a".into(), proof: "opaque-proof".into(), consent: true },
             Request::StaticBaselineRestore { consent: true },

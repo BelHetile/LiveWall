@@ -321,3 +321,45 @@ fn native_gate_refuses_nonexact_inventory_even_if_current_row_looks_usable() {
         }
     }
 }
+
+#[test]
+fn inactive_typed_native_destination_blocks_entire_ordinary_gate() {
+    use crate::engine::scoped_live::NativePolicy;
+    use crate::model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey};
+    use crate::model::{Assignment, Library};
+
+    let observed = capture(1, vec![physical(1, true, true, 101)]);
+    let native = NativeGate { shared: Rc::new(SharedDisplayInventory::default()), expected: observed.clone() };
+    let scopes = native.destination_scopes().expect("complete exact observed User set");
+    assert_eq!(scopes.len(), 2);
+    let active =
+        scopes.iter().find(|scope| scope.raw_space() == Some(uuid(101).to_ascii_uppercase().as_str())).unwrap();
+    let inactive =
+        scopes.iter().find(|scope| scope.raw_space() == Some(uuid(102).to_ascii_uppercase().as_str())).unwrap();
+    let target = |physical, space| ScopedTarget::Space {
+        display: DisplayKey::parse(&uuid(physical)).unwrap(),
+        space: VerifiedSpaceKey::parse(&uuid(space)).unwrap(),
+    };
+    let mut library = Library::default();
+    let assignment = Assignment { item: Some(uuid::Uuid::new_v4()), ..Default::default() };
+    let detached = target(2, 102);
+    library.placement.display_targets.set_assignment(&detached, assignment.clone()).unwrap();
+    assert!(native.permits_ordinary_bindings(&library, NativePolicy::Ordinary));
+    assert!(!native.permits_ordinary_bindings(&library, NativePolicy::TypedMutation));
+    let current_physical_inactive = target(1, 102);
+    library.placement.display_targets.set_assignment(&current_physical_inactive, assignment).unwrap();
+    assert!(!active.uses_typed_binding(&library));
+    assert!(inactive.uses_typed_binding(&library));
+    assert!(NativePolicy::Ordinary.permits_ordinary(&library, [active.clone()]));
+    assert!(!native.permits_ordinary_bindings(&library, NativePolicy::Ordinary));
+    // A bound empty typed list is still explicit intent, not inheritance.
+    let list = Assignment { playlist: Some(uuid::Uuid::new_v4()), ..Default::default() };
+    library.placement.display_targets.set_assignment(&current_physical_inactive, list).unwrap();
+    assert!(!native.permits_ordinary_bindings(&library, NativePolicy::Ordinary));
+    library.placement.display_targets.set_assignment(&current_physical_inactive, Assignment::default()).unwrap();
+    assert!(native.permits_ordinary_bindings(&library, NativePolicy::Ordinary));
+    let mut incomplete = observed;
+    incomplete.displays[0].topology.as_mut().unwrap().spaces[1].raw_uuid = None;
+    let native = NativeGate { shared: Rc::new(SharedDisplayInventory::default()), expected: incomplete };
+    assert!(!native.permits_ordinary_bindings(&library, NativePolicy::Ordinary));
+}

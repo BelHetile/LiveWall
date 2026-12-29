@@ -40,7 +40,10 @@ use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
+mod direct_assignment;
+mod direct_assignment_model;
 pub(crate) mod display_inventory;
+pub(crate) use direct_assignment::ScopedDestination;
 mod persistence;
 mod playlists;
 mod privacy;
@@ -292,6 +295,7 @@ pub struct App {
     storage: storage_control::StorageControl,
     persistence: persistence::Persistence,
     update_control: update_control::UpdateControl,
+    direct_assignment: direct_assignment::DirectAssignmentState,
     references: references::ReferenceWork,
     pending_imports: usize,
     pending_property_copies: usize,
@@ -492,6 +496,21 @@ fn native_lock_unavailable() -> Response {
     Response::err(ErrorCode::NotImplemented, NATIVE_LOCK_UNAVAILABLE)
 }
 
+/// Do not disclose whether the unselectable actual origin is a protected
+/// typed assignment, legacy playlist, or retained surface. The typed
+/// getter is not evaluated when the entire playback projection is sealed.
+fn unavailable_legacy_selection(protected: bool, typed: impl FnOnce() -> bool) -> Response {
+    if protected {
+        return Response::err(ErrorCode::Locked, LOCKED);
+    }
+    let reason = if typed() {
+        "This display assignment has no playlist controls."
+    } else {
+        "Space identity unavailable; choose All Primary Desktops."
+    };
+    Response::err(ErrorCode::Busy, reason)
+}
+
 /// A v1 target is only an exact logical Space on the current primary
 /// snapshot. No empty, wildcard, missing or duplicate key can acquire a
 /// persistent binding. Physical-display authority is a separate capability.
@@ -524,11 +543,15 @@ fn active_legacy_targets(
 ) -> Vec<ApplyTarget> {
     let mut targets = Vec::new();
     for scope in scopes {
-        let (assignment, legacy) = library.raw_assignment_for_verified_legacy(scope.raw_space.as_deref());
-        if !scope.primary && legacy.is_some() && assignment.playlist.is_some() {
-            continue;
-        }
-        let target = legacy.map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space: space.to_owned() });
+        use crate::model::scoped_assignment::BindingOrigin;
+        let binding = scope.binding(library);
+        let target = match binding.origin {
+            BindingOrigin::Global => ApplyTarget::Default,
+            BindingOrigin::LegacySpace(space) if scope.primary || binding.assignment.playlist.is_none() => {
+                ApplyTarget::Space { space: space.to_owned() }
+            }
+            BindingOrigin::LegacySpace(_) | BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => continue,
+        };
         if !targets.contains(&target) {
             targets.push(target);
         }
@@ -807,6 +830,7 @@ impl App {
             storage,
             persistence: persistence::Persistence::default(),
             update_control,
+            direct_assignment: direct_assignment::DirectAssignmentState::default(),
             references: references::ReferenceWork::default(),
             pending_imports: 0,
             pending_property_copies: 0,
@@ -2488,7 +2512,8 @@ impl App {
                 self.strings.get(durable.error.unwrap_or(persistence::RECOVERY_REQUIRED)),
             );
         }
-        let target = self.current_target();
+        let protected = self.primary_playback_protected();
+        let target = if protected { None } else { self.current_target() };
         let (spaces, current_space) = self.desktops();
         let valid_active =
             target.as_ref().is_some_and(|target| primary_target_admission(target, false, &spaces).is_ok());
@@ -2561,14 +2586,26 @@ impl App {
                 binding: project_binding(raw),
             });
         }
-        let destination = match target.as_ref().filter(|_| valid_active) {
-            Some(ApplyTarget::Default) => self.strings.get("All Primary Desktops"),
-            Some(ApplyTarget::Space { .. }) => {
-                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
+        let destination = if protected {
+            self.strings.get("Private wallpaper")
+        } else if self.primary_direct_assignment() {
+            self.strings.get("Display assignment")
+        } else {
+            match target.as_ref().filter(|_| valid_active) {
+                Some(ApplyTarget::Default) => self.strings.get("All Primary Desktops"),
+                Some(ApplyTarget::Space { .. }) => {
+                    self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
+                }
+                None => self.strings.get("Space identity unavailable; choose All Primary Desktops."),
             }
-            None => self.strings.get("Space identity unavailable; choose All Primary Desktops."),
         };
-        let active = if valid_active { project_binding(binding) } else { Binding::Unbound };
+        let active = if protected {
+            Binding::Sealed
+        } else if valid_active {
+            project_binding(binding)
+        } else {
+            Binding::Unbound
+        };
         let playlist = match active {
             Binding::Visible(id) => choices.iter().find(|list| list.id == id).map(|list| list.title.clone()),
             _ => None,
@@ -2576,14 +2613,13 @@ impl App {
         let busy = self.mutation_busy();
         let transport = !busy
             && valid_active
-            && !self.playback_redacted()
+            && !protected
             && match active {
                 Binding::Sealed => false,
                 Binding::Unbound => !eligible.is_empty(),
                 Binding::Visible(id) => choices.iter().find(|list| list.id == id).is_some_and(|list| list.eligible),
             };
         let current = self.primary_visible_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
-        let protected = !self.unlocked && current.is_some_and(|item| private.contains(&item.id));
         let status = if protected {
             None
         } else if self.paused {
@@ -2642,6 +2678,7 @@ impl App {
             busy,
             saving,
             transport,
+            pause_allowed: transport || self.primary_typed_pause_allowed(),
             thumbnail,
         }
     }
@@ -2872,10 +2909,23 @@ impl App {
                     return None;
                 }
                 let key = plan::SurfaceKey { display, space };
-                if !accepted.surfaces.get(&key).is_some_and(|spec| spec.active) || !seen.insert(key) {
+                if !accepted.surfaces.get(&key).is_some_and(|spec| spec.active) || !seen.insert(key.clone()) {
                     return None;
                 }
-                let state = if self.library.verified_legacy_protected(report.space.as_deref(), self.unlocked) {
+                // Scope is a renderer proof, not another identity source.
+                // Reject a mismatched report rather than misclassify privacy.
+                if report.scope.primary != report.primary {
+                    return None;
+                }
+                match (report.scope.verified_target(), &key.space) {
+                    (Some(scope), plan::SpaceKey::Verified(space))
+                        if scope.display.as_str() == report.display
+                            && scope.space.as_str() == space.as_str()
+                            && Some(scope.raw_space) == report.space.as_deref() => {}
+                    (None, plan::SpaceKey::RuntimeDefaultOnly) => {}
+                    _ => return None,
+                }
+                let state = if report.scope.protected(&self.library, self.unlocked) {
                     crate::engine::LiveTargetState::Protected
                 } else {
                     report.state
@@ -2953,11 +3003,7 @@ impl App {
     fn playback_redacted(&self) -> bool {
         !self.unlocked
             && (self.engine.has_protected_live_material(&self.library)
-                || self
-                    .engine
-                    .active_live_scopes()
-                    .iter()
-                    .any(|scope| self.library.verified_legacy_protected(scope.raw_space.as_deref(), self.unlocked)))
+                || self.engine.active_live_scopes().iter().any(|scope| scope.protected(&self.library, self.unlocked)))
     }
 
     pub fn desktops(&self) -> (Vec<String>, usize) {
@@ -3258,6 +3304,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
+        self.direct_assignment.invalidate();
         self.engine.clear_static_baseline_plan();
         self.unlock_epoch += 1;
         if let Some(context) = self.unlock_pending.take() {
@@ -3291,6 +3338,7 @@ impl App {
             return;
         }
         self.unlocked = true;
+        self.direct_assignment.invalidate();
         self.sync_playlist_hotkeys();
         if self.repair_playlist_assignments() {
             self.persist_library();
@@ -3973,6 +4021,11 @@ impl App {
                 self.lock();
                 ok(&serde_json::json!({ "locked": true }))
             }
+            Request::DirectAssignmentTargets { item } => self.direct_assignment_targets_wire(item.as_deref()),
+            Request::DirectAssignment { item, ticket, source_revision, replace_all_confirmed } => {
+                let id = item.as_deref().map(parse_item).transpose()?;
+                self.apply_scoped_checked(id, ticket, source_revision.as_deref(), *replace_all_confirmed)
+            }
             Request::Apply { item, target, transition } => {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
@@ -4377,16 +4430,20 @@ impl App {
     }
 
     fn showing_raw(&self) -> Option<ItemId> {
-        let raw = self.engine.primary_live_scope()?;
-        self.library.raw_assignment_for_verified_legacy(raw.as_deref()).0.item
+        let scope = self.engine.primary_live_scope()?;
+        scope.binding(&self.library).assignment.item
     }
 
     // Exact qualified actual primary logical origin, never an old raw
     // empty/wildcard binding, and never Default as a guess on authority loss.
     fn current_target(&self) -> Option<ApplyTarget> {
-        let raw = self.engine.primary_live_scope()?;
-        let (_, legacy) = self.library.raw_assignment_for_verified_legacy(raw.as_deref());
-        Some(legacy.map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space: space.to_owned() }))
+        use crate::model::scoped_assignment::BindingOrigin;
+        let scope = self.engine.primary_live_scope()?;
+        match scope.binding(&self.library).origin {
+            BindingOrigin::Global => Some(ApplyTarget::Default),
+            BindingOrigin::LegacySpace(space) => Some(ApplyTarget::Space { space: space.to_owned() }),
+            BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => None,
+        }
     }
 
     fn bind_hotkey(&mut self, action: HotkeyAction, combo: Option<KeyCombo>) -> Response {
@@ -4698,7 +4755,9 @@ impl App {
 
     fn select(&mut self, selection: Selection, transition: Option<&proto::Transition>) -> Response {
         let Some(target) = self.current_target() else {
-            return Response::err(ErrorCode::Busy, "Space identity unavailable; choose All Primary Desktops.");
+            return unavailable_legacy_selection(self.primary_playback_protected(), || {
+                self.primary_direct_assignment()
+            });
         };
         self.select_on(&target, selection, transition)
     }
@@ -5108,6 +5167,22 @@ pub fn post(event: Event) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn concealed_primary_selection_has_generic_locked_denial_without_reading_typed_origin() {
+        assert_eq!(
+            super::unavailable_legacy_selection(true, || panic!("protected origin must not be evaluated")),
+            proto::Response::err(proto::ErrorCode::Locked, super::LOCKED)
+        );
+        assert_eq!(
+            super::unavailable_legacy_selection(false, || true),
+            proto::Response::err(proto::ErrorCode::Busy, "This display assignment has no playlist controls.")
+        );
+        assert_eq!(
+            super::unavailable_legacy_selection(false, || false),
+            proto::Response::err(proto::ErrorCode::Busy, "Space identity unavailable; choose All Primary Desktops.")
+        );
+    }
+
+    #[test]
     fn removal_manifest_candidate_preserves_original_until_commit_and_repairs_all_references() {
         use crate::model::Assignment;
         use crate::model::scoped_assignment::{
@@ -5219,7 +5294,12 @@ mod tests {
                 .spaces
                 .insert(raw.to_owned(), Assignment { playlist: Some(ItemId::new_v4()), ..Assignment::default() });
         }
-        let scope = |raw: Option<&str>, primary| LiveScope { raw_space: raw.map(str::to_owned), primary };
+        let scope = |raw: Option<&str>, primary| {
+            raw.map_or_else(
+                || LiveScope::runtime_default(primary),
+                |raw| LiveScope::verified("00000000-0000-4000-8000-000000000099", raw, raw, primary).unwrap(),
+            )
+        };
         let observed =
             || [scope(Some(primary), true), scope(Some(secondary), false), scope(None, false), scope(None, false)];
         assert_eq!(

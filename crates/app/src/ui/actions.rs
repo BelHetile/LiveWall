@@ -503,6 +503,16 @@ define_class!(
             super::library_actions::handle(self.mtm(), sender);
         }
 
+        #[unsafe(method(showScopedReset:))]
+        fn show_scoped_reset(&self, sender: &NSButton) {
+            super::direct_assignment::show_reset_menu(sender);
+        }
+
+        #[unsafe(method(resetScopedWallpaper:))]
+        fn reset_scoped_wallpaper(&self, sender: &NSMenuItem) {
+            super::direct_assignment::reset(self.mtm(), sender);
+        }
+
         #[unsafe(method(copyAddedFiles:))]
         fn copy_added_files(&self, sender: &NSSwitch) { super::storage_ui::copy_mode(self.mtm(), sender); }
 
@@ -1282,10 +1292,10 @@ fn assign_ticket(ui: &Ui, ticket: &super::state::ScopeTicket, index: usize) {
     let id = ui.library.items[index].id.to_string();
     let response = app::with(|app| {
         let epoch = app.persistence_epoch();
-        let Some((target, everywhere)) = app.validate_scope_ticket(ticket) else {
+        let Some((target, _)) = app.validate_scope_ticket(ticket) else {
             return super::navigation::desktop_changed();
         };
-        let response = app.apply(Some(&id), &target, everywhere, None);
+        let response = app.apply(Some(&id), &target, false, None);
         app.persistence_reply_since(epoch, response)
     });
     if let Some(response) = response {

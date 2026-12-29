@@ -11,11 +11,11 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSArray;
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
-use crate::i18n::{text, tr, trf};
+use crate::i18n::{Arg, text, tr, trf};
 use crate::ui::monitor_inventory::{Inventory, Panel};
 use crate::ui::palette::Theme;
 use crate::ui::player;
-use crate::ui::state::{NATIVE_LOCK_UNAVAILABLE, Scope, ScopeTicket, desktop_name};
+use crate::ui::state::{NATIVE_LOCK_UNAVAILABLE, Scope, ScopeTicket};
 use crate::ui::view::{Library, Target};
 use crate::ui::wall::{TILE_ASPECT, duration};
 use crate::ui::widgets::{self, Weight};
@@ -138,8 +138,10 @@ define_class!(
 
 fn title(target: Target) -> String {
     return match target {
-        Target::All => tr("All Primary Desktops"),
-        Target::Desktop(space) => desktop_name(space),
+        Target::All => tr("Default Wallpaper"),
+        Target::Desktop(space) => {
+            trf("Saved Legacy Desktop %ld", &[Arg::Int(i64::try_from(space + 1).unwrap_or_default())])
+        }
         Target::Lock => tr("Lock Preview"),
     };
 }
@@ -196,7 +198,7 @@ fn note(library: &Library, target: Target) -> String {
             }
             _ => trf("%@ · local preview only", &[text(name)]),
         },
-        Target::Desktop(_) if !own => trf("%@ · as on all primary desktops", &[text(name)]),
+        Target::Desktop(_) if !own => trf("%@ · inherited from default", &[text(name)]),
         _ => name,
     };
 }
@@ -444,7 +446,7 @@ impl DeskGrid {
 
     pub fn sync(&self, library: &Library, inventory: &Inventory, theme: &Theme, actions: &AnyObject) {
         let ivars = self.ivars();
-        let changed_inventory = ivars.inventory.sync(inventory, theme);
+        let changed_inventory = ivars.inventory.sync(inventory, theme, actions);
         let wanted = targets(library, false);
         let fits = ivars.cards.borrow().len() == wanted.len()
             && ivars.cards.borrow().iter().zip(&wanted).all(|(card, target)| {

@@ -1,19 +1,23 @@
 //! Read-only projection of the cached native display observation. No UI
 //! native queries, assignment targets, renderer admission or wallpaper reads.
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::sel;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSColor, NSLayoutAttribute, NSLineBreakMode, NSStackView, NSTextField, NSView};
+use objc2_app_kit::{NSButton, NSColor, NSLayoutAttribute, NSLineBreakMode, NSStackView, NSTextField, NSView};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
-use crate::app::PublicLiveTargetStatus;
+use crate::app::{PublicLiveTargetStatus, ScopedDestination};
 use crate::engine::LiveTargetState;
 use crate::i18n::{Arg, text, tr, trf};
 use crate::platform::multi_display::{Capture, NativeRefusal};
 use crate::platform::multi_display_planner::{
     self as planner, DisplayKey, DisplayObservation, Geometry, Refusal, SpaceKey, VerifiedSpaceKey,
 };
+use crate::ui::direct_assignment;
 use crate::ui::palette::Theme;
 use crate::ui::widgets::{self, Weight};
 
@@ -116,6 +120,7 @@ pub(super) struct Inventory {
     observation: Observation,
     connected: Option<usize>,
     monitors: Vec<Monitor>,
+    scoped: Vec<ScopedDestination>,
 }
 
 fn native_reason(reason: NativeRefusal) -> &'static str {
@@ -214,6 +219,7 @@ impl Inventory {
                         support: Support::PhysicalOnly,
                         live: None,
                     }],
+                    scoped: Vec::new(),
                 };
             }
             return Self::refused(reason);
@@ -319,7 +325,40 @@ impl Inventory {
             observation: if plan.refusals.is_empty() { Observation::Complete } else { Observation::Partial },
             connected: Some(monitors.len()),
             monitors,
+            scoped: Vec::new(),
         }
+    }
+
+    /// Display only checked logical destinations from the same cached App
+    /// observation. Never infer a saved assignment or an action from a live
+    /// renderer state. A partial/refused inventory exposes no typed controls.
+    pub(super) fn with_scoped(mut self, rows: Vec<ScopedDestination>) -> Self {
+        if self.observation != Observation::Complete {
+            return self;
+        }
+        let typed: Vec<_> = rows.into_iter().filter(|row| direct_assignment::display_key(row).is_some()).collect();
+        let Some(first) = typed.first() else { return self };
+        let mut keys = HashSet::new();
+        for row in &typed {
+            let Some(display) = direct_assignment::display_key(row) else { return self };
+            if !direct_assignment::valid_destination(row)
+                || row.ticket.observation != first.ticket.observation
+                || row.ticket.assignment_revision != first.ticket.assignment_revision
+                || !self
+                    .monitors
+                    .iter()
+                    .any(|monitor| monitor.key.as_str() == display && monitor.primary == row.primary)
+                || !keys.insert((display, row.space_number))
+            {
+                return self;
+            }
+        }
+        self.scoped = typed;
+        self
+    }
+
+    fn can_reset(&self) -> bool {
+        self.scoped.iter().any(|row| direct_assignment::reset_choice(row).is_some())
     }
 
     pub(super) fn summary(&self) -> String {
@@ -333,6 +372,9 @@ impl Inventory {
     fn notice(&self) -> &'static str {
         match self.observation {
             Observation::Unknown => "Display inventory has not been verified.",
+            Observation::Complete if !self.scoped.is_empty() => {
+                "Saved direct assignments are separate from current live overlays. Choose public images or GIFs in the Library."
+            }
             Observation::Complete => {
                 "Detected displays and current live overlays are shown separately. Individual monitor assignments are not available."
             }
@@ -352,12 +394,26 @@ impl Inventory {
         if self.connected.is_some_and(|count| count > 1) && self.monitors.iter().any(|monitor| monitor.live.is_some()) {
             lines.push((tr("Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged."), false));
         }
+        if !self.scoped.is_empty() {
+            lines
+                .push((tr("Saved legacy desktop cards below may be overridden by direct display assignments."), false));
+        }
         for (index, monitor) in self.monitors.iter().enumerate() {
-            let label = if monitor.primary {
-                tr("Primary display")
-            } else {
-                trf("Display %ld", &[Arg::Int(i64::try_from(index + 1).unwrap_or(0))])
-            };
+            let scopes: Vec<_> = self
+                .scoped
+                .iter()
+                .filter(|row| direct_assignment::display_key(row) == Some(monitor.key.as_str()))
+                .collect();
+            let label = scopes.first().map_or_else(
+                || {
+                    if monitor.primary {
+                        tr("Primary display")
+                    } else {
+                        trf("Display %ld", &[Arg::Int(i64::try_from(index + 1).unwrap_or(0))])
+                    }
+                },
+                |row| direct_assignment::display_name(row),
+            );
             let mut details = Vec::new();
             if let Some(backing) = monitor.backing {
                 details.push(backing.caption());
@@ -377,6 +433,12 @@ impl Inventory {
             }
             lines.push((label, true));
             lines.push((details.join(" · "), false));
+            // Bound native labels to the current desktop and display default.
+            // The explicit reset menu can enumerate other visible saved overrides.
+            for row in scopes.into_iter().filter(|row| row.space_number.is_none() || row.active) {
+                let binding = if row.has_override { "Saved direct override" } else { "No visible direct override" };
+                lines.push((trf("%@ · %@", &[text(direct_assignment::scope_name(row)), text(tr(binding))]), false));
+            }
         }
         lines
     }
@@ -402,12 +464,14 @@ fn observed_current(active: Option<&SpaceKey>, raw: Option<&str>) -> (SpaceStatu
 const INSET: CGFloat = 12.0;
 const SPACING: CGFloat = 5.0;
 
-/// One noninteractive text panel inside the existing scroll document. It
-/// retains no thumbnail, display callback, or destination action.
+/// Cached inventory and saved logical status inside the existing scroll
+/// document. The optional reset button opens a new explicit choice menu;
+/// it never stores a raw ordinal, source, native callback or setter.
 pub(super) struct Panel {
     pub view: Retained<NSView>,
     stack: Retained<NSStackView>,
     labels: RefCell<Vec<Retained<NSTextField>>>,
+    reset: RefCell<Option<Retained<NSButton>>>,
     lines: RefCell<Vec<(String, bool)>>,
 }
 
@@ -418,7 +482,13 @@ impl Panel {
         stack.setEdgeInsets(widgets::insets(INSET, INSET, INSET, INSET));
         let view = widgets::surface(mtm, &stack, 14.0, &NSColor::controlBackgroundColor(), None);
         view.setHidden(true);
-        Self { view, stack, labels: RefCell::new(Vec::new()), lines: RefCell::new(Vec::new()) }
+        Self {
+            view,
+            stack,
+            labels: RefCell::new(Vec::new()),
+            reset: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn clear(&self) {
@@ -426,14 +496,22 @@ impl Panel {
             self.stack.removeArrangedSubview(&label);
             label.removeFromSuperview();
         }
+        if let Some(button) = self.reset.take() {
+            self.stack.removeArrangedSubview(&button);
+            button.removeFromSuperview();
+        }
         self.lines.borrow_mut().clear();
         self.view.setHidden(true);
     }
 
-    pub fn sync(&self, inventory: &Inventory, theme: &Theme) -> bool {
+    pub fn sync(&self, inventory: &Inventory, theme: &Theme, actions: &AnyObject) -> bool {
         widgets::retint(&self.view, &theme.chrome, None);
         let lines = inventory.lines();
-        if self.lines.borrow().as_slice() == lines.as_slice() && !self.view.isHidden() {
+        let can_reset = inventory.can_reset();
+        if self.lines.borrow().as_slice() == lines.as_slice()
+            && self.reset.borrow().is_some() == can_reset
+            && !self.view.isHidden()
+        {
             return false;
         }
         self.clear();
@@ -458,6 +536,11 @@ impl Panel {
                 .setActive(true);
             self.labels.borrow_mut().push(label);
         }
+        if can_reset {
+            let button = widgets::compact(mtm, "Clear Saved Override…", Some(sel!(showScopedReset:)), Some(actions));
+            self.stack.addArrangedSubview(&button);
+            self.reset.replace(Some(button));
+        }
         self.lines.replace(lines);
         self.view.setHidden(false);
         true
@@ -481,6 +564,9 @@ impl Panel {
             if index != 0 {
                 height += SPACING;
             }
+        }
+        if let Some(button) = self.reset.borrow().as_ref() {
+            height += SPACING + button.fittingSize().height.max(20.0);
         }
         height
     }

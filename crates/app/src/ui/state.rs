@@ -97,7 +97,7 @@ pub enum Scope {
 impl Scope {
     pub fn title(self) -> String {
         return match self {
-            Scope::All => tr("All Primary Desktops"),
+            Scope::All => tr("Default Wallpaper"),
             Scope::Space(space) => desktop_name(space),
         };
     }
@@ -562,11 +562,13 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         let all = mine.contains(&Target::All);
         let short = if all { tr("All") } else { spaces.join(", ") };
         let long = match (all, spaces.len()) {
-            (true, _) => tr("All Primary Desktops"),
+            (true, _) => tr("Default for Unassigned Primary Desktops"),
             (false, 1) => trf("Desktop %@", &[text(short.clone())]),
             (false, _) => trf("Desktops %@", &[text(short.clone())]),
         };
-        let active = mine.iter().any(|target| showing.contains(target));
+        let current_scope = scope == Scope::All || scope == Scope::Space(library.current);
+        let active = !(current_scope && (library.primary_direct_assignment || library.primary_playback_protected))
+            && mine.iter().any(|target| showing.contains(target));
         out.push(Marker { icon: "display", text: short, tip: long, active });
     }
     if targets.contains(&Target::Lock) {

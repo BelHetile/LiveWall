@@ -5,9 +5,14 @@ use std::rc::Rc;
 
 use objc2::MainThreadMarker;
 
+#[cfg(test)]
+use super::scoped_live::supports_material;
+use super::scoped_live::{LiveScope, NativePolicy};
 use crate::app::display_inventory::SharedDisplayInventory;
 use crate::engine::display::Display;
+#[cfg(test)]
 use crate::model::ItemKind;
+use crate::model::Library;
 #[cfg(feature = "test-support")]
 use crate::platform::multi_display::NativeRefusal;
 use crate::platform::multi_display::{Capture, SinglePhysicalDisplay};
@@ -44,6 +49,7 @@ pub(crate) struct LiveTargetStatus {
     pub display: String,
     pub space: Option<String>,
     pub primary: bool,
+    pub scope: LiveScope,
     pub state: LiveTargetState,
     pub revision: crate::platform::multi_display::TopologyRevision,
 }
@@ -66,16 +72,34 @@ impl Candidate {
         )
     }
 
+    #[cfg(test)]
     pub fn accepts(&self, kind: ItemKind) -> bool {
         supports_material(self.primary, kind)
     }
 
-    pub fn verified_space(&self) -> Option<&str> {
-        match &self.instance.spec.key.space {
-            plan::SpaceKey::Verified(_) => Some(&self.raw_space),
+    pub fn scope(&self) -> Option<LiveScope> {
+        let key = &self.instance.spec.key;
+        match &key.space {
+            plan::SpaceKey::Verified(space) => {
+                LiveScope::verified(key.display.as_str(), space.as_str(), &self.raw_space, self.primary)
+            }
+            plan::SpaceKey::RuntimeDefaultOnly if self.raw_space.is_empty() => {
+                Some(LiveScope::runtime_default(self.primary))
+            }
             plan::SpaceKey::RuntimeDefaultOnly => None,
         }
     }
+}
+
+/// A planner row without an exact model-scope projection is not a
+/// complete native inventory. In particular a strict single-screen gate
+/// must not be issued when the current typed binding cannot be resolved.
+fn admit_scope(candidate: Option<&Candidate>, refused: &mut usize) -> bool {
+    if candidate.is_some_and(|candidate| candidate.scope().is_some()) {
+        return true;
+    }
+    *refused = refused.saturating_add(1);
+    false
 }
 
 fn binding_for(
@@ -87,10 +111,6 @@ fn binding_for(
     previous
         .filter(|old| old.instance == *instance && old.primary == primary && old.raw_space == raw_space)
         .map_or_else(uuid::Uuid::new_v4, |old| old.binding)
-}
-
-fn supports_material(primary: bool, kind: ItemKind) -> bool {
-    primary || matches!(kind, ItemKind::Image | ItemKind::Gif)
 }
 
 /// A failed observation after *any* new typed authority must never silently
@@ -338,10 +358,16 @@ impl MultiLive {
                     topology.spaces.iter().find(|space| space.space_number == instance.spec.observed_space_number)
                 })
                 .and_then(|space| space.raw_uuid.clone());
-            let Some(raw_space) = raw else { continue };
+            let Some(raw_space) = raw else {
+                admit_scope(None, &mut self.refused);
+                continue;
+            };
             let primary = result.primary.as_ref() == Some(&key.display);
             let binding = binding_for(previous.get(key), instance, &raw_space, primary);
-            self.candidates.insert(key.clone(), Candidate { instance: instance.clone(), raw_space, primary, binding });
+            let candidate = Candidate { instance: instance.clone(), raw_space, primary, binding };
+            if admit_scope(Some(&candidate), &mut self.refused) {
+                self.candidates.insert(key.clone(), candidate);
+            }
         }
         self.demand.retain(|key, _| {
             self.candidates.get(key).zip(previous.get(key)).is_some_and(|(next, old)| next.binding == old.binding)
@@ -494,6 +520,27 @@ impl NativeGate {
         (!rows.is_empty()).then_some(rows)
     }
 
+    /// A legacy native recovery may load its saved PerSpace mode even if
+    /// current policy was Screen. Inspect every exact observed User row,
+    /// including inactive destinations, rather than only live windows.
+    fn destination_scopes(&self) -> Option<Vec<LiveScope>> {
+        let single = self.expected.single_physical_display.as_ref()?;
+        self.exact_targets(super::desktop::Mode::PerSpace)?
+            .into_iter()
+            .map(|target| {
+                let space = plan::VerifiedSpaceKey::parse(&target.space)?;
+                if target.display_id != single.display_number {
+                    return None;
+                }
+                LiveScope::verified(single.display.as_str(), space.as_str(), &target.space, true)
+            })
+            .collect()
+    }
+
+    pub fn permits_ordinary_bindings(&self, library: &Library, policy: NativePolicy) -> bool {
+        self.destination_scopes().is_some_and(|scopes| policy.permits_ordinary(library, scopes))
+    }
+
     pub fn fresh(&self, mtm: MainThreadMarker) -> bool {
         self.shared.capture_current(mtm).as_ref() == Some(&self.expected)
             && self.shared.current().as_ref() == Some(&self.expected)
@@ -591,6 +638,18 @@ mod tests {
             binding: uuid::Uuid::new_v4(),
         };
         assert_eq!(binding_for(Some(&old), &instance, space, true), old.binding);
+        let accepted = old.scope().expect("exact observed scope");
+        assert_eq!(accepted.raw_space(), Some(space));
+        let mut mismatched = old.clone();
+        mismatched.raw_space = id.into();
+        assert!(mismatched.scope().is_none(), "a mismatched raw UUID cannot become a global context");
+        let mut live = MultiLive { mode: LiveMode::VerifiedSingle, ..MultiLive::default() };
+        assert!(admit_scope(Some(&old), &mut live.refused));
+        assert!(live.native_single());
+        assert!(!admit_scope(Some(&mismatched), &mut live.refused));
+        assert!(!admit_scope(None, &mut live.refused));
+        assert_eq!(live.refused, 2);
+        assert!(!live.native_single(), "incomplete scope projection may not authorize native requests");
         let secondary = Candidate {
             instance: instance.clone(),
             raw_space: space.into(),

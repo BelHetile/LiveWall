@@ -263,7 +263,8 @@ pub fn scope_menu(
     action: Sel,
     target: &AnyObject,
 ) -> Retained<NSMenu> {
-    let all = entry(mtm, "All Primary Desktops", action, Scope::All.tag(), current == Scope::All, target);
+    let all =
+        entry(mtm, "Default for Unassigned Primary Desktops", action, Scope::All.tag(), current == Scope::All, target);
     bind_scope(&all, Scope::All, library);
     let mut items = vec![title_entry(mtm, title, "display"), all, separator(mtm)];
     for space in 0..library.desktops {

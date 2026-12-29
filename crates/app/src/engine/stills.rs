@@ -383,6 +383,7 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
+        self.suspend_native_if_typed(library, super::scoped_live::NativePolicy::Ordinary);
         if self.staging_unsupported() || self.desktop.native_suspended() || self.desktop.static_baseline_held() {
             return;
         }
@@ -393,6 +394,7 @@ impl Engine {
     }
 
     pub fn on_unlock(&mut self, library: &Library) {
+        self.suspend_native_if_typed(library, super::scoped_live::NativePolicy::Ordinary);
         if self.staging_unsupported() {
             return;
         }

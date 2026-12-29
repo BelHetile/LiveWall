@@ -523,7 +523,7 @@ impl App {
             &self.active_live_targets(),
             self.unlocked,
             self.settings.auto_rotate,
-            self.engine.live_items(),
+            self.engine.live_items().chain(self.engine.typed_reference_items(&self.library)),
             |id| self.scheduled_playlist_member(id),
         )
     }

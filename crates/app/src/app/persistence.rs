@@ -224,6 +224,7 @@ impl App {
     }
 
     pub(super) fn persist_library_checked(&self) -> bool {
+        self.direct_assignment.invalidate();
         #[cfg(feature = "staging-support")]
         if self.is_staging() && super::staging_guard::validate_library(&self.paths, &self.library).is_err() {
             self.persistence.set_dirty(Document::Library, true);
@@ -264,6 +265,7 @@ impl App {
     }
 
     pub(super) fn mark_library_pending(&self) {
+        self.direct_assignment.invalidate();
         self.persistence.set_dirty(Document::Library, true);
     }
 
@@ -278,6 +280,7 @@ impl App {
         next: &Library,
         extra: impl Fn() -> io::Result<()>,
     ) -> Result<(), CommitFailure> {
+        self.direct_assignment.invalidate();
         #[cfg(feature = "staging-support")]
         if self.is_staging() {
             super::staging_guard::validate_library(&self.paths, next)

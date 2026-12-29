@@ -39,7 +39,7 @@ fn seed() -> u32 {
     seed
 }
 
-// Independent command-name policy against the same full 73-wire fixture
+// Independent command-name policy against the same full 75-wire fixture
 // corpus used for the *different* update reservation fence. Request payload
 // admission is only one layer; actual outside path/OS/worker checks separate.
 const ADMITTED: &[&str] = &[

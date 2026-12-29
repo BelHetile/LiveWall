@@ -3,9 +3,8 @@
 //! The App must admit a mutation only from the current verified topology and
 //! fresh observation ticket. This module never accepts raw numeric display or
 //! Space IDs and never reads the OS. Dormant keys survive topology changes.
-//! Model-only phase: the bounded persisted rows, playlist/member cleanup
-//! and validation compile normally. New destination/shortcut mutation and
-//! resolution helpers remain test-only until their actual guarded routes.
+//! Direct logical mutations and resolver are admitted by the guarded App.
+//! New playlist/shortcut actions remain test-only until their own lifecycle.
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -55,7 +54,6 @@ macro_rules! canonical_key {
                 canonical_uuid(raw).map(Self)
             }
 
-            #[cfg(test)]
             pub fn as_str(&self) -> &str {
                 &self.0
             }
@@ -82,14 +80,12 @@ canonical_key!(VerifiedSpaceKey);
 /// Separate from a topology observation ticket and from native `SurfaceKey`.
 /// These are durable *logical* assignment keys, not authority to pin a window
 /// or set a system desktop picture.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScopedTarget {
     Display(DisplayKey),
     Space { display: DisplayKey, space: VerifiedSpaceKey },
 }
 
-#[cfg(test)]
 impl ScopedTarget {
     fn display(&self) -> &DisplayKey {
         match self {
@@ -172,7 +168,6 @@ pub struct ScopedAssignment {
 }
 
 impl ScopedAssignment {
-    #[cfg(test)]
     fn has_binding(&self) -> bool {
         // Exactly preserve the v1 semantics: a geometry/history-only row
         // inherits; a bound list does NOT inherit just because its cursor is
@@ -211,13 +206,11 @@ pub struct ScopedAssignments(
     #[serde(deserialize_with = "deserialize_displays")] BTreeMap<DisplayKey, DisplayPlacement>,
 );
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeError {
     Capacity,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingOrigin<'a> {
     Global,
@@ -226,7 +219,6 @@ pub enum BindingOrigin<'a> {
     LegacySpace(&'a str),
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct RawBinding<'a> {
     pub origin: BindingOrigin<'a>,
@@ -238,7 +230,6 @@ pub struct RawBinding<'a> {
 /// verified this exact nonempty original raw UUID as a unique ordinary User
 /// Space and tied it to this physical display. Compare exact raw strings, not
 /// canonical aliases. No implicit manifest relabeling/per-display migration.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedTarget<'a> {
     pub display: &'a DisplayKey,
@@ -246,7 +237,6 @@ pub struct VerifiedTarget<'a> {
     pub raw_space: &'a str,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedLegacy<'a> {
     raw: &'a str,
@@ -258,7 +248,6 @@ pub struct VerifiedLegacy<'a> {
 /// frame. The adapter already refused duplicate current physical/Space
 /// identities; here we independently refuse ambiguous historical raw aliases.
 /// The original map is never modified, even on refusal.
-#[cfg(test)]
 pub fn exact_legacy<'a>(
     observed: VerifiedTarget<'_>,
     assignments: &'a BTreeMap<String, Assignment>,
@@ -283,7 +272,6 @@ impl ScopedAssignments {
         self.0.is_empty()
     }
 
-    #[cfg(test)]
     fn entry(&self, target: &ScopedTarget) -> Option<&ScopedAssignment> {
         let display = self.0.get(target.display())?;
         match target {
@@ -292,7 +280,6 @@ impl ScopedAssignments {
         }
     }
 
-    #[cfg(test)]
     fn entry_mut(&mut self, target: &ScopedTarget) -> Option<&mut ScopedAssignment> {
         let display = self.0.get_mut(target.display())?;
         match target {
@@ -301,7 +288,6 @@ impl ScopedAssignments {
         }
     }
 
-    #[cfg(test)]
     pub fn assignment(&self, target: &ScopedTarget) -> Option<&Assignment> {
         self.entry(target).map(|row| &row.assignment)
     }
@@ -316,7 +302,6 @@ impl ScopedAssignments {
 
     /// The caller already checked a fresh verified topology/ticket; no
     /// allocation on capacity or malformed scope failure.
-    #[cfg(test)]
     fn admit(&self, target: &ScopedTarget) -> Result<(), ScopeError> {
         let display = self.0.get(target.display());
         if display.is_none() && self.0.len() >= MAX_SAVED_DISPLAYS {
@@ -332,7 +317,6 @@ impl ScopedAssignments {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn set_assignment(&mut self, target: &ScopedTarget, assignment: Assignment) -> Result<(), ScopeError> {
         if assignment == Assignment::default() && self.entry(target).is_none() {
             return Ok(());
@@ -354,7 +338,6 @@ impl ScopedAssignments {
     /// Keep a public safe substitute only for the exact effective assignment
     /// origin. Never write another monitor's history; the Library caller
     /// validates the wallpaper still exists and is public before passing it.
-    #[cfg(test)]
     pub fn remember_public(&mut self, target: &ScopedTarget, id: ItemId, public: bool) {
         if public && let Some(entry) = self.entry_mut(target).filter(|entry| entry.has_binding()) {
             entry.safe = Some(id);
@@ -407,7 +390,6 @@ impl ScopedAssignments {
     /// Remove an explicit ordinary binding, retaining safe history/geometry as
     /// in v1. The next resolve inherits. An empty *bound playlist* is distinct
     /// and is only unbound by an explicit action.
-    #[cfg(test)]
     pub fn inherit(&mut self, target: &ScopedTarget) {
         if let Some(entry) = self.entry_mut(target) {
             entry.assignment.item = None;
@@ -419,7 +401,6 @@ impl ScopedAssignments {
 
     /// An explicitly global "Everywhere (reset overrides)" action uses this
     /// alongside the v1 raw Space map. Plain global Default updates must NOT.
-    #[cfg(test)]
     pub fn clear_bindings(&mut self) {
         for entry in self.entries_mut() {
             entry.assignment.item = None;
@@ -493,7 +474,6 @@ impl ScopedAssignments {
     /// This is raw assignment resolution, not current playback, eligibility,
     /// privacy projection or native authorization. `RuntimeDefaultOnly` returns
     /// the compatible global Default and cannot read any persisted scope.
-    #[cfg(test)]
     pub fn resolve<'a>(
         &'a self,
         verified: Option<VerifiedTarget<'a>>,

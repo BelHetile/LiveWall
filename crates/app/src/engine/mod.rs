@@ -16,6 +16,7 @@ mod multi_live;
 mod node;
 mod occlusion;
 mod report;
+pub(crate) mod scoped_live;
 pub(crate) mod source;
 mod static_baseline;
 mod stills;
@@ -41,6 +42,7 @@ use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
 use crate::engine::page::PageNode;
 use crate::engine::scene::{Change, Manner, Pace, SceneNode};
+use crate::engine::scoped_live::{NativePolicy, Selection};
 use crate::engine::stills::Stills;
 use crate::engine::timed::Scheduled;
 use crate::engine::transitions::{ActiveTransition, Waiting};
@@ -60,11 +62,7 @@ use multi_live::LiveTargetStatus;
 pub(crate) use static_baseline::{StaticBaselinePhase, StaticBaselineStatus};
 pub(crate) use video::{VideoEndState, VideoEndWatch};
 
-#[derive(Clone, Debug)]
-pub(crate) struct LiveScope {
-    pub raw_space: Option<String>,
-    pub primary: bool,
-}
+pub(crate) use scoped_live::LiveScope;
 
 struct Surface {
     window: WallpaperWindow,
@@ -279,14 +277,32 @@ impl Engine {
             self.unlocked = playback.unlocked;
             return;
         }
-        self.refresh_live_topology(library, false);
-        self.apply_reconciled(library, playback, None, &HashMap::new(), true);
+        self.refresh_live_topology(library, false, NativePolicy::Ordinary);
+        self.apply_reconciled(library, playback, None, &HashMap::new(), true, NativePolicy::Ordinary);
     }
 
-    fn refresh_live_topology(&mut self, library: &Library, fresh: bool) {
+    /// Drop the ordinary native route before changing a typed logical row.
+    /// A failed persistence commit is not permission to re-enable a setter.
+    pub(crate) fn suspend_native_for_typed_mutation(&mut self) {
+        self.desktop.set_native_gate(None);
+    }
+
+    fn suspend_native_if_typed(&mut self, library: &Library, policy: NativePolicy) -> bool {
+        let scopes = self.multi_live.candidates().map(multi_live::Candidate::scope).collect::<Option<Vec<_>>>();
+        let permit = scopes.is_some_and(|scopes| policy.permits_ordinary(library, scopes))
+            && self.multi_live.native_gate().is_none_or(|gate| gate.permits_ordinary_bindings(library, policy));
+        if !permit {
+            self.desktop.set_native_gate(None);
+        }
+        !permit
+    }
+
+    fn refresh_live_topology(&mut self, library: &Library, fresh: bool, policy: NativePolicy) {
         self.refresh();
         let legacy_changed = self.multi_live.refresh(self.mtm, &self.display, fresh);
-        self.desktop.set_native_gate(self.multi_live.native_gate());
+        if !self.suspend_native_if_typed(library, policy) {
+            self.desktop.set_native_gate(self.multi_live.native_gate());
+        }
         if self.native_recovery_pending && !self.desktop.native_suspended() {
             self.native_recovery_pending = false;
             self.desktop.recover(self.mtm);
@@ -306,7 +322,7 @@ impl Engine {
         self.legacy_current =
             if self.multi_live.legacy() { self.cgs.exact_current_user(&self.display.uuid) } else { None };
         if self.multi_live.legacy() {
-            let has_public = library.effective_wallpaper_for_verified_legacy(None, false, false).is_some();
+            let has_public = LiveScope::legacy_public().select(library, false, false).item().is_some();
             let plan: Vec<_> = self
                 .legacy_current
                 .as_ref()
@@ -368,9 +384,29 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
         scoped: &HashMap<String, transition::ResolvedTransition>,
     ) {
+        self.reapply_live(library, playback, transition, scoped, NativePolicy::Ordinary);
+    }
+
+    /// Typed Apply/Reset alters only app-owned live surfaces. Neither the
+    /// action nor its fresh observation/decoder bracket may recover, set,
+    /// restore, or release an ordinary native-system wallpaper lease.
+    pub(crate) fn reapply_typed(&mut self, library: &Library, playback: &Playback) {
+        self.suspend_native_for_typed_mutation();
+        self.reapply_live(library, playback, None, &HashMap::new(), NativePolicy::TypedMutation);
+    }
+
+    fn reapply_live(
+        &mut self,
+        library: &Library,
+        playback: &Playback,
+        transition: Option<&transition::ResolvedTransition>,
+        scoped: &HashMap<String, transition::ResolvedTransition>,
+        policy: NativePolicy,
+    ) {
         self.retire_if_live_authority_lost();
+        self.suspend_native_if_typed(library, policy);
         let legacy_change = self.multi_live.legacy()
-            && library.effective_wallpaper_for_verified_legacy(None, false, false).is_some_and(|id| {
+            && LiveScope::legacy_public().select(library, false, false).item().is_some_and(|id| {
                 self.surfaces.is_empty()
                     || self.surfaces.iter().any(|(key, surface)| {
                         surface.item != Some(id)
@@ -381,14 +417,7 @@ impl Engine {
             && (legacy_change
                 || self.multi_live.candidates().any(|candidate| {
                     let key = candidate.key();
-                    let selected =
-                        Self::scope_item(library, candidate, playback.reveal, playback.unlocked).filter(|id| {
-                            library
-                                .items
-                                .iter()
-                                .find(|item| item.id == *id)
-                                .is_some_and(|item| candidate.accepts(item.kind))
-                        });
+                    let selected = Self::scope_item(library, candidate, playback.reveal, playback.unlocked);
                     selected.is_some_and(|id| {
                         self.surfaces.get(&key).is_none_or(|surface| {
                             surface.item != Some(id)
@@ -397,9 +426,9 @@ impl Engine {
                     })
                 }));
         if install {
-            self.refresh_live_topology(library, true);
+            self.refresh_live_topology(library, true, policy);
         }
-        self.apply_reconciled(library, playback, transition, scoped, install);
+        self.apply_reconciled(library, playback, transition, scoped, install, policy);
     }
 
     fn apply_reconciled(
@@ -409,12 +438,14 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
         scoped: &HashMap<String, transition::ResolvedTransition>,
         install: bool,
+        policy: NativePolicy,
     ) {
         self.reveal = playback.reveal;
         self.unlocked = playback.unlocked;
         if self.staging_unsupported() || self.retire_if_live_authority_lost() {
             return;
         }
+        self.suspend_native_if_typed(library, policy);
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
             let multiple = self.multi_live.mode() == LiveMode::VerifiedMultiple;
@@ -449,7 +480,7 @@ impl Engine {
                 // complete topology after it, retire any changed binding before
                 // ordering the app-owned overlays, and do not install again
                 // from this second snapshot or from a delayed callback.
-                self.revalidate_render_bindings();
+                self.revalidate_render_bindings(library, policy);
             }
             self.present_live_windows();
         });
@@ -872,20 +903,14 @@ impl Engine {
         contains_protected_material(library, retained)
     }
 
-    // Three distinct authorities: absent, authorized global-only, or an exact
-    // observed legacy raw Space. Preserve this distinction at the App boundary.
-    #[allow(clippy::option_option)]
-    pub(crate) fn primary_live_scope(&self) -> Option<Option<String>> {
+    pub(crate) fn primary_live_scope(&self) -> Option<LiveScope> {
         if !self.multi_live.authority_current() {
             return None;
         }
         if self.multi_live.legacy() {
-            return self.legacy_current.as_ref().map(|_| None);
+            return self.legacy_current.as_ref().map(|_| LiveScope::legacy_public());
         }
-        self.multi_live
-            .candidates()
-            .find(|candidate| candidate.primary)
-            .map(|candidate| candidate.verified_space().map(str::to_owned))
+        self.multi_live.candidates().find(|candidate| candidate.primary)?.scope()
     }
 
     pub(crate) fn active_live_scopes(&self) -> Vec<LiveScope> {
@@ -893,36 +918,24 @@ impl Engine {
             return Vec::new();
         }
         if self.multi_live.legacy() {
-            return self
-                .legacy_current
-                .as_ref()
-                .map(|_| LiveScope { raw_space: None, primary: true })
-                .into_iter()
-                .collect();
+            return self.legacy_current.as_ref().map(|_| LiveScope::legacy_public()).into_iter().collect();
         }
-        self.multi_live
-            .candidates()
-            .map(|candidate| LiveScope {
-                raw_space: candidate.verified_space().map(str::to_owned),
-                primary: candidate.primary,
-            })
+        self.multi_live.candidates().filter_map(multi_live::Candidate::scope).collect()
+    }
+
+    pub(crate) fn typed_reference_items(&self, library: &Library) -> Vec<ItemId> {
+        let mut seen = std::collections::HashSet::new();
+        self.active_live_scopes()
+            .iter()
+            .filter_map(|scope| scope.typed_reference_item(library))
+            .filter(|id| seen.insert(*id))
             .collect()
     }
 
     /// Exactly the same renderer policy as the actual qualified primary
     /// surface, rather than a legacy raw selection that may not be showing.
     pub(crate) fn primary_live_desired(&self, library: &Library, reveal: bool, unlocked: bool) -> Option<ItemId> {
-        if !self.multi_live.authority_current() {
-            return None;
-        }
-        if self.multi_live.legacy() {
-            self.legacy_current.as_ref()?;
-            return library.effective_wallpaper_for_verified_legacy(None, false, false);
-        }
-        let candidate = self.multi_live.candidates().find(|candidate| candidate.primary)?;
-        let item = Self::scope_item(library, candidate, reveal, unlocked)?;
-        library.items.iter().find(|entry| entry.id == item).filter(|entry| candidate.accepts(entry.kind))?;
-        Some(item)
+        self.primary_live_scope()?.select(library, reveal, unlocked).item()
     }
 
     pub(crate) fn primary_live_attached(&self, item: ItemId) -> bool {
@@ -958,7 +971,8 @@ impl Engine {
         };
         self.multi_live
             .candidates()
-            .map(|candidate| {
+            .filter_map(|candidate| {
+                let scope = candidate.scope()?;
                 let key = candidate.key();
                 let requested = self.multi_live.demand(candidate);
                 let state = match requested {
@@ -987,35 +1001,22 @@ impl Engine {
                     }
                     other => other,
                 };
-                LiveTargetStatus {
+                Some(LiveTargetStatus {
                     display: candidate.instance.spec.key.display.as_str().to_owned(),
-                    space: candidate.verified_space().map(str::to_owned),
+                    space: scope.raw_space().map(str::to_owned),
                     primary: candidate.primary,
+                    scope,
                     state,
                     revision,
-                }
+                })
             })
             .collect()
     }
 
     fn live_assignment(&self, library: &Library, key: &SurfaceKey, reveal: bool) -> Option<ItemId> {
-        if key.live.is_none() {
-            // Legacy physical-only witness has no positively verified lock
-            // state or Space identity. Only public global fallback artwork.
-            return library.effective_wallpaper_for_verified_legacy(None, false, false);
-        }
-        let target = self.multi_live.candidate(key)?;
-        let item = Self::scope_item(library, target, reveal, self.unlocked)?;
-        let entry = library.items.iter().find(|entry| entry.id == item)?;
-        target.accepts(entry.kind).then_some(item)
-    }
-
-    fn unsupported_scope(library: &Library, candidate: &multi_live::Candidate) -> bool {
-        if candidate.primary {
-            return false;
-        }
-        let (assignment, origin) = library.raw_assignment_for_verified_legacy(candidate.verified_space());
-        origin.is_some() && assignment.playlist.is_some()
+        let scope =
+            if key.live.is_none() { LiveScope::legacy_public() } else { self.multi_live.candidate(key)?.scope()? };
+        scope.select(library, reveal, self.unlocked).item()
     }
 
     fn scope_item(
@@ -1024,13 +1025,7 @@ impl Engine {
         reveal: bool,
         unlocked: bool,
     ) -> Option<ItemId> {
-        // C1 does not introduce durable per-monitor assignments. Only the
-        // exact, currently verified legacy raw Space (no aliases) or Global
-        // Default. The typed logical model remains a separate future phase.
-        if Self::unsupported_scope(library, candidate) {
-            return None;
-        }
-        library.effective_wallpaper_for_verified_legacy(candidate.verified_space(), reveal, unlocked)
+        candidate.scope()?.select(library, reveal, unlocked).item()
     }
 
     fn refresh_artwork_demand(&mut self, library: &Library, reveal: bool) {
@@ -1073,22 +1068,17 @@ impl Engine {
         let mut demand = std::collections::BTreeMap::new();
         for candidate in self.multi_live.candidates() {
             let key = candidate.key();
-            if Self::unsupported_scope(library, candidate) {
-                demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::UnsupportedAssignment);
-                continue;
-            }
-            if let Some(item) = Self::scope_item(library, candidate, reveal, self.unlocked)
-                && let Some(entry) = library.items.iter().find(|entry| entry.id == item)
-            {
-                if candidate.accepts(entry.kind) {
-                    demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::Waiting);
+            let state = match candidate.scope().map(|scope| scope.select(library, reveal, self.unlocked)) {
+                Some(Selection::Item(_)) => {
                     selected.push((key, candidate.clone()));
-                } else {
-                    demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::UnsupportedMaterial);
+                    LiveTargetState::Waiting
                 }
-            } else {
-                demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::Empty);
-            }
+                Some(Selection::UnsupportedAssignment) => LiveTargetState::UnsupportedAssignment,
+                Some(Selection::UnsupportedMaterial) => LiveTargetState::UnsupportedMaterial,
+                Some(Selection::Empty) => LiveTargetState::Empty,
+                Some(Selection::Unavailable) | None => LiveTargetState::Unavailable,
+            };
+            demand.insert(candidate.instance.spec.key.clone(), state);
         }
         self.multi_live.set_demand(demand);
         let retire: Vec<_> = self
@@ -1125,10 +1115,12 @@ impl Engine {
         }
     }
 
-    fn revalidate_render_bindings(&mut self) {
+    fn revalidate_render_bindings(&mut self, library: &Library, policy: NativePolicy) {
         self.refresh();
         self.multi_live.refresh(self.mtm, &self.display, true);
-        self.desktop.set_native_gate(self.multi_live.native_gate());
+        if !self.suspend_native_if_typed(library, policy) {
+            self.desktop.set_native_gate(self.multi_live.native_gate());
+        }
         let retired: Vec<_> =
             self.surfaces.keys().filter(|key| self.multi_live.candidate(key).is_none()).cloned().collect();
         for key in retired {

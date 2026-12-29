@@ -21,13 +21,14 @@ use crate::app::{self, App};
 use crate::i18n::{text, tr, trf};
 use crate::model::ItemId;
 use crate::ui::state::{Scope, ScopeTicket};
-use crate::ui::{UI, Ui, dialogs, submit, update, widgets};
+use crate::ui::{UI, Ui, dialogs, direct_assignment, submit, update, widgets};
 
 const CHANGED: &str = "The wallpaper changed or is no longer available. Try again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Apply { ticket: ScopeTicket },
+    Direct { choice: direct_assignment::ApplyChoice },
     ApplyBoth { ticket: ScopeTicket },
     StaticBaselineApply,
     Preview,
@@ -89,16 +90,35 @@ fn destination_menu(mtm: MainThreadMarker, ui: &Ui, id: ItemId, both: bool) -> R
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let actions: &AnyObject = &ui.actions;
+    let choices = if both {
+        None
+    } else {
+        ui.library.position(id).map(|index| direct_assignment::Choices::capture(id, ui.library.items[index].kind))
+    };
     if let Some(ticket) = ui.library.scope_ticket(Scope::All) {
-        let all = menu_item(mtm, &tr("All Primary Desktops"), id, action(ticket), actions);
+        let default = choices
+            .as_ref()
+            .and_then(direct_assignment::Choices::default_choice)
+            .map_or_else(|| action(ticket), |choice| Action::Direct { choice });
+        let label = if both { "All Primary Desktops" } else { "Set Default Wallpaper (preserve individual overrides)" };
+        let all = menu_item(mtm, &tr(label), id, default, actions);
         all.setEnabled(!both || super::state::native_lock_supported());
         menu.addItem(&all);
     }
-    for index in 0..ui.library.spaces.len() {
+    for (index, space) in ui.library.spaces.iter().enumerate() {
+        if choices.as_ref().is_some_and(|choices| choices.covers_primary_space(space)) {
+            continue;
+        }
         let Some(ticket) = ui.library.scope_ticket(Scope::Space(index)) else { continue };
         let entry = menu_item(mtm, &super::state::desktop_name(index), id, action(ticket), actions);
+        entry.setToolTip(Some(&widgets::ns(
+            "Saves the legacy primary desktop assignment; a direct display override takes precedence.",
+        )));
         entry.setEnabled(!both || super::state::native_lock_supported());
         menu.addItem(&entry);
+    }
+    if let Some(choices) = choices {
+        choices.append(mtm, &menu, id, actions);
     }
     menu
 }
@@ -120,6 +140,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
     if matches!(
         action,
         Action::Apply { .. }
+            | Action::Direct { .. }
             | Action::ApplyBoth { .. }
             | Action::StaticBaselineApply
             | Action::LockPreview
@@ -143,6 +164,15 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 ui.stage(mtm, index);
             }
         }),
+        Action::Direct { choice } => {
+            if !choice.valid() {
+                dialogs::notice(CHANGED);
+            } else if direct_assignment::requires_confirmation(&choice.ticket) {
+                confirm_replace_all(mtm, id, choice);
+            } else {
+                direct_assignment::apply(id, choice, false);
+            }
+        }
         Action::StaticBaselineApply => super::screen_integration::plan(id),
         Action::Rename => rename(mtm, id),
         Action::Finder => reveal(id),
@@ -186,10 +216,11 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
             }
             let response = match action {
                 Action::Apply { ticket } => {
-                    let Some((target, everywhere)) = app.validate_scope_ticket(&ticket) else {
+                    let Some((target, _)) = app.validate_scope_ticket(&ticket) else {
                         return Some(super::navigation::desktop_changed());
                     };
-                    app.apply(Some(&id.to_string()), &target, everywhere, None)
+                    // Ordinary Default never silently replaces individual or disconnected assignments.
+                    app.apply(Some(&id.to_string()), &target, false, None)
                 }
                 Action::Optimize => app.dispatch(&Request::Optimize { id: id.to_string() }),
                 Action::Rotate { turns } => {
@@ -201,6 +232,20 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
             Some(response)
         }),
     }
+}
+
+fn confirm_replace_all(mtm: MainThreadMarker, id: ItemId, choice: direct_assignment::ApplyChoice) {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&widgets::ns("Replace All Saved Wallpaper Assignments?"));
+    alert.setInformativeText(&widgets::ns("Set this wallpaper as the saved default and remove individual display and desktop overrides, including disconnected displays. Lock Preview is unchanged."));
+    alert.addButtonWithTitle(&widgets::ns("Replace All"));
+    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    sheet(&alert, id, move |response| {
+        if response == NSAlertFirstButtonReturn {
+            direct_assignment::apply(id, choice.clone(), true);
+        }
+    });
 }
 
 fn sheet(alert: &NSAlert, id: ItemId, done: impl Fn(NSModalResponse) + 'static) {

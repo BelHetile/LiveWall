@@ -124,6 +124,7 @@ pub(crate) struct State {
     pub busy: bool,
     pub saving: Option<SaveWarning>,
     pub transport: bool,
+    pub pause_allowed: bool,
     pub thumbnail: Option<Thumbnail>,
 }
 
@@ -146,6 +147,7 @@ impl State {
             busy: true,
             saving: Some(SaveWarning { text: warning, retry: false }),
             transport: false,
+            pause_allowed: false,
             thumbnail: None,
         }
     }
@@ -451,7 +453,7 @@ impl Content {
         for control in [&self.prev, &self.next, &self.random] {
             control.setEnabled(state.transport && !state.busy);
         }
-        self.pause.setEnabled(!state.busy && (state.title.is_some() || state.transport));
+        self.pause.setEnabled(!state.busy && state.pause_allowed);
         self.mute.setEnabled(!state.busy);
         self.volume.setEnabled(!state.busy);
         let value = state.volume_percent.clamp(0.0, 100.0);
@@ -950,7 +952,7 @@ mod tests {
         assert!(state.thumbnail.is_none() && state.item_volume.is_none() && state.private_unlocked.is_none());
         assert!(state.destinations.is_empty() && state.playlists.is_empty() && state.destination.is_empty());
         assert!(state.active_target.is_none());
-        assert!(state.busy && !state.transport && !state.legacy_shuffle);
+        assert!(state.busy && !state.transport && !state.pause_allowed && !state.legacy_shuffle);
         assert_eq!(state.saving, Some(SaveWarning { text: "Recovery warning".into(), retry: false }));
     }
 
@@ -1044,6 +1046,7 @@ mod tests {
             busy: false,
             saving: None,
             transport: false,
+            pause_allowed: false,
             thumbnail: None,
         };
         assert_eq!(

@@ -4,6 +4,7 @@ pub(crate) use artwork::Metrics as ArtworkMetrics;
 mod calendar;
 mod desks;
 mod dialogs;
+mod direct_assignment;
 mod drop;
 mod inspector;
 mod knobs;
@@ -79,6 +80,7 @@ fn visible_monitor_inventory(page: Page) -> monitor_inventory::Inventory {
         app::with(|app| {
             let snapshot = app.display_live_projection();
             monitor_inventory::Inventory::project_live(snapshot.capture.as_ref(), snapshot.live.as_deref())
+                .with_scoped(app.direct_assignment_destinations())
         })
         .unwrap_or_default()
     } else {
@@ -1159,11 +1161,12 @@ fn refresh_countdown() {
             && let Some((next, waiting, preview)) =
                 app::with(|app| (app.next_change(), app.playlist_waiting_video(), app.playlist_next_preview()))
         {
-            ui.library.next_change = next;
-            ui.library.waiting_playlist_video = waiting;
+            let transport = ui.library.transport_available();
+            ui.library.next_change = next.filter(|_| transport);
+            ui.library.waiting_playlist_video = waiting && transport;
             ui.pages.player.sync_status(&ui.library);
             let visible = &ui.library.items;
-            if replace_next_preview(&mut ui.library.next_playlist_item, preview, |id| {
+            if replace_next_preview(&mut ui.library.next_playlist_item, preview.filter(|_| transport), |id| {
                 visible.iter().any(|item| item.id == id)
             }) {
                 // A calendar boundary may leave the current wallpaper unchanged.

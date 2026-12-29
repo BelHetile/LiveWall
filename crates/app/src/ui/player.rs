@@ -248,6 +248,13 @@ impl Player {
 
     pub fn sync_status(&self, library: &Library) {
         use super::view::PlaylistBinding;
+        if library.primary_playback_protected {
+            let protected = widgets::ns("Protected wallpaper status hidden.");
+            self.light.setContentTintColor(Some(&Light::Off.color()));
+            self.status.setStringValue(&protected);
+            self.status.setToolTip(Some(&protected));
+            return;
+        }
         if !library.primary_scope_available {
             let unavailable = widgets::ns("Current desktop unavailable");
             self.light.setContentTintColor(Some(&Light::Off.color()));
@@ -264,7 +271,7 @@ impl Player {
             None => (Light::Off, tr("No wallpaper"), tr("No wallpaper on this desktop")),
             Some(status) => describe(status),
         };
-        match library.effective_binding(Target::Desktop(library.current)) {
+        match library.playback_binding() {
             PlaylistBinding::Visible(id) => {
                 if let Some(list) = library.playlist(id) {
                     let current = library.current_wallpaper().map(|index| library.items[index].id);
@@ -300,7 +307,7 @@ impl Player {
 
     pub fn sync_next(&self, library: &Library) {
         let next =
-            library.next_playlist_item.filter(|_| library.primary_scope_available).and_then(|id| library.position(id));
+            library.next_playlist_item.filter(|_| library.transport_available()).and_then(|id| library.position(id));
         self.next_group.setHidden(next.is_none());
         self.next_art.show(next, next.and_then(|index| library.items[index].image.as_deref()));
         if let Some(index) = next {
@@ -335,12 +342,13 @@ impl Player {
         self.title.setToolTip(Some(&widgets::raw(&name)));
         self.sync_status(library);
         self.sync_next(library);
-        let resting = library.status.as_ref().is_some_and(|status| status.reason.is_some());
+        let resting = library.paused_by_user;
         let icon = if resting { "play.circle.fill" } else { "pause.circle.fill" };
         self.toggle.setImage(widgets::symbol(icon, 32.0).as_deref());
-        self.toggle.setEnabled(library.primary_scope_available);
+        self.toggle.setToolTip(Some(&widgets::ns(if resting { "Resume" } else { "Pause" })));
+        self.toggle.setEnabled(library.pause_available());
         for button in &self.navigation {
-            button.setEnabled(library.primary_scope_available);
+            button.setEnabled(library.transport_available());
         }
 
         let title = filter.scope.title();

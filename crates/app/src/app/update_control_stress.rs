@@ -189,6 +189,8 @@ fn oracle_allows(request: &Request) -> bool {
         | Request::LibraryMakeManaged { .. }
         | Request::LibraryRelink { .. }
         | Request::PersistenceRetry
+        | Request::DirectAssignmentTargets { .. }
+        | Request::DirectAssignment { .. }
         | Request::StaticBaselinePlan { .. }
         | Request::StaticBaselineApply { .. }
         | Request::StaticBaselineRestore { .. }
@@ -269,6 +271,8 @@ pub(in crate::app) const MUTATING_OR_WORK: &[&str] = &[
     r#"{"cmd":"library-make-managed","id":"fixture","consent":true}"#,
     r#"{"cmd":"library-relink","id":"fixture","path":"/fixture/b.png"}"#,
     r#"{"cmd":"persistence-retry"}"#,
+    r#"{"cmd":"direct-assignment-targets"}"#,
+    r#"{"cmd":"direct-assignment","item":null,"ticket":{"target":{"display":{"display":"00000000-0000-4000-8000-000000000001"}},"observation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","assignment-revision":"00000000-0000-4000-8000-000000000002"},"source-revision":null}"#,
     r#"{"cmd":"static-baseline-plan","item":"fixture"}"#,
     r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token","consent":true}"#,
     r#"{"cmd":"static-baseline-restore","consent":true}"#,

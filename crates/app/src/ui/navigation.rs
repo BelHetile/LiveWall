@@ -244,10 +244,10 @@ impl Ui {
             return;
         }
         submit(move |app| {
-            let Some((target, everywhere)) = app.validate_scope_ticket(&ticket) else {
+            let Some((target, _)) = app.validate_scope_ticket(&ticket) else {
                 return Some(desktop_changed());
             };
-            Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None))
+            Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, false, None))
         });
     }
 

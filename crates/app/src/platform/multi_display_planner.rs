@@ -55,7 +55,6 @@ impl VerifiedSpaceKey {
     pub fn parse(raw: &str) -> Option<Self> {
         canonical_uuid(raw).map(Self)
     }
-    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.0
     }

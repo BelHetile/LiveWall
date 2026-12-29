@@ -361,6 +361,8 @@ mod tests {
         ("menu.rs", include_str!("menu.rs")),
         ("steam.rs", include_str!("steam.rs")),
         ("ui/actions.rs", include_str!("ui/actions.rs")),
+        ("ui/direct_assignment.rs", include_str!("ui/direct_assignment.rs")),
+        ("app/direct_assignment.rs", include_str!("app/direct_assignment.rs")),
         ("app/persistence.rs", include_str!("app/persistence.rs")),
         ("ui/pages.rs", include_str!("ui/pages.rs")),
         ("ui/calendar.rs", include_str!("ui/calendar.rs")),

@@ -185,6 +185,10 @@ pub struct Library {
     // Qualified current primary authority is separate from saved desired
     // assignments. Runtime-default-only may have no verified Space rows.
     pub primary_scope_available: bool,
+    pub primary_direct_assignment: bool,
+    pub primary_playback_protected: bool,
+    primary_typed_pause_allowed: bool,
+    pub paused_by_user: bool,
     primary_item: Option<usize>,
     pub next_change: Option<f64>,
     pub next_playlist_item: Option<ItemId>,
@@ -230,6 +234,10 @@ impl Library {
             desktops: 0,
             current: 0,
             primary_scope_available: false,
+            primary_direct_assignment: false,
+            primary_playback_protected: false,
+            primary_typed_pause_allowed: false,
+            paused_by_user: false,
             primary_item: None,
             next_change: None,
             next_playlist_item: None,
@@ -310,6 +318,24 @@ impl Library {
         self.current_wallpaper().and_then(|index| self.items[index].image.as_deref())
     }
 
+    pub fn transport_available(&self) -> bool {
+        self.primary_scope_available && !self.primary_playback_protected && !self.primary_direct_assignment
+    }
+
+    pub fn pause_available(&self) -> bool {
+        !self.primary_playback_protected && (self.transport_available() || self.primary_typed_pause_allowed)
+    }
+
+    pub fn playback_binding(&self) -> PlaylistBinding {
+        if self.primary_playback_protected {
+            PlaylistBinding::Sealed
+        } else if self.primary_direct_assignment {
+            PlaylistBinding::Unbound
+        } else {
+            self.effective_binding(Target::Desktop(self.current))
+        }
+    }
+
     pub fn effective_binding(&self, target: Target) -> PlaylistBinding {
         match target {
             Target::Desktop(space) if !self.can_resolve_space(space) => PlaylistBinding::Unbound,
@@ -319,7 +345,9 @@ impl Library {
     }
 
     pub fn effective_playlist(&self, space: usize) -> Option<PlaylistId> {
-        if !self.can_resolve_space(space) {
+        if !self.can_resolve_space(space)
+            || (space == self.current && (self.primary_direct_assignment || self.primary_playback_protected))
+        {
             return None;
         }
         match self.playlist_for(Target::Desktop(space)) {
@@ -751,6 +779,8 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
 
     let (spaces, current) = app.desktops();
     let primary_scope_available = app.primary_scope_available();
+    let primary_playback_protected = app.primary_playback_protected();
+    let primary_direct_assignment = !primary_playback_protected && app.primary_direct_assignment();
     let primary_item = if primary_scope_available {
         app.primary_visible_item().and_then(|id| items.iter().position(|item| item.id == id))
     } else {
@@ -829,8 +859,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         sound: status.sound,
     });
 
-    let next_playlist_item =
-        app.playlist_next_preview().filter(|id| primary_scope_available && items.iter().any(|item| item.id == *id));
+    let next_playlist_item = app.playlist_next_preview().filter(|id| {
+        primary_scope_available
+            && !primary_playback_protected
+            && !primary_direct_assignment
+            && items.iter().any(|item| item.id == *id)
+    });
     let playlist_hotkey_failures = playlists
         .iter()
         .filter_map(|list| app.playlist_hotkey_failure(list.id).map(|error| (list.id, error.to_owned())))
@@ -852,10 +886,19 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         desktops: spaces.len(),
         current,
         primary_scope_available,
+        primary_direct_assignment,
+        primary_playback_protected,
+        primary_typed_pause_allowed: app.primary_typed_pause_allowed(),
+        paused_by_user: !primary_playback_protected && app.paused_by_user(),
         primary_item,
-        next_change: app.next_change().filter(|_| primary_scope_available),
+        next_change: app
+            .next_change()
+            .filter(|_| primary_scope_available && !primary_playback_protected && !primary_direct_assignment),
         next_playlist_item,
-        waiting_playlist_video: primary_scope_available && app.playlist_waiting_video(),
+        waiting_playlist_video: primary_scope_available
+            && !primary_playback_protected
+            && !primary_direct_assignment
+            && app.playlist_waiting_video(),
         playlist_hotkey_failures,
         spaces,
         primary_ticket: app.primary_scope_ticket(),
@@ -899,6 +942,27 @@ mod tests {
         assert_eq!(library.effective(library.current), Some(0));
         // Qualified runtime global still needs an exact visible live item.
         assert!(library.current_wallpaper().is_none());
+    }
+
+    #[test]
+    fn typed_and_protected_primary_do_not_project_unrelated_legacy_playlist_transport() {
+        let mut library = Library::recovery_projection();
+        let id = Uuid::new_v4();
+        library.primary_scope_available = true;
+        library.playlist_bindings.push((Target::All, Some(id)));
+        assert_eq!(library.playback_binding(), PlaylistBinding::Visible(id));
+        assert!(library.transport_available() && library.pause_available());
+        library.primary_direct_assignment = true;
+        assert_eq!(library.playback_binding(), PlaylistBinding::Unbound);
+        assert!(library.effective_playlist(library.current).is_none());
+        assert!(!library.transport_available() && !library.pause_available());
+        library.primary_typed_pause_allowed = true;
+        assert!(library.pause_available() && !library.transport_available());
+        library.primary_direct_assignment = false;
+        library.primary_playback_protected = true;
+        assert_eq!(library.playback_binding(), PlaylistBinding::Sealed);
+        assert!(!library.transport_available() && !library.pause_available());
+        assert!(library.effective_playlist(library.current).is_none());
     }
 
     #[test]

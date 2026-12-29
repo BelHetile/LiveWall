@@ -287,6 +287,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
     super::with(|app| {
         let facts = app.update_facts();
         let token = app.update_control.reserve(facts)?;
+        app.direct_assignment.invalidate();
         app.hide_display_inventory();
         let marker = match app.make_install_marker(token, identity) {
             Ok(marker) => marker,
