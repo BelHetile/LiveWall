@@ -2464,6 +2464,8 @@
 	<string>Не удалось проверить предыдущую установку обновления. Внесение изменений отключено до подтверждения восстановления после обновления.</string>
 	<key>Missing update owner lock.</key>
 	<string>Отсутствует блокировка владельца обновления.</string>
+	<key>Missing desktop owner lock.</key>
+	<string>Отсутствует блокировка владельца рабочего стола.</string>
 	<key>This action is unavailable in the isolated update test.</key>
 	<string>Это действие недоступно при изолированной проверке обновления.</string>
 	<key>Install build %@ and restart now?</key>
