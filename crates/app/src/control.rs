@@ -1718,8 +1718,8 @@ mod tests {
 
     #[test]
     fn malformed_aliased_or_conflicting_update_marker_never_initializes_or_overwrites_authority() {
-        let latch = RestoreDebtLatch::default();
         use std::os::unix::fs::symlink;
+        let latch = RestoreDebtLatch::default();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("control"));
         let lock = ControlLock::acquire(paths.control_dir()).unwrap();
