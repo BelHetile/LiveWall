@@ -244,8 +244,7 @@ impl Ui {
             return;
         }
         submit(move |app| {
-            let (spaces, _) = app.desktops();
-            let Some((target, everywhere)) = ticket.destination(&spaces) else {
+            let Some((target, everywhere)) = app.validate_scope_ticket(&ticket) else {
                 return Some(desktop_changed());
             };
             Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None))
@@ -278,8 +277,10 @@ impl Ui {
             // The Settings window may remain visible while Library art and
             // mtime are deliberately released. Capture the authorized live desktop source.
             let source = crate::app::with(|app| {
-                let (spaces, current) = app.desktops();
-                let id = app.library().resolve(spaces.get(current).map(String::as_str), app.reveals_desktop())?;
+                if !app.primary_scope_available() {
+                    return None;
+                }
+                let id = app.primary_visible_item()?;
                 let item = crate::app::visible_items(app.library(), app.is_unlocked())
                     .into_iter()
                     .find(|item| item.id == id && item.is_playable())?;
@@ -290,14 +291,17 @@ impl Ui {
             })
             .flatten();
             let Some((id, path, modified)) = source else {
-                dispatch2::DispatchQueue::main()
-                    .exec_async(|| super::dialogs::updater_notice("Choose a wallpaper first."));
+                let message = if crate::app::with(|app| app.primary_scope_available()) == Some(true) {
+                    "Choose a wallpaper first."
+                } else {
+                    "Current desktop unavailable"
+                };
+                dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::updater_notice(message));
                 return;
             };
             submit(move |app| {
-                let (spaces, current) = app.desktops();
-                let shown = app.library().resolve(spaces.get(current).map(String::as_str), app.reveals_desktop());
-                if app.lock_image_revision() != expected || shown != Some(id) {
+                let shown = app.primary_visible_item();
+                if !app.primary_scope_available() || app.lock_image_revision() != expected || shown != Some(id) {
                     return Some(proto::Response::err(
                         proto::ErrorCode::Invalid,
                         "Lock screen selection changed; try again.",

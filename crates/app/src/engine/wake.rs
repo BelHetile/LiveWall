@@ -69,6 +69,9 @@ impl Wake {
 
 impl Engine {
     pub fn on_wake(&mut self) {
+        if self.retire_if_live_authority_lost() {
+            return;
+        }
         let playing: Vec<ItemId> = self
             .nodes
             .iter()
@@ -83,6 +86,9 @@ impl Engine {
     }
 
     pub fn on_wake_check(&mut self, item: ItemId, token: ItemId, library: &Library) {
+        if self.retire_if_live_authority_lost() {
+            return;
+        }
         let Some(check) = self.wake.take_check(item, token) else { return };
         if self.media_source(library, item).is_none() {
             self.forget(item);

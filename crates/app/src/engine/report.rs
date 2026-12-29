@@ -8,6 +8,8 @@ use std::collections::HashSet;
 #[allow(clippy::struct_excessive_bools)]
 pub struct WindowReport {
     pub space: String,
+    pub display: Option<String>,
+    pub scale: f64,
     pub number: u32,
     pub level: i64,
     pub frame: [f64; 4],
@@ -55,6 +57,9 @@ impl Engine {
     }
 
     pub fn rate_ready(&self, item: ItemId) -> (f64, bool) {
+        if !self.multi_live.authority_current() {
+            return (0.0, false);
+        }
         return match self.nodes.get(&item) {
             Some(Node::Video(video)) => (f64::from(video.rate()), video.is_ready()),
             Some(Node::Scene(scene)) => (f64::from(scene.speed()), scene.loaded()),
@@ -69,13 +74,21 @@ impl Engine {
         }
         let Some(level) = desktop_icon_level() else { return Vec::new() };
         let mut reports = Vec::new();
+        let authorized = self.multi_live.authority_current();
         for (key, surface) in &self.surfaces {
-            let (rate, ready) = match surface.item {
+            let (rate, ready) = match surface.item.filter(|_| authorized) {
+                Some(item) if key.live.is_some() => {
+                    let rate = self.rate_ready(item).0;
+                    let ready = self.nodes.get(&item).is_some_and(|node| node.problem().is_none() && node.ready(key));
+                    (rate, ready)
+                }
                 Some(item) => self.rate_ready(item),
                 None => (0.0, false),
             };
             reports.push(WindowReport {
                 space: key.space.clone(),
+                display: key.live.as_ref().map(|(target, _, _)| target.display.as_str().to_owned()),
+                scale: surface.scale,
                 number: surface.window.window_number(),
                 level,
                 frame: [
@@ -85,14 +98,14 @@ impl Engine {
                     surface.frame.size.height,
                 ],
                 is_on_active_space: surface.window.is_on_active_space(),
-                active: surface.active,
+                active: surface.active && authorized,
                 can_join_all: surface.spec.can_join_all,
                 item: surface.item.map(|item| item.to_string()),
                 rate,
                 ready,
             });
         }
-        reports.sort_by(|a, b| a.space.cmp(&b.space));
+        reports.sort_by(|a, b| a.display.cmp(&b.display).then(a.space.cmp(&b.space)));
         return reports;
     }
 

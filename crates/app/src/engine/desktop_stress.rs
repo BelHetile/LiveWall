@@ -238,7 +238,7 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
                 .collect();
             let wire = serde_json::to_vec(&legacy).unwrap();
             let loaded: BTreeMap<String, Original> = serde_json::from_slice(&wire).unwrap();
-            recorded = rekey_recorded(mode, loaded);
+            recorded = rekey_recorded(mode, loaded).expect("synthetic distinct targets");
             assert_recorded(mode, &recorded, &captured, seed, step);
             assert_restore(mode, &recorded, &captured, &roots, seed, step);
         }

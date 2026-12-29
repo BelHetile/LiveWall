@@ -16,7 +16,7 @@ use crate::ui::palette::{Theme, is_dark};
 use crate::ui::player::{self, Player};
 use crate::ui::stage::Stage;
 use crate::ui::state::Page;
-use crate::ui::view::{Library, Target};
+use crate::ui::view::Library;
 use crate::ui::wall::WallView;
 use crate::ui::widgets;
 
@@ -238,7 +238,7 @@ impl Pages {
     // The window takes a hint of colour from the wallpaper on the desktop in view.
     pub fn tint(&self, library: &Library, on: bool) {
         let mtm = self.view.mtm();
-        let image = library.picture(Target::Desktop(library.current)).filter(|_| on);
+        let image = library.current_picture().filter(|_| on);
         let dark = is_dark(&objc2_app_kit::NSApplication::sharedApplication(mtm).effectiveAppearance());
         let Some(layer) = self.wash.layer() else { return };
         layer.setOpacity(if dark { WASH_DARK } else { WASH_LIGHT });

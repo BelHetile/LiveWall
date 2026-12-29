@@ -116,7 +116,7 @@ pub(crate) struct State {
     pub muted: bool,
     pub volume_percent: f64,
     pub item_volume: Option<ItemVolume>,
-    pub active_target: ApplyTarget,
+    pub active_target: Option<ApplyTarget>,
     pub destinations: Vec<Destination>,
     pub playlists: Vec<PlaylistChoice>,
     pub legacy_shuffle: bool,
@@ -138,7 +138,7 @@ impl State {
             muted: true,
             volume_percent: 0.0,
             item_volume: None,
-            active_target: ApplyTarget::Default,
+            active_target: None,
             destinations: Vec::new(),
             playlists: Vec::new(),
             legacy_shuffle: false,
@@ -168,6 +168,22 @@ fn popover_action(tag: isize) -> Option<MenuAction> {
 
 fn volume_patch(value: f64) -> Option<Value> {
     value.is_finite().then(|| json!({ "volume": value.clamp(0.0, 100.0) / 100.0 }))
+}
+
+fn desired_destination(
+    explicit: Option<&ScopeTicket>,
+    active: Option<&ApplyTarget>,
+    destinations: &[Destination],
+) -> Option<usize> {
+    // An explicit Space selection is a bound physical/revision ticket, not
+    // a raw Space string. Leave a stale choice visually unmatched until the
+    // user explicitly chooses again; never jump to the active or Default row.
+    // Explicit logical Default remains independent of physical authority.
+    destinations.iter().position(|destination| match explicit {
+        Some(ScopeTicket::All { .. }) => destination.target == ApplyTarget::Default,
+        Some(ticket) => &destination.ticket == ticket,
+        None => Some(&destination.target) == active,
+    })
 }
 
 fn shuffle_choice(state: &State, target: &Destination) -> Option<ShuffleChoice> {
@@ -255,7 +271,7 @@ struct Content {
     retry: Retained<NSButton>,
     warning_row: Retained<NSStackView>,
     stack: Retained<NSStackView>,
-    selected_target: RefCell<Option<ApplyTarget>>,
+    selected_target: RefCell<Option<ScopeTicket>>,
     library: Retained<NSButton>,
     settings: Retained<NSButton>,
     menu: Retained<NSButton>,
@@ -495,24 +511,28 @@ impl Content {
     }
 
     fn selected_destination<'a>(&self, state: &'a State) -> Option<&'a Destination> {
-        let selected = self.selected_target.borrow();
-        state.destinations.iter().find(|target| Some(&target.target) == selected.as_ref())
+        let selected = desired_destination(
+            self.selected_target.borrow().as_ref(),
+            state.active_target.as_ref(),
+            &state.destinations,
+        )?;
+        state.destinations.get(selected)
     }
 
     fn refresh_destination(&self, owner: &Target, state: &State) {
-        // Retain the requested visual identity even if it is now unavailable.
-        // Do not silently select a different desktop or the global default.
-        let selected = self.selected_target.borrow().clone().unwrap_or_else(|| state.active_target.clone());
-        self.selected_target.replace(Some(selected.clone()));
+        // Preserve only an explicit user choice. An automatic active
+        // destination is not retained if its verified authority disappears.
+        // Neither case silently substitutes another desktop or default.
+        let selected = desired_destination(
+            self.selected_target.borrow().as_ref(),
+            state.active_target.as_ref(),
+            &state.destinations,
+        );
         self.target.removeAllItems();
-        let mut selected_index = None;
-        for (index, target) in state.destinations.iter().enumerate() {
+        for target in &state.destinations {
             item(&self.target, &target.label, Some(&target.ticket), true);
-            if target.target == selected {
-                selected_index = isize::try_from(index).ok();
-            }
         }
-        if let Some(index) = selected_index {
+        if let Some(index) = selected.and_then(|index| isize::try_from(index).ok()) {
             self.target.selectItemAtIndex(index);
         } else {
             self.target.selectItem(None);
@@ -753,7 +773,7 @@ define_class!(
                 let state=content.last.borrow().clone();
                 if let Some(state)=state {
                     if let Some(choice)=state.destinations.iter().find(|choice|choice.ticket==ticket) {
-                        content.selected_target.replace(Some(choice.target.clone()));
+                        content.selected_target.replace(Some(choice.ticket.clone()));
                         content.refresh_playlist(self,&state);
                     } else {
                         content.refresh_destination(self,&state);
@@ -929,8 +949,54 @@ mod tests {
         assert!(state.status.is_none() && state.playlist.is_none());
         assert!(state.thumbnail.is_none() && state.item_volume.is_none() && state.private_unlocked.is_none());
         assert!(state.destinations.is_empty() && state.playlists.is_empty() && state.destination.is_empty());
+        assert!(state.active_target.is_none());
         assert!(state.busy && !state.transport && !state.legacy_shuffle);
         assert_eq!(state.saving, Some(SaveWarning { text: "Recovery warning".into(), retry: false }));
+    }
+
+    #[test]
+    fn automatic_active_destination_never_becomes_an_implicit_default_when_authority_is_lost() {
+        use crate::ui::PrimaryScopeTicket;
+        let specific = ApplyTarget::Space { space: "specific-space".into() };
+        let authority = |display: u64, observation: u64| PrimaryScopeTicket {
+            display: format!("00000000-0000-4000-8000-{display:012x}"),
+            observation: serde_json::from_value(serde_json::json!(observation)).unwrap(),
+        };
+        let destinations = |spaces: &[String], primary: Option<&PrimaryScopeTicket>| {
+            [ApplyTarget::Default, specific.clone()]
+                .into_iter()
+                .filter_map(|target| {
+                    let ticket = ScopeTicket::capture_target_bound(&target, spaces, primary)?;
+                    Some(Destination {
+                        target,
+                        ticket,
+                        label: String::new(),
+                        binding: Binding::Unbound,
+                        inherits_playlist: false,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let spaces = vec!["specific-space".into()];
+        let current = destinations(&spaces, Some(&authority(1, 1)));
+        let explicit = Some(&current[1].ticket);
+        let default = Some(&current[0].ticket);
+        assert_eq!(desired_destination(None, Some(&specific), &current), Some(1));
+        assert!(desired_destination(None, None, &current).is_none());
+        assert_eq!(desired_destination(None, Some(&ApplyTarget::Default), &current), Some(0));
+        assert_eq!(desired_destination(explicit, Some(&ApplyTarget::Default), &current), Some(1));
+        for changed in [authority(1, 2), authority(2, 1), authority(1, 3)] {
+            let next = destinations(&spaces, Some(&changed));
+            assert!(desired_destination(explicit, Some(&specific), &next).is_none());
+            assert!(desired_destination(explicit, Some(&ApplyTarget::Default), &next).is_none());
+            assert_eq!(desired_destination(default, None, &next), Some(0));
+        }
+        // An explicitly selected logical Default remains selectable even
+        // after topology and qualified current authority are both lost.
+        let unknown = destinations(&[], None);
+        assert!(desired_destination(explicit, None, &unknown).is_none());
+        assert!(desired_destination(None, None, &unknown).is_none());
+        assert_eq!(desired_destination(default, None, &unknown), Some(0));
     }
 
     #[test]
@@ -963,7 +1029,7 @@ mod tests {
             muted: false,
             volume_percent: 100.0,
             item_volume: None,
-            active_target: target.target.clone(),
+            active_target: Some(target.target.clone()),
             destinations: vec![target.clone()],
             playlists: vec![PlaylistChoice {
                 id,

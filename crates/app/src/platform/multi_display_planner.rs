@@ -189,11 +189,8 @@ pub enum PlanError {
     SurfaceLimit,
     TopologyLimit,
     ActivePixelLimit,
-    #[cfg(test)]
     GenerationExhausted,
-    #[cfg(test)]
     AuthorityUnverified,
-    #[cfg(test)]
     StaleAuthorityEpoch,
 }
 
@@ -408,21 +405,16 @@ impl ObservationEpoch {
     }
 }
 
-// Inventory-only integration must not bind or allocate renderer generations.
-// Keep the pure future reconciliation contract in deterministic tests until
-// a separately validated renderer integration actually consumes these types.
-#[cfg(test)]
+// Render reconciliation is process-local and never native setter authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(u64);
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceInstance {
     pub generation: Generation,
     pub spec: SurfaceSpec,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Remove(SurfaceInstance),
@@ -438,7 +430,6 @@ pub enum Action {
     },
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reconciliation {
     pub actions: Vec<Action>,
@@ -452,7 +443,6 @@ pub struct Reconciliation {
 /// Topology generations cover detach/reconnect, active-Space and geometry
 /// changes. Future media assignments need their own per-render generation;
 /// a topology callback cannot by itself authorize a new renderer or native setter.
-#[cfg(test)]
 pub struct Reconciler {
     current: BTreeMap<SurfaceKey, SurfaceInstance>,
     next_generation: u64,
@@ -460,14 +450,12 @@ pub struct Reconciler {
     authority_lost: bool,
 }
 
-#[cfg(test)]
 impl Default for Reconciler {
     fn default() -> Self {
         Self { current: BTreeMap::new(), next_generation: 1, last_epoch: None, authority_lost: false }
     }
 }
 
-#[cfg(test)]
 impl Reconciler {
     pub fn instances(&self) -> &BTreeMap<SurfaceKey, SurfaceInstance> {
         &self.current

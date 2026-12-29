@@ -2660,5 +2660,43 @@
 	<string>Экран %ld</string>
 	<key>Observed user desktops: %ld</key>
 	<string>Обнаружено пользовательских рабочих столов: %ld</string>
+	<key>Primary display detected</key>
+	<string>Основной экран обнаружен</string>
+	<key>Secondary display detected</key>
+	<string>Дополнительный экран обнаружен</string>
+	<key>Live overlay status unavailable.</key>
+	<string>Статус живых обоев недоступен.</string>
+	<key>No playable live wallpaper.</key>
+	<string>Нет доступных для показа живых обоев.</string>
+	<key>Wallpaper type unsupported on this display.</key>
+	<string>Этот тип обоев не поддерживается на данном экране.</string>
+	<key>Preparing live overlay…</key>
+	<string>Подготовка живых обоев…</string>
+	<key>Live overlay attached.</key>
+	<string>Слой живых обоев подключён.</string>
+	<key>Requested live overlay unavailable.</key>
+	<string>Запрошенные живые обои недоступны.</string>
+	<key>Protected wallpaper status hidden.</key>
+	<string>Статус защищённых обоев скрыт.</string>
+	<key>%@ · Live overlay status · Local Lock Preview</key>
+	<string>%@ · Статус живых обоев · Локальный предпросмотр блокировки</string>
+	<key>Detected displays and current live overlays are shown separately. Individual monitor assignments are not available.</key>
+	<string>Обнаруженные экраны и текущие живые обои отображаются отдельно. Индивидуальные назначения для экранов недоступны.</string>
+	<key>Some display topologies could not be verified. Individual monitor assignments are not available.</key>
+	<string>Не удалось проверить конфигурацию некоторых экранов. Индивидуальные назначения для экранов недоступны.</string>
+	<key>Secondary live overlays support images and GIFs only.</key>
+	<string>На дополнительных экранах живые обои поддерживают только изображения и GIF.</string>
+	<key>Current desktop unavailable</key>
+	<string>Текущий рабочий стол недоступен</string>
+	<key>No visible current wallpaper</key>
+	<string>Нет видимых текущих обоев</string>
+	<key>Saved selection; live overlay preparing or unavailable.</key>
+	<string>Выбор сохранён; живые обои подготавливаются или недоступны.</string>
+	<key>Local Lock preview follows the saved default</key>
+	<string>Локальный предпросмотр блокировки использует сохранённые обои по умолчанию</string>
+	<key>Independent playlist assignment on this display is unavailable.</key>
+	<string>Независимое назначение плейлиста на этот экран недоступно.</string>
+	<key>Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged.</key>
+	<string>В проверенном многоэкранном режиме длина большей стороны буфера изображения ограничена 1448 пикселями, а переходы отключены. Рендеринг на одном экране не меняется.</string>
 </dict>
 </plist>

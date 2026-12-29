@@ -1,7 +1,7 @@
-//! Independent primary-only logical scope oracle. Exact ordered topology is
-//! a temporary guard, not physical display/WindowServer authority or ABA
-//! protection; a later typed inventory revision must cover that case.
-use super::{Scope, ScopeTicket, remap_scope};
+//! Independent unbound logical and physically bound primary scope oracles.
+//! Pure represented tickets are not native setter authorization; the
+//! production App additionally compares a fresh complete inventory.
+use super::{PrimaryScopeTicket, Scope, ScopeTicket, remap_scope};
 use proto::ApplyTarget;
 
 fn next(bits: &mut u64) -> u64 {
@@ -126,4 +126,108 @@ fn represented_command_with_unknown_space_or_malformed_variant_cannot_become_def
     }
     let duplicate = r#"{"target":"space","key":"fixture-a","key":"fixture-b","topology":["fixture-a","fixture-b"]}"#;
     assert!(serde_json::from_str::<ScopeTicket>(duplicate).is_err());
+}
+
+fn primary(display: u64, observation: u64) -> PrimaryScopeTicket {
+    PrimaryScopeTicket {
+        display: format!("12345678-abcd-4abc-8abc-{display:012x}"),
+        observation: serde_json::from_value(serde_json::json!(observation)).unwrap(),
+    }
+}
+
+#[test]
+fn seeded_bound_tickets_never_cross_changed_primary_or_observation_even_with_identical_spaces() {
+    for seed in [0xC101_2011_u64, 0xC101_2012, 0xC101_2013, 0xC101_2014] {
+        let mut bits = seed;
+        for tick in 1..=96_u64 {
+            let before = synthetic_topology(&mut bits);
+            let mut after = before.clone();
+            match next(&mut bits) % 4 {
+                1 => after.reverse(),
+                2 => after.push("fixture-later".into()),
+                3 if !after.is_empty() => {
+                    after.remove(0);
+                }
+                _ => {}
+            }
+            let shown = primary(1, tick);
+            let changed_display = primary(2, tick);
+            let changed_revision = primary(1, tick + 1);
+            let returned = primary(1, tick + 2);
+            let scopes = std::iter::once(Scope::All).chain((0..=before.len()).map(Scope::Space));
+            for scope in scopes {
+                for captured in [Some(&shown), None] {
+                    let expected_capture = expected_ticket(scope, &before, &before)
+                        .filter(|_| matches!(scope, Scope::All) || captured.is_some());
+                    let ticket = ScopeTicket::capture_bound(scope, &before, captured);
+                    assert_eq!(ticket.is_some(), expected_capture.is_some(), "seed {seed:x} tick {tick}");
+                    let Some(ticket) = ticket else { continue };
+                    let (target, _) = expected_capture.unwrap();
+                    assert_eq!(
+                        ScopeTicket::capture_target_bound(&target, &before, captured),
+                        Some(ticket.clone()),
+                        "explicit target and visible Space must bind the same authority"
+                    );
+                    let encoded = serde_json::to_string(&ticket).unwrap();
+                    let represented: ScopeTicket = serde_json::from_str(&encoded).unwrap();
+                    for authority in
+                        [Some(&shown), Some(&changed_display), Some(&changed_revision), Some(&returned), None]
+                    {
+                        for actual_spaces in [&before, &after] {
+                            let expected = expected_ticket(scope, &before, actual_spaces).filter(|_| {
+                                matches!(scope, Scope::All) || (captured.is_some() && captured == authority)
+                            });
+                            assert_eq!(
+                                represented.destination_bound(actual_spaces, authority),
+                                expected,
+                                "seed {seed:x} tick {tick} authority {authority:?}"
+                            );
+                            if expected.is_none() {
+                                assert!(represented.resolve_bound(actual_spaces, authority).is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn represented_space_with_missing_or_conflicting_nested_proof_cannot_become_default() {
+    let spaces = vec!["12345678-abcd-4abc-8abc-000000000101".to_owned()];
+    let actual = primary(1, 10);
+    let valid = ScopeTicket::capture_bound(Scope::Space(0), &spaces, Some(&actual)).unwrap();
+    let wire = serde_json::to_value(valid).unwrap();
+    for missing in [true, false] {
+        let mut edited = wire.clone();
+        let fields = edited.as_object_mut().unwrap();
+        if missing {
+            fields.remove("primary");
+        } else {
+            fields.insert("primary".into(), serde_json::Value::Null);
+        }
+        let ticket: ScopeTicket = serde_json::from_value(edited).unwrap();
+        assert!(ticket.destination_bound(&spaces, Some(&actual)).is_none());
+    }
+    for proof in [
+        serde_json::json!({"display": actual.display.clone()}),
+        serde_json::json!({"observation": 10}),
+        serde_json::json!({"display": actual.display.clone(), "observation": 10, "unknown": false}),
+        serde_json::json!({"display": actual.display.clone(), "observation": "10"}),
+    ] {
+        let mut edited = wire.clone();
+        edited["primary"] = proof;
+        assert!(serde_json::from_value::<ScopeTicket>(edited).is_err());
+    }
+    let mut stale = wire;
+    stale["primary"] = serde_json::to_value(primary(1, 9)).unwrap();
+    let ticket: ScopeTicket = serde_json::from_value(stale).unwrap();
+    assert!(ticket.destination_bound(&spaces, Some(&actual)).is_none());
+    // An All ticket may never hide a contradictory Space authority payload.
+    let malformed = serde_json::json!({
+        "target": "all", "topology": spaces,
+        "primary": serde_json::to_value(&actual).unwrap()
+    });
+    assert!(serde_json::from_value::<ScopeTicket>(malformed).is_err());
 }

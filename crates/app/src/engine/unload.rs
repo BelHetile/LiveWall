@@ -38,6 +38,7 @@ pub struct Unload {
     waiting: HashMap<ItemId, Waiting>,
     timers: HashMap<ItemId, Scheduled<Retained<NSTimer>>>,
     covers: HashMap<ItemId, (Node, Instant)>,
+    cover_ticks: HashMap<ItemId, Scheduled<Retained<NSTimer>>>,
 }
 
 impl Unload {
@@ -73,6 +74,7 @@ impl Unload {
     pub fn forget(&mut self, item: ItemId) {
         self.cancel(item);
         self.unloaded.remove(&item);
+        cancel_timer(self.cover_ticks.remove(&item).map(|tick| tick.value));
         self.uncover(item);
     }
 
@@ -83,6 +85,7 @@ impl Unload {
             .chain(self.waiting.keys())
             .chain(self.timers.keys())
             .chain(self.covers.keys())
+            .chain(self.cover_ticks.keys())
             .copied()
             .collect();
         for item in ids {
@@ -93,6 +96,16 @@ impl Unload {
     pub fn uncover(&mut self, item: ItemId) {
         if let Some((mut cover, _)) = self.covers.remove(&item) {
             cover.layers_mut().clear();
+        }
+    }
+
+    pub(super) fn detach_cover(&mut self, item: ItemId, key: &SurfaceKey) {
+        let empty = self.covers.get_mut(&item).is_some_and(|(node, _)| {
+            node.layers_mut().detach(key);
+            node.layers().is_empty()
+        });
+        if empty {
+            self.uncover(item);
         }
     }
 
@@ -108,15 +121,22 @@ impl Unload {
 impl Engine {
     // Refresh playback bookkeeping only on actual settlement, not each 50 ms poll.
     pub fn check_cover(&mut self, item: ItemId) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         let covered = self.unload.covers.get(&item).map(|(_, since)| *since);
         let age = covered.or_else(|| self.waits_since(item)).map(|since| since.elapsed());
         match cover_progress(age, || self.is_drawn(item)) {
-            CoverProgress::Inactive => false,
+            CoverProgress::Inactive => {
+                cancel_timer(self.unload.cover_ticks.remove(&item).map(|tick| tick.value));
+                false
+            }
             CoverProgress::Pending => {
-                poll_cover(item);
+                self.poll_cover(item);
                 false
             }
             CoverProgress::Settled => {
+                cancel_timer(self.unload.cover_ticks.remove(&item).map(|tick| tick.value));
                 self.unload.uncover(item);
                 without_actions(|| self.begin_waiting(item));
                 true
@@ -124,15 +144,42 @@ impl Engine {
         }
     }
 
+    pub(super) fn poll_cover(&mut self, item: ItemId) {
+        if self.unload.cover_ticks.contains_key(&item) {
+            return;
+        }
+        let generation = ItemId::new_v4();
+        let timer = schedule_timer(COVER_POLL, false, move || Event::CoverTick { item, generation });
+        self.unload.cover_ticks.insert(item, Scheduled { token: generation, value: timer });
+    }
+
+    pub fn on_cover_tick(&mut self, item: ItemId, generation: ItemId) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
+        let Some(timer) = take_current(&mut self.unload.cover_ticks, &item, generation) else {
+            return false;
+        };
+        cancel_timer(Some(timer));
+        self.check_cover(item)
+    }
+
     // Other desktops draw once they are looked at.
     fn is_drawn(&self, item: ItemId) -> bool {
-        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return true };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+            return true;
+        };
         let mut shown = self.surfaces.iter().filter(|(_, surface)| surface.active && surface.item == Some(item));
         return shown.all(|(key, _)| video.shows_frame(key));
     }
 
     pub fn on_unload_tick(&mut self, item: ItemId, generation: ItemId, library: &Library, playback: &Playback) -> bool {
-        let Some(timer) = take_current(&mut self.unload.timers, &item, generation) else { return false };
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
+        let Some(timer) = take_current(&mut self.unload.timers, &item, generation) else {
+            return false;
+        };
         cancel_timer(Some(timer));
         if self.unload.unloaded.contains_key(&item) || self.unload.waiting.contains_key(&item) {
             return false;
@@ -154,12 +201,19 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) {
-        let Some(wait) = self.unload.take_waiting(item, generation) else { return };
+        if self.retire_if_live_authority_lost() {
+            return;
+        }
+        let Some(wait) = self.unload.take_waiting(item, generation) else {
+            return;
+        };
         if self.media_source(library, item).as_ref() != Some(&wait.source) {
             self.forget(item);
             return;
         }
-        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+            return;
+        };
         if video.is_playing() {
             return;
         }
@@ -190,7 +244,9 @@ impl Engine {
             self.forget(item);
             return;
         };
-        let Some(video) = VideoNode::new(self.mtm, item, path) else { return };
+        let Some(video) = VideoNode::new(self.mtm, item, path) else {
+            return;
+        };
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
         };
@@ -208,7 +264,9 @@ impl Engine {
     }
 
     fn unload_video_tick(&mut self, item: ItemId, library: &Library, stop_after: u32) {
-        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+            return;
+        };
         if video.is_playing() {
             return;
         }
@@ -249,7 +307,9 @@ impl Engine {
     }
 
     fn unload_gif_tick(&mut self, item: ItemId, stop_after: u32) {
-        let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) else { return };
+        let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) else {
+            return;
+        };
         let bytes = gif.cached_bytes();
         if gif.playing || bytes == 0 {
             return;
@@ -285,11 +345,15 @@ impl Engine {
     }
 
     fn perform_unload(&mut self, item: ItemId, frame: Frame, time: f64, library: &Library) {
-        let Some(video) = self.nodes.get(&item).and_then(Node::video) else { return };
+        let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
+            return;
+        };
         let image = ImageNode::from_frame(frame.into_image(), video.size);
         let keys: Vec<SurfaceKey> = video.layers.keys().cloned().collect();
         without_actions(|| {
-            let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else { return };
+            let Some(mut old) = self.nodes.insert(item, Node::Image(image)) else {
+                return;
+            };
             for key in &keys {
                 self.attach(item, key);
             }
@@ -302,10 +366,6 @@ impl Engine {
         self.unload.unloaded.insert(item, Unloaded { time });
         tracing::info!(%item, "unloaded paused video to an in-memory frame");
     }
-}
-
-pub(super) fn poll_cover(item: ItemId) {
-    schedule_timer(COVER_POLL, false, move || Event::CoverTick { item });
 }
 
 #[derive(Debug, PartialEq, Eq)]

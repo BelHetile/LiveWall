@@ -113,6 +113,7 @@ pub struct Player {
     next_art: Retained<ArtView>,
     next_title: Retained<NSTextField>,
     toggle: Retained<NSButton>,
+    navigation: [Retained<NSButton>; 3],
     scope: Retained<NSPopUpButton>,
     desktop: Retained<ArtView>,
     link: Retained<NSButton>,
@@ -232,6 +233,7 @@ impl Player {
             next_art,
             next_title,
             toggle,
+            navigation: [previous, next, random],
             scope,
             desktop,
             link,
@@ -246,14 +248,26 @@ impl Player {
 
     pub fn sync_status(&self, library: &Library) {
         use super::view::PlaylistBinding;
+        if !library.primary_scope_available {
+            let unavailable = widgets::ns("Current desktop unavailable");
+            self.light.setContentTintColor(Some(&Light::Off.color()));
+            self.status.setStringValue(&unavailable);
+            self.status.setToolTip(Some(&unavailable));
+            return;
+        }
         let (light, mut label, mut tip) = match &library.status {
+            None if library.current_wallpaper().is_some() => (
+                Light::Off,
+                tr("Live overlay status unavailable."),
+                tr("Saved selection; live overlay preparing or unavailable."),
+            ),
             None => (Light::Off, tr("No wallpaper"), tr("No wallpaper on this desktop")),
             Some(status) => describe(status),
         };
         match library.effective_binding(Target::Desktop(library.current)) {
             PlaylistBinding::Visible(id) => {
                 if let Some(list) = library.playlist(id) {
-                    let current = library.effective(library.current).map(|index| library.items[index].id);
+                    let current = library.current_wallpaper().map(|index| library.items[index].id);
                     let position = current.and_then(|id| list.items.iter().position(|candidate| *candidate == id));
                     label = position.map_or_else(
                         || list.name.clone(),
@@ -285,7 +299,8 @@ impl Player {
     }
 
     pub fn sync_next(&self, library: &Library) {
-        let next = library.next_playlist_item.and_then(|id| library.position(id));
+        let next =
+            library.next_playlist_item.filter(|_| library.primary_scope_available).and_then(|id| library.position(id));
         self.next_group.setHidden(next.is_none());
         self.next_art.show(next, next.and_then(|index| library.items[index].image.as_deref()));
         if let Some(index) = next {
@@ -299,21 +314,23 @@ impl Player {
     }
 
     pub fn sync_artwork(&self, library: &Library) {
-        let here = Target::Desktop(library.current);
-        let index = library.shown(here);
-        self.art.show(index, library.picture(here));
-        self.desktop.show(index, library.picture(here));
+        let index = library.current_wallpaper();
+        self.art.show(index, library.current_picture());
+        self.desktop.show(index, library.current_picture());
         self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
         self.sync_next(library);
     }
 
     pub fn sync(&self, library: &Library, filter: &Filter, theme: &Theme, muted: bool, target: &AnyObject) {
         let mtm = self.view.mtm();
-        let here = Target::Desktop(library.current);
-        let index = library.shown(here);
+        let index = library.current_wallpaper();
         let item = index.map(|index| &library.items[index]);
-        self.art.show(index, library.picture(here));
-        let name = item.map_or_else(|| tr("Nothing playing"), |item| item.title.clone());
+        self.art.show(index, library.current_picture());
+        let name = if library.primary_scope_available {
+            item.map_or_else(|| tr("No visible current wallpaper"), |item| item.title.clone())
+        } else {
+            tr("Current desktop unavailable")
+        };
         self.title.setStringValue(&widgets::raw(&name));
         self.title.setToolTip(Some(&widgets::raw(&name)));
         self.sync_status(library);
@@ -321,18 +338,25 @@ impl Player {
         let resting = library.status.as_ref().is_some_and(|status| status.reason.is_some());
         let icon = if resting { "play.circle.fill" } else { "pause.circle.fill" };
         self.toggle.setImage(widgets::symbol(icon, 32.0).as_deref());
+        self.toggle.setEnabled(library.primary_scope_available);
+        for button in &self.navigation {
+            button.setEnabled(library.primary_scope_available);
+        }
 
         let title = filter.scope.title();
         self.scope.setMenu(Some(&scope_menu(mtm, library, filter.scope, &title, sel!(scope:), target)));
 
-        self.desktop.show(index, library.picture(here));
+        self.desktop.show(index, library.current_picture());
         self.desktop.setToolTip(Some(&widgets::raw(&name)));
         self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
         self.lock.setToolTip(Some(&widgets::raw(&lock_tip(library))));
         let follows = !library.lock_explicit;
         let tint = if follows { theme.accent.clone() } else { NSColor::tertiaryLabelColor() };
         self.link.setContentTintColor(Some(&tint));
-        self.link.setToolTip(Some(&widgets::ns(if follows {
+        self.link.setEnabled(!follows || library.current_wallpaper().is_some());
+        self.link.setToolTip(Some(&widgets::ns(if follows && !library.primary_scope_available {
+            "Local Lock preview follows the saved default"
+        } else if follows {
             "The local Lock preview follows the desktop. Click to save its current image as a preview."
         } else {
             "A local Lock preview is saved. Click to follow the desktop preview again."

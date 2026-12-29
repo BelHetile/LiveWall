@@ -110,6 +110,57 @@ impl Library {
         self.playlist_eligible(id, unlocked && reveal).first().copied()
     }
 
+    /// C1 legacy compatibility only: caller has positively verified the
+    /// exact current ordinary User Space. A raw UUID is not native setter
+    /// authority. Old malformed, wildcard, missing or canonical-alias
+    /// collisions stay saved but dormant; no implicit remapping.
+    pub(crate) fn raw_assignment_for_verified_legacy(
+        &self,
+        raw: Option<&str>,
+    ) -> (&crate::model::Assignment, Option<&str>) {
+        use crate::platform::multi_display_planner::VerifiedSpaceKey;
+        let scoped = raw.and_then(|raw| {
+            VerifiedSpaceKey::parse(raw)?;
+            let (exact, assignment) = self.placement.spaces.get_key_value(raw)?;
+            if self.legacy_scope_ambiguous(exact) {
+                return None;
+            }
+            (assignment.item.is_some() || assignment.playlist.is_some()).then_some((assignment, Some(exact.as_str())))
+        });
+        scoped.unwrap_or((&self.placement.default, None))
+    }
+
+    /// Do not activate or overwrite an alias of a historical raw Space
+    /// key whose spelling does not match the currently verified observation.
+    pub(crate) fn legacy_scope_ambiguous(&self, raw: &str) -> bool {
+        use crate::platform::multi_display_planner::VerifiedSpaceKey;
+        let Some(key) = VerifiedSpaceKey::parse(raw) else { return true };
+        self.placement.spaces.iter().any(|(other, assignment)| {
+            other != raw
+                && (assignment.item.is_some() || assignment.playlist.is_some())
+                && VerifiedSpaceKey::parse(other).as_ref() == Some(&key)
+        })
+    }
+
+    pub(crate) fn verified_legacy_protected(&self, raw: Option<&str>, unlocked: bool) -> bool {
+        if unlocked {
+            return false;
+        }
+        let (assignment, _) = self.raw_assignment_for_verified_legacy(raw);
+        assignment.item.is_some_and(|id| self.is_private_id(id))
+            || assignment.playlist.is_some_and(|id| self.playlist_private(id))
+    }
+
+    pub(crate) fn effective_wallpaper_for_verified_legacy(
+        &self,
+        raw: Option<&str>,
+        reveal: bool,
+        unlocked: bool,
+    ) -> Option<ItemId> {
+        let (_, origin) = self.raw_assignment_for_verified_legacy(raw);
+        self.effective_wallpaper(origin, reveal, unlocked)
+    }
+
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
         return item.filter(|id| self.items.iter().find(|entry| entry.id == *id).is_some_and(Item::is_playable));
     }
@@ -161,13 +212,17 @@ pub enum Title {
     Private,
 }
 
-pub fn menu_title(library: &Library, space: Option<&str>, unlocked: bool, privacy: &Privacy) -> Option<Title> {
-    let reveal = reveals_desktop(unlocked, privacy);
-    let id = library.resolve(space, reveal)?;
+pub fn title_for_item(library: &Library, id: ItemId, unlocked: bool) -> Option<Title> {
     if !unlocked && library.is_private_id(id) {
         return Some(Title::Private);
     }
-    return library.items.iter().find(|item| item.id == id).map(|item| Title::Name(item.title.clone()));
+    library.items.iter().find(|item| item.id == id).map(|item| Title::Name(item.title.clone()))
+}
+
+#[cfg(test)]
+fn menu_title(library: &Library, space: Option<&str>, unlocked: bool, privacy: &Privacy) -> Option<Title> {
+    let reveal = reveals_desktop(unlocked, privacy);
+    title_for_item(library, library.resolve(space, reveal)?, unlocked)
 }
 
 pub fn visible_items(library: &Library, unlocked: bool) -> Vec<&Item> {
@@ -241,6 +296,7 @@ impl App {
         self.engine.hide_private(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, false);
         self.refresh_power();
+        self.publish_live_projection();
     }
 
     /// Freeze before returning an ambiguous privacy outcome. The disk's
@@ -736,6 +792,67 @@ mod tests {
             .spaces
             .insert("S".into(), Assignment { item: None, playlist: Some(list), ..Assignment::default() });
         assert_eq!(library.effective_wallpaper(Some("S"), true, true), None, "explicit empty Space never inherits");
+    }
+
+    #[test]
+    fn verified_legacy_origin_refuses_raw_empty_wildcard_and_historical_case_alias_without_mutating() {
+        let global = item("/global.png");
+        let scoped = item("/scope.png");
+        let (global_id, scoped_id) = (global.id, scoped.id);
+        let mut library = Library { items: vec![global, scoped], ..Library::default() };
+        library.placement.default.item = Some(global_id);
+        let lower = "abcdef01-2345-4321-9876-abcdef012345";
+        let upper = lower.to_ascii_uppercase();
+        let assignment = Assignment { item: Some(scoped_id), ..Assignment::default() };
+        for raw in ["", "*", "Main"] {
+            library.placement.spaces.insert(raw.into(), assignment.clone());
+        }
+        library.placement.spaces.insert(upper.clone(), assignment);
+        let before = library.placement.clone();
+        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(&upper), true, true), Some(scoped_id));
+        for raw in [None, Some(lower), Some(""), Some("*"), Some("Main")] {
+            assert_eq!(library.effective_wallpaper_for_verified_legacy(raw, true, true), Some(global_id));
+        }
+        assert_eq!(library.placement, before);
+        library.placement.spaces.insert(lower.into(), Assignment { item: Some(global_id), ..Assignment::default() });
+        let ambiguous = library.placement.clone();
+        for raw in [Some(lower), Some(upper.as_str())] {
+            assert_eq!(library.raw_assignment_for_verified_legacy(raw).1, None);
+            assert_eq!(library.effective_wallpaper_for_verified_legacy(raw, true, true), Some(global_id));
+        }
+        assert_eq!(library.placement, ambiguous);
+    }
+
+    #[test]
+    fn protected_active_raw_origin_masks_even_public_cursor_or_unsupported_empty_playlist() {
+        use crate::model::PlaylistEdit;
+        let (mut library, public, private) = vault();
+        let raw = "abcdef01-2345-4321-9876-abcdef012345";
+        library.placement.default.item = Some(public.id);
+        assert!(!library.verified_legacy_protected(None, false));
+        library.placement.spaces.insert(raw.into(), Assignment { item: Some(private.id), ..Assignment::default() });
+        assert!(library.verified_legacy_protected(Some(raw), false));
+        assert!(!library.verified_legacy_protected(Some(raw), true));
+        assert!(!library.verified_legacy_protected(None, false));
+        let mixed = library
+            .create_playlist(PlaylistEdit {
+                name: Some("fixture".into()),
+                items: Some(vec![public.id, private.id]),
+                ..Default::default()
+            })
+            .unwrap();
+        for cursor in [Some(public.id), None] {
+            library
+                .placement
+                .spaces
+                .insert(raw.into(), Assignment { item: cursor, playlist: Some(mixed), ..Default::default() });
+            assert!(library.verified_legacy_protected(Some(raw), false));
+            assert!(!library.verified_legacy_protected(Some(raw), true));
+        }
+        let legacy = library.placement.clone();
+        assert_eq!(library.raw_assignment_for_verified_legacy(Some(raw)).0.item, None);
+        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(raw), true, true), None);
+        assert_eq!(library.placement, legacy);
     }
 
     #[test]

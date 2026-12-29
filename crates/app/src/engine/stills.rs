@@ -383,11 +383,12 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
-        if self.staging_unsupported() || self.desktop.static_baseline_held() {
+        if self.staging_unsupported() || self.desktop.native_suspended() || self.desktop.static_baseline_held() {
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
         self.desktop.update(self.mtm, &targets, &stills, force);
+        self.retire_if_live_authority_lost();
         self.sweep_stills();
     }
 
@@ -395,7 +396,7 @@ impl Engine {
         if self.staging_unsupported() {
             return;
         }
-        if self.desktop.static_baseline_held() {
+        if self.desktop.native_suspended() || self.desktop.static_baseline_held() {
             self.desktop.on_unlock(self.mtm, &[], &BTreeMap::new());
             return;
         }
@@ -411,14 +412,16 @@ impl Engine {
         self.desktop.on_lock();
     }
 
-    pub fn on_desktop_verify(&mut self) {
+    pub fn on_desktop_verify(&mut self) -> bool {
         if self.staging_unsupported() {
-            return;
+            return false;
         }
         self.desktop.verify_tick(self.mtm);
+        let retired = self.retire_if_live_authority_lost();
         if self.desktop.settled() {
             self.sweep_stills();
         }
+        retired
     }
 
     pub fn desktop_report(&self, unlocked: bool) -> desktop::DesktopReport {
@@ -448,19 +451,7 @@ impl Engine {
         if self.staging_unsupported() {
             return Vec::new();
         }
-        let mut targets: Vec<Target> = Vec::new();
-        for surface in self.surfaces.values() {
-            // NSScreen fallback can address only the actual active Space of
-            // a display, never an arbitrary inactive logical Space.
-            if self.desktop.screen_mode() && !surface.active {
-                continue;
-            }
-            if targets.iter().any(|target| target.space == surface.spec.key.space) {
-                continue;
-            }
-            targets.push(Target { space: surface.spec.key.space.clone(), display_id: self.display.id });
-        }
-        return targets;
+        self.desktop.native_targets()
     }
 
     pub fn on_still_ready(&mut self, item: ItemId, path: &Path, staged: NamedTempFile, library: &Library) {
@@ -488,10 +479,12 @@ impl Engine {
         let (stills, mut blanked) = self.resolve_stills(library, &targets);
         // Cancel/restore a previous private takeover even if the chosen public fallback is
         // still rendering. Screen-mode wallpaper updates stop once the screen locks.
-        if !self.reveal {
+        {
+            // Native system stills are always public-only, independently of
+            // the app's intentional live private overlay reveal preference.
             let mut protected: Vec<String> = targets
                 .iter()
-                .filter(|target| protected_space(library, &target.space, self.reveal))
+                .filter(|target| protected_space(library, &target.space))
                 .map(|target| self.desktop.surface_key(target))
                 .collect();
             // The assignment may already have changed while an older private takeover was in flight,
@@ -549,7 +542,7 @@ impl Engine {
             if !self.desktop.can_request(target) {
                 continue;
             }
-            let desktop = desktop_still_choice(library, &target.space, self.reveal, self.unlocked);
+            let desktop = desktop_still_choice(library, &target.space);
             let chosen = desktop.and_then(|(id, time)| {
                 let item = library.items.iter().find(|entry| entry.id == id)?;
                 let source = self.stills.source(item, library.visibility(item))?;
@@ -558,9 +551,10 @@ impl Engine {
             let Some((item, time, source)) = chosen else {
                 // Restore only the existing desktop lane's verified owned
                 // takeover, never because a local Lock preview is missing.
-                if library.blanked(&target.space) || desktop.is_some() {
-                    blanked.push(target.space.clone());
-                }
+                // No eligible public still at this exact verified target:
+                // only the separately captured/applied owned original may be
+                // reverted by Desktop. No local Lock intent is consulted.
+                blanked.push(target.space.clone());
                 continue;
             };
             let (longest, visibility) = (self.display.max_px(), library.visibility(item));
@@ -590,25 +584,27 @@ impl Engine {
     }
 }
 
-fn protected_space(library: &Library, space: &str, reveal: bool) -> bool {
-    if reveal {
-        return false;
-    }
-    // Actual old private takeovers remain separately protected by
-    // Desktop::private_surfaces and durable leases. A local desired frame
-    // is not evidence that the desktop is currently showing that item.
-    library.resolve(Some(space), true).is_some_and(|id| library.is_private_id(id))
+fn protected_space(library: &Library, space: &str) -> bool {
+    // Native system stills never expose a private source, irrespective of
+    // intentional app-owned live display. Resolve exactly the same verified
+    // legacy origin as the public still choice. Historical native debt is a
+    // separate exact physical lease, never inferred from this logical row.
+    let (assignment, _) = library.raw_assignment_for_verified_legacy(Some(space));
+    assignment.item.is_some_and(|id| library.is_private_id(id))
 }
 
-fn desktop_still_choice(library: &Library, space: &str, reveal: bool, unlocked: bool) -> Option<(ItemId, f32)> {
-    let item = library.effective_wallpaper(Some(space), reveal, unlocked)?;
+fn desktop_still_choice(library: &Library, space: &str) -> Option<(ItemId, f32)> {
+    let item = library.effective_wallpaper_for_verified_legacy(Some(space), false, false)?;
+    if library.is_private_id(item) {
+        return None;
+    }
     let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
     Some((item, time))
 }
 
 #[cfg(test)]
-fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
-    desktop_still_choice(library, space, reveal, reveal)
+fn still_choice(library: &Library, space: &str, _reveal: bool) -> Option<(ItemId, f32)> {
+    desktop_still_choice(library, space)
 }
 
 #[cfg(test)]
@@ -671,9 +667,9 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_picture_shows_a_private_wallpaper_the_desktop_shows() {
-        let (library, open, hidden) = private_desktop();
-        assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)));
+    fn the_native_desktop_picture_uses_only_the_public_stand_in() {
+        let (library, open, _) = private_desktop();
+        assert_eq!(still_choice(&library, "S", true), Some((open, 1.0)));
         assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)), "hidden from the desktop: public stand-in");
     }
 
@@ -684,7 +680,7 @@ mod tests {
             [Some(LockAssignment { item: hidden, time: 7.0 }), Some(LockAssignment { item: open, time: 2.0 }), None]
         {
             library.placement.lock = lock;
-            assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)));
+            assert_eq!(still_choice(&library, "S", true), Some((open, 1.0)));
             assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
         }
         library.placement.default.item = None;
@@ -717,18 +713,17 @@ mod tests {
         library.items.push(Item { folder: Some(folder), ..hidden });
         library.items.push(public);
         library.placement.default.item = Some(public_id);
-        assert!(!protected_space(&library, "S", false));
+        assert!(!protected_space(&library, "S"));
         library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
-        assert!(!protected_space(&library, "S", false), "local-only private frame is not a desktop takeover");
+        assert!(!protected_space(&library, "S"), "local-only private frame is not a desktop takeover");
         library.items[0].availability = Availability::Unavailable;
-        assert!(!protected_space(&library, "S", false), "local-only missing frame does not drive desktop protection");
+        assert!(!protected_space(&library, "S"), "local-only missing frame does not drive desktop protection");
         library.items[0].availability = Availability::Available;
-        assert!(!protected_space(&library, "S", true), "explicitly visible/private mode still honored");
+        assert!(!protected_space(&library, "S"), "local-only private frame remains independent");
         assert_eq!(still_choice(&library, "S", false), Some((public_id, 2.0)));
         library.placement.lock = None;
         library.placement.default.item = Some(hidden_id);
-        assert!(protected_space(&library, "S", false));
-        assert!(!protected_space(&library, "S", true));
+        assert!(protected_space(&library, "S"));
     }
 
     #[test]

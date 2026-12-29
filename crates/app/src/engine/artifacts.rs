@@ -601,7 +601,8 @@ impl Store {
             record.owned_path(&self.paths, path)?;
             if proof(path)? != record.proof
                 || record.retired
-                || (target.default_authority.is_some() && (record.private || record.kind != Kind::Media))
+                || record.private
+                || (target.default_authority.is_some() && record.kind != Kind::Media)
             {
                 return Err(invalid("Desktop artwork changed before handoff."));
             }
@@ -745,22 +746,40 @@ impl Store {
             .collect())
     }
 
-    pub(super) fn has_target_lease(&self, mode: Mode, display_id: u32, space: &str) -> io::Result<bool> {
+    pub(super) fn has_target_lease(
+        &self,
+        mode: Mode,
+        display_id: u32,
+        physical: Option<&str>,
+        space: &str,
+    ) -> io::Result<bool> {
+        let Some(physical) = physical.and_then(crate::platform::multi_display_planner::DisplayKey::parse) else {
+            return Ok(true);
+        };
         let ledger = load(&self.control, self.owner)?;
         Ok(ledger.leases.iter().any(|lease| {
             lease.target.mode == mode
                 && lease.target.display_id == display_id
                 && lease.target.space == space
+                && crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
+                    .is_none_or(|key| key == physical)
                 && (lease.confirmed.is_some()
                     || !lease.uncertain.is_empty()
                     || lease.pending.as_ref().is_some_and(|pending| pending.artifact.is_some()))
         }))
     }
 
-    pub(super) fn safe_target_already_requested(&self, mode: Mode, display_id: u32, space: &str) -> bool {
+    pub(super) fn safe_target_already_requested(&self, target: &LeaseTarget) -> bool {
         load(&self.control, self.owner).is_ok_and(|ledger| {
             ledger.leases.iter().any(|lease| {
-                if lease.target.mode != mode || lease.target.display_id != display_id || lease.target.space != space {
+                if lease.target.mode != target.mode
+                    || lease.target.display_id != target.display_id
+                    || lease.target.space != target.space
+                    || lease.target.default_authority != target.default_authority
+                    || !crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
+                        .zip(crate::platform::multi_display_planner::DisplayKey::parse(&target.display_uuid))
+                        .is_some_and(|(a, b)| a == b)
+                {
                     return false;
                 }
                 let private = |path: &String| ledger.artifacts.get(path).is_some_and(|record| record.private);
@@ -769,6 +788,28 @@ impl Store {
                 !candidate.is_some_and(private)
             })
         })
+    }
+
+    /// Current exact readback cannot erase debt for a historical, disconnected,
+    /// untyped or otherwise unmatched physical/Space lease.
+    pub(super) fn all_lease_targets_observed(
+        &self,
+        mode: Mode,
+        known: &std::collections::BTreeSet<(u32, crate::platform::multi_display_planner::DisplayKey, String)>,
+    ) -> io::Result<bool> {
+        let ledger = load(&self.control, self.owner)?;
+        Ok(ledger.leases.iter().all(|lease| {
+            let debt = lease.confirmed.is_some()
+                || !lease.uncertain.is_empty()
+                || lease.pending.as_ref().is_some_and(|pending| pending.artifact.is_some());
+            !debt
+                || (lease.target.mode == mode
+                    && lease.target.default_authority.is_none()
+                    && crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
+                        .is_some_and(|display| {
+                            known.contains(&(lease.target.display_id, display, lease.target.space.clone()))
+                        }))
+        }))
     }
 
     pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {

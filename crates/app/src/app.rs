@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use objc2::MainThreadMarker;
@@ -39,7 +40,7 @@ use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
-mod display_inventory;
+pub(crate) mod display_inventory;
 mod persistence;
 mod playlists;
 mod privacy;
@@ -194,6 +195,7 @@ pub enum Event {
     },
     CoverTick {
         item: ItemId,
+        generation: ItemId,
     },
     TransitionDone {
         key: SurfaceKey,
@@ -250,6 +252,20 @@ pub enum Event {
     Reply(Request, Response, Option<u64>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicLiveTargetStatus {
+    pub display: String,
+    pub space: Option<String>,
+    pub primary: bool,
+    pub state: crate::engine::LiveTargetState,
+    pub revision: crate::platform::multi_display::TopologyRevision,
+}
+
+pub(crate) struct DisplayLiveProjection {
+    pub capture: Option<crate::platform::multi_display::Capture>,
+    pub live: Option<Vec<PublicLiveTargetStatus>>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
     mtm: MainThreadMarker,
@@ -261,7 +277,7 @@ pub struct App {
     screen_locked: bool,
     screensaver: bool,
     displays: usize,
-    display_inventory: display_inventory::DisplayInventoryCache,
+    display_inventory: Rc<display_inventory::SharedDisplayInventory>,
     low_power: bool,
     limited_power: bool,
     thermal_hot: bool,
@@ -299,6 +315,7 @@ pub struct App {
     pending_thumbnails: RefCell<thumb::Queue>,
     artwork_counters_enabled: bool,
     shown_status: Option<WallpaperStatus>,
+    shown_live_status: Option<Vec<PublicLiveTargetStatus>>,
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
     item_hotkey_failures: std::collections::BTreeMap<ItemId, String>,
@@ -498,6 +515,35 @@ fn primary_target_admission(
         }
         ApplyTarget::Space { space } if unique_primary_spaces(known).contains(space.as_str()) => Ok(()),
         ApplyTarget::Space { .. } => Err((ErrorCode::NotFound, "No such desktop Space.")),
+    }
+}
+
+fn active_legacy_targets(
+    library: &Library,
+    scopes: impl IntoIterator<Item = crate::engine::LiveScope>,
+) -> Vec<ApplyTarget> {
+    let mut targets = Vec::new();
+    for scope in scopes {
+        let (assignment, legacy) = library.raw_assignment_for_verified_legacy(scope.raw_space.as_deref());
+        if !scope.primary && legacy.is_some() && assignment.playlist.is_some() {
+            continue;
+        }
+        let target = legacy.map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space: space.to_owned() });
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// Only old explicit raw-Space v1 wire mutations need a fresh current
+/// observation here. UI delayed actions have their own bound ticket and
+/// perform exactly one fresh proof, never a second implicit rebind.
+fn explicit_legacy_space_request(request: &Request) -> Option<&ApplyTarget> {
+    match request {
+        Request::Apply { target: target @ ApplyTarget::Space { .. }, .. }
+        | Request::PlaylistAssign { target: target @ ApplyTarget::Space { .. }, everywhere: false, .. } => Some(target),
+        _ => None,
     }
 }
 
@@ -706,7 +752,7 @@ impl App {
         let menu = Menu::install(
             mtm,
             &MenuState {
-                title: current_title(&library, None, unlocked, &settings.privacy),
+                title: None,
                 paused: false,
                 status: update_held.then(|| strings.get(update_control::INSTALL_UNRESOLVED)),
                 muted: settings.muted,
@@ -720,19 +766,23 @@ impl App {
         let downloads = Arc::new(download::Queue::new(handle.clone()));
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
         let artifact_owner = storage.conversion_owner();
+        // One Observer shared by App and Engine. Default Hidden before any
+        // actual startup policy admission; renderer construction cannot read
+        // a native snapshot or set a picture from an unverified initial mode.
+        let display_inventory = Rc::new(display_inventory::SharedDisplayInventory::default());
         #[cfg(feature = "staging-support")]
         let engine = if let Some(profile) = &staging_profile {
-            Engine::staging(mtm, paths, artifact_owner, profile)
+            Engine::staging(mtm, paths, artifact_owner, profile, Rc::clone(&display_inventory))
         } else if update_held {
-            Engine::update_hold(mtm, paths, artifact_owner)
+            Engine::update_hold(mtm, paths, artifact_owner, Rc::clone(&display_inventory))
         } else {
-            Engine::new(mtm, paths, artifact_owner)
+            Engine::new(mtm, paths, artifact_owner, Rc::clone(&display_inventory))
         };
         #[cfg(not(feature = "staging-support"))]
         let engine = if update_held {
-            Engine::update_hold(mtm, paths, artifact_owner)
+            Engine::update_hold(mtm, paths, artifact_owner, Rc::clone(&display_inventory))
         } else {
-            Engine::new(mtm, paths, artifact_owner)
+            Engine::new(mtm, paths, artifact_owner, Rc::clone(&display_inventory))
         };
         let mut app = Self {
             mtm,
@@ -741,7 +791,7 @@ impl App {
             screen_locked: false,
             screensaver: false,
             displays: if inert { 0 } else { system::online_display_count() },
-            display_inventory: display_inventory::DisplayInventoryCache::default(),
+            display_inventory,
             low_power: !inert && system::low_power_mode(),
             limited_power: !inert && crate::platform::power::limited(),
             thermal_hot: !inert && system::thermal_hot(),
@@ -781,6 +831,7 @@ impl App {
             pending_thumbnails: RefCell::default(),
             artwork_counters_enabled: thumb::counter_profile(paths),
             shown_status: None,
+            shown_live_status: None,
             previewing: None,
             rotating: std::collections::HashSet::new(),
             item_hotkey_failures: std::collections::BTreeMap::new(),
@@ -811,7 +862,6 @@ impl App {
         app.verdict = rules::evaluate(&app.detect(), &rules::Config::from_settings(&app.settings));
         app.refresh_display_inventory(false);
         app.sync(false);
-        app.refresh_active_references();
         app.refresh_rules();
         app.sync_idle_timer();
         return (app, warnings);
@@ -822,7 +872,8 @@ impl App {
         // Called only after ControlLock verified and durably cleared the exact
         // target. Ordinary product startup effects may now take place.
         debug_assert!(!self.update_install_reserved() && !self.is_staging());
-        self.engine = Engine::new(self.mtm, &self.paths, self.storage.conversion_owner());
+        self.engine =
+            Engine::new(self.mtm, &self.paths, self.storage.conversion_owner(), Rc::clone(&self.display_inventory));
         self.settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
         (self.hotkeys, self.hotkey_failures) = register_all(&self.settings.hotkeys);
         self.displays = system::online_display_count();
@@ -842,7 +893,6 @@ impl App {
         self.verdict = rules::evaluate(&self.detect(), &rules::Config::from_settings(&self.settings));
         self.refresh_display_inventory(false);
         self.sync(false);
-        self.refresh_active_references();
         self.refresh_rules();
         self.sync_idle_timer();
     }
@@ -867,7 +917,7 @@ impl App {
         }
         match event {
             Event::Quit => self.shutdown(),
-            Event::Request(request, reply) => self.request(request, reply),
+            Event::Request(request, reply) => self.request(request, reply, true),
             Event::StoragePlanReady { request, signature, outcome, reply } => {
                 self.finish_storage_plan(request, signature, outcome, reply);
             }
@@ -1013,15 +1063,28 @@ impl App {
                     return;
                 }
                 self.refresh_power();
+                self.publish_status();
+                self.publish_live_projection();
             }
-            // Frames change nothing the menu shows.
+            // Ordinary GIF frames change no status. A terminal generation
+            // failure is a real state change and publishes once.
             Event::GifTick { item, token } => {
-                self.engine.on_gif_tick(item, token);
+                if self.engine.on_gif_tick(item, token) {
+                    let playback = self.playback();
+                    self.engine.refresh_playback(&self.library, &playback);
+                    self.refresh_power();
+                    self.publish_status();
+                    self.publish_live_projection();
+                }
                 return;
             }
             Event::Pressed(down) => self.engine.press(down),
             Event::PageTick { item, token } => {
-                self.engine.on_page_tick(item, token);
+                if self.engine.on_page_tick(item, token) {
+                    self.refresh_power();
+                    self.publish_status();
+                    self.publish_live_projection();
+                }
                 return;
             }
             Event::WallpaperChanged { item } => {
@@ -1040,6 +1103,7 @@ impl App {
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
                 self.publish_status();
+                self.publish_live_projection();
                 crate::ui::changed();
             }
             Event::StillReady { item, path, staged } => {
@@ -1055,7 +1119,11 @@ impl App {
             Event::DesktopVerify => {
                 let before = self.engine.static_baseline_status();
                 if !self.persistence.recovery_required() && self.verify_persistence_owner() {
-                    self.engine.on_desktop_verify();
+                    if self.engine.on_desktop_verify() {
+                        self.refresh_power();
+                        self.publish_status();
+                        self.publish_live_projection();
+                    }
                 } else {
                     self.engine.static_baseline_authority_changed();
                 }
@@ -1063,14 +1131,15 @@ impl App {
                     crate::ui::changed();
                 }
             }
-            Event::CoverTick { item } => {
-                if !self.engine.check_cover(item) {
+            Event::CoverTick { item, generation } => {
+                if !self.engine.on_cover_tick(item, generation) {
                     return;
                 }
                 let playback = self.playback();
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
                 self.publish_status();
+                self.publish_live_projection();
             }
             Event::VideoUnloadTick { item, generation } => {
                 let playback = self.playback();
@@ -1078,11 +1147,13 @@ impl App {
                     return;
                 }
                 self.publish_status();
+                self.publish_live_projection();
             }
             Event::VideoFreezeReady { item, generation, frame } => {
                 let playback = self.playback();
                 self.engine.on_video_frozen(item, generation, frame, &self.library, &playback);
                 self.publish_status();
+                self.publish_live_projection();
                 crate::ui::changed();
             }
             Event::TransitionDone { key, generation } => {
@@ -1092,12 +1163,13 @@ impl App {
                 let playback = self.playback();
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
+                self.publish_status();
+                self.publish_live_projection();
             }
             Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token, &self.library),
             Event::DisplayChanged => self.on_display_changed(),
             Event::SpacesChanged => {
                 self.refresh_display_inventory(false);
-                self.refresh_active_references();
                 self.sync(true);
                 self.refresh_rules();
             }
@@ -1131,7 +1203,9 @@ impl App {
             Event::ScreenLocked => self.on_screen_locked(),
             Event::ScreenUnlocked => self.on_screen_unlocked(),
             Event::SystemWake => {
+                self.engine.invalidate_live_authority();
                 self.refresh_display_inventory(true);
+                self.sync_after_session_return();
                 self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
                 if !self.persistence.privacy_recovery_required() {
@@ -1149,16 +1223,27 @@ impl App {
         let displays = system::online_display_count();
         let connected = displays > std::mem::replace(&mut self.displays, displays).max(1);
         if self.settings.privacy.lock_on_display && connected {
+            // Retire old public/private contexts AND observer continuity
+            // before locking can reapply through an obsolete topology.
+            self.engine.invalidate_live_authority();
+            self.refresh_display_inventory(true);
             self.lock();
+        } else {
+            self.refresh_display_inventory(false);
         }
-        self.refresh_display_inventory(false);
         self.sync(false);
         self.refresh_rules();
     }
 
     fn on_display_asleep(&mut self, asleep: bool) {
         self.display_asleep = asleep;
+        if asleep {
+            self.engine.invalidate_live_authority();
+        }
         self.refresh_display_inventory(asleep);
+        if !asleep {
+            self.sync_after_session_return();
+        }
         if asleep && self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
@@ -1171,7 +1256,13 @@ impl App {
 
     fn on_screensaver(&mut self, active: bool) {
         self.screensaver = active;
+        if active {
+            self.engine.invalidate_live_authority();
+        }
         self.refresh_display_inventory(active);
+        if !active {
+            self.sync_after_session_return();
+        }
         if active && self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
@@ -1180,6 +1271,7 @@ impl App {
 
     fn on_screen_locked(&mut self) {
         self.screen_locked = true;
+        self.engine.invalidate_live_authority();
         self.refresh_display_inventory(true);
         if self.settings.privacy.lock_on_screen_lock {
             self.lock();
@@ -1195,11 +1287,28 @@ impl App {
             return;
         }
         self.engine.on_unlock(&self.library);
+        self.sync_after_session_return();
         self.refresh_rules();
         self.engine.on_wake();
     }
 
-    fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+    fn sync_after_session_return(&mut self) {
+        if !self.is_staging()
+            && !self.mutation_busy()
+            && !self.stopped
+            && !self.display_asleep
+            && !self.screen_locked
+            && !self.screensaver
+        {
+            // The caller already refreshed the single shared Observer.
+            // Engine sync consumes that exact snapshot, not another query.
+            self.sync(false);
+        } else {
+            self.publish_live_projection();
+        }
+    }
+
+    fn request(&mut self, request: Request, reply: oneshot::Sender<Response>, wire: bool) {
         self.invalidate_static_baseline_request(&request);
         if let Some(error) = self.staging_request_guard(&request) {
             let _ = reply.send(error);
@@ -1220,6 +1329,19 @@ impl App {
         {
             let _ = reply.send(error);
             return;
+        }
+        if wire && let Some(target) = explicit_legacy_space_request(&request) {
+            if let Some(error) = self.deny(&request).or_else(|| self.validate_primary_target(target, false).err()) {
+                let _ = reply.send(error);
+                return;
+            }
+            let before = self.display_inventory();
+            let after = self.display_inventory.capture_current(self.mtm);
+            if before.is_none() || before != after {
+                self.sync(false);
+                let _ = reply.send(Self::popover_changed());
+                return;
+            }
         }
         match request {
             Request::StoragePlan { parent } => self.start_storage_plan(parent, reply),
@@ -1273,7 +1395,7 @@ impl App {
     fn submit_ui(&mut self, request: Request, serial: Option<u64>) {
         let (reply, receiver) = oneshot::channel();
         let echo = request.clone();
-        self.request(request, reply);
+        self.request(request, reply, false);
         self.handle.spawn(async move {
             if let Ok(response) = receiver.await {
                 post(Event::Reply(echo, response, serial));
@@ -2053,7 +2175,7 @@ impl App {
     }
 
     fn nudge_volume(&mut self, delta: f32) {
-        let Some(id) = self.showing_item() else { return };
+        let Some(id) = self.primary_visible_item() else { return };
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else { return };
         let base = if entry.muted { 0.0 } else { entry.volume };
         let volume = (base + delta).clamp(0.0, 1.0);
@@ -2061,11 +2183,18 @@ impl App {
     }
 
     fn showing_item(&self) -> Option<ItemId> {
-        return self.library.effective_wallpaper(
-            self.current_space().as_deref(),
-            self.reveals_desktop(),
-            self.unlocked,
-        );
+        self.engine.primary_live_desired(&self.library, self.reveals_desktop(), self.unlocked)
+    }
+
+    fn current_title(&self) -> Option<String> {
+        if self.playback_redacted() {
+            return Some(i18n::tr("Private wallpaper"));
+        }
+        let id = self.showing_item()?;
+        privacy::title_for_item(&self.library, id, self.unlocked).map(|title| match title {
+            privacy::Title::Name(name) => name,
+            privacy::Title::Private => i18n::tr("Private wallpaper"),
+        })
     }
 
     fn run_menu(&mut self, action: MenuAction) {
@@ -2144,6 +2273,9 @@ impl App {
         {
             self.engine.restore_desktop();
         }
+        // No live windows remain, ordinary verified restore has finished or
+        // retained uncertain leases. Permanently hide the shared observer.
+        self.hide_display_inventory();
         if !self.is_staging() && !self.update_recovery_held() {
             process::kill_all();
         }
@@ -2152,14 +2284,9 @@ impl App {
 
     fn sync_menu(&self) {
         let recovery = self.persistence.privacy_recovery_required();
-        let space = (!recovery).then(|| self.current_space()).flatten();
         self.menu.update(
             &MenuState {
-                title: if recovery {
-                    None
-                } else {
-                    current_title(&self.library, space.as_deref(), self.unlocked, &self.settings.privacy)
-                },
+                title: if recovery { None } else { self.current_title() },
                 paused: self.paused,
                 status: if recovery {
                     Some(self.strings.get(persistence::PRIVACY_RECOVERY_REQUIRED))
@@ -2215,12 +2342,12 @@ impl App {
         Response::err(ErrorCode::Invalid, "The wallpaper or playlist changed. Choose again.")
     }
 
-    fn popover_ticket_target(&self, ticket: &crate::ui::ScopeTicket) -> Option<ApplyTarget> {
-        let known = self.desktops().0;
-        // A popover's Default means preserve individual overrides, not
-        // Everywhere. Resolve the exact snapshot before inspecting a list.
-        let (target, _) = ticket.destination(&known)?;
-        primary_target_admission(&target, false, &known).ok()?;
+    fn popover_ticket_target(&mut self, ticket: &crate::ui::ScopeTicket) -> Option<ApplyTarget> {
+        // A popover's explicit Default preserves existing overrides, unlike
+        // the library-wide Everywhere action. Recheck the same physical
+        // primary and fresh accepted observation before inspecting a list.
+        let (target, _) = self.validate_scope_ticket(ticket)?;
+        self.validate_primary_target(&target, false).ok()?;
         Some(target)
     }
 
@@ -2309,7 +2436,7 @@ impl App {
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn popover_item_volume(&mut self, id: ItemId, percent: f64) -> Response {
         if !percent.is_finite()
-            || self.showing_item() != Some(id)
+            || self.primary_visible_item() != Some(id)
             || !self.source_path_available(id)
             || !self.library.items.iter().any(|item| {
                 item.id == id
@@ -2362,7 +2489,8 @@ impl App {
         }
         let target = self.current_target();
         let (spaces, current_space) = self.desktops();
-        let valid_active = primary_target_admission(&target, false, &spaces).is_ok();
+        let valid_active =
+            target.as_ref().is_some_and(|target| primary_target_admission(target, false, &spaces).is_ok());
         let private: std::collections::HashSet<_> =
             self.library.items.iter().filter(|item| self.library.is_private(item)).map(|item| item.id).collect();
         let eligible: std::collections::HashSet<_> = self
@@ -2393,15 +2521,18 @@ impl App {
                 if choices.iter().any(|list| list.id == id) { Binding::Visible(id) } else { Binding::Sealed }
             })
         };
-        let binding = match &target {
+        let binding = target.as_ref().and_then(|target| match target {
             ApplyTarget::Default => self.library.placement.default.playlist,
             ApplyTarget::Space { space } => {
                 self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
             }
-        };
+        });
         let default_binding = project_binding(self.library.placement.default.playlist);
         let mut destinations = Vec::new();
-        if let Some(ticket) = crate::ui::ScopeTicket::capture_target(&ApplyTarget::Default, &spaces) {
+        let primary = self.primary_scope_ticket();
+        if let Some(ticket) =
+            crate::ui::ScopeTicket::capture_target_bound(&ApplyTarget::Default, &spaces, primary.as_ref())
+        {
             destinations.push(Destination {
                 target: ApplyTarget::Default,
                 ticket,
@@ -2413,7 +2544,12 @@ impl App {
         let unique = unique_primary_spaces(&spaces);
         for (index, space) in spaces.iter().enumerate().filter(|(_, space)| unique.contains(space.as_str())) {
             let dest = ApplyTarget::Space { space: space.clone() };
-            let Some(ticket) = crate::ui::ScopeTicket::capture_target(&dest, &spaces) else { continue };
+            if self.validate_primary_target(&dest, false).is_err() {
+                continue;
+            }
+            let Some(ticket) = crate::ui::ScopeTicket::capture_target_bound(&dest, &spaces, primary.as_ref()) else {
+                continue;
+            };
             let raw = self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist);
             let label = self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(index).unwrap_or(0) + 1)]);
             destinations.push(Destination {
@@ -2424,15 +2560,12 @@ impl App {
                 binding: project_binding(raw),
             });
         }
-        let destination = if valid_active {
-            match &target {
-                ApplyTarget::Default => self.strings.get("All Primary Desktops"),
-                ApplyTarget::Space { .. } => {
-                    self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
-                }
+        let destination = match target.as_ref().filter(|_| valid_active) {
+            Some(ApplyTarget::Default) => self.strings.get("All Primary Desktops"),
+            Some(ApplyTarget::Space { .. }) => {
+                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
             }
-        } else {
-            self.strings.get("Space identity unavailable; choose All Primary Desktops.")
+            None => self.strings.get("Space identity unavailable; choose All Primary Desktops."),
         };
         let active = if valid_active { project_binding(binding) } else { Binding::Unbound };
         let playlist = match active {
@@ -2442,12 +2575,13 @@ impl App {
         let busy = self.mutation_busy();
         let transport = !busy
             && valid_active
+            && !self.playback_redacted()
             && match active {
                 Binding::Sealed => false,
                 Binding::Unbound => !eligible.is_empty(),
                 Binding::Visible(id) => choices.iter().find(|list| list.id == id).is_some_and(|list| list.eligible),
             };
-        let current = self.showing_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
+        let current = self.primary_visible_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
         let protected = !self.unlocked && current.is_some_and(|item| private.contains(&item.id));
         let status = if protected {
             None
@@ -2491,7 +2625,7 @@ impl App {
             retry: (durable.library_dirty || durable.settings_dirty) && !busy,
         });
         State {
-            title: current_title(&self.library, self.current_space().as_deref(), self.unlocked, &self.settings.privacy),
+            title: self.current_title(),
             status,
             destination,
             playlist,
@@ -2617,6 +2751,8 @@ impl App {
         self.engine.sync(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, force_desktop);
         self.restart_rotation();
+        self.refresh_active_references();
+        self.publish_live_projection();
         crate::ui::changed();
     }
 
@@ -2635,6 +2771,7 @@ impl App {
         self.refresh_active_references();
         self.refresh_power();
         self.publish_status();
+        self.publish_live_projection();
     }
 
     fn persist_library(&self) {
@@ -2661,10 +2798,11 @@ impl App {
         return &self.paths;
     }
 
-    fn display_inventory_action(&self) -> display_inventory::InventoryAction {
+    fn display_inventory_facts(&self) -> display_inventory::InventoryFacts {
         display_inventory::InventoryFacts {
             native_profile: !cfg!(any(test, feature = "test-support"))
                 && !crate::update_identity::production_overrides(),
+            qa_profile: cfg!(all(feature = "test-support", not(test))),
             staging: self.is_staging(),
             install_reserved: self.update_install_reserved(),
             storage_or_recovery: self.storage_busy(),
@@ -2673,28 +2811,192 @@ impl App {
             screen_locked: self.screen_locked,
             screensaver: self.screensaver,
         }
-        .action()
     }
 
-    /// Only actual existing startup/topology/session lifecycle events refresh
-    /// the cache. A UI redraw, query, playback frame or timer never samples
-    /// native monitor/Space identity. This is diagnostic only in this phase.
-    fn refresh_display_inventory(&mut self, continuity_lost: bool) {
-        let action = self.display_inventory_action();
-        if self.display_inventory.refresh(action, continuity_lost, self.mtm) {
+    /// Actual lifecycle events refresh the shared Observer once. NativeGate
+    /// may revalidate the same observer only at deliberate install/decode
+    /// boundaries. UI getters and playback frames never sample native state.
+    fn refresh_display_inventory(&self, continuity_lost: bool) {
+        let facts = self.display_inventory_facts();
+        if self.display_inventory.refresh(facts.action(), facts.qa_live_allowed(), continuity_lost, self.mtm) {
             crate::ui::changed();
         }
     }
 
-    pub(crate) fn display_inventory(&self) -> Option<&crate::platform::multi_display::Capture> {
-        self.display_inventory.visible(self.display_inventory_action())
+    fn hide_display_inventory(&self) {
+        if self.display_inventory.hide() {
+            crate::ui::changed();
+        }
+    }
+
+    pub(crate) fn display_inventory(&self) -> Option<crate::platform::multi_display::Capture> {
+        self.display_inventory.visible(self.display_inventory_facts().action())
+    }
+
+    pub(crate) fn display_live_projection(&self) -> DisplayLiveProjection {
+        use crate::platform::multi_display_planner as plan;
+        let capture = self.display_inventory();
+        let live = capture.as_ref().and_then(|capture| {
+            let revision = capture.revision?;
+            if self.engine.live_render_revision() != Some(revision) {
+                return None;
+            }
+            let accepted = plan::plan(&capture.displays).ok()?;
+            let mut rows = Vec::new();
+            let mut seen = BTreeSet::new();
+            for report in self.engine.live_display_reports() {
+                if report.revision != revision {
+                    return None;
+                }
+                let display = plan::DisplayKey::parse(&report.display)?;
+                if display.as_str() != report.display || report.primary != (accepted.primary.as_ref() == Some(&display))
+                {
+                    return None;
+                }
+                let space = if let Some(raw) = report.space.as_deref() {
+                    plan::SpaceKey::Verified(plan::VerifiedSpaceKey::parse(raw)?)
+                } else {
+                    plan::SpaceKey::RuntimeDefaultOnly
+                };
+                let native = capture
+                    .displays
+                    .iter()
+                    .find(|row| plan::DisplayKey::parse(&row.physical_uuid).as_ref() == Some(&display))?
+                    .topology
+                    .as_ref()?;
+                if match report.space.as_deref() {
+                    Some(raw) => native.current.raw_uuid.as_deref() != Some(raw),
+                    None => native.current.raw_uuid.as_deref() != Some(""),
+                } {
+                    return None;
+                }
+                let key = plan::SurfaceKey { display, space };
+                if !accepted.surfaces.get(&key).is_some_and(|spec| spec.active) || !seen.insert(key) {
+                    return None;
+                }
+                let state = if self.library.verified_legacy_protected(report.space.as_deref(), self.unlocked) {
+                    crate::engine::LiveTargetState::Protected
+                } else {
+                    report.state
+                };
+                rows.push(PublicLiveTargetStatus {
+                    display: report.display,
+                    space: report.space,
+                    primary: report.primary,
+                    state,
+                    revision,
+                });
+            }
+            rows.sort_by(|a, b| a.display.cmp(&b.display).then(a.space.cmp(&b.space)));
+            Some(rows)
+        });
+        DisplayLiveProjection { capture, live }
+    }
+
+    fn publish_live_projection(&mut self) {
+        let live = self.display_live_projection().live;
+        if live != self.shown_live_status {
+            self.shown_live_status = live;
+            crate::ui::changed();
+        }
+    }
+
+    pub(crate) fn primary_scope_available(&self) -> bool {
+        self.engine.primary_live_scope().is_some()
+    }
+
+    /// The displayed physical role and accepted observation are captured
+    /// together. A delayed Space control never binds a later primary by raw
+    /// UUID or ordinal alone. Global Default remains explicit logical intent.
+    pub(crate) fn primary_scope_ticket(&self) -> Option<crate::ui::PrimaryScopeTicket> {
+        use crate::platform::multi_display_planner as plan;
+        let capture = self.display_inventory()?;
+        capture.epoch?;
+        let observation = capture.revision?;
+        let primary = plan::plan(&capture.displays).ok()?.primary?;
+        Some(crate::ui::PrimaryScopeTicket { display: primary.as_str().to_owned(), observation })
+    }
+
+    pub(crate) fn validate_scope_ticket(&mut self, ticket: &crate::ui::ScopeTicket) -> Option<(ApplyTarget, bool)> {
+        if self.storage_guard().is_some() || self.stopped {
+            return None;
+        }
+        if matches!(ticket, crate::ui::ScopeTicket::Space { .. }) {
+            // A deliberate delayed assignment is an authority boundary,
+            // not a UI refresh or polling action. The same shared Observer
+            // publishes changed/refused snapshots before any mutation.
+            let before = self.display_inventory();
+            let after = self.display_inventory.capture_current(self.mtm);
+            if before != after {
+                self.sync(false);
+                return None;
+            }
+        }
+        let known = self.desktops().0;
+        let primary = self.primary_scope_ticket();
+        let (target, everywhere) = ticket.destination_bound(&known, primary.as_ref())?;
+        self.validate_primary_target(&target, everywhere).ok()?;
+        Some((target, everywhere))
+    }
+
+    /// The actual logical origins of accepted current render contexts, even
+    /// if their desired media is unavailable/no node. Secondary explicit
+    /// legacy playlists are unsupported in C1 and never get an independent
+    /// scheduler or source demand. Global inherited origins deduplicate.
+    fn active_live_targets(&self) -> Vec<ApplyTarget> {
+        active_legacy_targets(&self.library, self.engine.active_live_scopes())
+    }
+
+    /// No aggregate material/count/timing from a protected raw origin, even
+    /// when a public substitute is shown or a hidden playlist is unsupported.
+    fn playback_redacted(&self) -> bool {
+        !self.unlocked
+            && (self.engine.has_protected_live_material(&self.library)
+                || self
+                    .engine
+                    .active_live_scopes()
+                    .iter()
+                    .any(|scope| self.library.verified_legacy_protected(scope.raw_space.as_deref(), self.unlocked)))
     }
 
     pub fn desktops(&self) -> (Vec<String>, usize) {
-        let topology = self.engine.spaces();
-        let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
-        let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(0);
-        return (spaces, current);
+        if self.is_staging() {
+            let topology = self.engine.spaces();
+            let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
+            let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(spaces.len());
+            return (spaces, current);
+        }
+        use crate::platform::multi_display_planner as plan;
+        let Some(capture) =
+            self.display_inventory().filter(|capture| capture.epoch.is_some() && capture.revision.is_some())
+        else {
+            return (Vec::new(), 0);
+        };
+        let Ok(accepted) = plan::plan(&capture.displays) else { return (Vec::new(), 0) };
+        let Some(primary) = accepted.primary else { return (Vec::new(), 0) };
+        let Some(topology) = capture
+            .displays
+            .iter()
+            .find(|row| plan::DisplayKey::parse(&row.physical_uuid).as_ref() == Some(&primary))
+            .and_then(|row| row.topology.as_ref())
+        else {
+            return (Vec::new(), 0);
+        };
+        let spaces: Vec<String> = topology
+            .spaces
+            .iter()
+            .filter_map(|space| {
+                let raw = space.raw_uuid.as_ref()?;
+                let key = plan::SurfaceKey {
+                    display: primary.clone(),
+                    space: plan::SpaceKey::Verified(plan::VerifiedSpaceKey::parse(raw)?),
+                };
+                accepted.surfaces.contains_key(&key).then(|| raw.clone())
+            })
+            .collect();
+        let current =
+            spaces.iter().position(|space| topology.current.raw_uuid.as_ref() == Some(space)).unwrap_or(spaces.len());
+        (spaces, current)
     }
 
     pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
@@ -2703,12 +3005,14 @@ impl App {
 
     fn validate_primary_target(&self, target: &ApplyTarget, everywhere: bool) -> Result<(), Response> {
         primary_target_admission(target, everywhere, &self.desktops().0)
-            .map_err(|(code, message)| Response::err(code, message))
-    }
-
-    fn current_space(&self) -> Option<String> {
-        let (spaces, current) = self.desktops();
-        return spaces.into_iter().nth(current);
+            .map_err(|(code, message)| Response::err(code, message))?;
+        if let ApplyTarget::Space { space } = target
+            && !self.is_staging()
+            && self.library.legacy_scope_ambiguous(space)
+        {
+            return Err(Response::err(ErrorCode::NotFound, "No such desktop Space."));
+        }
+        Ok(())
     }
 
     pub fn optimize_progress(&self, item: ItemId) -> Option<f64> {
@@ -2830,7 +3134,14 @@ impl App {
     }
 
     fn current_item(&self) -> Option<ItemId> {
-        return self.library.effective_wallpaper(self.current_space().as_deref(), self.unlocked, self.unlocked);
+        if self.playback_redacted() {
+            return None;
+        }
+        self.showing_item().filter(|id| self.unlocked || !self.library.is_private_id(*id))
+    }
+
+    pub(crate) fn primary_visible_item(&self) -> Option<ItemId> {
+        self.current_item()
     }
 
     fn artwork_metrics(&self) -> Option<crate::ui::ArtworkMetrics> {
@@ -2915,7 +3226,16 @@ impl App {
         self.persist_library();
         self.reapply_with(transition);
         self.restart_rotation_for(target);
-        return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
+        // Existing v1 "applied" remains the saved logical assignment.
+        // Do not claim an attached renderer from a successful model write.
+        let presented = (!self.playback_redacted() && self.current_target().as_ref() == Some(target)).then(|| {
+            item.is_some_and(|id| self.primary_visible_item() == Some(id) && self.engine.primary_live_attached(id))
+        });
+        return ok(&serde_json::json!({
+            "applied": item.map(|id| id.to_string()),
+            "logical-assignment": true,
+            "presented": presented,
+        }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3496,22 +3816,26 @@ impl App {
             Request::PersistenceRetry => self.retry_persistence(),
             Request::StorageMigrate { plan, consent } => self.begin_storage_migration(plan, *consent),
             Request::StorageCancel { plan } => self.cancel_storage(plan),
-            Request::Status => ok(&StatusReport {
-                version: env!("CARGO_PKG_VERSION"),
-                paused: self.paused,
-                muted: self.settings.muted,
-                current: self.current_item().map(|id| id.to_string()),
-                surfaces: self.engine.windows().len(),
-                playing: self.engine.playing_count(),
-                max_pixels: self.max_display_px(),
-                app_nap_token: self.nap.active(),
-                paused_by: self.paused_by(),
-                pause_reason: self.pause_reason().map(|reason| reason.english()),
-                locked: !self.unlocked,
-                artwork: self.artwork_metrics(),
-                staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
-                update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
-            }),
+            Request::Status => {
+                let redacted = self.playback_redacted();
+                ok(&StatusReport {
+                    version: env!("CARGO_PKG_VERSION"),
+                    paused: self.paused,
+                    muted: self.settings.muted,
+                    current: self.current_item().map(|id| id.to_string()),
+                    surfaces: (!redacted).then(|| self.engine.windows().len()),
+                    playing: (!redacted).then(|| self.engine.playing_count()),
+                    max_pixels: self.max_display_px(),
+                    app_nap_token: (!redacted).then(|| self.nap.active()),
+                    paused_by: (!redacted).then(|| self.paused_by()),
+                    pause_reason: if redacted { None } else { self.pause_reason().map(|reason| reason.english()) },
+                    playback_redacted: redacted.then_some(true),
+                    locked: !self.unlocked,
+                    artwork: self.artwork_metrics(),
+                    staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
+                    update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
+                })
+            }
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
             Request::TogglePause => self.set_paused(!self.paused),
@@ -3679,15 +4003,31 @@ impl App {
                 ok(&data)
             }
             Request::Windows => {
-                let (windows, nodes) = self.engine.diagnostic_windows(&self.library, self.unlocked);
-                ok(&serde_json::json!({"windows":windows,"nodes":nodes}))
+                if self.playback_redacted() {
+                    ok(&serde_json::json!({"windows":[],"nodes":[],"playback-redacted":true}))
+                } else {
+                    let (windows, nodes) = self.engine.diagnostic_windows(&self.library, self.unlocked);
+                    ok(&serde_json::json!({"windows":windows,"nodes":nodes}))
+                }
             }
             Request::Desktop => ok(&self.engine.desktop_report(self.unlocked)),
             Request::StaticBaselineStatus => self.static_baseline_wire_status(),
             Request::StaticBaselinePlan { item } => self.static_baseline_plan(item),
             Request::StaticBaselineApply { item, proof, consent } => self.static_baseline_apply(item, proof, *consent),
             Request::StaticBaselineRestore { consent } => self.static_baseline_restore(*consent),
-            Request::Rules => ok(&self.rules_report()),
+            Request::Rules => {
+                if self.playback_redacted() {
+                    ok(&serde_json::json!({
+                        "playback-redacted": true,
+                        "adaptive_fps": self.settings.adaptive_fps,
+                        "limited_power": self.limited_power,
+                        "scene_fps_target": self.settings.scene_fps(self.limited_power),
+                        "gif_fps_limit": self.settings.adaptive_cap(self.limited_power),
+                    }))
+                } else {
+                    ok(&self.rules_report())
+                }
+            }
             Request::SettingsGet => ok(&self.settings),
             Request::SettingsSet { patch } => {
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
@@ -4012,7 +4352,7 @@ impl App {
         let scope = entry.hotkey.as_ref().map_or(proto::HotkeyScope::Desktop, |bound| bound.scope);
         // No stale callback for a saved Lock/Both or ambiguous old Space
         // binding may begin source access or change a different scope.
-        let target = self.current_target();
+        let Some(target) = self.current_target() else { return };
         if !desktop_shortcut_supported(scope)
             || self.validate_primary_target(&target, false).is_err()
             || !self.source_ready(item)
@@ -4036,21 +4376,16 @@ impl App {
     }
 
     fn showing_raw(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), true);
+        let raw = self.engine.primary_live_scope()?;
+        self.library.raw_assignment_for_verified_legacy(raw.as_deref()).0.item
     }
 
-    // The desktop in view when it has a wallpaper of its own, otherwise what all the others share.
-    fn current_target(&self) -> ApplyTarget {
-        return self
-            .current_space()
-            .filter(|space| {
-                self.library
-                    .placement
-                    .spaces
-                    .get(space)
-                    .is_some_and(|assignment| assignment.item.is_some() || assignment.playlist.is_some())
-            })
-            .map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space });
+    // Exact qualified actual primary logical origin, never an old raw
+    // empty/wildcard binding, and never Default as a guess on authority loss.
+    fn current_target(&self) -> Option<ApplyTarget> {
+        let raw = self.engine.primary_live_scope()?;
+        let (_, legacy) = self.library.raw_assignment_for_verified_legacy(raw.as_deref());
+        Some(legacy.map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space: space.to_owned() }))
     }
 
     fn bind_hotkey(&mut self, action: HotkeyAction, combo: Option<KeyCombo>) -> Response {
@@ -4150,6 +4485,9 @@ impl App {
     }
 
     pub fn pause_reason(&self) -> Option<PauseReason> {
+        if self.playback_redacted() {
+            return None;
+        }
         let animated = self
             .showing_item()
             .and_then(|id| self.library.items.iter().find(|item| item.id == id))
@@ -4174,6 +4512,9 @@ impl App {
             return None;
         }
         let id = self.showing_item()?;
+        if self.playback_redacted() || !self.engine.primary_live_attached(id) {
+            return None;
+        }
         let item = self.library.items.iter().find(|item| item.id == id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
         if item.kind == ItemKind::Image || self.engine.is_static_gif(id) || self.engine.shows_cover(id) {
@@ -4226,7 +4567,14 @@ impl App {
 
     fn current_report(&self) -> CurrentReport {
         let item = self.current_item().and_then(|id| self.library.items.iter().find(|entry| entry.id == id));
-        let (rate, ready) = item.map_or((0.0, false), |entry| self.engine.rate_ready(entry.id));
+        let redacted = self.playback_redacted();
+        let (rate, ready) = item.map_or((0.0, false), |entry| {
+            if self.engine.primary_live_attached(entry.id) {
+                (self.engine.rate_ready(entry.id).0, true)
+            } else {
+                (0.0, false)
+            }
+        });
         return CurrentReport {
             item: item.map(|entry| entry.id.to_string()),
             title: item.map(|entry| entry.title.clone()),
@@ -4234,9 +4582,10 @@ impl App {
             mode: item.map(|entry| entry.mode),
             paused: self.paused,
             muted: self.settings.muted,
-            rate,
-            ready,
-            surfaces: self.engine.windows().len(),
+            rate: (!redacted).then_some(rate),
+            ready: (!redacted).then_some(ready),
+            surfaces: (!redacted).then(|| self.engine.windows().len()),
+            playback_redacted: redacted.then_some(true),
             staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
             update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
         };
@@ -4347,7 +4696,10 @@ impl App {
     }
 
     fn select(&mut self, selection: Selection, transition: Option<&proto::Transition>) -> Response {
-        return self.select_on(&self.current_target(), selection, transition);
+        let Some(target) = self.current_target() else {
+            return Response::err(ErrorCode::Busy, "Space identity unavailable; choose All Primary Desktops.");
+        };
+        self.select_on(&target, selection, transition)
     }
 
     fn select_on(
@@ -4476,18 +4828,6 @@ fn validation_message(strings: &Strings, error: &hotkey::ValidationError, combo:
     };
 }
 
-fn current_title(
-    library: &Library,
-    space: Option<&str>,
-    unlocked: bool,
-    privacy: &crate::model::Privacy,
-) -> Option<String> {
-    return privacy::menu_title(library, space, unlocked, privacy).map(|title| match title {
-        privacy::Title::Name(name) => name,
-        privacy::Title::Private => i18n::tr("Private wallpaper"),
-    });
-}
-
 #[derive(Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 struct StatusReport {
@@ -4495,11 +4835,13 @@ struct StatusReport {
     paused: bool,
     muted: bool,
     current: Option<String>,
-    surfaces: usize,
-    playing: usize,
+    surfaces: Option<usize>,
+    playing: Option<usize>,
     max_pixels: u32,
-    app_nap_token: bool,
-    paused_by: Vec<String>,
+    app_nap_token: Option<bool>,
+    #[serde(rename = "playback-redacted", skip_serializing_if = "Option::is_none")]
+    playback_redacted: Option<bool>,
+    paused_by: Option<Vec<String>>,
     pause_reason: Option<String>,
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4558,9 +4900,11 @@ struct CurrentReport {
     mode: Option<FillMode>,
     paused: bool,
     muted: bool,
-    rate: f64,
-    ready: bool,
-    surfaces: usize,
+    rate: Option<f64>,
+    ready: Option<bool>,
+    surfaces: Option<usize>,
+    #[serde(rename = "playback-redacted", skip_serializing_if = "Option::is_none")]
+    playback_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     staging: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4797,6 +5141,63 @@ mod tests {
         assert_eq!(removed.placement.shortcut_back, None);
         assert_eq!(removed.placement.shortcut_lock_back, None);
         assert_eq!(removed.placement.safe.get("s"), None);
+    }
+
+    #[test]
+    fn wire_space_observation_gate_only_admits_explicit_supported_legacy_mutations() {
+        let target = ApplyTarget::Space { space: "00000000-0000-4000-8000-000000000001".into() };
+        let apply = Request::Apply { item: None, target: target.clone(), transition: None };
+        assert_eq!(explicit_legacy_space_request(&apply), Some(&target));
+        let assignment = Request::PlaylistAssign { playlist: None, target: target.clone(), everywhere: false };
+        assert_eq!(explicit_legacy_space_request(&assignment), Some(&target));
+        assert!(
+            explicit_legacy_space_request(&Request::PlaylistAssign { playlist: None, target, everywhere: true })
+                .is_none()
+        );
+        assert!(
+            explicit_legacy_space_request(&Request::Apply {
+                item: None,
+                target: ApplyTarget::Default,
+                transition: None,
+            })
+            .is_none()
+        );
+        assert!(explicit_legacy_space_request(&Request::Next { transition: None }).is_none());
+    }
+
+    #[test]
+    fn actual_active_origins_deduplicate_global_and_never_schedule_secondary_legacy_playlist() {
+        use crate::engine::LiveScope;
+        use crate::model::Assignment;
+        let primary = "00000000-0000-4000-8000-000000000001";
+        let secondary = "00000000-0000-4000-8000-000000000002";
+        let dormant = "00000000-0000-4000-8000-000000000003";
+        let mut library = Library::default();
+        for raw in [primary, secondary, dormant] {
+            library
+                .placement
+                .spaces
+                .insert(raw.to_owned(), Assignment { playlist: Some(ItemId::new_v4()), ..Assignment::default() });
+        }
+        let scope = |raw: Option<&str>, primary| LiveScope { raw_space: raw.map(str::to_owned), primary };
+        let observed =
+            || [scope(Some(primary), true), scope(Some(secondary), false), scope(None, false), scope(None, false)];
+        assert_eq!(
+            active_legacy_targets(&library, observed()),
+            [ApplyTarget::Space { space: primary.into() }, ApplyTarget::Default],
+        );
+        let secondary_assignment = library.placement.spaces.get_mut(secondary).unwrap();
+        secondary_assignment.playlist = None;
+        secondary_assignment.item = Some(ItemId::new_v4());
+        assert_eq!(
+            active_legacy_targets(&library, observed()),
+            [
+                ApplyTarget::Space { space: primary.into() },
+                ApplyTarget::Space { space: secondary.into() },
+                ApplyTarget::Default,
+            ],
+        );
+        assert!(active_legacy_targets(&library, []).is_empty());
     }
 
     #[test]

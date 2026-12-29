@@ -89,13 +89,13 @@ fn destination_menu(mtm: MainThreadMarker, ui: &Ui, id: ItemId, both: bool) -> R
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let actions: &AnyObject = &ui.actions;
-    if let Some(ticket) = ScopeTicket::capture(Scope::All, &ui.library.spaces) {
+    if let Some(ticket) = ui.library.scope_ticket(Scope::All) {
         let all = menu_item(mtm, &tr("All Primary Desktops"), id, action(ticket), actions);
         all.setEnabled(!both || super::state::native_lock_supported());
         menu.addItem(&all);
     }
     for index in 0..ui.library.spaces.len() {
-        let Some(ticket) = ScopeTicket::capture(Scope::Space(index), &ui.library.spaces) else { continue };
+        let Some(ticket) = ui.library.scope_ticket(Scope::Space(index)) else { continue };
         let entry = menu_item(mtm, &super::state::desktop_name(index), id, action(ticket), actions);
         entry.setEnabled(!both || super::state::native_lock_supported());
         menu.addItem(&entry);
@@ -162,7 +162,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 if app.lock_image_revision() != expected_lock {
                     return Some(changed());
                 }
-                let Some((target, everywhere)) = ticket.destination(&app.desktops().0) else {
+                let Some((target, everywhere)) = app.validate_scope_ticket(&ticket) else {
                     return Some(super::navigation::desktop_changed());
                 };
                 Some(app.apply_both_checked(id, &target, everywhere, None, path.to_str(), modified, None))
@@ -186,7 +186,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
             }
             let response = match action {
                 Action::Apply { ticket } => {
-                    let Some((target, everywhere)) = ticket.destination(&app.desktops().0) else {
+                    let Some((target, everywhere)) = app.validate_scope_ticket(&ticket) else {
                         return Some(super::navigation::desktop_changed());
                     };
                     app.apply(Some(&id.to_string()), &target, everywhere, None)

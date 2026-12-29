@@ -1,20 +1,22 @@
 //! External references are read-only sources, not managed assets. A transient
 //! unavailability never removes their UUID, options, or playlist membership.
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
-use proto::{ErrorCode, Response, ResponseBody};
+use proto::{ApplyTarget, ErrorCode, Response, ResponseBody};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{AddReport, App, Event, LOCKED, NO_SUCH_ITEM, ok, parse_item, post};
 use crate::import::{self, ImportError, StagedReferences, StagedUserImport};
 use crate::media::thumb;
-use crate::model::{Availability, FolderId, Item, ItemId, ItemKind, LockAssignment, SourceFingerprint};
+use crate::model::{
+    Availability, FolderId, Item, ItemId, ItemKind, Library, LockAssignment, PlaylistId, SourceFingerprint,
+};
 use crate::paths::Visibility;
 use crate::platform::{cancel_timer, schedule_timer};
 
@@ -32,7 +34,8 @@ pub(super) struct ReferenceWork {
     mutations: HashSet<ItemId>,
     timer: Option<Retained<NSTimer>>,
     lock_intent: Option<Uuid>,
-    scan_cursor: usize,
+    scan_offsets: BTreeMap<ReferenceScanOrigin, usize>,
+    scan_origin_cursor: usize,
     manual_scan_cursor: usize,
     invalidated: HashSet<ItemId>,
     reconcile: HashSet<ItemId>,
@@ -215,16 +218,152 @@ fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>) ->
         .collect()
 }
 
-// Passive library validation needs no engine rebuild when there is no raw
-// assignment or rotation, nor any live/orphan renderer left to reconcile.
-// A bound empty playlist counts as an assignment, unlike a bare geometry row.
-fn reference_runtime_needed(
-    placement: &crate::model::Placement,
+/// An inherited origin shares one candidate scan, not one scan per live
+/// window. Dormant assignments and local Lock preview/history are never
+/// hidden native demand. A sealed mixed list's members are not scanned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceScanOrigin {
+    Global,
+    Playlist(PlaylistId),
+}
+
+#[derive(Default)]
+struct ReferenceDemand {
+    active: Vec<ItemId>,
+    groups: BTreeMap<ReferenceScanOrigin, Vec<ItemId>>,
+    // Managed or external media on actual active origins may need an
+    // immediate reconciliation; only external IDs get passive probes.
+    runtime: HashSet<ItemId>,
+}
+
+impl ReferenceDemand {
+    fn contains(&self, id: ItemId) -> bool {
+        self.runtime.contains(&id) || self.groups.values().any(|ids| ids.contains(&id))
+    }
+
+    fn relevant(&self, changed: &HashSet<ItemId>) -> bool {
+        changed.iter().any(|id| self.contains(*id))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.groups.values().all(Vec::is_empty)
+    }
+}
+
+fn reference_demand(
+    library: &Library,
+    targets: &[ApplyTarget],
+    unlocked: bool,
     auto_rotate: bool,
-    renderer_active: impl FnOnce() -> bool,
-) -> bool {
-    let assigned = |value: &crate::model::Assignment| value.item.is_some() || value.playlist.is_some();
-    auto_rotate || assigned(&placement.default) || placement.spaces.values().any(assigned) || renderer_active()
+    live_items: impl IntoIterator<Item = ItemId>,
+    scheduled: impl Fn(PlaylistId) -> Option<ItemId>,
+) -> ReferenceDemand {
+    let live_items: Vec<_> = live_items.into_iter().collect();
+    if targets.is_empty() && live_items.is_empty() {
+        return ReferenceDemand::default();
+    }
+    let external: HashSet<_> = library
+        .items
+        .iter()
+        .filter(|item| item.is_external() && !library.is_private(item))
+        .map(|item| item.id)
+        .collect();
+    let mut demand = ReferenceDemand::default();
+    let mut seen = HashSet::new();
+    let mut add_active = |demand: &mut ReferenceDemand, id, probe| {
+        demand.runtime.insert(id);
+        if probe && external.contains(&id) && seen.insert(id) {
+            demand.active.push(id);
+        }
+    };
+    for id in live_items {
+        add_active(&mut demand, id, true);
+    }
+    for target in targets {
+        let assignment = match target {
+            ApplyTarget::Default => Some(&library.placement.default),
+            ApplyTarget::Space { space } => library.placement.spaces.get(space),
+        };
+        let Some(assignment) = assignment else { continue };
+        let sealed = !unlocked && assignment.playlist.is_some_and(|id| library.playlist_private(id));
+        if let Some(id) = assignment.item {
+            // Include unavailable raw desired external even when absent
+            // from live_items; do not probe a sealed list's hidden cursor.
+            add_active(&mut demand, id, !sealed);
+        }
+        if let Some(list) = assignment.playlist.and_then(|id| library.playlist(id)) {
+            if !sealed && list.auto_rotate {
+                match &list.schedule {
+                    crate::model::PlaylistSchedule::Timer => {
+                        demand
+                            .groups
+                            .entry(ReferenceScanOrigin::Playlist(list.id))
+                            .or_insert_with(|| list.items.iter().copied().filter(|id| external.contains(id)).collect());
+                    }
+                    crate::model::PlaylistSchedule::Daily { .. } | crate::model::PlaylistSchedule::Weekly { .. } => {
+                        if let Some(id) = scheduled(list.id) {
+                            add_active(&mut demand, id, true);
+                        }
+                    }
+                    crate::model::PlaylistSchedule::Manual => {}
+                }
+            }
+        } else if target == &ApplyTarget::Default && assignment.playlist.is_none() && auto_rotate {
+            demand.groups.entry(ReferenceScanOrigin::Global).or_insert_with(|| {
+                library.items.iter().filter(|item| external.contains(&item.id)).map(|item| item.id).collect()
+            });
+        }
+    }
+    demand
+}
+
+/// Round-robin shared bounded budget, preserving each active origin's moving
+/// frontier. At most limit * bounded active groups attempts even on duplicate
+/// entries; no dormant group history or unbounded duplicate traversal.
+fn reference_scan_batch(
+    groups: &BTreeMap<ReferenceScanOrigin, Vec<ItemId>>,
+    offsets: &mut BTreeMap<ReferenceScanOrigin, usize>,
+    origin_cursor: &mut usize,
+    limit: usize,
+) -> Vec<ItemId> {
+    offsets.retain(|origin, _| groups.contains_key(origin));
+    if groups.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let ordered: Vec<_> = groups.iter().collect();
+    let start = *origin_cursor % ordered.len();
+    *origin_cursor = (start + 1) % ordered.len();
+    let mut taken = BTreeMap::<ReferenceScanOrigin, usize>::new();
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for _ in 0..limit {
+        let mut attempted = false;
+        for &(origin, ids) in ordered[start..].iter().chain(&ordered[..start]) {
+            if ids.is_empty() {
+                continue;
+            }
+            let count = taken.entry(*origin).or_default();
+            if *count >= ids.len() {
+                continue;
+            }
+            *count += 1;
+            attempted = true;
+            let offset = offsets.entry(*origin).or_default();
+            let index = *offset % ids.len();
+            *offset = (index + 1) % ids.len();
+            let id = ids[index];
+            if seen.insert(id) {
+                result.push(id);
+                if result.len() >= limit {
+                    return result;
+                }
+            }
+        }
+        if !attempted {
+            break;
+        }
+    }
+    result
 }
 
 fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
@@ -296,16 +435,12 @@ impl App {
         if changed.is_empty() || self.mutation_busy() || self.stopped {
             return;
         }
-        if reference_runtime_needed(&self.library.placement, self.settings.auto_rotate, || {
-            self.engine.playing_count() != 0
-                || !self.engine.node_summary().is_empty()
-                || self.engine.windows().iter().any(|window| window.item.is_some())
-                || self.showing_item().is_some()
-        }) {
-            for id in changed {
+        let demand = self.active_reference_demand();
+        if demand.relevant(&changed) {
+            for id in changed.into_iter().filter(|id| demand.contains(*id)) {
                 self.engine.forget(id);
             }
-            if self.repair_playlist_assignments() {
+            if self.repair_active_playlist_assignments() {
                 self.persist_library();
             }
             self.restart_rotation();
@@ -382,54 +517,52 @@ impl App {
         }
     }
 
+    fn active_reference_demand(&self) -> ReferenceDemand {
+        reference_demand(
+            &self.library,
+            &self.active_live_targets(),
+            self.unlocked,
+            self.settings.auto_rotate,
+            self.engine.live_items(),
+            |id| self.scheduled_playlist_member(id),
+        )
+    }
+
     pub(super) fn refresh_active_references(&mut self) {
-        if self.is_staging() {
+        if self.is_staging() || self.mutation_busy() || self.stopped {
             return;
         }
-        if self.mutation_busy() || self.stopped {
-            return;
-        }
-        let external: HashSet<_> = self
-            .library
-            .items
+        let demand = self.active_reference_demand();
+        let any = !demand.is_empty();
+        // Do not advance the scan frontier while every worker permit is
+        // occupied. Reserve remaining capacity for actual active probes
+        // before rotating candidate origins; viewport refill is independent.
+        let pending = self.references.pending.borrow();
+        let checked = self.references.checked.borrow();
+        let slots = MAX_PENDING.saturating_sub(pending.len());
+        let now = Instant::now();
+        let active_due = demand
+            .active
             .iter()
-            .filter(|item| item.is_external() && !self.library.is_private(item))
-            .map(|item| item.id)
-            .collect();
-        if external.is_empty() {
-            self.stop_reference_checks();
-            return;
+            .filter(|id| {
+                !pending.contains_key(id)
+                    && !self.references.mutations.contains(id)
+                    && checked.get(id).is_none_or(|stamp| now.saturating_duration_since(*stamp) >= CHECK_INTERVAL)
+            })
+            .count();
+        drop(checked);
+        drop(pending);
+        if slots != 0 {
+            let batch = reference_scan_batch(
+                &demand.groups,
+                &mut self.references.scan_offsets,
+                &mut self.references.scan_origin_cursor,
+                slots.saturating_sub(active_due),
+            );
+            let mut active = demand.active;
+            active.extend(batch);
+            self.request_reference_checks(&active);
         }
-        let mut active = Vec::new();
-        active.extend(self.library.placement.default.item);
-        if let Some(space) = self.current_space() {
-            active.extend(self.library.placement.spaces.get(&space).and_then(|entry| entry.item));
-        }
-        // A saved local preview is validated by its visible UI demand, not
-        // a continuing hidden native wallpaper reference scan.
-        active.retain(|id| external.contains(id));
-        let target = self.current_target();
-        let assignment = match &target {
-            proto::ApplyTarget::Default => Some(&self.library.placement.default),
-            proto::ApplyTarget::Space { space } => self.library.placement.spaces.get(space),
-        };
-        let mut scan = Vec::new();
-        if let Some(list) = assignment.and_then(|entry| entry.playlist).and_then(|id| self.library.playlist(id)) {
-            if self.unlocked || !self.library.playlist_private(list.id) {
-                active.extend(self.scheduled_playlist_member(list.id).filter(|id| external.contains(id)));
-                scan.extend(list.items.iter().copied().filter(|id| external.contains(id)));
-            }
-        } else if matches!(target, proto::ApplyTarget::Default) && self.settings.auto_rotate {
-            scan.extend(self.library.items.iter().filter(|item| external.contains(&item.id)).map(|item| item.id));
-        }
-        let any = !active.is_empty() || !scan.is_empty();
-        let len = scan.len();
-        if len > 0 {
-            let start = self.references.scan_cursor % len;
-            active.extend((0..len.min(MAX_PENDING)).map(|offset| scan[(start + offset) % len]));
-            self.references.scan_cursor = (start + MAX_PENDING) % len;
-        }
-        self.request_reference_checks(&active);
         match (any, self.references.timer.is_some()) {
             (true, false) => {
                 self.references.timer =
@@ -546,7 +679,7 @@ impl App {
                         && item.source_fingerprint().is_some_and(|new| new.identity == key.fingerprint.identity)
                 }) {
                     let updated = preserve(media, &old);
-                    if self.commit_reference(&old, updated).is_ok() {
+                    if self.commit_reference(&old, updated, true).is_ok() {
                         return true;
                     }
                 }
@@ -578,7 +711,11 @@ impl App {
         change != ObservationChange::Unchanged
     }
 
-    fn commit_reference(&mut self, old: &Item, replacement: Item) -> Result<Response, Response> {
+    fn commit_reference(&mut self, old: &Item, replacement: Item, passive: bool) -> Result<Response, Response> {
+        // Re-probed inactive viewport items update durable metadata without
+        // rebuilding an unrelated desktop. Explicit relink/managed-copy of
+        // an active source still invalidates and reconciles the actual use.
+        let relevant = self.active_reference_demand().contains(old.id);
         let mut next = self.library.clone();
         let Some(item) = next
             .items
@@ -604,11 +741,18 @@ impl App {
         }
         self.references.invalidated.remove(&old.id);
         self.engine.forget(old.id);
-        if self.repair_playlist_assignments() {
+        let repaired = if passive {
+            relevant && self.repair_active_playlist_assignments()
+        } else {
+            self.repair_playlist_assignments()
+        };
+        if repaired {
             self.persist_library();
         }
-        self.restart_rotation();
-        self.reapply();
+        if relevant || repaired {
+            self.restart_rotation();
+            self.reapply();
+        }
         crate::ui::changed();
         Ok(ok(&json!({"item":old.id.to_string()})))
     }
@@ -718,7 +862,7 @@ impl App {
                 .map_err(ImportError::response)?;
             let media = single(report, old.kind)?;
             let managed = preserve(media, &old);
-            let result = self.commit_reference(&old, managed.clone());
+            let result = self.commit_reference(&old, managed.clone(), false);
             if result.is_err()
                 && !self.storage_busy()
                 && self.verify_persistence_owner()
@@ -747,7 +891,7 @@ impl App {
                 staged.map_err(ImportError::response)?.publish(&self.paths).map_err(ImportError::response)?,
                 old.kind,
             )?;
-            self.commit_reference(&old, preserve(media, &old))
+            self.commit_reference(&old, preserve(media, &old), false)
         })();
         let _ = reply.send(self.persistence_reply_since(epoch, result.unwrap_or_else(|error| error)));
     }
@@ -1084,28 +1228,42 @@ mod tests {
     }
 
     #[test]
-    fn reference_library_only_reconcile_ignores_local_lock_preview_but_not_live_assignments() {
-        let mut placement = crate::model::Placement::default();
-        let id = Uuid::new_v4();
-        assert!(!reference_runtime_needed(&placement, false, || false));
-        assert!(reference_runtime_needed(&placement, true, || false));
-        assert!(reference_runtime_needed(&placement, false, || true));
-        placement.default.item = Some(id);
-        assert!(reference_runtime_needed(&placement, false, || false));
-        placement.default.item = None;
-        placement.default.playlist = Some(Uuid::new_v4());
-        assert!(reference_runtime_needed(&placement, false, || false));
-        placement.default.playlist = None;
-        placement
-            .spaces
-            .insert("space".into(), crate::model::Assignment { playlist: Some(Uuid::new_v4()), ..Default::default() });
-        assert!(reference_runtime_needed(&placement, false, || false));
-        placement.spaces.clear();
-        placement.lock = Some(LockAssignment { item: id, time: 0.0 });
-        assert!(!reference_runtime_needed(&placement, false, || false));
-        placement.shortcut_lock_back = Some(LockAssignment { item: id, time: 0.0 });
-        assert!(!reference_runtime_needed(&placement, false, || false));
-        assert!(reference_runtime_needed(&placement, false, || true));
+    fn fair_reference_batches_advance_each_active_origin_and_drop_dormant_offsets() {
+        let global_ids: Vec<_> = (1..=48).map(Uuid::from_u128).collect();
+        let other_ids: Vec<_> = (100..=147).map(Uuid::from_u128).collect();
+        let list = ReferenceScanOrigin::Playlist(Uuid::from_u128(99));
+        let mut groups = BTreeMap::from([(ReferenceScanOrigin::Global, global_ids.clone()), (list, other_ids.clone())]);
+        let mut offsets = BTreeMap::new();
+        let mut origin_cursor = 0;
+        let mut seen = HashSet::new();
+        for _ in 0..6 {
+            let batch = reference_scan_batch(&groups, &mut offsets, &mut origin_cursor, MAX_PENDING);
+            assert_eq!(batch.len(), MAX_PENDING);
+            assert_eq!(batch.iter().filter(|id| global_ids.contains(id)).count(), 8);
+            assert_eq!(batch.iter().filter(|id| other_ids.contains(id)).count(), 8);
+            seen.extend(batch);
+        }
+        assert_eq!(seen.len(), global_ids.len() + other_ids.len());
+        groups.remove(&list);
+        let _ = reference_scan_batch(&groups, &mut offsets, &mut origin_cursor, MAX_PENDING);
+        assert!(!offsets.contains_key(&list));
+    }
+
+    #[test]
+    fn one_remaining_permit_rotates_the_starting_origin() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let groups = BTreeMap::from([
+            (ReferenceScanOrigin::Global, vec![a]),
+            (ReferenceScanOrigin::Playlist(a), vec![b]),
+            (ReferenceScanOrigin::Playlist(b), vec![c]),
+        ]);
+        let mut offsets = BTreeMap::new();
+        let mut origin_cursor = 0;
+        let seen: Vec<_> =
+            (0..6).flat_map(|_| reference_scan_batch(&groups, &mut offsets, &mut origin_cursor, 1)).collect();
+        assert_eq!(seen, [a, b, c, a, b, c]);
     }
 
     #[test]

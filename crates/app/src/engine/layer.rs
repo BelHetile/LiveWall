@@ -64,11 +64,15 @@ impl LayerSet {
         without_actions(|| self.entries.drain(..).for_each(|entry| entry.remove()));
     }
 
-    pub fn set_frame(&self, key: &SurfaceKey, frame: CGRect) {
+    pub fn set_frame(&self, key: &SurfaceKey, frame: CGRect, scale: f64) {
         without_actions(|| {
             for entry in self.entries.iter().filter(|entry| entry.key == *key) {
                 if let Some(view) = &entry.view {
                     view.setFrame(frame);
+                } else if scale.is_finite() && scale > 0.0 {
+                    // AppKit maintains backing scale for a view-backed layer;
+                    // standalone media layers need the actual target scale.
+                    entry.layer.setContentsScale(scale);
                 }
                 entry.layer.setFrame(frame);
             }

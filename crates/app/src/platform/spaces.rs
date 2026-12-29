@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 
-use crate::cf::{cf_i64, cf_ref, cf_string, cf_u64, downcast_array, downcast_dict};
+#[cfg(test)]
+use crate::cf::cf_ref;
+use crate::cf::{cf_i64, cf_string, cf_u64, downcast_array, downcast_dict};
 
 pub const ALL_SPACES: &str = "*";
 
@@ -43,6 +45,7 @@ pub struct Topology {
 }
 
 impl Topology {
+    #[cfg(test)]
     pub fn is_active(&self, space_uuid: &str) -> bool {
         if space_uuid == ALL_SPACES {
             return true;
@@ -54,11 +57,25 @@ impl Topology {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SurfaceKey {
     pub space: String,
+    // Legacy single-display keys remain local to the old route. New live
+    // keys distinguish physical display, actual Space and binding generation;
+    // never serialize these as durable native wallpaper authority.
+    pub(crate) live:
+        Option<(super::multi_display_planner::SurfaceKey, super::multi_display_planner::Generation, uuid::Uuid)>,
 }
 
 impl SurfaceKey {
     pub fn new(space: impl Into<String>) -> Self {
-        return Self { space: space.into() };
+        Self { space: space.into(), live: None }
+    }
+
+    pub(crate) fn observed(
+        space: String,
+        key: super::multi_display_planner::SurfaceKey,
+        generation: super::multi_display_planner::Generation,
+        binding: uuid::Uuid,
+    ) -> Self {
+        Self { space, live: Some((key, generation, binding)) }
     }
 }
 
@@ -132,14 +149,18 @@ pub fn diff(existing: &[Existing], plan: &[SurfaceSpec]) -> Vec<Action> {
 
 type CgsMainConnectionId = unsafe extern "C" fn() -> u32;
 type CgsCopyManagedDisplaySpaces = unsafe extern "C" fn(u32) -> *mut c_void;
+#[cfg(test)]
 type CgsAddWindowsToSpaces = unsafe extern "C" fn(u32, *const c_void, *const c_void);
+#[cfg(test)]
 type CgsRemoveWindowsFromSpaces = unsafe extern "C" fn(u32, *const c_void, *const c_void);
 
 #[derive(Clone, Copy)]
 struct FnPtrs {
     main_connection: CgsMainConnectionId,
     copy_display_spaces: CgsCopyManagedDisplaySpaces,
+    #[cfg(test)]
     add_windows: CgsAddWindowsToSpaces,
+    #[cfg(test)]
     remove_windows: CgsRemoveWindowsFromSpaces,
 }
 
@@ -193,14 +214,37 @@ impl Cgs {
         return Topology { current: display.current, spaces: display.spaces, fallback: false };
     }
 
+    /// Legacy public-only live compatibility, not a native desktop identity
+    /// or pin capability. Require one exact currently observed ordinary User
+    /// row on the independently verified physical display. No fallback from
+    /// a missing/unknown type or a system/fullscreen current Space.
+    pub(crate) fn exact_current_user(&self, physical: &str) -> Option<String> {
+        if crate::staging_active() {
+            return None;
+        }
+        let ptrs = self.ptrs?;
+        let cid = self.connection();
+        if cid == 0 {
+            return None;
+        }
+        let raw = unsafe { (ptrs.copy_display_spaces)(cid) };
+        let ptr = NonNull::new(raw.cast::<CFArray>())?;
+        let array = unsafe { CFRetained::from_raw(ptr) };
+        let entries: &CFArray<CFType> = unsafe { array.cast_unchecked() };
+        exact_legacy_current(entries, physical)
+    }
+
+    #[cfg(test)]
     pub fn pin_window(&self, window: u32, space_id: u64) {
         self.move_windows(&[window], &[space_id], true);
     }
 
+    #[cfg(test)]
     pub fn unpin_window(&self, window: u32, space_id: u64) {
         self.move_windows(&[window], &[space_id], false);
     }
 
+    #[cfg(test)]
     fn move_windows(&self, windows: &[u32], spaces: &[u64], add: bool) {
         if crate::staging_active() {
             return;
@@ -238,19 +282,25 @@ fn resolve() -> Option<FnPtrs> {
         }
         let main_connection = libc::dlsym(handle, c"CGSMainConnectionID".as_ptr());
         let copy_display_spaces = libc::dlsym(handle, c"CGSCopyManagedDisplaySpaces".as_ptr());
+        if main_connection.is_null() || copy_display_spaces.is_null() {
+            return None;
+        }
+        // Production C1 only reads the legacy current ordinary Space; the
+        // old disabled-adapter regression may still exercise no-op pins.
+        #[cfg(test)]
         let add_windows = libc::dlsym(handle, c"CGSAddWindowsToSpaces".as_ptr());
+        #[cfg(test)]
         let remove_windows = libc::dlsym(handle, c"CGSRemoveWindowsFromSpaces".as_ptr());
-        if main_connection.is_null()
-            || copy_display_spaces.is_null()
-            || add_windows.is_null()
-            || remove_windows.is_null()
-        {
+        #[cfg(test)]
+        if add_windows.is_null() || remove_windows.is_null() {
             return None;
         }
         return Some(FnPtrs {
             main_connection: std::mem::transmute::<*mut c_void, CgsMainConnectionId>(main_connection),
             copy_display_spaces: std::mem::transmute::<*mut c_void, CgsCopyManagedDisplaySpaces>(copy_display_spaces),
+            #[cfg(test)]
             add_windows: std::mem::transmute::<*mut c_void, CgsAddWindowsToSpaces>(add_windows),
+            #[cfg(test)]
             remove_windows: std::mem::transmute::<*mut c_void, CgsRemoveWindowsFromSpaces>(remove_windows),
         });
     }
@@ -262,10 +312,87 @@ struct DisplayTopology {
     spaces: Vec<Space>,
 }
 
+fn exact_integer(value: Option<&CFType>) -> Option<i64> {
+    let number = value?.downcast_ref::<CFNumber>()?;
+    (!number.is_float_type()).then(|| number.as_i64()).flatten()
+}
+
+fn strict_space_row(dict: &CFDictionary<CFString, CFType>, current: bool) -> Option<(String, u64, Option<i64>)> {
+    let raw = cf_string(dict.get(&CFString::from_str("uuid")).as_deref())?;
+    if !raw.is_empty() && super::multi_display_planner::VerifiedSpaceKey::parse(&raw).is_none() {
+        return None;
+    }
+    let id =
+        u64::try_from(exact_integer(dict.get(&CFString::from_str("id64")).as_deref())?).ok().filter(|id| *id > 0)?;
+    let kind = match dict.get(&CFString::from_str("type")) {
+        Some(value) => Some(exact_integer(Some(&value))?),
+        None if current => None,
+        None => return None,
+    };
+    if kind.is_some_and(|kind| !matches!(kind, 0 | 2 | 4)) {
+        return None;
+    }
+    Some((raw, id, kind))
+}
+
+fn exact_legacy_current(entries: &CFArray<CFType>, physical: &str) -> Option<String> {
+    use super::multi_display_planner::{DisplayKey, MAX_SPACES_PER_DISPLAY, VerifiedSpaceKey};
+    let expected = DisplayKey::parse(physical)?;
+    // Legacy startup was independently witnessed as one physical display.
+    // Do not accept aliases, shared extra displays or partially parsed rows.
+    if entries.len() != 1 {
+        return None;
+    }
+    let entry = entries.iter().next()?;
+    let dict = downcast_dict(Some(&entry))?;
+    let raw_display = cf_string(dict.get(&CFString::from_str("Display Identifier")).as_deref())?;
+    if DisplayKey::parse(&raw_display)? != expected {
+        return None;
+    }
+    let current_entry = dict.get(&CFString::from_str("Current Space"));
+    let (raw, id, kind) = strict_space_row(downcast_dict(current_entry.as_deref())?, true)?;
+    if kind.is_some_and(|kind| kind != 0) {
+        return None;
+    }
+    let rows_entry = dict.get(&CFString::from_str("Spaces"));
+    let rows = downcast_array(rows_entry.as_deref())?;
+    if rows.len() == 0 || rows.len() > MAX_SPACES_PER_DISPLAY {
+        return None;
+    }
+    if raw.is_empty() && rows.len() != 1 {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut keys = std::collections::BTreeSet::new();
+    let mut matched = false;
+    for entry in rows.iter() {
+        let (space, number, row_kind) = strict_space_row(downcast_dict(Some(&entry))?, false)?;
+        if !ids.insert(number) {
+            return None;
+        }
+        if let Some(key) = VerifiedSpaceKey::parse(&space) {
+            if !keys.insert(key) {
+                return None;
+            }
+        } else if space.is_empty() && rows.len() != 1 {
+            return None;
+        }
+        if number == id {
+            if space != raw || row_kind != Some(0) {
+                return None;
+            }
+            matched = true;
+        }
+    }
+    matched.then_some(raw)
+}
+
 fn parse_displays(entries: &CFArray<CFType>) -> Vec<DisplayTopology> {
     let mut displays = Vec::new();
     for entry in entries.iter() {
-        let Some(dict) = downcast_dict(Some(&entry)) else { continue };
+        let Some(dict) = downcast_dict(Some(&entry)) else {
+            continue;
+        };
         if let Some(display) = parse_display(dict) {
             displays.push(display);
         }

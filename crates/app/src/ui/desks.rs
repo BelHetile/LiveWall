@@ -40,15 +40,15 @@ impl DeskIntent {
     fn capture(target: Target, library: &Library) -> Option<Self> {
         match target {
             Target::Lock => Some(Self::LockPreview),
-            Target::All => ScopeTicket::capture(Scope::All, &library.spaces).map(Self::Desktop),
-            Target::Desktop(index) => ScopeTicket::capture(Scope::Space(index), &library.spaces).map(Self::Desktop),
+            Target::All => library.scope_ticket(Scope::All).map(Self::Desktop),
+            Target::Desktop(index) => library.scope_ticket(Scope::Space(index)).map(Self::Desktop),
         }
     }
 
     fn visual_target(&self, library: &Library) -> Option<Target> {
         match self {
             Self::LockPreview => Some(Target::Lock),
-            Self::Desktop(ticket) => match ticket.resolve(&library.spaces)? {
+            Self::Desktop(ticket) => match library.resolve_scope_ticket(ticket)? {
                 Scope::All => Some(Target::All),
                 Scope::Space(index) => Some(Target::Desktop(index)),
             },
@@ -185,6 +185,7 @@ fn note(library: &Library, target: Target) -> String {
     }
     let Some(name) = name else { return tr("No wallpaper") };
     return match target {
+        Target::Lock if !own && !library.primary_scope_available => tr("Local Lock preview follows the saved default"),
         Target::Lock if !own => tr("Local preview follows the desktop"),
         Target::Lock => match library.lock.as_ref() {
             Some(lock) if lock.image.is_none() => {

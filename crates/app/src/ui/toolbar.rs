@@ -235,9 +235,7 @@ fn menu(mtm: MainThreadMarker, items: &[Retained<NSMenuItem>]) -> Retained<NSMen
 }
 
 fn bind_scope(item: &NSMenuItem, scope: Scope, library: &Library) {
-    if let Some(ticket) =
-        ScopeTicket::capture(scope, &library.spaces).and_then(|ticket| serde_json::to_string(&ticket).ok())
-    {
+    if let Some(ticket) = library.scope_ticket(scope).and_then(|ticket| serde_json::to_string(&ticket).ok()) {
         unsafe { item.setRepresentedObject(Some(&widgets::raw(&ticket))) };
     } else {
         item.setEnabled(false);
@@ -245,9 +243,16 @@ fn bind_scope(item: &NSMenuItem, scope: Scope, library: &Library) {
     }
 }
 
-pub(super) fn scope_choice(item: &NSMenuItem, library: &Library) -> Option<Scope> {
+pub(super) fn scope_ticket_choice(item: &NSMenuItem, library: &Library) -> Option<ScopeTicket> {
     let payload = item.representedObject()?.downcast::<NSString>().ok()?;
-    serde_json::from_str::<ScopeTicket>(&payload.to_string()).ok()?.resolve(&library.spaces)
+    let ticket = serde_json::from_str::<ScopeTicket>(&payload.to_string()).ok()?;
+    library.resolve_scope_ticket(&ticket)?;
+    Some(ticket)
+}
+
+pub(super) fn scope_choice(item: &NSMenuItem, library: &Library) -> Option<Scope> {
+    let ticket = scope_ticket_choice(item, library)?;
+    library.resolve_scope_ticket(&ticket)
 }
 
 pub fn scope_menu(

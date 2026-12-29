@@ -136,6 +136,7 @@ impl App {
 
     pub(super) fn enter_persistence_recovery(&self) {
         if !self.persistence.recovery.replace(true) {
+            self.hide_display_inventory();
             self.persistence.failure();
             post(Event::PersistenceRecovery);
             crate::ui::changed();

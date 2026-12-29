@@ -1,6 +1,8 @@
 //! Read-only observed display inventory cache. The existing renderer, native
 //! wallpaper/Lock lanes and persisted assignments are independent of this
 //! projection. No polling, per-frame query or authority to mutate macOS.
+use std::cell::{Cell, RefCell};
+
 use objc2::MainThreadMarker;
 
 use crate::platform::multi_display::{Capture, Observer};
@@ -9,6 +11,7 @@ use crate::platform::multi_display::{Capture, Observer};
 #[allow(clippy::struct_excessive_bools, reason = "independent native observation and session gates")]
 pub(super) struct InventoryFacts {
     pub native_profile: bool,
+    pub qa_profile: bool,
     pub staging: bool,
     pub install_reserved: bool,
     pub storage_or_recovery: bool,
@@ -18,8 +21,9 @@ pub(super) struct InventoryFacts {
     pub screensaver: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InventoryAction {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InventoryAction {
+    #[default]
     Hidden,
     Invalidate,
     Observe,
@@ -35,19 +39,30 @@ impl InventoryFacts {
             InventoryAction::Observe
         }
     }
+
+    /// The pre-existing isolated test-support live-only lane is separately
+    /// eligible, never native inventory or production setter authority. Engine
+    /// independently verifies the exact temporary owner/profile/socket.
+    pub fn qa_live_allowed(self) -> bool {
+        self.qa_profile
+            && !self.native_profile
+            && !self.staging
+            && !self.install_reserved
+            && !self.storage_or_recovery
+            && !self.stopped
+            && !self.display_asleep
+            && !self.screen_locked
+            && !self.screensaver
+    }
 }
 
 #[derive(Default)]
-pub(super) struct DisplayInventoryCache {
+struct DisplayInventoryCache {
     observer: Observer,
     current: Option<Capture>,
 }
 
 impl DisplayInventoryCache {
-    pub fn refresh(&mut self, action: InventoryAction, continuity_lost: bool, mtm: MainThreadMarker) -> bool {
-        self.refresh_with(action, continuity_lost, |observer| observer.capture(mtm))
-    }
-
     fn refresh_with(
         &mut self,
         action: InventoryAction,
@@ -77,7 +92,7 @@ impl DisplayInventoryCache {
     /// The UI can only read cached inventory. If a global gate changed
     /// before the native event finished, even an old physical-only witness
     /// cannot appear as current observed topology.
-    pub fn visible(&self, action: InventoryAction) -> Option<&Capture> {
+    fn visible(&self, action: InventoryAction) -> Option<&Capture> {
         match action {
             InventoryAction::Hidden => None,
             InventoryAction::Invalidate => self.current.as_ref().filter(|capture| {
@@ -89,6 +104,142 @@ impl DisplayInventoryCache {
             }),
             InventoryAction::Observe => self.current.as_ref(),
         }
+    }
+}
+
+/// App and Engine hold the same main-thread Rc. There is one actual
+/// Observer/continuity stream, never a renderer-local second native query
+/// authority. Reentrant borrow failure marks an independent invalidation bit
+/// before returning; no stale projection or native capability escapes.
+#[derive(Default)]
+pub(crate) struct SharedDisplayInventory {
+    cache: RefCell<DisplayInventoryCache>,
+    action: Cell<InventoryAction>,
+    qa_live: Cell<bool>,
+    pending_invalidation: Cell<bool>,
+}
+
+impl SharedDisplayInventory {
+    pub(crate) fn refresh(
+        &self,
+        action: InventoryAction,
+        qa_live: bool,
+        continuity_lost: bool,
+        mtm: MainThreadMarker,
+    ) -> bool {
+        self.refresh_policy_with(action, qa_live, continuity_lost, |observer| observer.capture(mtm))
+    }
+
+    fn refresh_policy_with(
+        &self,
+        action: InventoryAction,
+        qa_live: bool,
+        continuity_lost: bool,
+        observe: impl FnOnce(&mut Observer) -> Capture,
+    ) -> bool {
+        // Set the gates BEFORE borrowing the cache, even if a nested native
+        // read currently holds the Observer. Only App changes this policy.
+        let action_changed = self.action.replace(action) != action;
+        let qa_live = qa_live && action == InventoryAction::Hidden;
+        let qa_changed = self.qa_live.replace(qa_live) != qa_live;
+        let changed = self.refresh_current_with(action, continuity_lost, observe);
+        action_changed || qa_changed || changed
+    }
+
+    fn refresh_current_with(
+        &self,
+        action: InventoryAction,
+        continuity_lost: bool,
+        observe: impl FnOnce(&mut Observer) -> Capture,
+    ) -> bool {
+        if self.action.get() != action {
+            self.pending_invalidation.set(true);
+            return true;
+        }
+        let Ok(mut cache) = self.cache.try_borrow_mut() else {
+            self.pending_invalidation.set(true);
+            return true;
+        };
+        let pending = self.pending_invalidation.replace(false);
+        let changed = cache.refresh_with(action, continuity_lost || pending, observe);
+        // A reentrant policy change or cached getter while the read was in
+        // progress cannot bless the old result. A fresh allowed observation
+        // must reacquire continuity after the pending invalidation.
+        if self.action.get() != action {
+            self.pending_invalidation.set(true);
+        }
+        changed || pending || self.pending_invalidation.get()
+    }
+
+    /// Synchronous no-native hide before a recovery/migration/install gate
+    /// or after final shutdown. It remains hidden until App admits refresh.
+    pub(crate) fn hide(&self) -> bool {
+        self.refresh_policy_with(InventoryAction::Hidden, false, true, |_| {
+            unreachable!("hidden cache does not observe")
+        })
+    }
+
+    /// NativeGate's fresh pre-install/post-decode revalidation. The only
+    /// current policy that can ask the Observer is Observe; no renderer may
+    /// change policy, and this is not called per frame or by a UI getter.
+    pub(crate) fn capture_current(&self, mtm: MainThreadMarker) -> Option<Capture> {
+        if self.action.get() != InventoryAction::Observe {
+            return None;
+        }
+        let changed = self.refresh_current_with(InventoryAction::Observe, false, |observer| observer.capture(mtm));
+        if changed {
+            crate::ui::changed();
+        }
+        self.current()
+    }
+
+    /// Cached current snapshot shared by both App and Engine. No native read.
+    pub(crate) fn current(&self) -> Option<Capture> {
+        self.visible(self.action.get())
+    }
+
+    pub(super) fn visible(&self, action: InventoryAction) -> Option<Capture> {
+        if self.action.get() != action || self.pending_invalidation.get() {
+            return None;
+        }
+        let Ok(cache) = self.cache.try_borrow() else {
+            self.pending_invalidation.set(true);
+            return None;
+        };
+        cache.visible(action).cloned()
+    }
+
+    /// Cached-only exact authority comparison for renderer lifecycle and
+    /// status. Never clone the inventory, query macOS, or permit a pending
+    /// reentrant invalidation to bless an old accepted planner.
+    pub(crate) fn matches_current(&self, expected: &Capture) -> bool {
+        if self.action.get() != InventoryAction::Observe || self.pending_invalidation.get() {
+            return false;
+        }
+        let Ok(cache) = self.cache.try_borrow() else {
+            self.pending_invalidation.set(true);
+            return false;
+        };
+        cache.visible(InventoryAction::Observe) == Some(expected)
+            && self.action.get() == InventoryAction::Observe
+            && !self.pending_invalidation.get()
+    }
+
+    /// Retiring stale planner generations also invalidates shared continuity
+    /// so a later exact observation reacquires a fresh epoch. No native read.
+    pub(crate) fn mark_render_invalidation(&self) {
+        self.pending_invalidation.set(true);
+    }
+
+    pub(crate) fn qa_live_allowed(&self) -> bool {
+        if self.action.get() != InventoryAction::Hidden || !self.qa_live.get() || self.pending_invalidation.get() {
+            return false;
+        }
+        if self.cache.try_borrow().is_err() {
+            self.pending_invalidation.set(true);
+            return false;
+        }
+        true
     }
 }
 
@@ -116,9 +267,10 @@ mod tests {
 
     #[test]
     fn inventory_gate_exhaustive_never_observes_native_when_isolated_busy_asleep_or_locked() {
-        for mask in 0_u16..256 {
+        for mask in 0_u16..512 {
             let facts = InventoryFacts {
                 native_profile: mask & 1 != 0,
+                qa_profile: mask & 256 != 0,
                 staging: mask & 2 != 0,
                 install_reserved: mask & 4 != 0,
                 storage_or_recovery: mask & 8 != 0,
@@ -134,8 +286,53 @@ mod tests {
             } else {
                 InventoryAction::Observe
             };
-            assert_eq!(facts.action(), expected, "mask {mask:#010b}");
+            assert_eq!(facts.action(), expected, "mask {mask:#011b}");
+            assert_eq!(facts.qa_live_allowed(), mask == 256, "QA gate mask {mask:#011b}");
         }
+    }
+
+    #[test]
+    fn shared_reentry_or_policy_change_never_reuses_previous_capture_or_qa_capability() {
+        let shared = SharedDisplayInventory::default();
+        let physical = physical_only();
+        let forbidden = |_: &mut Observer| -> Capture { panic!("native read while held") };
+        assert!(shared.current().is_none());
+        assert!(!shared.qa_live_allowed());
+        assert!(shared.refresh_policy_with(InventoryAction::Hidden, true, false, forbidden));
+        assert!(shared.qa_live_allowed());
+        {
+            let _borrow = shared.cache.borrow_mut();
+            assert!(!shared.qa_live_allowed());
+            assert!(shared.pending_invalidation.get());
+            assert!(shared.current().is_none());
+        }
+        assert!(!shared.qa_live_allowed());
+        assert!(shared.refresh_policy_with(InventoryAction::Hidden, true, false, forbidden));
+        assert!(shared.qa_live_allowed());
+        assert!(shared.refresh_policy_with(InventoryAction::Observe, false, false, |_| physical.clone()));
+        assert_eq!(shared.current(), Some(physical.clone()));
+        assert!(shared.matches_current(&physical));
+        assert!(!shared.qa_live_allowed());
+        // A native read can receive a nested session/hold invalidation. It
+        // must not publish the stale capture to renderer/UI on return.
+        assert!(shared.refresh_current_with(InventoryAction::Observe, false, |_| {
+            assert!(shared.hide());
+            assert!(shared.current().is_none());
+            physical.clone()
+        }));
+        assert_eq!(shared.action.get(), InventoryAction::Hidden);
+        assert!(shared.pending_invalidation.get());
+        assert!(shared.current().is_none());
+        assert!(!shared.qa_live_allowed());
+        assert!(shared.refresh_policy_with(InventoryAction::Observe, false, false, |_| physical.clone()));
+        assert!(!shared.pending_invalidation.get());
+        assert!(shared.matches_current(&physical));
+        shared.mark_render_invalidation();
+        assert!(!shared.matches_current(&physical));
+        assert!(shared.current().is_none());
+        assert!(shared.refresh_policy_with(InventoryAction::Observe, false, false, |_| physical.clone()));
+        assert!(shared.matches_current(&physical));
+        assert_eq!(shared.current(), Some(physical));
     }
 
     #[test]

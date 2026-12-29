@@ -5,6 +5,10 @@ use crate::model::{Assignment, Availability, Item, Library, LockAssignment};
 use serde_json::json;
 use uuid::Uuid;
 
+const A: &str = "12345678-abcd-4abc-8abc-000000000001";
+const B: &str = "12345678-abcd-4abc-8abc-000000000002";
+const INHERITED: &str = "12345678-abcd-4abc-8abc-000000000003";
+
 fn id(value: u128) -> Uuid {
     Uuid::from_u128(value)
 }
@@ -48,8 +52,8 @@ fn base() -> Library {
         item(4, None, 19.0, Availability::Available), // preview-only
     ];
     lib.placement.safe_default = Some(id(1));
-    lib.placement.safe.insert("A".into(), id(1));
-    lib.placement.safe.insert("B".into(), id(1));
+    lib.placement.safe.insert(A.into(), id(1));
+    lib.placement.safe.insert(B.into(), id(1));
     lib
 }
 
@@ -60,20 +64,18 @@ fn explicit_local_frame_of_same_or_different_item_never_changes_actual_desktop_t
     for local in [id(1), id(2), id(3), id(4), id(999)] {
         lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
         lib.placement.shortcut_lock_back = Some(LockAssignment { item: local, time: 12.0 });
-        assert_eq!(desktop_still_choice(&lib, "A", true, true), Some((id(1), 1.25)));
-        assert_eq!(desktop_still_choice(&lib, "B", false, false), Some((id(1), 1.25)));
-        assert!(!protected_space(&lib, "A", false));
-        assert!(!lib.blanked("A"));
+        assert_eq!(desktop_still_choice(&lib, A), Some((id(1), 1.25)));
+        assert_eq!(desktop_still_choice(&lib, B), Some((id(1), 1.25)));
+        assert!(!protected_space(&lib, A));
+        assert!(!lib.blanked(A));
     }
 
     lib.placement.default.item = None;
     for local in [id(1), id(2), id(3), id(4), id(999)] {
         lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
-        for (reveal, unlocked) in [(true, true), (true, false), (false, true), (false, false)] {
-            assert_eq!(desktop_still_choice(&lib, "A", reveal, unlocked), None);
-            assert!(!protected_space(&lib, "A", reveal));
-            assert!(!lib.blanked("A"));
-        }
+        assert_eq!(desktop_still_choice(&lib, A), None);
+        assert!(!protected_space(&lib, A));
+        assert!(!lib.blanked(A));
     }
 }
 
@@ -84,8 +86,8 @@ fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_
         for tick in 0..96 {
             let mut original = base();
             original.placement.default = assignment(next(&mut bits));
-            original.placement.spaces.insert("A".into(), assignment(next(&mut bits)));
-            original.placement.spaces.insert("B".into(), assignment(next(&mut bits)));
+            original.placement.spaces.insert(A.into(), assignment(next(&mut bits)));
+            original.placement.spaces.insert(B.into(), assignment(next(&mut bits)));
             let choices = [
                 None,
                 Some(LockAssignment { item: id(1), time: 59.0 }),
@@ -99,22 +101,59 @@ fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_
                 edited.placement.lock = local;
                 edited.placement.shortcut_lock_back =
                     choices[usize::try_from(next(&mut bits) % u64::try_from(choices.len()).unwrap()).unwrap()];
-                for space in ["A", "B", "inherited"] {
+                for space in [A, B, INHERITED] {
                     assert_eq!(edited.blanked(space), original.blanked(space), "seed {seed:x} tick {tick}");
-                    for (reveal, unlocked) in [(true, true), (true, false), (false, true), (false, false)] {
-                        assert_eq!(
-                            desktop_still_choice(&edited, space, reveal, unlocked),
-                            desktop_still_choice(&original, space, reveal, unlocked),
-                            "seed {seed:x} tick {tick} space {space}",
-                        );
-                        assert_eq!(
-                            protected_space(&edited, space, reveal),
-                            protected_space(&original, space, reveal),
-                            "seed {seed:x} tick {tick} protection {space}",
-                        );
-                    }
+                    assert_eq!(
+                        desktop_still_choice(&edited, space),
+                        desktop_still_choice(&original, space),
+                        "seed {seed:x} tick {tick} space {space}",
+                    );
+                    assert_eq!(
+                        protected_space(&edited, space),
+                        protected_space(&original, space),
+                        "seed {seed:x} tick {tick} protection {space}",
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
+    let mut lib = base();
+    let raw = A.to_ascii_uppercase();
+    lib.placement.default.item = Some(id(1));
+    lib.placement.spaces.insert(raw.clone(), Assignment { item: Some(id(2)), ..Default::default() });
+    lib.placement.safe.insert(raw.clone(), id(1));
+    lib.placement.lock = Some(LockAssignment { item: id(2), time: 57.0 });
+    assert!(protected_space(&lib, &raw));
+    assert_eq!(desktop_still_choice(&lib, &raw), Some((id(1), 1.25)));
+    // A native still may not reveal the private source even if the local
+    // preview saved that very frame and no public candidate is available.
+    for entry in &mut lib.items {
+        if entry.id == id(1) || entry.id == id(4) {
+            entry.availability = Availability::Unavailable;
+        }
+    }
+    assert!(protected_space(&lib, &raw));
+    assert_eq!(desktop_still_choice(&lib, &raw), None);
+    for entry in &mut lib.items {
+        if entry.id == id(1) || entry.id == id(4) {
+            entry.availability = Availability::Available;
+        }
+    }
+    // A conflicting canonical alias must not activate either persisted
+    // spelling. Keep both historical rows, resolving only the global origin.
+    lib.placement.spaces.insert(A.to_string(), Assignment { item: Some(id(4)), ..Default::default() });
+    for space in [raw.as_str(), A] {
+        assert!(!protected_space(&lib, space));
+        assert_eq!(desktop_still_choice(&lib, space), Some((id(1), 1.25)));
+    }
+    lib.placement.default.item = None;
+    for space in [raw.as_str(), A] {
+        assert!(!protected_space(&lib, space));
+        assert_eq!(desktop_still_choice(&lib, space), None);
+    }
+    assert_eq!(lib.placement.spaces.len(), 2);
 }

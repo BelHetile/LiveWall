@@ -19,7 +19,16 @@ const LONGEST: u32 = 16_384;
 impl ImageNode {
     pub fn new(path: &str, screen: u32) -> Option<Self> {
         let limit = screen.saturating_mul(SCREENS).min(LONGEST);
+        Self::new_limited(path, limit, usize::MAX)
+    }
+
+    pub(super) fn new_limited(path: &str, limit: u32, budget: usize) -> Option<Self> {
         let (image, (width, height)) = crate::media::orient::upright_image(std::path::Path::new(path), limit)?;
+        super::multi_live::retained_pixel_bytes(
+            CGImage::bytes_per_row(Some(&image)),
+            CGImage::height(Some(&image)),
+            budget,
+        )?;
         let size = Size::new(f64::from(width), f64::from(height));
         return Some(Self { size, layers: LayerSet::default(), image });
     }

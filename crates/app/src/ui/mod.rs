@@ -23,7 +23,7 @@ mod sidebar;
 mod signin;
 mod stage;
 mod state;
-pub(crate) use state::ScopeTicket;
+pub(crate) use state::{PrimaryScopeTicket, ScopeTicket};
 pub(crate) mod status_popover;
 mod storage_ui;
 mod toolbar;
@@ -76,7 +76,11 @@ fn progress_poll_needed(busy: bool, visible: [bool; 3]) -> bool {
 // It never calls a native topology adapter or schedules another timer.
 fn visible_monitor_inventory(page: Page) -> monitor_inventory::Inventory {
     if page == Page::Desks {
-        app::with(|app| monitor_inventory::Inventory::project(app.display_inventory())).unwrap_or_default()
+        app::with(|app| {
+            let snapshot = app.display_live_projection();
+            monitor_inventory::Inventory::project_live(snapshot.capture.as_ref(), snapshot.live.as_deref())
+        })
+        .unwrap_or_default()
     } else {
         monitor_inventory::Inventory::default()
     }
@@ -223,11 +227,23 @@ impl Ui {
     /// target clears the selected wallpaper before it can be applied to a
     /// different desktop. A queued menu/drag never uses a new ordinal.
     fn prepare_scope_projection(&mut self, next: &view::Library) -> bool {
-        let scope = state::remap_scope(self.filter.scope, &self.library.spaces, &next.spaces);
-        let explicit =
-            self.inspector.target.and_then(|scope| state::remap_scope(scope, &self.library.spaces, &next.spaces));
+        let same_primary = self
+            .library
+            .primary_ticket
+            .as_ref()
+            .zip(next.primary_ticket.as_ref())
+            .is_some_and(|(old, new)| old.display == new.display);
+        let remap = |scope| {
+            if scope == Scope::All || same_primary {
+                state::remap_scope(scope, &self.library.spaces, &next.spaces)
+            } else {
+                None
+            }
+        };
+        let scope = remap(self.filter.scope);
+        let explicit = self.inspector.target.and_then(remap);
         let target_lost = scope.is_none() || (self.inspector.target.is_some() && explicit.is_none());
-        if self.library.spaces != next.spaces {
+        if self.library.spaces != next.spaces || self.library.primary_ticket != next.primary_ticket {
             self.desk_choices = None;
         }
         self.filter.scope = scope.unwrap_or(Scope::All);
@@ -627,7 +643,7 @@ impl Ui {
     fn artwork_plan(&self) -> (Vec<ItemId>, usize) {
         let page = self.pages.page;
         let item_id = |index: usize| self.library.items.get(index).map(|item| item.id);
-        let desktop = self.library.effective(self.library.current).and_then(item_id);
+        let desktop = self.library.current_wallpaper().and_then(item_id);
         let tint = self.values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true);
         let selected = self.selected.filter(|_| matches!(page, Page::Library | Page::Stage)).and_then(item_id);
         let mut ids = Vec::new();
@@ -635,7 +651,7 @@ impl Ui {
         if page != Page::Stage || tint {
             ids.extend(desktop);
         }
-        if page != Page::Stage {
+        if page != Page::Stage && self.library.primary_scope_available {
             ids.extend(self.library.next_playlist_item);
         }
         let viewport = match page {
@@ -1219,10 +1235,6 @@ pub fn changed() {
         PENDING.store(false, Ordering::SeqCst);
         update(Ui::reload);
     });
-}
-
-fn selected_index() -> Option<usize> {
-    return UI.with_borrow(|ui| ui.as_ref().and_then(|ui| ui.selected));
 }
 
 fn selected_id() -> Option<ItemId> {

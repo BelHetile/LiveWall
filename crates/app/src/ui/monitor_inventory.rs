@@ -7,10 +7,12 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSColor, NSLayoutAttribute, NSLineBreakMode, NSStackView, NSTextField, NSView};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
+use crate::app::PublicLiveTargetStatus;
+use crate::engine::LiveTargetState;
 use crate::i18n::{Arg, text, tr, trf};
 use crate::platform::multi_display::{Capture, NativeRefusal};
 use crate::platform::multi_display_planner::{
-    self as planner, DisplayKey, DisplayObservation, Geometry, Refusal, SpaceKey,
+    self as planner, DisplayKey, DisplayObservation, Geometry, Refusal, SpaceKey, VerifiedSpaceKey,
 };
 use crate::ui::palette::Theme;
 use crate::ui::widgets::{self, Weight};
@@ -35,7 +37,7 @@ enum SpaceStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Support {
-    PrimaryOnly,
+    PrimaryDetected,
     SecondaryDetected,
     Refused(Refusal),
     PhysicalOnly,
@@ -69,6 +71,32 @@ impl Backing {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExpectedSpace {
+    Verified(String),
+    RuntimeDefaultOnly,
+}
+
+impl ExpectedSpace {
+    fn matches(&self, reported: Option<&str>) -> bool {
+        match self {
+            Self::Verified(raw) => reported == Some(raw.as_str()),
+            Self::RuntimeDefaultOnly => reported.is_none(),
+        }
+    }
+}
+
+// Generic revision equality allows independent deterministic tests without
+// exposing or fabricating an adapter-owned TopologyRevision constructor.
+#[derive(Clone, Copy)]
+struct LiveReport<'a, R> {
+    display: &'a str,
+    space: Option<&'a str>,
+    primary: bool,
+    state: LiveTargetState,
+    revision: Option<R>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Monitor {
     // Internal display identity distinguishes observations; never a label,
@@ -78,7 +106,9 @@ struct Monitor {
     backing: Option<Backing>,
     desktops: Option<usize>,
     space: SpaceStatus,
+    current: Option<ExpectedSpace>,
     support: Support,
+    live: Option<LiveTargetState>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -122,10 +152,25 @@ fn planner_reason(reason: Refusal) -> &'static str {
 
 fn support_label(support: Support) -> &'static str {
     match support {
-        Support::PrimaryOnly => "Primary display renderer only",
-        Support::SecondaryDetected => "Detected only · Secondary rendering unavailable",
+        Support::PrimaryDetected => "Primary display detected",
+        Support::SecondaryDetected => "Secondary display detected",
         Support::Refused(reason) => planner_reason(reason),
         Support::PhysicalOnly => "Physical display observed; Space topology unavailable.",
+    }
+}
+
+fn live_state_label(state: Option<LiveTargetState>) -> &'static str {
+    match state {
+        None => "Live overlay status unavailable.",
+        Some(LiveTargetState::Empty) => "No playable live wallpaper.",
+        Some(LiveTargetState::UnsupportedMaterial) => "Wallpaper type unsupported on this display.",
+        Some(LiveTargetState::UnsupportedAssignment) => {
+            "Independent playlist assignment on this display is unavailable."
+        }
+        Some(LiveTargetState::Waiting) => "Preparing live overlay…",
+        Some(LiveTargetState::Attached) => "Live overlay attached.",
+        Some(LiveTargetState::Unavailable) => "Requested live overlay unavailable.",
+        Some(LiveTargetState::Protected) => "Protected wallpaper status hidden.",
     }
 }
 
@@ -165,7 +210,9 @@ impl Inventory {
                         backing: Some(backing),
                         desktops: None,
                         space: SpaceStatus::Unverified,
+                        current: None,
                         support: Support::PhysicalOnly,
+                        live: None,
                     }],
                 };
             }
@@ -175,6 +222,63 @@ impl Inventory {
             return Self::refused(NativeRefusal::WireInvalid);
         }
         Self::verified(&capture.displays)
+    }
+
+    /// The App supplies an atomic, privacy-redacted snapshot. Defensively
+    /// join the reports again against this exact accepted topology revision,
+    /// physical key, raw current Space, and primary role. No report can
+    /// create a monitor, target, render claim or individual control.
+    pub(super) fn project_live(capture: Option<&Capture>, reports: Option<&[PublicLiveTargetStatus]>) -> Self {
+        let mut inventory = Self::project(capture);
+        if let (Some(capture), Some(reports)) = (capture, reports) {
+            inventory.apply_reports(
+                capture.revision,
+                reports.iter().map(|report| LiveReport {
+                    display: &report.display,
+                    space: report.space.as_deref(),
+                    primary: report.primary,
+                    state: report.state,
+                    revision: Some(report.revision),
+                }),
+            );
+        }
+        inventory
+    }
+
+    fn apply_reports<'a, R: Copy + Eq>(
+        &mut self,
+        revision: Option<R>,
+        reports: impl IntoIterator<Item = LiveReport<'a, R>>,
+    ) {
+        // Missing/stale output is unknown, never inherited from a previous
+        // physical identity or rendered item. Validate all reports first.
+        for monitor in &mut self.monitors {
+            monitor.live = None;
+        }
+        let Some(revision) = revision else { return };
+        if !matches!(self.observation, Observation::Complete | Observation::Partial) {
+            return;
+        }
+        let mut matched = Vec::with_capacity(self.monitors.len());
+        for report in reports {
+            if report.revision != Some(revision) || matched.len() >= self.monitors.len() {
+                return;
+            }
+            let Some(index) = self.monitors.iter().position(|monitor| monitor.key.as_str() == report.display) else {
+                return;
+            };
+            let monitor = &self.monitors[index];
+            if monitor.primary != report.primary
+                || monitor.current.as_ref().is_none_or(|space| !space.matches(report.space))
+                || matched.iter().any(|(previous, _)| *previous == index)
+            {
+                return;
+            }
+            matched.push((index, report.state));
+        }
+        for (index, state) in matched {
+            self.monitors[index].live = Some(state);
+        }
     }
 
     fn verified(displays: &[DisplayObservation]) -> Self {
@@ -187,17 +291,15 @@ impl Inventory {
             let Some(key) = DisplayKey::parse(&display.physical_uuid) else {
                 return Self::refused(NativeRefusal::PlanInvalid);
             };
-            let (support, desktops, space) = if let Some(reason) = plan.refusals.get(&key) {
-                (Support::Refused(*reason), None, SpaceStatus::Unverified)
+            let (support, desktops, space, current) = if let Some(reason) = plan.refusals.get(&key) {
+                (Support::Refused(*reason), None, SpaceStatus::Unverified, None)
             } else {
                 let surfaces: Vec<_> = plan.surfaces.values().filter(|spec| spec.key.display == key).collect();
-                let space = match surfaces.iter().find(|spec| spec.active).map(|spec| &spec.key.space) {
-                    Some(SpaceKey::Verified(_)) => SpaceStatus::VerifiedCurrent,
-                    Some(SpaceKey::RuntimeDefaultOnly) => SpaceStatus::RuntimeDefaultOnly,
-                    None => SpaceStatus::NoActiveUserSpace,
-                };
-                let support = if display.primary { Support::PrimaryOnly } else { Support::SecondaryDetected };
-                (support, Some(surfaces.len()), space)
+                let active = surfaces.iter().find(|spec| spec.active).map(|spec| &spec.key.space);
+                let raw = display.topology.as_ref().and_then(|topology| topology.current.raw_uuid.as_deref());
+                let (space, current) = observed_current(active, raw);
+                let support = if display.primary { Support::PrimaryDetected } else { Support::SecondaryDetected };
+                (support, Some(surfaces.len()), space, current)
             };
             monitors.push(Monitor {
                 key,
@@ -205,7 +307,9 @@ impl Inventory {
                 backing: Backing::from_geometry(display.geometry),
                 desktops,
                 space,
+                current,
                 support,
+                live: None,
             });
         }
         // Primary first, then stable physical identity; ordinals are only
@@ -223,17 +327,17 @@ impl Inventory {
             || tr("Display count unavailable"),
             |count| trf("Connected displays: %ld", &[Arg::Int(i64::try_from(count).unwrap_or(0))]),
         );
-        trf("Primary display only · %@ · Local Lock Preview", &[text(count)])
+        trf("%@ · Live overlay status · Local Lock Preview", &[text(count)])
     }
 
     fn notice(&self) -> &'static str {
         match self.observation {
             Observation::Unknown => "Display inventory has not been verified.",
             Observation::Complete => {
-                "Detected displays are listed for information. Rendering and assignments remain primary-display only."
+                "Detected displays and current live overlays are shown separately. Individual monitor assignments are not available."
             }
             Observation::Partial => {
-                "Some display topologies could not be verified. No secondary display assignments are enabled."
+                "Some display topologies could not be verified. Individual monitor assignments are not available."
             }
             Observation::PhysicalOnly(_) => "One physical display observed; Space topology unavailable.",
             Observation::Refused(reason) => native_reason(reason),
@@ -244,6 +348,9 @@ impl Inventory {
         let mut lines = vec![(tr("Display Inventory"), true), (tr(self.notice()), false)];
         if let Observation::PhysicalOnly(reason) = self.observation {
             lines.push((tr(native_reason(reason)), false));
+        }
+        if self.connected.is_some_and(|count| count > 1) && self.monitors.iter().any(|monitor| monitor.live.is_some()) {
+            lines.push((tr("Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged."), false));
         }
         for (index, monitor) in self.monitors.iter().enumerate() {
             let label = if monitor.primary {
@@ -262,10 +369,33 @@ impl Inventory {
                 details.push(tr(space_label(monitor.space)));
             }
             details.push(tr(support_label(monitor.support)));
+            if monitor.current.is_some() {
+                details.push(tr(live_state_label(monitor.live)));
+                if monitor.support == Support::SecondaryDetected && monitor.live.is_some() {
+                    details.push(tr("Secondary live overlays support images and GIFs only."));
+                }
+            }
             lines.push((label, true));
             lines.push((details.join(" · "), false));
         }
         lines
+    }
+}
+
+fn observed_current(active: Option<&SpaceKey>, raw: Option<&str>) -> (SpaceStatus, Option<ExpectedSpace>) {
+    match active {
+        Some(SpaceKey::Verified(key)) => {
+            if let Some(raw) = raw.filter(|raw| VerifiedSpaceKey::parse(raw).as_ref() == Some(key)) {
+                (SpaceStatus::VerifiedCurrent, Some(ExpectedSpace::Verified(raw.to_owned())))
+            } else {
+                (SpaceStatus::Unverified, None)
+            }
+        }
+        Some(SpaceKey::RuntimeDefaultOnly) if raw == Some("") => {
+            (SpaceStatus::RuntimeDefaultOnly, Some(ExpectedSpace::RuntimeDefaultOnly))
+        }
+        Some(SpaceKey::RuntimeDefaultOnly) => (SpaceStatus::Unverified, None),
+        None => (SpaceStatus::NoActiveUserSpace, None),
     }
 }
 
@@ -394,10 +524,10 @@ mod tests {
         assert_eq!(inventory, Inventory::verified(&[second, first]));
         assert_eq!(inventory.connected, Some(2));
         assert_eq!(inventory.observation, Observation::Complete);
-        assert_eq!(inventory.monitors[0].support, Support::PrimaryOnly);
+        assert_eq!(inventory.monitors[0].support, Support::PrimaryDetected);
         assert_eq!(inventory.monitors[1].support, Support::SecondaryDetected);
         assert_eq!(inventory.monitors[0].backing, Some(Backing { width: 2560, height: 1440, scale: 2.0 }));
-        assert_eq!(support_label(Support::SecondaryDetected), "Detected only · Secondary rendering unavailable");
+        assert_eq!(support_label(Support::SecondaryDetected), "Secondary display detected");
     }
 
     #[test]
@@ -411,7 +541,7 @@ mod tests {
         assert_eq!(after.connected, Some(2));
         assert_eq!(before.monitors[0].key, after.monitors[1].key);
         assert_eq!(before.monitors[1].key, after.monitors[0].key);
-        assert_eq!(after.monitors[0].support, Support::PrimaryOnly);
+        assert_eq!(after.monitors[0].support, Support::PrimaryDetected);
         assert_eq!(after.monitors[1].support, Support::SecondaryDetected);
     }
 
@@ -510,8 +640,21 @@ mod tests {
             let key = support_label(Support::Refused(reason));
             assert_ne!(strings.get(key), key);
         }
-        for support in [Support::PrimaryOnly, Support::SecondaryDetected, Support::PhysicalOnly] {
+        for support in [Support::PrimaryDetected, Support::SecondaryDetected, Support::PhysicalOnly] {
             let key = support_label(support);
+            assert_ne!(strings.get(key), key);
+        }
+        for state in [
+            None,
+            Some(LiveTargetState::Empty),
+            Some(LiveTargetState::UnsupportedMaterial),
+            Some(LiveTargetState::UnsupportedAssignment),
+            Some(LiveTargetState::Waiting),
+            Some(LiveTargetState::Attached),
+            Some(LiveTargetState::Unavailable),
+            Some(LiveTargetState::Protected),
+        ] {
+            let key = live_state_label(state);
             assert_ne!(strings.get(key), key);
         }
         for status in [
@@ -523,6 +666,119 @@ mod tests {
             let key = space_label(status);
             assert_ne!(strings.get(key), key);
         }
+    }
+
+    fn report(display: &DisplayObservation, state: LiveTargetState, revision: u64) -> LiveReport<'_, u64> {
+        LiveReport {
+            display: &display.physical_uuid,
+            space: display.topology.as_ref().and_then(|topology| topology.current.raw_uuid.as_deref()),
+            primary: display.primary,
+            state,
+            revision: Some(revision),
+        }
+    }
+
+    fn unknown_live(inventory: &Inventory) -> bool {
+        inventory.monitors.iter().all(|monitor| monitor.live.is_none())
+    }
+
+    #[test]
+    fn exact_live_join_distinguishes_actual_attachment_from_secondary_unsupported() {
+        let primary = screen(100, 1, true, 11);
+        let secondary = screen(200, 2, false, 21);
+        let mut inventory = Inventory::verified(&[secondary.clone(), primary.clone()]);
+        assert!(unknown_live(&inventory));
+        let before = inventory.monitors.clone();
+        let first = report(&primary, LiveTargetState::Attached, 7);
+        let second = report(&secondary, LiveTargetState::UnsupportedMaterial, 7);
+        inventory.apply_reports(Some(7), [second, first]);
+        assert_eq!(inventory.connected, Some(2));
+        assert_eq!(inventory.monitors[0].live, Some(LiveTargetState::Attached));
+        assert_eq!(inventory.monitors[1].live, Some(LiveTargetState::UnsupportedMaterial));
+        assert_eq!(live_state_label(inventory.monitors[0].live), "Live overlay attached.");
+        assert_eq!(live_state_label(inventory.monitors[1].live), "Wallpaper type unsupported on this display.");
+        // Renderer output never modifies the B physical inventory.
+        inventory.apply_reports(Some(7), []);
+        assert_eq!(inventory.monitors, before);
+    }
+
+    #[test]
+    fn missing_stale_duplicate_or_malformed_reports_clear_prior_live_status() {
+        let primary = screen(100, 1, true, 11);
+        // Space UUID has a letter so the case-only raw alias really differs.
+        let secondary = screen(200, 2, false, 26);
+        let mut inventory = Inventory::verified(&[primary.clone(), secondary.clone()]);
+        let first = report(&primary, LiveTargetState::Attached, 7);
+        let second = report(&secondary, LiveTargetState::Waiting, 7);
+        // Missing second report is unknown, never no assignment.
+        inventory.apply_reports(Some(7), [first]);
+        assert_eq!(inventory.monitors[0].live, Some(LiveTargetState::Attached));
+        assert!(inventory.monitors[1].live.is_none());
+        let alias = secondary.topology.as_ref().unwrap().current.raw_uuid.as_ref().unwrap().to_ascii_uppercase();
+        assert_ne!(second.space, Some(alias.as_str()));
+        let malformed = [
+            LiveReport { revision: Some(6), ..second },
+            LiveReport { revision: None, ..second },
+            LiveReport { display: "not-an-observed-display", ..second },
+            LiveReport { space: Some(alias.as_str()), ..second },
+            LiveReport { space: None, ..second },
+            LiveReport { primary: true, ..second },
+            first,
+        ];
+        for invalid in malformed {
+            inventory.apply_reports(Some(7), [first, second]);
+            assert_eq!(inventory.monitors[0].live, Some(LiveTargetState::Attached));
+            inventory.apply_reports(Some(7), [first, invalid]);
+            assert!(unknown_live(&inventory));
+        }
+        inventory.apply_reports(Some(7), [first, second]);
+        inventory.apply_reports(None::<u64>, [first, second]);
+        assert!(unknown_live(&inventory));
+    }
+
+    #[test]
+    fn primary_change_and_refused_display_cannot_receive_old_live_report() {
+        let mut primary = screen(100, 1, true, 11);
+        let mut secondary = screen(200, 2, false, 21);
+        let first = (primary.physical_uuid.clone(), primary.topology.as_ref().unwrap().current.raw_uuid.clone());
+        let mut inventory = Inventory::verified(&[primary.clone(), secondary.clone()]);
+        inventory.apply_reports(Some(7), [report(&primary, LiveTargetState::Attached, 7)]);
+        assert_eq!(inventory.monitors[0].live, Some(LiveTargetState::Attached));
+        primary.primary = false;
+        secondary.primary = true;
+        inventory = Inventory::verified(&[primary.clone(), secondary.clone()]);
+        let stale = LiveReport {
+            display: &first.0,
+            space: first.1.as_deref(),
+            primary: true,
+            state: LiveTargetState::Attached,
+            revision: Some(7),
+        };
+        inventory.apply_reports(Some(8), [stale]);
+        assert!(unknown_live(&inventory));
+        inventory.apply_reports(Some(7), [stale]);
+        assert!(unknown_live(&inventory)); // even equal revision cannot repair wrong role
+        secondary.mirrored = true;
+        inventory = Inventory::verified(&[primary.clone(), secondary.clone()]);
+        inventory.apply_reports(Some(8), [report(&secondary, LiveTargetState::Attached, 8)]);
+        assert!(unknown_live(&inventory));
+    }
+
+    #[test]
+    fn runtime_default_only_requires_absent_reported_space_and_protected_is_generic() {
+        let mut primary = screen(100, 1, true, 11);
+        let topology = primary.topology.as_mut().unwrap();
+        topology.current.raw_uuid = Some(String::new());
+        topology.spaces[0].raw_uuid = Some(String::new());
+        let mut inventory = Inventory::verified(&[primary.clone()]);
+        let raw_empty = report(&primary, LiveTargetState::Attached, 7);
+        inventory.apply_reports(Some(7), [raw_empty]);
+        assert!(unknown_live(&inventory));
+        let protected = LiveReport { space: None, state: LiveTargetState::Protected, ..raw_empty };
+        inventory.apply_reports(Some(7), [protected]);
+        assert_eq!(inventory.monitors[0].live, Some(LiveTargetState::Protected));
+        assert_eq!(live_state_label(inventory.monitors[0].live), "Protected wallpaper status hidden.");
+        assert_eq!(inventory.monitors[0].space, SpaceStatus::RuntimeDefaultOnly);
     }
 
     #[test]

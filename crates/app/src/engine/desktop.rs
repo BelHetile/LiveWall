@@ -7,21 +7,27 @@ use objc2_foundation::NSTimer;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Event;
+use crate::engine::multi_live::NativeGate;
 use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
 use crate::engine::{artifacts, display};
 use crate::model::{Item, ItemId};
 use crate::paths::Paths;
+use crate::platform::desktop as ffi;
+#[cfg(test)]
+use crate::platform::spaces;
 use crate::platform::{cancel_timer, schedule_timer};
-use crate::platform::{desktop as ffi, spaces};
 use uuid::Uuid;
 
 const SWAP_VERSION: u32 = 1;
-const VERIFY_INTERVAL: f64 = 0.1;
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+const VERIFY_INTERVAL: f64 = 0.5;
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTORE_POLL: Duration = Duration::from_millis(50);
 
 const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavailable in staging.";
+
+const MULTI_NATIVE_WARNING: &str =
+    "System desktop artwork is unchanged while exact single-screen native authority is unverified.";
 
 const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop still updates for that Space are unavailable.";
 
@@ -43,6 +49,7 @@ fn identity_warning(mode: Mode, targets: &[Target]) -> Option<&'static str> {
 // A legacy path can only be cleared after every currently known display
 // has independently identifiable User Spaces. Empty or duplicate raw
 // identifiers, fallback topology, and incomplete lists are not evidence.
+#[cfg(test)]
 fn exact_user_spaces(topology: &spaces::Topology) -> Option<BTreeSet<&str>> {
     if topology.fallback {
         return None;
@@ -117,10 +124,17 @@ impl Default for SwapState {
     }
 }
 
-fn rekey_recorded(mode: Mode, recorded: BTreeMap<String, Original>) -> BTreeMap<String, Original> {
-    // Legacy version 1 stored only the logical Space as its map key. The
-    // original already records its actual display ID, so no restore target is lost.
-    recorded.into_values().map(|original| (surface_key(mode, original.display_id, &original.space), original)).collect()
+fn rekey_recorded(mode: Mode, recorded: BTreeMap<String, Original>) -> Option<BTreeMap<String, Original>> {
+    // Never collapse distinct historical records onto the same derived key.
+    // An ambiguous legacy manifest stays byte-for-byte untouched on disk.
+    let mut result = BTreeMap::new();
+    for original in recorded.into_values() {
+        let key = surface_key(mode, original.display_id, &original.space);
+        if result.insert(key, original).is_some() {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 fn capture_targets(mode: Mode, recorded: &BTreeMap<String, Original>, targets: &[Target]) -> Vec<Target> {
@@ -206,6 +220,9 @@ pub struct Desktop {
     api: ffi::DesktopApi,
     mode: Mode,
     inert: bool,
+    native_gate: Option<NativeGate>,
+    lease_cursor: std::cell::Cell<usize>,
+    verify_cursor: usize,
     swap_blocked: bool,
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
@@ -253,6 +270,9 @@ impl Desktop {
             api,
             mode,
             inert,
+            native_gate: None,
+            lease_cursor: std::cell::Cell::new(0),
+            verify_cursor: 0,
             swap_blocked: false,
             owned: root_paths(owned),
             private: root_paths(private),
@@ -271,6 +291,46 @@ impl Desktop {
 
     fn unavailable(&self) -> bool {
         self.inert || crate::staging_active()
+    }
+
+    /// Only the old separately verified single-screen route can issue an
+    /// ordinary native desktop setter. This is not a new native lease release
+    /// or the dedicated static lane's authority. Unissued deferred attempts
+    /// may be discarded, issued records and durable leases must remain.
+    pub(super) fn set_native_gate(&mut self, gate: Option<NativeGate>) {
+        let suspended = gate.is_none();
+        let was_suspended = self.native_gate.is_none();
+        self.native_gate = gate;
+        if suspended {
+            self.deferred.clear();
+            if !self.static_lane.held() {
+                cancel_timer(self.timer.take());
+                self.verify_started = None;
+            }
+        } else if was_suspended && !self.pending.is_empty() {
+            self.verify_started = Some(Instant::now());
+            self.schedule();
+        }
+    }
+
+    pub(super) fn native_suspended(&self) -> bool {
+        self.native_gate.is_none()
+    }
+
+    fn fresh_native(&self, mtm: MainThreadMarker) -> bool {
+        !self.unavailable() && !self.static_lane.held() && self.native_gate.as_ref().is_some_and(|gate| gate.fresh(mtm))
+    }
+
+    pub(super) fn native_targets(&self) -> Vec<Target> {
+        self.native_gate.as_ref().and_then(|gate| gate.exact_targets(self.mode)).unwrap_or_default()
+    }
+
+    fn physical_matches(&self, target: &Target, raw_uuid: &str) -> bool {
+        self.native_gate.as_ref().is_some_and(|gate| gate.physical_matches(target.display_id, raw_uuid))
+    }
+
+    fn fresh_target(&self, mtm: MainThreadMarker, target: &Target) -> bool {
+        self.can_request(target) && self.fresh_native(mtm)
     }
 
     pub fn recover(&mut self, mtm: MainThreadMarker) {
@@ -293,9 +353,18 @@ impl Desktop {
             }
         };
         tracing::info!(surfaces = state.surfaces.len(), "restoring desktop pictures from a previous run");
+        let Some(recorded) = rekey_recorded(state.mode, state.surfaces) else {
+            self.swap_blocked = true;
+            self.last_error =
+                Some("Desktop original identities are ambiguous; system wallpaper changes are suspended.".into());
+            tracing::warn!("preserving ambiguous historical desktop original manifest");
+            return;
+        };
         self.mode = state.mode;
-        self.recorded = rekey_recorded(state.mode, state.surfaces);
-        let _ = self.send_originals(mtm);
+        self.recorded = recorded;
+        if !self.native_suspended() {
+            let _ = self.send_originals(mtm);
+        }
     }
 
     pub fn update(
@@ -305,7 +374,16 @@ impl Desktop {
         stills: &BTreeMap<String, String>,
         force: bool,
     ) {
-        if self.unavailable() || self.static_lane.held() || self.artifacts.is_none() || self.swap_blocked {
+        if self.unavailable()
+            || self.native_suspended()
+            || self.static_lane.held()
+            || self.artifacts.is_none()
+            || self.swap_blocked
+        {
+            return;
+        }
+        if !self.fresh_native(mtm) {
+            self.set_native_gate(None);
             return;
         }
         self.observe_leases(mtm);
@@ -338,12 +416,12 @@ impl Desktop {
         });
     }
 
-    pub(super) fn screen_mode(&self) -> bool {
-        self.mode == Mode::Screen
-    }
-
     pub(super) fn can_request(&self, target: &Target) -> bool {
-        !self.unavailable() && !self.static_lane.held() && setter_space(self.mode, &target.space)
+        !self.unavailable()
+            && !self.native_suspended()
+            && !self.static_lane.held()
+            && setter_space(self.mode, &target.space)
+            && self.native_gate.as_ref().is_some_and(|gate| gate.target(target, self.mode))
     }
 
     pub(super) fn static_baseline_status(&self) -> StaticBaselineStatus {
@@ -425,14 +503,29 @@ impl Desktop {
     }
 
     pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
-        if self.unavailable() { Some(STAGING_WARNING) } else { identity_warning(self.mode, targets) }
+        if self.unavailable() {
+            Some(STAGING_WARNING)
+        } else if self.native_suspended() {
+            Some(MULTI_NATIVE_WARNING)
+        } else if targets.is_empty() {
+            Some(SPACE_IDENTITY_WARNING)
+        } else {
+            identity_warning(self.mode, targets)
+        }
     }
 
     fn lease_target(&self, mtm: MainThreadMarker, target: &Target) -> Option<artifacts::LeaseTarget> {
+        if !self.can_request(target) {
+            return None;
+        }
+        let uuid = display::lease_uuid(mtm, target.display_id)?;
+        if !self.physical_matches(target, &uuid) {
+            return None;
+        }
         Some(artifacts::LeaseTarget {
             mode: self.mode,
             display_id: target.display_id,
-            display_uuid: display::lease_uuid(mtm, target.display_id)?,
+            display_uuid: uuid,
             space: target.space.clone(),
             default_authority: None,
         })
@@ -465,7 +558,7 @@ impl Desktop {
     /// Only actual readback on the same display and Space can release a
     /// predecessor. No timeout, lack of a screen, or missing URL is a release.
     pub(super) fn observe_leases(&self, mtm: MainThreadMarker) {
-        if self.unavailable() || self.static_lane.held() {
+        if self.unavailable() || self.native_suspended() || self.static_lane.held() {
             return;
         }
         let Some(store) = &self.artifacts else {
@@ -474,73 +567,92 @@ impl Desktop {
         let Ok(pending) = store.pending() else {
             return;
         };
-        for (target, attempt) in pending {
-            if target.default_authority.is_some()
-                || target.mode != self.mode
-                || !exact_space_uuid(&target.space)
-                || display::lease_uuid(mtm, target.display_id).as_ref() != Some(&target.display_uuid)
-            {
-                continue;
+        // Filter exact current authority in memory before any native query.
+        // One eligible target per invocation, stable advancing cursor; no
+        // deadline/omission is ever an affirmative lease release.
+        let eligible: Vec<_> = pending
+            .into_iter()
+            .filter(|(target, _)| {
+                let actual = Target { display_id: target.display_id, space: target.space.clone() };
+                target.default_authority.is_none()
+                    && target.mode == self.mode
+                    && self.can_request(&actual)
+                    && self.physical_matches(&actual, &target.display_uuid)
+            })
+            .collect();
+        if eligible.is_empty() {
+            self.lease_cursor.set(0);
+            return;
+        }
+        let index = self.lease_cursor.get() % eligible.len();
+        self.lease_cursor.set(index.wrapping_add(1));
+        let (target, attempt) = &eligible[index];
+        let actual = Target { display_id: target.display_id, space: target.space.clone() };
+        if !self.fresh_target(mtm, &actual)
+            || !display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| self.physical_matches(&actual, &uuid))
+        {
+            return;
+        }
+        let observed = match target.mode {
+            Mode::PerSpace => {
+                self.api.copy(target.display_id, &target.space).and_then(|config| ffi::image_path(&config))
             }
-            let observed = match target.mode {
-                Mode::PerSpace => {
-                    self.api.copy(target.display_id, &target.space).and_then(|config| ffi::image_path(&config))
-                }
-                Mode::Screen => {
-                    let topology = crate::platform::spaces::Cgs::load().topology(&target.display_uuid);
-                    if topology.fallback || topology.current != target.space {
-                        continue;
-                    }
-                    ffi::screen_path(mtm, target.display_id)
-                }
-            };
-            if let Some(observed) = observed.filter(|observed| attempt.expected.as_ref() == Some(observed))
-                && let Err(error) = store.confirm(&target, attempt.token, &observed)
-            {
-                tracing::warn!(%error,"retaining unresolved artwork lease");
-            }
+            Mode::Screen => ffi::screen_path(mtm, target.display_id),
+        };
+        if let Some(observed) = observed.filter(|observed| attempt.expected.as_ref() == Some(observed))
+            && self.fresh_target(mtm, &actual)
+            && display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| self.physical_matches(&actual, &uuid))
+            && let Err(error) = store.confirm(target, attempt.token, &observed)
+        {
+            tracing::warn!(%error,"retaining unresolved artwork lease");
         }
     }
 
     pub(super) fn exact_readbacks(&self, mtm: MainThreadMarker) -> Option<std::collections::HashSet<String>> {
-        // NSScreen fallback cannot verify every inactive Space. Do not infer
-        // that any legacy file was released from a single visible screen.
         if self.unavailable()
+            || self.native_suspended()
             || self.static_lane.held()
             || self.swap_blocked
             || self.mode != Mode::PerSpace
             || !self.pending.is_empty()
             || !self.deferred.is_empty()
+            || !self.fresh_native(mtm)
         {
             return None;
         }
-        let displays = display::lease_displays(mtm)?;
-        if displays.is_empty() {
-            return None;
-        }
+        let targets = self.native_gate.as_ref()?.exact_targets(Mode::PerSpace)?;
         let mut known = BTreeSet::new();
         let mut observed = std::collections::HashSet::new();
-        let cgs = crate::platform::spaces::Cgs::load();
-        for (id, uuid) in &displays {
-            let topology = cgs.topology(uuid);
-            for space in exact_user_spaces(&topology)? {
-                let config = self.api.copy(*id, space)?;
-                let path = ffi::image_path(&config)?;
-                known.insert((*id, uuid.clone(), space.to_owned()));
-                if let Ok(canonical) = Path::new(&path).canonicalize() {
-                    observed.insert(canonical.to_string_lossy().into_owned());
-                }
-                observed.insert(path);
+        for target in &targets {
+            let uuid = display::lease_uuid(mtm, target.display_id)?;
+            if !self.can_request(target) || !self.physical_matches(target, &uuid) {
+                return None;
             }
+            let physical = crate::platform::multi_display_planner::DisplayKey::parse(&uuid)?;
+            if !known.insert((target.display_id, physical, target.space.clone())) {
+                return None;
+            }
+            let config = self.api.copy(target.display_id, &target.space)?;
+            let path = ffi::image_path(&config)?;
+            if let Ok(canonical) = Path::new(&path).canonicalize() {
+                observed.insert(canonical.to_string_lossy().into_owned());
+            }
+            observed.insert(path);
         }
-        if known.is_empty()
+        if known.len() != targets.len()
+            || known.is_empty()
             || self.recorded.values().any(|original| {
                 original
                     .display_uuid
                     .as_ref()
-                    .is_none_or(|uuid| !known.contains(&(original.display_id, uuid.clone(), original.space.clone())))
+                    .and_then(|uuid| crate::platform::multi_display_planner::DisplayKey::parse(uuid))
+                    .is_none_or(|physical| !known.contains(&(original.display_id, physical, original.space.clone())))
             })
         {
+            return None;
+        }
+        let store = self.artifacts.as_ref()?;
+        if !store.all_lease_targets_observed(Mode::PerSpace, &known).ok()? || !self.fresh_native(mtm) {
             return None;
         }
         Some(observed)
@@ -582,10 +694,16 @@ impl Desktop {
         }
         let before = self.recorded.clone();
         for target in needed {
+            if !self.fresh_target(mtm, &target) {
+                continue;
+            }
             let surface = target.key(self.mode);
             let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
                 continue;
             };
+            if !self.physical_matches(&target, &display_uuid) {
+                continue;
+            }
             let original = match self.mode {
                 Mode::PerSpace => match self.api.copy(target.display_id, &target.space) {
                     Some(config) => Original {
@@ -613,6 +731,9 @@ impl Desktop {
             if is_owned(&original, &self.owned) {
                 // An owned leftover is not a verified foreign original for
                 // this display/Space. Never borrow another surface's wallpaper.
+                continue;
+            }
+            if !self.fresh_target(mtm, &target) {
                 continue;
             }
             self.recorded.insert(surface, original);
@@ -646,14 +767,16 @@ impl Desktop {
     }
 
     fn send(&mut self, mtm: MainThreadMarker, target: &Target, still: String) {
-        if !self.can_request(target) {
+        if !self.fresh_target(mtm, target) {
             return;
         }
         let surface = target.key(self.mode);
         let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
             return;
         };
-        if self.recorded.get(&surface).is_none_or(|original| !captured_identity(original, target, &display_uuid)) {
+        if !self.physical_matches(target, &display_uuid)
+            || self.recorded.get(&surface).is_none_or(|original| !captured_identity(original, target, &display_uuid))
+        {
             // Legacy or recycled numeric display IDs do not authorize a new
             // system wallpaper change. Preserve the unresolved original.
             return;
@@ -661,6 +784,9 @@ impl Desktop {
         let neutral = self.artifacts.as_ref().is_some_and(|store| store.is_neutral(&still));
         let artifact = (!neutral).then(|| still.clone());
         if !self.begin_lease(mtm, target, artifact, Some(still.clone())) {
+            return;
+        }
+        if !self.fresh_target(mtm, target) {
             return;
         }
         match self.mode {
@@ -688,6 +814,9 @@ impl Desktop {
         if (self.pending.is_empty() && !self.static_lane.needs_tick()) || self.timer.is_some() {
             return;
         }
+        if !self.pending.is_empty() && self.verify_started.is_none() {
+            self.verify_started = Some(Instant::now());
+        }
         let interval = if self.static_lane.needs_tick() { 0.25 } else { VERIFY_INTERVAL };
         self.timer = Some(schedule_timer(interval, true, || Event::DesktopVerify));
     }
@@ -706,25 +835,41 @@ impl Desktop {
             }
             return;
         }
-        self.observe_leases(mtm);
-        let timed_out = self.verify_started.is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
-        let settled: Vec<String> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| timed_out || self.read_back(mtm, pending).as_deref() == Some(pending.still.as_str()))
-            .map(|(surface, _)| surface.clone())
-            .collect();
-        if timed_out {
-            tracing::warn!(pending = settled.len(), "desktop picture takeover unconfirmed");
+        if !self.fresh_native(mtm) {
+            self.set_native_gate(None);
+            return;
         }
-        for surface in settled {
+        let timed_out = self.verify_started.is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
+        if timed_out {
+            tracing::warn!(pending = self.pending.len(), "desktop picture takeover remains unconfirmed");
+            cancel_timer(self.timer.take());
+            self.verify_started = None;
+            self.deferred.clear(); // unissued intentions only; retain issued pending and ledger
+            return;
+        }
+        self.observe_leases(mtm);
+        if self.pending.is_empty() {
+            self.stop_verify();
+            return;
+        }
+        let index = self.verify_cursor % self.pending.len();
+        self.verify_cursor = index.wrapping_add(1);
+        let Some((surface, pending)) = self.pending.iter().nth(index).map(|(key, value)| (key.clone(), value.clone()))
+        else {
+            return;
+        };
+        let target = Target { display_id: pending.display_id, space: pending.space.clone() };
+        let confirmed = self
+            .lease_target(mtm, &target)
+            .is_some_and(|lease| self.artifacts.as_ref().is_some_and(|store| store.confirmed(&lease, &pending.still)))
+            && self.fresh_target(mtm, &target);
+        if confirmed {
             self.pending.remove(&surface);
             if let Some((target, still)) = self.deferred.remove(&surface) {
                 self.send(mtm, &target, still);
             }
         }
         if self.pending.is_empty() {
-            tracing::info!("desktop picture verification window finished");
             self.stop_verify();
         }
     }
@@ -734,15 +879,6 @@ impl Desktop {
         self.verify_started = None;
         self.pending.clear();
         self.deferred.clear();
-    }
-
-    fn read_back(&self, mtm: MainThreadMarker, pending: &Pending) -> Option<String> {
-        return match self.mode {
-            Mode::PerSpace => {
-                self.api.copy(pending.display_id, &pending.space).and_then(|config| ffi::image_path(&config))
-            }
-            Mode::Screen => ffi::screen_path(mtm, pending.display_id),
-        };
     }
 
     pub fn restore(&mut self, mtm: MainThreadMarker) {
@@ -756,19 +892,41 @@ impl Desktop {
             self.stop_verify();
             return;
         }
+        if !self.fresh_native(mtm) {
+            self.set_native_gate(None);
+            return;
+        }
         self.stop_verify();
         if self.swap_blocked || self.artifacts.is_none() {
             return;
         }
         let restored = self.send_originals(mtm);
+        if !self.fresh_native(mtm) {
+            self.set_native_gate(None);
+            return;
+        }
         // A disconnected display or unconfirmed/superseded lease is not a
         // confirmed restoration. Preserve its exact original for a later run.
+        let gate = self.native_gate.clone();
+        let mode = self.mode;
         self.recorded.retain(|key, original| {
+            let target = Target { display_id: original.display_id, space: original.space.clone() };
+            if !gate.as_ref().is_some_and(|gate| {
+                gate.target(&target, mode)
+                    && original
+                        .display_uuid
+                        .as_deref()
+                        .is_some_and(|uuid| gate.physical_matches(original.display_id, uuid))
+            }) {
+                return true;
+            }
             if !setter_space(self.mode, &original.space) {
                 return true; // ambiguous prior original is evidence, not a restored target
             }
             let leased = self.artifacts.as_ref().is_none_or(|store| {
-                store.has_target_lease(self.mode, original.display_id, &original.space).unwrap_or(true)
+                store
+                    .has_target_lease(self.mode, original.display_id, original.display_uuid.as_deref(), &original.space)
+                    .unwrap_or(true)
             });
             leased || (!restored.contains(key) && !is_owned(original, &self.owned))
         });
@@ -797,6 +955,13 @@ impl Desktop {
             .and_then(|store| store.private_targets().ok())
             .unwrap_or_default()
             .into_iter()
+            .filter(|target| {
+                let actual = Target { display_id: target.display_id, space: target.space.clone() };
+                target.default_authority.is_none()
+                    && target.mode == self.mode
+                    && self.can_request(&actual)
+                    && self.physical_matches(&actual, &target.display_uuid)
+            })
             .map(|target| surface_key(target.mode, target.display_id, &target.space))
             .collect()
     }
@@ -807,11 +972,19 @@ impl Desktop {
         keys.extend(self.applied.iter().filter(|(_, still)| private(still)).map(|(space, _)| space.clone()));
         keys.extend(self.pending.iter().filter(|(_, pending)| private(&pending.still)).map(|(space, _)| space.clone()));
         keys.extend(self.deferred.iter().filter(|(_, (_, still))| private(still)).map(|(space, _)| space.clone()));
-        keys.into_iter().collect()
+        keys.into_iter()
+            .filter(|key| {
+                self.recorded.get(key).is_some_and(|original| {
+                    let target = Target { display_id: original.display_id, space: original.space.clone() };
+                    self.can_request(&target)
+                        && original.display_uuid.as_deref().is_some_and(|uuid| self.physical_matches(&target, uuid))
+                })
+            })
+            .collect()
     }
 
     pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
-        if self.unavailable() || self.static_lane.held() {
+        if self.unavailable() || self.native_suspended() || self.static_lane.held() || !self.fresh_native(mtm) {
             return;
         }
         let Protection { targets, spaces, safe, neutral } = protection;
@@ -840,8 +1013,8 @@ impl Desktop {
                     || self.applied.contains_key(space)
                     || self.pending.contains_key(space)
                     || target.or(captured.as_ref()).is_some_and(|target| {
-                        self.artifacts.as_ref().is_some_and(|store| {
-                            store.safe_target_already_requested(self.mode, target.display_id, &target.space)
+                        self.lease_target(mtm, target).is_some_and(|lease| {
+                            self.artifacts.as_ref().is_some_and(|store| store.safe_target_already_requested(&lease))
                         })
                     }))
             {
@@ -897,7 +1070,7 @@ impl Desktop {
     }
 
     pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
-        if self.unavailable() || self.static_lane.held() {
+        if self.unavailable() || self.native_suspended() || self.static_lane.held() || !self.fresh_native(mtm) {
             return;
         }
         for space in spaces {
@@ -953,13 +1126,13 @@ impl Desktop {
 
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         let target = Target { space: original.space.clone(), display_id: original.display_id };
-        if !self.can_request(&target) {
+        if !self.fresh_target(mtm, &target) {
             return false;
         }
         let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
             return false;
         };
-        if !captured_identity(original, &target, &display_uuid) {
+        if !self.physical_matches(&target, &display_uuid) || !captured_identity(original, &target, &display_uuid) {
             return false;
         }
         match self.mode {
@@ -973,6 +1146,9 @@ impl Desktop {
                 if !self.begin_lease(mtm, &target, None, original.url.clone()) {
                     return false;
                 }
+                if !self.fresh_target(mtm, &target) {
+                    return false;
+                }
                 if !self.api.set(original.display_id, &config, &original.space) {
                     return false;
                 }
@@ -981,6 +1157,9 @@ impl Desktop {
             }
             Mode::Screen => original.url.as_deref().is_some_and(|url| {
                 if !self.begin_lease(mtm, &target, None, Some(url.to_owned())) {
+                    return false;
+                }
+                if !self.fresh_target(mtm, &target) {
                     return false;
                 }
                 let sent = ffi::screen_set(mtm, original.display_id, url).is_ok();
@@ -995,7 +1174,7 @@ impl Desktop {
     fn await_restore(&self, mtm: MainThreadMarker, originals: &[Original]) {
         let deadline = Instant::now() + RESTORE_TIMEOUT;
         loop {
-            let confirmed = originals.iter().all(|original| self.restored(mtm, original));
+            let confirmed = originals.iter().all(|original| Instant::now() < deadline && self.restored(mtm, original));
             if confirmed || Instant::now() >= deadline {
                 return;
             }
@@ -1005,16 +1184,17 @@ impl Desktop {
 
     fn restored(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         let target = Target { space: original.space.clone(), display_id: original.display_id };
-        if !self.can_request(&target)
-            || !display::lease_uuid(mtm, target.display_id)
-                .is_some_and(|uuid| captured_identity(original, &target, &uuid))
+        if !self.fresh_target(mtm, &target)
+            || !display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| {
+                self.physical_matches(&target, &uuid) && captured_identity(original, &target, &uuid)
+            })
         {
             return false;
         }
         let Some(url) = &original.url else {
             return false;
         };
-        return match self.mode {
+        let matched = match self.mode {
             Mode::PerSpace => self
                 .api
                 .copy(original.display_id, &original.space)
@@ -1024,6 +1204,7 @@ impl Desktop {
                 ffi::screen_path(mtm, original.display_id).is_some_and(|value| value.as_str() == url.as_str())
             }
         };
+        matched && self.fresh_target(mtm, &target)
     }
 
     fn persist(&self) -> bool {
@@ -1050,13 +1231,17 @@ impl Desktop {
                 surfaces: Vec::new(),
             };
         }
+        let fresh = self.fresh_native(mtm);
         let mut surfaces = Vec::new();
         for target in targets {
             let surface = target.key(self.mode);
-            let original = self.recorded.get(&surface);
-            let blocked = !self.can_request(target);
-            // An opaque native token may return some URL but cannot identify
-            // this Space. Do not present it as that surface's actual picture.
+            let identity = if fresh { self.lease_target(mtm, target) } else { None };
+            let blocked = identity.is_none();
+            let original = identity.as_ref().and_then(|identity| {
+                self.recorded
+                    .get(&surface)
+                    .filter(|original| captured_identity(original, target, &identity.display_uuid))
+            });
             let current = if blocked {
                 None
             } else {
@@ -1067,18 +1252,13 @@ impl Desktop {
                     Mode::Screen => ffi::screen_path(mtm, target.display_id),
                 }
             };
-            let requested = self.applied.get(&surface);
+            let requested = original.and_then(|_| self.applied.get(&surface));
             let owned = !blocked
                 && requested.is_some_and(|path| current.as_ref() == Some(path))
-                && original.is_some_and(|original| {
-                    display::lease_uuid(mtm, target.display_id)
-                        .is_some_and(|uuid| captured_identity(original, target, &uuid))
-                })
-                && !(self.mode == Mode::Screen && target.space == "*")
-                && self.lease_target(mtm, target).is_some_and(|identity| {
+                && identity.as_ref().is_some_and(|identity| {
                     self.artifacts
                         .as_ref()
-                        .is_some_and(|store| requested.is_some_and(|path| store.confirmed(&identity, path)))
+                        .is_some_and(|store| requested.is_some_and(|path| store.confirmed(identity, path)))
                 });
             surfaces.push(SurfaceStatus {
                 space: target.space.clone(),
@@ -1096,11 +1276,26 @@ impl Desktop {
                 },
             });
         }
+        let final_fresh = fresh && self.fresh_native(mtm);
+        if !final_fresh {
+            for surface in &mut surfaces {
+                surface.captured = false;
+                surface.original_url = None;
+                surface.taken_at = None;
+                surface.current = None;
+                surface.blocked_reason = Some(SurfaceBlockReason::UnverifiedSpaceIdentity);
+                surface.state = SurfaceState::Idle;
+            }
+        }
         return DesktopReport {
             mode: self.mode,
             per_space_available: self.api.per_space(),
             locked: self.locked,
-            error: self.last_error.clone().or_else(|| self.identity_warning(targets).map(str::to_owned)),
+            error: if self.native_suspended() || !final_fresh {
+                Some(MULTI_NATIVE_WARNING.into())
+            } else {
+                self.last_error.clone().or_else(|| self.identity_warning(targets).map(str::to_owned))
+            },
             surfaces,
         };
     }
@@ -1275,13 +1470,31 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_historical_rekey_refuses_instead_of_overwriting_original() {
+        let one = original("raw-space");
+        let mut two = one.clone();
+        two.display_id = one.display_id.saturating_add(1);
+        assert!(
+            rekey_recorded(
+                Mode::PerSpace,
+                BTreeMap::from([("old-a".into(), one.clone()), ("old-b".into(), two.clone())])
+            )
+            .is_none()
+        );
+        assert_eq!(
+            rekey_recorded(Mode::Screen, BTreeMap::from([("old-a".into(), one), ("old-b".into(), two)])).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
     fn fallback_screen_capture_apply_and_legacy_recovery_are_display_specific() {
         let first = Target { space: "*".into(), display_id: 17 };
         let second = Target { space: "*".into(), display_id: 42 };
         let first_original = Original { display_id: 17, url: Some("/first.jpg".into()), ..original("*") };
         let second_original = Original { display_id: 42, url: Some("/second.jpg".into()), ..original("*") };
         let mode = Mode::Screen;
-        let mut recorded = rekey_recorded(mode, BTreeMap::from([(String::from("*"), first_original.clone())]));
+        let mut recorded = rekey_recorded(mode, BTreeMap::from([(String::from("*"), first_original.clone())])).unwrap();
         assert_eq!(recorded.get(&first.key(mode)), Some(&first_original));
         assert_ne!(first.key(mode), second.key(mode));
         assert_eq!(capture_targets(mode, &recorded, &[first.clone(), second.clone()]), vec![second.clone()]);
@@ -1297,7 +1510,7 @@ mod tests {
         assert_eq!(originals.len(), 2);
         assert!(originals.contains(&first_original));
         assert!(originals.contains(&second_original));
-        assert_eq!(rekey_recorded(mode, recorded.clone()), recorded);
+        assert_eq!(rekey_recorded(mode, recorded.clone()).unwrap(), recorded);
     }
 
     #[test]

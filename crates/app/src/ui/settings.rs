@@ -487,34 +487,36 @@ impl LockFollowRows {
     fn sync(&self) {
         let info = crate::app::with(|app| {
             let follow = app.library().placement.lock.is_none();
-            let (spaces, current) = app.desktops();
-            let source = app.library().effective_wallpaper(
-                spaces.get(current).map(String::as_str),
-                app.reveals_desktop(),
-                app.is_unlocked(),
-            );
+            let primary = app.primary_scope_available();
+            let source = app.primary_visible_item().filter(|_| primary);
             let pin = source.is_some_and(|id| {
                 app.source_path_available(id)
                     && app.library().items.iter().any(|item| {
                         item.id == id && item.is_playable() && (app.is_unlocked() || !app.library().is_private(item))
                     })
             });
-            (follow, pin, app.storage_busy())
+            (follow, pin, app.storage_busy(), primary)
         });
-        let Some((follow, pin, busy)) = info else {
+        let Some((follow, pin, busy, primary)) = info else {
             self.action.setEnabled(false);
             return;
         };
-        self.label.setStringValue(&widgets::ns(if follow {
+        let label = if follow && !primary {
+            "Local Lock preview follows the saved default"
+        } else if follow {
             "Local Lock preview follows the desktop"
         } else {
             "Saved local Lock preview"
-        }));
+        };
+        self.label.setStringValue(&widgets::ns(label));
+        self.label.setToolTip(Some(&widgets::ns(label)));
         self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop Preview" }));
         self.action.setTag(isize::from(follow));
         self.action.setEnabled(!busy && (!follow || pin));
         self.action.setToolTip(Some(&widgets::ns(if busy {
             "Storage migration is in progress."
+        } else if follow && !primary {
+            "Current desktop unavailable"
         } else if follow && !pin {
             "Choose a wallpaper first."
         } else if follow {

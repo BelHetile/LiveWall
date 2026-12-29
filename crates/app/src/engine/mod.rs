@@ -12,6 +12,7 @@ pub mod video;
 pub mod window;
 
 mod display;
+mod multi_live;
 mod node;
 mod occlusion;
 mod report;
@@ -35,6 +36,7 @@ use crate::engine::desktop::{Desktop, Mode};
 use crate::engine::display::Display;
 use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
+use crate::engine::multi_live::{LiveMode, MultiLive};
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
 use crate::engine::page::PageNode;
@@ -53,13 +55,23 @@ use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 use crate::tint::Tint;
+pub(crate) use multi_live::LiveTargetState;
+use multi_live::LiveTargetStatus;
 pub(crate) use static_baseline::{StaticBaselinePhase, StaticBaselineStatus};
 pub(crate) use video::{VideoEndState, VideoEndWatch};
+
+#[derive(Clone, Debug)]
+pub(crate) struct LiveScope {
+    pub raw_space: Option<String>,
+    pub primary: bool,
+}
 
 struct Surface {
     window: WallpaperWindow,
     spec: spaces::SurfaceSpec,
     frame: CGRect,
+    scale: f64,
+    presented: bool,
     active: bool,
     item: Option<ItemId>,
 }
@@ -81,6 +93,10 @@ pub struct Engine {
     cgs: spaces::Cgs,
     topology: spaces::Topology,
     display: Display,
+    multi_live: MultiLive,
+    native_recovery_pending: bool,
+    artwork_limits: std::collections::BTreeMap<ItemId, u32>,
+    legacy_current: Option<String>,
     surfaces: HashMap<SurfaceKey, Surface>,
     tint: Tint,
     nodes: HashMap<ItemId, Node>,
@@ -120,9 +136,10 @@ impl Engine {
         mtm: MainThreadMarker,
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
     ) -> Self {
         let effects = if crate::staging_active() { Effects::Staging } else { Effects::Native };
-        Self::with_effects(mtm, paths, owner, effects)
+        Self::with_effects(mtm, paths, owner, effects, shared)
     }
 
     /// The caller can construct this only after the staging bundle/fixture
@@ -133,8 +150,9 @@ impl Engine {
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
         _profile: &crate::staging::VerifiedProfile,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
     ) -> Self {
-        Self::with_effects(mtm, paths, owner, Effects::Staging)
+        Self::with_effects(mtm, paths, owner, Effects::Staging, shared)
     }
 
     /// Reopened production reservation: do not resolve native adapters or
@@ -143,8 +161,9 @@ impl Engine {
         mtm: MainThreadMarker,
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
     ) -> Self {
-        Self::with_effects(mtm, paths, owner, Effects::UpdateHold)
+        Self::with_effects(mtm, paths, owner, Effects::UpdateHold, shared)
     }
 
     pub(super) fn update_held(&self) -> bool {
@@ -156,6 +175,7 @@ impl Engine {
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
         effects: Effects,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
     ) -> Self {
         let inert = effects != Effects::Native;
         let (cgs, display, topology) = if inert {
@@ -175,12 +195,17 @@ impl Engine {
             paths.control_dir().join("Wallpapers"),
         ]);
         let artifacts = owner.map(|(control, owner)| artifacts::Store::new(control, paths, owner));
+        let multi_live = MultiLive::for_profile(paths, !inert, shared);
         let desktop = if inert {
             Desktop::staging()
         } else {
             let api = crate::platform::desktop::DesktopApi::load();
             let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
             let mut desktop = Desktop::new(mode, owned_paths, private, artifacts.clone());
+            // App publishes positively verified current policy/authority only
+            // after startup. Load old records now; no setter until first fresh
+            // eligible strict single-screen sync below.
+            desktop.set_native_gate(None);
             desktop.recover(mtm);
             desktop
         };
@@ -192,6 +217,10 @@ impl Engine {
             cgs,
             topology,
             display,
+            multi_live,
+            native_recovery_pending: !inert,
+            artwork_limits: std::collections::BTreeMap::new(),
+            legacy_current: None,
             surfaces: HashMap::new(),
             tint: Tint::Original,
             nodes: HashMap::new(),
@@ -217,7 +246,23 @@ impl Engine {
         self.effects != Effects::Native || crate::staging_active()
     }
 
+    /// A shared cache change is not permission to keep old live bindings or
+    /// install a replacement. Retire our exact resources and require a new
+    /// App observation/sync; no native capture/setter in this guard.
+    pub(super) fn retire_if_live_authority_lost(&mut self) -> bool {
+        if self.staging_unsupported()
+            || self.multi_live.mode() == LiveMode::Unverified
+            || self.multi_live.authority_current()
+        {
+            return false;
+        }
+        self.multi_live.mark_render_invalidation();
+        self.invalidate_live_authority();
+        true
+    }
+
     pub(crate) fn set_tint(&mut self, tint: Tint) {
+        self.retire_if_live_authority_lost();
         if self.tint != tint {
             self.tint = tint;
             for surface in self.surfaces.values().filter(|surface| surface.item.is_some()) {
@@ -232,14 +277,77 @@ impl Engine {
             self.unlocked = playback.unlocked;
             return;
         }
+        self.refresh_live_topology(library, false);
+        self.apply_reconciled(library, playback, None, &HashMap::new(), true);
+    }
+
+    fn refresh_live_topology(&mut self, library: &Library, fresh: bool) {
         self.refresh();
-        let plan = spaces::plan(&self.topology);
-        for action in spaces::diff(&self.existing(), &plan) {
-            self.apply_action(action);
+        let legacy_changed = self.multi_live.refresh(self.mtm, &self.display, fresh);
+        self.desktop.set_native_gate(self.multi_live.native_gate());
+        if self.native_recovery_pending && !self.desktop.native_suspended() {
+            self.native_recovery_pending = false;
+            self.desktop.recover(self.mtm);
         }
-        self.reposition();
-        self.refresh_active();
-        self.reapply(library, playback, None);
+        // Retire old generations (including inactive/reconfigured targets)
+        // before any new window, layer or decoder can be installed.
+        let retire: Vec<_> = self
+            .surfaces
+            .keys()
+            .filter(|key| self.multi_live.retire_before_install(key, legacy_changed))
+            .cloned()
+            .collect();
+        for key in retire {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
+        self.legacy_current =
+            if self.multi_live.legacy() { self.cgs.exact_current_user(&self.display.uuid) } else { None };
+        if self.multi_live.legacy() {
+            let has_public = library.effective_wallpaper_for_verified_legacy(None, false, false).is_some();
+            let plan: Vec<_> = self
+                .legacy_current
+                .as_ref()
+                .filter(|_| has_public)
+                .map(|raw| spaces::SurfaceSpec { key: SurfaceKey::new(raw), space_id: None, can_join_all: false })
+                .into_iter()
+                .collect();
+            let actions = spaces::diff(&self.existing(), &plan);
+            let (retire, install): (Vec<_>, Vec<_>) =
+                actions.into_iter().partition(|action| matches!(action, spaces::Action::Remove(_)));
+            for action in retire {
+                self.apply_action(action);
+            }
+            self.prune_orphans();
+            for action in install {
+                self.apply_action(action);
+            }
+            self.reposition();
+        }
+    }
+
+    /// Physical lock/sleep/session discontinuity: remove new typed live
+    /// contexts before a queued callback/reapply can touch them. The caller
+    /// may reacquire only by fresh `sync` after the system is ready again.
+    pub(crate) fn invalidate_live_authority(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
+        self.desktop.set_native_gate(None);
+        self.legacy_current = None;
+        if !self.multi_live.invalidate() {
+            return;
+        }
+        let keys: Vec<_> = self.surfaces.keys().cloned().collect();
+        for key in keys {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
+        self.catcher.take();
+        self.watch.take();
+        self.held = false;
+        self.playing = 0;
+        self.occlusion.clear();
     }
 
     pub fn reapply(
@@ -258,16 +366,90 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
         scoped: &HashMap<String, transition::ResolvedTransition>,
     ) {
+        self.retire_if_live_authority_lost();
+        let legacy_change = self.multi_live.legacy()
+            && library.effective_wallpaper_for_verified_legacy(None, false, false).is_some_and(|id| {
+                self.surfaces.is_empty()
+                    || self.surfaces.iter().any(|(key, surface)| {
+                        surface.item != Some(id)
+                            || self.nodes.get(&id).is_none_or(|node| node.layers().layer(key).is_none())
+                    })
+            });
+        let install = !self.staging_unsupported()
+            && (legacy_change
+                || self.multi_live.candidates().any(|candidate| {
+                    let key = candidate.key();
+                    let selected =
+                        self.scope_item(library, candidate, playback.reveal, playback.unlocked).filter(|id| {
+                            library
+                                .items
+                                .iter()
+                                .find(|item| item.id == *id)
+                                .is_some_and(|item| candidate.accepts(item.kind))
+                        });
+                    selected.is_some_and(|id| {
+                        self.surfaces.get(&key).is_none_or(|surface| {
+                            surface.item != Some(id)
+                                || self.nodes.get(&id).is_none_or(|node| node.layers().layer(&key).is_none())
+                        })
+                    })
+                }));
+        if install {
+            self.refresh_live_topology(library, true);
+        }
+        self.apply_reconciled(library, playback, transition, scoped, install);
+    }
+
+    fn apply_reconciled(
+        &mut self,
+        library: &Library,
+        playback: &Playback,
+        transition: Option<&transition::ResolvedTransition>,
+        scoped: &HashMap<String, transition::ResolvedTransition>,
+        install: bool,
+    ) {
         self.reveal = playback.reveal;
         self.unlocked = playback.unlocked;
-        if self.staging_unsupported() {
+        if self.staging_unsupported() || self.retire_if_live_authority_lost() {
             return;
         }
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
-            self.apply_assignments(library, transition.is_some() || !scoped.is_empty(), playback.reveal);
+            let multiple = self.multi_live.mode() == LiveMode::VerifiedMultiple;
+            if multiple {
+                self.finish_transitions_over(|_| true);
+            }
+            self.reconcile_live_windows(library, playback.reveal, install);
+            self.refresh_artwork_demand(library, playback.reveal);
+            self.apply_assignments(library, !multiple && (transition.is_some() || !scoped.is_empty()), playback.reveal);
             self.apply_frames(library);
-            self.begin_transitions(transition, scoped);
+            if multiple {
+                self.begin_transitions(None, &HashMap::new());
+            } else {
+                self.begin_transitions(transition, scoped);
+            }
+            // New verified windows are ordered only after supported media
+            // layers and their own geometry have been attached.
+            if install && self.multi_live.legacy() && !self.surfaces.is_empty() {
+                let mut valid = self.multi_live.revalidate_legacy_install(self.mtm, &self.display);
+                valid &= self.multi_live.legacy()
+                    && self.cgs.exact_current_user(&self.display.uuid) == self.legacy_current
+                    && self.legacy_current.is_some();
+                if !valid {
+                    let keys: Vec<_> = self.surfaces.keys().cloned().collect();
+                    for key in keys {
+                        self.remove_surface(&key);
+                    }
+                    self.prune_orphans();
+                }
+            } else if install && !self.surfaces.is_empty() {
+                // Decode/initial setup can be expensive. Re-bracket the exact
+                // complete topology after it, retire any changed binding before
+                // ordering the app-owned overlays, and do not install again
+                // from this second snapshot or from a delayed callback.
+                self.revalidate_render_bindings();
+            }
+            self.present_live_windows();
         });
         self.update_playback(library, playback);
     }
@@ -291,6 +473,9 @@ impl Engine {
     /// Only the currently visible desktop video is eligible for a loop-end wait.
     /// A preview, invisible Space or the outgoing transition player cannot delay it.
     pub(crate) fn watch_video_end(&self, item: ItemId, token: ItemId) -> Option<video::VideoEndWatch> {
+        if !self.multi_live.authority_current() {
+            return None;
+        }
         let (key, _) = self.surfaces.iter().find(|(_, surface)| surface.active && surface.item == Some(item))?;
         let node = self.nodes.get(&item)?.video()?;
         if !node.shows_frame(key) {
@@ -300,6 +485,9 @@ impl Engine {
     }
 
     pub(crate) fn video_end_state(&self, watch: &video::VideoEndWatch) -> video::VideoEndState {
+        if !self.multi_live.authority_current() {
+            return video::VideoEndState::Invalid;
+        }
         if !self.surfaces.values().any(|surface| surface.active && surface.item == Some(watch.item)) {
             return video::VideoEndState::Invalid;
         }
@@ -310,7 +498,7 @@ impl Engine {
     }
 
     pub fn any_playing(&self) -> bool {
-        return self.playing > 0;
+        self.playing > 0 && self.multi_live.authority_current()
     }
 
     pub fn unloaded(&self, item: ItemId) -> bool {
@@ -340,6 +528,7 @@ impl Engine {
     }
 
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
+        self.retire_if_live_authority_lost();
         if self.staging_unsupported() {
             return;
         }
@@ -428,10 +617,23 @@ impl Engine {
     /// settle. Retain the system desktop's already-applied still bookkeeping.
     pub fn freeze_for_recovery(&mut self) {
         self.desktop.static_baseline_authority_changed();
+        self.desktop.set_native_gate(None);
         self.stop();
+    }
+
+    /// Ordinary shutdown closes our actual live overlays and decoders first.
+    /// Keep a separately verified native restore gate intact until the caller
+    /// attempts the old desktop restore (or refuses/retains its durable debt).
+    pub fn stop(&mut self) {
+        self.stills.cancel_scene_queue();
         self.finish_transitions_over(|_| true);
-        for video in self.nodes.values_mut().filter_map(Node::video_mut) {
-            video.release();
+        for node in self.nodes.values_mut() {
+            match node {
+                Node::Video(video) => video.release(),
+                Node::Scene(scene) => scene.release(),
+                Node::Page(page) => page.close(),
+                _ => {}
+            }
         }
         let keys: Vec<_> = self.surfaces.keys().cloned().collect();
         for key in keys {
@@ -447,20 +649,15 @@ impl Engine {
         self.watch.take();
         self.held = false;
         self.playing = 0;
-    }
-
-    pub fn stop(&mut self) {
-        self.stills.cancel_scene_queue();
-        for node in self.nodes.values_mut() {
-            match node {
-                Node::Scene(scene) => scene.release(),
-                Node::Page(page) => page.close(),
-                _ => {}
-            }
-        }
+        self.legacy_current = None;
+        self.artwork_limits.clear();
+        self.multi_live.invalidate();
     }
 
     pub fn set_property(&mut self, item: ItemId, name: &str, value: &serde_json::Value) {
+        if self.retire_if_live_authority_lost() {
+            return;
+        }
         match self.nodes.get_mut(&item) {
             Some(Node::Scene(scene)) => scene.set_property(name, value),
             Some(Node::Page(page)) => page.set_property(name, value),
@@ -469,6 +666,9 @@ impl Engine {
     }
 
     pub fn on_changed(&mut self, item: ItemId) -> Change {
+        if self.retire_if_live_authority_lost() {
+            return Change::Failed;
+        }
         if self.staging_unsupported() {
             return Change::Nothing;
         }
@@ -484,10 +684,14 @@ impl Engine {
         return change;
     }
 
-    pub fn on_page_tick(&mut self, item: ItemId, token: u64) {
+    pub fn on_page_tick(&mut self, item: ItemId, token: u64) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         if let Some(page) = self.nodes.get_mut(&item).and_then(Node::page_mut) {
             page.tick(token);
         }
+        false
     }
 
     // What is on the screen now and answers to the mouse.
@@ -497,7 +701,7 @@ impl Engine {
     }
 
     fn catch_clicks(&mut self) {
-        if self.staging_unsupported() {
+        if self.retire_if_live_authority_lost() || self.staging_unsupported() {
             return;
         }
         if self.held {
@@ -517,7 +721,7 @@ impl Engine {
     }
 
     pub fn press(&mut self, down: bool) {
-        if self.staging_unsupported() {
+        if self.retire_if_live_authority_lost() || self.staging_unsupported() {
             return;
         }
         self.held = down;
@@ -528,7 +732,7 @@ impl Engine {
     }
 
     pub fn playing_count(&self) -> usize {
-        return self.playing;
+        if self.multi_live.authority_current() { self.playing } else { 0 }
     }
 
     pub fn forget(&mut self, item: ItemId) {
@@ -554,6 +758,9 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         if self.staging_unsupported() {
             return false;
         }
@@ -569,7 +776,8 @@ impl Engine {
         {
             return false;
         }
-        self.reapply(library, playback, None);
+        layer::without_actions(|| self.apply_frames(library));
+        self.update_playback(library, playback);
         let failed = self.problem(item).is_some() && self.begin_waiting(item);
         // An instant transition may have detached the old node after reapply counted it.
         if self.check_cover(item) || failed {
@@ -578,10 +786,11 @@ impl Engine {
         return true;
     }
 
-    pub fn on_gif_tick(&mut self, item: ItemId, token: u64) {
-        if let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) {
-            gif.tick(token);
+    pub fn on_gif_tick(&mut self, item: ItemId, token: u64) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
         }
+        self.nodes.get_mut(&item).and_then(Node::gif_mut).is_some_and(|gif| gif.tick(token))
     }
 
     pub fn spaces(&self) -> &spaces::Topology {
@@ -622,17 +831,348 @@ impl Engine {
                 surface.window.set_frame(frame);
                 surface.frame = frame;
             }
+            surface.scale = self.display.scale;
         }
     }
 
-    fn refresh_active(&mut self) {
-        let active: Vec<(SurfaceKey, bool)> =
-            self.surfaces.keys().map(|key| (key.clone(), self.topology.is_active(&key.space))).collect();
-        for (key, is_active) in active {
-            if let Some(surface) = self.surfaces.get_mut(&key) {
-                surface.active = is_active;
+    /// Current qualified active media demand only, deduplicated and bounded
+    /// by live surfaces. Outgoing transition/cover nodes and disconnected or
+    /// superseded contexts never enter this internal reference check set.
+    pub(crate) fn live_items(&self) -> impl Iterator<Item = ItemId> + '_ {
+        let mut seen = std::collections::HashSet::new();
+        let current = self.multi_live.authority_current();
+        self.surfaces
+            .iter()
+            .filter(move |(key, surface)| {
+                current
+                    && surface.active
+                    && if key.live.is_some() {
+                        self.multi_live.candidate(key).is_some()
+                    } else {
+                        self.multi_live.legacy() && self.legacy_current.as_ref() == Some(&key.space)
+                    }
+            })
+            .filter_map(|(_, surface)| surface.item)
+            .filter(move |id| seen.insert(*id))
+    }
+
+    /// Redact aggregate playback diagnostics while sealed if any retained
+    /// surface or node may contain protected material, even an outgoing or
+    /// now-unqualified context. A deleted/unknown item is not proof of public
+    /// content. This lookup uses cached IDs only, without querying macOS.
+    pub(crate) fn has_protected_live_material(&self, library: &Library) -> bool {
+        let retained = self
+            .surfaces
+            .values()
+            .filter_map(|surface| surface.item)
+            .chain(self.nodes.keys().copied())
+            .chain(self.pending_starts.iter().map(|(_, old)| *old));
+        contains_protected_material(library, retained)
+    }
+
+    pub(crate) fn primary_live_scope(&self) -> Option<Option<String>> {
+        if !self.multi_live.authority_current() {
+            return None;
+        }
+        if self.multi_live.legacy() {
+            return self.legacy_current.as_ref().map(|_| None);
+        }
+        self.multi_live
+            .candidates()
+            .find(|candidate| candidate.primary)
+            .map(|candidate| candidate.verified_space().map(str::to_owned))
+    }
+
+    pub(crate) fn active_live_scopes(&self) -> Vec<LiveScope> {
+        if !self.multi_live.authority_current() {
+            return Vec::new();
+        }
+        if self.multi_live.legacy() {
+            return self
+                .legacy_current
+                .as_ref()
+                .map(|_| LiveScope { raw_space: None, primary: true })
+                .into_iter()
+                .collect();
+        }
+        self.multi_live
+            .candidates()
+            .map(|candidate| LiveScope {
+                raw_space: candidate.verified_space().map(str::to_owned),
+                primary: candidate.primary,
+            })
+            .collect()
+    }
+
+    /// Exactly the same renderer policy as the actual qualified primary
+    /// surface, rather than a legacy raw selection that may not be showing.
+    pub(crate) fn primary_live_desired(&self, library: &Library, reveal: bool, unlocked: bool) -> Option<ItemId> {
+        if !self.multi_live.authority_current() {
+            return None;
+        }
+        if self.multi_live.legacy() {
+            self.legacy_current.as_ref()?;
+            return library.effective_wallpaper_for_verified_legacy(None, false, false);
+        }
+        let candidate = self.multi_live.candidates().find(|candidate| candidate.primary)?;
+        let item = self.scope_item(library, candidate, reveal, unlocked)?;
+        library.items.iter().find(|entry| entry.id == item).filter(|entry| candidate.accepts(entry.kind))?;
+        Some(item)
+    }
+
+    pub(crate) fn primary_live_attached(&self, item: ItemId) -> bool {
+        if !self.multi_live.authority_current() {
+            return false;
+        }
+        self.surfaces.iter().any(|(key, surface)| {
+            let primary = if key.live.is_none() {
+                self.multi_live.legacy() && self.legacy_current.as_ref() == Some(&key.space)
+            } else {
+                self.multi_live.candidate(key).is_some_and(|candidate| candidate.primary)
+            };
+            primary
+                && surface.active
+                && surface.presented
+                && surface.item == Some(item)
+                && self.nodes.get(&item).is_some_and(|node| {
+                    node.layers().layer(key).is_some() && node.problem().is_none() && node.ready(key)
+                })
+        })
+    }
+
+    pub(crate) fn live_render_revision(&self) -> Option<crate::platform::multi_display::TopologyRevision> {
+        if !self.multi_live.authority_current() {
+            return None;
+        }
+        self.multi_live.inventory().and_then(|capture| capture.revision)
+    }
+
+    pub(crate) fn live_display_reports(&self) -> Vec<LiveTargetStatus> {
+        let Some(revision) = self.live_render_revision() else {
+            return Vec::new();
+        };
+        self.multi_live
+            .candidates()
+            .map(|candidate| {
+                let key = candidate.key();
+                let requested = self.multi_live.demand(candidate);
+                let state = match requested {
+                    LiveTargetState::Waiting => {
+                        let surface = self.surfaces.get(&key);
+                        match surface.and_then(|surface| {
+                            surface.item.and_then(|id| self.nodes.get(&id)).map(|node| (surface, node))
+                        }) {
+                            Some((surface, node))
+                                if surface.presented
+                                    && node.layers().layer(&key).is_some()
+                                    && node.problem().is_none()
+                                    && node.ready(&key) =>
+                            {
+                                LiveTargetState::Attached
+                            }
+                            Some((surface, node))
+                                if surface.presented
+                                    && node.layers().layer(&key).is_some()
+                                    && node.problem().is_none() =>
+                            {
+                                LiveTargetState::Waiting
+                            }
+                            _ => LiveTargetState::Unavailable,
+                        }
+                    }
+                    other => other,
+                };
+                LiveTargetStatus {
+                    display: candidate.instance.spec.key.display.as_str().to_owned(),
+                    space: candidate.verified_space().map(str::to_owned),
+                    primary: candidate.primary,
+                    state,
+                    revision,
+                }
+            })
+            .collect()
+    }
+
+    fn live_assignment(&self, library: &Library, key: &SurfaceKey, reveal: bool) -> Option<ItemId> {
+        if key.live.is_none() {
+            // Legacy physical-only witness has no positively verified lock
+            // state or Space identity. Only public global fallback artwork.
+            return library.effective_wallpaper_for_verified_legacy(None, false, false);
+        }
+        let target = self.multi_live.candidate(key)?;
+        let item = self.scope_item(library, target, reveal, self.unlocked)?;
+        let entry = library.items.iter().find(|entry| entry.id == item)?;
+        target.accepts(entry.kind).then_some(item)
+    }
+
+    fn unsupported_scope(&self, library: &Library, candidate: &multi_live::Candidate) -> bool {
+        if candidate.primary {
+            return false;
+        }
+        let (assignment, origin) = library.raw_assignment_for_verified_legacy(candidate.verified_space());
+        origin.is_some() && assignment.playlist.is_some()
+    }
+
+    fn scope_item(
+        &self,
+        library: &Library,
+        candidate: &multi_live::Candidate,
+        reveal: bool,
+        unlocked: bool,
+    ) -> Option<ItemId> {
+        // C1 does not introduce durable per-monitor assignments. Only the
+        // exact, currently verified legacy raw Space (no aliases) or Global
+        // Default. The typed logical model remains a separate future phase.
+        if self.unsupported_scope(library, candidate) {
+            return None;
+        }
+        library.effective_wallpaper_for_verified_legacy(candidate.verified_space(), reveal, unlocked)
+    }
+
+    fn refresh_artwork_demand(&mut self, library: &Library, reveal: bool) {
+        let next = if self.multi_live.mode() == LiveMode::VerifiedMultiple {
+            multi_live::artwork_demand(self.multi_live.candidates().filter_map(|candidate| {
+                let item = self.scope_item(library, candidate, reveal, self.unlocked)?;
+                let entry = library.items.iter().find(|entry| entry.id == item)?;
+                if !matches!(entry.kind, ItemKind::Image | ItemKind::Gif) {
+                    return None;
+                }
+                let geometry = candidate.instance.spec.geometry;
+                Some((item, geometry.width.max(geometry.height) * geometry.scale))
+            }))
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let rebuild: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|id| {
+                self.artwork_limits.get(*id) != next.get(*id)
+                    && library
+                        .items
+                        .iter()
+                        .any(|item| item.id == **id && matches!(item.kind, ItemKind::Image | ItemKind::Gif))
+            })
+            .copied()
+            .collect();
+        for item in rebuild {
+            self.forget(item);
+        }
+        self.artwork_limits = next;
+    }
+
+    fn reconcile_live_windows(&mut self, library: &Library, reveal: bool, install: bool) {
+        if self.multi_live.legacy() {
+            return;
+        }
+        let mut selected = Vec::new();
+        let mut demand = std::collections::BTreeMap::new();
+        for candidate in self.multi_live.candidates() {
+            let key = candidate.key();
+            if self.unsupported_scope(library, candidate) {
+                demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::UnsupportedAssignment);
+                continue;
+            }
+            if let Some(item) = self.scope_item(library, candidate, reveal, self.unlocked)
+                && let Some(entry) = library.items.iter().find(|entry| entry.id == item)
+            {
+                if candidate.accepts(entry.kind) {
+                    demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::Waiting);
+                    selected.push((key, candidate.clone()));
+                } else {
+                    demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::UnsupportedMaterial);
+                }
+            } else {
+                demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::Empty);
             }
         }
+        self.multi_live.set_demand(demand);
+        let retire: Vec<_> = self
+            .surfaces
+            .keys()
+            .filter(|key| !selected.iter().any(|(selected, _)| selected == *key))
+            .cloned()
+            .collect();
+        for key in retire {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
+        if !install {
+            return;
+        }
+        for (key, candidate) in selected {
+            if self.surfaces.contains_key(&key) || !self.multi_live.can_install(&key, install) {
+                continue;
+            }
+            // Current-only overlay: no private pin or CanJoinAllSpaces.
+            // Actual physical window frame and active screen are verified
+            // before retaining it. This is not a native Space pin proof.
+            let observed = &candidate.instance.spec;
+            let g = observed.geometry;
+            let frame = CGRect::new(CGPoint::new(g.x, g.y), CGSize::new(g.width, g.height));
+            let spec = spaces::SurfaceSpec { key: key.clone(), space_id: None, can_join_all: false };
+            let Some(window) = WallpaperWindow::create(self.mtm, frame, false) else {
+                continue;
+            };
+            self.surfaces.insert(
+                key,
+                Surface { window, spec, frame, scale: g.scale, presented: false, active: true, item: None },
+            );
+        }
+    }
+
+    fn revalidate_render_bindings(&mut self) {
+        self.refresh();
+        self.multi_live.refresh(self.mtm, &self.display, true);
+        self.desktop.set_native_gate(self.multi_live.native_gate());
+        let retired: Vec<_> =
+            self.surfaces.keys().filter(|key| self.multi_live.candidate(key).is_none()).cloned().collect();
+        for key in retired {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
+    }
+
+    fn present_live_windows(&mut self) {
+        if self.retire_if_live_authority_lost() {
+            return;
+        }
+        let mut failed = Vec::new();
+        for (key, surface) in &mut self.surfaces {
+            let attached = surface.item.and_then(|id| self.nodes.get(&id)).is_some_and(|node| {
+                node.layers().layer(key).is_some() && (surface.presented || node.problem().is_none())
+            });
+            if !attached {
+                failed.push(key.clone());
+                continue;
+            }
+            let (id, physical) = if self.multi_live.legacy() && key.live.is_none() {
+                (self.display.id, self.display.uuid.as_str())
+            } else if let Some(candidate) = self.multi_live.candidate(key) {
+                let observed = &candidate.instance.spec;
+                (observed.display_number, observed.key.display.as_str())
+            } else {
+                failed.push(key.clone());
+                continue;
+            };
+            if !surface.window.matches_display(self.mtm, id, physical, surface.frame, surface.scale) {
+                failed.push(key.clone());
+                continue;
+            }
+            if !surface.presented {
+                surface.window.show();
+                surface.presented = true;
+            }
+            if !surface.window.is_on_active_space()
+                || !surface.window.matches_display(self.mtm, id, physical, surface.frame, surface.scale)
+            {
+                failed.push(key.clone());
+            }
+        }
+        for key in failed {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
     }
 
     fn existing(&self) -> Vec<spaces::Existing> {
@@ -654,17 +1194,9 @@ impl Engine {
         match action {
             spaces::Action::Create(spec) => self.create_surface(spec),
             spaces::Action::Remove(key) => self.remove_surface(&key),
-            spaces::Action::Repin(key, space_id) => {
-                if let Some(surface) = self.surfaces.get_mut(&key) {
-                    let number = surface.window.window_number();
-                    if let Some(old) = surface.spec.space_id {
-                        self.cgs.unpin_window(number, old);
-                    }
-                    if let Some(new) = space_id {
-                        self.cgs.pin_window(number, new);
-                    }
-                    surface.spec.space_id = space_id;
-                }
+            spaces::Action::Repin(key, old_policy) => {
+                tracing::debug!(had_pin = old_policy.is_some(), "retiring an obsolete live window binding");
+                self.remove_surface(&key);
             }
         }
     }
@@ -674,24 +1206,32 @@ impl Engine {
             return;
         }
         let frame = self.display.frame;
-        let Some(window) = WallpaperWindow::create(self.mtm, frame, spec.can_join_all) else { return };
-        if let Some(space_id) = spec.space_id {
-            self.cgs.pin_window(window.window_number(), space_id);
-        }
-        let active = self.topology.is_active(&spec.key.space);
-        self.surfaces.insert(spec.key.clone(), Surface { window, spec, frame, active, item: None });
+        let Some(window) = WallpaperWindow::create(self.mtm, frame, spec.can_join_all) else {
+            return;
+        };
+        let active = self.legacy_current.as_ref() == Some(&spec.key.space);
+        self.surfaces.insert(
+            spec.key.clone(),
+            Surface { window, spec, frame, scale: self.display.scale, presented: false, active, item: None },
+        );
     }
 
     fn remove_surface(&mut self, key: &SurfaceKey) {
+        let pending: Vec<_> =
+            self.pending_starts.extract_if(.., |(pending, _)| pending == key).map(|(_, old)| old).collect();
+        for old in pending {
+            self.detach(old, key);
+        }
         self.stop_waiting(key);
         self.finish_transition(key);
-        let Some(surface) = self.surfaces.remove(key) else { return };
+        let Some(surface) = self.surfaces.remove(key) else {
+            return;
+        };
         if let Some(item) = surface.item {
             self.detach(item, key);
         }
-        if let Some(space_id) = surface.spec.space_id {
-            self.cgs.unpin_window(surface.window.window_number(), space_id);
-        }
+        // Close only our exact old owned window, never address a potentially
+        // recycled numeric Space during retirement.
         surface.window.close();
     }
 
@@ -707,14 +1247,12 @@ impl Engine {
         if let Some(node) = self.nodes.get_mut(&item) {
             node.layers_mut().detach(key);
         }
+        self.unload.detach_cover(item, key);
     }
 
     fn apply_assignments(&mut self, library: &Library, animate: bool, reveal: bool) {
-        let assignments: Vec<(SurfaceKey, Option<ItemId>)> = self
-            .surfaces
-            .keys()
-            .map(|key| (key.clone(), library.effective_wallpaper(Some(&key.space), reveal, self.unlocked)))
-            .collect();
+        let assignments: Vec<(SurfaceKey, Option<ItemId>)> =
+            self.surfaces.keys().map(|key| (key.clone(), self.live_assignment(library, key, reveal))).collect();
         let mut attempted = std::collections::HashSet::new();
         for (key, item) in assignments {
             let current = self.surfaces.get(&key).and_then(|surface| surface.item);
@@ -775,17 +1313,31 @@ impl Engine {
         let orphans: Vec<ItemId> =
             self.nodes.iter().filter(|(_, node)| node.layers().is_empty()).map(|(item, _)| *item).collect();
         for item in orphans {
-            self.nodes.remove(&item);
+            if let Some(mut node) = self.nodes.remove(&item) {
+                match &mut node {
+                    Node::Video(video) => video.release(),
+                    Node::Scene(scene) => scene.release(),
+                    Node::Page(page) => page.close(),
+                    _ => {}
+                }
+            }
             self.unload.forget(item);
             self.wake.forget(item);
         }
     }
 
     pub(super) fn apply_frames(&self, library: &Library) {
+        if !self.multi_live.authority_current() {
+            return;
+        }
         for (key, surface) in &self.surfaces {
             let Some(item) = surface.item else { continue };
-            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { continue };
-            let Some(node) = self.nodes.get(&item) else { continue };
+            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+                continue;
+            };
+            let Some(node) = self.nodes.get(&item) else {
+                continue;
+            };
             let placement = geometry::resolve(
                 entry.mode,
                 entry.geometry(),
@@ -794,9 +1346,9 @@ impl Engine {
             );
             let rect = placement.rect;
             let frame = CGRect::new(CGPoint::new(rect.x, rect.y), CGSize::new(rect.w, rect.h));
-            node.layers().set_frame(key, frame);
+            node.layers().set_frame(key, frame, surface.scale);
             if let Node::Scene(scene) = node {
-                scene.look(frame, surface.frame.size, self.display.scale);
+                scene.look(frame, surface.frame.size, surface.scale);
             }
         }
     }
@@ -805,13 +1357,15 @@ impl Engine {
     // the decoder-specific states are reconciled consistently.
     #[allow(clippy::too_many_lines)]
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
-        if self.staging_unsupported() {
+        if self.retire_if_live_authority_lost() || self.staging_unsupported() {
             return;
         }
         let states: HashMap<SurfaceKey, bool> =
             self.surfaces.iter().map(|(key, surface)| (key.clone(), surface.active)).collect();
         let should = |key: &SurfaceKey| -> bool {
-            let Some(active) = states.get(key) else { return false };
+            let Some(active) = states.get(key) else {
+                return false;
+            };
             return should_play(playback.paused, playback.verdict.action, *active);
         };
         let mut playing_count = 0usize;
@@ -852,9 +1406,12 @@ impl Engine {
                         if !was {
                             resumed.push(*item);
                         }
-                    } else if playing {
+                    } else if playing && gif.is_static() && gif.problem().is_none() {
                         // A single-frame GIF stays static even on the active desktop.
                         resumed.push(*item);
+                    } else if gif.problem().is_some() {
+                        gif.release_frames();
+                        idle.push(*item);
                     } else if gif.cached_bytes() > 0 {
                         idle.push(*item);
                     }
@@ -939,10 +1496,19 @@ impl Engine {
         let entry = library.items.iter().find(|entry| entry.id == item)?;
         let source = self.media_source(library, item)?;
         let path = source.path_str()?;
-        let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
+        let shared_px = self.artwork_limits.get(&item).copied();
+        let bounded = self.multi_live.mode() == LiveMode::VerifiedMultiple;
+        let max_px = usize::try_from(shared_px.unwrap_or(self.display.max_px())).unwrap_or(0);
         match entry.kind {
             ItemKind::Video => VideoNode::new(self.mtm, item, path).map(Node::Video),
+            ItemKind::Gif if bounded => {
+                GifNode::new_bounded(item, path, usize::try_from(shared_px?).ok()?, multi_live::MULTI_GIF_BUDGET)
+                    .map(Node::Gif)
+            }
             ItemKind::Gif => GifNode::new(item, path, max_px).map(Node::Gif),
+            ItemKind::Image if bounded => {
+                ImageNode::new_limited(path, shared_px?, multi_live::MULTI_ITEM_BUDGET).map(Node::Image)
+            }
             ItemKind::Image => ImageNode::new(path, self.display.max_px()).map(Node::Image),
             ItemKind::Scene | ItemKind::Web => {
                 let mut canonical = entry.clone();
@@ -955,6 +1521,10 @@ impl Engine {
             }
         }
     }
+}
+
+fn contains_protected_material(library: &Library, mut retained: impl Iterator<Item = ItemId>) -> bool {
+    retained.any(|id| library.items.iter().find(|item| item.id == id).is_none_or(|item| library.is_private(item)))
 }
 
 fn levels(library: &Library, playback: &Playback, item: ItemId) -> (f32, f32, bool) {
@@ -980,6 +1550,30 @@ mod tests {
         assert!(!should_play(false, Action::Pause, true));
         assert!(!should_play(false, Action::Stop, true));
         assert!(!should_play(false, Action::KeepRunning, false));
+    }
+
+    #[test]
+    fn cached_protected_material_includes_outgoing_and_unknown_items() {
+        let mut library = Library::default();
+        let public = ItemId::new_v4();
+        let hidden = ItemId::new_v4();
+        let unknown = ItemId::new_v4();
+        let vault = library.create_folder("Vault".into());
+        library.set_folder_flags(vault, Some(true), None);
+        for (id, folder) in [(public, None), (hidden, Some(vault))] {
+            let item: Item = serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "image", "path": "/fixture.png", "title": "fixture",
+                "added_at": "1970-01-01T00:00:00Z", "folder": folder
+            }))
+            .expect("fixture item");
+            library.items.push(item);
+        }
+        assert!(!contains_protected_material(&library, std::iter::empty()));
+        assert!(!contains_protected_material(&library, [public].into_iter()));
+        assert!(contains_protected_material(&library, [public, hidden].into_iter()));
+        assert!(contains_protected_material(&library, [public, unknown].into_iter()));
+        library.items.retain(|item| item.id != hidden);
+        assert!(contains_protected_material(&library, [public, hidden].into_iter()));
     }
 
     #[test]

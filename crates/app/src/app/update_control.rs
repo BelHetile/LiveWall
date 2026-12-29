@@ -280,10 +280,13 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
     super::with(|app| {
         let facts = app.update_facts();
         let token = app.update_control.reserve(facts)?;
+        app.hide_display_inventory();
         let marker = match app.make_install_marker(token, identity) {
             Ok(marker) => marker,
             Err(error) => {
                 app.update_control.release(token);
+                app.refresh_display_inventory(false);
+                app.sync_after_session_return();
                 return Err(error);
             }
         };
@@ -295,6 +298,8 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
                 app.enter_persistence_recovery();
             } else {
                 app.update_control.release(token);
+                app.refresh_display_inventory(false);
+                app.sync_after_session_return();
             }
             return Err(UpdateReadiness::Recovery);
         }
@@ -308,7 +313,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         app.rotation.stop();
         app.engine.clear_static_baseline_plan();
         app.stop_reference_checks();
-        app.refresh_display_inventory(true);
+        app.engine.invalidate_live_authority();
         app.sync_menu();
         crate::ui::changed();
         Ok(token)
@@ -452,11 +457,10 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
         if !app.update_control.release(token) {
             return false;
         }
-        if !app.stopped && !app.storage_busy() {
-            app.restart_rotation();
-            app.refresh_active_references();
-        }
         app.refresh_display_inventory(false);
+        if !app.stopped && !app.storage_busy() {
+            app.sync_after_session_return();
+        }
         app.sync_menu();
         crate::ui::changed();
         true

@@ -26,6 +26,9 @@ impl Engine {
     }
 
     pub fn on_occlusion_changed(&mut self) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         if self.occluded_now() {
             if !self.occlusion.occluded && self.occlusion.timer.is_none() {
                 self.occlusion.timer = Some(schedule_timer(SETTLE_SECONDS, false, || Event::OcclusionSettled));
@@ -41,6 +44,9 @@ impl Engine {
     }
 
     pub fn on_occlusion_settled(&mut self) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         self.occlusion.timer = None;
         if self.occluded_now() && !self.occlusion.occluded {
             self.occlusion.occluded = true;

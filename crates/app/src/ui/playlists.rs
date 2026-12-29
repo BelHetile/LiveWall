@@ -291,8 +291,7 @@ fn assign_item(
     item(mtm, title, &Choice::Assign { id: list.id, revision: list.revision, ticket, everywhere, assign }, actions)
 }
 
-fn assignment_destination(ticket: &ScopeTicket, everywhere: bool, spaces: &[String]) -> Option<(ApplyTarget, bool)> {
-    let (target, all) = ticket.destination(spaces)?;
+fn assignment_scope(target: ApplyTarget, all: bool, everywhere: bool) -> Option<(ApplyTarget, bool)> {
     // Everywhere is an explicit choice on Default, never a Space mutation.
     if everywhere && !all {
         return None;
@@ -300,12 +299,18 @@ fn assignment_destination(ticket: &ScopeTicket, everywhere: bool, spaces: &[Stri
     Some((target, everywhere))
 }
 
+#[cfg(test)]
+fn assignment_destination(ticket: &ScopeTicket, everywhere: bool, spaces: &[String]) -> Option<(ApplyTarget, bool)> {
+    let (target, all) = ticket.destination(spaces)?;
+    assignment_scope(target, all, everywhere)
+}
+
 fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, actions: &AnyObject) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let members: std::collections::HashSet<_> = list.items.iter().copied().collect();
     let assignable = library.items.iter().any(|entry| entry.playable && members.contains(&entry.id));
-    let Some(ticket) = ScopeTicket::capture(Scope::All, &library.spaces) else { return menu };
+    let Some(ticket) = library.scope_ticket(Scope::All) else { return menu };
     let all =
         assign_item(mtm, list, &tr("All Primary Desktops (replace overrides)"), ticket.clone(), true, true, actions);
     all.setEnabled(assignable);
@@ -318,7 +323,7 @@ fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, ac
     for index in 0..library.spaces.len() {
         // No empty, wildcard or duplicate raw Space identity represents a
         // separately assignable desktop.
-        let Some(ticket) = ScopeTicket::capture(Scope::Space(index), &library.spaces) else { continue };
+        let Some(ticket) = library.scope_ticket(Scope::Space(index)) else { continue };
         let current = library.playlist_for(Target::Desktop(index)) == PlaylistBinding::Visible(list.id);
         let name = desktop_name(index);
         let title = if current { trf("Unassign from %@", &[text(name)]) } else { name };
@@ -511,7 +516,10 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 return;
             }
             submit(move |app| {
-                let Some((target, everywhere)) = assignment_destination(&ticket, everywhere, &app.desktops().0) else {
+                let Some((target, all)) = app.validate_scope_ticket(&ticket) else {
+                    return Some(super::navigation::desktop_changed());
+                };
+                let Some((target, everywhere)) = assignment_scope(target, all, everywhere) else {
                     return Some(super::navigation::desktop_changed());
                 };
                 let model = app.library();

@@ -19,8 +19,8 @@ use crate::ui::state::{
 };
 use crate::ui::widgets::{self, NumberField, ns};
 use crate::ui::{
-    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, selected_index, send, submit,
-    sync_inspector, toolbar, update, view,
+    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, send, submit, sync_inspector,
+    toolbar, update, view,
 };
 
 const VOLUME_ON: f64 = 0.6;
@@ -714,14 +714,16 @@ define_class!(
 
         #[unsafe(method(applyTo:))]
         fn apply_to(&self, sender: &NSMenuItem) {
-            let scope = UI.with_borrow(|slot| {
-                slot.as_ref().and_then(|ui| toolbar::scope_choice(sender, &ui.library))
+            if super::staging_denied() { return; }
+            update(|ui, _| {
+                let Some(ticket) = toolbar::scope_ticket_choice(sender, &ui.library) else {
+                    report(&super::navigation::desktop_changed()); return;
+                };
+                let Some(scope) = ui.library.resolve_scope_ticket(&ticket) else { return; };
+                let Some(index) = ui.selected else { return; };
+                ui.filter.scope = scope;
+                assign_ticket(ui, &ticket, index);
             });
-            if let Some(scope) = scope {
-                place(selected_index(), scope);
-            } else {
-                report(&super::navigation::desktop_changed());
-            }
         }
 
         #[unsafe(method(reveal:))]
@@ -1266,17 +1268,20 @@ fn adjust(sender: &NSControl, value: f64, live: bool) {
 }
 
 fn assign(ui: &Ui, scope: Scope, index: usize) {
+    let Some(ticket) = ui.library.scope_ticket(scope) else {
+        report(&super::navigation::desktop_changed());
+        return;
+    };
+    assign_ticket(ui, &ticket, index);
+}
+
+fn assign_ticket(ui: &Ui, ticket: &super::state::ScopeTicket, index: usize) {
     let Some(index) = ui.visible_selection(Some(index)) else {
         return;
     };
     let id = ui.library.items[index].id.to_string();
-    let Some(ticket) = super::state::ScopeTicket::capture(scope, &ui.library.spaces) else {
-        report(&super::navigation::desktop_changed());
-        return;
-    };
     let response = app::with(|app| {
-        let (spaces, _) = app.desktops();
-        let Some((target, everywhere)) = ticket.destination(&spaces) else {
+        let Some((target, everywhere)) = app.validate_scope_ticket(ticket) else {
             return super::navigation::desktop_changed();
         };
         app.apply(Some(&id), &target, everywhere, None)
@@ -1370,7 +1375,7 @@ pub fn place(item: Option<usize>, scope: Scope) {
         let Some(ui) = ui.as_ref() else {
             return false;
         };
-        return super::state::ScopeTicket::capture(scope, &ui.library.spaces).is_some();
+        return ui.library.scope_ticket(scope).is_some();
     });
     let Some(item) = item.filter(|_| valid) else {
         NSBeep();

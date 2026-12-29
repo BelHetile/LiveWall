@@ -1743,7 +1743,7 @@ impl WallView {
         let schedule = playlist.map(schedule_labels).unwrap_or_default();
         let current = playlist
             .filter(|list| library.effective_playlist(library.current) == Some(list.id))
-            .and_then(|_| library.effective(library.current))
+            .and_then(|_| library.current_wallpaper())
             .map(|index| library.items[index].id);
         let mut tiles = Vec::with_capacity(wanted.len());
         let list = ivars.list.get();

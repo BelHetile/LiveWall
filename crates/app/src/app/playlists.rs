@@ -394,11 +394,20 @@ fn rotation_plans(
 }
 
 pub(super) fn repair_assignments(library: &mut Library, unlocked: bool) -> bool {
+    repair_assignments_for(library, unlocked, None)
+}
+
+/// Passive source recovery is scoped to actual admitted logical origins:
+/// repairing one active playlist must not rewrite a dormant raw cursor.
+fn repair_assignments_for(library: &mut Library, unlocked: bool, active: Option<&BTreeSet<Target>>) -> bool {
     // Keep a valid raw current member even if locked. The existing privacy resolver provides a safe substitute.
     let mut changed = Vec::new();
     let playable: HashSet<ItemId> = library.items.iter().filter(|item| item.playable).map(|item| item.id).collect();
     let mut first = BTreeMap::new();
     for (target, assignment) in assigned_targets(library) {
+        if active.is_some_and(|targets| !targets.contains(&target)) {
+            continue;
+        }
         let Some(id) = assignment.playlist else { continue };
         let Some(list) = library.playlist(id) else { continue };
         let current = assignment.item.filter(|item| list.items.contains(item) && playable.contains(item));
@@ -516,8 +525,28 @@ impl App {
         !self.update_install_reserved() && repair_assignments(&mut self.library, self.unlocked)
     }
 
+    pub(super) fn repair_active_playlist_assignments(&mut self) -> bool {
+        if self.update_install_reserved() {
+            return false;
+        }
+        let active = self.active_live_targets().iter().map(Target::from_apply).collect();
+        repair_assignments_for(&mut self.library, self.unlocked, Some(&active))
+    }
+
     fn rotation_plans(&self) -> BTreeMap<Target, Plan> {
-        rotation_plans(&self.library, self.unlocked, &self.settings, &self.desktops().0)
+        let origins = self.active_live_targets();
+        let known: Vec<String> = origins
+            .iter()
+            .filter_map(|target| match target {
+                ApplyTarget::Default => None,
+                ApplyTarget::Space { space } => Some(space.clone()),
+            })
+            .collect();
+        let mut plans = rotation_plans(&self.library, self.unlocked, &self.settings, &known);
+        if !origins.contains(&ApplyTarget::Default) {
+            plans.remove(&Target::Default);
+        }
+        plans
     }
 
     fn sync_rotations(&mut self, reset: &[Target]) -> bool {
@@ -554,10 +583,12 @@ impl App {
     }
 
     fn sync_wait_policy(&mut self, now: Instant) {
-        let visible = Target::from_apply(&self.current_target());
+        let visible = self.current_target().as_ref().map(Target::from_apply);
         for (target, slot) in &mut self.rotation.slots {
             if slot.wait.is_some()
-                && (*target != visible || self.paused || !can_advance(slot.plan, self.paused, &self.verdict))
+                && (visible.as_ref() != Some(target)
+                    || self.paused
+                    || !can_advance(slot.plan, self.paused, &self.verdict))
             {
                 slot.wait.take();
                 slot.deadline =
@@ -619,7 +650,7 @@ impl App {
     }
 
     pub fn next_change(&self) -> Option<f64> {
-        let current = self.current_target();
+        let current = self.current_target()?;
         self.validate_primary_target(&current, false).ok()?;
         let target = Target::from_apply(&current);
         if sealed_playlist(&self.library, self.unlocked, &target) {
@@ -642,7 +673,7 @@ impl App {
     /// Honest preview of the next effective list member, without consuming
     /// shuffle state or disclosing sealed private metadata.
     pub fn playlist_next_preview(&self) -> Option<ItemId> {
-        let current = self.current_target();
+        let current = self.current_target()?;
         self.validate_primary_target(&current, false).ok()?;
         let target = Target::from_apply(&current);
         if sealed_playlist(&self.library, self.unlocked, &target) {
@@ -665,7 +696,7 @@ impl App {
     }
 
     pub fn playlist_waiting_video(&self) -> bool {
-        let current = self.current_target();
+        let Some(current) = self.current_target() else { return false };
         if self.validate_primary_target(&current, false).is_err() {
             return false;
         }
@@ -688,20 +719,31 @@ impl App {
         }
         // Only a changed, visible target gets its own transition. Offscreen
         // Spaces update their stills/assignment in the same batched refresh.
-        let target = Target::from_apply(&self.current_target());
         let mut scoped = std::collections::HashMap::new();
-        if changed.contains(&target)
-            && let Some(space) = self.current_space()
+        let mut global = None;
+        if let Some(target) =
+            self.current_target().as_ref().map(Target::from_apply).filter(|target| changed.contains(target))
         {
             let preferred = self.playlist_transition(&target, None);
-            scoped.insert(space, crate::engine::transition::resolve(&self.settings.transition, Some(&preferred)));
+            let resolved = crate::engine::transition::resolve(&self.settings.transition, Some(&preferred));
+            match target {
+                Target::Default => global = Some(resolved),
+                Target::Space(raw) => {
+                    scoped.insert(raw, resolved);
+                }
+            }
         }
+        // In C1 only one actual primary can animate; multi contexts update
+        // instantaneously in Engine. Shared Global origin changes fan out
+        // one logical cursor; no raw-empty / wildcard transition key.
         self.persist_library();
         let playback = self.playback();
-        self.engine.reapply_scoped(&self.library, &playback, None, &scoped);
+        self.engine.reapply_scoped(&self.library, &playback, global.as_ref(), &scoped);
         self.engine.refresh_desktop(&self.library, false);
+        self.refresh_active_references();
         self.refresh_power();
         self.publish_status();
+        self.publish_live_projection();
     }
 
     fn rotation_ids(&self, target: &Target) -> Vec<ItemId> {
@@ -740,7 +782,7 @@ impl App {
             .find(|(_, slot)| slot.wait.as_ref().is_some_and(|wait| wait.watch.token == token))
             .map(|(target, _)| target.clone());
         let Some(target) = target else { return };
-        let valid = target == Target::from_apply(&self.current_target())
+        let valid = self.current_target().as_ref().map(Target::from_apply).as_ref() == Some(&target)
             && self
                 .rotation
                 .slots
@@ -778,7 +820,7 @@ impl App {
                 continue;
             }
             let current = self.library.resolve(target.space(), self.unlocked);
-            let visible = target == Target::from_apply(&self.current_target());
+            let visible = self.current_target().as_ref().map(Target::from_apply).as_ref() == Some(&target);
             let waiting = self.rotation.slots.get_mut(&target).and_then(|slot| slot.wait.take());
             if let Some(mut wait) = waiting {
                 let signaled = completed == Some(wait.watch.token);
@@ -1080,7 +1122,7 @@ impl App {
         if self.mutation_busy() || self.shortcut_recording || (!self.unlocked && self.library.playlist_private(id)) {
             return;
         }
-        let target = self.current_target();
+        let Some(target) = self.current_target() else { return };
         if Target::from_apply(&target).assignment(&self.library).is_some_and(|entry| entry.playlist == Some(id)) {
             return;
         }
@@ -1306,6 +1348,28 @@ mod tests {
         assert!(repair_assignments(&mut library, true));
         assert_eq!(library.placement.default.item, Some(Uuid::from_u128(3)));
         assert_eq!(library.placement.spaces["S"].item, Some(Uuid::from_u128(3)));
+    }
+
+    #[test]
+    fn passive_active_reference_repair_preserves_dormant_empty_cursor_and_safe_history() {
+        let mut library = Library { items: vec![item(1), item(2)], ..Library::default() };
+        let list = library
+            .create_playlist(PlaylistEdit {
+                name: Some("fixture".into()),
+                items: Some(vec![Uuid::from_u128(1), Uuid::from_u128(2)]),
+                ..Default::default()
+            })
+            .unwrap();
+        let dormant = "old unverified";
+        library.placement.default.playlist = Some(list);
+        library.placement.spaces.entry(dormant.into()).or_default().playlist = Some(list);
+        let before = library.placement.spaces[dormant].clone();
+        assert!(repair_assignments_for(&mut library, true, Some(&BTreeSet::from([Target::Default]))));
+        assert_eq!(library.placement.default.item, Some(Uuid::from_u128(1)));
+        assert_eq!(library.placement.spaces[dormant], before);
+        assert!(!library.placement.safe.contains_key(dormant));
+        assert!(repair_assignments(&mut library, true), "explicit normalization retains previous behavior");
+        assert_eq!(library.placement.spaces[dormant].item, Some(Uuid::from_u128(1)));
     }
 
     #[test]

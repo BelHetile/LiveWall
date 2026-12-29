@@ -10,7 +10,6 @@ use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
 use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::transition::{self, ResolvedTransition};
-use crate::engine::unload::poll_cover;
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -33,6 +32,9 @@ pub struct Waiting {
 
 impl Engine {
     pub fn on_transition_done(&mut self, key: &SurfaceKey, generation: ItemId) -> bool {
+        if self.retire_if_live_authority_lost() {
+            return true;
+        }
         let Some(active) = take_current(&mut self.transitions, key, generation) else { return false };
         self.end_transition(key, active);
         return true;
@@ -45,12 +47,14 @@ impl Engine {
     ) {
         for (key, old) in std::mem::take(&mut self.pending_starts) {
             let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
-            let spec = scoped.get(&key.space).or(fallback);
+            let spec =
+                (key.live.is_some() && !key.space.is_empty()).then(|| scoped.get(&key.space)).flatten().or(fallback);
             match spec {
                 Some(spec) if node.is_some_and(|node| !node.ready(&key)) => {
                     if let Some(video) = node.and_then(Node::video) {
                         self.veil(&key, true);
-                        poll_cover(video.item);
+                        let item = video.item;
+                        self.poll_cover(item);
                     }
                     self.waiting.push(Waiting { key, old, spec: spec.clone(), since: Instant::now() });
                 }
@@ -114,13 +118,17 @@ impl Engine {
     }
 
     fn show_covers(&self) {
-        let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         for (key, surface) in &self.surfaces {
             if self.waiting.iter().any(|waiting| waiting.key == *key) {
                 continue;
             }
             if let Some(node) = surface.item.and_then(|item| self.nodes.get(&item)) {
-                node.show_cover(key, max_px);
+                let max_px = if self.multi_live.mode() == super::multi_live::LiveMode::VerifiedMultiple {
+                    self.multi_live.decode_px()
+                } else {
+                    self.display.max_px()
+                };
+                node.show_cover(key, usize::try_from(max_px).unwrap_or(0));
             }
         }
     }

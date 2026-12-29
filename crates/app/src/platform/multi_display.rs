@@ -34,8 +34,10 @@ pub(crate) enum NativeRefusal {
 /// Separate process-local accepted-inventory revision for stable UI tickets.
 /// Epoch tracks identity continuity, `SurfaceInstance` generation tracks a
 /// renderer; revision changes for semantic inventory/authority loss/reacquire.
-/// Never persisted or a native setter capability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Serialized only inside process-local represented UI actions; checked
+/// against fresh exact inventory, never persisted or native setter authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, Deserialize)]
+#[serde(transparent)]
 pub(crate) struct TopologyRevision(u64);
 
 /// Public physical-only witness for the caller's *existing* legacy single

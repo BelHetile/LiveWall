@@ -20,7 +20,7 @@ use crate::media::thumb;
 use crate::model::{self, ItemId, ItemKind, Playlist, PlaylistId};
 use crate::paths::DirKind;
 use crate::steam::{JobReport, Phase};
-use crate::ui::state::Scope;
+use crate::ui::state::{PrimaryScopeTicket, Scope, ScopeTicket};
 use crate::ui::widgets;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -179,8 +179,13 @@ pub struct Library {
     pub unlocked: bool,
     pub has_locked: bool,
     pub spaces: Vec<String>,
+    pub(super) primary_ticket: Option<PrimaryScopeTicket>,
     pub desktops: usize,
     pub current: usize,
+    // Qualified current primary authority is separate from saved desired
+    // assignments. Runtime-default-only may have no verified Space rows.
+    pub primary_scope_available: bool,
+    primary_item: Option<usize>,
     pub next_change: Option<f64>,
     pub next_playlist_item: Option<ItemId>,
     pub waiting_playlist_video: bool,
@@ -221,8 +226,11 @@ impl Library {
             unlocked: false,
             has_locked: false,
             spaces: Vec::new(),
+            primary_ticket: None,
             desktops: 0,
             current: 0,
+            primary_scope_available: false,
+            primary_item: None,
             next_change: None,
             next_playlist_item: None,
             waiting_playlist_video: false,
@@ -279,14 +287,41 @@ impl Library {
             .map_or(PlaylistBinding::Unbound, |(_, id)| id.map_or(PlaylistBinding::Sealed, PlaylistBinding::Visible))
     }
 
+    pub(super) fn scope_ticket(&self, scope: Scope) -> Option<ScopeTicket> {
+        ScopeTicket::capture_bound(scope, &self.spaces, self.primary_ticket.as_ref())
+    }
+
+    pub(super) fn resolve_scope_ticket(&self, ticket: &ScopeTicket) -> Option<Scope> {
+        ticket.resolve_bound(&self.spaces, self.primary_ticket.as_ref())
+    }
+
+    fn can_resolve_space(&self, space: usize) -> bool {
+        if space == self.current { self.primary_scope_available } else { space < self.desktops }
+    }
+
+    pub fn current_wallpaper(&self) -> Option<usize> {
+        if !self.primary_scope_available {
+            return None;
+        }
+        self.primary_item.filter(|index| self.items.get(*index).is_some())
+    }
+
+    pub fn current_picture(&self) -> Option<&NSImage> {
+        self.current_wallpaper().and_then(|index| self.items[index].image.as_deref())
+    }
+
     pub fn effective_binding(&self, target: Target) -> PlaylistBinding {
         match target {
+            Target::Desktop(space) if !self.can_resolve_space(space) => PlaylistBinding::Unbound,
             Target::Desktop(space) if !self.explicit_spaces.contains(&space) => self.playlist_for(Target::All),
             other => self.playlist_for(other),
         }
     }
 
     pub fn effective_playlist(&self, space: usize) -> Option<PlaylistId> {
+        if !self.can_resolve_space(space) {
+            return None;
+        }
         match self.playlist_for(Target::Desktop(space)) {
             PlaylistBinding::Visible(id) => return Some(id),
             PlaylistBinding::Sealed => return None,
@@ -302,6 +337,9 @@ impl Library {
     }
 
     pub fn effective(&self, space: usize) -> Option<usize> {
+        if !self.can_resolve_space(space) {
+            return None;
+        }
         explicit_or_default(
             self.explicit_spaces.contains(&space),
             self.find(Target::Desktop(space)),
@@ -309,13 +347,15 @@ impl Library {
         )
     }
 
-    // What a desktop or the lock screen shows; the lock screen follows the desktop until it gets its own.
+    // Saved desired desktop assignments and the separate local Lock
+    // preview. The current live primary item is projected independently.
     pub fn shown(&self, target: Target) -> Option<usize> {
         return match target {
             Target::All => self.find(Target::All),
             Target::Desktop(space) => self.effective(space),
             Target::Lock if self.lock_explicit => self.find(Target::Lock),
-            Target::Lock => self.effective(self.current),
+            Target::Lock if self.primary_scope_available => self.current_wallpaper(),
+            Target::Lock => self.find(Target::All), // illustrative saved default, never a native current claim
         };
     }
 
@@ -711,6 +751,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         .collect();
 
     let (spaces, current) = app.desktops();
+    let primary_scope_available = app.primary_scope_available();
+    let primary_item = if primary_scope_available {
+        app.primary_visible_item().and_then(|id| items.iter().position(|item| item.id == id))
+    } else {
+        None
+    };
     let placement = &model.placement;
     let playlists: Vec<Playlist> = app::visible_playlists(model, unlocked).into_iter().cloned().collect();
     let visible_binding = |id: PlaylistId| playlists.iter().any(|list| list.id == id).then_some(id);
@@ -778,13 +824,14 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         .chain(std::iter::repeat_with(Download::preparing).take(app.preparing_downloads()))
         .chain(steam.jobs.iter().map(Download::from_job))
         .collect();
-    let status = app.wallpaper_status().map(|status| Status {
+    let status = app.wallpaper_status().filter(|_| primary_scope_available).map(|status| Status {
         state: status.state,
         reason: status.reason.map(|reason| (reason.brief(), reason.localized())),
         sound: status.sound,
     });
 
-    let next_playlist_item = app.playlist_next_preview().filter(|id| items.iter().any(|item| item.id == *id));
+    let next_playlist_item =
+        app.playlist_next_preview().filter(|id| primary_scope_available && items.iter().any(|item| item.id == *id));
     let playlist_hotkey_failures = playlists
         .iter()
         .filter_map(|list| app.playlist_hotkey_failure(list.id).map(|error| (list.id, error.to_owned())))
@@ -805,11 +852,14 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         has_locked: model.folders.iter().any(|folder| folder.locked),
         desktops: spaces.len(),
         current,
-        next_change: app.next_change(),
+        primary_scope_available,
+        primary_item,
+        next_change: app.next_change().filter(|_| primary_scope_available),
         next_playlist_item,
-        waiting_playlist_video: app.playlist_waiting_video(),
+        waiting_playlist_video: primary_scope_available && app.playlist_waiting_video(),
         playlist_hotkey_failures,
         spaces,
+        primary_ticket: app.primary_scope_ticket(),
         assignments,
         downloads,
         status,
@@ -833,6 +883,23 @@ mod tests {
         assert!(library.status.is_none() && library.downloads.is_empty());
         assert!(library.steam.jobs.is_empty() && library.steam.owned.is_empty() && library.steam.account.is_none());
         assert!(!library.unlocked && library.icons_dir.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn no_qualified_primary_never_falls_through_to_saved_global_as_current() {
+        let mut library = Library::recovery_projection();
+        library.assignments.push((Target::All, 0));
+        library.current = 0;
+        assert!(library.current_wallpaper().is_none());
+        assert!(library.effective(library.current).is_none());
+        assert_eq!(library.effective_binding(Target::Desktop(library.current)), PlaylistBinding::Unbound);
+        // Follow is explicitly illustrative when no actual primary is
+        // qualified; the underlying saved desired default is unchanged.
+        assert_eq!(library.shown(Target::Lock), Some(0));
+        library.primary_scope_available = true;
+        assert_eq!(library.effective(library.current), Some(0));
+        // Qualified runtime global still needs an exact visible live item.
+        assert!(library.current_wallpaper().is_none());
     }
 
     #[test]

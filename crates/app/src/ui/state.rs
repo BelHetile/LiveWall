@@ -110,13 +110,22 @@ impl Scope {
     }
 }
 
+/// Actual cached physical primary and accepted observation revision. This
+/// is process-local, never a durable assignment or native setter capability.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrimaryScopeTicket {
+    pub display: String,
+    pub observation: crate::platform::multi_display::TopologyRevision,
+}
+
 /// A pending action is bound to the exact visible primary-display Space key
 /// and topology snapshot, never to the ordinal that represented it onscreen.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "target", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum ScopeTicket {
+pub(crate) enum ScopeTicket {
     All { topology: Vec<String> },
-    Space { key: String, topology: Vec<String> },
+    Space { key: String, topology: Vec<String>, primary: Option<PrimaryScopeTicket> },
 }
 
 fn unique_space(spaces: &[String], raw: &str) -> Option<usize> {
@@ -137,7 +146,7 @@ impl ScopeTicket {
                 if unique_space(spaces, key)? != index {
                     return None;
                 }
-                Some(Self::Space { key: key.clone(), topology: spaces.to_vec() })
+                Some(Self::Space { key: key.clone(), topology: spaces.to_vec(), primary: None })
             }
         }
     }
@@ -150,10 +159,50 @@ impl ScopeTicket {
         Self::capture(scope, spaces)
     }
 
+    /// Production UI captures the cached physical authority with every
+    /// individual Space choice. Unbound vector-only helpers are not
+    /// admission for an actual Space mutation.
+    pub fn capture_bound(scope: Scope, spaces: &[String], primary: Option<&PrimaryScopeTicket>) -> Option<Self> {
+        Self::capture(scope, spaces)?.bind_primary(primary)
+    }
+
+    pub fn capture_target_bound(
+        target: &proto::ApplyTarget,
+        spaces: &[String],
+        primary: Option<&PrimaryScopeTicket>,
+    ) -> Option<Self> {
+        Self::capture_target(target, spaces)?.bind_primary(primary)
+    }
+
+    fn bind_primary(mut self, primary: Option<&PrimaryScopeTicket>) -> Option<Self> {
+        if let Self::Space { primary: bound, .. } = &mut self {
+            *bound = Some(primary?.clone());
+        }
+        Some(self)
+    }
+
+    pub fn resolve_bound(&self, spaces: &[String], primary: Option<&PrimaryScopeTicket>) -> Option<Scope> {
+        if let Self::Space { primary: bound, .. } = self
+            && (bound.is_none() || bound.as_ref() != primary)
+        {
+            return None;
+        }
+        self.resolve(spaces)
+    }
+
+    pub fn destination_bound(
+        &self,
+        spaces: &[String],
+        primary: Option<&PrimaryScopeTicket>,
+    ) -> Option<(proto::ApplyTarget, bool)> {
+        self.resolve_bound(spaces, primary)?;
+        self.destination(spaces)
+    }
+
     pub fn resolve(&self, spaces: &[String]) -> Option<Scope> {
         match self {
             Self::All { topology } if topology.as_slice() == spaces => Some(Scope::All),
-            Self::Space { key, topology } if topology.as_slice() == spaces => {
+            Self::Space { key, topology, .. } if topology.as_slice() == spaces => {
                 unique_space(spaces, key).map(Scope::Space)
             }
             _ => None,
@@ -189,6 +238,34 @@ mod scope_identity_tests {
     use super::*;
     fn spaces(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|key| (*key).into()).collect()
+    }
+
+    #[test]
+    fn bound_space_ticket_rejects_physical_primary_swap_and_observation_aba() {
+        let original = spaces(&["space-a", "space-b"]);
+        let primary = |display: u64, observation: u64| PrimaryScopeTicket {
+            display: format!("00000000-0000-4000-8000-{display:012x}"),
+            observation: serde_json::from_value(serde_json::json!(observation)).unwrap(),
+        };
+        let first = primary(1, 1);
+        let same_display_new_observation = primary(1, 2);
+        let other_display_same_raw = primary(2, 1);
+        let returned_display = primary(1, 3);
+        let ticket = ScopeTicket::capture_bound(Scope::Space(0), &original, Some(&first)).unwrap();
+        let recovered: ScopeTicket = serde_json::from_value(serde_json::to_value(ticket).unwrap()).unwrap();
+        assert_eq!(
+            recovered.destination_bound(&original, Some(&first)),
+            Some((proto::ApplyTarget::Space { space: "space-a".into() }, false))
+        );
+        for changed in [same_display_new_observation, other_display_same_raw, returned_display] {
+            assert!(recovered.destination_bound(&original, Some(&changed)).is_none());
+        }
+        assert!(recovered.destination_bound(&original, None).is_none());
+        assert!(ScopeTicket::capture_bound(Scope::Space(0), &original, None).is_none());
+        let unbound = ScopeTicket::capture(Scope::Space(0), &original).unwrap();
+        assert!(unbound.destination_bound(&original, Some(&first)).is_none());
+        let all = ScopeTicket::capture_bound(Scope::All, &original, None).unwrap();
+        assert_eq!(all.destination_bound(&original, None), Some((proto::ApplyTarget::Default, true)));
     }
 
     #[test]
@@ -502,6 +579,9 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
 }
 
 pub fn lock_tip(library: &Library) -> String {
+    if !library.lock_explicit && !library.primary_scope_available {
+        return tr("Local Lock preview follows the saved default");
+    }
     return library.lock.as_ref().filter(|lock| lock.time > 0.0).map_or_else(
         || tr("Lock Preview (Local)"),
         |lock| trf("Local Lock preview · Frame at %@", &[text(duration(lock.time))]),
