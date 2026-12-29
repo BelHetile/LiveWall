@@ -520,7 +520,7 @@ impl NativeGate {
         (!rows.is_empty()).then_some(rows)
     }
 
-    /// A legacy native recovery may load its saved PerSpace mode even if
+    /// A legacy native recovery may load its saved `PerSpace` mode even if
     /// current policy was Screen. Inspect every exact observed User row,
     /// including inactive destinations, rather than only live windows.
     fn destination_scopes(&self) -> Option<Vec<LiveScope>> {
