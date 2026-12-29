@@ -24,6 +24,8 @@ pub mod store;
 #[path = "../app/src/ui/artwork.rs"]
 mod artwork;
 mod calendar_stress;
+#[path = "../app/src/ui/playlist_rows.rs"]
+mod playlist_rows;
 mod reference_stress;
 
 use model::{Settings, WallpaperTint, apply_patch};

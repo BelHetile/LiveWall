@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
@@ -24,6 +25,9 @@ use objc2_quartz_core::{
 };
 
 use super::wall_layout::{self, Layout as LogicalLayout, LogicalRow};
+
+#[path = "playlist_rows.rs"]
+mod playlist_rows;
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, ItemKind};
 use crate::ui::palette::{Theme, is_dark};
@@ -31,6 +35,7 @@ use crate::ui::state::{Filter, KINDS, Marker, Scope, markers};
 use crate::ui::view::{Download, Item, Library, Stage};
 use crate::ui::widgets::{self, Passive, Weight};
 use crate::ui::{actions, drop, later, menus, player};
+use playlist_rows::PlaylistRows;
 
 pub const TILE_ASPECT: CGFloat = 10.0 / 16.0;
 const PADDING: CGFloat = 16.0;
@@ -303,27 +308,12 @@ impl ListHeader {
     }
 }
 
-fn schedule_labels(playlist: &crate::model::Playlist) -> HashMap<ItemId, String> {
-    use crate::model::PlaylistSchedule;
-    let mut labels: HashMap<ItemId, Vec<String>> = HashMap::new();
-    match &playlist.schedule {
-        PlaylistSchedule::Daily { slots } => {
-            let time = |minute: u16| format!("{:02}:{:02}", minute / 60, minute % 60);
-            for (at, slot) in slots.iter().enumerate() {
-                let end = slots.get(at + 1).map_or(1440, |next| next.start_minute);
-                labels.entry(slot.item).or_default().push(format!("{}–{}", time(slot.start_minute), time(end)));
-            }
-        }
-        PlaylistSchedule::Weekly { days } => {
-            for (day, id) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].into_iter().zip(days) {
-                if let Some(id) = id {
-                    labels.entry(*id).or_default().push(tr(day));
-                }
-            }
-        }
-        _ => {}
-    }
-    labels.into_iter().map(|(id, labels)| (id, labels.join(" · "))).collect()
+// Rows and their immutable playlist context are replaced together, including
+// after search/filter/reorder, privacy loss and a language/appearance change.
+#[derive(Default)]
+struct LogicalProjection {
+    rows: Vec<LogicalRow>,
+    playlist: Rc<PlaylistRows>,
 }
 
 pub struct TileIvars {
@@ -993,7 +983,7 @@ pub struct WallIvars {
     target: Retained<Passive>,
     reorder_line: Retained<objc2_app_kit::NSBox>,
     tiles: RefCell<Vec<Retained<TileView>>>,
-    logical: RefCell<Vec<LogicalRow>>,
+    logical: RefCell<LogicalProjection>,
     projected_filter: RefCell<Option<Filter>>,
     layout: Cell<LogicalLayout>,
     selected: Cell<Option<ItemId>>,
@@ -1279,7 +1269,7 @@ impl WallView {
             target: drop_target(mtm, theme),
             reorder_line: widgets::card(mtm, &theme.accent, 2.0),
             tiles: RefCell::new(Vec::new()),
-            logical: RefCell::new(Vec::new()),
+            logical: RefCell::new(LogicalProjection::default()),
             projected_filter: RefCell::new(None),
             layout: Cell::new(LogicalLayout::default()),
             selected: Cell::new(None),
@@ -1381,7 +1371,7 @@ impl WallView {
         for tile in ivars.tiles.borrow().iter().filter(|tile| tile.ivars().hovered.get()) {
             tile.hover(false);
         }
-        let next = wall_layout::step(&ivars.logical.borrow(), ivars.selected.get(), delta);
+        let next = wall_layout::step(&ivars.logical.borrow().rows, ivars.selected.get(), delta);
         if let Some(index) = next.and_then(|row| super::library_actions::visible_index(row.id)) {
             crate::ui::reveal(index);
         }
@@ -1467,7 +1457,7 @@ impl WallView {
         };
         range
             .filter_map(|position| {
-                let row = *logical.get(position)?;
+                let row = *logical.rows.get(position)?;
                 let item = library.items.get(row.index)?;
                 if item.id != row.id
                     || (!margin && !layout.frame(position).is_some_and(|frame| intersects(frame, viewport)))
@@ -1615,7 +1605,7 @@ impl WallView {
     pub fn discard_playlist_projection(&self) {
         self.release_artwork();
         let ivars = self.ivars();
-        ivars.logical.borrow_mut().clear();
+        *ivars.logical.borrow_mut() = LogicalProjection::default();
         ivars.projected_filter.borrow_mut().take();
         ivars.layout.set(LogicalLayout { count: 0, ..ivars.layout.get() });
         ivars.selected.set(None);
@@ -1672,8 +1662,13 @@ impl WallView {
             })
             .collect();
         let morph = ivars.list.replace(list) != list
-            || !ivars.logical.borrow().iter().map(|row| row.id).eq(logical.iter().map(|row| row.id));
-        *ivars.logical.borrow_mut() = logical;
+            || !ivars.logical.borrow().rows.iter().map(|row| row.id).eq(logical.iter().map(|row| row.id));
+        let current = playlist
+            .filter(|list| library.effective_playlist(library.current) == Some(list.id))
+            .and_then(|_| library.current_wallpaper())
+            .map(|index| library.items[index].id);
+        let playlist_rows = PlaylistRows::project(playlist, &ids, current, tr);
+        *ivars.logical.borrow_mut() = LogicalProjection { rows: logical, playlist: Rc::new(playlist_rows) };
         ivars.projected_filter.replace(Some(filter.clone()));
         self.show_downloads(&library.downloads);
         let bare = library.items.is_empty() && playlist.is_none();
@@ -1707,7 +1702,7 @@ impl WallView {
             layout
                 .mount_range(viewport.origin.y, viewport.size.height)
                 .filter_map(|position| {
-                    let row = *logical.get(position)?;
+                    let row = *logical.rows.get(position)?;
                     library.items.get(row.index).filter(|item| item.id == row.id)?;
                     Some((position, row))
                 })
@@ -1735,26 +1730,15 @@ impl WallView {
             tile.removeFromSuperview();
             false
         });
-        let playlist = filter.playlist.and_then(|id| library.playlist(id));
-        let rank_map: HashMap<_, _> = playlist
-            .into_iter()
-            .flat_map(|list| list.items.iter().copied().enumerate().map(|(at, id)| (id, at)))
-            .collect();
-        let schedule = playlist.map(schedule_labels).unwrap_or_default();
-        let current = playlist
-            .filter(|list| library.effective_playlist(library.current) == Some(list.id))
-            .and_then(|_| library.current_wallpaper())
-            .map(|index| library.items[index].id);
+        // A scroll can remount a handful of rows without rebuilding rank or
+        // formatting every Daily/Weekly label in the whole playlist. Release
+        // the RefCell borrow before native calls.
+        let playlist_rows = ivars.logical.borrow().playlist.clone();
         let mut tiles = Vec::with_capacity(wanted.len());
         let list = ivars.list.get();
         for (position, logical) in wanted {
-            let row = RowContext {
-                list,
-                rank: rank_map.get(&logical.id).copied(),
-                current: current == Some(logical.id),
-                schedule: schedule.get(&logical.id).map(String::as_str),
-                calendar: ivars.calendar.get(),
-            };
+            let (rank, schedule, current) = playlist_rows.row(logical.id);
+            let row = RowContext { list, rank, current, schedule, calendar: ivars.calendar.get() };
             let (tile, fresh) = if let Some(tile) = previous.remove(&logical.id) {
                 if refresh {
                     tile.content(library, logical.index, filter.scope, theme);
@@ -1877,8 +1861,8 @@ impl WallView {
 
     pub fn set_selected(&self, selected: Option<usize>) {
         let ivars = self.ivars();
-        let id =
-            selected.and_then(|index| ivars.logical.borrow().iter().find(|row| row.index == index).map(|row| row.id));
+        let id = selected
+            .and_then(|index| ivars.logical.borrow().rows.iter().find(|row| row.index == index).map(|row| row.id));
         ivars.selected.set(id);
         for tile in ivars.tiles.borrow().iter() {
             tile.set_selected(id == Some(tile.ivars().ident));
@@ -1890,6 +1874,7 @@ impl WallView {
         let frame = ivars
             .logical
             .borrow()
+            .rows
             .iter()
             .position(|row| row.index == index)
             .and_then(|position| ivars.layout.get().frame(position));
@@ -1983,7 +1968,7 @@ impl WallView {
         let top = top + if list { 30.0 } else { 0.0 };
         let layout = LogicalLayout {
             columns,
-            count: ivars.logical.borrow().len(),
+            count: ivars.logical.borrow().rows.len(),
             left: PADDING,
             top,
             tile_width: tile,
