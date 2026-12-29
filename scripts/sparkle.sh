@@ -48,8 +48,21 @@ sparkle_cleanup() {
     rm -rf -- "$dist"
 }
 
+# The extraction mode is safe only while the same fresh directory is owned
+# by this user, private, and at its exact canonical cache path. Use the full
+# octal st_mode (directory 040000 + 0700), not just its low permission bits.
+sparkle_private_distribution_stamp() {
+    local dist="$1" owner metadata
+    [[ "$(dirname "$dist")" == "$SPARKLE_CACHE" && "$(basename "$dist")" == distribution.* && -d "$dist" && ! -L "$dist" ]] || return 1
+    [[ "$(cd "$dist" && pwd -P)" == "$dist" ]] || return 1
+    owner="$(id -u)" || return 1
+    metadata="$(stat -f '%u:%Op:%d:%i' "$dist")" || return 1
+    [[ "$metadata" =~ ^[0-9]+:40700:[0-9]+:[0-9]+$ && "${metadata%%:*}" == "$owner" ]] || return 1
+    printf '%s\n' "$metadata"
+}
+
 sparkle_prepare() {
-    local archive="${LIVEWALL_SPARKLE_ARCHIVE:-$SPARKLE_CACHE/Sparkle-$SPARKLE_VERSION.tar.xz}" temp dist
+    local archive="${LIVEWALL_SPARKLE_ARCHIVE:-$SPARKLE_CACHE/Sparkle-$SPARKLE_VERSION.tar.xz}" temp dist stamp
     mkdir -p "$SPARKLE_CACHE"
     [[ ! -L "$SPARKLE_CACHE" && "$(cd "$SPARKLE_CACHE" && pwd -P)" == "$SPARKLE_CACHE" ]] || {
         sparkle_error "unexpected archive cache directory"; return 1;
@@ -68,12 +81,24 @@ sparkle_prepare() {
         rm -f -- "$temp"
     fi
     sparkle_verify_archive "$archive" || return 1
-    dist="$(mktemp -d "$SPARKLE_CACHE/distribution.XXXXXX")"
-    # Preserve the framework symlinks. The archive is pinned and verified;
-    # also reject absolute/traversal member names before extracting.
+    dist="$(mktemp -d "$SPARKLE_CACHE/distribution.XXXXXX")" || return 1
+    stamp="$(sparkle_private_distribution_stamp "$dist")" || {
+        sparkle_error "fresh extraction directory is not verified private"; return 1;
+    }
+    # Preserve the pinned framework symlinks and executable modes even when
+    # the caller uses umask 077. Limit the extraction mask to this subshell;
+    # never change the caller's mask or chmod existing files.
+    # Reject absolute/traversal member names before extracting, as before.
     if ! tar -tf "$archive" | awk '$0 ~ /^\// || $0 ~ /(^|\/)\.\.(\/|$)/ {bad=1} END{exit bad+0}' ||
-        ! tar -xf "$archive" -C "$dist" || ! sparkle_validate_distribution "$dist"; then
-        sparkle_cleanup "$dist"
+        [[ "$(sparkle_private_distribution_stamp "$dist")" != "$stamp" ]] ||
+        ! (umask 022; tar -xf "$archive" -C "$dist") ||
+        [[ "$(sparkle_private_distribution_stamp "$dist")" != "$stamp" ]] ||
+        ! sparkle_validate_distribution "$dist" ||
+        [[ "$(sparkle_private_distribution_stamp "$dist")" != "$stamp" ]]; then
+        # A changed root is not permission to recursively remove it.
+        if [[ "$(sparkle_private_distribution_stamp "$dist")" == "$stamp" ]]; then
+            sparkle_cleanup "$dist"
+        fi
         sparkle_error "could not validate the extracted pinned distribution"; return 1
     fi
     printf '%s\n' "$dist"
