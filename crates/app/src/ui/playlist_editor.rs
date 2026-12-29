@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::i18n::tr;
 use crate::model::{DailySlot, ItemId, Playlist, PlaylistSchedule, equal_daily_slots, repeat_weekly_days};
+use crate::playlist::IntervalDraft;
 use crate::ui::widgets::{self, Weight};
 
 const MAX_SLOTS: usize = 1440;
@@ -59,10 +60,11 @@ struct Draft {
     daily: Vec<DailySlot>,
     weekly: [Option<ItemId>; 7],
     selected: usize,
+    interval: IntervalDraft,
 }
 
 impl Draft {
-    fn new(schedule: &PlaylistSchedule, members: &[Member]) -> Self {
+    fn new(schedule: &PlaylistSchedule, members: &[Member], interval: u32) -> Self {
         let ids: Vec<_> = members.iter().map(|member| member.id).collect();
         let daily = match schedule {
             PlaylistSchedule::Daily { slots } => slots.clone(),
@@ -72,7 +74,19 @@ impl Draft {
             PlaylistSchedule::Weekly { days } => *days,
             _ => repeat_weekly_days(&ids),
         };
-        Self { mode: Mode::from_schedule(schedule), daily, weekly, selected: 0 }
+        Self { mode: Mode::from_schedule(schedule), daily, weekly, selected: 0, interval: IntervalDraft::new(interval) }
+    }
+
+    fn switch_mode(&mut self, mode: Mode, timer_input: &str) {
+        if self.mode == Mode::Timer && mode != Mode::Timer {
+            self.interval.leave_timer(timer_input);
+        }
+        self.mode = mode;
+        self.selected = 0;
+    }
+
+    fn interval(&self, timer_input: &str) -> Option<u32> {
+        self.interval.value(self.mode == Mode::Timer, timer_input)
     }
 
     fn wire(&self) -> proto::PlaylistSchedule {
@@ -377,11 +391,8 @@ define_class!(
             }
             let index = usize::try_from(self.ivars().mode.selectedSegment()).unwrap_or(0);
             let mode = Mode::ALL.get(index).copied().unwrap_or(Mode::Timer);
-            {
-                let mut draft = self.ivars().draft.borrow_mut();
-                draft.mode = mode;
-                draft.selected = 0;
-            }
+            let timer_input = self.ivars().interval.stringValue().to_string();
+            self.ivars().draft.borrow_mut().switch_mode(mode, &timer_input);
             self.render();
         }
 
@@ -667,7 +678,8 @@ impl Editor {
     pub fn new(mtm: MainThreadMarker, list: Option<&Playlist>, members: Vec<(ItemId, String)>) -> Self {
         let members: Vec<_> = members.into_iter().map(|(id, name)| Member { id, name }).collect();
         let schedule = list.map_or(&PlaylistSchedule::Timer, |list| &list.schedule);
-        let draft = Draft::new(schedule, &members);
+        let original_interval = list.map_or(30, |list| list.interval_minutes);
+        let draft = Draft::new(schedule, &members, original_interval);
         let mode = NSSegmentedControl::new(mtm);
         mode.setSegmentCount(4);
         for (index, title) in (0..).zip(["Timer", "Time of Day", "Days of Week", "Manual"]) {
@@ -707,7 +719,7 @@ impl Editor {
         let boundary_row = row(mtm, "Start Time", &start);
         let tools = widgets::stack(mtm, &[&add, &remove, &equal], false, 8.0);
         let interval = widgets::input(mtm, "Minutes", 90.0);
-        interval.setStringValue(&widgets::raw(&list.map_or(30, |list| list.interval_minutes).to_string()));
+        interval.setStringValue(&widgets::raw(&original_interval.to_string()));
         let automatic = toggle(mtm, list.is_none_or(|list| list.auto_rotate));
         let shuffle = toggle(mtm, list.is_some_and(|list| list.shuffle));
         let wait_end = toggle(mtm, list.is_some_and(|list| list.wait_video_end));
@@ -842,15 +854,12 @@ impl Editor {
     pub fn values(&self) -> Result<Values, &'static str> {
         self.controller.capture()?;
         let ivars = self.controller.ivars();
-        let interval = ivars
-            .interval
-            .stringValue()
-            .to_string()
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|value| (1..=1440).contains(value))
-            .ok_or("Choose an interval from 1 to 1440 minutes.")?;
+        let interval = {
+            let draft = ivars.draft.borrow();
+            draft
+                .interval(&ivars.interval.stringValue().to_string())
+                .ok_or("Choose an interval from 1 to 1440 minutes.")?
+        };
         let selected = usize::try_from(self.transition.indexOfSelectedItem()).unwrap_or(0);
         let duration_text = self.duration.stringValue().to_string().trim().to_owned();
         let transition = if selected == self.original_transition_index && duration_text == self.original_duration {
@@ -943,11 +952,37 @@ mod tests {
     }
 
     #[test]
+    fn switch_from_invalid_timer_to_each_disabled_mode_preserves_draft_and_saved_interval() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let members = [Member { id: a, name: "A".into() }, Member { id: b, name: "B".into() }];
+        let original = Playlist { interval_minutes: 42, items: vec![a, b], ..Playlist::default() };
+        for mode in [Mode::Manual, Mode::Daily, Mode::Weekly] {
+            let mut draft = Draft::new(&original.schedule, &members, original.interval_minutes);
+            draft.daily[1].start_minute = 100;
+            draft.weekly[2] = None;
+            let daily = draft.daily.clone();
+            let weekly = draft.weekly;
+            draft.switch_mode(mode, "");
+            assert_eq!(draft.interval(""), Some(42));
+            assert_eq!(draft.daily, daily);
+            assert_eq!(draft.weekly, weekly);
+            draft.switch_mode(Mode::Timer, "");
+            assert_eq!(draft.interval(""), None);
+            draft.switch_mode(mode, "73");
+            assert_eq!(draft.interval(""), Some(73));
+            // No playlist request is issued by the draft; cancellation is inert.
+            assert_eq!(original.interval_minutes, 42);
+            assert_eq!(original.schedule, PlaylistSchedule::Timer);
+        }
+    }
+
+    #[test]
     fn weekly_defaults_are_monday_first_and_repeat_short_membership() {
         let a = Uuid::from_u128(1);
         let b = Uuid::from_u128(2);
         let members = [Member { id: a, name: "same".into() }, Member { id: b, name: "same".into() }];
-        let mut draft = Draft::new(&PlaylistSchedule::Timer, &members);
+        let mut draft = Draft::new(&PlaylistSchedule::Timer, &members, 30);
         draft.mode = Mode::Weekly;
         draft.weekly[2] = None;
         let proto::PlaylistSchedule::Weekly { days } = draft.wire() else { panic!("wrong mode") };

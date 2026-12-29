@@ -1226,12 +1226,7 @@ impl App {
             self.request_reference_checks(&raw);
             let list = self.library.playlist(id).ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
             let eligible = self.library.playlist_eligible(id, self.unlocked);
-            let checking = raw.iter().any(|id| {
-                self.library.items.iter().any(|item| {
-                    item.id == *id && item.is_external() && item.availability == crate::model::Availability::Unknown
-                })
-            });
-            if eligible.is_empty() && !checking {
+            if !playlist::assignable_or_checking(&eligible, &raw, &self.library.items) {
                 return Err(Response::err(ErrorCode::NotFound, NO_PLAYABLE));
             }
             let current = self.library.resolve(key.space(), self.unlocked);

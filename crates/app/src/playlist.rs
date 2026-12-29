@@ -2,7 +2,53 @@
 
 use std::collections::HashSet;
 
-use crate::model::ItemId;
+use crate::model::{Availability, Item, ItemId};
+
+/// A playlist can be assigned while a member's external source is still being
+/// checked. This is admission to checking, not authorization to play a source.
+/// The common playable path needs no checking scan at all.
+pub fn assignable_or_checking<'a>(
+    eligible: &[ItemId],
+    raw: &[ItemId],
+    items: impl IntoIterator<Item = &'a Item>,
+) -> bool {
+    if !eligible.is_empty() {
+        return true;
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let members: HashSet<_> = raw.iter().copied().collect();
+    items
+        .into_iter()
+        .any(|item| item.is_external() && item.availability == Availability::Unknown && members.contains(&item.id))
+}
+
+/// The schedule editor keeps the last valid timer interval when switching to
+/// a mode where that field is disabled. A discarded draft never changes the
+/// saved playlist. Only saving in Timer mode requires valid input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntervalDraft(u32);
+
+impl IntervalDraft {
+    pub fn new(minutes: u32) -> Self {
+        Self(if (1..=1440).contains(&minutes) { minutes } else { 30 })
+    }
+
+    fn parse(input: &str) -> Option<u32> {
+        input.trim().parse::<u32>().ok().filter(|value| (1..=1440).contains(value))
+    }
+
+    pub fn leave_timer(&mut self, input: &str) {
+        if let Some(minutes) = Self::parse(input) {
+            self.0 = minutes;
+        }
+    }
+
+    pub fn value(self, timer: bool, input: &str) -> Option<u32> {
+        if timer { Self::parse(input) } else { Some(self.0) }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -88,6 +134,80 @@ mod tests {
 
     fn ids(count: u128) -> Vec<ItemId> {
         (1..=count).map(Uuid::from_u128).collect()
+    }
+
+    #[test]
+    fn assignment_check_skips_playable_rows_and_visits_empty_path_at_most_once() {
+        let template: Item = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "kind": "image", "title": "fixture",
+            "path": "fixture.png", "added_at": "2024-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        for count in [1_000, 10_000] {
+            let raw = ids(count);
+            let mut items: Vec<_> = raw.iter().map(|id| Item { id: *id, ..template.clone() }).collect();
+            let mut visits = 0;
+            assert!(assignable_or_checking(&raw, &raw, items.iter().inspect(|_| visits += 1)));
+            assert_eq!(visits, 0);
+
+            for item in &mut items {
+                item.availability = Availability::Unavailable;
+            }
+            assert!(!assignable_or_checking(&[], &raw, items.iter().inspect(|_| visits += 1)));
+            assert_eq!(visits, items.len());
+        }
+    }
+
+    #[test]
+    fn pending_reference_admission_requires_a_matching_unknown_external_member() {
+        use crate::model::{FileTime, MediaStorage, SourceFingerprint, SourceIdentity};
+
+        let mut item: Item = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(1), "kind": "image", "title": "fixture",
+            "path": "fixture.png", "added_at": "2024-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let raw = [item.id, item.id];
+        assert!(!assignable_or_checking(&[], &raw, [&item]));
+        item.storage = MediaStorage::ExternalReference {
+            fingerprint: SourceFingerprint {
+                identity: SourceIdentity { device: 1, inode: 1, birth: None },
+                size: 1,
+                modified: FileTime { seconds: 1, nanoseconds: 0 },
+            },
+        };
+        assert!(!item.is_playable());
+        assert!(!assignable_or_checking(&[], &[], [&item]));
+        assert!(!assignable_or_checking(&[], &[Uuid::from_u128(2)], [&item]));
+        assert!(assignable_or_checking(&[], &raw, [&item]));
+        for state in [Availability::Unavailable, Availability::Available] {
+            item.availability = state;
+            assert!(!assignable_or_checking(&[], &raw, [&item]));
+        }
+    }
+
+    #[test]
+    fn interval_draft_ignores_disabled_invalid_field_and_preserves_valid_changes() {
+        let saved = IntervalDraft::new(44);
+        let mut draft = saved;
+        for invalid in ["", "abc", "0", "1441", "-1"] {
+            assert_eq!(draft.value(true, invalid), None);
+            draft.leave_timer(invalid);
+            assert_eq!(draft.value(false, invalid), Some(44));
+        }
+        // A valid edit survives leaving Timer; later invalid input does not
+        // overwrite that valid value. Returning to Timer still validates.
+        draft.leave_timer(" 77 ");
+        assert_eq!(draft.value(false, ""), Some(77));
+        draft.leave_timer("");
+        assert_eq!(draft.value(false, ""), Some(77));
+        assert_eq!(draft.value(true, ""), None);
+        assert_eq!(draft.value(true, "1"), Some(1));
+        assert_eq!(draft.value(true, "1440"), Some(1440));
+        // Cancellation drops only the draft; the original interval stays put.
+        assert_eq!(saved.value(false, ""), Some(44));
+        assert_eq!(IntervalDraft::new(30).value(false, ""), Some(30));
+        assert_eq!(IntervalDraft::new(0).value(false, ""), Some(30));
     }
 
     #[test]
