@@ -562,7 +562,7 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         let all = mine.contains(&Target::All);
         let short = if all { tr("All") } else { spaces.join(", ") };
         let long = match (all, spaces.len()) {
-            (true, _) => tr("Default for Unassigned Primary Desktops"),
+            (true, _) => tr("Default for Unassigned Displays and Desktops"),
             (false, 1) => trf("Desktop %@", &[text(short.clone())]),
             (false, _) => trf("Desktops %@", &[text(short.clone())]),
         };

@@ -311,12 +311,22 @@ fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, ac
     let members: std::collections::HashSet<_> = list.items.iter().copied().collect();
     let assignable = library.items.iter().any(|entry| entry.playable && members.contains(&entry.id));
     let Some(ticket) = library.scope_ticket(Scope::All) else { return menu };
-    let all =
-        assign_item(mtm, list, &tr("All Primary Desktops (replace overrides)"), ticket.clone(), true, true, actions);
+    let all = assign_item(
+        mtm,
+        list,
+        &tr("Global Default Playlist (replace legacy desktop overrides)"),
+        ticket.clone(),
+        true,
+        true,
+        actions,
+    );
     all.setEnabled(assignable);
+    all.setToolTip(Some(&widgets::ns(
+        "Sets the default playlist and clears legacy desktop assignments; direct display overrides remain unchanged.",
+    )));
     menu.addItem(&all);
     let current = library.playlist_for(Target::All) == PlaylistBinding::Visible(list.id);
-    let title = if current { "Unassign from Default" } else { "Default for Unassigned Primary Desktops" };
+    let title = if current { "Unassign from Default" } else { "Default for Unassigned Displays and Desktops" };
     let default = assign_item(mtm, list, &tr(title), ticket, false, !current, actions);
     default.setEnabled(current || assignable);
     menu.addItem(&default);

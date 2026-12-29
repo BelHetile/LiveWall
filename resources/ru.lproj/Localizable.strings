@@ -2756,5 +2756,17 @@
 	<string>Устанавливает обои по умолчанию для этого экрана, сохраняя индивидуальные назначения его рабочих столов.</string>
 	<key>Saves an assignment for this verified desktop. Current live status is shown separately.</key>
 	<string>Сохраняет назначение для этого проверенного рабочего стола. Текущее состояние живых обоев отображается отдельно.</string>
+	<key>Default for Unassigned Displays and Desktops</key>
+	<string>По умолчанию для экранов и рабочих столов без индивидуальных назначений</string>
+	<key>Space identity unavailable; choose Default Wallpaper.</key>
+	<string>Не удалось определить рабочий стол. Выберите обои по умолчанию.</string>
+	<key>Global Default Playlist (replace legacy desktop overrides)</key>
+	<string>Общий плейлист по умолчанию (заменить прежние назначения рабочих столов)</string>
+	<key>Sets the default playlist and clears legacy desktop assignments; direct display overrides remain unchanged.</key>
+	<string>Устанавливает плейлист по умолчанию и удаляет прежние назначения рабочих столов. Индивидуальные назначения экранов не изменяются.</string>
+	<key>The global default keeps individual display and desktop assignments.</key>
+	<string>Общие обои по умолчанию сохраняют индивидуальные назначения экранов и рабочих столов.</string>
+	<key>Uses the default playlist. Select the global default to modify its shuffle.</key>
+	<string>Используется плейлист по умолчанию. Выберите общее назначение по умолчанию, чтобы изменить перемешивание.</string>
 </dict>
 </plist>

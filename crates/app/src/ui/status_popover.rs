@@ -540,9 +540,8 @@ impl Content {
             self.target.selectItem(None);
         }
         self.target.setEnabled(!state.destinations.is_empty());
-        self.target.setToolTip(Some(&widgets::ns(
-            "Default for unassigned primary desktops keeps individual desktop assignments.",
-        )));
+        self.target
+            .setToolTip(Some(&widgets::ns("The global default keeps individual display and desktop assignments.")));
         self.refresh_playlist(owner, state);
     }
 
@@ -632,7 +631,7 @@ impl Content {
             });
             control.setEnabled(choice.is_some());
             control.setToolTip(Some(&widgets::ns(if target.is_some_and(|target| target.inherits_playlist) {
-                "Uses the default playlist. Select the default for unassigned primary desktops to modify its shuffle."
+                "Uses the default playlist. Select the global default to modify its shuffle."
             } else if target.is_some_and(|target| target.binding == Binding::Sealed) {
                 "Unlock private folders to change this playlist."
             } else if choice.is_none() {

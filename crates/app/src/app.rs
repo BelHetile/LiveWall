@@ -506,7 +506,7 @@ fn unavailable_legacy_selection(protected: bool, typed: impl FnOnce() -> bool) -
     let reason = if typed() {
         "This display assignment has no playlist controls."
     } else {
-        "Space identity unavailable; choose All Primary Desktops."
+        "Space identity unavailable; choose Default Wallpaper."
     };
     Response::err(ErrorCode::Busy, reason)
 }
@@ -2562,7 +2562,7 @@ impl App {
             destinations.push(Destination {
                 target: ApplyTarget::Default,
                 ticket,
-                label: self.strings.get("Default for Unassigned Primary Desktops"),
+                label: self.strings.get("Default for Unassigned Displays and Desktops"),
                 binding: default_binding,
                 inherits_playlist: false,
             });
@@ -2592,11 +2592,11 @@ impl App {
             self.strings.get("Display assignment")
         } else {
             match target.as_ref().filter(|_| valid_active) {
-                Some(ApplyTarget::Default) => self.strings.get("All Primary Desktops"),
+                Some(ApplyTarget::Default) => self.strings.get("Default Wallpaper"),
                 Some(ApplyTarget::Space { .. }) => {
                     self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
                 }
-                None => self.strings.get("Space identity unavailable; choose All Primary Desktops."),
+                None => self.strings.get("Space identity unavailable; choose Default Wallpaper."),
             }
         };
         let active = if protected {
@@ -5178,7 +5178,7 @@ mod tests {
         );
         assert_eq!(
             super::unavailable_legacy_selection(false, || false),
-            proto::Response::err(proto::ErrorCode::Busy, "Space identity unavailable; choose All Primary Desktops.")
+            proto::Response::err(proto::ErrorCode::Busy, "Space identity unavailable; choose Default Wallpaper.")
         );
     }
 

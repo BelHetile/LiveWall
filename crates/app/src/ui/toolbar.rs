@@ -239,7 +239,7 @@ fn bind_scope(item: &NSMenuItem, scope: Scope, library: &Library) {
         unsafe { item.setRepresentedObject(Some(&widgets::raw(&ticket))) };
     } else {
         item.setEnabled(false);
-        item.setToolTip(Some(&widgets::ns("Space identity unavailable; choose All Primary Desktops.")));
+        item.setToolTip(Some(&widgets::ns("Space identity unavailable; choose Default Wallpaper.")));
     }
 }
 
@@ -263,8 +263,14 @@ pub fn scope_menu(
     action: Sel,
     target: &AnyObject,
 ) -> Retained<NSMenu> {
-    let all =
-        entry(mtm, "Default for Unassigned Primary Desktops", action, Scope::All.tag(), current == Scope::All, target);
+    let all = entry(
+        mtm,
+        "Default for Unassigned Displays and Desktops",
+        action,
+        Scope::All.tag(),
+        current == Scope::All,
+        target,
+    );
     bind_scope(&all, Scope::All, library);
     let mut items = vec![title_entry(mtm, title, "display"), all, separator(mtm)];
     for space in 0..library.desktops {
