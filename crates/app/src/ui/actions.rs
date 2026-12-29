@@ -210,6 +210,16 @@ define_class!(
             });
         }
 
+        #[unsafe(method(defaultScreenOptIn:))]
+        fn default_screen_opt_in(&self, sender: &NSSwitch) {
+            super::screen_integration::toggle(self.mtm(), sender);
+        }
+
+        #[unsafe(method(restoreDefaultScreen:))]
+        fn restore_default_screen(&self, _sender: Option<&AnyObject>) {
+            super::screen_integration::restore(self.mtm());
+        }
+
         #[unsafe(method(retrySave:))]
         fn retry_save(&self, _sender: Option<&AnyObject>) {
             submit(|app| Some(app.dispatch(&Request::PersistenceRetry)));

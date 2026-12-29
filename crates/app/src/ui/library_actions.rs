@@ -28,6 +28,7 @@ const CHANGED: &str = "The wallpaper changed or is no longer available. Try agai
 pub enum Action {
     Apply { target: ApplyTarget, everywhere: bool },
     ApplyBoth { target: ApplyTarget, everywhere: bool },
+    StaticBaselineApply,
     Preview,
     LockScreen,
     Rotate { turns: u8 },
@@ -119,7 +120,12 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
     let Some(Choice { id, action }) = choice else { return };
     if matches!(
         action,
-        Action::Apply { .. } | Action::ApplyBoth { .. } | Action::LockScreen | Action::Finder | Action::Relink
+        Action::Apply { .. }
+            | Action::ApplyBoth { .. }
+            | Action::StaticBaselineApply
+            | Action::LockScreen
+            | Action::Finder
+            | Action::Relink
     ) && super::staging_denied()
     {
         return;
@@ -134,6 +140,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 ui.stage(mtm, index);
             }
         }),
+        Action::StaticBaselineApply => super::screen_integration::plan(id),
         Action::Rename => rename(mtm, id),
         Action::Finder => reveal(id),
         Action::Relink => super::storage_ui::relink(mtm, id),

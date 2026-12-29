@@ -397,6 +397,7 @@ pub struct Settings {
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
     persistence: PersistenceRows,
+    screen_integration: super::screen_integration::Rows,
     lock_follow: LockFollowRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
@@ -529,6 +530,7 @@ struct General {
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
     persistence: PersistenceRows,
+    screen_integration: super::screen_integration::Rows,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
 }
@@ -543,7 +545,7 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, mut switches, mut popups, updates, storage, persistence } =
+        let General { page: general, mut switches, mut popups, updates, storage, persistence, screen_integration } =
             general(mtm, location, target);
         let (scenes, workshop, steam, scene_rate, listen, adaptive, mature) = scenes(mtm, target);
         popups.push(scene_rate);
@@ -620,6 +622,7 @@ impl Settings {
             updates,
             storage,
             persistence,
+            screen_integration,
             lock_follow,
             tabs,
             height,
@@ -726,6 +729,7 @@ impl Settings {
 
     pub fn sync_runtime(&self) {
         self.persistence.sync();
+        self.screen_integration.sync();
         self.lock_follow.sync();
     }
 
@@ -1174,12 +1178,29 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(mtm, "Frame Rate Limit", None, &frame_rate),
         ],
     );
+    let screen_integration = super::screen_integration::Rows::new(mtm, target);
+    let screen_card = form(
+        mtm,
+        "Default Screen Integration",
+        &[
+            line(
+                mtm,
+                "Allow Explicit Static Wallpaper Changes",
+                Some(
+                    "Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; Lock Screen is separate.",
+                ),
+                &screen_integration.opt_in,
+            ),
+            screen_integration.row(mtm),
+        ],
+    );
     let (updates_card, updates) = updates_form(mtm, target);
     return General {
-        page: page(mtm, &[&startup, &updates_card, &library]),
+        page: page(mtm, &[&startup, &screen_card, &updates_card, &library]),
         updates,
         storage,
         persistence,
+        screen_integration,
         switches: vec![login, open_library, dock, optimize, copy_added],
         popups: vec![language, frame_rate],
     };

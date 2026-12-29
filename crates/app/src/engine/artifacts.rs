@@ -21,6 +21,7 @@ use crate::engine::{
 };
 use crate::model::{Item, ItemId, ItemKind, Library, MediaRoot, SourceFingerprint};
 use crate::paths::{DirKind, Paths, Visibility};
+use crate::platform::default_screen::{DefaultAuthority, Snapshot, SourceProof};
 
 const VERSION: u8 = 1;
 const MAX_LEDGER_BYTES: usize = 16 * 1024 * 1024;
@@ -149,12 +150,41 @@ impl Artifact {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct LeaseTarget {
     pub mode: Mode,
     pub display_id: u32,
     pub display_uuid: String,
     pub space: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_authority: Option<DefaultAuthority>,
+}
+
+impl LeaseTarget {
+    pub(super) fn valid(&self) -> bool {
+        self.display_id != 0
+            && !self.display_uuid.is_empty()
+            && match &self.default_authority {
+                None => setter_space(self.mode, &self.space),
+                Some(authority) => {
+                    self.mode == Mode::Screen
+                        && self.space.is_empty()
+                        && authority.valid()
+                        && authority.display_number == self.display_id
+                        && authority.physical_display == self.display_uuid
+                }
+            }
+    }
+
+    pub(super) fn native_default(authority: &DefaultAuthority) -> Self {
+        Self {
+            mode: Mode::Screen,
+            display_id: authority.display_number,
+            display_uuid: authority.physical_display.clone(),
+            space: String::new(),
+            default_authority: Some(authority.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,15 +243,8 @@ impl Ledger {
         let mut targets = HashSet::new();
         for lease in &self.leases {
             let target = &lease.target;
-            if target.display_id == 0
-                || target.display_uuid.is_empty()
-                || !setter_space(target.mode, &target.space)
-                || !targets.insert((
-                    target.display_id,
-                    target.display_uuid.as_str(),
-                    target.space.as_str(),
-                    matches!(target.mode, Mode::Screen),
-                ))
+            if !target.valid()
+                || !targets.insert(target)
                 || lease.latest.is_nil()
                 || lease.pending.as_ref().is_some_and(|pending| pending.token != lease.latest)
                 || lease
@@ -229,7 +252,11 @@ impl Ledger {
                     .iter()
                     .chain(lease.uncertain.iter())
                     .chain(lease.pending.iter().filter_map(|pending| pending.artifact.as_ref()))
-                    .any(|path| !self.artifacts.contains_key(path))
+                    .any(|path| {
+                        self.artifacts.get(path).is_none_or(|record| {
+                            target.default_authority.is_some() && (record.private || record.kind != Kind::Media)
+                        })
+                    })
             {
                 return Err(invalid("Invalid artwork lease."));
             }
@@ -246,18 +273,18 @@ impl Ledger {
         artifact: Option<String>,
         expected: Option<String>,
     ) -> bool {
-        if token.is_nil()
-            || target.display_id == 0
-            || target.display_uuid.is_empty()
-            || !setter_space(target.mode, &target.space)
-            || artifact.as_ref().is_some_and(|path| expected.as_ref() != Some(path))
-        {
+        if token.is_nil() || !target.valid() || artifact.as_ref().is_some_and(|path| expected.as_ref() != Some(path)) {
             return false;
         }
         let pending = PendingLease { token, artifact, expected };
         if let Some(lease) = self.leases.iter_mut().find(|lease| lease.target == target) {
             if lease.latest == token {
                 return lease.pending.as_ref() == Some(&pending);
+            }
+            // Dedicated current Screen never supersedes an unknown native
+            // command. It must settle exact latest readback first.
+            if target.default_authority.is_some() && lease.pending.is_some() {
+                return false;
             }
             if let Some(previous) = lease.pending.take().and_then(|previous| previous.artifact) {
                 lease.uncertain.insert(previous);
@@ -283,9 +310,50 @@ impl Ledger {
     /// display/Space and the same generation. Fallback `*` cannot establish
     /// a particular Space, so it never proves a release.
     pub(super) fn confirm(&mut self, target: &LeaseTarget, token: Uuid, observed: &str) -> bool {
-        if !exact_space_uuid(&target.space) {
+        if target.default_authority.is_some() || !exact_space_uuid(&target.space) {
             return false;
         }
+        self.confirm_observed(target, token, observed)
+    }
+
+    pub(super) fn confirm_default(
+        &mut self,
+        target: &LeaseTarget,
+        token: Uuid,
+        authority: &DefaultAuthority,
+        observed: &str,
+    ) -> bool {
+        if !target.valid() || target.default_authority.as_ref() != Some(authority) {
+            return false;
+        }
+        let confirmed = self.confirm_observed(target, token, observed);
+        if confirmed {
+            // Only an exact, confirmed restoration with no unresolved debts
+            // may remove the empty typed lease. Old epochs remain held.
+            self.leases.retain(|lease| {
+                &lease.target != target
+                    || lease.confirmed.is_some()
+                    || lease.pending.is_some()
+                    || !lease.uncertain.is_empty()
+            });
+        }
+        confirmed
+    }
+
+    pub(super) fn abort_default_not_called(&mut self, target: &LeaseTarget, token: Uuid) -> bool {
+        if !target.valid() || target.default_authority.is_none() {
+            return false;
+        }
+        let Some(lease) = self.leases.iter_mut().find(|lease| &lease.target == target) else { return false };
+        if lease.pending.as_ref().is_none_or(|pending| pending.token != token) {
+            return false;
+        }
+        lease.pending = None;
+        self.leases.retain(|lease| &lease.target != target || lease.confirmed.is_some() || !lease.uncertain.is_empty());
+        true
+    }
+
+    fn confirm_observed(&mut self, target: &LeaseTarget, token: Uuid, observed: &str) -> bool {
         let Some(lease) = self.leases.iter_mut().find(|lease| &lease.target == target) else {
             return false;
         };
@@ -436,6 +504,24 @@ impl Store {
         self.control.verify()
     }
 
+    pub(super) fn load_static<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        require_native_artifact(crate::staging_active())?;
+        self.control.load_static()
+    }
+
+    pub(super) fn save_static<T: Serialize>(&self, value: &T) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
+        self.control.save_static(value).map_err(|error| error.cause)
+    }
+
+    pub(super) fn clear_static<T: Serialize>(&self, expected: &T) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
+        // Clear only the same durable raw original, including exact archived
+        // option bytes; Snapshot semantic equality is insufficient here.
+        let expected = serde_json::to_value(expected).map_err(io::Error::other)?;
+        self.control.clear_static(&expected)
+    }
+
     pub(super) fn record(
         &self,
         item: &Item,
@@ -513,7 +599,10 @@ impl Store {
                 ledger.artifacts.get(path).ok_or_else(|| invalid("Desktop artwork has no durable identity."))?;
             let path = Path::new(path);
             record.owned_path(&self.paths, path)?;
-            if proof(path)? != record.proof || record.retired {
+            if proof(path)? != record.proof
+                || record.retired
+                || (target.default_authority.is_some() && (record.private || record.kind != Kind::Media))
+            {
                 return Err(invalid("Desktop artwork changed before handoff."));
             }
         }
@@ -531,6 +620,99 @@ impl Store {
         }
         save(&self.control, &ledger)?;
         Ok(true)
+    }
+
+    pub(super) fn confirm_default(
+        &self,
+        target: &LeaseTarget,
+        token: Uuid,
+        observed: &Snapshot,
+        expected: &SourceProof,
+    ) -> io::Result<bool> {
+        require_native_artifact(crate::staging_active())?;
+        if !observed.valid() || &observed.source != expected || !expected.stamp.current() {
+            return Ok(false);
+        }
+        let mut ledger = load(&self.control, self.owner)?;
+        let Some(pending) = ledger
+            .pending()
+            .into_iter()
+            .find_map(|(identity, pending)| (&identity == target && pending.token == token).then_some(pending))
+        else {
+            return Ok(false);
+        };
+        if let Some(path) = pending.artifact.as_deref() {
+            let Some(record) = ledger.artifacts.get(path) else { return Ok(false) };
+            if path != expected.path() || record.private || record.retired || record.kind != Kind::Media {
+                return Ok(false);
+            }
+            let path = Path::new(path);
+            record.owned_path(&self.paths, path)?;
+            if proof(path)? != record.proof {
+                return Ok(false);
+            }
+        }
+        if !ledger.confirm_default(target, token, &observed.authority, observed.source.path()) {
+            return Ok(false);
+        }
+        save(&self.control, &ledger)?;
+        Ok(true)
+    }
+
+    pub(super) fn exact_default_pending(
+        &self,
+        target: &LeaseTarget,
+        token: Uuid,
+        expected: &str,
+        artifact: Option<&str>,
+    ) -> io::Result<bool> {
+        Ok(target.valid()
+            && target.default_authority.is_some()
+            && load(&self.control, self.owner)?.pending().iter().any(|(identity, pending)| {
+                identity == target
+                    && pending.token == token
+                    && pending.expected.as_deref() == Some(expected)
+                    && pending.artifact.as_deref() == artifact
+            }))
+    }
+
+    pub(super) fn abort_default_not_called(&self, target: &LeaseTarget, token: Uuid) -> io::Result<bool> {
+        require_native_artifact(crate::staging_active())?;
+        let mut ledger = load(&self.control, self.owner)?;
+        if !ledger.abort_default_not_called(target, token) {
+            return Ok(false);
+        }
+        save(&self.control, &ledger)?;
+        Ok(true)
+    }
+
+    pub(super) fn has_default_debt(&self) -> io::Result<bool> {
+        Ok(load(&self.control, self.owner)?.leases.iter().any(|lease| {
+            lease.target.default_authority.is_some()
+                && (lease.confirmed.is_some() || lease.pending.is_some() || !lease.uncertain.is_empty())
+        }))
+    }
+
+    pub(super) fn static_admission(&self) -> io::Result<bool> {
+        Ok(load(&self.control, self.owner)?
+            .leases
+            .iter()
+            .all(|lease| lease.confirmed.is_none() && lease.pending.is_none() && lease.uncertain.is_empty()))
+    }
+
+    pub(super) fn static_target_public(&self, path: &str) -> io::Result<bool> {
+        let ledger = load(&self.control, self.owner)?;
+        let Some(record) = ledger.artifacts.get(path) else { return Ok(false) };
+        if record.private || record.retired || record.kind != Kind::Media {
+            return Ok(false);
+        }
+        let path = Path::new(path);
+        record.owned_path(&self.paths, path)?;
+        Ok(proof(path)? == record.proof)
+    }
+
+    pub(super) fn paths(&self) -> &Paths {
+        &self.paths
     }
 
     pub(super) fn confirmed(&self, target: &LeaseTarget, path: &str) -> bool {
@@ -917,6 +1099,7 @@ mod tests {
             display_id: 12,
             display_uuid: "physical-display-a".into(),
             space: "space-1".into(),
+            default_authority: None,
         }
     }
 
@@ -1082,3 +1265,7 @@ mod tests {
         assert!(load(&control, owner).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "default_artifact_stress.rs"]
+mod default_artifact_stress;

@@ -16,6 +16,7 @@ mod node;
 mod occlusion;
 mod report;
 pub(crate) mod source;
+mod static_baseline;
 mod stills;
 mod timed;
 mod transitions;
@@ -52,6 +53,7 @@ use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 use crate::tint::Tint;
+pub(crate) use static_baseline::{StaticBaselinePhase, StaticBaselineStatus};
 pub(crate) use video::{VideoEndState, VideoEndWatch};
 
 struct Surface {
@@ -351,6 +353,12 @@ impl Engine {
     /// Refuse a media-root switch while a persistent still job can still
     /// read old media. The caller also checks import/conversion/preview jobs.
     pub(crate) fn prepare_privacy_move(&mut self, ids: &[ItemId]) -> std::io::Result<()> {
+        if ids.iter().any(|id| self.desktop.static_baseline_blocks_item(*id)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Static screen artwork may still be in use.",
+            ));
+        }
         // Only affirmative readback can settle a lease. A refused operation
         // never changes the desktop, or leaves an indefinite hidden hold.
         if !self.staging_unsupported() {
@@ -363,7 +371,44 @@ impl Engine {
     }
 
     pub fn storage_idle(&self) -> bool {
-        self.stills.idle() && !still::scene_preview_busy()
+        !self.desktop.static_baseline_held() && self.stills.idle() && !still::scene_preview_busy()
+    }
+
+    pub(crate) fn static_baseline_status(&self) -> StaticBaselineStatus {
+        self.desktop.static_baseline_status()
+    }
+    pub(crate) fn static_baseline_held(&self) -> bool {
+        self.desktop.static_baseline_held()
+    }
+    pub(crate) fn static_baseline_blocks_item(&self, item: ItemId) -> bool {
+        self.desktop.static_baseline_blocks_item(item)
+    }
+    pub(crate) fn static_baseline_revision(&self) -> Option<uuid::Uuid> {
+        self.desktop.static_baseline_revision()
+    }
+    pub(crate) fn clear_static_baseline_plan(&mut self) {
+        self.desktop.clear_static_baseline_plan();
+    }
+    pub(crate) fn static_baseline_authority_changed(&mut self) {
+        self.desktop.static_baseline_authority_changed();
+    }
+    pub(crate) fn static_baseline_plan(
+        &mut self,
+        item: &crate::model::Item,
+        paths: &Paths,
+    ) -> std::io::Result<uuid::Uuid> {
+        self.desktop.static_baseline_plan(self.mtm, item, paths)
+    }
+    pub(crate) fn static_baseline_apply(
+        &mut self,
+        item: &crate::model::Item,
+        proof: uuid::Uuid,
+        paths: &Paths,
+    ) -> std::io::Result<()> {
+        self.desktop.static_baseline_apply(self.mtm, item, proof, paths)
+    }
+    pub(crate) fn static_baseline_restore(&mut self) -> std::io::Result<()> {
+        self.desktop.static_baseline_restore(self.mtm)
     }
 
     /// Release all live wallpaper windows, decoders, and path-bound timers
@@ -382,6 +427,7 @@ impl Engine {
     /// Drop every live decoder and timer even if a stale worker must still
     /// settle. Retain the system desktop's already-applied still bookkeeping.
     pub fn freeze_for_recovery(&mut self) {
+        self.desktop.static_baseline_authority_changed();
         self.stop();
         self.finish_transitions_over(|_| true);
         for video in self.nodes.values_mut().filter_map(Node::video_mut) {

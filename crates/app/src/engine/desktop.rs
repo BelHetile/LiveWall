@@ -7,9 +7,13 @@ use objc2_foundation::NSTimer;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Event;
+use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
 use crate::engine::{artifacts, display};
+use crate::model::{Item, ItemId};
+use crate::paths::Paths;
 use crate::platform::{cancel_timer, schedule_timer};
 use crate::platform::{desktop as ffi, spaces};
+use uuid::Uuid;
 
 const SWAP_VERSION: u32 = 1;
 const VERIFY_INTERVAL: f64 = 0.1;
@@ -52,7 +56,7 @@ fn exact_user_spaces(topology: &spaces::Topology) -> Option<BTreeSet<&str>> {
     (!exact.is_empty()).then_some(exact)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     PerSpace,
@@ -167,6 +171,15 @@ fn under_roots(path: &str, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
+// A native readback may still name private managed artwork while the library
+// is sealed, including an old media root, alias or a takeover awaiting
+// replacement. Being outside the current private root does not prove public
+// ownership. Hide raw paths in sealed IPC diagnostics without any new file
+// access; internal ownership and native readback checks keep the original.
+fn diagnostic_path(path: Option<String>, unlocked: bool) -> Option<String> {
+    if unlocked { path } else { None }
+}
+
 pub fn is_owned(original: &Original, owned: &[PathBuf]) -> bool {
     return original.url.as_deref().is_some_and(|url| under_roots(url, owned));
 }
@@ -197,6 +210,7 @@ pub struct Desktop {
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
     artifacts: Option<artifacts::Store>,
+    static_lane: StaticLane,
     recorded: BTreeMap<String, Original>,
     applied: BTreeMap<String, String>,
     pending: BTreeMap<String, Pending>,
@@ -234,6 +248,7 @@ impl Desktop {
         artifacts: Option<artifacts::Store>,
         inert: bool,
     ) -> Self {
+        let static_lane = StaticLane::new(artifacts.as_ref(), inert);
         return Self {
             api,
             mode,
@@ -242,6 +257,7 @@ impl Desktop {
             owned: root_paths(owned),
             private: root_paths(private),
             artifacts,
+            static_lane,
             recorded: BTreeMap::new(),
             applied: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -258,7 +274,7 @@ impl Desktop {
     }
 
     pub fn recover(&mut self, mtm: MainThreadMarker) {
-        if self.unavailable() {
+        if self.unavailable() || self.static_lane.held() {
             return;
         }
         let Some(artifacts) = &self.artifacts else {
@@ -289,7 +305,7 @@ impl Desktop {
         stills: &BTreeMap<String, String>,
         force: bool,
     ) {
-        if self.unavailable() || self.artifacts.is_none() || self.swap_blocked {
+        if self.unavailable() || self.static_lane.held() || self.artifacts.is_none() || self.swap_blocked {
             return;
         }
         self.observe_leases(mtm);
@@ -327,7 +343,85 @@ impl Desktop {
     }
 
     pub(super) fn can_request(&self, target: &Target) -> bool {
-        !self.unavailable() && setter_space(self.mode, &target.space)
+        !self.unavailable() && !self.static_lane.held() && setter_space(self.mode, &target.space)
+    }
+
+    pub(super) fn static_baseline_status(&self) -> StaticBaselineStatus {
+        self.static_lane.status()
+    }
+    pub(super) fn static_baseline_held(&self) -> bool {
+        self.static_lane.held()
+    }
+    pub(super) fn static_baseline_blocks_item(&self, item: ItemId) -> bool {
+        self.static_lane.blocks_item(item)
+    }
+    pub(super) fn static_baseline_revision(&self) -> Option<Uuid> {
+        self.static_lane.revision()
+    }
+    pub(super) fn clear_static_baseline_plan(&mut self) {
+        self.static_lane.clear_plan();
+    }
+    pub(super) fn static_baseline_authority_changed(&mut self) {
+        self.static_lane.authority_changed();
+        if self.static_lane.held() && self.pending.is_empty() {
+            cancel_timer(self.timer.take());
+            self.verify_started = None;
+        }
+    }
+    fn static_quiet(&self) -> bool {
+        !self.unavailable()
+            && !self.locked
+            && !self.swap_blocked
+            && self.recorded.is_empty()
+            && self.applied.is_empty()
+            && self.pending.is_empty()
+            && self.deferred.is_empty()
+    }
+    pub(super) fn static_baseline_plan(
+        &mut self,
+        mtm: MainThreadMarker,
+        item: &Item,
+        paths: &Paths,
+    ) -> std::io::Result<Uuid> {
+        self.static_lane.clear_plan();
+        if !self.static_quiet() {
+            return Err(std::io::Error::other("An existing desktop operation is unresolved."));
+        }
+        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
+        if store.load_swap::<SwapState>()?.is_some() {
+            return Err(std::io::Error::other("An existing desktop original is unresolved."));
+        }
+        self.static_lane.plan(mtm, store, item, paths)
+    }
+    pub(super) fn static_baseline_apply(
+        &mut self,
+        mtm: MainThreadMarker,
+        item: &Item,
+        token: Uuid,
+        paths: &Paths,
+    ) -> std::io::Result<()> {
+        if !self.static_quiet() {
+            self.static_lane.clear_plan();
+            return Err(std::io::Error::other("An existing desktop operation is unresolved."));
+        }
+        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
+        if !matches!(store.load_swap::<SwapState>(), Ok(None)) {
+            self.static_lane.clear_plan();
+            return Err(std::io::Error::other("An existing desktop original is unresolved."));
+        }
+        let result = self.static_lane.apply(mtm, store, item, token, paths);
+        self.schedule();
+        result
+    }
+    pub(super) fn static_baseline_restore(&mut self, mtm: MainThreadMarker) -> std::io::Result<()> {
+        self.static_lane.clear_plan();
+        if self.unavailable() || self.locked {
+            return Err(std::io::Error::other("The screen is unavailable."));
+        }
+        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
+        let result = self.static_lane.restore(mtm, store);
+        self.schedule();
+        result
     }
 
     pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
@@ -340,6 +434,7 @@ impl Desktop {
             display_id: target.display_id,
             display_uuid: display::lease_uuid(mtm, target.display_id)?,
             space: target.space.clone(),
+            default_authority: None,
         })
     }
 
@@ -370,7 +465,7 @@ impl Desktop {
     /// Only actual readback on the same display and Space can release a
     /// predecessor. No timeout, lack of a screen, or missing URL is a release.
     pub(super) fn observe_leases(&self, mtm: MainThreadMarker) {
-        if self.unavailable() {
+        if self.unavailable() || self.static_lane.held() {
             return;
         }
         let Some(store) = &self.artifacts else {
@@ -380,7 +475,8 @@ impl Desktop {
             return;
         };
         for (target, attempt) in pending {
-            if target.mode != self.mode
+            if target.default_authority.is_some()
+                || target.mode != self.mode
                 || !exact_space_uuid(&target.space)
                 || display::lease_uuid(mtm, target.display_id).as_ref() != Some(&target.display_uuid)
             {
@@ -410,6 +506,7 @@ impl Desktop {
         // NSScreen fallback cannot verify every inactive Space. Do not infer
         // that any legacy file was released from a single visible screen.
         if self.unavailable()
+            || self.static_lane.held()
             || self.swap_blocked
             || self.mode != Mode::PerSpace
             || !self.pending.is_empty()
@@ -452,11 +549,12 @@ impl Desktop {
     pub fn on_lock(&mut self) {
         if !self.unavailable() {
             self.locked = true;
+            self.static_baseline_authority_changed();
         }
     }
 
     pub fn settled(&self) -> bool {
-        return self.pending.is_empty();
+        return self.pending.is_empty() && !self.static_lane.held();
     }
 
     pub fn stills_in_use(&self) -> impl Iterator<Item = &str> {
@@ -574,8 +672,9 @@ impl Desktop {
                 }
             }
             Mode::Screen => {
-                if let Err(error) = ffi::screen_set(mtm, target.display_id, &still) {
-                    self.last_error = Some(error);
+                if ffi::screen_set(mtm, target.display_id, &still).is_err() {
+                    // A localized native error may contain a private URL.
+                    self.last_error = Some("macOS refused the system wallpaper request.".into());
                     return;
                 }
             }
@@ -586,14 +685,25 @@ impl Desktop {
     }
 
     fn schedule(&mut self) {
-        if self.pending.is_empty() || self.timer.is_some() {
+        if (self.pending.is_empty() && !self.static_lane.needs_tick()) || self.timer.is_some() {
             return;
         }
-        self.timer = Some(schedule_timer(VERIFY_INTERVAL, true, || Event::DesktopVerify));
+        let interval = if self.static_lane.needs_tick() { 0.25 } else { VERIFY_INTERVAL };
+        self.timer = Some(schedule_timer(interval, true, || Event::DesktopVerify));
     }
 
     pub fn verify_tick(&mut self, mtm: MainThreadMarker) {
         if self.unavailable() {
+            return;
+        }
+        if self.static_lane.held() {
+            if let Some(store) = &self.artifacts {
+                self.static_lane.verify_tick(mtm, store);
+            }
+            if !self.static_lane.needs_tick() {
+                cancel_timer(self.timer.take());
+                self.verify_started = None;
+            }
             return;
         }
         self.observe_leases(mtm);
@@ -637,6 +747,13 @@ impl Desktop {
 
     pub fn restore(&mut self, mtm: MainThreadMarker) {
         if self.unavailable() {
+            return;
+        }
+        if self.static_lane.held() {
+            // Dedicated static selection persists until explicit Restore.
+            // Ordinary Quit/startup must not issue its native setter.
+            self.static_baseline_authority_changed();
+            self.stop_verify();
             return;
         }
         self.stop_verify();
@@ -694,7 +811,7 @@ impl Desktop {
     }
 
     pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
-        if self.unavailable() {
+        if self.unavailable() || self.static_lane.held() {
             return;
         }
         let Protection { targets, spaces, safe, neutral } = protection;
@@ -780,7 +897,7 @@ impl Desktop {
     }
 
     pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
-        if self.unavailable() {
+        if self.unavailable() || self.static_lane.held() {
             return;
         }
         for space in spaces {
@@ -923,7 +1040,7 @@ impl Desktop {
         true
     }
 
-    pub fn report(&self, mtm: MainThreadMarker, targets: &[Target]) -> DesktopReport {
+    pub fn report(&self, mtm: MainThreadMarker, targets: &[Target], unlocked: bool) -> DesktopReport {
         if self.unavailable() {
             return DesktopReport {
                 mode: self.mode,
@@ -966,9 +1083,9 @@ impl Desktop {
             surfaces.push(SurfaceStatus {
                 space: target.space.clone(),
                 captured: original.is_some(),
-                original_url: original.and_then(|value| value.url.clone()),
+                original_url: diagnostic_path(original.and_then(|value| value.url.clone()), unlocked),
                 taken_at: original.map(|value| value.taken_at),
-                current,
+                current: diagnostic_path(current, unlocked),
                 blocked_reason: blocked.then_some(SurfaceBlockReason::UnverifiedSpaceIdentity),
                 state: if owned {
                     SurfaceState::Owned
@@ -1252,3 +1369,7 @@ mod tests {
         assert_eq!(restored, vec!["S2".to_string()], "the picture on screen stays instead of an old still");
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_privacy_tests.rs"]
+mod privacy_tests;

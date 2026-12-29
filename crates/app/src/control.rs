@@ -25,6 +25,7 @@ const PRIVACY_JOURNAL_LIMIT: u64 = 8 * 1024 * 1024;
 const ARTIFACT_LEDGER: &str = "artifacts.json";
 const ARTIFACT_LEDGER_LIMIT: u64 = 16 * 1024 * 1024;
 const ARTIFACT_MARKER: &str = "artifacts.initialized";
+const STATIC_SCREEN: &str = "default-screen-static.json";
 const INSTALL_MARKER: &str = "update-installation.json";
 const MODE: u32 = 0o600;
 const ROOT_MODE: u32 = 0o700;
@@ -177,6 +178,7 @@ impl ControlLock {
         let binding = StagingBinding::from_profile(profile)?;
         if self.media_journal::<serde_json::Value>()?.is_some()
             || self.privacy_journal::<serde_json::Value>()?.is_some()
+            || self.load_static::<serde_json::Value>()?.is_some()
         {
             return Err(invalid("Staging refuses unresolved media transactions."));
         }
@@ -207,8 +209,26 @@ impl ControlLock {
         // later version string. Verify the durable reservation before any
         // initialization or transaction cleanup.
         let installation = self.install_marker()?;
+        let static_screen = self.load_static::<serde_json::Value>()?.is_some();
         if let Some(marker) = installation {
             self.verify_install_marker_owner(&marker)?;
+            if static_screen {
+                return Err(invalid("Conflicting desktop and update transactions require recovery."));
+            }
+        }
+        if static_screen {
+            // Before load() can initialize a fresh manifest/owner, require
+            // the prior exact owner records and existing typed lease ledger.
+            let known = |name| -> io::Result<Uuid> {
+                let bytes = read_owned(&self.root.join(name), OWNER_LIMIT)?
+                    .ok_or_else(|| invalid("Static screen storage owner is missing."))?;
+                serde_json::from_slice::<Owner>(&bytes).map(|owner| owner.id).map_err(io::Error::other)
+            };
+            let owner = known(OWNER_FILE)?;
+            if owner.is_nil() || owner != known(READY_FILE)? {
+                return Err(invalid("Static screen storage owner changed."));
+            }
+            crate::engine::artifacts::verify_initialized(self, owner)?;
         }
         let (library, owner) = self.load()?;
         preflight(&library, installation)?;
@@ -423,6 +443,7 @@ impl ControlLock {
             self.verify_install_marker_owner(marker)?;
             if self.media_journal::<serde_json::Value>()?.is_some()
                 || self.privacy_journal::<serde_json::Value>()?.is_some()
+                || self.load_static::<serde_json::Value>()?.is_some()
                 || marker
                     .documents
                     .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
@@ -449,6 +470,7 @@ impl ControlLock {
                 || marker.documents != Some(self.update_documents()?)
                 || self.media_journal::<serde_json::Value>()?.is_some()
                 || self.privacy_journal::<serde_json::Value>()?.is_some()
+                || self.load_static::<serde_json::Value>()?.is_some()
             {
                 return Err(invalid("Update reservation proof changed."));
             }
@@ -528,6 +550,7 @@ impl ControlLock {
                 .is_some_and(|documents| self.update_documents().map_or(true, |current| current != documents))
             || self.media_journal::<serde_json::Value>()?.is_some()
             || self.privacy_journal::<serde_json::Value>()?.is_some()
+            || self.load_static::<serde_json::Value>()?.is_some()
         {
             return Err(invalid("Update reservation changed."));
         }
@@ -535,6 +558,44 @@ impl ControlLock {
         // Anchor removal to the same owned root descriptor; a retargeted
         // named control directory cannot redirect this exact marker cleanup.
         if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c"update-installation.json".as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.dir.sync_all()?;
+        self.verify()
+    }
+
+    pub(crate) fn load_static<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        self.private_control_document(STATIC_SCREEN, ARTIFACT_LEDGER_LIMIT)
+    }
+
+    pub(crate) fn save_static<T: Serialize>(&self, value: &T) -> Result<(), CommitFailure> {
+        self.commit_checked(&self.root.join(STATIC_SCREEN), value, || {
+            // The named parent is still held by the control lock. Before any
+            // replacement, refuse unreadable/aliased/non-owner-only old proof.
+            self.load_static::<serde_json::Value>()?;
+            if self.install_marker()?.is_some()
+                || self.artifact_ledger::<serde_json::Value>()?.is_none()
+                || self.artifact_ledger_marker::<serde_json::Value>()?.is_none()
+            {
+                return Err(invalid("Static screen artwork authority is unavailable."));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_static<T: DeserializeOwned + PartialEq>(&self, expected: &T) -> io::Result<()> {
+        self.verify()?;
+        let path = self.root.join(STATIC_SCREEN);
+        let original = fs::symlink_metadata(&path)?;
+        if self.load_static::<T>()?.as_ref() != Some(expected)
+            || identity(&fs::symlink_metadata(&path)?) != identity(&original)
+            || self.install_marker()?.is_some()
+        {
+            return Err(invalid("Static screen reservation changed."));
+        }
+        self.verify()?;
+        // SAFETY: the owner-held root descriptor and fixed leaf are live.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c"default-screen-static.json".as_ptr(), 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
         self.dir.sync_all()?;
@@ -1068,7 +1129,7 @@ fn commit_guarded_mode<T: Serialize>(
         Some("settings.json") => SETTINGS_LIMIT,
         Some(MEDIA_JOURNAL) => MEDIA_JOURNAL_LIMIT,
         Some(PRIVACY_JOURNAL) => PRIVACY_JOURNAL_LIMIT,
-        Some(ARTIFACT_LEDGER) => ARTIFACT_LEDGER_LIMIT,
+        Some(ARTIFACT_LEDGER | STATIC_SCREEN) => ARTIFACT_LEDGER_LIMIT,
         Some(OWNER_FILE | READY_FILE | ARTIFACT_MARKER | INSTALL_MARKER) => OWNER_LIMIT,
         _ => MANIFEST_LIMIT,
     };
@@ -1119,7 +1180,7 @@ fn commit_guarded_limit_phases<T: Serialize>(
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(before)?;
     if matches!(
         path.file_name().and_then(std::ffi::OsStr::to_str),
-        Some(PRIVACY_JOURNAL | ARTIFACT_LEDGER | ARTIFACT_MARKER | INSTALL_MARKER)
+        Some(PRIVACY_JOURNAL | ARTIFACT_LEDGER | ARTIFACT_MARKER | INSTALL_MARKER | STATIC_SCREEN)
     ) {
         crate::storage::owner_only_acl(temporary.as_file()).map_err(before)?;
     }
@@ -1145,6 +1206,59 @@ fn commit_guarded_limit_phases<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_screen_journal_is_owner_only_bounded_exact_and_missing_ledger_never_reseeded() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let startup = lock.bootstrap(&paths).unwrap();
+        let journal = serde_json::json!({"fixture":"opaque-local-proof"});
+        let path = lock.root().join(STATIC_SCREEN);
+        lock.save_static(&journal).unwrap();
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, MODE);
+        assert_eq!(lock.load_static::<serde_json::Value>().unwrap(), Some(journal.clone()));
+        let original = fs::read(&path).unwrap();
+        assert!(lock.clear_static(&serde_json::json!({"fixture":"different"})).is_err());
+        let oversized = "x".repeat(usize::try_from(ARTIFACT_LEDGER_LIMIT).unwrap());
+        assert!(lock.save_static(&oversized).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let update = InstallMarker::new(startup.owner, Uuid::new_v4(), 107, 108);
+        assert!(lock.record_install_marker(&update).is_err());
+        assert!(lock.install_marker().unwrap().is_none());
+        let scratch = startup.paths.incoming_dir().join("sentinel");
+        fs::write(&scratch, b"retained").unwrap();
+        let owner_record = lock.root().join(OWNER_FILE);
+        let ready_record = lock.root().join(READY_FILE);
+        let parked_owner = lock.root().join("parked-owner");
+        let parked_ready = lock.root().join("parked-ready");
+        fs::rename(&owner_record, &parked_owner).unwrap();
+        fs::rename(&ready_record, &parked_ready).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!owner_record.exists() && !ready_record.exists());
+        fs::rename(parked_owner, owner_record).unwrap();
+        fs::rename(parked_ready, ready_record).unwrap();
+        let ledger = lock.root().join(ARTIFACT_LEDGER);
+        let marker = lock.root().join(ARTIFACT_MARKER);
+        let parked_ledger = lock.root().join("parked-ledger");
+        let parked_marker = lock.root().join("parked-marker");
+        fs::rename(&ledger, &parked_ledger).unwrap();
+        fs::rename(&marker, &parked_marker).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!ledger.exists() && !marker.exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(scratch).unwrap(), b"retained");
+        fs::rename(parked_ledger, ledger).unwrap();
+        fs::rename(parked_marker, marker).unwrap();
+        lock.clear_static(&journal).unwrap();
+        assert!(lock.load_static::<serde_json::Value>().unwrap().is_none());
+        let sentinel = temp.path().join("foreign");
+        fs::write(&sentinel, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+        assert!(lock.load_static::<serde_json::Value>().is_err());
+        assert!(lock.save_static(&journal).is_err());
+        assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+    }
 
     #[test]
     fn production_update_hold_binds_control_inode_and_never_resets_existing_storage() {

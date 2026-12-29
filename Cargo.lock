@@ -705,6 +705,7 @@ version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "cc",
  "dispatch2",
  "jiff",
  "libc",

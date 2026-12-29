@@ -125,6 +125,7 @@ pub(super) fn request_allowed(request: &Request) -> bool {
             | Request::Spaces
             | Request::Windows
             | Request::Desktop
+            | Request::StaticBaselineStatus
             | Request::Rules
             | Request::HotkeysGet
             | Request::LoginItemGet
@@ -226,6 +227,10 @@ impl App {
             })
     }
 
+    pub(super) fn clean_idle_for_static_baseline(&self) -> bool {
+        self.update_facts().evaluate() == UpdateReadiness::Ready && !self.mutation_busy()
+    }
+
     fn update_facts(&self) -> ReadinessFacts {
         let status = self.persistence_status();
         let recovery =
@@ -301,6 +306,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         // Drop queued deadlines/waits, not the persisted cursor. No missed
         // tick is replayed after cancel. Passive playback and privacy remain.
         app.rotation.stop();
+        app.engine.clear_static_baseline_plan();
         app.stop_reference_checks();
         app.sync_menu();
         crate::ui::changed();

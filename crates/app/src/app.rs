@@ -45,6 +45,7 @@ mod privacy;
 mod references;
 #[cfg(any(test, feature = "staging-support"))]
 pub(crate) mod staging_guard;
+mod static_baseline;
 mod storage_control;
 mod update_control;
 pub use update_control::complete_production_install;
@@ -823,6 +824,22 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, event: Event) {
+        if matches!(
+            &event,
+            Event::DisplayChanged
+                | Event::SpacesChanged
+                | Event::DisplayAsleep(_)
+                | Event::ScreensaverChanged(_)
+                | Event::ScreenLocked
+                | Event::ScreenUnlocked
+                | Event::SystemWake
+        ) {
+            // Physical/session changes invalidate a prepared consent and make
+            // any held native lease unresolved. Never invoke a setter here.
+            self.engine.static_baseline_authority_changed();
+        } else if matches!(&event, Event::WallpaperChanged { .. } | Event::PersistenceRecovery) {
+            self.engine.clear_static_baseline_plan();
+        }
         match event {
             Event::Quit => self.shutdown(),
             Event::Request(request, reply) => self.request(request, reply),
@@ -1008,8 +1025,14 @@ impl App {
             }
             Event::StillFailed { path } => self.engine.on_still_failed(&path),
             Event::DesktopVerify => {
-                if !self.persistence.recovery_required() {
+                let before = self.engine.static_baseline_status();
+                if !self.persistence.recovery_required() && self.verify_persistence_owner() {
                     self.engine.on_desktop_verify();
+                } else {
+                    self.engine.static_baseline_authority_changed();
+                }
+                if before != self.engine.static_baseline_status() {
+                    crate::ui::changed();
                 }
             }
             Event::CoverTick { item } => {
@@ -1142,6 +1165,7 @@ impl App {
     }
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+        self.invalidate_static_baseline_request(&request);
         if let Some(error) = self.staging_request_guard(&request) {
             let _ = reply.send(error);
             return;
@@ -1585,6 +1609,9 @@ impl App {
             return Err(error);
         }
         let id = staged.intent().item();
+        if self.engine.static_baseline_blocks_item(id) {
+            return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
+        }
         if !staged.intent().authorized(&self.paths, &self.library, self.unlocked, self.unlock_epoch) {
             return Err(Response::err(
                 ErrorCode::Invalid,
@@ -1728,6 +1755,10 @@ impl App {
                 return;
             }
         };
+        if self.engine.static_baseline_blocks_item(item) {
+            let _ = reply.send(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
+            return;
+        }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             let _ = reply.send(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
             return;
@@ -1843,6 +1874,9 @@ impl App {
             && let proto::ResponseBody::Err(error) = error.body
         {
             return Err((error.code, error.message));
+        }
+        if self.engine.static_baseline_blocks_item(item) {
+            return Err((ErrorCode::Busy, static_baseline::ACTIVE_LEASE.into()));
         }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
@@ -2806,6 +2840,9 @@ impl App {
         if let Some(error) = self.staging_forbidden() {
             return error;
         }
+        if let Some(error) = self.static_baseline_lock_guard() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -2860,6 +2897,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
+        self.engine.clear_static_baseline_plan();
         self.unlock_epoch += 1;
         if let Some(context) = self.unlock_pending.take() {
             auth::cancel(&context);
@@ -2968,6 +3006,9 @@ impl App {
 
     pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
         if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.static_baseline_lock_guard() {
             return error;
         }
         if let Some(error) = self.storage_guard() {
@@ -3345,6 +3386,7 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
+        self.invalidate_static_baseline_request(request);
         if let Some(error) = self.staging_request_guard(request) {
             return error;
         }
@@ -3563,6 +3605,9 @@ impl App {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
             Request::ApplyBoth { item, target, everywhere, time, transition } => {
+                if let Some(error) = self.static_baseline_lock_guard() {
+                    return Err(error);
+                }
                 let id = parse_item(item)?;
                 let entry = self
                     .library
@@ -3601,11 +3646,15 @@ impl App {
                 }
                 ok(&data)
             }
-            Request::Windows => ok(&serde_json::json!({
-                "windows": self.engine.windows(),
-                "nodes": self.engine.node_summary(),
-            })),
-            Request::Desktop => ok(&self.engine.desktop_report()),
+            Request::Windows => {
+                let (windows, nodes) = self.engine.diagnostic_windows(&self.library, self.unlocked);
+                ok(&serde_json::json!({"windows":windows,"nodes":nodes}))
+            }
+            Request::Desktop => ok(&self.engine.desktop_report(self.unlocked)),
+            Request::StaticBaselineStatus => self.static_baseline_wire_status(),
+            Request::StaticBaselinePlan { item } => self.static_baseline_plan(item),
+            Request::StaticBaselineApply { item, proof, consent } => self.static_baseline_apply(item, proof, *consent),
+            Request::StaticBaselineRestore { consent } => self.static_baseline_restore(*consent),
             Request::Rules => ok(&self.rules_report()),
             Request::SettingsGet => ok(&self.settings),
             Request::SettingsSet { patch } => {
@@ -3613,9 +3662,17 @@ impl App {
                 let rotation = self.rotation_settings();
                 let engine_folder = self.settings.scenes.engine_folder.clone();
                 let revealed = self.reveals_desktop();
-                if let Err(message) = apply_patch(&mut self.settings, patch) {
+                let mut candidate = self.settings.clone();
+                if let Err(message) = apply_patch(&mut candidate, patch) {
                     return Err(Response::err(ErrorCode::Invalid, message));
                 }
+                if self.settings.default_screen_static_opt_in
+                    && !candidate.default_screen_static_opt_in
+                    && self.engine.static_baseline_held()
+                {
+                    return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
+                }
+                self.settings = candidate;
                 if patch.get("appearance").is_some() {
                     self.refresh_wallpaper_tint();
                 }
@@ -3833,6 +3890,9 @@ impl App {
             self.persist_library();
             return ok(&serde_json::json!({ "item": item.to_string(), "combo": null }));
         };
+        if static_baseline::lock_scope_conflicts(self.engine.static_baseline_held(), scope) {
+            return Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE);
+        }
         let combo = match hotkey::parse(text) {
             Ok(combo) => combo,
             Err(error) => return Response::err(ErrorCode::Invalid, error.to_string()),
@@ -3907,6 +3967,16 @@ impl App {
             return;
         }
         if self.mutation_busy() {
+            return;
+        }
+        if self
+            .library
+            .items
+            .iter()
+            .find(|entry| entry.id == item)
+            .and_then(|entry| entry.hotkey.as_ref())
+            .is_some_and(|bound| static_baseline::lock_scope_conflicts(self.engine.static_baseline_held(), bound.scope))
+        {
             return;
         }
         if !self.source_ready(item) {
@@ -4173,6 +4243,9 @@ impl App {
             return Err(error);
         }
         let parsed: Vec<ItemId> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
+        if parsed.iter().any(|id| self.engine.static_baseline_blocks_item(*id)) {
+            return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
+        }
         let chosen: std::collections::HashSet<_> = parsed.iter().copied().collect();
         let removed: Vec<_> = self
             .library

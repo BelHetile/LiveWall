@@ -109,6 +109,14 @@ fn active_dialog_parent() -> Option<Retained<NSWindow>> {
     })
 }
 
+/// A delayed explicit action must not open a stale standalone confirmation
+/// after the user has left the library or Settings.
+pub(super) fn contextual_sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    if let Some(parent) = active_dialog_parent() {
+        present(alert, Some(parent), done);
+    }
+}
+
 pub(super) fn confirm_lock_follow(
     expected: (Option<crate::model::LockAssignment>, u64, Option<crate::model::MediaRoot>),
 ) {

@@ -1254,6 +1254,8 @@ pub struct Settings {
     pub app_rules: Vec<AppRule>,
     pub optimize_on_import: bool,
     pub copy_added_files: bool,
+    /// Preference only; authorizes no native setter or saved baseline.
+    pub default_screen_static_opt_in: bool,
     pub optimize_fps_limit: u32,
     pub stop_after_seconds: u32,
     pub adaptive_fps: bool,
@@ -1287,6 +1289,7 @@ impl Default for Settings {
             app_rules: Vec::new(),
             optimize_on_import: true,
             copy_added_files: true,
+            default_screen_static_opt_in: false,
             optimize_fps_limit: 30,
             stop_after_seconds: 30,
             adaptive_fps: false,
@@ -1365,6 +1368,7 @@ mod tests {
         assert!((settings.volume - 1.0).abs() < f32::EPSILON);
         assert!((settings.speed - 1.0).abs() < f32::EPSILON);
         assert!(!settings.auto_rotate);
+        assert!(!settings.default_screen_static_opt_in);
         assert_eq!(settings.rotate_minutes, 30);
         assert!(!settings.shuffle);
         assert!(settings.pause_when_maximized);

@@ -162,6 +162,7 @@ fn oracle_allows(request: &Request) -> bool {
         | Request::Rules
         | Request::LibraryList
         | Request::PersistenceGet
+        | Request::StaticBaselineStatus
         | Request::StorageGet
         | Request::PlaylistList
         | Request::Lock
@@ -188,6 +189,9 @@ fn oracle_allows(request: &Request) -> bool {
         | Request::LibraryMakeManaged { .. }
         | Request::LibraryRelink { .. }
         | Request::PersistenceRetry
+        | Request::StaticBaselinePlan { .. }
+        | Request::StaticBaselineApply { .. }
+        | Request::StaticBaselineRestore { .. }
         | Request::StoragePlan { .. }
         | Request::StorageMigrate { .. }
         | Request::StorageCancel { .. }
@@ -235,6 +239,7 @@ pub(in crate::app) const READ_ONLY: &[&str] = &[
     r#"{"cmd":"rules"}"#,
     r#"{"cmd":"library-list"}"#,
     r#"{"cmd":"persistence-get"}"#,
+    r#"{"cmd":"static-baseline-status"}"#,
     r#"{"cmd":"storage-get"}"#,
     r#"{"cmd":"playlist-list"}"#,
     r#"{"cmd":"lock"}"#,
@@ -264,6 +269,9 @@ pub(in crate::app) const MUTATING_OR_WORK: &[&str] = &[
     r#"{"cmd":"library-make-managed","id":"fixture","consent":true}"#,
     r#"{"cmd":"library-relink","id":"fixture","path":"/fixture/b.png"}"#,
     r#"{"cmd":"persistence-retry"}"#,
+    r#"{"cmd":"static-baseline-plan","item":"fixture"}"#,
+    r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token","consent":true}"#,
+    r#"{"cmd":"static-baseline-restore","consent":true}"#,
     r#"{"cmd":"storage-plan","parent":"/fixture"}"#,
     r#"{"cmd":"storage-migrate","plan":"fixture","consent":true}"#,
     r#"{"cmd":"storage-cancel","plan":"fixture"}"#,
@@ -314,6 +322,22 @@ fn update_reservation_exact_wire_policy_denies_mutations_jobs_and_retry() {
         }
     }
     assert_eq!(commands.len(), READ_ONLY.len() + MUTATING_OR_WORK.len());
+}
+
+#[test]
+fn static_baseline_native_routes_cannot_escape_update_or_privacy_recovery_fences() {
+    for (wire, update_read_only) in [
+        (r#"{"cmd":"static-baseline-status"}"#, true),
+        (r#"{"cmd":"static-baseline-plan","item":"fixture"}"#, false),
+        (r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token"}"#, false),
+        (r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token","consent":true}"#, false),
+        (r#"{"cmd":"static-baseline-restore"}"#, false),
+        (r#"{"cmd":"static-baseline-restore","consent":true}"#, false),
+    ] {
+        let request: Request = serde_json::from_str(wire).unwrap();
+        assert_eq!(request_allowed(&request), update_read_only);
+        assert!(!request.allowed_during_privacy_recovery());
+    }
 }
 
 #[test]

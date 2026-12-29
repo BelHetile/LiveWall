@@ -16,6 +16,7 @@ mod player;
 mod playlist_editor;
 mod playlists;
 mod preview_geometry;
+mod screen_integration;
 mod settings;
 mod sidebar;
 mod signin;

@@ -349,3 +349,6 @@ workshop.workspace = true
 
 [dev-dependencies]
 livewall = { path = ".", features = ["test-support"] }
+
+[build-dependencies]
+cc = "=1.8.0"

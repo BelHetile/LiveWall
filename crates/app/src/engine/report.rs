@@ -1,7 +1,8 @@
 use crate::engine::Engine;
 use crate::engine::node::Node;
 use crate::engine::window::desktop_icon_level;
-use crate::model::{ItemId, ItemKind};
+use crate::model::{ItemId, ItemKind, Library};
+use std::collections::HashSet;
 
 #[derive(serde::Serialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -26,7 +27,33 @@ pub struct NodeReport {
     pub keys: Vec<String>,
 }
 
+// Physical windows can still show protected artwork intentionally, or retain
+// its old layer during a transition. A sealed library never authorizes raw
+// diagnostics to disclose the corresponding UUID, media kind or playback data.
+// Allowlisting also hides a stale node no longer present in the visible model.
+fn seal_reports(windows: &mut [WindowReport], nodes: &mut Vec<NodeReport>, visible: &HashSet<ItemId>) {
+    let allowed = |item: &str| item.parse::<ItemId>().is_ok_and(|id| visible.contains(&id));
+    for window in windows {
+        if window.item.as_deref().is_some_and(|item| !allowed(item)) {
+            window.item = None;
+            window.rate = 0.0;
+            window.ready = false;
+        }
+    }
+    nodes.retain(|node| allowed(&node.item));
+}
+
 impl Engine {
+    pub(crate) fn diagnostic_windows(&self, library: &Library, unlocked: bool) -> (Vec<WindowReport>, Vec<NodeReport>) {
+        let mut windows = self.windows();
+        let mut nodes = self.node_summary();
+        if !unlocked {
+            let visible = library.items.iter().filter(|item| !library.is_private(item)).map(|item| item.id).collect();
+            seal_reports(&mut windows, &mut nodes, &visible);
+        }
+        (windows, nodes)
+    }
+
     pub fn rate_ready(&self, item: ItemId) -> (f64, bool) {
         return match self.nodes.get(&item) {
             Some(Node::Video(video)) => (f64::from(video.rate()), video.is_ready()),
@@ -83,3 +110,7 @@ impl Engine {
         return reports;
     }
 }
+
+#[cfg(test)]
+#[path = "report_privacy_tests.rs"]
+mod privacy_tests;

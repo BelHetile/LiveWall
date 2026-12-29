@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod default_screen;
 pub mod desktop;
 pub mod detect;
 pub mod hotkeys;

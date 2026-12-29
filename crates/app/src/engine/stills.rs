@@ -383,7 +383,7 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
-        if self.staging_unsupported() {
+        if self.staging_unsupported() || self.desktop.static_baseline_held() {
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
@@ -393,6 +393,10 @@ impl Engine {
 
     pub fn on_unlock(&mut self, library: &Library) {
         if self.staging_unsupported() {
+            return;
+        }
+        if self.desktop.static_baseline_held() {
+            self.desktop.on_unlock(self.mtm, &[], &BTreeMap::new());
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
@@ -417,8 +421,8 @@ impl Engine {
         }
     }
 
-    pub fn desktop_report(&self) -> desktop::DesktopReport {
-        let mut report = self.desktop.report(self.mtm, &self.desktop_targets());
+    pub fn desktop_report(&self, unlocked: bool) -> desktop::DesktopReport {
+        let mut report = self.desktop.report(self.mtm, &self.desktop_targets(), unlocked);
         if self.update_held() {
             report.error = Some(super::UPDATE_HOLD_WARNING.into());
         }

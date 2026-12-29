@@ -2402,5 +2402,83 @@
 	<string>Используется моделируемая конфигурация рабочих пространств; системные пространства не изменяются.</string>
 	<key>Isolated staging: no physical playback or system power measurements.</key>
 	<string>Изолированная тестовая среда: без фактического воспроизведения и измерений энергопотребления системы.</string>
+	<key>The Default Screen selection changed. Try again.</key>
+	<string>Выбор для основного экрана изменился. Повторите попытку.</string>
+	<key>Default Screen integration is unavailable.</key>
+	<string>Интеграция с основным экраном недоступна.</string>
+	<key>Allow explicit single-screen static wallpaper changes only. Enabling this preference does not change the desktop. Choose a plain static background in macOS first. LiveWall will verify the current original before applying a public static wallpaper. No automatic playlist, private wallpaper, per-Space or Lock Screen integration is enabled.</key>
+	<string>Разрешаются только явные изменения статичных обоев на одном экране. Включение этой настройки не меняет рабочий стол. Сначала выберите обычное статичное изображение в macOS. Перед применением общедоступных статичных обоев LiveWall проверит исходный фон. Автоматические плейлисты, личные обои, отдельные рабочие пространства и экран блокировки не затрагиваются.</string>
+	<key>Confirm that the current macOS desktop picture is your chosen plain static background. LiveWall will temporarily replace it with this public static wallpaper on the single current display. The system picture remains after quitting LiveWall until an explicit verified Restore. If identity or restoration cannot be verified, LiveWall stops changing the system picture and retains recovery information. This does not set a separate Lock Screen or other Space.</key>
+	<string>Подтвердите, что текущий фон рабочего стола macOS — выбранное вами обычное статичное изображение. LiveWall временно заменит его этим общедоступным изображением на единственном текущем экране. Системный фон сохранится после выхода из LiveWall до явного проверенного восстановления. Если идентичность экрана или восстановление нельзя подтвердить, LiveWall прекратит менять системный фон и сохранит сведения для восстановления. Отдельный экран блокировки и другие рабочие пространства не изменяются.</string>
+	<key>LiveWall will restore the original only if the same screen, original source and current applied wallpaper can still be verified. If verification fails, it will retain recovery information rather than overwrite a different wallpaper.</key>
+	<string>LiveWall восстановит исходный фон только в том случае, если удастся проверить тот же экран, исходный файл и текущие применённые обои. Если проверка не пройдёт, сведения для восстановления будут сохранены, а другие обои не будут перезаписаны.</string>
+	<key>Enabled. The original desktop picture still needs verification.</key>
+	<string>Включено. Исходный фон рабочего стола ещё нужно проверить.</string>
+	<key>Default Screen integration is off.</key>
+	<string>Интеграция с основным экраном выключена.</string>
+	<key>Confirmation required; LiveWall will revalidate the original before applying.</key>
+	<string>Требуется подтверждение; перед применением LiveWall повторно проверит исходный фон.</string>
+	<key>Screen change requested. Awaiting system verification.</key>
+	<string>Изменение фона запрошено. Ожидание системной проверки.</string>
+	<key>Default Screen change verified.</key>
+	<string>Изменение фона основного экрана подтверждено.</string>
+	<key>Restoring the original. Awaiting system verification.</key>
+	<string>Восстановление исходного фона. Ожидание системной проверки.</string>
+	<key>Original desktop restoration is not verified. Recovery required.</key>
+	<string>Восстановление исходного фона не подтверждено. Требуется восстановление.</string>
+	<key>Restore Original…</key>
+	<string>Восстановить исходный фон…</string>
+	<key>Enable Default Screen Integration?</key>
+	<string>Включить интеграцию с основным экраном?</string>
+	<key>Enable Explicit Changes</key>
+	<string>Разрешить явные изменения</string>
+	<key>Apply This Wallpaper to Default Screen?</key>
+	<string>Применить эти обои на основном экране?</string>
+	<key>Apply to Default Screen</key>
+	<string>Применить на основном экране</string>
+	<key>Restore Original Desktop Picture?</key>
+	<string>Восстановить исходный фон рабочего стола?</string>
+	<key>Restore Original</key>
+	<string>Восстановить исходный фон</string>
+	<key>Default Screen Integration</key>
+	<string>Интеграция с основным экраном</string>
+	<key>Allow Explicit Static Wallpaper Changes</key>
+	<string>Разрешить явные изменения статичных обоев</string>
+	<key>Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; Lock Screen is separate.</key>
+	<string>Поддерживаются только один текущий экран и проверенный статичный исходный фон. Сначала отмените обычные назначения обоев LiveWall и автоматическую смену. Используйте «Применить на основном экране» в меню обоев; экран блокировки настраивается отдельно.</string>
+	<key>Apply to Default Screen…</key>
+	<string>Применить на основном экране…</string>
+	<key>Enable Default Screen Integration in General Settings. Only supported public managed static wallpapers may be applied.</key>
+	<string>Включите интеграцию с основным экраном в общих настройках. Можно применять только поддерживаемые общедоступные статичные обои, скопированные в медиатеку.</string>
+	<key>Restore the original screen before changing affected wallpaper media or disabling this option.</key>
+	<string>Восстановите исходный фон экрана перед изменением затронутых файлов обоев или отключением этой настройки.</string>
+	<key>Enable the default-screen static option in Settings first.</key>
+	<string>Сначала включите настройку статичных обоев основного экрана в настройках.</string>
+	<key>A clean, unassigned, awake single-screen session is required for the static system wallpaper.</key>
+	<string>Для установки статичных системных обоев требуется активный сеанс с одним экраном, без назначенных обоев и незавершённых операций.</string>
+	<key>Choose an available public managed still image.</key>
+	<string>Выберите доступное общедоступное статичное изображение, скопированное в медиатеку.</string>
+	<key>Review the current static baseline and explicitly confirm the change.</key>
+	<string>Проверьте текущий статичный исходный фон и явно подтвердите изменение.</string>
+	<key>The current static screen baseline could not be verified. No change was applied.</key>
+	<string>Не удалось проверить текущий статичный исходный фон экрана. Изменение не выполнено.</string>
+	<key>The static screen proof expired or changed. Review it again.</key>
+	<string>Подтверждение статичного фона экрана истекло или изменилось. Проверьте его снова.</string>
+	<key>The static screen change could not be verified. Check its status before trying again.</key>
+	<string>Не удалось подтвердить изменение статичного фона экрана. Проверьте состояние перед повторной попыткой.</string>
+	<key>The original screen could not be verified or restored. The lease has been retained.</key>
+	<string>Не удалось проверить или восстановить исходный фон экрана. Сведения для безопасного восстановления сохранены.</string>
+	<key>There is no static screen lease to restore.</key>
+	<string>Нет сохранённого состояния экрана для восстановления.</string>
+	<key>The dedicated static screen route is unavailable in this session.</key>
+	<string>Специальный режим статичных обоев экрана недоступен в этом сеансе.</string>
+	<key>Review and confirm the exact current static screen.</key>
+	<string>Проверьте и подтвердите текущий статичный фон экрана.</string>
+	<key>Waiting for macOS to confirm the static screen.</key>
+	<string>Ожидание подтверждения статичного фона экрана со стороны macOS.</string>
+	<key>Waiting for macOS to confirm the original screen.</key>
+	<string>Ожидание подтверждения исходного фона экрана со стороны macOS.</string>
+	<key>The static screen lease is unresolved. Restore only after verification.</key>
+	<string>Состояние изменения статичного фона не подтверждено. Восстанавливайте его только после проверки.</string>
 </dict>
 </plist>

@@ -60,6 +60,7 @@ impl Surface {
             display_id: self.display,
             display_uuid: self.physical.into(),
             space: self.space.into(),
+            default_authority: None,
         }
     }
 

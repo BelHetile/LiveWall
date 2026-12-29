@@ -866,6 +866,9 @@ impl App {
         if let Some(error) = self.staging_forbidden() {
             return error;
         }
+        if let Some(error) = self.static_baseline_lock_guard() {
+            return error;
+        }
         if let Some(error) = self.storage_guard() {
             return error;
         }
@@ -944,6 +947,9 @@ impl App {
         if let Some(error) = self.staging_forbidden() {
             return error;
         }
+        if let Some(error) = self.static_baseline_lock_guard() {
+            return error;
+        }
         if let Some(error) = self.media_mutation_guard() {
             return error;
         }
@@ -984,7 +990,11 @@ impl App {
         }
         self.references.lock_intent = None;
         let result = (|| -> Result<(), Response> {
-            if self.storage_guard().is_some() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
+            if self.storage_guard().is_some()
+                || self.static_baseline_lock_guard().is_some()
+                || self.library.placement.lock != expected
+                || self.unlock_epoch != epoch
+            {
                 return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
             }
             let staged = staged.map_err(ImportError::response)?;
