@@ -79,6 +79,7 @@ fn create_control(path: &Path) -> io::Result<()> {
 }
 
 // Private cleanup purpose: a cancelled reservation is not a successful install.
+#[derive(Clone, Copy)]
 enum InstallMarkerClear<'a> {
     Cancellation,
     #[cfg(feature = "staging-support")]
