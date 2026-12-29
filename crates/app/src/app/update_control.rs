@@ -114,6 +114,13 @@ pub(super) const fn live_render_held(storage_busy: bool, install_reserved: bool)
     storage_busy || install_reserved
 }
 
+/// Quitting remains allowed. No ordinary native desktop restore or process
+/// group cleanup during an exact installation hold (current or reopened).
+/// Inert staging likewise never receives ordinary production shutdown effects.
+pub(super) const fn ordinary_shutdown_effects_allowed(staging: bool, install_reserved: bool) -> bool {
+    !staging && !install_reserved
+}
+
 /// Unlike an ordinary settings lock, this is a deny-by-default installation
 /// fence. Read-only projections, privacy Lock and ordinary Quit remain legal.
 /// `LibraryList` must not schedule new reference validation while reserved.
@@ -257,7 +264,7 @@ impl App {
                 || self.unlock_pending.is_some()
                 || self.shortcut_recording
                 || !self.storage.update_storage_idle()
-                || (!self.is_staging() && !self.engine.storage_idle())
+                || (!self.is_staging() && !self.engine.update_install_idle())
                 || self.pending_imports != 0
                 || self.pending_property_copies != 0
                 || !self.pending_property_assets.is_empty()
@@ -487,6 +494,23 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_shutdown_effects_never_run_during_current_or_reopened_reservation() {
+        let mut control = UpdateControl::default();
+        assert!(ordinary_shutdown_effects_allowed(false, control.active()));
+        assert!(!ordinary_shutdown_effects_allowed(true, control.active()));
+        let token = control.reserve(ReadinessFacts::default()).unwrap();
+        assert!(!ordinary_shutdown_effects_allowed(false, control.active()));
+        assert!(!ordinary_shutdown_effects_allowed(true, control.active()));
+        assert!(control.release(token));
+        assert!(ordinary_shutdown_effects_allowed(false, control.active()));
+        let marker = InstallMarker::new(Uuid::from_u128(1), Uuid::from_u128(2), 107, 108);
+        let reopened = UpdateControl::reopened(Some(marker));
+        assert!(reopened.active());
+        assert!(!ordinary_shutdown_effects_allowed(false, reopened.active()));
+        assert!(!ordinary_shutdown_effects_allowed(true, reopened.active()));
+    }
 
     #[test]
     fn readiness_precedence_and_exact_generation_ownership() {

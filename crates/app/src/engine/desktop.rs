@@ -669,6 +669,13 @@ impl Desktop {
         return self.pending.is_empty() && !self.static_lane.held();
     }
 
+    /// Installation must not begin while an already-issued native setter is
+    /// awaiting affirmative readback. A suspended native gate is not proof
+    /// of settlement. Unissued deferred attempts can be discarded safely.
+    pub(super) fn update_install_idle(&self, media_idle: bool) -> bool {
+        media_idle && self.settled()
+    }
+
     pub fn stills_in_use(&self) -> impl Iterator<Item = &str> {
         return self
             .applied
@@ -1361,6 +1368,29 @@ mod tests {
             url: Some("/a.jpg".into()),
             taken_at: jiff::Timestamp::UNIX_EPOCH,
         };
+    }
+
+    #[test]
+    fn update_install_readiness_requires_settled_issued_native_readback() {
+        // Inert adapter: no actual native API, setter or user data. Seed one
+        // outstanding in-memory issued setter exactly as the production
+        // queue would retain it when native authority is suspended.
+        let mut desktop = Desktop::staging();
+        assert!(desktop.update_install_idle(true));
+        assert!(!desktop.update_install_idle(false));
+        desktop.pending.insert(
+            "fixture".into(),
+            Pending { display_id: 1, space: "fixture".into(), still: "/synthetic/fixture.png".into() },
+        );
+        assert!(!desktop.update_install_idle(true));
+        assert!(!desktop.update_install_idle(false));
+        desktop.set_native_gate(None);
+        assert!(!desktop.update_install_idle(true));
+        assert_eq!(desktop.pending.len(), 1);
+        // A pure model of an affirmative settlement, not a native readback.
+        desktop.pending.clear();
+        assert!(desktop.update_install_idle(true));
+        assert!(!desktop.update_install_idle(false));
     }
 
     #[test]

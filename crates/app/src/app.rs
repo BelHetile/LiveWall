@@ -2291,17 +2291,17 @@ impl App {
             self.hotkeys.unregister_playlist(id);
         }
         self.engine.stop();
-        // Never address swap-state through an externally replaced control root.
-        if !self.is_staging()
-            && !self.update_recovery_held()
-            && self.storage.verify_owner(self.paths.control_dir()).is_ok()
-        {
+        let ordinary_effects =
+            update_control::ordinary_shutdown_effects_allowed(self.is_staging(), self.update_install_reserved());
+        // Never address swap-state through an externally replaced control root
+        // or invoke ordinary desktop recovery while an installer is reserved.
+        if ordinary_effects && self.storage.verify_owner(self.paths.control_dir()).is_ok() {
             self.engine.restore_desktop();
         }
-        // No live windows remain, ordinary verified restore has finished or
+        // No live windows remain. Ordinary verified restore has finished or
         // retained uncertain leases. Permanently hide the shared observer.
         self.hide_display_inventory();
-        if !self.is_staging() && !self.update_recovery_held() {
+        if ordinary_effects {
             process::kill_all();
         }
         crate::ui::dismiss_sheets();

@@ -596,6 +596,12 @@ impl Engine {
         !self.desktop.static_baseline_held() && self.stills.idle() && !still::scene_preview_busy()
     }
 
+    /// Unlike storage relocation, an update must not suspend an issued
+    /// ordinary native desktop setter before its exact readback settles.
+    pub(crate) fn update_install_idle(&self) -> bool {
+        self.desktop.update_install_idle(self.storage_idle())
+    }
+
     pub(crate) fn static_baseline_status(&self) -> StaticBaselineStatus {
         self.desktop.static_baseline_status()
     }
