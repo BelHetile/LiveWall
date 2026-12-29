@@ -1,7 +1,7 @@
 //! Bounded artwork demand, separate from the complete accessible library rows.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 
-use crate::model::ItemId;
+use crate::model::{Availability, ItemId};
 
 pub(super) const MAX_ARTWORK: usize = 128;
 pub(super) const BATCH: usize = 8;
@@ -13,6 +13,127 @@ pub(super) fn prioritize(ids: impl IntoIterator<Item = ItemId>, visible: impl Fn
     ids.into_iter().filter(|id| visible(*id) && seen.insert(*id)).take(MAX_ARTWORK).collect()
 }
 
+/// Index of the current redacted UI projection only. Rebuilt on actual
+/// projection replacement, never on a viewport, filter or sort change.
+/// None marks an ambiguous duplicate UUID; it never becomes a lookup.
+#[derive(Default)]
+pub(super) struct Projection {
+    positions: HashMap<ItemId, Option<usize>>,
+    retained: HashSet<ItemId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowState {
+    pub id: ItemId,
+    pub reference: bool,
+    pub availability: Availability,
+}
+
+impl RowState {
+    fn available(self) -> bool {
+        self.availability != Availability::Unavailable
+            && (!self.reference || self.availability == Availability::Available)
+    }
+}
+
+impl Projection {
+    /// A single pass over newly projected visible rows. Track only actual
+    /// retained images, never all requested IDs. Return any duplicate or
+    /// unexpectedly over-cap image rows so the caller releases them before
+    /// installing the projection. No hidden model rows enter this index.
+    pub fn from_rows(rows: impl IntoIterator<Item = (ItemId, bool)>) -> (Self, Vec<usize>) {
+        let mut projection = Self::default();
+        let mut rejected = Vec::new();
+        for (position, (id, has_image)) in rows.into_iter().enumerate() {
+            match projection.positions.entry(id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Some(position));
+                    if has_image {
+                        if projection.retained.len() < MAX_ARTWORK {
+                            projection.retained.insert(id);
+                        } else {
+                            rejected.push(position);
+                        }
+                    }
+                }
+                Entry::Occupied(mut slot) => {
+                    if let Some(previous) = slot.insert(None)
+                        && projection.retained.remove(&id)
+                    {
+                        rejected.push(previous);
+                    }
+                    if has_image {
+                        rejected.push(position);
+                    }
+                }
+            }
+        }
+        (projection, rejected)
+    }
+
+    /// A stale ordinal must not authorize work on another row, even if a
+    /// same-length projection was replaced without rebuilding the index.
+    pub fn position(&self, id: ItemId, row_id: impl FnOnce(usize) -> Option<ItemId>) -> Option<usize> {
+        let position = self.positions.get(&id).copied().flatten()?;
+        (row_id(position) == Some(id)).then_some(position)
+    }
+
+    /// The caller provides only existing priority candidates and the current
+    /// visible row state. Availability is never memoized with the ordinal.
+    pub fn prioritize_available(
+        &self,
+        ids: impl IntoIterator<Item = ItemId>,
+        row: impl Fn(usize) -> Option<RowState>,
+    ) -> Vec<ItemId> {
+        prioritize(ids, |id| {
+            self.positions
+                .get(&id)
+                .copied()
+                .flatten()
+                .and_then(&row)
+                .is_some_and(|state| state.id == id && state.available())
+        })
+    }
+
+    pub fn retained_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.retained.iter().copied()
+    }
+
+    /// Record the actual projected image after hydration. Refuse ambiguous
+    /// or over-cap additions instead of silently losing eviction accounting.
+    pub fn record_image(&mut self, id: ItemId, present: bool) -> bool {
+        if !present {
+            self.retained.remove(&id);
+            return true;
+        }
+        if self.positions.get(&id).copied().flatten().is_none()
+            || (self.retained.len() >= MAX_ARTWORK && !self.retained.contains(&id))
+        {
+            return false;
+        }
+        self.retained.insert(id);
+        true
+    }
+
+    /// Evict only the bounded set of images that actually exist. This also
+    /// handles unchanged demand after a rebuild (or rejected cache entries).
+    pub fn take_departed(&mut self, mut wants: impl FnMut(ItemId) -> bool) -> Vec<ItemId> {
+        let mut departed = Vec::new();
+        self.retained.retain(|id| {
+            if wants(*id) {
+                true
+            } else {
+                departed.push(*id);
+                false
+            }
+        });
+        departed
+    }
+
+    pub fn clear_retained(&mut self) {
+        self.retained.clear();
+    }
+}
 #[derive(Default)]
 pub(super) struct Demand {
     ids: Vec<ItemId>,
@@ -186,3 +307,7 @@ mod tests {
 #[cfg(test)]
 #[path = "artwork_stress.rs"]
 mod artwork_stress;
+
+#[cfg(test)]
+#[path = "artwork_index_stress.rs"]
+mod artwork_index_stress;

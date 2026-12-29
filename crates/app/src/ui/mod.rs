@@ -101,6 +101,7 @@ struct Ui {
     library: Library,
     thumbs: Thumbs,
     artwork: artwork::Demand,
+    artwork_projection: artwork::Projection,
     artwork_viewport: usize,
     artwork_lifted: bool,
     filter: Filter,
@@ -146,6 +147,20 @@ fn playlist_projection_lost(
     previous.into_iter().any(|id| !visible.contains(&id))
 }
 
+/// Build only when the redacted model projection is replaced. Ambiguous
+/// duplicate/over-cap artwork is released before any of its rows can mount.
+fn build_artwork_projection(library: &mut Library, thumbs: &mut Thumbs) -> artwork::Projection {
+    let (projection, rejected) =
+        artwork::Projection::from_rows(library.items.iter().map(|item| (item.id, item.image.is_some())));
+    for index in rejected {
+        if let Some(item) = library.items.get_mut(index) {
+            item.image = None;
+            thumbs.remove(item.id);
+        }
+    }
+    projection
+}
+
 impl Ui {
     fn prepare_privacy_projection(&self, library: &Library) -> (bool, bool) {
         let locked_now = self.library.unlocked && !library.unlocked;
@@ -163,12 +178,18 @@ impl Ui {
         (locked_now, playlist_lost)
     }
 
-    fn prepare_artwork_projection(&mut self, library: &Library) {
+    fn prepare_artwork_projection(&mut self, library: &Library, projection: &artwork::Projection) {
         // Preserve negative results across unrelated redraws; actual source
-        // changes can retry. Already validated retained images need no decode.
+        // changes can retry. Compare only bounded demanded IDs through both
+        // exact redacted projection indexes, never the whole library.
         for id in self.artwork.ids().to_vec() {
-            let old = self.library.position(id).map(|index| &self.library.items[index]);
-            let new = library.position(id).map(|index| &library.items[index]);
+            let old = self
+                .artwork_projection
+                .position(id, |index| self.library.items.get(index).map(|item| item.id))
+                .and_then(|index| self.library.items.get(index));
+            let new = projection
+                .position(id, |index| library.items.get(index).map(|item| item.id))
+                .and_then(|index| library.items.get(index));
             if old.zip(new).is_none_or(|(old, new)| {
                 old.path != new.path
                     || old.modified != new.modified
@@ -179,8 +200,10 @@ impl Ui {
             }
         }
         self.artwork.revisit();
-        for item in library.items.iter().filter(|item| item.image.is_some()) {
-            self.artwork.satisfied(item.id);
+        for id in projection.retained_ids() {
+            if self.artwork.wants(id) {
+                self.artwork.satisfied(id);
+            }
         }
     }
 
@@ -256,7 +279,7 @@ impl Ui {
     fn reload(&mut self, mtm: MainThreadMarker) {
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
-        let Some((library, values, hotkeys, appearance, recovery)) = app::with(|app| {
+        let Some((mut library, values, hotkeys, appearance, recovery)) = app::with(|app| {
             let settings = app.settings();
             let recovery = app.persistence_status().recovery_required;
             return (
@@ -269,6 +292,7 @@ impl Ui {
         }) else {
             return;
         };
+        let artwork_projection = build_artwork_projection(&mut library, &mut self.thumbs);
         self.prepare_recovery_projection(recovery);
         let selected = self.selected.and_then(|index| self.library.items.get(index)).map(|item| item.id);
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
@@ -278,9 +302,10 @@ impl Ui {
         library_actions::cancel_hidden_sheet(self, &library);
         storage_ui::cancel_hidden_sheets(&library);
         cancel_timer(self.countdown_ticker.take());
-        self.prepare_artwork_projection(&library);
+        self.prepare_artwork_projection(&library, &artwork_projection);
         let target_lost = self.prepare_scope_projection(&library);
         self.library = library;
+        self.artwork_projection = artwork_projection;
         self.values = values;
         self.hotkeys = hotkeys;
         self.selected = selected.filter(|_| !target_lost).and_then(|id| self.library.position(id));
@@ -674,17 +699,14 @@ impl Ui {
         if page == Page::Desks || self.artwork_lifted {
             ids.extend(self.library.assignments.iter().filter_map(|(_, index)| item_id(*index)));
         }
-        let available: HashSet<_> = self
-            .library
-            .items
-            .iter()
-            .filter(|item| {
-                item.availability != crate::model::Availability::Unavailable
-                    && (!item.reference || item.availability == crate::model::Availability::Available)
+        let demand = self.artwork_projection.prioritize_available(ids, |index| {
+            self.library.items.get(index).map(|item| artwork::RowState {
+                id: item.id,
+                reference: item.reference,
+                availability: item.availability,
             })
-            .map(|item| item.id)
-            .collect();
-        (artwork::prioritize(ids, |id| available.contains(&id)), count)
+        });
+        (demand, count)
     }
 
     fn update_artwork_demand(&mut self) {
@@ -699,14 +721,25 @@ impl Ui {
         if self.artwork.set(ids) {
             self.publish_artwork_demand();
             self.thumbs.retain_demand(&self.artwork);
-            let mut changed = HashSet::new();
-            for item in &mut self.library.items {
-                if !self.artwork.wants(item.id) && item.image.take().is_some() {
-                    changed.insert(item.id);
-                }
-            }
-            self.sync_artwork_views(&changed);
         }
+        // A projection can bring cached artwork even when the wanted vector
+        // did not change. Evict actual retained IDs only (at most MAX_ARTWORK),
+        // but fail closed if an invariant violation makes an ordinal stale.
+        let departed = self.artwork_projection.take_departed(|id| self.artwork.wants(id));
+        let mut changed = HashSet::new();
+        for id in departed {
+            let Some(index) =
+                self.artwork_projection.position(id, |index| self.library.items.get(index).map(|item| item.id))
+            else {
+                self.clear_artwork_demand();
+                return;
+            };
+            self.thumbs.remove(id);
+            if self.library.items[index].image.take().is_some() {
+                changed.insert(id);
+            }
+        }
+        self.sync_artwork_views(&changed);
         self.schedule_artwork();
     }
 
@@ -736,6 +769,7 @@ impl Ui {
             return;
         }
         let mut changed = HashSet::new();
+        let mut invalid_projection = false;
         let hydrated = app::with(|app| {
             if app.storage_busy() {
                 for id in &batch {
@@ -747,7 +781,14 @@ impl Ui {
                 if !self.artwork.wants(*id) {
                     continue;
                 }
-                let Some(index) = self.library.position(*id) else { continue };
+                let Some(index) =
+                    self.artwork_projection.position(*id, |index| self.library.items.get(index).map(|item| item.id))
+                else {
+                    // Never read/cache another row after a stale ordinal. A
+                    // normal fresh projection can resume after this release.
+                    invalid_projection = true;
+                    break;
+                };
                 let projected = &mut self.library.items[index];
                 // Recheck the live visible model and source revision before
                 // reading a cache, even if a stale viewport callback survived.
@@ -780,12 +821,22 @@ impl Ui {
                         None
                     }
                 };
+                if !self.artwork_projection.record_image(*id, image.is_some()) {
+                    // A bookkeeping invariant failure is not a permanent
+                    // decode failure. Release artwork without publishing it.
+                    invalid_projection = true;
+                    break;
+                }
                 if projected.image.as_ref().map(Retained::as_ptr) != image.as_ref().map(Retained::as_ptr) {
                     projected.image = image;
                     changed.insert(*id);
                 }
             }
         });
+        if invalid_projection {
+            self.clear_artwork_demand();
+            return;
+        }
         if hydrated.is_none() {
             // A nested native modal can temporarily hold the App borrow. A
             // single coalesced delayed retry avoids spinning its dispatch queue.
@@ -830,6 +881,7 @@ impl Ui {
 
     fn clear_artwork_demand(&mut self) {
         self.artwork.clear();
+        self.artwork_projection.clear_retained();
         self.artwork_viewport = 0;
         self.artwork_lifted = false;
         self.publish_artwork_demand();
@@ -1552,7 +1604,7 @@ fn launched_as_login_item() -> bool {
 pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     windows::application_icon(mtm);
     let mut thumbs = Thumbs::default();
-    let Some((library, values, hotkeys, appearance, location, recovery_required)) = app::with(|app| {
+    let Some((mut library, values, hotkeys, appearance, location, recovery_required)) = app::with(|app| {
         let settings = app.settings();
         let home = std::env::home_dir().unwrap_or_default();
         let location = app
@@ -1604,10 +1656,12 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let selected = filter.visible_selection(&library.items, selected).filter(|_| !recovery_required);
     inspector_item.setCollapsed(selected.is_none());
 
+    let artwork_projection = build_artwork_projection(&mut library, &mut thumbs);
     let mut ui = Ui {
         library,
         thumbs,
         artwork: artwork::Demand::default(),
+        artwork_projection,
         artwork_viewport: 0,
         artwork_lifted: false,
         filter,
