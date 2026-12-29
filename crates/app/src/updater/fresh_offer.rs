@@ -1,7 +1,7 @@
 //! Pure one-cycle selection and canonical signed archive *claims*. Neither
 //! matching a saved selection nor parsing a claim authorizes installation.
 //! Sparkle authenticates the download itself; the SHA is a publisher claim,
-//! not a hash of filesystem bytes read by LiveWall.
+//! not a hash of filesystem bytes read by `LiveWall`.
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 

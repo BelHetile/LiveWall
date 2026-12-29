@@ -271,7 +271,7 @@ impl FreshOfferProof {
     fn matches(&self, generation: u64, check: isize, item: &AnyObject, commitment: &ProductionCommitment) -> bool {
         self.generation == generation
             && self.check == check
-            && std::ptr::eq(&*self.item, item)
+            && std::ptr::eq(&raw const *self.item, item)
             && &self.commitment == commitment
     }
 }
