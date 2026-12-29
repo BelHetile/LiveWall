@@ -844,7 +844,7 @@ mod tests {
     fn generation_exhaustion_clears_previous_and_never_wraps() {
         let a = screen(100, 1, true, &[11]);
         let mut state = Reconciler { current: BTreeMap::new(), next_generation: u64::MAX - 1, ..Reconciler::default() };
-        state.reconcile(Some(ObservationEpoch::new(1).unwrap()), &[a.clone()]);
+        state.reconcile(Some(ObservationEpoch::new(1).unwrap()), std::slice::from_ref(&a));
         let before = state.instances().clone();
         let mut a = a;
         a.geometry.scale = 1.0;
@@ -925,7 +925,7 @@ mod tests {
                     observations.push(d);
                 }
                 if !observations.is_empty() {
-                    let primary = pick(observations.len() as u64) as usize;
+                    let primary = usize::try_from(pick(u64::try_from(observations.len()).unwrap())).unwrap();
                     observations[primary].primary = true;
                 }
                 if pick(2) == 0 {

@@ -84,19 +84,6 @@ pub(super) fn lease_uuid(mtm: MainThreadMarker, display: u32) -> Option<String> 
     objc2_core_foundation::CFUUID::new_string(None, Some(&uuid)).map(|string| string.to_string())
 }
 
-pub(super) fn lease_displays(mtm: MainThreadMarker) -> Option<Vec<(u32, String)>> {
-    if crate::staging_active() {
-        return None;
-    }
-    let screens = NSScreen::screens(mtm);
-    (0..screens.count())
-        .map(|index| {
-            let id = screen_number(&screens.objectAtIndex(index))?;
-            Some((id, lease_uuid(mtm, id)?))
-        })
-        .collect()
-}
-
 /// Narrow existing isolated QA profile shape, not an arbitrary production
 /// environment override. It can only authorize the old public LIVE lane.
 #[cfg(feature = "test-support")]

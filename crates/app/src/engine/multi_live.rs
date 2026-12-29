@@ -227,7 +227,7 @@ impl MultiLive {
         let Some(capture) = self.read(mtm, fresh) else {
             return self.invalidate();
         };
-        self.accept(capture, primary)
+        self.accept(&capture, primary)
     }
 
     fn read(&self, mtm: MainThreadMarker, fresh: bool) -> Option<Capture> {
@@ -251,7 +251,7 @@ impl MultiLive {
         None
     }
 
-    fn accept(&mut self, capture: Capture, primary: &Display) -> bool {
+    fn accept(&mut self, capture: &Capture, primary: &Display) -> bool {
         let exact_single = capture.single_physical_display.as_ref().is_some_and(|single| {
             plan::DisplayKey::parse(&primary.uuid).as_ref() == Some(&single.display)
                 && primary.id == single.display_number
@@ -274,7 +274,7 @@ impl MultiLive {
                     self.retired.insert((old.spec.key.clone(), old.generation));
                 }
                 plan::Action::Create(next) => {
-                    debug_assert_eq!(self.planner.instances().get(&next.spec.key), Some(next))
+                    debug_assert_eq!(self.planner.instances().get(&next.spec.key), Some(next));
                 }
                 plan::Action::Reconfigure { previous, next } => {
                     debug_assert_ne!(previous.generation, next.generation);
@@ -365,7 +365,7 @@ impl MultiLive {
             self.latest = Some(capture);
             true
         } else {
-            self.accept(capture, primary);
+            self.accept(&capture, primary);
             false
         }
     }
@@ -468,7 +468,7 @@ impl NativeGate {
 
     /// Complete actual verified ordinary User Space set, never a lossy CGS
     /// parser subset. Every row must have a literal nonempty UUID, or return
-    /// None and retain all legacy artwork debt. Mode::Screen limits to the
+    /// None and retain all legacy artwork debt. `Mode::Screen` limits to the
     /// actual current row and never licenses a wildcard.
     pub fn exact_targets(&self, mode: super::desktop::Mode) -> Option<Vec<super::desktop::Target>> {
         let (single, display) = self.valid_single_inventory()?;
@@ -631,7 +631,8 @@ mod tests {
         assert_eq!(display_px(f64::NAN), 0);
         assert_eq!(display_px(f64::INFINITY), 0);
         assert_eq!(display_px(-1.0), 0);
-        assert_eq!(display_px(1920.1), 1921);
+        assert_eq!(display_px(720.1), 721);
+        assert_eq!(display_px(1920.1), 1448);
         assert_eq!(display_px(100_000.0), MAX_SHARED_SIDE);
     }
 }

@@ -1,5 +1,5 @@
-//! Independent synthetic binding-lifecycle tests for the actual MultiLive
-//! planner consumer. No AppKit windows, native capture, pin or setter.
+//! Independent synthetic binding-lifecycle tests for the actual `MultiLive`
+//! planner consumer. No `AppKit` windows, native capture, pin or setter.
 use super::{Capture, Display, LiveMode, MultiLive, NativeGate, SharedDisplayInventory, SinglePhysicalDisplay, plan};
 use crate::engine::desktop::{Mode, Target};
 use crate::model::ItemKind;
@@ -93,10 +93,10 @@ fn full_primary_role_swap_retires_both_old_bindings_before_any_fresh_attach() {
     for step in 0..64_u64 {
         let primary_a = step.is_multiple_of(2);
         let displays = vec![physical(1, primary_a, false, 101), physical(2, !primary_a, false, 201)];
-        let primary = screen(&displays[if primary_a { 0 } else { 1 }]);
+        let primary = screen(&displays[usize::from(!primary_a)]);
         let capture = capture(1, displays);
         let old = bindings(&live);
-        let changed = live.accept(capture.clone(), &primary);
+        let changed = live.accept(&capture, &primary);
         assert_eq!(live.mode(), LiveMode::VerifiedMultiple);
         assert!(!live.native_single());
         assert!(live.native_gate().is_none());
@@ -131,7 +131,7 @@ fn full_primary_role_swap_retires_both_old_bindings_before_any_fresh_attach() {
                 assert!(binding.accepts(kind));
             }
         }
-        let repeat = live.accept(capture, &primary);
+        let repeat = live.accept(&capture, &primary);
         assert_eq!(bindings(&live), current, "unchanged snapshot cannot churn bindings");
         assert!(current.values().all(|key| !live.retire_before_install(key, repeat)));
         for key in &prior {
@@ -147,17 +147,17 @@ fn exact_raw_change_and_positive_authority_loss_reject_old_bindings_even_after_a
     let primary = screen(&first);
     let mut live = MultiLive::default();
     let initial = capture(1, vec![first.clone()]);
-    let _ = live.accept(initial.clone(), &primary);
+    let _ = live.accept(&initial, &primary);
     assert!(live.native_single()); // typed capability, not a native setter receipt
     assert!(live.native_gate().is_none(), "fixture deliberately lacks native revision");
     let a = bindings(&live).into_values().next().unwrap();
     let upper = physical(1, true, true, 101);
-    let _ = live.accept(capture(1, vec![upper]), &primary);
+    let _ = live.accept(&capture(1, vec![upper]), &primary);
     let b = bindings(&live).into_values().next().unwrap();
     assert_ne!(a, b);
     assert_eq!(a.live.as_ref().unwrap().1, b.live.as_ref().unwrap().1);
     assert!(!live.can_install(&a, true));
-    let _ = live.accept(initial.clone(), &primary);
+    let _ = live.accept(&initial, &primary);
     let second_a = bindings(&live).into_values().next().unwrap();
     assert_ne!(a, second_a);
     assert_ne!(b, second_a);
@@ -173,11 +173,11 @@ fn exact_raw_change_and_positive_authority_loss_reject_old_bindings_even_after_a
         revision: None,
         single_physical_display: Some(witness(&first)),
     };
-    let _ = live.accept(unknown, &primary);
+    let _ = live.accept(&unknown, &primary);
     assert_eq!(live.mode(), LiveMode::Unverified, "positive authority may not fall back to physical-only");
-    let _ = live.accept(initial, &primary);
+    let _ = live.accept(&initial, &primary);
     assert!(bindings(&live).is_empty(), "previous epoch is refused even if shape identical");
-    let _ = live.accept(capture(2, vec![first]), &primary);
+    let _ = live.accept(&capture(2, vec![first]), &primary);
     let newest = bindings(&live).into_values().next().unwrap();
     assert!(live.can_install(&newest, true));
     for key in [&a, &b, &second_a] {
@@ -272,6 +272,7 @@ fn complete_native_set_cannot_drop_an_unreadable_inactive_user_space() {
 
 #[test]
 fn native_gate_refuses_nonexact_inventory_even_if_current_row_looks_usable() {
+    type Mutation = (&'static str, fn(&mut Capture));
     let good = capture(1, vec![physical(1, true, true, 101)]);
     let gate = |expected| NativeGate { shared: Rc::new(SharedDisplayInventory::default()), expected };
     let current = Target { display_id: 21, space: uuid(101).to_ascii_uppercase() };
@@ -280,7 +281,6 @@ fn native_gate_refuses_nonexact_inventory_even_if_current_row_looks_usable() {
     assert!(baseline.target(&current, Mode::Screen));
     // Each malformed inventory is evaluated independently, preserving a
     // valid-looking current target wherever possible.
-    type Mutation = (&'static str, fn(&mut Capture));
     let mutations: [Mutation; 9] = [
         ("duplicate current/inactive numeric ID", |input| {
             input.displays[0].topology.as_mut().unwrap().spaces[1].space_number = 101;

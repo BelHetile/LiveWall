@@ -107,6 +107,13 @@ impl UpdateControl {
     }
 }
 
+/// Rendering and its power/rule work suspend while a storage or exact
+/// installation reservation is held, including a current-process reservation.
+/// This is not a general mutation/quit gate or an automatic retry signal.
+pub(super) const fn live_render_held(storage_busy: bool, install_reserved: bool) -> bool {
+    storage_busy || install_reserved
+}
+
 /// Unlike an ordinary settings lock, this is a deny-by-default installation
 /// fence. Read-only projections, privacy Lock and ordinary Quit remain legal.
 /// `LibraryList` must not schedule new reference validation while reserved.
@@ -287,6 +294,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
                 app.update_control.release(token);
                 app.refresh_display_inventory(false);
                 app.sync_after_session_return();
+                app.refresh_rules();
                 return Err(error);
             }
         };
@@ -300,6 +308,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
                 app.update_control.release(token);
                 app.refresh_display_inventory(false);
                 app.sync_after_session_return();
+                app.refresh_rules();
             }
             return Err(UpdateReadiness::Recovery);
         }
@@ -314,6 +323,9 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         app.engine.clear_static_baseline_plan();
         app.stop_reference_checks();
         app.engine.invalidate_live_authority();
+        // The shared observer and renderer are now retired. Do not retain
+        // geometry polling or an App Nap assertion while the hold is active.
+        app.refresh_power();
         app.sync_menu();
         crate::ui::changed();
         Ok(token)
@@ -460,6 +472,9 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
         app.refresh_display_inventory(false);
         if !app.stopped && !app.storage_busy() {
             app.sync_after_session_return();
+            // Re-evaluate the latest power/session signals after the exact
+            // release rather than replaying the old rendering verdict.
+            app.refresh_rules();
         }
         app.sync_menu();
         crate::ui::changed();
@@ -510,6 +525,22 @@ mod tests {
         assert!(!state.ready(token, ReadinessFacts::default()));
         assert!(!state.release(token));
         assert_eq!(state.marker, Some(marker));
+    }
+
+    #[test]
+    fn live_render_work_stays_held_until_exact_current_reservation_release_and_storage_ready() {
+        let facts = ReadinessFacts::default();
+        let mut state = UpdateControl::default();
+        assert!(!live_render_held(false, state.active()));
+        assert!(live_render_held(true, state.active()));
+        let first = state.reserve(facts).unwrap();
+        assert!(live_render_held(false, state.active()));
+        assert!(live_render_held(true, state.active()));
+        assert!(!state.release(UpdateReservation(Uuid::new_v4())));
+        assert!(live_render_held(false, state.active()));
+        assert!(state.release(first));
+        assert!(!live_render_held(false, state.active()));
+        assert!(live_render_held(true, state.active()));
     }
 
     #[test]

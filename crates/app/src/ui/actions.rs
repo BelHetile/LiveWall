@@ -1281,10 +1281,12 @@ fn assign_ticket(ui: &Ui, ticket: &super::state::ScopeTicket, index: usize) {
     };
     let id = ui.library.items[index].id.to_string();
     let response = app::with(|app| {
+        let epoch = app.persistence_epoch();
         let Some((target, everywhere)) = app.validate_scope_ticket(ticket) else {
             return super::navigation::desktop_changed();
         };
-        app.apply(Some(&id), &target, everywhere, None)
+        let response = app.apply(Some(&id), &target, everywhere, None);
+        app.persistence_reply_since(epoch, response)
     });
     if let Some(response) = response {
         report(&response);

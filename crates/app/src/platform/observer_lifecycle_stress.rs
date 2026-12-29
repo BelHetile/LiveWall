@@ -1,5 +1,5 @@
 //! Independent synthetic wire-to-observer-to-planner lifecycle regression.
-//! No native call, real WindowServer identity, or app/desktop mutation.
+//! No native call, real `WindowServer` identity, or app/desktop mutation.
 use super::{Capture, NativeRefusal, Observer, Reading};
 use crate::platform::multi_display_planner::{self as planner, Action, SurfaceKey};
 use serde_json::{Value, json};

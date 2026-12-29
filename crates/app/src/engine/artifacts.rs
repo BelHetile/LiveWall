@@ -776,9 +776,9 @@ impl Store {
                     || lease.target.display_id != target.display_id
                     || lease.target.space != target.space
                     || lease.target.default_authority != target.default_authority
-                    || !crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
+                    || crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
                         .zip(crate::platform::multi_display_planner::DisplayKey::parse(&target.display_uuid))
-                        .is_some_and(|(a, b)| a == b)
+                        .is_none_or(|(a, b)| a != b)
                 {
                     return false;
                 }

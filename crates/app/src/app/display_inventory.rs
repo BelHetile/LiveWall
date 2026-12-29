@@ -179,7 +179,7 @@ impl SharedDisplayInventory {
         })
     }
 
-    /// NativeGate's fresh pre-install/post-decode revalidation. The only
+    /// `NativeGate`'s fresh pre-install/post-decode revalidation. The only
     /// current policy that can ask the Observer is Observe; no renderer may
     /// change policy, and this is not called per frame or by a UI getter.
     pub(crate) fn capture_current(&self, mtm: MainThreadMarker) -> Option<Capture> {

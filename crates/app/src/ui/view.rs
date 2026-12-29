@@ -351,11 +351,10 @@ impl Library {
     // preview. The current live primary item is projected independently.
     pub fn shown(&self, target: Target) -> Option<usize> {
         return match target {
-            Target::All => self.find(Target::All),
             Target::Desktop(space) => self.effective(space),
             Target::Lock if self.lock_explicit => self.find(Target::Lock),
             Target::Lock if self.primary_scope_available => self.current_wallpaper(),
-            Target::Lock => self.find(Target::All), // illustrative saved default, never a native current claim
+            Target::All | Target::Lock => self.find(Target::All), // illustrative saved default, never a native current claim
         };
     }
 

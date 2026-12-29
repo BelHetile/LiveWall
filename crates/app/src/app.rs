@@ -2700,7 +2700,7 @@ impl App {
     }
 
     fn refresh_rules(&mut self) {
-        if self.is_staging() || self.update_recovery_held() || self.storage_busy() {
+        if self.is_staging() || update_control::live_render_held(self.storage_busy(), self.update_install_reserved()) {
             return;
         }
         self.snapshot = self.detect();
@@ -2717,7 +2717,7 @@ impl App {
     }
 
     fn refresh_power(&mut self) {
-        if self.is_staging() || self.update_recovery_held() || self.storage_busy() {
+        if self.is_staging() || update_control::live_render_held(self.storage_busy(), self.update_install_reserved()) {
             self.nap.end();
             cancel_timer(self.geometry_timer.take());
             return;
@@ -2744,7 +2744,7 @@ impl App {
     }
 
     fn sync(&mut self, force_desktop: bool) {
-        if self.storage_busy() {
+        if update_control::live_render_held(self.storage_busy(), self.update_install_reserved()) {
             return;
         }
         let playback = self.playback();
@@ -2761,7 +2761,7 @@ impl App {
     }
 
     fn reapply_with(&mut self, request: Option<&proto::Transition>) {
-        if self.storage_busy() {
+        if update_control::live_render_held(self.storage_busy(), self.update_install_reserved()) {
             return;
         }
         let playback = self.playback();
@@ -2813,7 +2813,7 @@ impl App {
         }
     }
 
-    /// Actual lifecycle events refresh the shared Observer once. NativeGate
+    /// Actual lifecycle events refresh the shared Observer once. `NativeGate`
     /// may revalidate the same observer only at deliberate install/decode
     /// boundaries. UI getters and playback frames never sample native state.
     fn refresh_display_inventory(&self, continuity_lost: bool) {
@@ -2960,13 +2960,13 @@ impl App {
     }
 
     pub fn desktops(&self) -> (Vec<String>, usize) {
+        use crate::platform::multi_display_planner as plan;
         if self.is_staging() {
             let topology = self.engine.spaces();
             let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
             let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(spaces.len());
             return (spaces, current);
         }
-        use crate::platform::multi_display_planner as plan;
         let Some(capture) =
             self.display_inventory().filter(|capture| capture.epoch.is_some() && capture.revision.is_some())
         else {

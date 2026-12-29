@@ -39,3 +39,29 @@ Pinned Rust 1.97.1, seed315427, cached/offline isolated Cargo fixture `--locked 
 - One minimal fixture-only additional test directly exercising the extracted production Timeline next-boundary method, including cycle wrap and exact default delay.
 
 These are six isolated pure-helper executions, not a C1 native application or renderer integration test. The fixture extracts real production helper bytes and exact data alias/constants/tests; it does not compile or fake the native renderer, source decoding, AppKit, graphics, native API or real display geometry. No claim is made for actual retained GPU/ImageIO memory, process CPU/RSS, physical displays, privacy relock or stale window callback behavior from this test. All C1 native strict/type/link/test/runtime and package checks remain outstanding under the pending native checklist; no release or activation.
+
+## Final native safe validation of the isolated C1 draft
+
+The exact isolated C1 continuation at `8d1e1bf3903ca5cc2e0da327f4c700bfbb43ddbd` received the approved native dependency feature/lock edge, B test-only lint equivalents, recovery/update-held and durable direct assignment gate corrections, mechanical Rust lint corrections, and one stale direct test expectation correction. The actual shared decoded side cap stayed **1,448 pixels**; the inherited expectation of 1,921 contradicted the already-bounded helper. The revised test verifies rounding below the cap (720.1→721), cap enforcement (1920.1→1448), and existing invalid/extreme inputs. No production cap or native renderer behavior was changed to satisfy that failed test.
+
+Exact frozen source/test snapshot SHA-256 `cd6e5b92f398387ebb3894815e118e8f86773fac7ce560e1aea38d75316e50cc` (354 tracked/non-ignored source paths, path/mode/type/content hash with base revision) was identical before final strict checks, before ordinary validation, and afterward. The Mac work window was separately authorised on battery; 60%→57% overall C1 checks, nominal thermal throughout, jobs2, offline and locked, no competing compiler. Actual native Objective-C shim compiled and ordinary App test harnesses linked. The production/physical native gates were not bypassed, and no application was launched, installed, quit or replaced.
+
+- Pinned Rust 1.97.1, workspace `cargo fmt --all --check`, `git diff --check`, and Russian localization `plutil -lint`: PASS.
+- Strict native workspace all-target Clippy `--features livewall/staging-support -- -D warnings` (7.54s) and independently `--features livewall/test-support -- -D warnings` (7.03s): **PASS** on the exact final corrected snapshot.
+- `cargo test --locked --workspace --features livewall/staging-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1`: **1,100 passed, 0 failed, 2 explicitly ignored**. The previously failed exact cap regression now passes; all other ordinary targets pass. No ignored hardware or actual-app/desktop E2E was executed, and the zero-test binary harnesses do not represent launches of the application.
+
+| Suite | Passed |
+| --- | ---: |
+| App library | 735 |
+| Portable core | 130 |
+| Wire protocol | 36 |
+| Scene | 150 |
+| Workshop | 21 |
+| Workshop integration | 4 |
+| CLI unit | 12 |
+| CLI fake Unix-socket integration | 12 |
+| **Total** | **1,100** |
+
+Actual App regression groups include shared display inventory/cache 4, MultiLive direct 5 and independent binding lifecycle 5, aggregate resource 3, GIF resource 2, local Lock/still safety 3, reference/local intent 3, scope ticket 4 and monitor inventory 11. The exact active update reservation/storage-ready gate test and corrected finite decoded resolution bound passed. These remain ordinary test harnesses with synthetic data or bounded fixture rendering—not live physical monitor/Space observation, two-display behavior, real current desktop setter or actual native UI user interaction. Prior pure Windows six-helper test evidence was for the separate earlier exact draft and remains separately recorded; the Mac ordinary suite includes the actual integrated final helper tests.
+
+This completes final **native compilation/strict lint and ordinary safe test execution** for the isolated C1 draft. It does not claim actual physical multi-display renderer attachment or performance, native macOS wallpaper/Lock Screen changes, separately supported Lock/Both, actual app lifecycle/system restoration, actual older-profile migration, ignored hardware/E2E or C2 persistent assignment integration. The Mac currently has no second monitor for physical verification. Production updater activation, signing/keys/feed, packaging and publication were not performed here. Actual supervised runtime tests remain governed by the separate native checklist and fresh explicit user/host authorization.

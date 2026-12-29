@@ -1,5 +1,5 @@
 //! Independent pure live-GIF count/duration and eviction envelope checks.
-//! No ImageIO source, native timer, actual frame decoder or media file.
+//! No `ImageIO` source, native timer, actual frame decoder or media file.
 use super::{MAX_LIVE_DURATION, MAX_LIVE_FRAMES, Timeline, allowed_live_count, allowed_live_duration, frames_to_evict};
 use crate::engine::multi_live::{MULTI_GIF_BUDGET, retained_pixel_bytes};
 use std::collections::BTreeSet;

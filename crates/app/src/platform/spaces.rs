@@ -356,7 +356,7 @@ fn exact_legacy_current(entries: &CFArray<CFType>, physical: &str) -> Option<Str
     }
     let rows_entry = dict.get(&CFString::from_str("Spaces"));
     let rows = downcast_array(rows_entry.as_deref())?;
-    if rows.len() == 0 || rows.len() > MAX_SPACES_PER_DISPLAY {
+    if rows.is_empty() || rows.len() > MAX_SPACES_PER_DISPLAY {
         return None;
     }
     if raw.is_empty() && rows.len() != 1 {

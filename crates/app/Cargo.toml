@@ -34,7 +34,7 @@ path = "tests/e2e_media.rs"
 harness = false
 
 [features]
-test-support = ["objc2-core-graphics/CGDisplayConfiguration"]
+test-support = ["objc2-core-graphics/CGDisplayConfiguration", "objc2-core-graphics/libc"]
 # Deliberately separate, non-production staging foundation.
 staging-support = ["test-support"]
 

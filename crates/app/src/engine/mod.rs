@@ -87,6 +87,8 @@ enum Effects {
     UpdateHold,
 }
 
+// Independent effect/recovery, window lifetime and privacy flags can co-exist.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Engine {
     mtm: MainThreadMarker,
     effects: Effects,
@@ -380,7 +382,7 @@ impl Engine {
                 || self.multi_live.candidates().any(|candidate| {
                     let key = candidate.key();
                     let selected =
-                        self.scope_item(library, candidate, playback.reveal, playback.unlocked).filter(|id| {
+                        Self::scope_item(library, candidate, playback.reveal, playback.unlocked).filter(|id| {
                             library
                                 .items
                                 .iter()
@@ -870,6 +872,9 @@ impl Engine {
         contains_protected_material(library, retained)
     }
 
+    // Three distinct authorities: absent, authorized global-only, or an exact
+    // observed legacy raw Space. Preserve this distinction at the App boundary.
+    #[allow(clippy::option_option)]
     pub(crate) fn primary_live_scope(&self) -> Option<Option<String>> {
         if !self.multi_live.authority_current() {
             return None;
@@ -915,7 +920,7 @@ impl Engine {
             return library.effective_wallpaper_for_verified_legacy(None, false, false);
         }
         let candidate = self.multi_live.candidates().find(|candidate| candidate.primary)?;
-        let item = self.scope_item(library, candidate, reveal, unlocked)?;
+        let item = Self::scope_item(library, candidate, reveal, unlocked)?;
         library.items.iter().find(|entry| entry.id == item).filter(|entry| candidate.accepts(entry.kind))?;
         Some(item)
     }
@@ -1000,12 +1005,12 @@ impl Engine {
             return library.effective_wallpaper_for_verified_legacy(None, false, false);
         }
         let target = self.multi_live.candidate(key)?;
-        let item = self.scope_item(library, target, reveal, self.unlocked)?;
+        let item = Self::scope_item(library, target, reveal, self.unlocked)?;
         let entry = library.items.iter().find(|entry| entry.id == item)?;
         target.accepts(entry.kind).then_some(item)
     }
 
-    fn unsupported_scope(&self, library: &Library, candidate: &multi_live::Candidate) -> bool {
+    fn unsupported_scope(library: &Library, candidate: &multi_live::Candidate) -> bool {
         if candidate.primary {
             return false;
         }
@@ -1014,7 +1019,6 @@ impl Engine {
     }
 
     fn scope_item(
-        &self,
         library: &Library,
         candidate: &multi_live::Candidate,
         reveal: bool,
@@ -1023,7 +1027,7 @@ impl Engine {
         // C1 does not introduce durable per-monitor assignments. Only the
         // exact, currently verified legacy raw Space (no aliases) or Global
         // Default. The typed logical model remains a separate future phase.
-        if self.unsupported_scope(library, candidate) {
+        if Self::unsupported_scope(library, candidate) {
             return None;
         }
         library.effective_wallpaper_for_verified_legacy(candidate.verified_space(), reveal, unlocked)
@@ -1032,7 +1036,7 @@ impl Engine {
     fn refresh_artwork_demand(&mut self, library: &Library, reveal: bool) {
         let next = if self.multi_live.mode() == LiveMode::VerifiedMultiple {
             multi_live::artwork_demand(self.multi_live.candidates().filter_map(|candidate| {
-                let item = self.scope_item(library, candidate, reveal, self.unlocked)?;
+                let item = Self::scope_item(library, candidate, reveal, self.unlocked)?;
                 let entry = library.items.iter().find(|entry| entry.id == item)?;
                 if !matches!(entry.kind, ItemKind::Image | ItemKind::Gif) {
                     return None;
@@ -1069,11 +1073,11 @@ impl Engine {
         let mut demand = std::collections::BTreeMap::new();
         for candidate in self.multi_live.candidates() {
             let key = candidate.key();
-            if self.unsupported_scope(library, candidate) {
+            if Self::unsupported_scope(library, candidate) {
                 demand.insert(candidate.instance.spec.key.clone(), LiveTargetState::UnsupportedAssignment);
                 continue;
             }
-            if let Some(item) = self.scope_item(library, candidate, reveal, self.unlocked)
+            if let Some(item) = Self::scope_item(library, candidate, reveal, self.unlocked)
                 && let Some(entry) = library.items.iter().find(|entry| entry.id == item)
             {
                 if candidate.accepts(entry.kind) {

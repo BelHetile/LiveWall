@@ -423,7 +423,7 @@ mod tests {
     fn display(n: u64, number: u32, primary: bool, space: u64) -> Value {
         json!({"physical":physical(n,number,primary),"topology":{"current":{"raw_uuid":uid(space),"space_number":space,"kind":null},"spaces":[{"raw_uuid":uid(space),"space_number":space,"kind":"user"}]}})
     }
-    fn reading(displays: Vec<Value>) -> Reading {
+    fn reading(displays: &[Value]) -> Reading {
         let single = if displays.len() == 1 { displays[0]["physical"].clone() } else { Value::Null };
         serde_json::from_value(json!({"status":"snapshot","authority":auth(),"displays":displays,"single":single}))
             .unwrap()
@@ -433,26 +433,26 @@ mod tests {
         let a = display(100, 1, true, 11);
         let b = display(200, 2, false, 21);
         let mut observer = Observer::default();
-        let first = observer.accept(reading(vec![a.clone(), b.clone()]));
+        let first = observer.accept(reading(&[a.clone(), b.clone()]));
         assert_eq!(first.displays.len(), 2);
         assert!(first.single_physical_display.is_none());
         assert!(first.epoch.is_some() && first.revision.is_some());
         assert_eq!(planner::plan(&first.displays).unwrap().surfaces.len(), 2);
-        let repeat = observer.accept(reading(vec![b, a]));
+        let repeat = observer.accept(reading(&[b, a]));
         assert_eq!(first, repeat);
     }
     #[test]
     fn geometry_or_primary_changes_revision_not_authority_and_loss_rotates_both() {
         let mut a = display(100, 1, true, 11);
         let mut observer = Observer::default();
-        let first = observer.accept(reading(vec![a.clone()]));
+        let first = observer.accept(reading(std::slice::from_ref(&a)));
         a["physical"]["geometry"]["scale"] = json!(1.0);
-        let resize = observer.accept(reading(vec![a.clone()]));
+        let resize = observer.accept(reading(std::slice::from_ref(&a)));
         assert_eq!(resize.epoch, first.epoch);
         assert_ne!(resize.revision, first.revision);
         let lost = observer.invalidate();
         assert!(lost.epoch.is_none() && lost.revision.is_none() && lost.displays.is_empty());
-        let back = observer.accept(reading(vec![a]));
+        let back = observer.accept(reading(std::slice::from_ref(&a)));
         assert_ne!(back.epoch, resize.epoch);
         assert_ne!(back.revision, resize.revision);
     }
@@ -462,7 +462,7 @@ mod tests {
         let authority: NativeAuthority = serde_json::from_value(auth()).unwrap();
         let legacy = LegacyWitness { physical: p, authority, lock: LegacyLockProof::Absent };
         let mut observer = Observer::default();
-        let old = observer.accept(reading(vec![display(100, 1, true, 11)]));
+        let old = observer.accept(reading(&[display(100, 1, true, 11)]));
         let unknown =
             observer.accept(Reading::Refused { reason: NativeRefusal::LockUnverified, legacy: Some(legacy.clone()) });
         assert!(unknown.single_physical_display.is_some());
@@ -481,17 +481,17 @@ mod tests {
                 .single_physical_display
                 .is_none()
         );
-        let back = observer.accept(reading(vec![display(100, 1, true, 11)]));
+        let back = observer.accept(reading(&[display(100, 1, true, 11)]));
         assert_ne!(old.epoch, back.epoch);
     }
     #[test]
     fn exact_raw_spelling_retained_alias_mismatch_rejected_without_new_epoch() {
-        let mut a = display(100, 1, true, 0xabcdef);
+        let mut a = display(100, 1, true, 0x00ab_cdef);
         let literal = "00000000-0000-4000-8000-000000ABcDEf";
         a["topology"]["current"]["raw_uuid"] = json!(literal);
         a["topology"]["spaces"][0]["raw_uuid"] = json!(literal);
         let mut observer = Observer::default();
-        let mixed = observer.accept(reading(vec![a.clone()]));
+        let mixed = observer.accept(reading(std::slice::from_ref(&a)));
         let topology = mixed.displays[0].topology.as_ref().unwrap();
         assert_eq!(topology.current.raw_uuid.as_deref(), Some(literal));
         assert_eq!(topology.spaces[0].raw_uuid.as_deref(), Some(literal));
@@ -499,12 +499,12 @@ mod tests {
         let canonical = literal.to_ascii_lowercase();
         a["topology"]["current"]["raw_uuid"] = json!(canonical.clone());
         a["topology"]["spaces"][0]["raw_uuid"] = json!(canonical);
-        let lower = observer.accept(reading(vec![a.clone()]));
+        let lower = observer.accept(reading(std::slice::from_ref(&a)));
         assert_eq!(mixed.epoch, lower.epoch);
         assert_ne!(mixed.revision, lower.revision);
         assert_eq!(plan.surfaces, planner::plan(&lower.displays).unwrap().surfaces);
         a["topology"]["current"]["raw_uuid"] = json!(literal);
-        let refused = observer.accept(reading(vec![a]));
+        let refused = observer.accept(reading(std::slice::from_ref(&a)));
         assert_eq!(refused.refusal, Some(NativeRefusal::PlanInvalid));
         assert!(refused.single_physical_display.is_none());
     }
@@ -513,16 +513,16 @@ mod tests {
         let a = display(100, 1, true, 11);
         let mut b = display(200, 2, false, 21);
         let mut observer = Observer::default();
-        let good = observer.accept(reading(vec![a.clone(), b.clone()]));
+        let good = observer.accept(reading(&[a.clone(), b.clone()]));
         b["physical"]["display_number"] = json!(1);
-        let refused = observer.accept(reading(vec![a.clone(), b]));
+        let refused = observer.accept(reading(&[a.clone(), b]));
         assert_eq!(refused.refusal, Some(NativeRefusal::PlanInvalid));
         assert!(refused.epoch.is_none() && refused.displays.is_empty());
         let mut bad = a.clone();
         bad["topology"]["current"]["space_number"] = json!(99);
-        let refused = observer.accept(reading(vec![bad]));
+        let refused = observer.accept(reading(std::slice::from_ref(&bad)));
         assert!(refused.single_physical_display.is_none() && refused.epoch.is_none());
-        let resumed = observer.accept(reading(vec![a]));
+        let resumed = observer.accept(reading(std::slice::from_ref(&a)));
         assert_ne!(resumed.epoch, good.epoch);
     }
     #[test]
@@ -531,10 +531,10 @@ mod tests {
         a["topology"]["current"]["raw_uuid"] = json!("");
         a["topology"]["spaces"][0]["raw_uuid"] = json!("");
         let mut observer = Observer::default();
-        let first = observer.accept(reading(vec![a.clone()]));
+        let first = observer.accept(reading(std::slice::from_ref(&a)));
         let plan = planner::plan(&first.displays).unwrap();
         assert!(plan.surfaces.keys().next().unwrap().persistent_target().is_none());
-        let mut next = reading(vec![a]);
+        let mut next = reading(std::slice::from_ref(&a));
         if let Reading::Snapshot { authority, .. } = &mut next {
             authority.windowserver.start_seconds += 1;
         }
@@ -550,7 +550,7 @@ mod tests {
             )
             .is_err()
         );
-        let mut malformed = reading(vec![display(100, 1, true, 11)]);
+        let mut malformed = reading(&[display(100, 1, true, 11)]);
         if let Reading::Snapshot { authority, .. } = &mut malformed {
             authority.gui.login = 0;
         }
@@ -561,11 +561,11 @@ mod tests {
     fn observation_epoch_and_ui_revision_exhaustion_never_wrap() {
         for (epoch_counter, revision_counter) in [(u64::MAX, 0), (0, u64::MAX)] {
             let mut observer = Observer { epoch_counter, revision_counter, ..Observer::default() };
-            let refused = observer.accept(reading(vec![display(100, 1, true, 11)]));
+            let refused = observer.accept(reading(&[display(100, 1, true, 11)]));
             assert_eq!(refused.refusal, Some(NativeRefusal::EpochExhausted));
             assert!(refused.epoch.is_none() && refused.revision.is_none());
             assert_eq!(
-                observer.accept(reading(vec![display(100, 1, true, 11)])).refusal,
+                observer.accept(reading(&[display(100, 1, true, 11)])).refusal,
                 Some(NativeRefusal::EpochExhausted)
             );
         }

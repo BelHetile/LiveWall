@@ -130,7 +130,7 @@ impl Node {
             Self::Gif(node) => node.problem(),
             Self::Scene(node) => node.problem(),
             Self::Page(node) => node.problem(),
-            _ => None,
+            Self::Image(_) => None,
         };
     }
 
