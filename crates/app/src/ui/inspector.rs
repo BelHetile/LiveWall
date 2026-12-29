@@ -30,7 +30,7 @@ use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::drop::DropView;
 use crate::ui::knobs::Knobs;
 use crate::ui::palette::Theme;
-use crate::ui::preview_geometry::{Crop, screen_size, source_matches};
+use crate::ui::preview_geometry::{Crop, local_playback_allowed, screen_size, source_matches};
 use crate::ui::settings::{Bind, RecorderView};
 use crate::ui::state::{Filter, FolderChoice, FolderDestination, Scope, TAG_RESET, folder_glyph, markers};
 use crate::ui::toolbar::scope_menu;
@@ -483,7 +483,7 @@ impl Inspector {
     }
 
     pub fn toggle_listen(&mut self, item: &Item) {
-        if crate::staging_active() {
+        if !local_playback_allowed() {
             return;
         }
         if self.tab == Tab::Lock || !self.seen || self.displayed_item() != Some(item.id) || self.player.is_none() {
@@ -506,7 +506,7 @@ impl Inspector {
         }
         if let Some((player, _)) = &self.player {
             unsafe {
-                if self.playing && self.awake() {
+                if self.playing && self.awake() && local_playback_allowed() {
                     player.play();
                 } else {
                     player.pause();
@@ -746,7 +746,7 @@ impl Inspector {
         if self.tab == Tab::Lock {
             self.set_listening(None);
             self.pause();
-        } else if self.seen {
+        } else if self.seen && local_playback_allowed() {
             self.start_clock();
             if self.playing
                 && let Some((player, _)) = &self.player
@@ -1002,7 +1002,7 @@ impl Inspector {
     }
 
     pub fn toggle_play(&mut self) {
-        if crate::staging_active() {
+        if !local_playback_allowed() {
             return;
         }
         if self.tab == Tab::Lock || !self.seen || self.player.is_none() {
@@ -1021,7 +1021,7 @@ impl Inspector {
     }
 
     pub fn frame(&mut self, count: isize) {
-        if self.tab == Tab::Lock || !self.seen {
+        if self.tab == Tab::Lock || !self.seen || !local_playback_allowed() {
             return;
         }
         let Some((player, _)) = &self.player else {
@@ -1046,6 +1046,9 @@ impl Inspector {
     }
 
     pub fn seek(&self, seconds: f64) {
+        if !local_playback_allowed() {
+            return;
+        }
         if let Some((player, _)) = &self.player {
             unsafe { player.seekToTime(CMTime::with_seconds(seconds, CM_TIMESCALE)) };
         }
@@ -1075,7 +1078,7 @@ impl Inspector {
     }
 
     fn preview(&mut self, mtm: MainThreadMarker, item: &Item) -> Retained<NSView> {
-        let layer: Retained<CALayer> = if !crate::staging_active()
+        let layer: Retained<CALayer> = if local_playback_allowed()
             && item.kind == ItemKind::Video
             && item.playable
             && source_matches(item)

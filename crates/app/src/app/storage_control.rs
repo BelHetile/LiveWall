@@ -169,6 +169,38 @@ impl StorageControl {
         ))
     }
 
+    pub(super) fn production_binding(
+        &self,
+        image: &crate::update_identity::ProductionImage,
+    ) -> std::io::Result<crate::control::ProductionBinding> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .production_binding(image)
+    }
+
+    pub(super) fn production_marker(
+        &self,
+        generation: Uuid,
+        identity: crate::control::UpdateIdentity,
+        binding: crate::control::ProductionBinding,
+    ) -> std::io::Result<crate::control::InstallMarker> {
+        Ok(crate::control::InstallMarker::with_production(
+            self.owner,
+            generation,
+            identity,
+            binding,
+            self.update_documents()?,
+        ))
+    }
+
+    pub(super) fn clear_production_target(&self, expected: &crate::control::InstallMarker) -> std::io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .clear_production_target(expected)
+    }
+
     pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
         self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?.update_documents()
     }
@@ -187,7 +219,6 @@ impl StorageControl {
             .authorize_install_marker(expected, next)
     }
 
-    #[cfg(feature = "staging-support")]
     pub(super) fn update_owner(&self) -> Uuid {
         self.owner
     }

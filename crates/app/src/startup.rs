@@ -134,7 +134,15 @@ define_class!(
                 ui::launched();
                 return;
             }
-            updater::start(self.mtm());
+            match livewall::complete_production_install() {
+                Ok(cleared) => {
+                    if cleared {
+                        tracing::info!("Verified production target cleared the durable installation reservation");
+                    }
+                    updater::start(self.mtm());
+                }
+                Err(error) => tracing::warn!(%error,"Production update installation remains unresolved"),
+            }
             ui::launched();
         }
 
@@ -242,7 +250,7 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
     let paths = &startup.paths;
     // Production preserves existing cleanup. Staging refuses unsupported
     // journals/scratch during its own guarded bootstrap, never broadly purges.
-    if !mode.isolated() {
+    if !mode.isolated() && !startup.update_held() {
         if let Err(error) = paths.reset_incoming() {
             tracing::warn!(%error, "cannot reset the incoming directory");
         }

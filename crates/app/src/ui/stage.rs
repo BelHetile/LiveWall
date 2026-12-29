@@ -22,7 +22,7 @@ use crate::model::{ItemId, ItemKind};
 use crate::tint::TintView;
 use crate::ui::later;
 use crate::ui::palette::Theme;
-use crate::ui::preview_geometry::{Crop, screen_size, source_matches};
+use crate::ui::preview_geometry::{Crop, local_playback_allowed, screen_size, source_matches};
 use crate::ui::view::{Item, Library};
 use crate::ui::wall::{TILE_ASPECT, meta_line};
 use crate::ui::widgets::{self, Weight};
@@ -433,7 +433,11 @@ impl Stage {
         if !seen {
             self.clear();
         } else if let Some((player, _)) = &self.player {
-            unsafe { player.play() };
+            if local_playback_allowed() {
+                unsafe { player.play() };
+            } else {
+                unsafe { player.pause() };
+            }
         }
     }
 
@@ -454,7 +458,7 @@ impl Stage {
 
     fn play(&mut self, item: &Item) {
         let mtm = self.view.mtm();
-        let asset = (!crate::staging_active() && item.kind == ItemKind::Video && item.playable && source_matches(item))
+        let asset = (local_playback_allowed() && item.kind == ItemKind::Video && item.playable && source_matches(item))
             .then(|| preview_asset(&item.path))
             .flatten();
         let Some(asset) = asset else {

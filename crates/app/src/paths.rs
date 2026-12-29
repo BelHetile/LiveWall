@@ -349,6 +349,35 @@ impl Paths {
         return Ok(());
     }
 
+    /// Update holds use an existing verified layout only. No chmod, mkdir,
+    /// scratch cleanup, or fallback to another media root is allowed here.
+    pub(crate) fn verify_update_layout(&self) -> io::Result<()> {
+        if let Some(root) = &self.media {
+            crate::storage::validate_root(root)?;
+        }
+        for dir in [
+            self.base.clone(),
+            self.private_dir(),
+            self.thumbs_dir(),
+            self.stills_dir(),
+            self.dir_for(DirKind::Thumbs, Visibility::Private),
+            self.dir_for(DirKind::Stills, Visibility::Private),
+            self.incoming_dir(),
+            self.private_incoming_dir(),
+            self.media_incoming_dir(),
+            self.tools_dir(),
+            self.icons_dir(),
+        ] {
+            let file = open_real_directory(&dir)?;
+            if dir.canonicalize()? != dir || file.metadata()?.mode() & 0o777 != DIR_MODE {
+                return Err(io::Error::other("Update reservation existing storage layout is invalid."));
+            }
+        }
+        self.owned_media_dir(Visibility::Public)?;
+        self.owned_media_dir(Visibility::Private)?;
+        Ok(())
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         if let Some(root) = &self.media {
             // Never manufacture a missing configured volume or fall back to an
@@ -436,6 +465,29 @@ fn protect_private(dir: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     return Ok(());
+}
+
+/// The updater only supports the real logged-in account's default control
+/// directory, never a `HOME`/`LIVEWALL_DATA_DIR` override or a staging profile.
+pub(crate) fn verify_production_control_root(root: &Path) -> io::Result<()> {
+    use std::ffi::CStr;
+    // SAFETY: all pointers refer to owned storage for the duration of the
+    // call; pw_dir is consumed within that storage only on success.
+    let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut result = std::ptr::null_mut();
+    let status = unsafe {
+        libc::getpwuid_r(libc::geteuid(), &raw mut record, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut result)
+    };
+    if status != 0 || result.is_null() || record.pw_dir.is_null() || crate::update_identity::production_overrides() {
+        return Err(io::Error::other("The production control root could not be verified."));
+    }
+    let home = Path::new(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(record.pw_dir) }.to_bytes()));
+    let expected = home.canonicalize()?.join("Library/Application Support/LiveWall");
+    if !home.is_absolute() || root != expected || expected.canonicalize()? != expected {
+        return Err(io::Error::other("The update control root is not the canonical account profile."));
+    }
+    Ok(())
 }
 
 fn data_dir() -> PathBuf {

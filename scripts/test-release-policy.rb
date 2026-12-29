@@ -95,7 +95,10 @@ module ReleasePolicy
       'ruby scripts/test-release-policy.rb',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v',
-      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v'
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-trial.py -v',
+      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v'
     ], 'offline policy fixtures are missing or execute additional work')
   end
 
@@ -183,9 +186,11 @@ module ReleasePolicy
                               'scripts/sparkle-appcast.py --preflight-archive', 'ditto -x -k', 'codesign --verify --deep --strict',
                               'plutil -extract CFBundleVersion', 'PRIOR_TAG='], 'signed validation')
     require_policy(!dmg.key?('env'), 'manual-install DMG mount step must not receive token or secret environment')
-    ordered(dmg['run'], ['scripts/sparkle_target_digest.py --app "$CANDIDATE/extracted/LiveWall.app"',
+    ordered(dmg['run'], ['DIST="$(scripts/sparkle.sh prepare)"', 'scripts/sparkle.sh cleanup "$DIST"',
+                         'scripts/sparkle_target_digest.py --app "$CANDIDATE/extracted/LiveWall.app"',
                          '--archive "$CANDIDATE/LiveWall-macOS.zip"', '--bundle-id io.github.belhetile.livewall',
-                         '--build "$(git rev-list --count HEAD)"', '--manual-install-dmg "$CANDIDATE/LiveWall.dmg"',
+                         '--build "$(git rev-list --count HEAD)"', '--official-framework "$DIST/Sparkle.framework"',
+                         '--source-root "$GITHUB_WORKSPACE"', '--manual-install-dmg "$CANDIDATE/LiveWall.dmg"',
                          '> "$CANDIDATE/manual-install-proof.json"'], 'exact manual installer proof before signing')
     ordered(sign['run'], ['set +x', 'seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"', 'unset LIVEWALL_SPARKLE_PRIVATE_KEY',
                           '[[ -n "$seed" ]]', 'scripts/sparkle.sh prepare', 'printf \'%s\' "$seed" | python3 scripts/sparkle-appcast.py',
@@ -268,6 +273,13 @@ class ReleasePolicyTest < Minitest::Test
     assert_refused do |d|
       step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)
       step['run'] = step['run'].sub('--manual-install-dmg', '--unknown-unverified-dmg')
+    end
+    ['DIST="$(scripts/sparkle.sh prepare)"', 'scripts/sparkle.sh cleanup "$DIST"',
+     '--official-framework "$DIST/Sparkle.framework"', '--source-root "$GITHUB_WORKSPACE"'].each do |required|
+      assert_refused do |d|
+        step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::DMG)
+        step['run'] = step['run'].sub(required, 'omitted-layout-proof')
+      end
     end
     assert_refused do |d|
       step = ReleasePolicy.named(d['jobs']['publish-sparkle'], ReleasePolicy::SIGN)

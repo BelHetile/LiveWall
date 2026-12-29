@@ -10,7 +10,7 @@ use crate::control::{InstallMarker, UpdateIdentity};
 
 pub(crate) const INSTALL_RESERVED: &str =
     "An update is being prepared. Finish or cancel the update before making changes.";
-const INSTALL_UNRESOLVED: &str =
+pub(super) const INSTALL_UNRESOLVED: &str =
     "A previous update installation could not be verified. Changes are disabled until update recovery is verified.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +145,22 @@ impl App {
         self.storage_busy() || self.update_install_reserved()
     }
 
+    pub(crate) fn update_recovery_held(&self) -> bool {
+        !self.is_staging() && self.update_control.reopened && self.update_control.active()
+    }
+
+    // Only the real production updater may obtain this local image proof.
+    // This does not inspect readiness, so the matching reserved installer can
+    // revalidate it at the final boundary without rejecting its own hold.
+    fn production_source(&self) -> Option<crate::update_identity::ProductionImage> {
+        if !crate::updater::production_install_enabled() || self.is_staging() || !self.verify_persistence_owner() {
+            return None;
+        }
+        let image = crate::update_identity::production_image().ok()?;
+        self.storage.production_binding(&image).ok()?;
+        Some(image)
+    }
+
     pub(super) fn update_install_warning(&self) -> Option<&'static str> {
         self.update_install_reserved().then_some(if self.update_control.reopened {
             INSTALL_UNRESOLVED
@@ -157,16 +173,24 @@ impl App {
         self.update_install_warning().map(|message| Response::err(ErrorCode::Busy, message))
     }
 
-    fn make_staging_install_marker(
+    fn make_install_marker(
         &self,
         token: UpdateReservation,
         identity: UpdateIdentity,
     ) -> Result<InstallMarker, UpdateReadiness> {
         if !self.is_staging() {
-            return Err(UpdateReadiness::Busy);
+            let image = self.production_source().ok_or(UpdateReadiness::Busy)?;
+            if !identity.valid()
+                || identity.from_build != image.build
+                || identity.from_cdhash != image.cdhash
+                || identity.from_executable != image.executable
+            {
+                return Err(UpdateReadiness::Recovery);
+            }
+            let binding = self.storage.production_binding(&image).map_err(|_| UpdateReadiness::Recovery)?;
+            return self.storage.production_marker(token.0, identity, binding).map_err(|_| UpdateReadiness::Recovery);
         }
-        // No real App can authorize installation yet. The disposable full
-        // product is the only mode with the verified sealed proof.
+        // Isolated staging has a different sealed fixture/profile binding.
         #[cfg(feature = "staging-support")]
         if let Some(profile) = &self.staging_profile {
             let id = profile.identity();
@@ -193,8 +217,13 @@ impl App {
         if let Some(profile) = &self.staging_profile {
             return profile.verify_current().is_ok();
         }
-        let _ = self;
-        false
+        let Some(marker) = self.update_control.marker else { return false };
+        let Some(image) = self.production_source() else { return false };
+        marker.production.is_some()
+            && self.storage.production_binding(&image).ok() == marker.production
+            && marker.identity.is_some_and(|id| {
+                id.from_build == image.build && id.from_cdhash == image.cdhash && id.from_executable == image.executable
+            })
     }
 
     fn update_facts(&self) -> ReadinessFacts {
@@ -205,6 +234,7 @@ impl App {
                 || !self.storage.update_journals_clear()
                 || !self.storage.update_marker_matches(self.update_control.marker.as_ref())
                 || !self.verify_staging_paths()
+                || self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err())
                 || self.update_control.marker.and_then(|marker| marker.documents).is_some_and(|documents| {
                     self.storage.update_documents().map_or(true, |actual| actual != documents)
                 });
@@ -215,6 +245,7 @@ impl App {
                 || self.unlock_pending.is_some()
                 || self.shortcut_recording
                 || !self.storage.update_storage_idle()
+                || (!self.is_staging() && !self.engine.storage_idle())
                 || self.pending_imports != 0
                 || self.pending_property_copies != 0
                 || !self.pending_property_assets.is_empty()
@@ -236,11 +267,15 @@ pub(crate) fn update_readiness() -> UpdateReadiness {
     super::with(|app| app.update_control.readiness(app.update_facts())).unwrap_or(UpdateReadiness::Busy)
 }
 
+pub(crate) fn production_update_source() -> Option<crate::update_identity::ProductionImage> {
+    super::with(|app| app.production_source()).flatten()
+}
+
 pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservation, UpdateReadiness> {
     super::with(|app| {
         let facts = app.update_facts();
         let token = app.update_control.reserve(facts)?;
-        let marker = match app.make_staging_install_marker(token, identity) {
+        let marker = match app.make_install_marker(token, identity) {
             Ok(marker) => marker,
             Err(error) => {
                 app.update_control.release(token);
@@ -259,7 +294,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
             return Err(UpdateReadiness::Recovery);
         }
         app.update_control.marker = Some(marker);
-        if !app.storage.update_marker_matches(Some(&marker)) {
+        if !app.storage.update_marker_matches(Some(&marker)) || !app.verify_install_bundle() {
             app.enter_persistence_recovery();
             return Err(UpdateReadiness::Recovery);
         }
@@ -350,6 +385,48 @@ pub fn complete_staging_install() -> std::io::Result<bool> {
     .ok_or_else(invalid)?
 }
 
+/// After actual product `AppKit` and IPC startup, only the exact signed
+/// installed target with the same owner, profile, documents, and durable final
+/// authorization can clear the reservation. Legacy/fixture/same-build holds
+/// remain read-only. This can recover a previously authorized target even if
+/// this release has disabled new update installation.
+pub fn complete_production_install() -> std::io::Result<bool> {
+    let invalid =
+        || std::io::Error::other("Production update completion could not be verified; changes remain disabled.");
+    super::with(|app| {
+        if app.is_staging() {
+            return Err(invalid());
+        }
+        let Some(marker) = app.update_control.marker else { return Ok(false) };
+        if !app.update_recovery_held() || marker.production.is_none() || !marker.final_authorized {
+            return Err(invalid());
+        }
+        let actual = crate::update_identity::production_image()?;
+        let binding = app.storage.production_binding(&actual)?;
+        if !marker.matches_production_target(
+            app.storage.update_owner(),
+            binding,
+            actual.build,
+            actual.cdhash,
+            actual.executable,
+            app.storage.update_documents()?,
+        ) || app.update_facts().evaluate() != UpdateReadiness::Ready
+        {
+            return Err(invalid());
+        }
+        if app.storage.clear_production_target(&marker).is_err() || !app.storage.update_marker_matches(None) {
+            app.enter_persistence_recovery();
+            return Err(invalid());
+        }
+        app.update_control = UpdateControl::default();
+        app.resume_verified_production_update();
+        app.sync_menu();
+        crate::ui::changed();
+        Ok(true)
+    })
+    .ok_or_else(invalid)?
+}
+
 /// Called only after the driver proves no prepared installation can execute.
 /// A session-ended flag or a cancellation request to the helper isn't proof.
 pub(crate) fn release_update(token: UpdateReservation) -> bool {
@@ -358,7 +435,7 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
             return false;
         }
         let Some(marker) = app.update_control.marker else { return false };
-        if marker.final_authorized {
+        if marker.final_authorized || !app.verify_install_bundle() {
             return false;
         }
         if app.storage.clear_update_marker(&marker).is_err() {
@@ -453,3 +530,7 @@ mod tests {
 #[cfg(test)]
 #[path = "update_control_stress.rs"]
 pub(super) mod update_control_stress;
+
+#[cfg(test)]
+#[path = "production_marker_stress.rs"]
+mod production_marker_stress;

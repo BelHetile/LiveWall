@@ -915,7 +915,7 @@ impl App {
     }
 
     pub fn source_path_available(&self, id: ItemId) -> bool {
-        if !self.verify_staging_paths() {
+        if self.update_recovery_held() || !self.verify_staging_paths() {
             return false;
         }
         if self.storage_busy() {

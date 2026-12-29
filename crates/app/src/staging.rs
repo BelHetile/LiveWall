@@ -2,24 +2,17 @@
 //! A verified profile is consumed by the dedicated startup path; production
 //! never obtains a staging capability through environment or plist overrides.
 
-use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use crate::update_identity::{file_hash, running_cdhash, same_running_image, sealed_cdhash};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_foundation::{NSBundle, NSNumber, NSString};
-use objc2_security::{
-    SecCSFlags, SecCode, SecStaticCode, kSecCSCheckNestedCode, kSecCSDynamicInformation, kSecCSSigningInformation,
-    kSecCSStrictValidate, kSecCodeInfoStatus, kSecCodeInfoUnique,
-};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::ptr::NonNull;
 
 pub const BINARY_MARKER: &str = "LIVEWALL_FULL_STAGING_PROTOCOL_2_ISOLATED";
 const ROOT_PREFIX: &str = "livewall-updater-qa.";
@@ -29,7 +22,6 @@ const EXECUTABLE: &str = "LiveWallStaging";
 const MARKER: &str = ".livewall-staging.json";
 const RESOURCE: &str = "Contents/Resources/QA-staging.json";
 const LIMIT: u64 = 4096;
-const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
 static ACTIVE: OnceLock<Arc<VerifiedProfile>> = OnceLock::new();
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -359,121 +351,6 @@ fn info_string(bundle: &NSBundle, key: &str) -> Option<String> {
 fn canonical_build(value: &str) -> Option<u64> {
     let number = value.parse::<u64>().ok()?;
     (number != 0 && value == number.to_string()).then_some(number)
-}
-
-fn file_hash(path: &Path) -> io::Result<String> {
-    let named = fs::symlink_metadata(path)?;
-    let mut file =
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
-    let before = file.metadata()?;
-    if !named.is_file()
-        || !same(&named, &before)
-        || named.uid() != uid()
-        || named.nlink() != 1
-        || named.len() > MAX_EXECUTABLE
-    {
-        return Err(invalid("staging executable cannot be hashed safely"));
-    }
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 8192];
-    let mut total = 0u64;
-    loop {
-        let size = file.read(&mut buffer)?;
-        if size == 0 {
-            break;
-        }
-        total += u64::try_from(size).map_err(io::Error::other)?;
-        if total > MAX_EXECUTABLE {
-            return Err(invalid("staging executable is too large"));
-        }
-        hash.update(&buffer[..size]);
-    }
-    let after = file.metadata()?;
-    if !same(&before, &after)
-        || !same(&before, &fs::symlink_metadata(path)?)
-        || before.len() != total
-        || before.modified()? != after.modified()?
-    {
-        return Err(invalid("staging executable changed while hashing"));
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-fn sealed_cdhash(app: &Path) -> Option<String> {
-    let url = crate::cf::cf_file_url(app)?;
-    let mut raw = std::ptr::null();
-    let status = unsafe { SecStaticCode::create_with_path(&url, SecCSFlags::DefaultFlags, NonNull::from(&mut raw)) };
-    if status != 0 {
-        return None;
-    }
-    let code = unsafe { CFRetained::from_raw(NonNull::new(raw.cast_mut())?) };
-    // Verify strict local code/resource seal, not a certificate/network trust query.
-    let flags = SecCSFlags(kSecCSCheckNestedCode | kSecCSStrictValidate) | SecCSFlags::NoNetworkAccess;
-    if unsafe { code.check_validity(flags, None) } != 0 {
-        return None;
-    }
-    let info = signing_information(&code, SecCSFlags(kSecCSSigningInformation))?;
-    cdhash(&info)
-}
-
-fn signing_information(code: &SecStaticCode, flags: SecCSFlags) -> Option<CFRetained<CFDictionary>> {
-    let mut info = std::ptr::null();
-    if unsafe { SecCode::copy_signing_information(code, flags, NonNull::from(&mut info)) } != 0 {
-        return None;
-    }
-    Some(unsafe { CFRetained::from_raw(NonNull::new(info.cast_mut())?) })
-}
-
-fn cdhash(info: &CFDictionary) -> Option<String> {
-    let info: &CFDictionary<CFString, CFType> = unsafe { info.cast_unchecked() };
-    let unique = info.get(unsafe { kSecCodeInfoUnique })?;
-    let bytes = unique.downcast_ref::<CFData>()?.to_vec();
-    if bytes.len() != 20 || bytes.iter().all(|byte| *byte == 0) {
-        return None;
-    }
-    let mut out = String::with_capacity(40);
-    for byte in bytes {
-        write!(&mut out, "{byte:02x}").ok()?;
-    }
-    Some(out)
-}
-
-/// The public dynamic Security object represents this actual running process,
-/// not a pathname that could be replaced during startup. The SDK explicitly
-/// documents that `CopySigningInformation` accepts either kind of code object,
-/// including dynamic information only for `SecCodeRef`. The dynamic validity
-/// check is documented secure against changes to the originating filesystem.
-fn running_cdhash() -> Option<String> {
-    let mut raw = std::ptr::null_mut();
-    if unsafe { SecCode::copy_self(SecCSFlags::DefaultFlags, NonNull::from(&mut raw)) } != 0 {
-        return None;
-    }
-    let code = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
-    let valid = || unsafe { code.check_validity(SecCSFlags::NoNetworkAccess, None) == 0 };
-    if !valid() {
-        return None;
-    }
-    // SAFETY: Security's public SecCodeCopySigningInformation accepts the
-    // opaque SecCodeRef as well as SecStaticCodeRef, although the generated
-    // Rust binding uses the static reference type. Keep the dynamic object
-    // alive and request its dynamic status, never a new file-path code reference.
-    let as_code = unsafe { &*std::ptr::from_ref(&*code).cast::<SecStaticCode>() };
-    // NoNetworkAccess is a validation flag, not an information-query flag.
-    // The pinned public API rejects it here with errSecCSInvalidFlags; both
-    // surrounding dynamic validity checks retain the no-network flag.
-    let info = signing_information(as_code, SecCSFlags(kSecCSSigningInformation | kSecCSDynamicInformation))?;
-    let dictionary: &CFDictionary<CFString, CFType> = unsafe { info.cast_unchecked() };
-    let status = dictionary.get(unsafe { kSecCodeInfoStatus })?;
-    let _dynamic_status = status.downcast_ref::<CFNumber>()?;
-    let hash = cdhash(&info)?;
-    valid().then_some(hash)
-}
-
-fn same_running_image(static_hash: &str, dynamic_hash: Option<&str>) -> bool {
-    static_hash.len() == 40
-        && static_hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && static_hash.bytes().any(|byte| byte != b'0')
-        && dynamic_hash == Some(static_hash)
 }
 
 /// A read-only identity preflight for the separate staging executable. It

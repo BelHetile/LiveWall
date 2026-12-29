@@ -8,9 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, extern_protocol, msg_send, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
-#[cfg(feature = "staging-support")]
-use objc2_foundation::NSURL;
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString};
+use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSURL};
 
 use super::{Mode, UNAVAILABLE};
 use crate::app::{self, UpdateIdentity, UpdateReadiness, UpdateReservation};
@@ -48,7 +46,6 @@ fn offered_build(item: &AnyObject) -> Option<(u64, u64)> {
     build_pair(&current, &target?.to_string())
 }
 
-#[cfg(any(test, feature = "staging-support"))]
 fn strict_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     if value.len() != N * 2 || !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -61,14 +58,12 @@ fn strict_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     result.iter().any(|byte| *byte != 0).then_some(result)
 }
 
-#[cfg(any(test, feature = "staging-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TargetProof {
     cdhash: [u8; 20],
     executable: [u8; 32],
 }
 
-#[cfg(any(test, feature = "staging-support"))]
 fn target_proof(status: isize, cdhash: &str, executable: &str) -> Option<TargetProof> {
     // SPUAppcastSigningValidationStatusSucceeded is NSInteger 1. Skipped and
     // failed feeds cannot authenticate custom fields, even if they parse.
@@ -76,6 +71,156 @@ fn target_proof(status: isize, cdhash: &str, executable: &str) -> Option<TargetP
         return None;
     }
     Some(TargetProof { cdhash: strict_hex(cdhash)?, executable: strict_hex(executable)? })
+}
+
+const PRODUCTION_RELEASES: &str = "https://github.com/BelHetile/LiveWall/releases";
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PRODUCTION_BUILD: u64 = 999_999_999_999_999_999;
+
+fn production_version(value: &str) -> Option<[u32; 3]> {
+    fn component(value: &str) -> Option<u32> {
+        if value.is_empty() || value.len() > 9 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let number = value.parse::<u32>().ok()?;
+        (value == number.to_string()).then_some(number)
+    }
+    let mut components = value.split('.');
+    let result = [component(components.next()?)?, component(components.next()?)?, component(components.next()?)?];
+    components.next().is_none().then_some(result)
+}
+
+/// Check both the signed item strings and Sparkle's public parsed URL values.
+/// No authority, percent-escape, query, fragment, tag or filename aliases are
+/// accepted. The normal signed ZIP may redirect through GitHub's asset CDN.
+struct ProductionListing<'a> {
+    current_version: &'a str,
+    version: &'a str,
+    signed_version: &'a str,
+    file_url: &'a str,
+    signed_file_url: &'a str,
+    info_url: Option<&'a str>,
+    signed_info_url: Option<&'a str>,
+    release_notes: Option<&'a str>,
+    full_release_notes: Option<&'a str>,
+    install_type: &'a str,
+    enclosure_type: &'a str,
+    delta: bool,
+    length: u64,
+    signed_length: &'a str,
+    description: Option<&'a str>,
+    description_format: Option<&'a str>,
+}
+
+impl ProductionListing<'_> {
+    fn valid(&self) -> bool {
+        let Some(current) = production_version(self.current_version) else { return false };
+        let Some(target) = production_version(self.version) else { return false };
+        if target <= current || self.signed_version != self.version {
+            return false;
+        }
+        let tag = format!("v{}", self.version);
+        let asset = format!("{PRODUCTION_RELEASES}/download/{tag}/LiveWall-macOS.zip");
+        let info = format!("{PRODUCTION_RELEASES}/tag/{tag}");
+        let description = format!("LiveWall {}. Full release notes are available on the release page.", self.version);
+        self.file_url == asset
+            && self.signed_file_url == asset
+            && self.info_url == Some(info.as_str())
+            && self.signed_info_url == Some(info.as_str())
+            && self.release_notes.is_none()
+            && self.full_release_notes.is_none()
+            && self.install_type == "application"
+            && self.enclosure_type == "application/octet-stream"
+            && !self.delta
+            && (1..=MAX_ARCHIVE_BYTES).contains(&self.length)
+            && self.signed_length == self.length.to_string()
+            && self.description == Some(description.as_str())
+            && self.description_format == Some("plain-text")
+    }
+}
+
+fn property_string(properties: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<String> {
+    properties.objectForKey(&NSString::from_str(key))?.downcast::<NSString>().ok().map(|value| value.to_string())
+}
+
+fn url_string(url: Option<Retained<NSURL>>) -> Option<String> {
+    url.and_then(|url| url.absoluteString()).as_deref().map(ToString::to_string)
+}
+
+fn production_listing(item: &AnyObject, properties: &NSDictionary<NSString, AnyObject>, current: &str) -> Option<bool> {
+    let enclosure = properties.objectForKey(&NSString::from_str("enclosure"))?.downcast::<NSDictionary>().ok()?;
+    // Objective-C generic parameters are not runtime type identity. Downcast
+    // the actual dictionary class, then independently check each value.
+    let enclosure_string = |key| {
+        let key = NSString::from_str(key);
+        let key: &AnyObject = key.as_ref();
+        enclosure.objectForKey(key)?.downcast::<NSString>().ok().map(|value| value.to_string())
+    };
+    let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
+    let file: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURL] };
+    let info: Option<Retained<NSURL>> = unsafe { msg_send![item, infoURL] };
+    let release: Option<Retained<NSURL>> = unsafe { msg_send![item, releaseNotesURL] };
+    let full: Option<Retained<NSURL>> = unsafe { msg_send![item, fullReleaseNotesURL] };
+    let description: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescription] };
+    let format: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescriptionFormat] };
+    let install_type: Option<Retained<NSString>> = unsafe { msg_send![item, installationType] };
+    let length: u64 = unsafe { msg_send![item, contentLength] };
+    let delta: bool = unsafe { msg_send![item, isDeltaUpdate] };
+    let informational: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
+    Some(
+        !informational
+            && ProductionListing {
+                current_version: current,
+                version: &version?.to_string(),
+                signed_version: &property_string(properties, "sparkle:shortVersionString")?,
+                file_url: &url_string(file)?,
+                signed_file_url: &enclosure_string("url")?,
+                info_url: url_string(info).as_deref(),
+                signed_info_url: property_string(properties, "link").as_deref(),
+                release_notes: release.as_ref().map(|_| "present"),
+                full_release_notes: full.as_ref().map(|_| "present"),
+                install_type: &install_type?.to_string(),
+                enclosure_type: &enclosure_string("type")?,
+                delta,
+                length,
+                signed_length: &enclosure_string("length")?,
+                description: description.as_deref().map(ToString::to_string).as_deref(),
+                description_format: format.as_deref().map(ToString::to_string).as_deref(),
+            }
+            .valid(),
+    )
+}
+
+fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<UpdateIdentity> {
+    let source = app::production_update_source()?;
+    if source.build != builds.0 || builds.1 > MAX_PRODUCTION_BUILD {
+        return None;
+    }
+    let status: isize = unsafe { msg_send![item, signingValidationStatus] };
+    if status != 1 {
+        return None;
+    }
+    let properties: Retained<NSDictionary<NSString, AnyObject>> = unsafe { msg_send![item, propertiesDictionary] };
+    if build_number(&property_string(&properties, "sparkle:version")?) != Some(builds.1) {
+        return None;
+    }
+    let proof = target_proof(
+        status,
+        &property_string(&properties, "livewall:bundleCDHash")?,
+        &property_string(&properties, "livewall:executableSHA256")?,
+    )?;
+    if !production_listing(item, &properties, &source.short_version)? {
+        return None;
+    }
+    let identity = UpdateIdentity {
+        from_build: source.build,
+        target_build: builds.1,
+        from_cdhash: source.cdhash,
+        target_cdhash: proof.cdhash,
+        from_executable: source.executable,
+        target_executable: proof.executable,
+    };
+    identity.valid().then_some(identity)
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +516,17 @@ impl Gate {
         }
     }
 
+    /// Both real product modes use the App's durable install reservation and
+    /// upfront explicit restart consent. Only the minimal disposable host is
+    /// permitted to simulate readiness and hold a second final dialog.
+    fn product_install(&self) -> bool {
+        match self.mode {
+            #[cfg(feature = "test-support")]
+            Mode::DisposableTest => false,
+            _ => true,
+        }
+    }
+
     fn offer(&self, item: &AnyObject) -> Result<Offer, &'static str> {
         let Some(builds) = offered_build(item) else {
             #[cfg(feature = "staging-support")]
@@ -380,9 +536,9 @@ impl Gate {
             return Err(INVALID_BUILD);
         };
         let identity = match self.mode {
-            // Production remains disabled. Its future identity gate must be
-            // independently verified rather than using a fixture capability.
-            Mode::Production => None,
+            // The production capability still fails closed at both the
+            // controller and App; no fixture identity can authorize this mode.
+            Mode::Production => Some(production_offer(item, builds).ok_or(INVALID_BUILD)?),
             #[cfg(feature = "staging-support")]
             Mode::ProductStaging => Some(staging_offer(item, builds).map_err(|category| {
                 // Fixed category only: never emit the received URL, content,
@@ -397,11 +553,11 @@ impl Gate {
     }
 
     pub fn validate_offer(&self, item: &AnyObject) -> Result<(), &'static str> {
-        if self.product_staging() { self.offer(item).map(|_| ()) } else { Ok(()) }
+        if self.product_install() { self.offer(item).map(|_| ()) } else { Ok(()) }
     }
 
     fn confirm_initial(&self, generation: u64, offer: Offer) -> bool {
-        if !self.product_staging() {
+        if !self.product_install() {
             return true;
         }
         let Some(mtm) = MainThreadMarker::new() else { return false };
@@ -448,7 +604,7 @@ impl Gate {
 
     fn profile_valid(&self) -> bool {
         match self.mode {
-            Mode::Production => false,
+            Mode::Production => app::production_update_source().is_some(),
             #[cfg(feature = "staging-support")]
             Mode::ProductStaging => {
                 crate::staging::active_profile().is_some_and(|profile| profile.verify_current().is_ok())
@@ -516,7 +672,7 @@ impl Gate {
         let (token, became_uncertain) = {
             let mut flow = self.flow.borrow_mut();
             let was_uncertain = flow.uncertain;
-            let relaunch_pending = self.product_staging() && flow.hold_installed(check);
+            let relaunch_pending = self.product_install() && flow.hold_installed(check);
             let token = flow.terminal(check);
             // Successful old-process completion is not an update cancellation
             // failure. Keep the token for the verified target startup instead.
@@ -772,7 +928,7 @@ impl UserDriver {
         };
         let information_only: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
         let offer = gate.offer(item);
-        if gate.product_staging()
+        if gate.product_install()
             && let Err(reason) = offer
         {
             reply.call((DISMISS,));
@@ -814,7 +970,7 @@ impl UserDriver {
         let gate = &self.ivars().gate;
         gate.flow.borrow_mut().prepared();
         let generation = gate.generation();
-        if gate.product_staging() {
+        if gate.product_install() {
             // The exact initial Install & Restart Now was explicit consent.
             // No Later or prepared waiting window: durably authorize final now,
             // or request Skip and retain the unresolved marker.
@@ -862,6 +1018,41 @@ impl UserDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_offer_policy_requires_same_exact_signed_release_and_parsed_urls() {
+        let mut listing = ProductionListing {
+            current_version: "2.3.0",
+            version: "2.3.1",
+            signed_version: "2.3.1",
+            file_url: "https://github.com/BelHetile/LiveWall/releases/download/v2.3.1/LiveWall-macOS.zip",
+            signed_file_url: "https://github.com/BelHetile/LiveWall/releases/download/v2.3.1/LiveWall-macOS.zip",
+            info_url: Some("https://github.com/BelHetile/LiveWall/releases/tag/v2.3.1"),
+            signed_info_url: Some("https://github.com/BelHetile/LiveWall/releases/tag/v2.3.1"),
+            release_notes: None,
+            full_release_notes: None,
+            install_type: "application",
+            enclosure_type: "application/octet-stream",
+            delta: false,
+            length: 1,
+            signed_length: "1",
+            description: Some("LiveWall 2.3.1. Full release notes are available on the release page."),
+            description_format: Some("plain-text"),
+        };
+        assert!(listing.valid());
+        listing.signed_file_url =
+            "https://github.com:443/BelHetile/LiveWall/releases/download/v2.3.1/LiveWall-macOS.zip";
+        assert!(!listing.valid());
+        listing.signed_file_url = listing.file_url;
+        listing.description_format = Some("html");
+        assert!(!listing.valid());
+        listing.description_format = Some("plain-text");
+        listing.current_version = "2.3.1";
+        assert!(!listing.valid());
+        listing.current_version = "2.3.0";
+        listing.delta = true;
+        assert!(!listing.valid());
+    }
 
     #[test]
     fn signed_target_proof_rejects_unsigned_invalid_and_noncanonical_digests() {
@@ -982,3 +1173,7 @@ mod tests {
 #[cfg(test)]
 #[path = "driver_stress.rs"]
 mod driver_stress;
+
+#[cfg(test)]
+#[path = "production_driver_stress.rs"]
+mod production_driver_stress;

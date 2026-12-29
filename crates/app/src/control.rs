@@ -147,7 +147,12 @@ impl ControlLock {
     /// The caller holds this lock through shutdown. Only after reading the
     /// authoritative manifest may Paths validate the configured media volume.
     pub fn bootstrap(&self, paths: &Paths) -> io::Result<Startup> {
-        self.bootstrap_checked(paths, |_, _| Ok(()))
+        self.bootstrap_checked(paths, |_, installation| {
+            if installation.is_some_and(|marker| marker.staging.is_some()) {
+                return Err(invalid("An isolated update reservation cannot enter production startup."));
+            }
+            Ok(())
+        })
     }
 
     #[cfg(feature = "staging-support")]
@@ -180,7 +185,7 @@ impl ControlLock {
             check_settings()?;
             crate::app::staging_guard::validate_library(paths, library)?;
             if let Some(marker) = installation
-                && marker.staging.is_some_and(|staging| staging != binding)
+                && (marker.production.is_some() || marker.staging.is_some_and(|staging| staging != binding))
             {
                 return Err(invalid("Update reservation belongs to a different staging profile."));
             }
@@ -213,16 +218,31 @@ impl ControlLock {
             return Err(invalid("Conflicting media or update transactions require recovery."));
         }
         let paths = paths.with_control_root(self.root()).with_media_root(library.media_root.as_ref());
-        paths.ensure()?;
+        if installation.is_some() {
+            // A durable installation hold is not a normal startup: verify the
+            // existing layout, but never create/repair or clean its media/scratch.
+            paths.verify_update_layout()?;
+            if self.artifact_ledger::<serde_json::Value>()?.is_none()
+                || self.artifact_ledger_marker::<serde_json::Value>()?.is_none()
+            {
+                return Err(invalid("Update reservation artwork authority is missing. Media has been retained."));
+            }
+        } else {
+            paths.ensure()?;
+        }
         if privacy
             && (self.artifact_ledger::<serde_json::Value>()?.is_none()
                 || self.artifact_ledger_marker::<serde_json::Value>()?.is_none())
         {
             return Err(invalid("Privacy relocation artwork authority is missing. Media has been retained."));
         }
-        crate::engine::artifacts::initialize(self, &paths, &library, owner)?;
-        crate::media::transaction::recover(self, &paths, &library, owner)?;
-        crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
+        if installation.is_some() {
+            crate::engine::artifacts::verify_initialized(self, owner)?;
+        } else {
+            crate::engine::artifacts::initialize(self, &paths, &library, owner)?;
+            crate::media::transaction::recover(self, &paths, &library, owner)?;
+            crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
+        }
         self.verify()?;
         Ok(Startup {
             paths,
@@ -356,10 +376,42 @@ impl ControlLock {
                 .map(|value| value.id)
                 .map_err(|_| invalid("Update reservation owner is invalid."))
         };
-        if !marker.valid_for(known_owner(OWNER_FILE)?) || marker.owner != known_owner(READY_FILE)? {
+        let root = self.dir.metadata()?;
+        if !marker.valid_for(known_owner(OWNER_FILE)?)
+            || marker.owner != known_owner(READY_FILE)?
+            || marker.production.is_some_and(|binding| (binding.control_dev, binding.control_ino) != identity(&root))
+        {
             return Err(invalid("Update reservation belongs to a different storage owner."));
         }
         Ok(())
+    }
+
+    pub(crate) fn production_binding(
+        &self,
+        image: &crate::update_identity::ProductionImage,
+    ) -> io::Result<ProductionBinding> {
+        self.verify()?;
+        crate::paths::verify_production_control_root(self.root())?;
+        crate::storage::owner_only_acl(&self.dir)?;
+        let meta = self.dir.metadata()?;
+        if meta.mode() & 0o777 != ROOT_MODE {
+            return Err(invalid("Production control root is not owner-only."));
+        }
+        let binding = ProductionBinding {
+            control_dev: meta.dev(),
+            control_ino: meta.ino(),
+            parent_dev: image.parent_dev,
+            parent_ino: image.parent_ino,
+            app_path_sha256: image.app_path_sha256,
+            bundle_id_sha256: image.bundle_id_sha256,
+            key_sha256: image.key_sha256,
+            feed_sha256: image.feed_sha256,
+        };
+        if !binding.valid() {
+            return Err(invalid("Production update binding is invalid."));
+        }
+        self.verify()?;
+        Ok(binding)
     }
 
     pub(crate) fn record_install_marker(&self, marker: &InstallMarker) -> Result<(), CommitFailure> {
@@ -443,6 +495,24 @@ impl ControlLock {
             )
         {
             return Err(invalid("Staging target proof is not verified."));
+        }
+        self.clear_exact_install_marker(expected)
+    }
+
+    pub(crate) fn clear_production_target(&self, expected: &InstallMarker) -> io::Result<()> {
+        // Always independently capture the actual running image immediately
+        // before clearing. A caller cannot supply a fabricated image/path.
+        let actual = crate::update_identity::production_image()?;
+        let binding = self.production_binding(&actual)?;
+        if !expected.matches_production_target(
+            expected.owner,
+            binding,
+            actual.build,
+            actual.cdhash,
+            actual.executable,
+            self.update_documents()?,
+        ) {
+            return Err(invalid("Production target proof is not verified."));
         }
         self.clear_exact_install_marker(expected)
     }
@@ -571,6 +641,14 @@ pub struct Startup {
     pub(crate) staging: Option<StagingBinding>,
 }
 
+impl Startup {
+    /// A pending durable update must never trigger ordinary scratch cleanup.
+    #[must_use]
+    pub fn update_held(&self) -> bool {
+        self.installation.is_some()
+    }
+}
+
 /// Written before accepting Install. Same-build reopen (or even a newer
 /// bundle) alone does not prove a previously prepared installer has settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +663,8 @@ pub(crate) struct InstallMarker {
     pub(crate) identity: Option<UpdateIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staging: Option<StagingBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) production: Option<ProductionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) documents: Option<UpdateDocuments>,
     #[serde(default)]
@@ -602,6 +682,7 @@ impl InstallMarker {
             target_build,
             identity: None,
             staging: None,
+            production: None,
             documents: None,
             final_authorized: false,
         }
@@ -623,9 +704,39 @@ impl InstallMarker {
             target_build: identity.target_build,
             identity: Some(identity),
             staging: Some(staging),
+            production: None,
             documents: Some(documents),
             final_authorized: false,
         }
+    }
+
+    pub(crate) fn with_production(
+        owner: Uuid,
+        generation: Uuid,
+        identity: UpdateIdentity,
+        production: ProductionBinding,
+        documents: UpdateDocuments,
+    ) -> Self {
+        Self {
+            schema: 3,
+            owner,
+            generation,
+            from_build: identity.from_build,
+            target_build: identity.target_build,
+            identity: Some(identity),
+            staging: None,
+            production: Some(production),
+            documents: Some(documents),
+            final_authorized: false,
+        }
+    }
+
+    fn valid_exact(self) -> bool {
+        self.identity.is_some_and(|identity| {
+            identity.valid() && identity.from_build == self.from_build && identity.target_build == self.target_build
+        }) && self
+            .documents
+            .is_some_and(|docs| docs.library != [0; 32] && docs.settings.is_none_or(|digest| digest != [0; 32]))
     }
 
     pub(crate) fn valid_for(self, owner: Uuid) -> bool {
@@ -638,18 +749,15 @@ impl InstallMarker {
                 1 => {
                     self.identity.is_none()
                         && self.staging.is_none()
+                        && self.production.is_none()
                         && self.documents.is_none()
                         && !self.final_authorized
                 }
-                2 => {
-                    self.identity.is_some_and(|identity| {
-                        identity.valid()
-                            && identity.from_build == self.from_build
-                            && identity.target_build == self.target_build
-                    }) && self.staging.is_some_and(StagingBinding::valid)
-                        && self.documents.is_some_and(|documents| {
-                            documents.library != [0; 32] && documents.settings.is_none_or(|digest| digest != [0; 32])
-                        })
+                2 => self.valid_exact() && self.production.is_none() && self.staging.is_some_and(StagingBinding::valid),
+                3 => {
+                    self.valid_exact()
+                        && self.staging.is_none()
+                        && self.production.is_some_and(ProductionBinding::valid)
                 }
                 _ => false,
             }
@@ -674,8 +782,27 @@ impl InstallMarker {
             })
     }
 
+    pub(crate) fn matches_production_target(
+        self,
+        owner: Uuid,
+        production: ProductionBinding,
+        build: u64,
+        cdhash: [u8; 20],
+        executable: [u8; 32],
+        documents: UpdateDocuments,
+    ) -> bool {
+        self.schema == 3
+            && self.valid_for(owner)
+            && self.final_authorized
+            && self.production == Some(production)
+            && self.documents == Some(documents)
+            && self.identity.is_some_and(|id| {
+                id.target_build == build && id.target_cdhash == cdhash && id.target_executable == executable
+            })
+    }
+
     pub(crate) fn authorized(self) -> Option<Self> {
-        (self.schema == 2 && self.valid_for(self.owner) && !self.final_authorized)
+        (matches!(self.schema, 2 | 3) && self.valid_for(self.owner) && !self.final_authorized)
             .then_some(Self { final_authorized: true, ..self })
     }
 }
@@ -752,7 +879,35 @@ impl StagingBinding {
     }
 }
 
-#[cfg(any(test, feature = "staging-support"))]
+/// Production and isolated fixture bindings are deliberately disjoint schemas.
+/// The application directory itself is replaced by Sparkle; bind its stable
+/// canonical pathname and parent inode, plus the held control-directory inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProductionBinding {
+    pub control_dev: u64,
+    pub control_ino: u64,
+    pub parent_dev: u64,
+    pub parent_ino: u64,
+    pub app_path_sha256: [u8; 32],
+    pub bundle_id_sha256: [u8; 32],
+    pub key_sha256: [u8; 32],
+    pub feed_sha256: [u8; 32],
+}
+impl ProductionBinding {
+    fn valid(self) -> bool {
+        self.control_dev != 0
+            && self.control_ino != 0
+            && self.parent_dev != 0
+            && self.parent_ino != 0
+            && (self.control_dev, self.control_ino) != (self.parent_dev, self.parent_ino)
+            && self.app_path_sha256 != [0; 32]
+            && self.bundle_id_sha256 != [0; 32]
+            && self.key_sha256 != [0; 32]
+            && self.feed_sha256 != [0; 32]
+    }
+}
+
 pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != N * 2 || !text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
         return None;
@@ -990,6 +1145,106 @@ fn commit_guarded_limit_phases<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_update_hold_binds_control_inode_and_never_resets_existing_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let initial = lock.bootstrap(&paths).unwrap();
+        let meta = lock.dir.metadata().unwrap();
+        let binding = ProductionBinding {
+            control_dev: meta.dev(),
+            control_ino: meta.ino(),
+            parent_dev: meta.dev(),
+            parent_ino: meta.ino().wrapping_add(1).max(1),
+            app_path_sha256: [1; 32],
+            bundle_id_sha256: [2; 32],
+            key_sha256: [3; 32],
+            feed_sha256: [4; 32],
+        };
+        let id = UpdateIdentity {
+            from_build: 107,
+            target_build: 108,
+            from_cdhash: [5; 20],
+            target_cdhash: [6; 20],
+            from_executable: [7; 32],
+            target_executable: [8; 32],
+        };
+        let documents = lock.update_documents().unwrap();
+        let marker = InstallMarker::with_production(initial.owner, Uuid::new_v4(), id, binding, documents);
+        assert!(marker.valid_for(initial.owner));
+        let wrong = InstallMarker {
+            production: Some(ProductionBinding { control_ino: binding.control_ino.wrapping_add(2).max(1), ..binding }),
+            ..marker
+        };
+        assert!(lock.record_install_marker(&wrong).is_err());
+        assert!(lock.install_marker().unwrap().is_none());
+        let scratch = initial.paths.incoming_dir().join("sentinel");
+        fs::write(&scratch, b"retained").unwrap();
+        lock.record_install_marker(&marker).unwrap();
+        let after = marker.authorized().unwrap();
+        lock.authorize_install_marker(&marker, &after).unwrap();
+        assert!(!marker.matches_production_target(initial.owner, binding, 108, [6; 20], [8; 32], documents));
+        assert!(after.matches_production_target(initial.owner, binding, 108, [6; 20], [8; 32], documents));
+        assert!(!after.matches_production_target(initial.owner, binding, 107, [5; 20], [7; 32], documents));
+        assert!(lock.clear_install_marker(&after).is_err());
+        // A unit-test build may never present fabricated native production proof.
+        assert!(lock.clear_production_target(&after).is_err());
+        let marker_bytes = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
+        drop(lock);
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let reopened = lock.bootstrap(&paths).unwrap();
+        assert!(reopened.update_held());
+        assert_eq!(reopened.installation, Some(after));
+        assert_eq!(fs::read(&scratch).unwrap(), b"retained");
+        let incoming = reopened.paths.incoming_dir();
+        let parked = lock.root().join("incoming-parked");
+        fs::rename(&incoming, &parked).unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert!(!incoming.exists());
+        assert_eq!(fs::read(parked.join("sentinel")).unwrap(), b"retained");
+        assert_eq!(fs::read(lock.root().join(INSTALL_MARKER)).unwrap(), marker_bytes);
+        assert_eq!(lock.update_documents().unwrap(), documents);
+        fs::rename(parked, incoming).unwrap();
+        assert!(lock.bootstrap(&paths).unwrap().update_held());
+    }
+
+    #[test]
+    fn product_bootstrap_rejects_staging_schema_before_touching_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("control"));
+        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let startup = lock.bootstrap(&paths).unwrap();
+        let id = UpdateIdentity {
+            from_build: 9001,
+            target_build: 9002,
+            from_cdhash: [1; 20],
+            target_cdhash: [2; 20],
+            from_executable: [3; 32],
+            target_executable: [4; 32],
+        };
+        let binding = StagingBinding {
+            nonce: [1; 16],
+            root_dev: 1,
+            root_ino: 2,
+            data_dev: 1,
+            data_ino: 3,
+            sources_dev: 1,
+            sources_ino: 4,
+            key_sha256: [5; 32],
+            feed_sha256: [6; 32],
+        };
+        let docs = lock.update_documents().unwrap();
+        let marker = InstallMarker::with_staging(startup.owner, Uuid::new_v4(), id, binding, docs);
+        lock.record_install_marker(&marker).unwrap();
+        let scratch = startup.paths.incoming_dir().join("sentinel");
+        fs::write(&scratch, b"retained").unwrap();
+        assert!(lock.bootstrap(&paths).is_err());
+        assert_eq!(lock.install_marker().unwrap(), Some(marker));
+        assert_eq!(fs::read(scratch).unwrap(), b"retained");
+        assert_eq!(lock.update_documents().unwrap(), docs);
+    }
 
     #[test]
     fn final_authorized_marker_transition_is_atomic_exact_and_requires_target_recovery() {

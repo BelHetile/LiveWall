@@ -36,7 +36,7 @@ harness = false
 [features]
 test-support = []
 # Deliberately separate, non-production staging foundation.
-staging-support = ["test-support", "objc2-security/SecCode"]
+staging-support = ["test-support"]
 
 [lints]
 workspace = true
@@ -274,7 +274,7 @@ objc2-image-io = { workspace = true, features = [
   "objc2-core-graphics",
 ] }
 objc2-color-sync = { workspace = true, features = ["std", "ColorSyncDevice"] }
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "CSCommon", "SecRequirement", "SecStaticCode"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "CSCommon", "SecRequirement", "SecStaticCode", "SecCode"] }
 objc2-service-management = { workspace = true, features = [
   "std",
   "SMAppService",

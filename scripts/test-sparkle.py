@@ -104,6 +104,10 @@ def check_bundle(dist):
     # This script has no option to inspect or update the installed application.
     require(app.is_dir() and not app.is_symlink() and contained((ROOT / "build").resolve(), app.resolve()),
             "build a local LiveWall.app first; no installed app paths are accepted")
+    run("exact production package allowlist and pinned framework contents",
+        [sys.executable, ROOT / "scripts" / "sparkle_target_digest.py",
+         "--verify-package-layout", app, "--official-framework", dist / "Sparkle.framework",
+         "--source-root", ROOT])
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
     require(info.get("CFBundleIdentifier") == BUNDLE_ID, "wrong application bundle ID")
     check_policy(info)
@@ -252,6 +256,16 @@ def verified_fixture(dist):
         require(item.findtext(f"{{{NS}}}shortVersionString") == "2.4.0", "wrong display version")
         require(item.findtext(f"{{{NS}}}minimumSystemVersion") == "15.0", "wrong minimum system")
         require(item.findtext(f"{{{NS}}}hardwareRequirements") == "arm64", "wrong hardware requirement")
+        descriptions = item.findall("description")
+        require(len(descriptions) == 1 and descriptions[0].attrib == {f"{{{NS}}}format": "plain-text"}
+                and len(descriptions[0]) == 0
+                and descriptions[0].text == "LiveWall 2.4.0. Full release notes are available on the release page.",
+                "signed release description must use the actual pinned Sparkle plain-text attribute")
+        require(item.findtext("link") == "https://github.com/BelHetile/LiveWall/releases/tag/v2.4.0"
+                and item.find(f"{{{NS}}}releaseNotesLink") is None
+                and item.find(f"{{{NS}}}fullReleaseNotesLink") is None,
+                "unexpected release notes or informational URL")
+        print("PASS: exact canonical signed release link and Sparkle plain-text description")
         proof = json.loads(run("strict native target identity from exact signed bundle + ZIP",
                                [sys.executable, ROOT / "scripts" / "sparkle_target_digest.py",
                                 "--app", host, "--archive", archive, "--bundle-id", BUNDLE_ID,

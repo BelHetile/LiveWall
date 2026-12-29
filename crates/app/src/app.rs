@@ -47,6 +47,7 @@ mod references;
 pub(crate) mod staging_guard;
 mod storage_control;
 mod update_control;
+pub use update_control::complete_production_install;
 #[cfg(feature = "staging-support")]
 pub use update_control::complete_staging_install;
 
@@ -55,8 +56,8 @@ pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 pub(crate) use update_control::{
-    UpdateReadiness, UpdateReservation, authorize_update_final, release_update, reserve_update, update_readiness,
-    update_reservation_ready,
+    UpdateReadiness, UpdateReservation, authorize_update_final, production_update_source, release_update,
+    reserve_update, update_readiness, update_reservation_ready,
 };
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
@@ -660,12 +661,14 @@ impl App {
         #[cfg(feature = "staging-support")] staging_profile: Option<Arc<crate::staging::VerifiedProfile>>,
     ) -> (Self, Vec<store::Warning>) {
         let staging = crate::staging_active();
+        let update_held = !staging && update_control.active();
+        let inert = staging || update_held;
         let normalized_playlists = !update_control.active() && library.normalize_playlists();
         let (mut settings, settings_warning) =
             storage.load_settings(&paths.settings_file(), staging || update_control.active());
         let settings_recovery = settings_warning.as_ref().is_some_and(|warning| warning.backup.is_none());
         settings.normalize();
-        if !staging {
+        if !inert {
             settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
         }
         let warnings = library_warning.into_iter().chain(settings_warning).collect();
@@ -675,14 +678,14 @@ impl App {
         i18n::set_active(language);
         let strings = Strings::new(language);
         let (hotkeys, hotkey_failures) =
-            if staging { (Hotkeys::disabled(), BTreeMap::new()) } else { register_all(&settings.hotkeys) };
-        let unlocked = !staging && test_unlocked();
+            if inert { (Hotkeys::disabled(), BTreeMap::new()) } else { register_all(&settings.hotkeys) };
+        let unlocked = !inert && test_unlocked();
         let menu = Menu::install(
             mtm,
             &MenuState {
                 title: current_title(&library, None, unlocked, &settings.privacy),
                 paused: false,
-                status: None,
+                status: update_held.then(|| strings.get(update_control::INSTALL_UNRESOLVED)),
                 muted: settings.muted,
                 launch_at_login: settings.launch_at_login,
             },
@@ -697,21 +700,27 @@ impl App {
         #[cfg(feature = "staging-support")]
         let engine = if let Some(profile) = &staging_profile {
             Engine::staging(mtm, paths, artifact_owner, profile)
+        } else if update_held {
+            Engine::update_hold(mtm, paths, artifact_owner)
         } else {
             Engine::new(mtm, paths, artifact_owner)
         };
         #[cfg(not(feature = "staging-support"))]
-        let engine = Engine::new(mtm, paths, artifact_owner);
+        let engine = if update_held {
+            Engine::update_hold(mtm, paths, artifact_owner)
+        } else {
+            Engine::new(mtm, paths, artifact_owner)
+        };
         let mut app = Self {
             mtm,
             paused: false,
             display_asleep: false,
             screen_locked: false,
             screensaver: false,
-            displays: if staging { 0 } else { system::online_display_count() },
-            low_power: !staging && system::low_power_mode(),
-            limited_power: !staging && crate::platform::power::limited(),
-            thermal_hot: !staging && system::thermal_hot(),
+            displays: if inert { 0 } else { system::online_display_count() },
+            low_power: !inert && system::low_power_mode(),
+            limited_power: !inert && crate::platform::power::limited(),
+            thermal_hot: !inert && system::thermal_hot(),
             snapshot: rules::Snapshot::default(),
             verdict: rules::Verdict::default(),
             geometry_timer: None,
@@ -733,7 +742,7 @@ impl App {
             settings,
             engine,
             nap: system::AppNap::new(),
-            _observers: (!staging).then(|| Observers::install(mtm)),
+            _observers: (!inert).then(|| Observers::install(mtm)),
             #[cfg(feature = "staging-support")]
             staging_profile,
             hotkeys,
@@ -756,10 +765,17 @@ impl App {
             stopped: false,
             paths: paths.clone(),
         };
-        app.validate_startup_sources();
+        if !update_held {
+            app.validate_startup_sources();
+        }
         if settings_recovery {
             app.enter_persistence_recovery();
             app.freeze_persistence();
+        }
+        if update_held {
+            // No renderer recovery, hotkeys, real system observers, rotation
+            // or source work until the exact signed target has cleared its hold.
+            return (app, warnings);
         }
         if !app.mutation_busy() && (app.repair_playlist_assignments() || normalized_playlists) {
             app.persist_library();
@@ -774,6 +790,35 @@ impl App {
         app.refresh_rules();
         app.sync_idle_timer();
         return (app, warnings);
+    }
+
+    #[allow(clippy::used_underscore_binding, reason = "observer ownership is retained for its RAII lifetime, not read")]
+    pub(super) fn resume_verified_production_update(&mut self) {
+        // Called only after ControlLock verified and durably cleared the exact
+        // target. Ordinary product startup effects may now take place.
+        debug_assert!(!self.update_install_reserved() && !self.is_staging());
+        self.engine = Engine::new(self.mtm, &self.paths, self.storage.conversion_owner());
+        self.settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        (self.hotkeys, self.hotkey_failures) = register_all(&self.settings.hotkeys);
+        self.displays = system::online_display_count();
+        self.low_power = system::low_power_mode();
+        self.limited_power = crate::platform::power::limited();
+        self.thermal_hot = system::thermal_hot();
+        self._observers = Some(Observers::install(self.mtm));
+        self.validate_startup_sources();
+        let normalized = self.library.normalize_playlists();
+        if self.repair_playlist_assignments() || normalized {
+            self.persist_library();
+        }
+        self.refresh_wallpaper_tint();
+        self.register_item_hotkeys();
+        self.sync_playlist_hotkeys();
+        self.refresh_scene_files();
+        self.verdict = rules::evaluate(&self.detect(), &rules::Config::from_settings(&self.settings));
+        self.sync(false);
+        self.refresh_active_references();
+        self.refresh_rules();
+        self.sync_idle_timer();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2008,7 +2053,7 @@ impl App {
         self.storage.cancel_on_shutdown();
         self.stop_reference_checks();
         let pending_save = self.save_timer.take();
-        if !self.storage_busy() {
+        if !self.mutation_busy() {
             let status = self.persistence_status();
             if pending_save.is_some() || status.library_dirty {
                 self.persist_library();
@@ -2024,10 +2069,13 @@ impl App {
         }
         self.engine.stop();
         // Never address swap-state through an externally replaced control root.
-        if !self.is_staging() && self.storage.verify_owner(self.paths.control_dir()).is_ok() {
+        if !self.is_staging()
+            && !self.update_recovery_held()
+            && self.storage.verify_owner(self.paths.control_dir()).is_ok()
+        {
             self.engine.restore_desktop();
         }
-        if !self.is_staging() {
+        if !self.is_staging() && !self.update_recovery_held() {
             process::kill_all();
         }
         crate::ui::dismiss_sheets();
@@ -2047,7 +2095,9 @@ impl App {
                 status: if recovery {
                     Some(self.strings.get(persistence::PRIVACY_RECOVERY_REQUIRED))
                 } else {
-                    self.pause_reason().map(|reason| reason.text(&self.strings))
+                    self.update_install_warning()
+                        .map(|reason| self.strings.get(reason))
+                        .or_else(|| self.pause_reason().map(|reason| reason.text(&self.strings)))
                 },
                 muted: self.settings.muted,
                 launch_at_login: self.settings.launch_at_login,
@@ -2427,7 +2477,7 @@ impl App {
     }
 
     fn refresh_rules(&mut self) {
-        if self.is_staging() || self.storage_busy() {
+        if self.is_staging() || self.update_recovery_held() || self.storage_busy() {
             return;
         }
         self.snapshot = self.detect();
@@ -2444,7 +2494,7 @@ impl App {
     }
 
     fn refresh_power(&mut self) {
-        if self.is_staging() || self.storage_busy() {
+        if self.is_staging() || self.update_recovery_held() || self.storage_busy() {
             self.nap.end();
             cancel_timer(self.geometry_timer.take());
             return;
@@ -2582,7 +2632,7 @@ impl App {
 
     fn queue_thumbnail(&self, item: &Item, retry: u8, essential: bool) -> thumb::Admission {
         use thumb::Admission;
-        if self.storage_busy()
+        if self.mutation_busy()
             || item.availability == crate::model::Availability::Unavailable
             || !self.source_path_available(item.id)
         {
@@ -2625,7 +2675,7 @@ impl App {
             crate::ui::thumbnail_finished(id, false);
             return;
         }
-        if self.storage_busy() {
+        if self.mutation_busy() {
             crate::ui::thumbnail_finished(id, true);
             return;
         }
@@ -3371,6 +3421,7 @@ impl App {
                 locked: !self.unlocked,
                 artwork: self.artwork_metrics(),
                 staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
+                update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
             }),
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
@@ -3545,6 +3596,8 @@ impl App {
                 let mut data = serde_json::json!({"separate_spaces":self.engine.separate_spaces(),"topology":self.engine.spaces()});
                 if self.is_staging() {
                     data["staging"] = Value::String("Synthetic staging topology; no system Spaces operation.".into());
+                } else if self.update_recovery_held() {
+                    data["update_recovery"] = Value::String(update_control::INSTALL_UNRESOLVED.into());
                 }
                 ok(&data)
             }
@@ -4040,7 +4093,7 @@ impl App {
     }
 
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
-        if self.is_staging() {
+        if self.is_staging() || self.update_recovery_held() {
             return None;
         }
         if self.persistence.privacy_recovery_required() {
@@ -4093,6 +4146,7 @@ impl App {
             staging: self
                 .is_staging()
                 .then_some("Isolated staging: no physical playback or system power measurements."),
+            update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
         };
     }
 
@@ -4110,6 +4164,7 @@ impl App {
             ready,
             surfaces: self.engine.windows().len(),
             staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
+            update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
         };
     }
 
@@ -4395,6 +4450,8 @@ struct StatusReport {
     artwork: Option<crate::ui::ArtworkMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     staging: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_recovery: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -4411,6 +4468,8 @@ struct RulesReport<'a> {
     app_nap_token: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     staging: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_recovery: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -4448,6 +4507,8 @@ struct CurrentReport {
     surfaces: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     staging: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_recovery: Option<&'static str>,
 }
 
 fn ok<T: Serialize>(value: &T) -> Response {

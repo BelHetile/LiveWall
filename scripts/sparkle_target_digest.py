@@ -8,6 +8,7 @@ for the isolated staging signer; the production appcast uses the same helper.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -349,6 +350,131 @@ def bundle_manifest(app):
     return result
 
 
+
+# This is an explicit package contract, not a blacklist of known secret names.
+# Any new bundled runtime asset must be reviewed and added here intentionally.
+PRODUCTION_DIRS = {
+    "Contents", "Contents/MacOS", "Contents/Frameworks",
+    "Contents/Frameworks/Sparkle.framework", "Contents/Resources",
+    "Contents/Resources/en.lproj", "Contents/Resources/ru.lproj",
+    "Contents/Resources/LICENSES", "Contents/_CodeSignature",
+}
+PRODUCTION_FILES = {
+    "Contents/Info.plist", "Contents/MacOS/LiveWall", "Contents/MacOS/lwctl",
+    "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources",
+    "Contents/Resources/LICENSE", "Contents/Resources/COPYRIGHT.md",
+    "Contents/Resources/en.lproj/Localizable.stringsdict",
+    "Contents/Resources/ru.lproj/InfoPlist.strings",
+    "Contents/Resources/ru.lproj/Localizable.strings",
+    "Contents/Resources/ru.lproj/Localizable.stringsdict",
+    "Contents/Resources/LICENSES/GPL-3.0-legacy.txt",
+    "Contents/Resources/LICENSES/MIT-legacy.txt",
+    "Contents/Resources/LICENSES/Sparkle-2.11.1.txt",
+}
+SOURCE_RESOURCES = {
+    "Contents/Resources/LICENSE": "LICENSE",
+    "Contents/Resources/COPYRIGHT.md": "COPYRIGHT.md",
+    "Contents/Resources/en.lproj/Localizable.stringsdict": "resources/en.lproj/Localizable.stringsdict",
+    "Contents/Resources/ru.lproj/InfoPlist.strings": "resources/ru.lproj/InfoPlist.strings",
+    "Contents/Resources/ru.lproj/Localizable.strings": "resources/ru.lproj/Localizable.strings",
+    "Contents/Resources/ru.lproj/Localizable.stringsdict": "resources/ru.lproj/Localizable.stringsdict",
+    "Contents/Resources/LICENSES/GPL-3.0-legacy.txt": "LICENSES/GPL-3.0-legacy.txt",
+    "Contents/Resources/LICENSES/MIT-legacy.txt": "LICENSES/MIT-legacy.txt",
+    "Contents/Resources/LICENSES/Sparkle-2.11.1.txt": "LICENSES/Sparkle-2.11.1.txt",
+}
+FRAMEWORK_PREFIX = "Contents/Frameworks/Sparkle.framework/"
+PRODUCTION_FEED = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml"
+STAGING_MARKER = b"LIVEWALL_FULL_STAGING_PROTOCOL_2_ISOLATED"
+
+
+def _canonical_source(root, relative):
+    file = root / relative
+    require(file.resolve(strict=True) == file, "package source resource is not canonical")
+    return file
+
+
+def _check_production_plist(app, source):
+    _, info, _ = _read_plist(app / "Contents" / "Info.plist")
+    _, expected, _ = _read_plist(_canonical_source(source, "resources/Info.plist"))
+    pair = {"SUFeedURL", "SUPublicEDKey"}
+    require(isinstance(info, dict) and isinstance(expected, dict) and not pair.intersection(expected),
+            "invalid production plist template")
+    provided = pair.intersection(info)
+    require(provided in (set(), pair) and set(info) == set(expected) | provided,
+            "production package plist contains unexpected or incomplete keys")
+    for key, value in expected.items():
+        if key not in ("CFBundleVersion", "CFBundleShortVersionString"):
+            require(type(info[key]) is type(value) and info[key] == value,
+                    "production package plist differs from the intended manifest")
+    require(info.get("CFBundleExecutable") == "LiveWall"
+            and info.get("CFBundleIdentifier") == "io.github.belhetile.livewall"
+            and isinstance(info.get("CFBundleVersion"), str)
+            and re.fullmatch(r"[1-9][0-9]{0,17}", info["CFBundleVersion"])
+            and isinstance(info.get("CFBundleShortVersionString"), str)
+            and 0 < len(info["CFBundleShortVersionString"]) <= 128,
+            "production package has invalid app identity or build")
+    if provided:
+        require(info["SUFeedURL"] == PRODUCTION_FEED and isinstance(info["SUPublicEDKey"], str),
+                "production package has an unexpected update feed")
+        try:
+            key = base64.b64decode(info["SUPublicEDKey"], validate=True)
+        except (ValueError, TypeError, UnicodeError) as error:
+            raise TargetDigestError("production package public key is malformed") from error
+        require(len(key) == 32 and any(key) and base64.b64encode(key).decode("ascii") == info["SUPublicEDKey"],
+                "production package public key is malformed")
+
+
+def _exclude_staging_marker(path):
+    file, meta = _opened_regular(path, MAX_EXECUTABLE)
+    with file:
+        tail = b""
+        remaining = meta.st_size
+        while remaining:
+            block = file.read(min(CHUNK, remaining))
+            require(bool(block), "production executable changed while checking build marker")
+            remaining -= len(block)
+            require(STAGING_MARKER not in tail + block, "production executable contains the staging build marker")
+            tail = (tail + block)[-(len(STAGING_MARKER) - 1):]
+        require(not file.read(1), "production executable grew while checking build marker")
+        _unchanged(path, file, meta)
+
+
+def verify_production_package_layout(app, official_framework, source_root):
+    """Compare exact packaged inventory and intended content, no app execution."""
+    try:
+        app, official_framework, source_root = map(pathlib.Path, (app, official_framework, source_root))
+        require(app.name == "LiveWall.app" and app.is_dir() and not app.is_symlink(),
+                "expected the production LiveWall application bundle")
+        require(official_framework.name == "Sparkle.framework" and official_framework.is_dir()
+                and not official_framework.is_symlink(), "expected checksum-pinned official Sparkle framework")
+        source = source_root.resolve(strict=True)
+        require(source.is_dir(), "expected checked-out package sources")
+        manifest = bundle_manifest(app)
+        outer = {path: value for path, value in manifest.items() if not path.startswith(FRAMEWORK_PREFIX)}
+        require(set(outer) == PRODUCTION_DIRS | PRODUCTION_FILES,
+                "production package inventory contains missing or unexpected entries")
+        require(all(outer[path] == ("dir",) for path in PRODUCTION_DIRS)
+                and all(outer[path][0] == "file" and outer[path][2] > 0 for path in PRODUCTION_FILES),
+                "production package contains an unexpected file type or empty asset")
+        require(all(outer[f"Contents/MacOS/{name}"][1] & stat.S_IXUSR for name in ("LiveWall", "lwctl")),
+                "production package executable is not executable")
+        packaged_framework = {path[len(FRAMEWORK_PREFIX):]: value for path, value in manifest.items()
+                              if path.startswith(FRAMEWORK_PREFIX)}
+        require(bool(packaged_framework) and packaged_framework == bundle_manifest(official_framework),
+                "production package framework differs from the pinned upstream tree")
+        for bundled, source_relative in SOURCE_RESOURCES.items():
+            raw = _proof_bytes(_canonical_source(source, source_relative), MAX_PLIST)
+            require(outer[bundled][2:] == (len(raw), hashlib.sha256(raw).hexdigest()),
+                    "production package resource differs from the intended source")
+        _check_production_plist(app.resolve(strict=True), source)
+        for name in ("LiveWall", "lwctl"):
+            _exclude_staging_marker(app.resolve(strict=True) / "Contents" / "MacOS" / name)
+    except TargetDigestError:
+        raise
+    except (OSError, RuntimeError, ValueError, UnicodeError) as error:
+        raise TargetDigestError("production package layout verification failed") from error
+
+
 def compare_manual_install_bundles(expected, mounted):
     # Both application signatures and the main executable proof are checked
     # separately. Require the exact complete bundle, including lwctl and every
@@ -365,6 +491,28 @@ def compare_manual_install_bundles(expected, mounted):
                 "manual-install Sparkle framework missing")
     require(bundle_manifest(expected) == bundle_manifest(mounted),
             "manual-install DMG application differs from the verified ZIP bundle")
+
+
+def verify_manual_install_root(mount):
+    """The installer volume must expose only the app and Applications link."""
+    mount = pathlib.Path(mount)
+    require(mount.is_dir() and not mount.is_symlink() and mount.resolve(strict=True) == mount,
+            "manual-install DMG mount is not canonical")
+    seen = set()
+    with os.scandir(mount) as entries:
+        for entry in entries:
+            require(entry.name in ("LiveWall.app", "Applications") and entry.name not in seen,
+                    "manual-install DMG contains an unexpected root payload")
+            meta = entry.stat(follow_symlinks=False)
+            if entry.name == "LiveWall.app":
+                require(stat.S_ISDIR(meta.st_mode), "manual-install DMG app is not a real directory")
+            else:
+                # The only intended external alias is the standard drag-install
+                # link; compare its literal target, never traverse /Applications.
+                require(stat.S_ISLNK(meta.st_mode) and os.readlink(mount / entry.name) == "/Applications",
+                        "manual-install DMG has an unexpected Applications link")
+            seen.add(entry.name)
+    require(seen == {"LiveWall.app", "Applications"}, "manual-install DMG root payload is incomplete")
 
 
 def verify_manual_install_dmg(dmg, app, archive, bundle_id, executable, build, expected_proof):
@@ -396,6 +544,7 @@ def verify_manual_install_dmg(dmg, app, archive, bundle_id, executable, build, e
                 require(points == [str(mount)] and os.path.ismount(mount)
                         and bool(os.statvfs(mount).f_flag & os.ST_RDONLY),
                         "manual-install DMG did not mount at the exact read-only location")
+                verify_manual_install_root(mount)
                 mounted_app = mount / pathlib.Path(app).name
                 actual = compute_target_digest(mounted_app, archive, bundle_id, executable, build)
                 require(actual == expected_proof, "manual-install DMG target identity differs from ZIP")
@@ -489,10 +638,21 @@ def main():
     parser.add_argument("--build")
     parser.add_argument("--manual-install-dmg", type=pathlib.Path)
     parser.add_argument("--verify-release-candidate", type=pathlib.Path)
+    parser.add_argument("--verify-package-layout", type=pathlib.Path)
+    parser.add_argument("--official-framework", type=pathlib.Path)
+    parser.add_argument("--source-root", type=pathlib.Path)
     args = parser.parse_args()
     identity = (args.app, args.archive, args.bundle_id, args.executable, args.build)
+    layout = (args.official_framework, args.source_root)
+    if args.verify_package_layout is not None:
+        require(all(value is None for value in (*identity, args.manual_install_dmg, args.verify_release_candidate))
+                and all(value is not None for value in layout),
+                "package layout verification requires only the bundle, pinned framework and source root")
+        verify_production_package_layout(args.verify_package_layout, *layout)
+        print("Verified exact production package files, intended resources and pinned Sparkle tree.")
+        return
     if args.verify_release_candidate is not None:
-        require(all(value is None for value in (*identity, args.manual_install_dmg)),
+        require(all(value is None for value in (*identity, args.manual_install_dmg, *layout)),
                 "release candidate verification cannot be combined with target arguments")
         verify_release_candidate(args.verify_release_candidate)
         print("Verified exact manual-install ZIP/DMG and signed appcast before publication.")
@@ -501,7 +661,13 @@ def main():
     proof = compute_target_digest(*identity)
     result = proof.json_value()
     if args.manual_install_dmg is not None:
+        require(all(value is not None for value in layout),
+                "manual-install release verification requires the pinned framework and source layout")
+        verify_production_package_layout(args.app, *layout)
+        # Exact complete DMG/ZIP tree comparison below preserves this allowlist.
         result["dmgSHA256"] = verify_manual_install_dmg(args.manual_install_dmg, *identity, proof)
+    else:
+        require(all(value is None for value in layout), "unexpected package layout arguments")
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 
 

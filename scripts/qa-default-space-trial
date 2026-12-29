@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Standalone test-only supervised public single-Screen A/B/original trial.
+
+--fixtures compiles a disposable audited helper and runs synthetic-only tests.
+--inspect is read-only and requires present user/guard. --run and --recover
+may TEMPORARILY CHANGE THE REAL WALLPAPER; separate explicit approval required.
+Never force quit/relaunch any app, wake/unlock, elevate user identity, or guess
+an original. Retain owner-only proof and generated images if uncertain.
+"""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+from pathlib import Path
+import re
+import secrets
+import stat
+import struct
+import sys
+import tempfile
+import zlib
+
+_LOADER = importlib.machinery.SourceFileLoader("readonly_space_probe", str(Path(__file__).with_name("qa-default-space-probe")))
+_SPEC = importlib.util.spec_from_loader(_LOADER.name, _LOADER)
+READONLY = importlib.util.module_from_spec(_SPEC)
+_LOADER.exec_module(READONLY)
+SOURCE = Path(__file__).with_suffix(".m").resolve()
+PREFIX = "lw-default-space-trial."
+TOKEN = re.compile(r"[0-9a-f]{32}\Z")
+KNOWN_RECEIPT_TOKEN = re.compile(r"[A-Za-z0-9]{8}\Z")
+PHASES = frozenset({"none", "unknown", "prepared", "pending-a", "confirmed-a", "recovery-only-a",
+                    "pending-b", "confirmed-b", "recovery-only-b", "pending-original", "restored", "restored-incomplete"})
+OK_PHASES = PHASES - {"unknown", "pending-a", "pending-b", "pending-original"}
+REASONS = frozenset({"none", "invalid-input", "read-api-unavailable", "identity-unverified", "readback-unavailable",
+                     "readback-changed", "unexpected-wallpaper", "source-unverified", "original-not-representable", "original-location-unverified",
+                     "fixture-unverified", "root-unverified", "journal-unverified", "step-refused", "target-unverified",
+                     "pre-setter-guard-changed", "target-not-confirmed", "original-not-restored", "restoration-required",
+                     "trial-incomplete", "native-trial-failed", "invalid-native-report", "running-livewall", "swap-pending",
+                     "known-receipt-unverified", "known-receipt-mismatch",
+                     "power-unverified", "thermal-unverified", "competing-work", "guard-blocked", "compile-failed",
+                     "audit-failed", "fixtures-failed", "cleanup-unverified", "recovery-root-invalid"})
+REPORT_KEYS = frozenset({"status", "phase", "reason", "setter_semantics"})
+FILES = frozenset({"a.png", "b.png", "state.plist", "trial.lock"})
+
+
+class TrialError(Exception):
+    def __init__(self, reason):
+        self.reason = reason if isinstance(reason, str) and reason in REASONS else "guard-blocked"
+        super().__init__(self.reason)
+
+
+def blocked(reason, phase="unknown"):
+    return {"status": "blocked", "phase": phase if phase in PHASES else "unknown",
+            "reason": reason if reason in REASONS else "guard-blocked",
+            "setter_semantics": "untested" if phase in {"none", "prepared"} else "single-screen-trial"}
+
+
+def decode_native(raw, rc):
+    if not isinstance(raw, bytes) or not raw or len(raw)>2048 or type(rc) is not int or rc not in (0, 2):
+        raise TrialError("invalid-native-report")
+    try:
+        v = json.loads(raw.decode("utf-8"), object_pairs_hook=READONLY.unique_object,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (UnicodeError, ValueError, RecursionError):
+        raise TrialError("invalid-native-report") from None
+    if (not isinstance(v, dict) or set(v)!=REPORT_KEYS or any(not isinstance(x,str) for x in v.values())
+            or v["phase"] not in PHASES or v["reason"] not in REASONS
+            or v["setter_semantics"]!=("untested" if v["phase"] in {"none","prepared"} else "single-screen-trial")
+            or v["status"]!=("ok" if rc==0 else "blocked")
+            or (rc==0 and v["phase"] not in OK_PHASES) or (rc==2 and v["reason"]=="none")):
+        raise TrialError("invalid-native-report")
+    if rc==0:
+        expected = "trial-incomplete" if v["phase"]=="restored-incomplete" else "none"
+        if v["phase"].startswith("recovery-only-"):
+            if v["reason"] not in {"none", "restoration-required"}: raise TrialError("invalid-native-report")
+        elif v["reason"]!=expected: raise TrialError("invalid-native-report")
+    return v
+
+
+def next_action(phase, recovery=False):
+    """Only a positively settled phase allows the next actual action.
+
+    Pending/unknown does not authorize an automatic retry or rollback.
+    An explicit operator recovery first invokes a separate guarded native
+    reconciliation before making a decision here.
+    """
+    if phase=="prepared" and not recovery: return "--apply-a"
+    if phase=="confirmed-a" and not recovery: return "--apply-b"
+    if phase in {"confirmed-b", "recovery-only-a", "recovery-only-b"} or (phase=="confirmed-a" and recovery): return "--restore"
+    return None
+
+
+def png_bytes(label):
+    """Two deterministic, distinct, static RGB test images; no inputs/user media."""
+    if label not in {"a", "b"}: raise ValueError("bad fixture label")
+    w,h = 1280,720
+    color = (25,90,180) if label=="a" else (210,85,24)
+    row = b"\x00" + bytes(color)*(w//2) + bytes(tuple(min(255,x+25) for x in color))*(w-w//2)
+    def chunk(name,data): return struct.pack(">I",len(data))+name+data+struct.pack(">I",zlib.crc32(name+data)&0xffffffff)
+    return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(row*h,9))+chunk(b"IEND",b"")
+
+
+def audit_source():
+    try:
+        READONLY.audit_source()
+        text=SOURCE.read_text(encoding="utf-8")
+    except (READONLY.ProbeError,OSError,UnicodeError): raise TrialError("audit-failed") from None
+    forbidden=set(READONLY.FORBIDDEN)-{"setDesktopImageURL"}
+    if (not text or len(text)>65536 or text.count('setDesktopImageURL:')!=1
+            or text.count('#include "qa-default-space-probe.m"')!=1 or re.search(r"\bdlsym\s*\(",text)
+            or any(name in text for name in forbidden)
+            or re.search(r"\b(?:system|popen|exec\w*|fork|kill|chmod\w*|chown\w*|connect|socket|objc_msgSend|sel_registerName)\s*\(",text)):
+        raise TrialError("audit-failed")
+
+
+def audit_binary(symbols, strings):
+    combined=symbols+b"\n"+strings
+    forbidden=set(READONLY.FORBIDDEN)-{"setDesktopImageURL"}
+    if (any(name.encode() in combined for name in forbidden)
+            or b"setDesktopImageURL:forScreen:options:error:" not in combined
+            or any(name.encode() not in combined for name in READONLY.READ_SYMBOLS|set(READONLY.REQUIRED_READS))
+            or not re.search(rb"(?:^|\s)_sysctl(?:\s|$)",symbols) or not re.search(rb"(?:^|\s)_proc_pidpath(?:\s|$)",symbols)
+            or re.search(rb"(?:^|\s)_(?:system|popen|exec\w*|fork|kill|chmod\w*|chown\w*|connect|socket|mkdir\w*|unlink|rename)(?:\s|$)",symbols)):
+        raise TrialError("audit-failed")
+
+
+@contextmanager
+def compiled():
+    audit_source()
+    if sys.platform!="darwin" or os.getuid()==0 or not Path("/usr/bin/clang").is_file(): raise TrialError("compile-failed")
+    with tempfile.TemporaryDirectory(prefix="lw-default-space-trial-build.",dir="/private/tmp") as tmp:
+        root=Path(tmp); note=root.lstat()
+        if root.resolve()!=root or note.st_uid!=os.getuid() or stat.S_IMODE(note.st_mode)!=0o700: raise TrialError("compile-failed")
+        env=READONLY.minimal_env(root); binary=root/"trial"
+        result=READONLY.command(["/usr/bin/clang","-fobjc-arc","-fno-modules","-Wall","-Wextra","-Werror",
+                                 "-framework","Foundation","-framework","AppKit","-framework","CoreGraphics","-framework","ColorSync",
+                                 "-framework","Security","-framework","ImageIO",str(SOURCE),"-o",str(binary)],env=env,cwd=root,timeout=60)
+        if result.returncode or not binary.is_file() or binary.is_symlink(): raise TrialError("compile-failed")
+        # Disposable fixture identity only; no personal/production signing key.
+        for args in (["/usr/bin/codesign","--force","--sign","-",str(binary)],["/usr/bin/codesign","--verify","--strict",str(binary)]):
+            if READONLY.command(args,env=env,cwd=root).returncode: raise TrialError("compile-failed")
+        symbols=READONLY.command(["/usr/bin/nm","-u",str(binary)],env=env,cwd=root)
+        strings=READONLY.command(["/usr/bin/strings","-a",str(binary)],env=env,cwd=root)
+        if symbols.returncode or strings.returncode: raise TrialError("audit-failed")
+        audit_binary(symbols.stdout,strings.stdout)
+        fixture=READONLY.command([str(binary),"--fixture-test"],env=env,cwd=root)
+        if fixture.returncode or fixture.stdout!=b"native-fixtures-ok\ntrial-fixtures-ok\n": raise TrialError("fixtures-failed")
+        journal=root/"journal"; journal.mkdir(mode=0o700)
+        fd=os.open(journal,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for label in ("a","b"): write_new(fd,label+".png",png_bytes(label))
+            os.fsync(fd)
+        finally: os.close(fd)
+        fixture=READONLY.command([str(binary),"--fixture-journal",str(journal)],env=env,cwd=root)
+        if fixture.returncode or fixture.stdout!=b"journal-fixtures-ok\n": raise TrialError("fixtures-failed")
+        yield binary,env,root
+
+
+def guard(minimum, env, no_livewall):
+    try: READONLY.user_guard(minimum,env)
+    except READONLY.ProbeError: raise TrialError("power-unverified") from None
+    # AC with a discharging battery is not a stable power exception.
+    power=READONLY.command(["/usr/bin/pmset","-g","batt"],env=env,timeout=5)
+    if power.returncode: raise TrialError("power-unverified")
+    match=re.search(rb"\b(\d{1,3})%",power.stdout)
+    battery_ok=bool(match and minimum<=int(match[1])<=100)
+    ac_stable=b"'AC Power'" in power.stdout and (b"charging" in power.stdout or b"charged" in power.stdout) and b"discharging" not in power.stdout
+    if not (battery_ok or ac_stable): raise TrialError("power-unverified")
+    thermal=READONLY.command(["/usr/bin/osascript","-l","JavaScript","-e",'ObjC.import("Foundation"); String($.NSProcessInfo.processInfo.thermalState)'],env=env,cwd=None,timeout=5)
+    if thermal.returncode or thermal.stdout.strip()!=b"0": raise TrialError("thermal-unverified")
+    names="cargo|rustc|clang|clang-[0-9]+|swift-frontend|LiveWallStaging|LiveWallUpdaterQA"
+    p=READONLY.command(["/usr/bin/pgrep","-q","-x",names],env=env,timeout=5)
+    if p.returncode!=1: raise TrialError("competing-work")
+    if no_livewall:
+        p=READONLY.command(["/usr/bin/pgrep","-q","-x","LiveWall"],env=env,timeout=5)
+        if p.returncode!=1: raise TrialError("running-livewall")
+        swap=Path.home()/"Library/Application Support/LiveWall/swap-state.json"
+        try: swap.lstat()
+        except FileNotFoundError: pass
+        except OSError: raise TrialError("swap-pending") from None
+        else: raise TrialError("swap-pending")
+    return READONLY.windowserver_pid(env)
+
+
+def verify_dir(path, owner=True):
+    note=path.lstat()
+    if path.resolve()!=path or not stat.S_ISDIR(note.st_mode) or note.st_uid!=os.getuid() or (stat.S_IMODE(note.st_mode)!=0o700 if owner else note.st_mode&0o022):
+        raise TrialError("recovery-root-invalid")
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    check=os.fstat(fd)
+    if (check.st_dev,check.st_ino)!=(note.st_dev,note.st_ino): os.close(fd); raise TrialError("recovery-root-invalid")
+    return fd
+
+
+def write_new(fd,name,bytes_):
+    f=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+    try:
+        with os.fdopen(f,"wb",closefd=False) as out: out.write(bytes_); out.flush(); os.fsync(f)
+    finally: os.close(f)
+
+
+def private_root(token=None):
+    base=Path.home()/".cache"; parent=verify_dir(base,False)
+    try:
+        if token is None:
+            token=secrets.token_hex(16)
+            os.mkdir(PREFIX+token,0o700,dir_fd=parent); os.fsync(parent)
+            created=True
+        else:
+            if not TOKEN.fullmatch(token): raise TrialError("recovery-root-invalid")
+            created=False
+        root=base/(PREFIX+token); fd=verify_dir(root)
+        try:
+            if created:
+                for label in ("a","b"): write_new(fd,label+".png",png_bytes(label))
+                write_new(fd,"trial.lock",b"owner-only trial lock\n"); os.fsync(fd)
+            lock=os.open("trial.lock",os.O_RDONLY|os.O_NOFOLLOW,dir_fd=fd)
+            try:
+                note=os.fstat(lock)
+                if not stat.S_ISREG(note.st_mode) or note.st_uid!=os.getuid() or stat.S_IMODE(note.st_mode)!=0o600 or note.st_nlink!=1: raise TrialError("recovery-root-invalid")
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BaseException: os.close(lock); raise
+            return token,root,fd,lock
+        except BaseException: os.close(fd); raise
+    finally: os.close(parent)
+
+
+def retire_root(root,fd):
+    """Delete only known, ordinary owner-only leaves after exact restoration or
+    before any attempted setter. Never delete an uncertain synthetic target."""
+    base=root.parent; parent=verify_dir(base,False)
+    try:
+        named=os.stat(root.name,dir_fd=parent,follow_symlinks=False); held=os.fstat(fd)
+        if (named.st_dev,named.st_ino)!=(held.st_dev,held.st_ino): return False
+        with os.scandir(fd) as entries: names={e.name for e in entries}
+        if not names<=FILES: return False
+        proofs={}
+        def identity(note): return (note.st_dev,note.st_ino,note.st_size,note.st_mtime_ns,note.st_ctime_ns,note.st_mode,note.st_uid,note.st_nlink)
+        for name in names:
+            note=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if not stat.S_ISREG(note.st_mode) or note.st_uid!=os.getuid() or note.st_nlink!=1 or stat.S_IMODE(note.st_mode)!=0o600: return False
+            cap=8*1024*1024 if name=="state.plist" else 128*1024
+            if not 0<note.st_size<=cap: return False
+            leaf=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+            try:
+                if identity(os.fstat(leaf))!=identity(note): return False
+                with os.fdopen(leaf,"rb",closefd=False) as stream: contents=stream.read(cap+1)
+                if len(contents)!=note.st_size or identity(os.fstat(leaf))!=identity(note): return False
+            finally: os.close(leaf)
+            if name in {"a.png","b.png"}:
+                if contents!=png_bytes(name[0]): return False
+            elif name=="trial.lock":
+                if contents!=b"owner-only trial lock\n": return False
+            else:
+                # Native final verification checked full identity/original
+                # readback. A replaced or foreign leaf is never assumed to
+                # be our journal merely because its name is the expected one.
+                try: state=plistlib.loads(contents)
+                except (ValueError,TypeError,OverflowError,plistlib.InvalidFileException): return False
+                if (not isinstance(state,dict) or state.get("root")!={"dev":held.st_dev,"ino":held.st_ino}
+                        or state.get("v") not in {1,2} or state.get("phase") not in {"prepared","restored","restored-incomplete"}): return False
+            proofs[name]=identity(note)
+        # All are verified QA leaves, no recursion, no aliases. The durable
+        # journal is removed last, and only after affirmative restoration.
+        for name in sorted(names-{"state.plist"}):
+            if identity(os.stat(name,dir_fd=fd,follow_symlinks=False))!=proofs[name]: return False
+            os.unlink(name,dir_fd=fd)
+        os.fsync(fd)
+        if "state.plist" in names:
+            if identity(os.stat("state.plist",dir_fd=fd,follow_symlinks=False))!=proofs["state.plist"]: return False
+            os.unlink("state.plist",dir_fd=fd)
+        os.fsync(fd); os.rmdir(root.name,dir_fd=parent); os.fsync(parent)
+        return True
+    except OSError: return False
+    finally: os.close(parent)
+
+
+def native(binary,env,build,action,pid,root=None,receipt_token=None):
+    args=[str(binary),action,str(pid)]
+    if root is not None: args.append(str(root))
+    if receipt_token is not None:
+        if not KNOWN_RECEIPT_TOKEN.fullmatch(receipt_token): raise TrialError("known-receipt-unverified")
+        args.append(receipt_token)
+    try: result=READONLY.command(args,env=env,cwd=build,timeout=60)
+    except READONLY.ProbeError: raise TrialError("native-trial-failed") from None
+    return decode_native(result.stdout,result.returncode)
+
+
+def run_trial(binary,env,build,minimum,recovery_token,receipt_token=None):
+    pid=guard(minimum,env,True)
+    token,root,fd,lock=private_root(recovery_token)
+    attempted=recovery_token is not None
+    out=blocked("guard-blocked","unknown")
+    try:
+        step="--recover" if attempted else ("--prepare-known" if receipt_token else "--prepare")
+        def call(action):
+            return native(binary,env,build,action,pid,root,receipt_token) if receipt_token else native(binary,env,build,action,pid,root)
+        for _ in range(4):
+            if guard(minimum,env,True)!=pid: raise TrialError("guard-blocked")
+            if step in {"--apply-a","--apply-b","--restore"}: attempted=True
+            out=call(step)
+            if out["status"]!="ok":
+                # Explicit native refusal before pending B, with A still
+                # confirmed, can request the originally authorized rollback.
+                # Unknown/pending/crashed results never auto-retry.
+                if step=="--apply-b" and out["phase"]=="confirmed-a":
+                    step="--restore"
+                    continue
+                break
+            step=next_action(out["phase"],recovery_token is not None)
+            if step is None: break
+        # Do not stop or start LiveWall, restore a different wallpaper or
+        # claim cleanup if the final guard or explicit restoration failed.
+        if out["status"]=="ok" and out["phase"] in {"restored","restored-incomplete"}:
+            if guard(minimum,env,True)!=pid: raise TrialError("guard-blocked")
+            checked=call("--recover")
+            if checked["status"]!="ok" or checked["phase"]!=out["phase"]: raise TrialError("cleanup-unverified")
+            if retire_root(root,fd): return {**out,"recovery_retained":False}
+            out=blocked("cleanup-unverified",out["phase"])
+        elif not attempted and out["phase"] in {"none","prepared"}:
+            if retire_root(root,fd): return {**out,"recovery_retained":False}
+        elif recovery_token is not None and out["status"]=="ok" and out["phase"]=="prepared":
+            if retire_root(root,fd): return {**out,"recovery_retained":False}
+    except (TrialError,READONLY.ProbeError,OSError):
+        out=blocked("guard-blocked",out["phase"] if not attempted else "unknown")
+    finally: os.close(lock); os.close(fd)
+    # Only a synthetic random root token is public, never the raw URL, options,
+    # file hash, path or session/process/display identity.
+    return {**out,"recovery_retained":True,"recovery_token":token}
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    modes=p.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--audit",action="store_true"); modes.add_argument("--fixtures",action="store_true")
+    modes.add_argument("--inspect",action="store_true",help="read-only strict static original eligibility")
+    modes.add_argument("--inspect-known",action="store_true",help="read-only check of exact previously assigned known-static receipt after verified ordinary Quit")
+    modes.add_argument("--verify-known-receipt",action="store_true",help="verify previously recorded private receipt and known generated file only; no native desktop read")
+    modes.add_argument("--run",action="store_true",help="TEMPORARY REAL WALLPAPER CHANGE, separate explicit consent")
+    modes.add_argument("--recover",metavar="TOKEN",help="explicit same-authority recovery of retained trial only")
+    p.add_argument("--user-present",action="store_true"); p.add_argument("--original-quit-verified",action="store_true")
+    p.add_argument("--original-static-confirmed",action="store_true",help="owner explicitly confirmed the actual original is their selected plain static PNG/JPEG, not dynamic/shuffle/cache")
+    p.add_argument("--known-static-receipt",metavar="TOKEN",help="exact separately validated private one-shot receipt")
+    p.add_argument("--owner-known-static-test-confirmed",action="store_true",help="owner explicitly accepts receipt-qualified A/B exact-state restoration risk")
+    p.add_argument("--min-battery",type=int,default=70)
+    args=p.parse_args(argv)
+    if not 70<=args.min_battery<=100 or ((args.inspect or args.inspect_known or args.run or args.recover) and not args.user_present) or ((args.run or args.recover) and not (args.original_quit_verified and args.original_static_confirmed)): p.error("actual read requires present user; setters require explicit original-Quit and static-original owner confirmation; battery cutoff >=70")
+    if args.known_static_receipt is not None and (not KNOWN_RECEIPT_TOKEN.fullmatch(args.known_static_receipt) or not (args.inspect_known or args.verify_known_receipt or args.run or args.recover)): p.error("invalid or unexpected known-static receipt token")
+    if args.verify_known_receipt and not args.known_static_receipt: p.error("known-static receipt verification needs exact token")
+    if args.inspect_known and not (args.known_static_receipt and args.original_quit_verified): p.error("known-static read-only inspection needs validated receipt and original-Quit guard")
+    if (args.run or args.recover) and args.known_static_receipt and not args.owner_known_static_test_confirmed: p.error("explicit known-static test risk confirmation required")
+    if args.owner_known_static_test_confirmed and not args.known_static_receipt: p.error("known-static test confirmation requires the exact receipt")
+    if args.recover is not None and not TOKEN.fullmatch(args.recover): p.error("invalid synthetic recovery token")
+    try:
+        if args.audit: audit_source(); output={"status":"audit-ok","setter_semantics":"untested"}
+        else:
+            if not (args.fixtures or args.verify_known_receipt): guard(args.min_battery,READONLY.minimal_env(),not args.inspect)
+            with compiled() as (binary,env,build):
+                if args.fixtures: output={"status":"fixtures-ok","setter_semantics":"untested"}
+                elif args.verify_known_receipt:
+                    result=READONLY.command([str(binary),"--verify-known-receipt",args.known_static_receipt],env=env,cwd=build,timeout=12)
+                    output=decode_native(result.stdout,result.returncode)
+                elif args.inspect: output=native(binary,env,build,"--inspect",guard(args.min_battery,env,False))
+                elif args.inspect_known: output=native(binary,env,build,"--inspect-known",guard(args.min_battery,env,True),receipt_token=args.known_static_receipt)
+                else: output=run_trial(binary,env,build,args.min_battery,args.recover,args.known_static_receipt)
+    except TrialError as error: output=blocked(error.reason,"none")
+    except (READONLY.ProbeError,OSError,ValueError): output=blocked("guard-blocked","none")
+    print(json.dumps(output,sort_keys=True)); return 2 if output["status"]=="blocked" or output.get("phase")=="restored-incomplete" else 0
+
+
+if __name__=="__main__": sys.exit(main())

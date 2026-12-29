@@ -155,7 +155,8 @@ class CandidateProofTests(unittest.TestCase):
 
 class ReadOnlyMountMocks(unittest.TestCase):
     def exercise(self, *, bad_mount=False, read_only=True, bad_target=False,
-                 wrong_tree=False, detach_fails=False, attach_fails=False, mutate=False):
+                 wrong_tree=False, detach_fails=False, attach_fails=False, mutate=False,
+                 extra_root=False, bad_link=False, aliased_app=False):
         with tempfile.TemporaryDirectory(prefix="livewall-dmg-mock-") as directory:
             root = Path(directory).resolve()
             scratch = root / "scratch"
@@ -177,6 +178,13 @@ class ReadOnlyMountMocks(unittest.TestCase):
                     self.assertEqual(args[args.index("-mountpoint") + 1], str(mount))
                     self.assertEqual(args[-1], str(dmg))
                     state["mounted"] = True
+                    if aliased_app:
+                        (mount / "LiveWall.app").symlink_to("Applications")
+                    else:
+                        (mount / "LiveWall.app").mkdir()
+                    (mount / "Applications").symlink_to("/private/tmp/not-applications" if bad_link else "/Applications")
+                    if extra_root:
+                        (mount / ".unexpected-fixture").write_bytes(b"synthetic extra payload")
                     result = plistlib.dumps({"system-entities": [
                         {"mount-point": str(root / "wrong") if bad_mount else str(mount)}
                     ]})
@@ -184,6 +192,13 @@ class ReadOnlyMountMocks(unittest.TestCase):
                 self.assertEqual(args, ["/usr/bin/hdiutil", "detach", str(mount)])
                 if not detach_fails:
                     state["mounted"] = False
+                    (mount / "Applications").unlink()
+                    if aliased_app:
+                        (mount / "LiveWall.app").unlink()
+                    else:
+                        (mount / "LiveWall.app").rmdir()
+                    if extra_root:
+                        (mount / ".unexpected-fixture").unlink()
                 return subprocess.CompletedProcess(args, 1 if detach_fails else 0)
 
             def compare(expected, mounted):
@@ -194,7 +209,8 @@ class ReadOnlyMountMocks(unittest.TestCase):
                 if mutate:
                     dmg.write_bytes(b"!" + dmg.read_bytes()[1:])
 
-            expected_error = bad_mount or not read_only or bad_target or wrong_tree or detach_fails or attach_fails or mutate
+            expected_error = (bad_mount or not read_only or bad_target or wrong_tree or detach_fails
+                              or attach_fails or mutate or extra_root or bad_link or aliased_app)
             actual = target.TargetProof({"bundleCDHash": "4" * 40, "executableSHA256": "2" * 64},
                                         "3" * 64, 42) if bad_target else proof
             with patch.object(target.tempfile, "mkdtemp", return_value=str(scratch)), \
@@ -210,7 +226,7 @@ class ReadOnlyMountMocks(unittest.TestCase):
                     self.assertEqual(target.verify_manual_install_dmg(dmg, app, archive, "io.github.belhetile.livewall", "LiveWall", "116", proof),
                                      sha(dmg.read_bytes()))
                 self.assertEqual(len(state["commands"]), 2)
-                if bad_mount or not read_only or attach_fails:
+                if bad_mount or not read_only or attach_fails or extra_root or bad_link or aliased_app:
                     compute.assert_not_called()
                     compare_call.assert_not_called()
                 else:
@@ -239,6 +255,11 @@ class ReadOnlyMountMocks(unittest.TestCase):
 
     def test_image_changes_during_mount_refused(self):
         self.exercise(mutate=True)
+
+    def test_volume_rejects_extra_payload_wrong_link_and_aliased_app(self):
+        self.exercise(extra_root=True)
+        self.exercise(bad_link=True)
+        self.exercise(aliased_app=True)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import stat
 import threading
 import time
 import xml.etree.ElementTree as ET
+from typing import Callable
 
 from sparkle_target_digest import validate_appcast_target_fields
 
@@ -136,35 +137,162 @@ def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
     return port, {"/appcast.xml": ("application/rss+xml", xml), "/update.zip": ("application/zip", archive)}
 
 
-def serve(port: int, artifacts: dict[str, tuple[str, bytes]], seconds: int) -> None:
-    # Bound server lifetime, concurrent request count and per-socket time.
-    maximum = 64
-    lock = threading.Lock()
-    requests = 0
+MAX_CONNECTIONS = 64
+MAX_ACTIVE_CONNECTIONS = 4
+SOCKET_TIMEOUT = 4
+SLOW_ZIP_SECONDS = 30
+ZIP_CHUNK_BYTES = 128 * 1024
+ROUTES = {"/appcast.xml", "/update.zip"}
+
+
+class ConnectionBudget:
+    """Count accepted sockets before reading headers or starting any thread."""
+
+    def __init__(self, max_connections: int = MAX_CONNECTIONS, max_active: int = MAX_ACTIVE_CONNECTIONS):
+        need(type(max_connections) is int and type(max_active) is int
+             and 1 <= max_active <= min(max_connections, MAX_ACTIVE_CONNECTIONS)
+             and max_connections <= MAX_CONNECTIONS, "Invalid connection budget")
+        self.maximum = max_connections
+        self.concurrent = max_active
+        self._lock = threading.Lock()
+        self._accepted = 0
+        self._active = 0
+
+    def try_acquire(self, client_address: str) -> bool:
+        with self._lock:
+            if self._accepted >= self.maximum:
+                return False
+            # Rejected/partial requests still consume the finite accepted-socket
+            # budget, but cannot create or consume an active handler.
+            self._accepted += 1
+            if client_address != "127.0.0.1" or self._active >= self.concurrent:
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            need(self._active > 0, "Connection budget release without admission")
+            self._active -= 1
+
+    def snapshot(self) -> tuple[int, int]:
+        with self._lock:
+            return self._accepted, self._active
+
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self._accepted >= self.maximum
+
+
+def exact_route(artifacts: dict[str, tuple[str, bytes]], path: str) -> tuple[str, bytes] | None:
+    return artifacts.get(path) if path in ROUTES else None
+
+
+def write_body(writer, data: bytes, *, slow: bool, deadline: float,
+               stopped: Callable[[], bool], now=time.monotonic, sleep=time.sleep,
+               chunk_size: int = ZIP_CHUNK_BYTES) -> bool:
+    """Bounded immutable body transmission; false means incomplete, never retry.
+
+    Only the explicitly selected ZIP gets fixed pacing. Injected clock/writer
+    support deterministic offline cancellation/deadline/short-write tests.
+    """
+    need(type(data) is bytes and 0 < len(data) <= 128 * 1024 * 1024
+         and type(chunk_size) is int and 0 < chunk_size <= ZIP_CHUNK_BYTES,
+         "Invalid fixture response body")
+    start = now()
+    chunks = (len(data) + chunk_size - 1) // chunk_size
+    view = memoryview(data)
+    try:
+        for index, offset in enumerate(range(0, len(data), chunk_size)):
+            if stopped() or now() >= deadline:
+                return False
+            if slow:
+                due = start + SLOW_ZIP_SECONDS * (index + 1) / chunks
+                # Check the absolute server deadline and shutdown while waiting.
+                while True:
+                    current = now()
+                    if stopped() or current >= deadline:
+                        return False
+                    if current >= due:
+                        break
+                    sleep(min(0.1, due - current, deadline - current))
+            if stopped() or now() >= deadline:
+                return False
+            part = view[offset:offset + chunk_size]
+            written = writer.write(part)
+            if written != len(part):
+                return False
+        return True
+    except OSError:
+        # A browser/updater cancellation, reset, timeout or broken pipe is
+        # ordinary fixture interruption. Never echo headers or client input.
+        return False
+
+
+def serve(port: int, artifacts: dict[str, tuple[str, bytes]], seconds: int, *, slow_zip: bool = False) -> None:
+    need(type(port) is int and 1 <= port <= 65535 and type(seconds) is int and 10 <= seconds <= 240
+         and type(slow_zip) is bool, "Invalid fixture listener limits")
+    need(set(artifacts) == ROUTES
+         and artifacts["/appcast.xml"][0] == "application/rss+xml"
+         and artifacts["/update.zip"][0] == "application/zip"
+         and type(artifacts["/appcast.xml"][1]) is bytes and 0 < len(artifacts["/appcast.xml"][1]) <= 128 * 1024
+         and type(artifacts["/update.zip"][1]) is bytes and 0 < len(artifacts["/update.zip"][1]) <= 128 * 1024 * 1024,
+         "Expected exact verified fixture routes")
+    budget = ConnectionBudget()
+    stop = threading.Event()
+    deadline = time.monotonic() + seconds
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
-            self.connection.settimeout(4)
+            self.connection.settimeout(SOCKET_TIMEOUT)
 
         def log_message(self, *_):
             pass
 
+        def send_error(self, code, message=None, explain=None):
+            # Never include arbitrary method/path/header strings in a log or
+            # generated HTML response for an unsupported request.
+            self.close_connection = True
+            try:
+                self.send_response(code)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except OSError:
+                pass
+            print("fixture request refused", flush=True)
+
         def send_artifact(self, head: bool) -> None:
-            nonlocal requests
-            with lock:
-                requests += 1
-                allowed = requests <= maximum
-            item = artifacts.get(self.path) if allowed and self.client_address[0] == "127.0.0.1" else None
-            status = 200 if item is not None else (404 if allowed else 503)
-            self.send_response(status)
-            self.send_header("Connection", "close")
-            self.send_header("Content-Type", item[0] if item else "text/plain")
-            self.send_header("Content-Length", str(len(item[1]) if item else 0))
-            self.end_headers()
+            self.close_connection = True
+            # BaseHTTPRequestHandler may normalize a leading // prefix.
+            # Require the original request target as well, never a normalized
+            # alias for one of the two allowed URLs.
+            parts = self.requestline.split()
+            raw_path = parts[1] if len(parts) in (2, 3) else ""
+            item = exact_route(artifacts, raw_path) if raw_path == self.path else None
+            available = not stop.is_set() and time.monotonic() < deadline
+            if not available:
+                item = None
+            status = 200 if item is not None else (404 if available else 503)
+            try:
+                self.send_response(status)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Type", item[0] if item else "text/plain")
+                self.send_header("Content-Length", str(len(item[1]) if item else 0))
+                self.end_headers()
+            except OSError:
+                print("fixture response interrupted", flush=True)
+                return
             print(f"fixture {'HEAD' if head else 'GET'} {self.path if item else 'refused'} {status}", flush=True)
             if item and not head:
-                self.wfile.write(item[1])
+                is_zip = self.path == "/update.zip"
+                if is_zip:
+                    print("fixture ZIP started (slow)" if slow_zip else "fixture ZIP started", flush=True)
+                complete = write_body(self.wfile, item[1], slow=is_zip and slow_zip,
+                                      deadline=deadline, stopped=stop.is_set)
+                if is_zip:
+                    print("fixture ZIP complete" if complete else "fixture ZIP interrupted", flush=True)
 
         def do_GET(self):
             self.send_artifact(False)
@@ -175,16 +303,39 @@ def serve(port: int, artifacts: dict[str, tuple[str, bytes]], seconds: int) -> N
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = False
+        request_queue_size = 8
 
-    with Server(("127.0.0.1", port), Handler) as server:
-        server.timeout = 0.25
-        deadline = time.monotonic() + seconds
-        print(f"Exact fixture loopback listening; bounded {seconds}s, no app launch.", flush=True)
-        while time.monotonic() < deadline:
-            with lock:
-                if requests >= maximum:
-                    break
-            server.handle_request()
+        def process_request(self, request, client_address):
+            if not budget.try_acquire(client_address[0]):
+                self.shutdown_request(request)
+                print("fixture connection refused", flush=True)
+                return
+            try:
+                request.settimeout(SOCKET_TIMEOUT)
+                super().process_request(request, client_address)
+            except BaseException:
+                budget.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                budget.release()
+
+        def handle_error(self, request, client_address):
+            print("fixture connection interrupted", flush=True)
+
+    try:
+        with Server(("127.0.0.1", port), Handler) as server:
+            print(f"Exact fixture loopback listening; bounded {seconds}s, no app launch.", flush=True)
+            while time.monotonic() < deadline and not budget.exhausted():
+                # No new work at expiry; active daemon handlers see stop or
+                # their per-socket timeout rather than keeping the listener alive.
+                server.timeout = max(0.0, min(0.25, deadline - time.monotonic()))
+                server.handle_request()
+    finally:
+        stop.set()
     print("Fixture loopback closed.", flush=True)
 
 
@@ -195,12 +346,15 @@ def main() -> None:
     modes.add_argument("--serve", action="store_true", help="explicit bounded loopback server; no app launch")
     parser.add_argument("root", type=pathlib.Path)
     parser.add_argument("--seconds", type=int, default=240)
+    parser.add_argument("--slow-zip", action="store_true",
+                        help="serve verified ZIP body over a fixed 30-second pacing window for cancellation QA")
     args = parser.parse_args()
     need(10 <= args.seconds <= 240, "Expected bounded 10–240 second window")
+    need(not args.slow_zip or args.serve, "Slow ZIP mode requires explicit serve mode")
     port, artifacts = load(args.root)
     print("Exact previously signed fixture artifacts verified.", flush=True)
     if args.serve:
-        serve(port, artifacts, args.seconds)
+        serve(port, artifacts, args.seconds, slow_zip=args.slow_zip)
 
 
 if __name__ == "__main__":

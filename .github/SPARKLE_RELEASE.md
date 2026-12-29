@@ -86,8 +86,17 @@ release notes; JavaScript and package installers are disabled.
   have repository write permission. For official releases, a separate
   `sparkle-release` approval-gated job checks the exact tag, main ancestry,
   archive hashes, extracted bundle identity/signature/architecture and prior
-  stable release. Before receiving the signing seed, it mounts the exact DMG
-  read-only, verifies its code signature, target identity, build, `lwctl` and
+  stable release. Before receiving the signing seed, it independently enforces
+  the production bundle allowlist: only `LiveWall`, `lwctl`, expected plist/icon,
+  localizations, notices, code-signature resource and the exact checksum-pinned
+  upstream Sparkle tree (including its required signed helpers), never staging,
+  fixtures, QA scripts/data, signing tools or credential files. It compares
+  intended localized/licensed resources to their checkout bytes and refuses
+  unexpected plist keys or the staging executable marker. The ordinary package
+  regression checks the same inventory. It then mounts the exact DMG
+  read-only, refuses any root payload other than the real LiveWall.app and
+  literal `Applications` symlink to `/Applications` (never traversed), verifies
+  its code signature, target identity, build, `lwctl` and
   bounded complete application tree against the verified ZIP, then detaches
   only that image. It signs and verifies the exact ZIP and appcast using the
   official tool. It rechecks both artifact hashes and the signed appcast
@@ -96,7 +105,10 @@ release notes; JavaScript and package installers are disabled.
   asset, and publishes as latest only once the complete draft is verified. It
   refuses to overwrite an existing release or feed. Inspect any retained failed
   draft before manually resolving it; do not retry an asset replacement over a
-  published signed release.
+  published signed release. The four published binary-release assets are the
+  ZIP, DMG, SHA-256 manifest and signed appcast. GitHub's automatic source-code
+  archives are separate repository source downloads, not the application bundle;
+  they may include source tests and development tooling, never signing secrets.
 * The earlier 2.3.0 build predates Sparkle. Users must manually install the first
   correctly configured updater-enabled release once; that release can then check
   for later updates in the app. Legacy unsigned fork releases do not enable

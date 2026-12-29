@@ -125,5 +125,121 @@ class FixtureTest(unittest.TestCase):
             feed.load(self.root)
 
 
+class FakeClock:
+    def __init__(self):
+        self.value = 0.0
+        self.waits = []
+
+    def now(self):
+        return self.value
+
+    def sleep(self, seconds):
+        if not 0 < seconds <= 0.1:
+            raise AssertionError("invalid bounded sleep")
+        self.waits.append(seconds)
+        self.value += seconds
+
+
+class FakeWriter:
+    def __init__(self, fail_at=None, short_at=None):
+        self.parts = []
+        self.calls = 0
+        self.fail_at = fail_at
+        self.short_at = short_at
+
+    def write(self, data):
+        self.calls += 1
+        if self.calls == self.fail_at:
+            raise BrokenPipeError("synthetic disconnect")
+        chunk = bytes(data)
+        if self.calls == self.short_at:
+            self.parts.append(chunk[:-1])
+            return len(chunk) - 1
+        self.parts.append(chunk)
+        return len(chunk)
+
+
+class FeederBoundsTest(unittest.TestCase):
+    def test_exact_routes_only(self):
+        routes = {"/appcast.xml": ("application/rss+xml", b"fixture"),
+                  "/update.zip": ("application/zip", b"fixture"),
+                  "/unexpected": ("text/plain", b"not allowed")}
+        self.assertEqual(feed.exact_route(routes, "/appcast.xml"), routes["/appcast.xml"])
+        self.assertEqual(feed.exact_route(routes, "/update.zip"), routes["/update.zip"])
+        for path in ("/", "/update.zip?x=1", "/%75pdate.zip", "/../update.zip",
+                     "/unexpected", "//update.zip", "http://127.0.0.1/update.zip", "https://example.invalid"):
+            self.assertIsNone(feed.exact_route(routes, path))
+
+    def test_accepted_before_header_and_active_budget(self):
+        budget = feed.ConnectionBudget(max_connections=5, max_active=2)
+        self.assertTrue(budget.try_acquire("127.0.0.1"))
+        self.assertTrue(budget.try_acquire("127.0.0.1"))
+        self.assertFalse(budget.try_acquire("127.0.0.1"))  # no extra handler
+        self.assertEqual(budget.snapshot(), (3, 2))
+        budget.release()
+        self.assertFalse(budget.try_acquire("192.0.2.1"))  # still consumes accepted budget
+        self.assertEqual(budget.snapshot(), (4, 1))
+        self.assertTrue(budget.try_acquire("127.0.0.1"))
+        self.assertTrue(budget.exhausted())
+        self.assertFalse(budget.try_acquire("127.0.0.1"))
+        self.assertEqual(budget.snapshot(), (5, 2))
+        budget.release()
+        budget.release()
+        self.assertEqual(budget.snapshot(), (5, 0))
+        with self.assertRaises(ValueError):
+            budget.release()
+
+    def test_invalid_budget_configuration_rejected(self):
+        for limit, active in ((65, 4), (64, 5), (0, 0), (1, 2), (64, True), (True, 1)):
+            with self.subTest(limit=limit, active=active), self.assertRaises(ValueError):
+                feed.ConnectionBudget(limit, active)
+
+    def transfer(self, writer, clock, *, slow, deadline=60.0, stopped=lambda: False):
+        return feed.write_body(writer, b"abcdefghij", slow=slow, deadline=deadline,
+                               stopped=stopped, now=clock.now, sleep=clock.sleep, chunk_size=4)
+
+    def test_immediate_body_exact_no_sleep(self):
+        clock, writer = FakeClock(), FakeWriter()
+        self.assertTrue(self.transfer(writer, clock, slow=False))
+        self.assertEqual(writer.parts, [b"abcd", b"efgh", b"ij"])
+        self.assertEqual(clock.waits, [])
+
+    def test_paced_zip_exact_bytes_and_fixed_total_time(self):
+        clock, writer = FakeClock(), FakeWriter()
+        self.assertTrue(self.transfer(writer, clock, slow=True))
+        self.assertEqual(writer.parts, [b"abcd", b"efgh", b"ij"])
+        self.assertAlmostEqual(clock.now(), feed.SLOW_ZIP_SECONDS)
+        self.assertTrue(clock.waits)
+        self.assertLessEqual(max(clock.waits), 0.1)
+
+    def test_cancel_before_final_chunk_never_retries(self):
+        clock, writer = FakeClock(), FakeWriter()
+        self.assertFalse(self.transfer(writer, clock, slow=True, stopped=lambda: writer.calls >= 1))
+        self.assertEqual(writer.calls, 1)
+        self.assertEqual(writer.parts, [b"abcd"])
+        self.assertLess(clock.now(), feed.SLOW_ZIP_SECONDS)
+
+    def test_absolute_deadline_interrupts_paced_zip(self):
+        clock, writer = FakeClock(), FakeWriter()
+        self.assertFalse(self.transfer(writer, clock, slow=True, deadline=15.0))
+        self.assertEqual(writer.parts, [b"abcd"])
+        self.assertAlmostEqual(clock.now(), 15.0)
+
+    def test_disconnect_and_short_write_are_not_retried(self):
+        for writer in (FakeWriter(fail_at=2), FakeWriter(short_at=2)):
+            with self.subTest(writer=writer):
+                clock = FakeClock()
+                self.assertFalse(self.transfer(writer, clock, slow=True))
+                self.assertEqual(writer.calls, 2)
+                self.assertLess(len(b"".join(writer.parts)), 10)
+
+    def test_already_stopped_or_expired_sends_nothing(self):
+        for stopped, deadline in ((lambda: True, 60.0), (lambda: False, 0.0)):
+            clock, writer = FakeClock(), FakeWriter()
+            self.assertFalse(self.transfer(writer, clock, slow=True, deadline=deadline, stopped=stopped))
+            self.assertEqual(writer.calls, 0)
+            self.assertEqual(clock.waits, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -302,7 +302,7 @@ def make_xml(path, tag, short, build, minimum, length, signature, target):
     item = ET.SubElement(channel, "item")
     ET.SubElement(item, "title").text = f"LiveWall {short}"
     ET.SubElement(item, "link").text = f"{REPO}/releases/tag/{tag}"
-    ET.SubElement(item, "description").text = f"LiveWall {short}. Full release notes are available on the release page."
+    ET.SubElement(item, "description", {sparkle("format"): "plain-text"}).text = f"LiveWall {short}. Full release notes are available on the release page."
     ET.SubElement(item, "pubDate").text = email.utils.format_datetime(datetime.datetime.now(datetime.timezone.utc), usegmt=True)
     ET.SubElement(item, sparkle("version")).text = str(build)
     ET.SubElement(item, sparkle("shortVersionString")).text = short

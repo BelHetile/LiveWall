@@ -348,6 +348,10 @@ pub(crate) fn initialize(control: &ControlLock, _paths: &Paths, library: &Librar
     Ok(())
 }
 
+pub(crate) fn verify_initialized(control: &ControlLock, owner: Uuid) -> io::Result<()> {
+    load(control, owner).map(|_| ())
+}
+
 fn load(control: &ControlLock, owner: Uuid) -> io::Result<Ledger> {
     let marker = control.artifact_ledger_marker::<Marker>()?.ok_or_else(|| invalid("Artwork lease marker missing."))?;
     if marker.owner != owner || marker.version != VERSION {

@@ -418,11 +418,19 @@ impl Engine {
     }
 
     pub fn desktop_report(&self) -> desktop::DesktopReport {
-        return self.desktop.report(self.mtm, &self.desktop_targets());
+        let mut report = self.desktop.report(self.mtm, &self.desktop_targets());
+        if self.update_held() {
+            report.error = Some(super::UPDATE_HOLD_WARNING.into());
+        }
+        return report;
     }
 
     pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
-        self.desktop.identity_warning(&self.desktop_targets())
+        if self.update_held() {
+            Some(super::UPDATE_HOLD_WARNING)
+        } else {
+            self.desktop.identity_warning(&self.desktop_targets())
+        }
     }
 
     pub fn restore_desktop(&mut self) {

@@ -27,11 +27,12 @@ mod store;
 mod tint;
 mod tools;
 pub mod ui;
+mod update_identity;
 pub mod updater;
 
 #[cfg(feature = "staging-support")]
 pub use app::complete_staging_install;
-pub use app::{App, Event, install, post, with};
+pub use app::{App, Event, complete_production_install, install, post, with};
 pub use control::{ControlLock, Startup};
 pub use i18n::{Arg, Strings};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};

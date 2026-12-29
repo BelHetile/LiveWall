@@ -31,6 +31,9 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-trial.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v
 
       - name: Portable core, Workshop, protocol and CLI integration tests
         run: cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl --no-fail-fast -- --test-threads=1

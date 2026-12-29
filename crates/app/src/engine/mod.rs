@@ -63,11 +63,14 @@ struct Surface {
 }
 
 const STAGING_RENDER_WARNING: &str = "Live wallpaper rendering is unavailable in staging.";
+const UPDATE_HOLD_WARNING: &str =
+    "A previous update installation could not be verified. Changes are disabled until update recovery is verified.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effects {
     Native,
     Staging,
+    UpdateHold,
 }
 
 pub struct Engine {
@@ -132,13 +135,27 @@ impl Engine {
         Self::with_effects(mtm, paths, owner, Effects::Staging)
     }
 
+    /// Reopened production reservation: do not resolve native adapters or
+    /// recover/apply any desktop state before exact target verification.
+    pub(crate) fn update_hold(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+    ) -> Self {
+        Self::with_effects(mtm, paths, owner, Effects::UpdateHold)
+    }
+
+    pub(super) fn update_held(&self) -> bool {
+        self.effects == Effects::UpdateHold
+    }
+
     fn with_effects(
         mtm: MainThreadMarker,
         paths: &Paths,
         owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
         effects: Effects,
     ) -> Self {
-        let inert = effects == Effects::Staging;
+        let inert = effects != Effects::Native;
         let (cgs, display, topology) = if inert {
             (spaces::Cgs::disabled(), Display::synthetic(), spaces::staging_topology())
         } else {
@@ -195,7 +212,7 @@ impl Engine {
     }
 
     pub(crate) fn staging_unsupported(&self) -> bool {
-        self.effects == Effects::Staging || crate::staging_active()
+        self.effects != Effects::Native || crate::staging_active()
     }
 
     pub(crate) fn set_tint(&mut self, tint: Tint) {
@@ -299,6 +316,9 @@ impl Engine {
     }
 
     pub fn problem(&self, item: ItemId) -> Option<&str> {
+        if self.update_held() {
+            return Some(UPDATE_HOLD_WARNING);
+        }
         if self.staging_unsupported() {
             return Some(STAGING_RENDER_WARNING);
         }

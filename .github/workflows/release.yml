@@ -98,6 +98,9 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-trial.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v
 
       - name: Lint (including opt-in native test targets)
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
@@ -318,9 +321,14 @@ jobs:
           # Sparkle. Mount only the exact candidate image, read-only, before
           # the signing secret is made available to a step.
           [[ ! -e "$CANDIDATE/manual-install-proof.json" && ! -L "$CANDIDATE/manual-install-proof.json" ]] || { echo "Manual-install proof path already exists." >&2; exit 1; }
+          # Recheck exact outer inventory, intended resources and the entire
+          # checksum-pinned vendor tree on the actual extracted archive.
+          DIST="$(scripts/sparkle.sh prepare)"
+          trap 'scripts/sparkle.sh cleanup "$DIST"' EXIT
           (set -o noclobber; python3 scripts/sparkle_target_digest.py --app "$CANDIDATE/extracted/LiveWall.app" \
             --archive "$CANDIDATE/LiveWall-macOS.zip" --bundle-id io.github.belhetile.livewall \
             --executable LiveWall --build "$(git rev-list --count HEAD)" \
+            --official-framework "$DIST/Sparkle.framework" --source-root "$GITHUB_WORKSPACE" \
             --manual-install-dmg "$CANDIDATE/LiveWall.dmg" > "$CANDIDATE/manual-install-proof.json")
 
       - name: Sign and verify exact archive and signed appcast

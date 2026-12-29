@@ -18,15 +18,17 @@ use objc2_security::{SecCSFlags, SecStaticCode, kSecCSCheckNestedCode, kSecCSStr
 mod driver;
 
 // Public cancellation does not prove the external prepared helper has stopped.
-// Enable production only once the staging acceptance and restart protocol pass.
+// Production remains disabled pending independent native cancellation, recovery
+// and real-profile release validation; positive staging alone is insufficient.
 const PRODUCTION_INSTALL_VERIFIED: bool = false;
 const SPARKLE_VERSION: &str = "2.11.1";
 const SPARKLE_ID: &str = "org.sparkle-project.Sparkle";
-const APP_ID: &str = "io.github.belhetile.livewall";
-const FEED: &str = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml";
+pub(crate) const APP_ID: &str = "io.github.belhetile.livewall";
+pub(crate) const APP_PATH: &str = "/Applications/LiveWall.app";
+pub(crate) const FEED: &str = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml";
 const UNAVAILABLE: &str = "Updates are not configured for this build.";
 const BUSY: &str = "The updater is busy.";
-const POLICIES: &[(&str, bool)] = &[
+pub(crate) const POLICIES: &[(&str, bool)] = &[
     ("SUVerifyUpdateBeforeExtraction", true),
     ("SURequireSignedFeed", true),
     ("SURequireFeedBundleIdentifier", true),
@@ -188,30 +190,34 @@ impl FeedDelegate {
     }
 }
 
-fn string(bundle: &NSBundle, key: &str) -> Option<String> {
+pub(crate) fn string(bundle: &NSBundle, key: &str) -> Option<String> {
     let value = bundle.objectForInfoDictionaryKey(&NSString::from_str(key))?;
     value.downcast_ref::<NSString>().map(ToString::to_string)
 }
 
-fn number(bundle: &NSBundle, key: &str) -> Option<f64> {
+pub(crate) fn number(bundle: &NSBundle, key: &str) -> Option<f64> {
     let value = bundle.objectForInfoDictionaryKey(&NSString::from_str(key))?;
     value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
 }
 
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_key(key: &str) -> bool {
     STANDARD
         .decode(key)
         .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|byte| *byte != 0) && STANDARD.encode(bytes) == key)
 }
 
-fn valid_policy(lookup: impl Fn(&str) -> Option<f64>) -> bool {
+pub(crate) fn valid_policy(lookup: impl Fn(&str) -> Option<f64>) -> bool {
     POLICIES.iter().all(|(key, enabled)| {
         lookup(key).is_some_and(|number| number.to_bits() == f64::from(u8::from(*enabled)).to_bits())
     }) && lookup("SUSignedFeedFailureExpirationInterval").is_some_and(|number| number.to_bits() == 0.0f64.to_bits())
 }
 
-fn production_allowed(bundle_id: &str, profile_override: bool) -> bool {
+pub(crate) const fn production_install_enabled() -> bool {
     PRODUCTION_INSTALL_VERIFIED
+}
+
+fn production_allowed(bundle_id: &str, profile_override: bool) -> bool {
+    production_install_enabled()
         && bundle_id == APP_ID
         && !profile_override
         && !cfg!(any(test, feature = "test-support"))
@@ -243,7 +249,7 @@ fn allowed(mode: Mode, app: &Path, id: &str, feed: &str) -> bool {
         Mode::Production => {
             let profile =
                 std::env::var_os("LIVEWALL_DATA_DIR").is_some() || std::env::var_os("LIVEWALL_SOCKET").is_some();
-            app.is_absolute() && production_allowed(id, profile) && feed == FEED
+            production_allowed(id, profile) && app == Path::new(APP_PATH) && feed == FEED
         }
         #[cfg(feature = "test-support")]
         Mode::DisposableTest => {
@@ -323,6 +329,12 @@ impl Controller {
         let feed = string(&bundle, "SUFeedURL").ok_or(UNAVAILABLE)?;
         let key = string(&bundle, "SUPublicEDKey").ok_or(UNAVAILABLE)?;
         if !allowed(mode, &app, &id, &feed) || !valid_key(&key) || !valid_policy(|key| number(&bundle, key)) {
+            return Err(UNAVAILABLE);
+        }
+        // Source proof includes the actual running image and held canonical
+        // account control root. Never load the production updater or contact
+        // the feed when either identity cannot be verified.
+        if matches!(mode, Mode::Production) && crate::app::production_update_source().is_none() {
             return Err(UNAVAILABLE);
         }
         #[cfg(feature = "staging-support")]
