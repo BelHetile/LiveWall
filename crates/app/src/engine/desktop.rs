@@ -669,6 +669,12 @@ impl Desktop {
         return self.pending.is_empty() && !self.static_lane.held();
     }
 
+    /// Inert reopened production holds have no in-memory desktop effects.
+    /// Their durable evidence is checked separately through the App owner lock.
+    pub(super) fn update_restore_memory_clear(&self) -> bool {
+        self.inert || (!self.swap_blocked && self.recorded.is_empty() && self.applied.is_empty())
+    }
+
     /// Installation must not begin while an already-issued native setter is
     /// awaiting affirmative readback. A suspended native gate is not proof
     /// of settlement. Unissued deferred attempts can be discarded safely.
@@ -1391,6 +1397,27 @@ mod tests {
         desktop.pending.clear();
         assert!(desktop.update_install_idle(true));
         assert!(!desktop.update_install_idle(false));
+    }
+
+    #[test]
+    fn ordinary_memory_restore_debt_is_distinct_from_inert_hold() {
+        let mut desktop =
+            Desktop::with_api(ffi::DesktopApi::disabled(), Mode::PerSpace, Vec::new(), Vec::new(), None, false);
+        assert!(desktop.update_restore_memory_clear());
+        assert!(
+            Desktop::staging().update_restore_memory_clear(),
+            "only the ordinary owner probe then determines readiness"
+        );
+        let mut prior = original("");
+        prior.display_uuid = None;
+        desktop.recorded.insert(String::new(), prior);
+        assert!(!desktop.update_restore_memory_clear());
+        desktop.recorded.clear();
+        desktop.applied.insert("fixture".into(), "/fixture/old.png".into());
+        assert!(!desktop.update_restore_memory_clear());
+        desktop.applied.clear();
+        desktop.swap_blocked = true;
+        assert!(!desktop.update_restore_memory_clear());
     }
 
     #[test]

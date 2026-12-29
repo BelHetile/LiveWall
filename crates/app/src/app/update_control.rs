@@ -251,6 +251,11 @@ impl App {
             status.recovery_required
                 || !self.verify_persistence_owner()
                 || !self.storage.update_journals_clear()
+                || !self.storage.update_restore_debt_clear(
+                    &self.paths,
+                    self.is_staging(),
+                    self.engine.update_restore_memory_clear(),
+                )
                 || !self.storage.update_marker_matches(self.update_control.marker.as_ref())
                 || !self.verify_staging_paths()
                 || self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err())
@@ -510,6 +515,26 @@ mod tests {
         assert!(reopened.active());
         assert!(!ordinary_shutdown_effects_allowed(false, reopened.active()));
         assert!(!ordinary_shutdown_effects_allowed(true, reopened.active()));
+    }
+
+    #[test]
+    fn durable_restore_debt_blocks_reservation_and_later_recheck() {
+        use crate::engine::restore_debt::RestoreDebtLatch;
+        let gate = RestoreDebtLatch::default();
+        let facts = |debt_clear| ReadinessFacts {
+            recovery: !gate.permits_update(false, true, || Ok(debt_clear)),
+            ..ReadinessFacts::default()
+        };
+        let mut update = UpdateControl::default();
+        let token = update.reserve(facts(true)).unwrap();
+        assert!(update.ready(token, facts(true)));
+        assert!(!update.ready(token, facts(false)));
+        assert_eq!(facts(true).evaluate(), UpdateReadiness::Recovery);
+        let held = RestoreDebtLatch::default();
+        let debt =
+            ReadinessFacts { recovery: !held.permits_update(false, true, || Ok(false)), ..ReadinessFacts::default() };
+        let mut next = UpdateControl::default();
+        assert_eq!(next.reserve(debt), Err(UpdateReadiness::Recovery));
     }
 
     #[test]

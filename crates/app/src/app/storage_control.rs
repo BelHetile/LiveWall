@@ -68,6 +68,7 @@ pub(super) struct StorageControl {
     control: Option<Arc<ControlLock>>,
     owner: Uuid,
     phase: Phase,
+    restore_debt: crate::engine::restore_debt::RestoreDebtLatch,
     planning: Option<Uuid>,
     ready: Option<Ready>,
     job: Option<Running>,
@@ -84,6 +85,7 @@ impl StorageControl {
             control,
             owner,
             phase: Phase::Idle,
+            restore_debt: crate::engine::restore_debt::RestoreDebtLatch::default(),
             planning: None,
             ready: None,
             job: None,
@@ -254,6 +256,18 @@ impl StorageControl {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
             .clear_install_marker(expected)
+    }
+
+    pub(super) fn update_restore_debt_clear(
+        &self,
+        paths: &crate::paths::Paths,
+        staging: bool,
+        memory_clear: bool,
+    ) -> bool {
+        self.restore_debt.permits_update(staging, memory_clear, || {
+            let control = self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing desktop owner lock."))?;
+            crate::engine::artifacts::update_restore_debt_clear(control, paths, self.owner)
+        })
     }
 
     pub(super) fn update_journals_clear(&self) -> bool {

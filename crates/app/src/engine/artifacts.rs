@@ -376,6 +376,12 @@ impl Ledger {
         })
     }
 
+    fn restore_debt_clear(&self) -> bool {
+        self.leases
+            .iter()
+            .all(|lease| lease.confirmed.is_none() && lease.pending.is_none() && lease.uncertain.is_empty())
+    }
+
     pub(super) fn pending(&self) -> Vec<(LeaseTarget, PendingLease)> {
         self.leases.iter().filter_map(|lease| Some((lease.target.clone(), lease.pending.clone()?))).collect()
     }
@@ -428,6 +434,35 @@ fn load(control: &ControlLock, owner: Uuid) -> io::Result<Ledger> {
     let ledger = control.artifact_ledger::<Ledger>()?.ok_or_else(|| invalid("Artwork lease ledger missing."))?;
     ledger.validate(owner)?;
     Ok(ledger)
+}
+
+/// Read-only updater admission; even an empty or malformed swap leaf is debt.
+/// The ordinary owner lock must already be held by the caller. No acquisition,
+/// native readback, file decoding/repair, cleanup or reassignment is attempted.
+pub(crate) fn update_restore_debt_clear(control: &ControlLock, paths: &Paths, owner: Uuid) -> io::Result<bool> {
+    if control.root() != paths.control_dir() {
+        return Err(invalid("Desktop original owner does not match the control root."));
+    }
+    update_restore_debt_clear_locked(control, owner)
+}
+
+/// Same read-only proof for callers already holding the exact control lock.
+/// Access only the fixed ordinary control-root leaf, never discover a profile.
+pub(crate) fn update_restore_debt_clear_locked(control: &ControlLock, owner: Uuid) -> io::Result<bool> {
+    require_native_artifact(crate::staging_active())?;
+    let absent = || {
+        super::restore_debt::exact_absence(
+            || control.verify(),
+            || fs::symlink_metadata(control.root().join("swap-state.json")).map(|_| ()),
+        )
+    };
+    if !absent()? {
+        return Ok(false);
+    }
+    if !load(control, owner)?.restore_debt_clear() {
+        return Ok(false);
+    }
+    absent()
 }
 
 #[derive(Clone)]
@@ -695,10 +730,7 @@ impl Store {
     }
 
     pub(super) fn static_admission(&self) -> io::Result<bool> {
-        Ok(load(&self.control, self.owner)?
-            .leases
-            .iter()
-            .all(|lease| lease.confirmed.is_none() && lease.pending.is_none() && lease.uncertain.is_empty()))
+        Ok(load(&self.control, self.owner)?.restore_debt_clear())
     }
 
     pub(super) fn static_target_public(&self, path: &str) -> io::Result<bool> {
@@ -1289,6 +1321,91 @@ mod tests {
         assert_eq!(store.prepare_privacy(&[fresh.id]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(unknown).unwrap(), b"legacy unknown");
         assert_eq!(fs::read(orphan).unwrap(), b"unknown prior revision");
+    }
+
+    #[test]
+    fn update_admission_holds_foreign_pending_and_historical_lease_debt() {
+        let owner = Uuid::new_v4();
+        let mut ledger = Ledger::new(owner, &Library::default());
+        let target = target();
+        let token = Uuid::new_v4();
+        assert!(ledger.restore_debt_clear());
+        assert!(ledger.begin(target.clone(), token, None, Some("/fixture/original.png".into())));
+        assert!(ledger.validate_for(owner, false).is_ok());
+        assert!(!ledger.restore_debt_clear(), "a foreign pending command is still a native write");
+        assert!(ledger.confirm(&target, token, "/fixture/original.png"));
+        assert!(ledger.restore_debt_clear(), "an empty settled historical lease is not a write");
+        ledger.legacy_ids.insert(Uuid::new_v4());
+        ledger.legacy_direct.insert(Uuid::new_v4(), "/fixture/old.png".into());
+        assert!(ledger.restore_debt_clear(), "catalogue history is not itself a live lease");
+        // Classifier-only synthetic fields: never write this unbacked artifact.
+        ledger.leases[0].confirmed = Some("/fixture/owned.png".into());
+        assert!(!ledger.restore_debt_clear());
+        ledger.leases[0].confirmed = None;
+        ledger.leases[0].uncertain.insert("/fixture/old.png".into());
+        assert!(!ledger.restore_debt_clear());
+        ledger.leases[0].uncertain.clear();
+        assert!(ledger.begin(
+            target,
+            Uuid::new_v4(),
+            Some("/fixture/owned.png".into()),
+            Some("/fixture/owned.png".into())
+        ));
+        assert!(!ledger.restore_debt_clear());
+    }
+
+    #[test]
+    fn update_admission_preserves_legacy_malformed_and_aliased_swap_leaves() {
+        let (temp, control, paths, owner) = fixture();
+        let probe = || update_restore_debt_clear(&control, &paths, owner);
+        assert!(probe().unwrap());
+        // Exact v2.3.0 field layout: no physical display UUID. Even a
+        // positive numeric display and matching URL cannot bind a raw-empty token.
+        let old = br#"{"v":1,"mode":"per-space","surfaces":{"":{"space":"","display_id":17,"config":"fixture-opaque","url":"/fixture/original.png","taken_at":"1970-01-01T00:00:00Z"}}}"#;
+        for bytes in [old.as_slice(), br#"{"v":1,"mode":"per-space","surfaces":{}}"#, b"malformed", b""] {
+            fs::write(paths.swap_state_file(), bytes).unwrap();
+            assert!(!probe().unwrap());
+            assert_eq!(fs::read(paths.swap_state_file()).unwrap(), bytes);
+            fs::remove_file(paths.swap_state_file()).unwrap();
+        }
+        fs::create_dir(paths.swap_state_file()).unwrap();
+        assert!(!probe().unwrap());
+        assert!(fs::symlink_metadata(paths.swap_state_file()).unwrap().is_dir());
+        fs::remove_dir(paths.swap_state_file()).unwrap();
+        let other = temp.path().join("unrelated-fixture.json");
+        fs::write(&other, b"sentinel").unwrap();
+        fs::hard_link(&other, paths.swap_state_file()).unwrap();
+        assert!(!probe().unwrap());
+        assert_eq!(fs::read(paths.swap_state_file()).unwrap(), b"sentinel");
+        fs::remove_file(paths.swap_state_file()).unwrap();
+        std::os::unix::fs::symlink(&other, paths.swap_state_file()).unwrap();
+        assert!(!probe().unwrap());
+        assert_eq!(fs::read_link(paths.swap_state_file()).unwrap(), other);
+        assert_eq!(fs::read(&other).unwrap(), b"sentinel");
+        fs::remove_file(paths.swap_state_file()).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("nonexistent-fixture"), paths.swap_state_file()).unwrap();
+        assert!(!probe().unwrap(), "dangling links are present, not absence");
+        fs::remove_file(paths.swap_state_file()).unwrap();
+        assert!(probe().unwrap());
+        // Wrong control path/owner never infer absence.
+        assert!(update_restore_debt_clear(&control, &Paths::at(temp.path().join("foreign")), owner).is_err());
+        assert!(update_restore_debt_clear(&control, &paths, Uuid::new_v4()).is_err());
+        fs::remove_file(control.root().join("artifacts.json")).unwrap();
+        assert!(probe().is_err());
+    }
+
+    #[test]
+    fn update_admission_checks_durable_foreign_pending_without_mutation() {
+        let (_temp, control, paths, owner) = fixture();
+        let target = target();
+        let token = Uuid::new_v4();
+        let store = Store::new(control.clone(), &paths, owner);
+        store.begin(target.clone(), token, None, Some("/fixture/original.png".into())).unwrap();
+        let prior = fs::read(control.root().join("artifacts.json")).unwrap();
+        assert!(!update_restore_debt_clear(&control, &paths, owner).unwrap());
+        assert_eq!(fs::read(control.root().join("artifacts.json")).unwrap(), prior);
+        assert!(store.confirm(&target, token, "/fixture/original.png").unwrap());
+        assert!(update_restore_debt_clear(&control, &paths, owner).unwrap());
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod multi_live;
 mod node;
 mod occlusion;
 mod report;
+pub(crate) mod restore_debt;
 pub(crate) mod scoped_live;
 pub(crate) mod source;
 mod static_baseline;
@@ -594,6 +595,10 @@ impl Engine {
 
     pub fn storage_idle(&self) -> bool {
         !self.desktop.static_baseline_held() && self.stills.idle() && !still::scene_preview_busy()
+    }
+
+    pub(crate) fn update_restore_memory_clear(&self) -> bool {
+        self.desktop.update_restore_memory_clear()
     }
 
     /// Unlike storage relocation, an update must not suspend an issued
