@@ -9,6 +9,7 @@ mod inspector;
 mod knobs;
 mod library_actions;
 mod menus;
+mod monitor_inventory;
 mod navigation;
 mod pages;
 pub(crate) mod palette;
@@ -69,6 +70,16 @@ const PROGRESS_TICK: f64 = 0.5;
 
 fn progress_poll_needed(busy: bool, visible: [bool; 3]) -> bool {
     return busy && visible.contains(&true);
+}
+
+// Only the existing visible Desks refresh reads this cached observation.
+// It never calls a native topology adapter or schedules another timer.
+fn visible_monitor_inventory(page: Page) -> monitor_inventory::Inventory {
+    if page == Page::Desks {
+        app::with(|app| monitor_inventory::Inventory::project(app.display_inventory())).unwrap_or_default()
+    } else {
+        monitor_inventory::Inventory::default()
+    }
 }
 
 fn window_seen(window: &NSWindow) -> bool {
@@ -496,8 +507,9 @@ impl Ui {
         if page != Page::Library {
             self.wall.clear_calendar();
         }
+        let inventory = visible_monitor_inventory(page);
         let subtitle = if page == Page::Desks {
-            desks::summary(&self.library)
+            inventory.summary()
         } else if page == Page::Library {
             let summary = state::visible_media_summary(&self.library.items, &visible);
             let name =
@@ -528,7 +540,7 @@ impl Ui {
             Page::Library => objc2::rc::autoreleasepool(|_| {
                 self.wall.reload(&self.library, &self.filter, &visible, self.selected, theme);
             }),
-            Page::Desks => self.pages.desks.sync(&self.library, theme, &self.actions),
+            Page::Desks => self.pages.desks.sync(&self.library, &inventory, theme, &self.actions),
             Page::Stage => {
                 if let Some(index) = self.selected {
                     self.pages.stage.show(&self.library, &visible, index);

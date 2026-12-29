@@ -3,6 +3,8 @@ pub(crate) mod default_screen;
 pub mod desktop;
 pub mod detect;
 pub mod hotkeys;
+pub(crate) mod multi_display;
+pub(crate) mod multi_display_planner;
 pub mod observe;
 pub mod pointer;
 pub mod power;

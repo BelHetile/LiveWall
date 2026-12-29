@@ -39,6 +39,7 @@ use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
+mod display_inventory;
 mod persistence;
 mod playlists;
 mod privacy;
@@ -260,6 +261,7 @@ pub struct App {
     screen_locked: bool,
     screensaver: bool,
     displays: usize,
+    display_inventory: display_inventory::DisplayInventoryCache,
     low_power: bool,
     limited_power: bool,
     thermal_hot: bool,
@@ -739,6 +741,7 @@ impl App {
             screen_locked: false,
             screensaver: false,
             displays: if inert { 0 } else { system::online_display_count() },
+            display_inventory: display_inventory::DisplayInventoryCache::default(),
             low_power: !inert && system::low_power_mode(),
             limited_power: !inert && crate::platform::power::limited(),
             thermal_hot: !inert && system::thermal_hot(),
@@ -806,6 +809,7 @@ impl App {
         app.sync_playlist_hotkeys();
         app.refresh_scene_files();
         app.verdict = rules::evaluate(&app.detect(), &rules::Config::from_settings(&app.settings));
+        app.refresh_display_inventory(false);
         app.sync(false);
         app.refresh_active_references();
         app.refresh_rules();
@@ -836,6 +840,7 @@ impl App {
         self.sync_playlist_hotkeys();
         self.refresh_scene_files();
         self.verdict = rules::evaluate(&self.detect(), &rules::Config::from_settings(&self.settings));
+        self.refresh_display_inventory(false);
         self.sync(false);
         self.refresh_active_references();
         self.refresh_rules();
@@ -868,7 +873,10 @@ impl App {
             }
             Event::StorageProgress { id } => self.storage_progress(id),
             Event::StorageMigrationDone { id, outcome } => self.finish_storage_migration(id, outcome),
-            Event::PersistenceRecovery => self.freeze_persistence(),
+            Event::PersistenceRecovery => {
+                self.freeze_persistence();
+                self.refresh_display_inventory(true);
+            }
             Event::ToolsInstallDone { response, reply } => {
                 self.pending_tool_installs = self.pending_tool_installs.saturating_sub(1);
                 let _ = reply.send(response);
@@ -1088,6 +1096,7 @@ impl App {
             Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token, &self.library),
             Event::DisplayChanged => self.on_display_changed(),
             Event::SpacesChanged => {
+                self.refresh_display_inventory(false);
                 self.refresh_active_references();
                 self.sync(true);
                 self.refresh_rules();
@@ -1122,6 +1131,7 @@ impl App {
             Event::ScreenLocked => self.on_screen_locked(),
             Event::ScreenUnlocked => self.on_screen_unlocked(),
             Event::SystemWake => {
+                self.refresh_display_inventory(true);
                 self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
                 if !self.persistence.privacy_recovery_required() {
@@ -1141,12 +1151,14 @@ impl App {
         if self.settings.privacy.lock_on_display && connected {
             self.lock();
         }
+        self.refresh_display_inventory(false);
         self.sync(false);
         self.refresh_rules();
     }
 
     fn on_display_asleep(&mut self, asleep: bool) {
         self.display_asleep = asleep;
+        self.refresh_display_inventory(asleep);
         if asleep && self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
@@ -1159,6 +1171,7 @@ impl App {
 
     fn on_screensaver(&mut self, active: bool) {
         self.screensaver = active;
+        self.refresh_display_inventory(active);
         if active && self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
@@ -1167,6 +1180,7 @@ impl App {
 
     fn on_screen_locked(&mut self) {
         self.screen_locked = true;
+        self.refresh_display_inventory(true);
         if self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
@@ -1176,6 +1190,7 @@ impl App {
 
     fn on_screen_unlocked(&mut self) {
         self.screen_locked = false;
+        self.refresh_display_inventory(false);
         if self.persistence.privacy_recovery_required() {
             return;
         }
@@ -2644,6 +2659,35 @@ impl App {
 
     pub fn paths(&self) -> &Paths {
         return &self.paths;
+    }
+
+    fn display_inventory_action(&self) -> display_inventory::InventoryAction {
+        display_inventory::InventoryFacts {
+            native_profile: !cfg!(any(test, feature = "test-support"))
+                && !crate::update_identity::production_overrides(),
+            staging: self.is_staging(),
+            install_reserved: self.update_install_reserved(),
+            storage_or_recovery: self.storage_busy(),
+            stopped: self.stopped,
+            display_asleep: self.display_asleep,
+            screen_locked: self.screen_locked,
+            screensaver: self.screensaver,
+        }
+        .action()
+    }
+
+    /// Only actual existing startup/topology/session lifecycle events refresh
+    /// the cache. A UI redraw, query, playback frame or timer never samples
+    /// native monitor/Space identity. This is diagnostic only in this phase.
+    fn refresh_display_inventory(&mut self, continuity_lost: bool) {
+        let action = self.display_inventory_action();
+        if self.display_inventory.refresh(action, continuity_lost, self.mtm) {
+            crate::ui::changed();
+        }
+    }
+
+    pub(crate) fn display_inventory(&self) -> Option<&crate::platform::multi_display::Capture> {
+        self.display_inventory.visible(self.display_inventory_action())
     }
 
     pub fn desktops(&self) -> (Vec<String>, usize) {

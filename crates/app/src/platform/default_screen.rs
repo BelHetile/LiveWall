@@ -299,6 +299,7 @@ unsafe extern "C" {
         out: *mut Buffer,
     ) -> i32;
     fn lw_default_set(pid: i32, request: *const u8, length: usize) -> i32;
+    fn lw_multi_display_snapshot(pid: i32, out: *mut Buffer) -> i32;
 }
 
 fn wire<T: DeserializeOwned>(call: impl FnOnce(*mut Buffer) -> i32) -> Option<T> {
@@ -357,6 +358,19 @@ fn server_pid() -> Option<i32> {
     let mut bytes = Vec::new();
     child.stdout.take()?.take(32).read_to_end(&mut bytes).ok()?;
     parse_pid(&bytes)
+}
+
+/// Read-only all-screen snapshot wire; never calls the static setter. The
+/// adapter interprets category-only refusals and process-local epochs.
+pub(super) fn read_multi_display<T: DeserializeOwned>(_mtm: MainThreadMarker) -> Option<T> {
+    if !allowed() {
+        return None;
+    }
+    // A missing targeted WindowServer epoch is a refusal, never a fallback
+    // witness. Native code can classify it without any wallpaper/media reads.
+    let pid = server_pid().unwrap_or(0);
+    // SAFETY: typed main-thread token, initialized bounded native output.
+    wire::<T>(|out| unsafe { lw_multi_display_snapshot(pid, out) })
 }
 
 fn parse_pid(bytes: &[u8]) -> Option<i32> {

@@ -2584,5 +2584,81 @@
 	<string>Используется плейлист по умолчанию. Выберите настройку для неназначенных рабочих столов основного экрана, чтобы изменить перемешивание.</string>
 	<key>Controls the current desktop on the primary display.</key>
 	<string>Управляет текущим рабочим столом основного экрана.</string>
+	<key>Backing pixels: %ld × %ld · Scale %@</key>
+	<string>Пиксели буфера: %ld × %ld · Масштаб %@</string>
+	<key>Display identity could not be verified.</key>
+	<string>Не удалось проверить идентификатор экрана.</string>
+	<key>Display inventory exceeds the observation limit.</key>
+	<string>Количество экранов превышает предел наблюдения.</string>
+	<key>Mirrored displays cannot be verified independently.</key>
+	<string>Дублируемые экраны нельзя проверить независимо.</string>
+	<key>A display is asleep; inventory is unavailable.</key>
+	<string>Один из экранов спит; список экранов недоступен.</string>
+	<key>An inactive display prevents a complete inventory.</key>
+	<string>Неактивный экран не позволяет получить полный список.</string>
+	<key>Screen lock state could not be verified.</key>
+	<string>Не удалось проверить состояние блокировки экрана.</string>
+	<key>Display inventory is unavailable while the screen is locked.</key>
+	<string>Список экранов недоступен, пока экран заблокирован.</string>
+	<key>Display session authority could not be verified.</key>
+	<string>Не удалось проверить полномочия текущего сеанса экранов.</string>
+	<key>Space topology could not be verified.</key>
+	<string>Не удалось проверить структуру рабочих пространств.</string>
+	<key>Display topology changed during observation.</key>
+	<string>Конфигурация экранов изменилась во время проверки.</string>
+	<key>Display inventory could not be verified.</key>
+	<string>Не удалось проверить список экранов.</string>
+	<key>Display observation authority is unavailable.</key>
+	<string>Подтверждённое наблюдение экранов недоступно.</string>
+	<key>Display inventory is unavailable.</key>
+	<string>Список экранов недоступен.</string>
+	<key>Display geometry is unavailable.</key>
+	<string>Геометрия экрана недоступна.</string>
+	<key>Space inventory exceeds the observation limit.</key>
+	<string>Количество рабочих пространств превышает предел наблюдения.</string>
+	<key>Space metadata could not be verified.</key>
+	<string>Не удалось проверить сведения о рабочем пространстве.</string>
+	<key>Space identity is ambiguous.</key>
+	<string>Идентификатор рабочего пространства неоднозначен.</string>
+	<key>User Space identity could not be verified.</key>
+	<string>Не удалось проверить идентификатор пользовательского рабочего пространства.</string>
+	<key>A Space identity is shared across displays.</key>
+	<string>Идентификатор рабочего пространства используется несколькими экранами.</string>
+	<key>No user desktops detected.</key>
+	<string>Пользовательские рабочие столы не обнаружены.</string>
+	<key>Primary display renderer only</key>
+	<string>Рендеринг только на основном экране</string>
+	<key>Detected only · Secondary rendering unavailable</key>
+	<string>Только обнаружен · Рендеринг на дополнительном экране недоступен</string>
+	<key>Physical display observed; Space topology unavailable.</key>
+	<string>Физический экран обнаружен; структура рабочих пространств недоступна.</string>
+	<key>Current user desktop verified</key>
+	<string>Текущий пользовательский рабочий стол проверен</string>
+	<key>Current Space identity unavailable (default only)</key>
+	<string>Идентификатор текущего пространства недоступен (только по умолчанию)</string>
+	<key>No active user desktop</key>
+	<string>Нет активного пользовательского рабочего стола</string>
+	<key>Display count unavailable</key>
+	<string>Количество экранов недоступно</string>
+	<key>Connected displays: %ld</key>
+	<string>Подключено экранов: %ld</string>
+	<key>Primary display only · %@ · Local Lock Preview</key>
+	<string>Только основной экран · %@ · Локальный предпросмотр блокировки</string>
+	<key>Display inventory has not been verified.</key>
+	<string>Список экранов не проверен.</string>
+	<key>Detected displays are listed for information. Rendering and assignments remain primary-display only.</key>
+	<string>Обнаруженные экраны показаны для сведения. Рендеринг и назначения доступны только на основном экране.</string>
+	<key>Some display topologies could not be verified. No secondary display assignments are enabled.</key>
+	<string>Не удалось проверить конфигурацию некоторых экранов. Назначения на дополнительные экраны недоступны.</string>
+	<key>One physical display observed; Space topology unavailable.</key>
+	<string>Обнаружен один физический экран; структура рабочих пространств недоступна.</string>
+	<key>Display Inventory</key>
+	<string>Список экранов</string>
+	<key>Primary display</key>
+	<string>Основной экран</string>
+	<key>Display %ld</key>
+	<string>Экран %ld</string>
+	<key>Observed user desktops: %ld</key>
+	<string>Обнаружено пользовательских рабочих столов: %ld</string>
 </dict>
 </plist>

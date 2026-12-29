@@ -308,6 +308,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         app.rotation.stop();
         app.engine.clear_static_baseline_plan();
         app.stop_reference_checks();
+        app.refresh_display_inventory(true);
         app.sync_menu();
         crate::ui::changed();
         Ok(token)
@@ -455,6 +456,7 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
             app.restart_rotation();
             app.refresh_active_references();
         }
+        app.refresh_display_inventory(false);
         app.sync_menu();
         crate::ui::changed();
         true

@@ -371,6 +371,7 @@ mod tests {
         ("ui/knobs.rs", include_str!("ui/knobs.rs")),
         ("ui/library_actions.rs", include_str!("ui/library_actions.rs")),
         ("ui/menus.rs", include_str!("ui/menus.rs")),
+        ("ui/monitor_inventory.rs", include_str!("ui/monitor_inventory.rs")),
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/palette.rs", include_str!("ui/palette.rs")),
         ("ui/playlist_editor.rs", include_str!("ui/playlist_editor.rs")),

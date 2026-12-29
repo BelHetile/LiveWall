@@ -405,7 +405,7 @@ fn entries(library: &Library) -> Vec<Entry> {
     let loading = if jobs > 0.0 { format!("{:.0}%", done / jobs * 100.0) } else { String::new() };
     let mut entries = vec![
         page(Page::Library, "All Wallpapers", count(library.items.len()), "photo.on.rectangle"),
-        page(Page::Desks, "On Screen Now", count(library.desktops), "display"),
+        page(Page::Desks, "On Screen Now", String::new(), "display"),
         page(Page::Workshop, "Workshop", loading, "square.grid.3x3.topleft.filled"),
         Entry::new(Place::Folders, crate::i18n::tr("Folders"), String::new(), "folder"),
     ];

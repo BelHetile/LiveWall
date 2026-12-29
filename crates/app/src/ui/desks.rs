@@ -12,6 +12,7 @@ use objc2_foundation::NSArray;
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
 use crate::i18n::{text, tr, trf};
+use crate::ui::monitor_inventory::{Inventory, Panel};
 use crate::ui::palette::Theme;
 use crate::ui::player;
 use crate::ui::state::{NATIVE_LOCK_UNAVAILABLE, Scope, ScopeTicket, desktop_name};
@@ -373,6 +374,7 @@ pub struct GridIvars {
     scroll: Retained<NSScrollView>,
     document: Retained<widgets::Flipped>,
     cards: RefCell<Vec<Retained<DeskView>>>,
+    inventory: Panel,
     width: Cell<CGFloat>,
 }
 
@@ -397,6 +399,7 @@ impl DeskGrid {
         for card in self.ivars().cards.borrow_mut().drain(..) {
             card.removeFromSuperview();
         }
+        self.ivars().inventory.clear();
         self.ivars().document.setFrameSize(CGSize::ZERO);
     }
 
@@ -414,7 +417,9 @@ impl DeskGrid {
         scroll.setAutomaticallyAdjustsContentInsets(true);
         let document = widgets::Flipped::new(mtm);
         scroll.setDocumentView(Some(&document));
-        let ivars = GridIvars { scroll, document, cards: RefCell::new(Vec::new()), width: Cell::new(0.0) };
+        let inventory = Panel::new(mtm);
+        document.addSubview(&inventory.view);
+        let ivars = GridIvars { scroll, document, cards: RefCell::new(Vec::new()), inventory, width: Cell::new(0.0) };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.addSubview(&this.ivars().scroll);
@@ -436,8 +441,9 @@ impl DeskGrid {
         }
     }
 
-    pub fn sync(&self, library: &Library, theme: &Theme, actions: &AnyObject) {
+    pub fn sync(&self, library: &Library, inventory: &Inventory, theme: &Theme, actions: &AnyObject) {
         let ivars = self.ivars();
+        let changed_inventory = ivars.inventory.sync(inventory, theme);
         let wanted = targets(library, false);
         let fits = ivars.cards.borrow().len() == wanted.len()
             && ivars.cards.borrow().iter().zip(&wanted).all(|(card, target)| {
@@ -458,7 +464,7 @@ impl DeskGrid {
             card.paint(theme);
             card.sync(library);
         }
-        self.arrange(!fits);
+        self.arrange(!fits || changed_inventory);
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -470,6 +476,15 @@ impl DeskGrid {
         }
         ivars.width.set(room.width);
         let cards = ivars.cards.borrow();
+        // Match the existing minimum card/document width during transient
+        // zero-width layout; the stack's inner label width is never negative.
+        let panel_width = (room.width - PADDING * 2.0).max(MIN_CARD);
+        let panel_height = ivars.inventory.height(panel_width);
+        ivars
+            .inventory
+            .view
+            .setFrame(CGRect::new(CGPoint::new(PADDING, PADDING), CGSize::new(panel_width, panel_height)));
+        let card_top = PADDING + if panel_height > 0.0 { panel_height + GAP } else { 0.0 };
         let usable = (room.width - PADDING * 2.0).max(MIN_CARD);
         let columns = ((usable + GAP) / (MIN_CARD + GAP)).floor().clamp(1.0, 3.0);
         let width = ((usable - GAP * (columns - 1.0)) / columns).min(MAX_CARD);
@@ -478,11 +493,11 @@ impl DeskGrid {
         let columns = columns as usize;
         for (position, card) in cards.iter().enumerate() {
             let (column, row) = ((position % columns) as CGFloat, (position / columns) as CGFloat);
-            let origin = CGPoint::new(left + column * (width + GAP), PADDING + row * (height + GAP));
+            let origin = CGPoint::new(left + column * (width + GAP), card_top + row * (height + GAP));
             card.setFrame(CGRect::new(origin, CGSize::new(width, height)));
         }
         let rows = cards.len().div_ceil(columns) as CGFloat;
-        let total = PADDING + rows * (height + GAP) + player::ROOM;
+        let total = card_top + rows * (height + GAP) + player::ROOM;
         ivars.document.setFrameSize(CGSize::new(room.width, total));
     }
 }
@@ -561,14 +576,6 @@ impl Shelf {
         }
         widgets::reveal(&self.view, on);
     }
-}
-
-pub fn summary(library: &Library) -> String {
-    let count = i64::try_from(library.desktops).unwrap_or(0);
-    return crate::i18n::trf(
-        "Primary display only · Desktops: %ld · Local Lock Preview",
-        &[crate::i18n::Arg::Int(count)],
-    );
 }
 
 #[cfg(test)]
