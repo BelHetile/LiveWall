@@ -3093,22 +3093,29 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
-        let _ = self.queue_thumbnail(item, 0, true);
+        let _ = self.queue_thumbnail(item, 0, true, None);
     }
 
     pub fn thumbnail_demand(&self, ids: &[ItemId]) {
         self.pending_thumbnails.borrow_mut().demand(ids);
     }
 
-    pub(crate) fn request_thumbnail(&self, item: &Item) -> thumb::Admission {
-        self.queue_thumbnail(item, 0, false)
+    pub(crate) fn request_thumbnail(&self, item: &Item, live_position: usize) -> thumb::Admission {
+        self.queue_thumbnail(item, 0, false, Some(live_position))
     }
 
-    fn queue_thumbnail(&self, item: &Item, retry: u8, essential: bool) -> thumb::Admission {
+    fn queue_thumbnail(
+        &self,
+        item: &Item,
+        retry: u8,
+        essential: bool,
+        live_position: Option<usize>,
+    ) -> thumb::Admission {
         use thumb::Admission;
         if self.mutation_busy()
             || item.availability == crate::model::Availability::Unavailable
-            || !self.source_path_available(item.id)
+            || !live_position
+                .map_or_else(|| self.source_path_available(item.id), |at| self.source_path_available_at(at, item))
         {
             return Admission::Unavailable;
         }
@@ -3142,7 +3149,7 @@ impl App {
                 && let Some(item) = self.library.items.iter().find(|item| item.id == id)
                 && (self.is_unlocked() || !self.library.is_private(item))
             {
-                let _ = self.queue_thumbnail(item, 0, true);
+                let _ = self.queue_thumbnail(item, 0, true, None);
             }
             crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Recheck);
             return;
@@ -3169,7 +3176,7 @@ impl App {
                     && (self.is_unlocked() || !self.library.is_private(item))
                     && let Some(retry) = rendered.request.next_retry(item)
                 {
-                    let _ = self.queue_thumbnail(item, retry, essential);
+                    let _ = self.queue_thumbnail(item, retry, essential, None);
                     true
                 } else {
                     false

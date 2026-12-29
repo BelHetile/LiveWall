@@ -775,6 +775,10 @@ impl Ui {
                 }
                 return;
             }
+            // App::with holds the live model borrow for this entire batch.
+            // Index only requested UUIDs; never reuse the redacted UI ordinal
+            // or carry a live row lookup across an App mutation.
+            let live = artwork::BatchPositions::from_rows(&batch, app.library().items.iter().map(|item| item.id));
             for id in &batch {
                 if !self.artwork.wants(*id) {
                     continue;
@@ -790,15 +794,15 @@ impl Ui {
                 let projected = &mut self.library.items[index];
                 // Recheck the live visible model and source revision before
                 // reading a cache, even if a stale viewport callback survived.
-                let item = app
-                    .library()
-                    .items
-                    .iter()
-                    .find(|item| item.id == *id)
-                    .filter(|item| app.is_unlocked() || !app.library().is_private(item))
-                    .filter(|item| projected.artwork_source() == crate::media::thumb::ArtworkSource::from_item(item));
-                let read = if let Some(item) = item {
-                    self.thumbs.read(app, item)
+                let item = live
+                    .position(*id)
+                    .and_then(|at| app.library().items.get(at).map(|item| (at, item)))
+                    .filter(|(_, item)| item.id == *id && (app.is_unlocked() || !app.library().is_private(item)))
+                    .filter(|(_, item)| {
+                        projected.artwork_source() == crate::media::thumb::ArtworkSource::from_item(item)
+                    });
+                let read = if let Some((at, item)) = item {
+                    self.thumbs.read(app, item, at)
                 } else {
                     self.thumbs.remove(*id);
                     view::ThumbRead::Unavailable

@@ -134,6 +134,46 @@ impl Projection {
         self.retained.clear();
     }
 }
+/// A short-lived lookup of only a hydration batch's requested IDs in the
+/// actual App library. No visible projection ordinal, no cached authority.
+/// Continue through all rows so even a late duplicate remains ambiguous.
+#[derive(Clone, Copy)]
+enum BatchEntry {
+    Missing,
+    Unique(usize),
+    Ambiguous,
+}
+
+#[derive(Default)]
+pub(super) struct BatchPositions {
+    entries: HashMap<ItemId, BatchEntry>,
+}
+
+impl BatchPositions {
+    pub fn from_rows(ids: &[ItemId], rows: impl IntoIterator<Item = ItemId>) -> Self {
+        if ids.is_empty() || ids.len() > BATCH {
+            return Self::default();
+        }
+        let mut entries: HashMap<_, _> = ids.iter().copied().map(|id| (id, BatchEntry::Missing)).collect();
+        for (index, id) in rows.into_iter().enumerate() {
+            if let Some(entry) = entries.get_mut(&id) {
+                *entry = match *entry {
+                    BatchEntry::Missing => BatchEntry::Unique(index),
+                    BatchEntry::Unique(_) | BatchEntry::Ambiguous => BatchEntry::Ambiguous,
+                };
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn position(&self, id: ItemId) -> Option<usize> {
+        match self.entries.get(&id)? {
+            BatchEntry::Unique(index) => Some(*index),
+            BatchEntry::Missing | BatchEntry::Ambiguous => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Demand {
     ids: Vec<ItemId>,
@@ -292,6 +332,44 @@ mod tests {
             assert_eq!(loaded, wanted);
             assert!(!queue.set(wanted));
         }
+    }
+
+    #[test]
+    fn live_batch_positions_visit_library_once_and_retain_only_requested_ids() {
+        use std::cell::Cell;
+        for count in [128usize, 512, 1000] {
+            let mut rows: Vec<_> = (1..=count).map(|id| ItemId::from_u128(u128::try_from(id).unwrap())).collect();
+            let wanted = rows[count - BATCH..].to_vec();
+            for _ in 0..2 {
+                let visited = Cell::new(0);
+                let found = BatchPositions::from_rows(
+                    &wanted,
+                    rows.iter().copied().inspect(|_| visited.set(visited.get() + 1)),
+                );
+                assert_eq!(visited.get(), count);
+                assert_eq!(found.entries.len(), BATCH);
+                for id in &wanted {
+                    assert_eq!(found.position(*id), rows.iter().position(|row| row == id));
+                }
+                assert_eq!(found.position(ItemId::from_u128(1)), None);
+                rows.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn live_batch_positions_refuse_missing_late_duplicates_and_malformed_demand() {
+        let [first, repeated, missing, unrelated] = [1, 2, 3, 4].map(ItemId::from_u128);
+        let rows = [repeated, first, unrelated, repeated, repeated];
+        let found = BatchPositions::from_rows(&[first, repeated, repeated, missing], rows);
+        assert_eq!(found.entries.len(), 3);
+        assert_eq!(found.position(first), Some(1));
+        assert_eq!(found.position(repeated), None);
+        assert_eq!(found.position(missing), None);
+        assert_eq!(found.position(unrelated), None);
+        let over = BatchPositions::from_rows(&[first; BATCH + 1], rows);
+        assert!(over.entries.is_empty());
+        assert_eq!(over.position(first), None);
     }
 
     #[test]

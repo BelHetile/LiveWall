@@ -687,6 +687,13 @@ impl Default for Library {
 }
 
 impl Library {
+    /// Match an already borrowed current row, not a detached copy with the
+    /// same ID or an ordinal from an old/redacted projection. This is only
+    /// identity within the caller's borrow; it grants no filesystem access.
+    pub(crate) fn same_item_at(&self, position: usize, item: &Item) -> Option<&Item> {
+        self.items.get(position).filter(|live| std::ptr::eq(*live, item))
+    }
+
     pub fn is_locked_folder(&self, folder: Option<FolderId>) -> bool {
         return folder.is_some_and(|id| self.folders.iter().any(|candidate| candidate.id == id && candidate.locked));
     }
@@ -1598,6 +1605,27 @@ mod tests {
         let text = serde_json::to_string(&item).expect("serialize");
         let back: Item = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(item, back);
+    }
+
+    #[test]
+    fn same_item_at_refuses_detached_copies_and_old_ordinals_after_reordering() {
+        let mut library = Library { items: vec![sample_item(), sample_item()], ..Library::default() };
+        let saved = library.items[0].clone();
+        let same_revision = library.items[0].clone();
+        let live = &library.items[0];
+        assert!(library.same_item_at(0, live).is_some());
+        assert!(library.same_item_at(1, live).is_none());
+        assert!(library.same_item_at(0, &same_revision).is_none());
+        assert!(library.same_item_at(usize::MAX, live).is_none());
+        library.items.swap(0, 1);
+        let moved = &library.items[1];
+        assert_eq!(moved.id, saved.id);
+        assert!(library.same_item_at(1, moved).is_some());
+        assert!(library.same_item_at(0, moved).is_none());
+        assert!(library.same_item_at(1, &saved).is_none());
+        library.items[1].media_revision = Some(Uuid::new_v4());
+        assert!(library.same_item_at(1, &saved).is_none());
+        assert!(library.same_item_at(1, &library.items[1]).is_some());
     }
 
     fn sample_item() -> Item {

@@ -1054,16 +1054,28 @@ impl App {
         self.references.lock_intent = None;
     }
 
+    fn source_access_open(&self) -> bool {
+        !self.update_recovery_held() && self.verify_staging_paths() && !self.storage_busy()
+    }
+
     pub fn source_path_available(&self, id: ItemId) -> bool {
-        if self.update_recovery_held() || !self.verify_staging_paths() {
-            return false;
-        }
-        if self.storage_busy() {
-            return false;
-        }
-        let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
-            return false;
-        };
+        self.source_access_open()
+            && self
+                .library
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .is_some_and(|item| self.current_item_source_available(item))
+    }
+
+    // Only the already borrowed live row from this App can bypass the linear
+    // UUID lookup. All other authorization and physical checks run afresh.
+    pub(crate) fn source_path_available_at(&self, position: usize, item: &Item) -> bool {
+        self.source_access_open()
+            && self.library.same_item_at(position, item).is_some_and(|item| self.current_item_source_available(item))
+    }
+
+    fn current_item_source_available(&self, item: &Item) -> bool {
         if self.is_staging() && (item.is_external() || item.kind != ItemKind::Image || self.library.is_private(item)) {
             return false;
         }

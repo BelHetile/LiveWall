@@ -498,8 +498,11 @@ impl Thumbs {
         metrics.evicted = self.evicted;
     }
 
-    fn directory(app: &App, item: &model::Item) -> Option<PathBuf> {
-        if !source_available(item.is_external(), item.availability) || !app.source_path_available(item.id) {
+    fn directory(app: &App, item: &model::Item, live_position: Option<usize>) -> Option<PathBuf> {
+        if !source_available(item.is_external(), item.availability)
+            || !live_position
+                .map_or_else(|| app.source_path_available(item.id), |at| app.source_path_available_at(at, item))
+        {
             return None;
         }
         app.paths().owned_cache_dir(DirKind::Thumbs, app.library().visibility(item)).ok()
@@ -509,7 +512,7 @@ impl Thumbs {
         if !self.images.contains_key(&item.id) {
             return None;
         }
-        let stamp = Self::directory(app, item).and_then(|directory| thumbnail_stamp(&directory, item).ok());
+        let stamp = Self::directory(app, item, None).and_then(|directory| thumbnail_stamp(&directory, item).ok());
         if let Some(cached) = self.images.get(&item.id)
             && stamp.as_ref() == Some(&cached.stamp)
         {
@@ -519,8 +522,8 @@ impl Thumbs {
         None
     }
 
-    pub fn read(&mut self, app: &App, item: &model::Item) -> ThumbRead {
-        let Some(directory) = Self::directory(app, item) else {
+    pub fn read(&mut self, app: &App, item: &model::Item, live_position: usize) -> ThumbRead {
+        let Some(directory) = Self::directory(app, item, Some(live_position)) else {
             self.remove(item.id);
             return ThumbRead::Unavailable;
         };
@@ -531,7 +534,7 @@ impl Thumbs {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     return ThumbRead::Unavailable;
                 }
-                match app.request_thumbnail(item) {
+                match app.request_thumbnail(item, live_position) {
                     thumb::Admission::Pending => return ThumbRead::Pending,
                     thumb::Admission::Deferred => return ThumbRead::Deferred,
                     // The importer may have published between our stat and
@@ -555,7 +558,7 @@ impl Thumbs {
         let Some((image, bytes)) = load_thumbnail(&stamp.file) else { return ThumbRead::Unavailable };
         // A replaced cache directory/leaf or source must not become visible
         // merely because its previous file was valid at the start of decode.
-        if Self::directory(app, item).as_ref() != Some(&directory)
+        if Self::directory(app, item, Some(live_position)).as_ref() != Some(&directory)
             || thumbnail_stamp(&directory, item).ok().as_ref() != Some(&stamp)
         {
             return ThumbRead::Unavailable;
