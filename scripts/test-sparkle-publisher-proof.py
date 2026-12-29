@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Synthetic validator receipt and raw signer tests. No real signing or archive parser."""
+import base64
+import hashlib
+import importlib.util
+import io
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+import zipfile
+
+sys.dont_write_bytecode = True
+import sparkle_publisher_proof as policy
+from sparkle_target_digest import TargetDigestError, TargetProof
+
+SPEC = importlib.util.spec_from_file_location("sparkle_appcast_fixture",
+                                              pathlib.Path(__file__).with_name("sparkle-appcast.py"))
+appcast = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(appcast)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class PublisherProofTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="livewall-publisher-proof-fixture-")
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+        self.candidate = self.root / "candidate"
+        self.signer = self.root / "signer"
+        self.candidate.mkdir()
+        self.signer.mkdir()
+        self.archive = b"synthetic raw bytes, deliberately not a ZIP"
+        self.dmg = b"synthetic raw disk image, not mountable"
+        (self.candidate / policy.ARCHIVE).write_bytes(self.archive)
+        (self.candidate / policy.DMG).write_bytes(self.dmg)
+        (self.candidate / policy.NOTES).write_bytes(b"synthetic notes")
+        (self.candidate / policy.SUMS).write_bytes(
+            f"{sha(self.archive)}  {policy.ARCHIVE}\n{sha(self.dmg)}  {policy.DMG}\n".encode("ascii"))
+        (self.signer / policy.ARCHIVE).write_bytes(self.archive)
+        self.context = {
+            "repository": policy.REPOSITORY, "sourceCommit": "12" * 20,
+            "runID": "101", "runAttempt": "1", "tag": "v2.4.0", "build": "108",
+            "publicKey": base64.b64encode(b"p" * 32).decode("ascii"),
+        }
+        # The provider digest is separate from the independently measured raw hash.
+        self.refs = [[name, str(index), sha(name.encode())]
+                     for index, name in enumerate(policy.FILE_LIMITS, start=1)]
+        self.target = TargetProof({"bundleCDHash": "1" * 40, "executableSHA256": "2" * 64},
+                                  sha(self.archive), len(self.archive))
+        self.path = self.root / "validated-release-proof.json"
+        self.digest = policy.create_publisher_proof(self.candidate, self.path, self.context, self.refs,
+                                                    self.target, sha(self.dmg), "15.0")
+        self.original = self.path.read_bytes()
+        runner = patch.object(subprocess, "run", side_effect=AssertionError("native execution forbidden"))
+        runner.start()
+        self.addCleanup(runner.stop)
+        archive_reader = patch.object(zipfile, "ZipFile", side_effect=AssertionError("ZIP parser forbidden"))
+        archive_reader.start()
+        self.addCleanup(archive_reader.stop)
+
+    def verify(self, *, all_files=False, digest=None, context=None, refs=None):
+        return policy.verify_publisher_proof(self.path, self.digest if digest is None else digest,
+                                            self.context if context is None else context,
+                                            self.refs if refs is None else refs,
+                                            self.candidate if all_files else self.signer,
+                                            all_files=all_files)
+
+    def test_exact_receipt_validates_only_raw_zip_at_signer_and_all_bytes_at_publisher(self):
+        raw = self.verify()
+        full = self.verify(all_files=True)
+        self.assertEqual(raw, full)
+        self.assertEqual(raw.target, self.target)
+        self.assertEqual(raw.manual_proof, {**self.target.fields, "archiveSHA256": sha(self.archive),
+                                           "dmgSHA256": sha(self.dmg)})
+        # Signer has no DMG, manifest, notes or extracted app at all.
+        self.assertEqual([entry.name for entry in self.signer.iterdir()], [policy.ARCHIVE])
+        self.assertEqual(self.digest, sha(self.path.read_bytes()))
+
+    def test_malformed_refs_context_and_proof_digest_refused(self):
+        for row in ([], self.refs[:-1], [*self.refs, self.refs[0]],
+                    [[policy.ARCHIVE, "01", "a" * 64], *self.refs[1:]],
+                    [[policy.ARCHIVE, "1x", "a" * 64], *self.refs[1:]],
+                    [[policy.ARCHIVE, str(1 << 53), "a" * 64], *self.refs[1:]],
+                    [[policy.ARCHIVE, self.refs[1][1], "a" * 64], *self.refs[1:]],
+                    [[policy.ARCHIVE, "1", "0" * 64], *self.refs[1:]]):
+            with self.assertRaises(TargetDigestError):
+                self.verify(refs=row)
+        for key, changed in (("sourceCommit", "34" * 20), ("runID", "102"), ("runAttempt", "2"),
+                             ("tag", "v2.4.1"), ("build", "109"),
+                             ("publicKey", base64.b64encode(b"q" * 32).decode("ascii"))):
+            with self.assertRaises(TargetDigestError):
+                self.verify(context={**self.context, key: changed})
+        with self.assertRaises(TargetDigestError):
+            self.verify(digest="9" * 64)
+
+    def test_malformed_receipt_even_with_recomputed_expected_hash(self):
+        for mutation in (
+            lambda v: v.update(extra="fixture"),
+            lambda v: v.update(schema="fixture"),
+            lambda v: v.update(policy="fixture"),
+            lambda v: v.update(feedURL="https://example.invalid"),
+            lambda v: v.update(minimumSystemVersion="14.9"),
+            lambda v: v["files"].update({"../fixture": {}}),
+            lambda v: v["files"][policy.ARCHIVE].update(size=True),
+            lambda v: v["files"][policy.ARCHIVE].update(size=0),
+            lambda v: v["files"][policy.ARCHIVE].update(size=policy.MAX_ARCHIVE + 1),
+            lambda v: v["files"][policy.ARCHIVE].update(sha256="0" * 64),
+            lambda v: v["files"][policy.ARCHIVE].update(artifactID="9"),
+            lambda v: v["files"][policy.ARCHIVE].update(artifactDigest="f" * 64),
+            lambda v: v["manualProof"].update(archiveSHA256="3" * 64),
+            lambda v: v["manualProof"].update(bundleCDHash="4" * 39),
+            lambda v: v["manualProof"].update(dmgSHA256="5" * 64),
+            lambda v: v["context"].update(extra="fixture"),
+        ):
+            value = json.loads(self.original)
+            mutation(value)
+            raw = policy.canonical_json(value)
+            self.path.write_bytes(raw)
+            with self.assertRaises(TargetDigestError):
+                self.verify(digest=sha(raw))
+        for raw in (self.original[:-2] + b',"schema":"livewall.publisher-proof.v1"}\n',
+                    self.original + b"\n", b'{"value":NaN}', b"[" * (policy.MAX_PROOF + 1)):
+            self.path.write_bytes(raw)
+            with self.assertRaises(TargetDigestError):
+                self.verify(digest=sha(raw))
+        self.path.write_bytes(self.original)
+        self.verify()
+
+    def test_mutated_raw_archive_and_publisher_only_artifacts_refuse(self):
+        signer_archive = self.signer / policy.ARCHIVE
+        signer_archive.write_bytes(b"!" + self.archive[1:])
+        with self.assertRaises(TargetDigestError):
+            self.verify()
+        signer_archive.write_bytes(self.archive)
+        for name in (policy.ARCHIVE, policy.DMG, policy.NOTES, policy.SUMS):
+            path = self.candidate / name
+            original = path.read_bytes()
+            path.write_bytes(b"!" + original[1:])
+            with self.assertRaises(TargetDigestError):
+                self.verify(all_files=True)
+            path.write_bytes(original)
+        self.verify(all_files=True)
+
+    def test_unexpected_and_aliased_raw_files_refused(self):
+        extra = self.signer / "unexpected"
+        extra.write_bytes(b"fixture")
+        with self.assertRaises(TargetDigestError):
+            self.verify()
+        extra.unlink()
+        archive = self.signer / policy.ARCHIVE
+        backing = self.root / "backing"
+        backing.write_bytes(self.archive)
+        archive.unlink()
+        archive.symlink_to(backing)
+        with self.assertRaises((TargetDigestError, OSError)):
+            self.verify()
+        archive.unlink()
+        archive.hardlink_to(backing)
+        with self.assertRaises(TargetDigestError):
+            self.verify()
+        archive.unlink()
+        archive.write_bytes(self.archive)
+        self.verify()
+
+    def proof_args(self):
+        args = ["sparkle-appcast.py", "--publisher-proof", str(self.path),
+                "--expected-proof-sha256", self.digest, "--candidate-dir", str(self.signer),
+                "--source-commit", self.context["sourceCommit"], "--run-id", self.context["runID"],
+                "--run-attempt", self.context["runAttempt"], "--tag", self.context["tag"],
+                "--expected-build", self.context["build"], "--expected-public-key", self.context["publicKey"]]
+        for row in self.refs:
+            args.extend(["--artifact-ref", *row])
+        return args
+
+    def sign_args(self):
+        return self.proof_args() + [
+            "--sign-tool", str(self.root / "never-executed-synthetic-signer"),
+            "--output", str(self.root / "appcast.xml"), "--previous-build", "107",
+            "--previous-version", "2.3.0", "--previous-tag", appcast.BOOTSTRAP_PRIOR[0],
+            "--previous-commit", appcast.BOOTSTRAP_PRIOR[1],
+        ]
+
+    def test_raw_signing_mode_never_calls_inner_parsers_and_only_known_bootstrap(self):
+        args = self.sign_args()
+        # Public synthetic fixture bytes, never a production key or real signer.
+        fake_seed = base64.b64encode(b"q" * 32)
+        calls = []
+
+        def mocked_tool(command, seed, label):
+            self.assertEqual(seed, fake_seed)
+            calls.append(label)
+            if label == "public key derivation":
+                return self.context["publicKey"].encode("ascii")
+            if label == "archive signing":
+                self.assertEqual(command[-1], str(self.signer / policy.ARCHIVE))
+                return base64.b64encode(b"s" * 64)
+            return b""
+
+        with patch.object(sys, "argv", args), patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(fake_seed))), \
+                patch.object(appcast, "verify_signer"), patch.object(appcast, "run_tool", side_effect=mocked_tool), \
+                patch.object(appcast, "app_info", side_effect=AssertionError("app parser forbidden")), \
+                patch.object(appcast, "compute_target_digest", side_effect=AssertionError("target parser forbidden")), \
+                patch.object(appcast, "verify_manual_install_dmg", side_effect=AssertionError("DMG mount forbidden")), \
+                patch.object(appcast, "validate_zip", side_effect=AssertionError("ZIP parser forbidden")):
+            appcast.main()
+        self.assertEqual(calls, ["public key derivation", "archive signing", "archive verification",
+                                 "appcast signing", "appcast verification"])
+        item = ET.parse(self.root / "appcast.xml").find("channel/item")
+        self.assertEqual(item.findtext(f"{{{appcast.LIVEWALL_NS}}}archiveSHA256"), sha(self.archive))
+        # Invalid bootstrap cannot even access stdin, let alone invoke signer.
+        args[-1] = "34" * 20
+        args[args.index("--output") + 1] = str(self.root / "must-not-create.xml")
+
+        class NoInput:
+            def read(self, _):
+                raise AssertionError("private input access forbidden")
+
+        with patch.object(sys, "argv", args), patch.object(sys, "stdin", SimpleNamespace(buffer=NoInput())), \
+                patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
+            with self.assertRaisesRegex(appcast.Refused, "known bootstrap"):
+                appcast.main()
+        self.assertFalse((self.root / "must-not-create.xml").exists())
+
+    def test_validator_receipt_cli_performs_all_validations_without_private_input(self):
+        output = self.root / "second-proof.json"
+        args = ["sparkle-appcast.py", "--create-publisher-proof", str(output),
+                "--candidate-dir", str(self.candidate), "--app", "synthetic.app",
+                "--official-framework", "Synthetic.framework", "--source-root", "synthetic-source",
+                "--source-commit", self.context["sourceCommit"], "--run-id", self.context["runID"],
+                "--run-attempt", self.context["runAttempt"], "--tag", self.context["tag"],
+                "--expected-build", self.context["build"], "--expected-public-key", self.context["publicKey"]]
+        for row in self.refs:
+            args.extend(["--artifact-ref", *row])
+
+        class NoInput:
+            def read(self, _):
+                raise AssertionError("private input access forbidden")
+
+        with patch.object(sys, "argv", args), patch.object(sys, "stdin", SimpleNamespace(buffer=NoInput())), \
+                patch.object(appcast, "app_info",
+                             return_value=("2.4.0", (2, 4, 0), 108, "15.0",
+                                           self.context["publicKey"], len(self.archive))) as metadata, \
+                patch.object(appcast, "compute_target_digest", return_value=self.target) as digest, \
+                patch.object(appcast, "verify_production_package_layout") as layout, \
+                patch.object(appcast, "verify_manual_install_dmg", return_value=sha(self.dmg)) as dmg, \
+                patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
+            appcast.main()
+            metadata.assert_called_once()
+            digest.assert_called_once()
+            layout.assert_called_once()
+            dmg.assert_called_once()
+        self.assertEqual(output.read_bytes(), self.original)
+
+    def test_existing_prior_requires_exact_asset_identity_and_digest(self):
+        prior = self.root / "prior.xml"
+        prior.write_bytes(b"<rss>synthetic signed-feed bytes</rss>")
+        args = SimpleNamespace(previous_version="2.3.1", previous_tag="v2.3.1",
+                               previous_commit="ab" * 20, previous_build=109,
+                               previous_appcast=prior, previous_asset_id="17",
+                               previous_appcast_sha256=sha(prior.read_bytes()))
+        appcast.check_production_prior(args, (2, 4, 0), 110)
+        args.previous_asset_id = None
+        with self.assertRaises(TargetDigestError):
+            appcast.check_production_prior(args, (2, 4, 0), 110)
+        args.previous_asset_id = "17"
+        prior.write_bytes(b"<rss>changed</rss>")
+        with self.assertRaisesRegex(appcast.Refused, "pinned release asset"):
+            appcast.check_production_prior(args, (2, 4, 0), 110)
+
+    def test_precheck_rejects_combined_app_parser_and_proof_modes(self):
+        with patch.object(sys, "argv", self.proof_args() + ["--check-publisher-proof"]):
+            appcast.main()
+        for extra in (["--app", "synthetic.app"], ["--check-publisher-proof", "--check-publisher-proof-all"],
+                      ["--check-publisher-proof", "--output", "synthetic.xml"]):
+            with patch.object(sys, "argv", self.proof_args() + extra), \
+                    patch.object(appcast, "app_info", side_effect=AssertionError("app parser forbidden")):
+                with self.assertRaises(appcast.Refused):
+                    appcast.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

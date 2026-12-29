@@ -26,8 +26,10 @@ sys.dont_write_bytecode = True
 from sparkle_target_digest import (
     ARCHIVE_FIELD, LIVEWALL_NS, TargetDigestError, compute_target_digest,
     validate_appcast_target_fields, validate_archive_hash, validate_publisher_appcast,
-    validate_target_hashes, verify_archive_unchanged,
+    validate_target_hashes, verify_archive_unchanged, verify_manual_install_dmg,
+    verify_production_package_layout,
 )
+import sparkle_publisher_proof as publisher
 
 BUNDLE_ID = "io.github.belhetile.livewall"
 REPO = "https://github.com/BelHetile/LiveWall"
@@ -35,6 +37,7 @@ FEED = f"{REPO}/releases/latest/download/appcast.xml"
 ARCHIVE_NAME = "LiveWall-macOS.zip"
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SIGN_TOOL_SHA256 = "43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b"
+BOOTSTRAP_PRIOR = ("v2.3.0", "d847b15a7c2839da97aade8eed28b8e5bf9df00b", 107)
 MAX_XML = 2 * 1024 * 1024
 MAX_PLIST = 1024 * 1024
 MAX_ARCHIVE = 512 * 1024 * 1024
@@ -264,8 +267,11 @@ def run_tool(args, seed, label):
     return result.stdout.strip()
 
 
-def previous_appcast(path, signer, seed, current_version, current_build):
+def previous_appcast(path, signer, seed, current_version, current_build, *, expected_sha256=None):
     raw = bounded_read(path, MAX_XML)
+    if expected_sha256 is not None:
+        require(hashlib.sha256(raw).hexdigest() == validate_archive_hash(expected_sha256),
+                "previous signed appcast differs from pinned release asset")
     run_tool([str(signer), "--verify", "--ed-key-file", "-", str(path)], seed, "previous signed appcast verification")
     # Refuse changed snapshots across official verification. This comparison
     # does not prove which inode was opened by the external signing tool.
@@ -334,6 +340,54 @@ def sign_verified_archive(signer, archive, proof, seed):
     return signature
 
 
+def check_signing_output(args):
+    require(args.output is not None and args.sign_tool is not None and args.output.suffix == ".xml"
+            and args.output.parent.is_dir() and not os.path.lexists(args.output),
+            "signing requires pinned tool and fresh XML output")
+    verify_signer(args.sign_tool)
+
+
+def publisher_context(args):
+    return publisher.checked_context({
+        "repository": publisher.REPOSITORY, "sourceCommit": args.source_commit,
+        "runID": args.run_id, "runAttempt": args.run_attempt, "tag": args.tag,
+        "build": args.expected_build, "publicKey": args.expected_public_key,
+    })
+
+
+def check_production_prior(args, current_version, build):
+    require(isinstance(args.previous_version, str) and args.previous_tag == "v" + args.previous_version
+            and isinstance(args.previous_commit, str) and re.fullmatch(r"[0-9a-f]{40}", args.previous_commit)
+            and any(c != "0" for c in args.previous_commit)
+            and 0 < args.previous_build < build and version(args.previous_version) < current_version,
+            "invalid pinned prior release identity")
+    if args.previous_appcast is None:
+        require((args.previous_tag, args.previous_commit, args.previous_build) == BOOTSTRAP_PRIOR
+                and args.previous_asset_id is None and args.previous_appcast_sha256 is None,
+                "missing signed prior feed is allowed only for the known bootstrap release")
+    else:
+        publisher.artifact_id(args.previous_asset_id)
+        require(hashlib.sha256(bounded_read(args.previous_appcast, MAX_XML)).hexdigest()
+                == validate_archive_hash(args.previous_appcast_sha256),
+                "previous signed appcast differs from pinned release asset")
+
+
+def create_publisher_receipt(args):
+    context = publisher_context(args)
+    publisher.checked_refs(args.artifact_ref)
+    candidate = publisher.exact_file_inventory(args.candidate_dir, publisher.FILE_LIMITS)
+    archive, dmg = candidate / publisher.ARCHIVE, candidate / publisher.DMG
+    short, _, build, minimum, public, length = app_info(args.app, archive, args.tag)
+    require(short == args.tag[1:] and str(build) == context["build"] and public == context["publicKey"],
+            "validator app identity differs from trusted workflow context")
+    proof = compute_target_digest(args.app, archive, BUNDLE_ID, "LiveWall", str(build))
+    require(proof.archive_size == length, "target archive length changed")
+    verify_production_package_layout(args.app, args.official_framework, args.source_root)
+    dmg_sha = verify_manual_install_dmg(dmg, args.app, archive, BUNDLE_ID, "LiveWall", str(build), proof)
+    return publisher.create_publisher_proof(candidate, args.create_publisher_proof, context, args.artifact_ref,
+                                            proof, dmg_sha, minimum)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=pathlib.Path)
@@ -345,25 +399,88 @@ def main():
     parser.add_argument("--previous-build", type=int, default=0)
     parser.add_argument("--previous-version")
     parser.add_argument("--previous-appcast", type=pathlib.Path)
+    parser.add_argument("--previous-tag")
+    parser.add_argument("--previous-commit")
+    parser.add_argument("--previous-asset-id")
+    parser.add_argument("--previous-appcast-sha256")
+    parser.add_argument("--create-publisher-proof", type=pathlib.Path)
+    parser.add_argument("--publisher-proof", type=pathlib.Path)
+    parser.add_argument("--expected-proof-sha256")
+    parser.add_argument("--check-publisher-proof", action="store_true")
+    parser.add_argument("--check-publisher-proof-all", action="store_true")
+    parser.add_argument("--materialize-manual-proof", type=pathlib.Path)
+    parser.add_argument("--candidate-dir", type=pathlib.Path)
+    parser.add_argument("--official-framework", type=pathlib.Path)
+    parser.add_argument("--source-root", type=pathlib.Path)
+    parser.add_argument("--source-commit")
+    parser.add_argument("--run-id")
+    parser.add_argument("--run-attempt")
+    parser.add_argument("--expected-build")
+    parser.add_argument("--expected-public-key")
+    parser.add_argument("--artifact-ref", nargs=3, action="append", default=[])
     args = parser.parse_args()
+    new_prior = (args.previous_tag, args.previous_commit, args.previous_asset_id, args.previous_appcast_sha256)
+    prior = (args.previous_version, args.previous_appcast, *new_prior)
+    has_prior = any(value is not None for value in prior) or args.previous_build != 0
+    new_proof = (args.create_publisher_proof, args.publisher_proof, args.expected_proof_sha256,
+                 args.materialize_manual_proof, args.candidate_dir, args.official_framework, args.source_root,
+                 args.source_commit, args.run_id, args.run_attempt, args.expected_build, args.expected_public_key)
+    has_proof = (any(value is not None for value in new_proof) or bool(args.artifact_ref)
+                 or args.check_publisher_proof or args.check_publisher_proof_all)
     if args.preflight_archive is not None:
-        require(all(value is None for value in (args.app, args.archive, args.output, args.tag, args.sign_tool, args.previous_version, args.previous_appcast)) and args.previous_build == 0,
+        require(not has_prior and not has_proof
+                and all(value is None for value in (args.app, args.archive, args.output, args.tag, args.sign_tool)),
                 "archive preflight cannot be combined with signing arguments")
         validate_zip(args.preflight_archive)
         print("Release ZIP structure preflight passed.")
         return
-    require(all(value is not None for value in (args.app, args.archive, args.output, args.tag, args.sign_tool)), "signing requires app, archive, output, tag and pinned sign-tool")
-    require(args.output.suffix == ".xml" and args.output.parent.is_dir() and not os.path.lexists(args.output),
-            "output must be a fresh XML path in an existing directory")
-    verify_signer(args.sign_tool)
-    short, current_version, build, minimum, public, length = app_info(args.app, args.archive, args.tag)
-    require(0 <= args.previous_build < build, "new release build number must increase")
-    if args.previous_version is not None:
-        require(version(args.previous_version) < current_version, "new release marketing version must increase")
-    # Reverify the strict actual target and exact matching archive bytes before
-    # accessing a signing input. The caller cannot supply target digest strings.
-    proof = compute_target_digest(args.app, args.archive, BUNDLE_ID, "LiveWall", str(build))
-    require(proof.archive_size == length, "target archive length changed")
+    if args.create_publisher_proof is not None:
+        require(not has_prior and not args.check_publisher_proof and not args.check_publisher_proof_all
+                and all(value is None for value in (args.archive, args.output, args.sign_tool, args.publisher_proof,
+                                                     args.expected_proof_sha256, args.materialize_manual_proof))
+                and all(value is not None for value in (args.app, args.candidate_dir, args.official_framework, args.source_root)),
+                "publisher validation cannot be combined with signing or proof-consumer arguments")
+        print(create_publisher_receipt(args))
+        return
+    if args.publisher_proof is not None:
+        require(all(value is None for value in (args.app, args.archive, args.official_framework, args.source_root))
+                and args.candidate_dir is not None and args.expected_proof_sha256 is not None
+                and not (args.check_publisher_proof and args.check_publisher_proof_all)
+                and (args.materialize_manual_proof is None or args.check_publisher_proof_all),
+                "publisher proof mode cannot be combined with application or archive parsing")
+        verified = publisher.verify_publisher_proof(
+            args.publisher_proof, args.expected_proof_sha256, publisher_context(args),
+            args.artifact_ref, args.candidate_dir, all_files=args.check_publisher_proof_all)
+        short = verified.context["tag"][1:]
+        current_version, build = version(short), build_number(verified.context["build"])
+        minimum, public, proof = verified.minimum, verified.context["publicKey"], verified.target
+        args.archive = args.candidate_dir / ARCHIVE_NAME
+        if args.check_publisher_proof or args.check_publisher_proof_all:
+            require(args.output is None and (not args.check_publisher_proof_all or
+                    (args.sign_tool is None and not has_prior)), "proof check cannot sign or publish")
+            if args.sign_tool is not None:
+                verify_signer(args.sign_tool)
+            if has_prior:
+                check_production_prior(args, current_version, build)
+            if args.materialize_manual_proof is not None:
+                publisher.fresh_write(args.materialize_manual_proof, publisher.canonical_json(verified.manual_proof))
+            print("Verified trusted publisher proof and exact raw release bytes.")
+            return
+        check_production_prior(args, current_version, build)
+        check_signing_output(args)
+    else:
+        require(not has_proof and all(value is None for value in new_prior)
+                and all(value is not None for value in (args.app, args.archive, args.output, args.tag, args.sign_tool)),
+                "signing requires a validated publisher proof or the direct fixture arguments")
+        check_signing_output(args)
+        short, current_version, build, minimum, public, length = app_info(args.app, args.archive, args.tag)
+        require(0 <= args.previous_build < build, "new release build number must increase")
+        if args.previous_version is not None:
+            require(version(args.previous_version) < current_version, "new release marketing version must increase")
+        # Direct signing is retained for isolated fixtures; protected CI uses
+        # only the validator proof above, never the application/ZIP parser.
+        proof = compute_target_digest(args.app, args.archive, BUNDLE_ID, "LiveWall", str(build))
+        require(proof.archive_size == length, "target archive length changed")
     raw_seed = sys.stdin.buffer.read(4097)
     require(0 < len(raw_seed) <= 4096, "missing or oversized private signing key on stdin")
     try:
@@ -375,7 +492,8 @@ def main():
     derived = run_tool(["/usr/bin/swift", str(pathlib.Path(__file__).with_name("sparkle-public-key.swift"))], seed, "public key derivation")
     require(derived == public.encode("ascii"), "private signing key does not match the public key in LiveWall.app")
     if args.previous_appcast is not None:
-        previous_appcast(args.previous_appcast, args.sign_tool, seed, current_version, build)
+        previous_appcast(args.previous_appcast, args.sign_tool, seed, current_version, build,
+                         expected_sha256=args.previous_appcast_sha256)
     signature = sign_verified_archive(args.sign_tool, args.archive, proof, seed)
     with tempfile.TemporaryDirectory(prefix=".livewall-appcast-", dir=args.output.parent) as temp:
         path = pathlib.Path(temp) / "appcast.xml"
