@@ -267,7 +267,7 @@ impl App {
         }
         let playback = self.playback();
         self.engine.reapply_typed(&self.library, &playback);
-        self.restart_rotation_after_direct_assignment();
+        self.restart_rotation_after_direct_assignment(&ticket.target);
         self.refresh_active_references();
         self.refresh_power();
         self.publish_status();

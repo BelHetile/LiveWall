@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
-use proto::{ApplyTarget, ErrorCode, KeyCombo, Response, Transition};
+use proto::{ApplyTarget, DirectAssignmentTarget, ErrorCode, KeyCombo, Response, Transition};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -277,6 +277,26 @@ impl Rotation {
         for (target, plan) in plans {
             if self.slots.get(&target).is_none_or(|slot| slot.plan != plan) || reset.contains(&target) {
                 self.slots.insert(target, Slot::new(plan, now));
+            }
+        }
+    }
+
+    fn reconcile_after_direct_assignment(
+        &mut self,
+        plans: BTreeMap<Target, Plan>,
+        target: &DirectAssignmentTarget,
+        now: Instant,
+    ) {
+        // Explicit direct Global Default / Replace All chose a new global
+        // cursor, just like v1 Apply. Even if its timer Plan is unchanged,
+        // its old deadline and shuffle cycle do not survive that choice.
+        // A separate physical/Space override must not reset other origins.
+        match target {
+            DirectAssignmentTarget::GlobalDefault | DirectAssignmentTarget::ReplaceAll => {
+                self.reconcile(plans, &[Target::Default], now);
+            }
+            DirectAssignmentTarget::Display { .. } | DirectAssignmentTarget::DisplaySpace { .. } => {
+                self.reconcile(plans, &[], now);
             }
         }
     }
@@ -570,13 +590,13 @@ impl App {
     /// A typed logical mutation may reconcile the scheduler's admitted
     /// origins, but cannot publish calendar changes or invoke a system setter
     /// in this call. The normal next scheduler event evaluates its own proof.
-    pub(super) fn restart_rotation_after_direct_assignment(&mut self) {
+    pub(super) fn restart_rotation_after_direct_assignment(&mut self, target: &DirectAssignmentTarget) {
         if self.is_staging() || self.stopped || self.mutation_busy() {
             return;
         }
         let plans = self.rotation_plans();
         let now = Instant::now();
-        self.rotation.reconcile(plans, &[], now);
+        self.rotation.reconcile_after_direct_assignment(plans, target, now);
         self.sync_wait_policy(now);
         self.rotation.arm(now);
     }
@@ -1319,6 +1339,54 @@ mod tests {
         rotation.reconcile(plans, std::slice::from_ref(&a), deadline_a + Duration::from_secs(30));
         assert_eq!(rotation.slots[&a].deadline, deadline_a + Duration::from_secs(90));
         assert_eq!(rotation.slots[&b].deadline, deadline_b);
+    }
+
+    #[test]
+    fn direct_global_choice_restarts_same_plan_but_typed_scope_preserves_independent_deadlines() {
+        // Fixed instants and deterministic shuffle; no timer, app, OS setter
+        // or real source. The direct Global/Replace All decision must reset
+        // the legacy global slot even when its Plan compares deeply equal.
+        let now = Instant::now();
+        let near_deadline = now + Duration::from_secs(59);
+        let global = Target::Default;
+        let other = Target::Space("verified-other".into());
+        let plans = BTreeMap::from([
+            (global.clone(), Plan::new(Source::Legacy, 1, true)),
+            (other.clone(), Plan::new(Source::Playlist(Uuid::from_u128(101)), 2, true)),
+        ]);
+        let ids = [1_u128, 2, 3].map(Uuid::from_u128);
+        let display = "00000000-0000-4000-8000-000000000001".to_owned();
+        let space = "00000000-0000-4000-8000-000000000002".to_owned();
+        for (target, resets_global) in [
+            (DirectAssignmentTarget::GlobalDefault, true),
+            (DirectAssignmentTarget::ReplaceAll, true),
+            (DirectAssignmentTarget::Display { display: display.clone() }, false),
+            (DirectAssignmentTarget::DisplaySpace { display, space }, false),
+        ] {
+            let mut rotation = Rotation::default();
+            rotation.reconcile(plans.clone(), &[], now);
+            for key in [&global, &other] {
+                assert_eq!(rotation.slots.get_mut(key).unwrap().cycle.choose(&ids, Some(ids[0]), |_| 0), Some(ids[1]));
+            }
+            rotation.reconcile_after_direct_assignment(plans.clone(), &target, near_deadline);
+            let expected_global = if resets_global { near_deadline } else { now } + Duration::from_mins(1);
+            assert_eq!(rotation.slots[&global].deadline, expected_global);
+            assert_eq!(rotation.slots[&other].deadline, now + Duration::from_mins(2));
+            let expected_next = if resets_global { ids[1] } else { ids[2] };
+            assert_eq!(
+                rotation.slots.get_mut(&global).unwrap().cycle.choose(&ids, Some(ids[0]), |_| 0),
+                Some(expected_next)
+            );
+            assert_eq!(rotation.slots.get_mut(&other).unwrap().cycle.choose(&ids, Some(ids[0]), |_| 0), Some(ids[2]));
+        }
+        // Replace All may remove explicit legacy Space origins entirely;
+        // reconciliation filters them without creating a typed timer.
+        let mut rotation = Rotation::default();
+        rotation.reconcile(plans.clone(), &[], now);
+        let global_only = BTreeMap::from([(global.clone(), plans[&global])]);
+        rotation.reconcile_after_direct_assignment(global_only, &DirectAssignmentTarget::ReplaceAll, near_deadline);
+        assert_eq!(rotation.slots.len(), 1);
+        assert_eq!(rotation.earliest(), Some(near_deadline + Duration::from_mins(1)));
     }
 
     #[test]
