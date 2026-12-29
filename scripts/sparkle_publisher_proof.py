@@ -22,6 +22,7 @@ from sparkle_target_digest import (
 
 SCHEMA = "livewall.publisher-proof.v1"
 POLICY = "sparkle-2.11.1-production-v1"
+BOOTSTRAP_PRIOR = ("v2.3.0", "d847b15a7c2839da97aade8eed28b8e5bf9df00b", 107)
 REPOSITORY = "BelHetile/LiveWall"
 BUNDLE_ID = "io.github.belhetile.livewall"
 FEED = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml"
