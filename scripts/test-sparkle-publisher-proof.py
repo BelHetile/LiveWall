@@ -276,6 +276,116 @@ class PublisherProofTests(unittest.TestCase):
         with self.assertRaisesRegex(appcast.Refused, "pinned release asset"):
             appcast.check_production_prior(args, (2, 4, 0), 110)
 
+    @staticmethod
+    def prior_tree(version="2.4.1", build="109"):
+        root = ET.Element("rss")
+        channel = ET.SubElement(root, "channel")
+        def field(name):
+            return f"{{{appcast.SPARKLE_NS}}}{name}"
+        ET.SubElement(channel, field("bundleIdentifier")).text = appcast.BUNDLE_ID
+        item = ET.SubElement(channel, "item")
+        ET.SubElement(item, field("shortVersionString")).text = version
+        ET.SubElement(item, field("version")).text = build
+        return root, channel, item
+
+    def test_pinned_prior_matches_exact_signed_item_not_merely_older_feed(self):
+        prior = self.root / "prior.xml"
+        signer = self.root / "never-executed-synthetic-signer"
+
+        def verify(raw, expected=("2.4.1", 109)):
+            prior.write_bytes(raw)
+            with patch.object(appcast, "run_tool", return_value=b"") as mocked:
+                appcast.previous_appcast(prior, signer, b"synthetic-not-a-key", (2, 4, 2), 110,
+                                         expected_sha256=sha(raw), expected_prior=expected)
+                mocked.assert_called_once()
+
+        root, _, _ = self.prior_tree()
+        verify(ET.tostring(root))
+        for version, build in (("2.4.0", "108"), ("2.4.1", "108"), ("2.4.0", "109")):
+            root, _, _ = self.prior_tree(version, build)
+            with self.assertRaisesRegex(appcast.Refused, "pinned previous release"):
+                verify(ET.tostring(root))
+        for change in ("duplicate", "wrong-namespace", "plain-shadow", "attribute-shadow",
+                       "nested-item", "second-item", "bundle-shadow"):
+            root, channel, item = self.prior_tree()
+            if change == "duplicate":
+                ET.SubElement(item, f"{{{appcast.SPARKLE_NS}}}version").text = "109"
+            elif change == "wrong-namespace":
+                ET.SubElement(item, "{urn:fixture}shortVersionString").text = "2.4.0"
+            elif change == "plain-shadow":
+                ET.SubElement(item, "version").text = "108"
+            elif change == "attribute-shadow":
+                ET.SubElement(item, "enclosure", {f"{{{appcast.SPARKLE_NS}}}version": "108"})
+            elif change == "nested-item":
+                ET.SubElement(ET.SubElement(item, "description"), "item")
+            elif change == "second-item":
+                _, _, second = self.prior_tree("2.4.0", "108")
+                channel.append(second)
+            else:
+                ET.SubElement(channel, "{urn:fixture}bundleIdentifier").text = appcast.BUNDLE_ID
+            with self.subTest(change=change), self.assertRaisesRegex(appcast.Refused, "ambiguous"):
+                verify(ET.tostring(root))
+        # Direct signer fixtures retain the original historic multi-item policy.
+        root, channel, _ = self.prior_tree("2.4.0", "108")
+        _, _, second = self.prior_tree("2.3.1", "107")
+        channel.append(second)
+        prior.write_bytes(ET.tostring(root))
+        with patch.object(appcast, "run_tool", return_value=b""):
+            appcast.previous_appcast(prior, signer, b"synthetic-not-a-key", (2, 4, 2), 110)
+
+    def test_prior_regular_snapshot_rejects_aliases_and_same_bytes_replacement(self):
+        root, _, _ = self.prior_tree()
+        original = ET.tostring(root)
+        prior = self.root / "prior.xml"
+        backing = self.root / "prior-backing"
+        backing.write_bytes(original)
+        signer = self.root / "never-executed-synthetic-signer"
+
+        def verify():
+            appcast.previous_appcast(prior, signer, b"synthetic-not-a-key", (2, 4, 2), 110,
+                                     expected_sha256=sha(original), expected_prior=("2.4.1", 109))
+
+        for alias in ("symlink", "hardlink"):
+            if alias == "symlink":
+                prior.symlink_to(backing)
+            else:
+                prior.hardlink_to(backing)
+            with patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
+                with self.assertRaises((TargetDigestError, OSError)):
+                    verify()
+            prior.unlink()
+
+        prior.write_bytes(original)
+
+        def replace_same_bytes(*_):
+            prior.unlink()
+            prior.write_bytes(original)
+            return b""
+
+        with patch.object(appcast, "run_tool", side_effect=replace_same_bytes):
+            with self.assertRaises(TargetDigestError):
+                verify()
+        with patch.object(appcast, "run_tool", return_value=b""):
+            verify()
+
+    def test_publisher_check_all_materializes_exact_manual_proof_without_key(self):
+        args = self.proof_args()
+        args[args.index("--candidate-dir") + 1] = str(self.candidate)
+        manual = self.root / "manual-install-proof.json"
+        args.extend(["--check-publisher-proof-all", "--materialize-manual-proof", str(manual)])
+
+        class NoInput:
+            def read(self, _):
+                raise AssertionError("private input access forbidden")
+
+        with patch.object(sys, "argv", args), patch.object(sys, "stdin", SimpleNamespace(buffer=NoInput())), \
+                patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
+            appcast.main()
+            with self.assertRaises(FileExistsError):
+                appcast.main()
+        self.assertEqual(json.loads(manual.read_bytes()), {**self.target.fields,
+                         "archiveSHA256": sha(self.archive), "dmgSHA256": sha(self.dmg)})
+
     def test_precheck_rejects_combined_app_parser_and_proof_modes(self):
         with patch.object(sys, "argv", self.proof_args() + ["--check-publisher-proof"]):
             appcast.main()
