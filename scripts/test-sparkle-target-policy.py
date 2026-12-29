@@ -198,6 +198,35 @@ class TargetPolicyFixtures(unittest.TestCase):
         ET.SubElement(root.find("channel"), QUAL + "archiveSHA256").text = ARCHIVE
         self.rejected(policy.validate_appcast_target_fields, root, archive_policy="optional")
 
+    def test_reserved_attribute_aliases_refused_in_all_schemas_and_locations(self):
+        names = [name for field in (*policy.TARGET_FIELDS, policy.ARCHIVE_FIELD)
+                 for name in (field, QUAL + field, "{" + OTHER_NS + "}" + field)]
+        names.append(QUAL + "unexpected")
+        for prior in (None, PAIR, TRIPLE):
+            schema = "optional"  # all three otherwise valid historic schemas
+            for name in names:
+                for location in ("root", "channel", "item", "nested", "enclosure"):
+                    with self.subTest(prior=prior, name=name, location=location):
+                        root = feed(item(prior))
+                        channel = root.find("channel")
+                        release = channel.find("item")
+                        container = {"root": root, "channel": channel, "item": release,
+                                     "nested": ET.SubElement(release, "description"),
+                                     "enclosure": ET.SubElement(release, "enclosure")}[location]
+                        container.set(name, HIDDEN_FIXTURE)
+                        self.rejected(policy.validate_appcast_target_fields, root,
+                                      allow_legacy=True, archive_policy=schema)
+                        if location in ("item", "nested", "enclosure"):
+                            self.rejected(policy.parse_target_fields, release,
+                                          allow_legacy=True, archive_policy=schema)
+                        if prior == TRIPLE:
+                            self.rejected(policy.validate_appcast_target_fields, root,
+                                          archive_policy="required")
+        # Ordinary declarations and unrelated nonreserved attributes are fine.
+        raw = f'<rss version="2.0" xmlns:q="{NS}" xmlns:o="{OTHER_NS}"><channel><item o:ordinary="fixture"><q:bundleCDHash>{CDHASH}</q:bundleCDHash><q:executableSHA256>{EXECUTABLE}</q:executableSHA256><q:archiveSHA256>{ARCHIVE}</q:archiveSHA256></item></channel></rss>'
+        self.assertEqual(policy.validate_appcast_target_fields(ET.fromstring(raw), archive_policy="required"),
+                         [TRIPLE])
+
     def test_exact_publisher_proof_length_and_signature_encoding(self):
         def publisher():
             release = item(TRIPLE)

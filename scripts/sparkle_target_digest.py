@@ -66,16 +66,27 @@ def validate_archive_hash(value):
     return value
 
 
+def _target_name(name):
+    return (isinstance(name, str) and
+            (name.startswith("{" + LIVEWALL_NS + "}")
+             or name.rsplit("}", 1)[-1] in (*TARGET_FIELDS, ARCHIVE_FIELD)))
+
+
 def _target_node(node):
-    if not isinstance(node.tag, str):
-        return False
-    return (node.tag.startswith("{" + LIVEWALL_NS + "}")
-            or node.tag.rsplit("}", 1)[-1] in (*TARGET_FIELDS, ARCHIVE_FIELD))
+    return _target_name(node.tag)
+
+
+def _reject_target_attributes(root):
+    # The reserved fields are direct child elements only, never attributes.
+    # ElementTree does not expose ordinary xmlns declarations as attributes.
+    require(not any(_target_name(name) for node in root.iter() for name in node.attrib),
+            "unexpected target identity field attribute")
 
 
 def parse_target_fields(item, *, allow_legacy=False, archive_policy="forbid"):
     """Read the exact target pair, with explicit publisher/archive migration policy."""
     require(archive_policy in ("forbid", "optional", "required"), "invalid archive commitment policy")
+    _reject_target_attributes(item)
     permitted = TARGET_FIELDS if archive_policy == "forbid" else (*TARGET_FIELDS, ARCHIVE_FIELD)
     values = {}
     children = list(item)
@@ -100,6 +111,7 @@ def parse_target_fields(item, *, allow_legacy=False, archive_policy="forbid"):
 
 def validate_appcast_target_fields(root, *, allow_legacy=False, archive_policy="forbid"):
     """Verify placement of the reserved namespace and all target identities."""
+    _reject_target_attributes(root)
     channels = root.findall("channel")
     require(root.tag == "rss" and len(channels) == 1, "invalid target appcast channel")
     items = channels[0].findall("item")

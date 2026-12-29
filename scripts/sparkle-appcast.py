@@ -267,6 +267,9 @@ def run_tool(args, seed, label):
 def previous_appcast(path, signer, seed, current_version, current_build):
     raw = bounded_read(path, MAX_XML)
     run_tool([str(signer), "--verify", "--ed-key-file", "-", str(path)], seed, "previous signed appcast verification")
+    # Refuse changed snapshots across official verification. This comparison
+    # does not prove which inode was opened by the external signing tool.
+    require(bounded_read(path, MAX_XML) == raw, "previous signed appcast changed during verification")
     require(b"<!DOCTYPE" not in raw and b"<!ENTITY" not in raw, "unexpected previous appcast XML declaration")
     try:
         root = ET.fromstring(raw)

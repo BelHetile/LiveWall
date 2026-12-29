@@ -179,6 +179,42 @@ class CandidateProofTests(unittest.TestCase):
                             appcast.sign_verified_archive(signer, self.zip, proof, b"synthetic-not-a-key")
                 self.assertEqual(calls, expected_calls)
 
+    def test_previous_feed_changed_across_mock_verification_refused(self):
+        prior = self.root / "prior.xml"
+        rss = ET.Element("rss")
+        channel = ET.SubElement(rss, "channel")
+        def sparkle(name):
+            return f"{{{appcast.SPARKLE_NS}}}{name}"
+        ET.SubElement(channel, sparkle("bundleIdentifier")).text = appcast.BUNDLE_ID
+        item = ET.SubElement(channel, "item")
+        ET.SubElement(item, sparkle("version")).text = "108"
+        ET.SubElement(item, sparkle("shortVersionString")).text = "2.4.0"
+        original = ET.tostring(rss)
+        changed = original.replace(b">108<", b">109<")
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        signer = self.root / "never-executed-synthetic-signer"
+        for mutate in (False, True):
+            with self.subTest(mutate=mutate):
+                prior.write_bytes(original)
+
+                def mocked_tool(command, seed, label):
+                    self.assertEqual(command[0], str(signer))
+                    self.assertEqual(command[-1], str(prior))
+                    self.assertEqual(seed, b"synthetic-not-a-key")
+                    self.assertEqual(label, "previous signed appcast verification")
+                    if mutate:
+                        prior.write_bytes(changed)
+                    return b""
+
+                with patch.object(appcast, "run_tool", side_effect=mocked_tool), \
+                        patch.object(subprocess, "run", side_effect=AssertionError("native execution forbidden")):
+                    if mutate:
+                        with self.assertRaisesRegex(appcast.Refused, "changed during verification"):
+                            appcast.previous_appcast(prior, signer, b"synthetic-not-a-key", (2, 4, 1), 110)
+                    else:
+                        appcast.previous_appcast(prior, signer, b"synthetic-not-a-key", (2, 4, 1), 110)
+
     def test_signed_xml_commitment_even_with_matching_sidecar(self):
         for change in ("missing-hash", "wrong-hash", "duplicate-hash", "wrong-length", "missing-signature"):
             with self.subTest(change=change):
