@@ -43,3 +43,19 @@ New independent and focused coverage confirmed in the native run:
 ## Release boundary
 
 The dedicated default-Screen route is **opt-in and off by default**, only for explicitly confirmed single-current-screen public managed static media with exact, freshly proven original and physical/session authority. It is not a per-Space UUID workaround, automatic/playlist/Lock Screen assignment, multi-display support, or permission to overwrite an unknown background. Test/staging-support and production override paths cannot invoke the new native setter. The prior physical trial was a separate standalone test-only experiment. Actual operation and restore on the final production-style Phase 11 binary have **not** been run in this validation; a separate supervised, explicit isolated native test remains necessary. The product updater's production installation gate remains false. No optimized Phase 11 package, hardware transcode, ignored runtime E2E, new signing-key operation, feed or release publication is claimed here.
+
+## Exact local package and source checkpoint
+
+The complete tested Phase 11 source and report were committed as `f266d5f4d1db116ea39ab1dfe9daa1fdd74169de` (parent `38972e0`), synchronized to the exact nonchecked local feature ref in the Windows checkout by verified incremental bundle. The active QA branch and main were unchanged; no remote push/tag/release. On the Mac, a clean exact checkout was then built using `scripts/build.sh` without `--install`, offline Cargo, two jobs, and the checksum-pinned Sparkle 2.11.1 archive. The default-feature optimized build completed in 2m06s, version 2.3.0 build 122, arm64, strict ad-hoc local code signatures, battery 73→72%, no reported thermal warning. Both `SUFeedURL` and `SUPublicEDKey` were absent. This is a local disabled-updater candidate, not an installed or published release.
+
+The exact production package layout gate passed on the built bundle and independently extracted ZIP; only `LiveWall` and `lwctl` exist in Contents/MacOS, the intended resources/license notices and exact pinned vendor framework match, no staging marker or QA payload. The static native archive exported exactly `lw_default_free`, `lw_default_observe`, `lw_default_peek`, `lw_default_prove`, `lw_default_set`; it had no direct undefined CGS/desktop-read private symbols, and the host's linked libraries were system frameworks/libraries. No standalone helper is packaged. ZIP checksums, structural preflight and deep strict signature passed. Initial combined identity validation conservatively refused `target file changed during verification`; no validator was weakened or artifact rebuilt. A bounded independent repeat on identical manifest-matching bytes succeeded using all original strict checks (a wrapper only reported changed fields if a refusal occurred), including exact ZIP target, actual read-only DMG mount/detach and complete built/extracted/DMG tree equality. No repeat identity mismatch occurred; exact reason for the transient refusal was not established. This does not claim that future changes should be ignored.
+
+| Local artifact | Exact SHA-256 / size |
+| --- | --- |
+| LiveWall executable | `f7b316cb32cd3178ed6200227af055010c78890837459b151703139e0fc73925` |
+| lwctl executable | `c88c83dfdaeaf9edfafb3c607562966df151c06bcd6429f8f8c58e46bcdad363` |
+| Main CDHash | `15fad9af24e11dda840bc635f3a751a0272845ec` |
+| ZIP (8,831,359 bytes) | `c29c575a9d5534a0ea500e296e106cfebcee999a1df15a77743997fe7a4cbefe` |
+| DMG (9,450,948 bytes) | `5b17c3b8f7b3be2ead22f59ed0309e032aef9c06ed8cca213cc37bcb18b5eb46` |
+
+No application or physical wallpaper setter was launched. Actual integrated new Screen eligibility, separate Lock Screen system assignment, rendering on multiple monitors, negative full-product staging trials and production activation remain distinct unproven tasks. The production gate remains disabled.
