@@ -1,0 +1,437 @@
+# REVIEW-ONLY fixture; no product checkout, release, signing or secrets.
+name: LiveWall isolated raw transport QA 20261230
+
+'on':
+  push:
+    branches:
+      - qa/livewall-raw-transport-20261230
+    paths:
+      - .github/workflows/qa-raw-artifact-transport-fixture.yml
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  producer:
+    if: ${{ github.event_name == 'push' && github.repository == 'BelHetile/LiveWall' && github.ref == 'refs/heads/qa/livewall-raw-transport-20261230' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      artifact_id: ${{ steps.checked_upload.outputs.artifact_id }}
+      sha256: ${{ steps.checked_upload.outputs.sha256 }}
+      size: ${{ steps.make.outputs.size }}
+      basename: ${{ steps.make.outputs.basename }}
+      run_id: ${{ steps.make.outputs.run_id }}
+      run_attempt: ${{ steps.make.outputs.run_attempt }}
+      repository: ${{ steps.make.outputs.repository }}
+      repository_id: ${{ steps.make.outputs.repository_id }}
+      head_sha: ${{ steps.make.outputs.head_sha }}
+      ref: ${{ steps.make.outputs.ref }}
+    steps:
+      - name: Make fixed 36-byte ZIP-looking synthetic object
+        id: make
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import stat
+
+          REPO = "BelHetile/LiveWall"
+          REF = "refs/heads/qa/livewall-raw-transport-20261230"
+          PAYLOAD = bytes.fromhex("504b03040000ff804c69766557616c6c2d7261772d7472616e73706f72742d7161000d0a")
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          def decimal(s):
+              return re.fullmatch(r"[1-9][0-9]{0,18}", s) is not None
+
+          require(len(PAYLOAD) == 36, "bad fixture literal")
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          repository_id = os.environ["GITHUB_REPOSITORY_ID"]
+          head_sha = os.environ["GITHUB_SHA"]
+          require(all(decimal(v) for v in (run_id, attempt, repository_id)), "invalid run identity")
+          require(re.fullmatch(r"[0-9a-f]{40}", head_sha) is not None, "invalid head SHA")
+          require(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected repository")
+          require(os.environ["GITHUB_REF"] == REF and os.environ["GITHUB_EVENT_NAME"] == "push", "wrong trigger")
+          require(os.environ["GITHUB_SERVER_URL"] == "https://github.com", "unexpected server")
+          require(os.environ["GITHUB_API_URL"] == "https://api.github.com", "unexpected API")
+          require(os.environ["RUNNER_ENVIRONMENT"] == "github-hosted", "hosted runner required")
+          name = f"livewall-raw-transport-{run_id}-{attempt}.zip"
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          require(temp.is_absolute(), "invalid runner temp directory")
+          folder = temp / f"raw-transport-producer-{run_id}-{attempt}"
+          folder.mkdir(mode=0o700, exist_ok=False)
+          path = folder / name
+          # Fixed invalid ZIP-looking bytes; nothing is extracted or interpreted.
+          fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "wb") as stream:
+              require(stream.write(PAYLOAD) == len(PAYLOAD), "short write")
+          info = path.lstat()
+          require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == len(PAYLOAD), "bad generated file")
+          digest = hashlib.sha256(PAYLOAD).hexdigest()
+          values = {
+              "path": str(path), "basename": name, "size": str(len(PAYLOAD)),
+              "expected_sha256": digest, "run_id": run_id, "run_attempt": attempt,
+              "repository": REPO, "repository_id": repository_id, "head_sha": head_sha,
+              "ref": REF,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, value in values.items():
+                  require(not any(c in value for c in "\r\n\x00"), "invalid step output")
+                  out.write(f"{key}={value}\n")
+          print(f"Prepared synthetic basename={name}; length={len(PAYLOAD)}; SHA-256={digest}")
+          PY
+
+      - name: Upload single raw file without wrapping
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ steps.make.outputs.path }}
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 1
+
+      - name: Verify upload output equals original raw bytes
+        id: checked_upload
+        env:
+          FIXTURE_PATH: ${{ steps.make.outputs.path }}
+          EXPECTED_BASENAME: ${{ steps.make.outputs.basename }}
+          EXPECTED_SHA256: ${{ steps.make.outputs.expected_sha256 }}
+          EXPECTED_SIZE: ${{ steps.make.outputs.size }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ACTION_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import stat
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          payload = bytes.fromhex("504b03040000ff804c69766557616c6c2d7261772d7472616e73706f72742d7161000d0a")
+          artifact_id = os.environ["ARTIFACT_ID"]
+          require(re.fullmatch(r"[1-9][0-9]{0,15}", artifact_id) is not None and int(artifact_id) <= 9007199254740991, "invalid artifact ID")
+          expected = os.environ["EXPECTED_SHA256"]
+          action_digest = os.environ["ACTION_SHA256"]
+          require(re.fullmatch(r"[0-9a-f]{64}", expected) is not None and expected == hashlib.sha256(payload).hexdigest(), "bad expected digest")
+          require(re.fullmatch(r"[0-9a-f]{64}", action_digest) is not None and action_digest == expected, "upload digest differs from raw digest")
+          require(os.environ["EXPECTED_SIZE"] == str(len(payload)), "bad byte count")
+          run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+          name = f"livewall-raw-transport-{run_id}-{attempt}.zip"
+          path = pathlib.Path(os.environ["FIXTURE_PATH"])
+          require(os.environ["EXPECTED_BASENAME"] == name, "bad basename")
+          require(path == pathlib.Path(os.environ["RUNNER_TEMP"]) / f"raw-transport-producer-{run_id}-{attempt}" / name, "bad source path")
+          before = path.lstat()
+          require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size == len(payload), "source changed")
+          fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+          with os.fdopen(fd, "rb") as source:
+              opened = os.fstat(source.fileno())
+              actual = source.read(len(payload) + 1)
+              after = os.fstat(source.fileno())
+          stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink, s.st_mode)
+          require(stamp(before) == stamp(opened) == stamp(after) == stamp(path.lstat()), "source identity changed")
+          require(actual == payload and hashlib.sha256(actual).hexdigest() == action_digest, "source bytes changed")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_id={artifact_id}\nsha256={action_digest}\n")
+          print(f"PASS raw upload ID={artifact_id}; exact SHA-256={action_digest}")
+          PY
+
+  consumer:
+    needs: producer
+    if: ${{ !cancelled() && github.event_name == 'push' && github.repository == 'BelHetile/LiveWall' && github.ref == 'refs/heads/qa/livewall-raw-transport-20261230' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Refuse stale attempt before token or network
+        id: claim
+        env:
+          CLAIM_RESULT: ${{ needs.producer.result }}
+          CLAIM_ID: ${{ needs.producer.outputs.artifact_id }}
+          CLAIM_SHA256: ${{ needs.producer.outputs.sha256 }}
+          CLAIM_SIZE: ${{ needs.producer.outputs.size }}
+          CLAIM_BASENAME: ${{ needs.producer.outputs.basename }}
+          CLAIM_RUN_ID: ${{ needs.producer.outputs.run_id }}
+          CLAIM_RUN_ATTEMPT: ${{ needs.producer.outputs.run_attempt }}
+          CLAIM_REPOSITORY: ${{ needs.producer.outputs.repository }}
+          CLAIM_REPOSITORY_ID: ${{ needs.producer.outputs.repository_id }}
+          CLAIM_HEAD_SHA: ${{ needs.producer.outputs.head_sha }}
+          CLAIM_REF: ${{ needs.producer.outputs.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+
+          REPO = "BelHetile/LiveWall"
+          BRANCH = "qa/livewall-raw-transport-20261230"
+          REF = "refs/heads/" + BRANCH
+          PAYLOAD = bytes.fromhex("504b03040000ff804c69766557616c6c2d7261772d7472616e73706f72742d7161000d0a")
+          RAW_SHA256 = hashlib.sha256(PAYLOAD).hexdigest()
+          RAW_SIZE = str(len(PAYLOAD))
+
+          class Refusal(Exception):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise Refusal(reason)
+
+          def decimal(s):
+              return re.fullmatch(r"[1-9][0-9]{0,18}", s) is not None
+
+          def basename(c):
+              return f"livewall-raw-transport-{c['run_id']}-{c['run_attempt']}.zip"
+
+          def verify_claim(claim, current):
+              for k in ("run_id", "run_attempt", "repository_id"):
+                  require(decimal(claim[k]) and decimal(current[k]), "invalid decimal context")
+              require(claim["run_id"] == current["run_id"], "producer run differs")
+              require(claim["run_attempt"] == current["run_attempt"], "producer attempt differs")
+              require(claim["repository"] == current["repository"] == REPO, "repository differs")
+              require(claim["repository_id"] == current["repository_id"], "repository ID differs")
+              require(re.fullmatch(r"[0-9a-f]{40}", claim["head_sha"]) is not None and claim["head_sha"] == current["head_sha"], "head differs")
+              require(claim["ref"] == current["ref"] == REF, "ref differs")
+              require(re.fullmatch(r"[1-9][0-9]{0,15}", claim["id"]) is not None and int(claim["id"]) <= 9007199254740991, "invalid artifact ID")
+              require(claim["basename"] == basename(current), "attempt-specific basename differs")
+              require(claim["sha256"] == RAW_SHA256 and claim["size"] == RAW_SIZE, "wrong fixture bytes")
+
+          # Pure negative: same run, commit, identical content/hash/size, but
+          # previous producer attempt. Refuse before any REST/artifact call.
+          prior = {
+              "id": "123", "run_id": "456", "run_attempt": "1",
+              "repository": REPO, "repository_id": "789", "head_sha": "a" * 40,
+              "ref": REF, "sha256": RAW_SHA256, "size": RAW_SIZE,
+          }
+          prior["basename"] = basename(prior)
+          fresh = dict(prior, run_attempt="2")
+          fresh["basename"] = basename(fresh)
+          verify_claim(fresh, fresh)
+          try:
+              verify_claim(prior, fresh)
+          except Refusal as exc:
+              require(str(exc) == "producer attempt differs", "wrong negative outcome")
+          else:
+              raise Refusal("stale attempt was accepted")
+          require(prior["basename"] != fresh["basename"], "rerun names collide")
+          print("PASS pure prior-attempt refusal")
+
+          current = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "repository_id": os.environ["GITHUB_REPOSITORY_ID"],
+              "head_sha": os.environ["GITHUB_SHA"],
+              "ref": os.environ["GITHUB_REF"],
+          }
+          claim = {key: os.environ["CLAIM_" + key.upper()] for key in (
+              "id", "sha256", "size", "basename", "run_id", "run_attempt",
+              "repository", "repository_id", "head_sha", "ref",
+          )}
+          require(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted", "wrong trigger or runner")
+          require(os.environ["GITHUB_SERVER_URL"] == "https://github.com" and os.environ["GITHUB_API_URL"] == "https://api.github.com", "wrong API/server")
+          require(os.environ["CLAIM_RESULT"] == "success", "producer did not succeed")
+          verify_claim(claim, current)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, value in claim.items():
+                  require(not any(c in value for c in "\r\n\x00"), "invalid verified claim output")
+                  out.write(f"{key}={value}\n")
+          print(f"PASS current producer claim for attempt={current['run_attempt']}")
+          PY
+
+      - name: Verify exact ID metadata with read-only ephemeral token
+        id: preflight
+        env:
+          VERIFIED_ID: ${{ steps.claim.outputs.id }}
+          VERIFIED_SHA256: ${{ steps.claim.outputs.sha256 }}
+          VERIFIED_SIZE: ${{ steps.claim.outputs.size }}
+          VERIFIED_BASENAME: ${{ steps.claim.outputs.basename }}
+          VERIFIED_RUN_ID: ${{ steps.claim.outputs.run_id }}
+          VERIFIED_RUN_ATTEMPT: ${{ steps.claim.outputs.run_attempt }}
+          VERIFIED_REPOSITORY: ${{ steps.claim.outputs.repository }}
+          VERIFIED_REPOSITORY_ID: ${{ steps.claim.outputs.repository_id }}
+          VERIFIED_HEAD_SHA: ${{ steps.claim.outputs.head_sha }}
+          VERIFIED_REF: ${{ steps.claim.outputs.ref }}
+          READ_ONLY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import urllib.error
+          import urllib.request
+
+          REPO = "BelHetile/LiveWall"
+          BRANCH = "qa/livewall-raw-transport-20261230"
+          REF = "refs/heads/" + BRANCH
+          PAYLOAD = bytes.fromhex("504b03040000ff804c69766557616c6c2d7261772d7472616e73706f72742d7161000d0a")
+          RAW_SHA256 = hashlib.sha256(PAYLOAD).hexdigest()
+          RAW_SIZE = str(len(PAYLOAD))
+
+          class Refusal(Exception):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise Refusal(reason)
+
+          current = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "repository_id": os.environ["GITHUB_REPOSITORY_ID"],
+              "head_sha": os.environ["GITHUB_SHA"],
+              "ref": os.environ["GITHUB_REF"],
+          }
+          claim = {key: os.environ["VERIFIED_" + key.upper()] for key in (
+              "id", "sha256", "size", "basename", "run_id", "run_attempt",
+              "repository", "repository_id", "head_sha", "ref",
+          )}
+          require(all(claim[k] == current[k] for k in current), "verified claim context changed")
+          require(current["repository"] == REPO and current["ref"] == REF, "wrong repository/ref")
+          require(os.environ["GITHUB_SERVER_URL"] == "https://github.com" and os.environ["GITHUB_API_URL"] == "https://api.github.com", "wrong API/server")
+          require(re.fullmatch(r"[1-9][0-9]{0,15}", claim["id"]) is not None and int(claim["id"]) <= 9007199254740991, "invalid artifact ID")
+          require(claim["basename"] == f"livewall-raw-transport-{current['run_id']}-{current['run_attempt']}.zip", "bad basename")
+          require(claim["sha256"] == RAW_SHA256 and claim["size"] == RAW_SIZE, "bad fixture identity")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "duplicate REST key")
+                  result[key] = value
+              return result
+
+          # Exactly one read-only metadata GET; no token in output, no
+          # redirect, no download URL followed, no repository mutation.
+          token = os.environ.pop("READ_ONLY_TOKEN", "")
+          require(bool(token), "read-only token missing")
+          url = f"https://api.github.com/repos/{REPO}/actions/artifacts/{claim['id']}"
+          request = urllib.request.Request(url, method="GET", headers={
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Authorization": "Bearer " + token,
+              "User-Agent": "LiveWall-isolated-raw-transport-QA",
+          })
+          try:
+              with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+                  require(response.status == 200 and response.geturl() == url, "unexpected REST response")
+                  require(response.headers.get_content_type() == "application/json", "unexpected metadata type")
+                  wire = response.read(65537)
+              require(0 < len(wire) <= 65536, "metadata size bound")
+              metadata = json.loads(wire, object_pairs_hook=unique_object)
+          except (urllib.error.URLError, OSError, UnicodeError, ValueError) as exc:
+              raise Refusal("REST metadata fetch/parse failed") from None
+          finally:
+              del request, token
+
+          require(type(metadata) is dict, "malformed artifact metadata")
+          require(type(metadata.get("id")) is int and metadata["id"] == int(claim["id"]), "artifact ID differs")
+          require(metadata.get("name") == claim["basename"], "REST basename differs")
+          require(type(metadata.get("size_in_bytes")) is int and metadata["size_in_bytes"] == int(RAW_SIZE), "REST raw size differs")
+          require(metadata.get("digest") == "sha256:" + RAW_SHA256, "REST raw digest differs or absent")
+          require(metadata.get("expired") is False, "artifact expired or missing expiry state")
+          expiry = metadata.get("expires_at")
+          require(type(expiry) is str, "expiry missing")
+          expires = datetime.datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+          require(expires.tzinfo is not None and expires > datetime.datetime.now(datetime.timezone.utc), "artifact expiry invalid")
+          run = metadata.get("workflow_run")
+          require(type(run) is dict, "workflow run metadata missing")
+          require(type(run.get("id")) is int and run["id"] == int(current["run_id"]), "REST workflow run differs")
+          require(type(run.get("repository_id")) is int and run["repository_id"] == int(current["repository_id"]), "REST repository differs")
+          require(type(run.get("head_repository_id")) is int and run["head_repository_id"] == int(current["repository_id"]), "REST head repo differs")
+          require(run.get("head_sha") == current["head_sha"] and run.get("head_branch") == BRANCH, "REST head differs")
+          # REST does not have a run_attempt field: the exact producer claim
+          # and physical basename above bind the attempt.
+          destination = pathlib.Path(os.environ["RUNNER_TEMP"]) / f"raw-transport-consumer-{current['run_id']}-{current['run_attempt']}"
+          require(destination.is_absolute(), "invalid destination")
+          destination.mkdir(mode=0o700, exist_ok=False)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, value in {
+                  "artifact_id": claim["id"], "basename": claim["basename"],
+                  "destination": str(destination), "sha256": RAW_SHA256, "size": RAW_SIZE,
+              }.items():
+                  require(not any(c in value for c in "\r\n\x00"), "invalid step output")
+                  out.write(f"{key}={value}\n")
+          print(f"PASS exact REST metadata ID={claim['id']}; current attempt={current['run_attempt']}")
+          PY
+
+      - name: Download one exact ID with extraction disabled
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.preflight.outputs.artifact_id }}
+          path: ${{ steps.preflight.outputs.destination }}
+          merge-multiple: false
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Verify exact downloaded basename and raw bytes
+        env:
+          EXPECTED_BASENAME: ${{ steps.preflight.outputs.basename }}
+          EXPECTED_DESTINATION: ${{ steps.preflight.outputs.destination }}
+          EXPECTED_SHA256: ${{ steps.preflight.outputs.sha256 }}
+          EXPECTED_SIZE: ${{ steps.preflight.outputs.size }}
+          ACTUAL_DOWNLOAD_PATH: ${{ steps.download.outputs.download-path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import stat
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          payload = bytes.fromhex("504b03040000ff804c69766557616c6c2d7261772d7472616e73706f72742d7161000d0a")
+          run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+          name = f"livewall-raw-transport-{run_id}-{attempt}.zip"
+          dest = pathlib.Path(os.environ["RUNNER_TEMP"]) / f"raw-transport-consumer-{run_id}-{attempt}"
+          require(os.environ["EXPECTED_BASENAME"] == name, "bad expected basename")
+          require(os.environ["EXPECTED_DESTINATION"] == str(dest) and os.environ["ACTUAL_DOWNLOAD_PATH"] == str(dest), "download path differs")
+          require(stat.S_ISDIR(dest.lstat().st_mode), "destination not a real directory")
+          require(sorted(item.name for item in dest.iterdir()) == [name], "expected exactly one raw file with exact basename")
+          path = dest / name
+          before = path.lstat()
+          require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size == len(payload), "download not expected regular file")
+          fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+          with os.fdopen(fd, "rb") as stream:
+              opened = os.fstat(stream.fileno())
+              actual = stream.read(len(payload) + 1)
+              after = os.fstat(stream.fileno())
+          stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink, s.st_mode)
+          require(stamp(before) == stamp(opened) == stamp(after) == stamp(path.lstat()), "download file identity changed")
+          digest = hashlib.sha256(actual).hexdigest()
+          require(actual == payload and len(actual) == int(os.environ["EXPECTED_SIZE"]), "raw bytes or length differ")
+          require(digest == os.environ["EXPECTED_SHA256"] == hashlib.sha256(payload).hexdigest(), "raw digest differs")
+          require(sorted(item.name for item in dest.iterdir()) == [name], "download directory changed")
+          print(f"PASS exact raw basename={name}; SHA-256={digest}; bytes={len(actual)}")
+          PY
