@@ -164,10 +164,8 @@ define_class!(
         }
 
         #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
-        fn may_offer(&self, _updater: &AnyObject, item: &AnyObject, _check: isize, error: *mut *mut NSError) -> bool {
-            if let Err(reason) =
-                self.ivars().gate.ready_for_offer().and_then(|()| self.ivars().gate.validate_offer(item))
-            {
+        fn may_offer(&self, _updater: &AnyObject, item: &AnyObject, check: isize, error: *mut *mut NSError) -> bool {
+            if let Err(reason) = self.ivars().gate.validate_offer(item, check) {
                 driver::set_error(error, reason);
                 return false.into();
             }

@@ -6,13 +6,18 @@ use std::rc::Rc;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, extern_protocol, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, extern_protocol, msg_send, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
 use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSURL};
 
 use super::{Mode, UNAVAILABLE};
 use crate::app::{self, UpdateIdentity, UpdateReadiness, UpdateReservation};
 use crate::i18n::{text, tr, trf};
+use crate::update_identity::ProductionImage;
+
+#[path = "fresh_offer.rs"]
+mod fresh_offer;
+use fresh_offer::{ArchiveCommitment, FreshSelection, MAX_ARCHIVE_BYTES, strict_hex};
 
 // SPUUserUpdateChoice and SPUUserUpdateStage are NSInteger, not int/BOOL.
 const SKIP: isize = 0;
@@ -46,18 +51,6 @@ fn offered_build(item: &AnyObject) -> Option<(u64, u64)> {
     build_pair(&current, &target?.to_string())
 }
 
-fn strict_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 || !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut result = [0; N];
-    for (out, pair) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-        let nibble = |byte: u8| if byte.is_ascii_digit() { byte - b'0' } else { byte - b'a' + 10 };
-        *out = (nibble(pair[0]) << 4) | nibble(pair[1]);
-    }
-    result.iter().any(|byte| *byte != 0).then_some(result)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TargetProof {
     cdhash: [u8; 20],
@@ -74,7 +67,6 @@ fn target_proof(status: isize, cdhash: &str, executable: &str) -> Option<TargetP
 }
 
 const PRODUCTION_RELEASES: &str = "https://github.com/BelHetile/LiveWall/releases";
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PRODUCTION_BUILD: u64 = 999_999_999_999_999_999;
 
 fn production_version(value: &str) -> Option<[u32; 3]> {
@@ -147,7 +139,11 @@ fn url_string(url: Option<Retained<NSURL>>) -> Option<String> {
     url.and_then(|url| url.absoluteString()).as_deref().map(ToString::to_string)
 }
 
-fn production_listing(item: &AnyObject, properties: &NSDictionary<NSString, AnyObject>, current: &str) -> Option<bool> {
+fn production_listing(
+    item: &AnyObject,
+    properties: &NSDictionary<NSString, AnyObject>,
+    current: &str,
+) -> Option<ArchiveCommitment> {
     let enclosure = properties.objectForKey(&NSString::from_str("enclosure"))?.downcast::<NSDictionary>().ok()?;
     // Objective-C generic parameters are not runtime type identity. Downcast
     // the actual dictionary class, then independently check each value.
@@ -156,6 +152,18 @@ fn production_listing(item: &AnyObject, properties: &NSDictionary<NSString, AnyO
         let key: &AnyObject = key.as_ref();
         enclosure.objectForKey(key)?.downcast::<NSString>().ok().map(|value| value.to_string())
     };
+    // A regular full replacement only. Sparkle's delta fallback does not
+    // redispatch the fresh offer delegate. Reject even an empty alternate list
+    // and a legacy signature, rather than allowing a second archive choice.
+    let deltas: Option<Retained<NSDictionary>> = unsafe { msg_send![item, deltaUpdates] };
+    let dsa = NSString::from_str("sparkle:dsaSignature");
+    let dsa_key: &AnyObject = dsa.as_ref();
+    if deltas.is_some()
+        || properties.objectForKey(&NSString::from_str("sparkle:deltas")).is_some()
+        || enclosure.objectForKey(dsa_key).is_some()
+    {
+        return None;
+    }
     let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
     let file: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURL] };
     let info: Option<Retained<NSURL>> = unsafe { msg_send![item, infoURL] };
@@ -167,31 +175,46 @@ fn production_listing(item: &AnyObject, properties: &NSDictionary<NSString, AnyO
     let length: u64 = unsafe { msg_send![item, contentLength] };
     let delta: bool = unsafe { msg_send![item, isDeltaUpdate] };
     let informational: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
-    Some(
-        !informational
-            && ProductionListing {
-                current_version: current,
-                version: &version?.to_string(),
-                signed_version: &property_string(properties, "sparkle:shortVersionString")?,
-                file_url: &url_string(file)?,
-                signed_file_url: &enclosure_string("url")?,
-                info_url: url_string(info).as_deref(),
-                signed_info_url: property_string(properties, "link").as_deref(),
-                release_notes: release.as_ref().map(|_| "present"),
-                full_release_notes: full.as_ref().map(|_| "present"),
-                install_type: &install_type?.to_string(),
-                enclosure_type: &enclosure_string("type")?,
-                delta,
-                length,
-                signed_length: &enclosure_string("length")?,
-                description: description.as_deref().map(ToString::to_string).as_deref(),
-                description_format: format.as_deref().map(ToString::to_string).as_deref(),
-            }
-            .valid(),
+    let archive_url = url_string(file)?;
+    if informational
+        || !(ProductionListing {
+            current_version: current,
+            version: &version?.to_string(),
+            signed_version: &property_string(properties, "sparkle:shortVersionString")?,
+            file_url: &archive_url,
+            signed_file_url: &enclosure_string("url")?,
+            info_url: url_string(info).as_deref(),
+            signed_info_url: property_string(properties, "link").as_deref(),
+            release_notes: release.as_ref().map(|_| "present"),
+            full_release_notes: full.as_ref().map(|_| "present"),
+            install_type: &install_type?.to_string(),
+            enclosure_type: &enclosure_string("type")?,
+            delta,
+            length,
+            signed_length: &enclosure_string("length")?,
+            description: description.as_deref().map(ToString::to_string).as_deref(),
+            description_format: format.as_deref().map(ToString::to_string).as_deref(),
+        })
+        .valid()
+    {
+        return None;
+    }
+    ArchiveCommitment::parse(
+        archive_url,
+        length,
+        &property_string(properties, "livewall:archiveSHA256")?,
+        &enclosure_string("sparkle:edSignature")?,
     )
 }
 
-fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<UpdateIdentity> {
+#[derive(PartialEq, Eq)]
+struct ProductionCommitment {
+    identity: UpdateIdentity,
+    source: ProductionImage,
+    archive: ArchiveCommitment,
+}
+
+fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<ProductionCommitment> {
     let source = app::production_update_source()?;
     if source.build != builds.0 || builds.1 > MAX_PRODUCTION_BUILD {
         return None;
@@ -200,7 +223,9 @@ fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<UpdateIdenti
     if status != 1 {
         return None;
     }
-    let properties: Retained<NSDictionary<NSString, AnyObject>> = unsafe { msg_send![item, propertiesDictionary] };
+    let properties: Option<Retained<NSDictionary<NSString, AnyObject>>> =
+        unsafe { msg_send![item, propertiesDictionary] };
+    let properties = properties?;
     if build_number(&property_string(&properties, "sparkle:version")?) != Some(builds.1) {
         return None;
     }
@@ -209,9 +234,7 @@ fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<UpdateIdenti
         &property_string(&properties, "livewall:bundleCDHash")?,
         &property_string(&properties, "livewall:executableSHA256")?,
     )?;
-    if !production_listing(item, &properties, &source.short_version)? {
-        return None;
-    }
+    let archive = production_listing(item, &properties, &source.short_version)?;
     let identity = UpdateIdentity {
         from_build: source.build,
         target_build: builds.1,
@@ -220,13 +243,37 @@ fn production_offer(item: &AnyObject, builds: (u64, u64)) -> Option<UpdateIdenti
         from_executable: source.executable,
         target_executable: proof.executable,
     };
-    identity.valid().then_some(identity)
+    identity.valid().then_some(ProductionCommitment { identity, source, archive })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Offer {
     target_build: u64,
     identity: Option<UpdateIdentity>,
+}
+
+impl ProductionCommitment {
+    fn offer(&self) -> Offer {
+        Offer { target_build: self.identity.target_build, identity: Some(self.identity) }
+    }
+}
+
+struct FreshOfferProof {
+    generation: u64,
+    check: isize,
+    // Retaining the selected item makes exact pointer identity meaningful:
+    // a deallocated item's address cannot be recycled into a matching offer.
+    item: Retained<AnyObject>,
+    commitment: ProductionCommitment,
+}
+
+impl FreshOfferProof {
+    fn matches(&self, generation: u64, check: isize, item: &AnyObject, commitment: &ProductionCommitment) -> bool {
+        self.generation == generation
+            && self.check == check
+            && std::ptr::eq(&*self.item, item)
+            && &self.commitment == commitment
+    }
 }
 
 #[cfg(feature = "staging-support")]
@@ -465,6 +512,7 @@ enum Token {
 pub(super) struct Gate {
     mode: Mode,
     flow: RefCell<Flow<Token>>,
+    fresh: RefCell<FreshSelection<FreshOfferProof>>,
     #[cfg(feature = "test-support")]
     test_ready: Cell<bool>,
 }
@@ -474,6 +522,7 @@ impl Gate {
         Rc::new(Self {
             mode,
             flow: RefCell::new(Flow::default()),
+            fresh: RefCell::new(FreshSelection::default()),
             #[cfg(feature = "test-support")]
             test_ready: Cell::new(true),
         })
@@ -496,8 +545,18 @@ impl Gate {
     }
 
     pub fn begin(&self, check: isize) -> Result<(), &'static str> {
-        self.ready_for_offer()?;
-        if self.flow.borrow_mut().begin(check) { Ok(()) } else { Err(UNCERTAIN) }
+        if let Err(reason) = self.ready_for_offer() {
+            self.invalidate_fresh();
+            return Err(reason);
+        }
+        if !self.flow.borrow_mut().begin(check) {
+            self.invalidate_fresh();
+            return Err(UNCERTAIN);
+        }
+        if self.production() {
+            self.fresh.borrow_mut().begin();
+        }
+        Ok(())
     }
 
     pub fn ready_for_offer(&self) -> Result<(), &'static str> {
@@ -514,6 +573,24 @@ impl Gate {
             Mode::ProductStaging => true,
             _ => false,
         }
+    }
+
+    fn production(&self) -> bool {
+        matches!(self.mode, Mode::Production)
+    }
+
+    fn invalidate_fresh(&self) {
+        if self.production() {
+            self.fresh.borrow_mut().invalidate();
+        }
+    }
+
+    fn offer_check(&self, generation: u64) -> Result<isize, &'static str> {
+        let flow = self.flow.borrow();
+        if !flow.can_reserve(generation) {
+            return Err(UNCERTAIN);
+        }
+        flow.active.map(|cycle| cycle.check).ok_or(UNCERTAIN)
     }
 
     /// Both real product modes use the App's durable install reservation and
@@ -538,7 +615,7 @@ impl Gate {
         let identity = match self.mode {
             // The production capability still fails closed at both the
             // controller and App; no fixture identity can authorize this mode.
-            Mode::Production => Some(production_offer(item, builds).ok_or(INVALID_BUILD)?),
+            Mode::Production => None,
             #[cfg(feature = "staging-support")]
             Mode::ProductStaging => Some(staging_offer(item, builds).map_err(|category| {
                 // Fixed category only: never emit the received URL, content,
@@ -549,11 +626,59 @@ impl Gate {
             #[cfg(feature = "test-support")]
             Mode::DisposableTest => None,
         };
+        if self.product_install() && identity.is_none() {
+            return Err(UNAVAILABLE);
+        }
         Ok(Offer { target_build: builds.1, identity })
     }
 
-    pub fn validate_offer(&self, item: &AnyObject) -> Result<(), &'static str> {
-        if self.product_install() { self.offer(item).map(|_| ()) } else { Ok(()) }
+    // The pinned 2.11.1 SPUBasicUpdateDriver invokes shouldProceedWithUpdate
+    // only for a newly selected item (!resuming). Do not use any other callback
+    // or a resumed NotDownloaded state to construct this process-local proof.
+    pub fn validate_offer(&self, item: &AnyObject, check: isize) -> Result<(), &'static str> {
+        let result = (|| {
+            self.ready_for_offer()?;
+            if !self.production() {
+                return if self.product_install() { self.offer(item).map(|_| ()) } else { Ok(()) };
+            }
+            let generation = self.generation().ok_or(UNCERTAIN)?;
+            if self.offer_check(generation)? != check {
+                return Err(UNCERTAIN);
+            }
+            let builds = offered_build(item).ok_or(INVALID_BUILD)?;
+            let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
+            if self.offer_check(generation)? != check {
+                return Err(UNCERTAIN);
+            }
+            let proof = FreshOfferProof { generation, check, item: item.retain(), commitment };
+            if self.fresh.borrow_mut().select(proof) { Ok(()) } else { Err(UNCERTAIN) }
+        })();
+        if result.is_err() {
+            self.invalidate_fresh();
+        }
+        result
+    }
+
+    fn display_offer(&self, generation: u64, item: &AnyObject) -> Result<Offer, &'static str> {
+        if !self.production() {
+            return self.offer(item);
+        }
+        let result = (|| {
+            self.ready_for_offer()?;
+            let check = self.offer_check(generation)?;
+            let builds = offered_build(item).ok_or(INVALID_BUILD)?;
+            let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
+            if self.offer_check(generation)? != check
+                || !self.fresh.borrow_mut().display(|proof| proof.matches(generation, check, item, &commitment))
+            {
+                return Err(UNCERTAIN);
+            }
+            Ok(commitment.offer())
+        })();
+        if result.is_err() {
+            self.invalidate_fresh();
+        }
+        result
     }
 
     fn confirm_initial(&self, generation: u64, offer: Offer) -> bool {
@@ -574,7 +699,7 @@ impl Gate {
         self.flow.borrow().active.map(|cycle| cycle.generation)
     }
 
-    fn reserve(&self, generation: u64, offer: Offer) -> Result<(), &'static str> {
+    fn reserve(&self, generation: u64, offer: Offer, selected_item: Option<&AnyObject>) -> Result<(), &'static str> {
         if !self.flow.borrow().can_reserve(generation) {
             return Err(UNCERTAIN);
         }
@@ -584,6 +709,22 @@ impl Gate {
         }
         let token = match self.mode {
             Mode::Production => {
+                // AppKit's confirmation modal can reenter the event loop.
+                // Re-read the same selected public item and local image after
+                // returning; never depend on the earlier borrowed object.
+                let item = selected_item.ok_or(UNCERTAIN)?;
+                let check = self.offer_check(generation)?;
+                let builds = offered_build(item).ok_or(INVALID_BUILD)?;
+                let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
+                if commitment.offer() != offer
+                    || self.offer_check(generation)? != check
+                    || !self.fresh.borrow_mut().consume(|proof| proof.matches(generation, check, item, &commitment))
+                {
+                    return Err(UNCERTAIN);
+                }
+                // Consumption alone is not authorization. The existing App
+                // reservation rechecks readiness and writes the durable marker
+                // before the caller can forward the first Install reply.
                 Token::App(app::reserve_update(offer.identity.ok_or(INVALID_BUILD)?).map_err(UpdateReadiness::message)?)
             }
             #[cfg(feature = "staging-support")]
@@ -663,12 +804,14 @@ impl Gate {
     }
 
     fn cancel_prepared(&self) {
+        self.invalidate_fresh();
         let mut flow = self.flow.borrow_mut();
         flow.prepared();
         flow.uncertain = true;
     }
 
     pub fn terminal(&self, check: isize) {
+        self.invalidate_fresh();
         let (token, became_uncertain) = {
             let mut flow = self.flow.borrow_mut();
             let was_uncertain = flow.uncertain;
@@ -806,12 +949,14 @@ define_class!(
         }
         #[unsafe(method(showUpdateNotFoundWithError:acknowledgement:))]
         fn not_found(&self, error: &NSError, acknowledgement: &DynBlock<dyn Fn()>) {
+            self.ivars().gate.invalidate_fresh();
             unsafe {
                 let () = msg_send![&*self.ivars().standard, showUpdateNotFoundWithError: error, acknowledgement: acknowledgement];
             }
         }
         #[unsafe(method(showUpdaterError:acknowledgement:))]
         fn error(&self, error: &NSError, acknowledgement: &DynBlock<dyn Fn()>) {
+            self.ivars().gate.invalidate_fresh();
             unsafe { msg_send![&*self.ivars().standard, showUpdaterError: error, acknowledgement: acknowledgement] }
         }
         #[unsafe(method(showDownloadInitiatedWithCancellation:))]
@@ -828,6 +973,7 @@ define_class!(
         }
         #[unsafe(method(showDownloadDidStartExtractingUpdate))]
         fn extracting(&self) {
+            self.ivars().gate.invalidate_fresh();
             self.ivars().gate.flow.borrow_mut().prepared();
             unsafe { msg_send![&*self.ivars().standard, showDownloadDidStartExtractingUpdate] }
         }
@@ -865,6 +1011,8 @@ define_class!(
         #[unsafe(method(dismissUpdateInstallation))]
         fn dismiss(&self) {
             // Native window teardown is not a terminal acknowledgement.
+            // Retire only the nonauthorizing selection, never an App token.
+            self.ivars().gate.invalidate_fresh();
             unsafe { msg_send![&*self.ivars().standard, dismissUpdateInstallation] }
         }
         #[unsafe(method(showUpdateInFocus))]
@@ -922,19 +1070,29 @@ impl UserDriver {
             warning(UNCERTAIN);
             return;
         }
+        // A downloaded/resumed production offer is never a first install.
+        // Skip requests cancellation, not proof of terminal acknowledgement.
+        if gate.production() && stage != Stage::Available {
+            gate.invalidate_fresh();
+            reply.call((SKIP,));
+            warning(INVALID_BUILD);
+            return;
+        }
         let Some(generation) = gate.generation() else {
-            reply.call((DISMISS,));
+            gate.invalidate_fresh();
+            reply.call((if gate.production() { SKIP } else { DISMISS },));
             return;
         };
         let information_only: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
-        let offer = gate.offer(item);
+        let offer = gate.display_offer(generation, item);
         if gate.product_install()
             && let Err(reason) = offer
         {
-            reply.call((DISMISS,));
+            reply.call((if gate.production() { SKIP } else { DISMISS },));
             warning(reason);
             return;
         }
+        let selected_item = gate.production().then(|| item.retain());
         let reply = reply.copy();
         let consumed = Cell::new(false);
         let guarded = RcBlock::new(move |choice: isize| {
@@ -947,7 +1105,7 @@ impl UserDriver {
                         if !gate.confirm_initial(generation, offer) {
                             return Ok(DISMISS);
                         }
-                        gate.reserve(generation, offer).map(|()| INSTALL)
+                        gate.reserve(generation, offer, selected_item.as_deref()).map(|()| INSTALL)
                     }) {
                         Ok(choice) => choice,
                         Err(reason) => {
@@ -959,6 +1117,16 @@ impl UserDriver {
                 SKIP => SKIP,
                 _ => DISMISS,
             };
+            // A reentrant modal may have finished the earlier check. Never
+            // poison a new cycle or answer the stale native reply block.
+            if gate.production() {
+                if !gate.flow.borrow().current(generation) {
+                    return;
+                }
+                if choice != INSTALL {
+                    gate.invalidate_fresh();
+                }
+            }
             reply.call((choice,));
         });
         unsafe {
