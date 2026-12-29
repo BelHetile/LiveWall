@@ -142,12 +142,14 @@ fn with_placement(active: u8, passive: u8) -> Library {
 
 #[test]
 fn quiet_placement_uses_raw_assignments_not_resolved_or_safe_history() {
-    // Include stale synthetic IDs intentionally. A persisted assignment must
-    // disqualify the lane even if the item/playlist is missing or unresolved.
+    // Include stale synthetic IDs intentionally. A persisted desktop assignment
+    // disqualifies the lane even if missing/unresolved. Local Lock intent and
+    // historical local shortcut data do not establish native takeover.
     for active in 0..128 {
         for passive in 0..8 {
             let library = with_placement(active, passive);
-            assert_eq!(quiet_placement(&library), active == 0, "active={active:#09b} passive={passive:#05b}");
+            let desktop_active = active & (1 | 2 | 4 | 8 | 32);
+            assert_eq!(quiet_placement(&library), desktop_active == 0, "active={active:#09b} passive={passive:#05b}");
         }
     }
     let mut unassigned = Library::default();

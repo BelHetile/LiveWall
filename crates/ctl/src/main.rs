@@ -57,7 +57,7 @@ enum Command {
     Desktop,
     Rules,
     Lock,
-    #[command(about = "Use the desktop wallpaper for the Lock Screen instead of a separate selection")]
+    #[command(about = "Legacy unsupported Lock Screen request; no system wallpaper change")]
     LockFollowDesktop,
     #[command(subcommand, about = "Inspect or retry pending library and settings persistence")]
     Persistence(PersistenceCommand),
@@ -82,14 +82,14 @@ enum Command {
         #[command(flatten)]
         transition: TransitionArgs,
     },
-    #[command(about = "Apply wallpaper to the desktop and Lock Screen in one verified operation")]
+    #[command(about = "Legacy unsupported Desktop and Lock Screen request; changes neither")]
     ApplyBoth {
         item: String,
         #[command(flatten)]
         target: TargetArgs,
-        #[arg(long, help = "Apply the desktop selection to every Space; requires --target default")]
+        #[arg(long, help = "Legacy flag retained for wire compatibility; requires --target default")]
         everywhere: bool,
-        #[arg(long, help = "Lock Screen sample time in seconds; omit for the wallpaper's saved frame")]
+        #[arg(long, help = "Legacy sample time in seconds; no system Lock Screen effect")]
         time: Option<f32>,
         #[command(flatten)]
         transition: TransitionArgs,
@@ -164,7 +164,7 @@ enum Command {
         item: String,
         #[arg(help = "Combo such as ctrl+opt+1; omit to clear the binding")]
         combo: Option<String>,
-        #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop)]
+        #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop, help = "Desktop only; legacy Lock and Both scopes are unsupported")]
         scope: HotkeyScope,
     },
     #[command(about = "List the settings of a scene or a web wallpaper")]

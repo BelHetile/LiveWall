@@ -13,7 +13,7 @@ use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
 
 use crate::ui::palette::Look;
-use crate::ui::state::{Filter, KINDS, Scope, Sort, desktop_name};
+use crate::ui::state::{Filter, KINDS, Scope, ScopeTicket, Sort, desktop_name};
 use crate::ui::view::Library;
 use crate::ui::widgets;
 
@@ -234,6 +234,22 @@ fn menu(mtm: MainThreadMarker, items: &[Retained<NSMenuItem>]) -> Retained<NSMen
     return menu;
 }
 
+fn bind_scope(item: &NSMenuItem, scope: Scope, library: &Library) {
+    if let Some(ticket) =
+        ScopeTicket::capture(scope, &library.spaces).and_then(|ticket| serde_json::to_string(&ticket).ok())
+    {
+        unsafe { item.setRepresentedObject(Some(&widgets::raw(&ticket))) };
+    } else {
+        item.setEnabled(false);
+        item.setToolTip(Some(&widgets::ns("Space identity unavailable; choose All Primary Desktops.")));
+    }
+}
+
+pub(super) fn scope_choice(item: &NSMenuItem, library: &Library) -> Option<Scope> {
+    let payload = item.representedObject()?.downcast::<NSString>().ok()?;
+    serde_json::from_str::<ScopeTicket>(&payload.to_string()).ok()?.resolve(&library.spaces)
+}
+
 pub fn scope_menu(
     mtm: MainThreadMarker,
     library: &Library,
@@ -242,14 +258,14 @@ pub fn scope_menu(
     action: Sel,
     target: &AnyObject,
 ) -> Retained<NSMenu> {
-    let mut items = vec![
-        title_entry(mtm, title, "display"),
-        entry(mtm, "All Desktops", action, Scope::All.tag(), current == Scope::All, target),
-        separator(mtm),
-    ];
+    let all = entry(mtm, "All Primary Desktops", action, Scope::All.tag(), current == Scope::All, target);
+    bind_scope(&all, Scope::All, library);
+    let mut items = vec![title_entry(mtm, title, "display"), all, separator(mtm)];
     for space in 0..library.desktops {
         let scope = Scope::Space(space);
-        items.push(entry(mtm, &desktop_name(space), action, scope.tag(), current == scope, target));
+        let item = entry(mtm, &desktop_name(space), action, scope.tag(), current == scope, target);
+        bind_scope(&item, scope, library);
+        items.push(item);
     }
     return menu(mtm, &items);
 }

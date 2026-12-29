@@ -97,26 +97,6 @@ pub enum Target {
     Lock,
 }
 
-impl Target {
-    const LOCK: isize = -3;
-
-    pub fn tag(self) -> isize {
-        return match self {
-            Target::All => Scope::All.tag(),
-            Target::Desktop(space) => Scope::Space(space).tag(),
-            Target::Lock => Self::LOCK,
-        };
-    }
-
-    pub fn from_tag(tag: isize) -> Self {
-        return match Scope::from_tag(tag) {
-            _ if tag == Self::LOCK => Target::Lock,
-            Scope::All => Target::All,
-            Scope::Space(space) => Target::Desktop(space),
-        };
-    }
-}
-
 pub struct Lock {
     pub time: f64,
     pub image: Option<Retained<NSImage>>,
@@ -337,6 +317,16 @@ impl Library {
             Target::Lock if self.lock_explicit => self.find(Target::Lock),
             Target::Lock => self.effective(self.current),
         };
+    }
+
+    // Only the explicit, currently visible desired local frame needs a
+    // separate reference check on the Desks page. Follow mode already uses
+    // the desktop source; a sealed identity is never projected here.
+    pub(super) fn local_lock_reference_id(&self) -> Option<ItemId> {
+        if !self.lock_explicit {
+            return None;
+        }
+        self.items.get(self.find(Target::Lock)?).filter(|item| item.reference).map(|item| item.id)
     }
 
     pub fn picture(&self, target: Target) -> Option<&NSImage> {
@@ -772,7 +762,10 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
-        let image = artwork.then(|| thumbs.still(app, entry, lock.time)).flatten();
+        let image = artwork
+            .then(|| thumbs.still(app, entry, lock.time))
+            .flatten()
+            .or_else(|| (entry.kind == ItemKind::Image).then(|| items[index].image.clone()).flatten());
         return Some(Lock { time: f64::from(lock.time), image });
     });
     if lock.is_none() || !artwork {
@@ -835,6 +828,7 @@ mod tests {
         assert!(library.items.is_empty() && library.folder_ids.is_empty() && library.folders.is_empty());
         assert!(library.playlists.is_empty() && library.playlist_bindings.is_empty());
         assert!(library.assignments.is_empty() && library.lock.is_none() && !library.lock_explicit);
+        assert!(library.local_lock_reference_id().is_none());
         assert!(library.shown(Target::Desktop(0)).is_none() && library.next_playlist_item.is_none());
         assert!(library.status.is_none() && library.downloads.is_empty());
         assert!(library.steam.jobs.is_empty() && library.steam.owned.is_empty() && library.steam.account.is_none());
@@ -919,3 +913,7 @@ mod tests {
         assert_eq!(thumbs.evicted, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "view_lock_reference_stress.rs"]
+mod view_lock_reference_stress;

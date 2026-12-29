@@ -75,6 +75,15 @@ pub fn desktop_name(space: usize) -> String {
     return trf("Desktop %ld", &[Arg::Int(i64::try_from(space + 1).unwrap_or(0))]);
 }
 
+/// Independent native Lock Screen assignment is not proved by the desktop
+/// picture setter. The existing Lock model is a desired local preview only.
+pub const NATIVE_LOCK_UNAVAILABLE: &str =
+    "Separate native Lock Screen assignment is unavailable. This is a local preview.";
+
+pub fn native_lock_supported() -> bool {
+    false
+}
+
 pub fn privacy_title(unlocked: bool) -> &'static str {
     return if unlocked { "Lock Private Folders" } else { "Unlock Private Folders…" };
 }
@@ -88,7 +97,7 @@ pub enum Scope {
 impl Scope {
     pub fn title(self) -> String {
         return match self {
-            Scope::All => tr("All Desktops"),
+            Scope::All => tr("All Primary Desktops"),
             Scope::Space(space) => desktop_name(space),
         };
     }
@@ -99,9 +108,133 @@ impl Scope {
             Scope::Space(space) => isize::try_from(space).unwrap_or(TAG_ALL),
         };
     }
+}
 
-    pub fn from_tag(value: isize) -> Self {
-        return usize::try_from(value).map_or(Scope::All, Scope::Space);
+/// A pending action is bound to the exact visible primary-display Space key
+/// and topology snapshot, never to the ordinal that represented it onscreen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "target", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ScopeTicket {
+    All { topology: Vec<String> },
+    Space { key: String, topology: Vec<String> },
+}
+
+fn unique_space(spaces: &[String], raw: &str) -> Option<usize> {
+    if raw.is_empty() || raw == crate::platform::spaces::ALL_SPACES {
+        return None;
+    }
+    let mut matching = spaces.iter().enumerate().filter(|(_, key)| key.as_str() == raw);
+    let index = matching.next()?.0;
+    matching.next().is_none().then_some(index)
+}
+
+impl ScopeTicket {
+    pub fn capture(scope: Scope, spaces: &[String]) -> Option<Self> {
+        match scope {
+            Scope::All => Some(Self::All { topology: spaces.to_vec() }),
+            Scope::Space(index) => {
+                let key = spaces.get(index)?;
+                if unique_space(spaces, key)? != index {
+                    return None;
+                }
+                Some(Self::Space { key: key.clone(), topology: spaces.to_vec() })
+            }
+        }
+    }
+
+    pub fn capture_target(target: &proto::ApplyTarget, spaces: &[String]) -> Option<Self> {
+        let scope = match target {
+            proto::ApplyTarget::Default => Scope::All,
+            proto::ApplyTarget::Space { space } => Scope::Space(unique_space(spaces, space)?),
+        };
+        Self::capture(scope, spaces)
+    }
+
+    pub fn resolve(&self, spaces: &[String]) -> Option<Scope> {
+        match self {
+            Self::All { topology } if topology.as_slice() == spaces => Some(Scope::All),
+            Self::Space { key, topology } if topology.as_slice() == spaces => {
+                unique_space(spaces, key).map(Scope::Space)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn destination(&self, spaces: &[String]) -> Option<(proto::ApplyTarget, bool)> {
+        self.resolve(spaces)?;
+        match self {
+            Self::All { .. } => Some((proto::ApplyTarget::Default, true)),
+            Self::Space { key, .. } => Some((proto::ApplyTarget::Space { space: key.clone() }, false)),
+        }
+    }
+}
+
+/// A retained selection may follow the same unique key across a reorder,
+/// whereas a delayed action must reject any changed topology snapshot.
+pub fn remap_scope(scope: Scope, old: &[String], new: &[String]) -> Option<Scope> {
+    match scope {
+        Scope::All => Some(Scope::All),
+        Scope::Space(index) => {
+            let key = old.get(index)?;
+            if unique_space(old, key)? != index {
+                return None;
+            }
+            unique_space(new, key).map(Scope::Space)
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_identity_tests {
+    use super::*;
+    fn spaces(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).into()).collect()
+    }
+
+    #[test]
+    fn exact_space_ticket_rejects_reorder_removal_empty_and_ambiguous_destinations() {
+        let original = spaces(&["space-a", "space-b"]);
+        let choice = ScopeTicket::capture(Scope::Space(0), &original).unwrap();
+        assert_eq!(choice.destination(&original), Some((proto::ApplyTarget::Space { space: "space-a".into() }, false)));
+        for changed in [spaces(&["space-b", "space-a"]), spaces(&["space-b"]), spaces(&["space-a", "space-a"])] {
+            assert!(choice.destination(&changed).is_none());
+        }
+        for invalid in [spaces(&[""]), spaces(&["*"]), spaces(&["duplicate", "duplicate"])] {
+            assert!(ScopeTicket::capture(Scope::Space(0), &invalid).is_none());
+        }
+        assert!(
+            ScopeTicket::capture(Scope::All, &original)
+                .unwrap()
+                .destination(&spaces(&["space-b", "space-a"]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_represented_space_command_never_defaults_to_all() {
+        let topology = spaces(&["space-a"]);
+        for payload in [
+            serde_json::json!({"topology": topology.clone()}),
+            serde_json::json!({"target":"space","topology":topology.clone()}),
+            serde_json::json!({"target":"all","topology":topology.clone(),"key":"space-a"}),
+            serde_json::json!({"target":"all"}),
+        ] {
+            assert!(serde_json::from_value::<ScopeTicket>(payload).is_err());
+        }
+        let explicit = ScopeTicket::capture(Scope::All, &topology).unwrap();
+        let recovered: ScopeTicket = serde_json::from_value(serde_json::to_value(explicit).unwrap()).unwrap();
+        assert_eq!(recovered.destination(&topology), Some((proto::ApplyTarget::Default, true)));
+    }
+
+    #[test]
+    fn visible_scope_follows_unique_original_key_not_the_old_index() {
+        let original = spaces(&["space-a", "space-b"]);
+        assert!(matches!(
+            remap_scope(Scope::Space(0), &original, &spaces(&["space-b", "space-a"])),
+            Some(Scope::Space(1))
+        ));
+        assert!(remap_scope(Scope::Space(0), &original, &spaces(&["space-b"])).is_none());
+        assert!(remap_scope(Scope::Space(0), &original, &spaces(&["space-a", "space-a"])).is_none());
     }
 }
 
@@ -352,7 +485,7 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         let all = mine.contains(&Target::All);
         let short = if all { tr("All") } else { spaces.join(", ") };
         let long = match (all, spaces.len()) {
-            (true, _) => tr("All Desktops"),
+            (true, _) => tr("All Primary Desktops"),
             (false, 1) => trf("Desktop %@", &[text(short.clone())]),
             (false, _) => trf("Desktops %@", &[text(short.clone())]),
         };
@@ -360,7 +493,7 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         out.push(Marker { icon: "display", text: short, tip: long, active });
     }
     if targets.contains(&Target::Lock) {
-        out.push(Marker { icon: "lock.fill", text: tr("Lock"), tip: lock_tip(library), active: false });
+        out.push(Marker { icon: "lock.fill", text: tr("Lock Preview"), tip: lock_tip(library), active: false });
     }
     if let Some(badge) = library.items.get(item).and_then(super::storage_ui::storage_badge) {
         out.push(Marker { icon: "link", text: tr(badge), tip: tr(badge), active: false });
@@ -369,11 +502,10 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
 }
 
 pub fn lock_tip(library: &Library) -> String {
-    return library
-        .lock
-        .as_ref()
-        .filter(|lock| lock.time > 0.0)
-        .map_or_else(|| tr("Lock Screen"), |lock| trf("Lock Screen · Frame at %@", &[text(duration(lock.time))]));
+    return library.lock.as_ref().filter(|lock| lock.time > 0.0).map_or_else(
+        || tr("Lock Preview (Local)"),
+        |lock| trf("Local Lock preview · Frame at %@", &[text(duration(lock.time))]),
+    );
 }
 
 #[cfg(test)]
@@ -627,3 +759,7 @@ mod tests {
         assert_eq!(size_text(15_246_000_000), "14.2 GB");
     }
 }
+
+#[cfg(test)]
+#[path = "scope_ticket_stress.rs"]
+mod scope_ticket_stress;

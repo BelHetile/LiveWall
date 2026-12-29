@@ -14,6 +14,10 @@ module ReleasePolicy
   FORK_IF = "${{ needs.release.outputs.unsigned == 'true' && needs.release.outputs.sparkle != 'true' && github.repository != 'BelHetile/LiveWall' }}".freeze
   PRIVATE_REF = '${{ secrets.LIVEWALL_SPARKLE_PRIVATE_KEY }}'.freeze
   VALIDATE = 'Validate trusted tag, package and prior stable release'.freeze
+  BUILD_ACTIVATION = 'Require production updater activation'.freeze
+  SIGNER_ACTIVATION = 'Independently verify production updater activation'.freeze
+  BUILD_ACTIVATION_IF = "${{ steps.version.outputs.sparkle == 'true' }}".freeze
+  ACTIVATION_COMMAND = 'bash scripts/assert-production-updater.sh'.freeze
   DMG = 'Verify read-only DMG matches signed target'.freeze
   SIGN = 'Sign and verify exact archive and signed appcast'.freeze
   PUBLISH = 'Publish one immutable, complete signed release'.freeze
@@ -136,7 +140,7 @@ module ReleasePolicy
     require_policy(!build_script.match?(/\bgh\s+release\s+(create|edit|upload|delete)\b/), 'read-only build publishes release')
     names = steps(build).map { |s| s['name'] }
     require_fixture_step(build)
-    required_order = ['Version', 'Format', 'Offline release policy and probe fixtures', 'Lint (including opt-in native test targets)',
+    required_order = ['Version', 'Toolchain', BUILD_ACTIVATION, 'Format', 'Offline release policy and probe fixtures', 'Lint (including opt-in native test targets)',
                       'Unit and offline integration tests', 'Installer rollback fixtures',
                       'Compile native E2E tests (never run against the CI desktop)',
                       'Build LiveWall.app', 'Sparkle package and offline signed-update fixtures',
@@ -145,7 +149,14 @@ module ReleasePolicy
     require_policy(!indices.include?(nil) && indices == indices.sort && indices.uniq == indices, 'build gate/test order changed')
     required_order.each do |name|
       step = named(build, name)
-      require_policy(!step.key?('if') && !step['continue-on-error'], 'build validation may skip or ignore failure')
+      if name == BUILD_ACTIVATION
+        require_policy(step['if'] == BUILD_ACTIVATION_IF && !step['continue-on-error'] && !step.key?('env'),
+                       'official activation assertion may be skipped or receive credentials')
+        require_policy(step.fetch('run').lines.map(&:strip) == ['set -euo pipefail', ACTIVATION_COMMAND],
+                       'official activation assertion command changed')
+      else
+        require_policy(!step.key?('if') && !step['continue-on-error'], 'build validation may skip or ignore failure')
+      end
     end
     version = named(build, 'Version').fetch('run')
     require_policy(version.include?('[[ -n "$SPARKLE_PUBLIC_KEY" ]]') &&
@@ -179,9 +190,17 @@ module ReleasePolicy
                                    'gh release view "$TAG"', 'gh release create "$TAG"'], 'unsigned fork trust checks')
 
     signed_run = steps(signed).select { |s| s['run'] }
-    require_policy(signed_run.map { |s| s['name'] } == [VALIDATE, DMG, SIGN, PUBLISH], 'signed trust/manual-install/sign/publish order changed')
+    require_policy(signed_run.map { |s| s['name'] } == [VALIDATE, SIGNER_ACTIVATION, DMG, SIGN, PUBLISH], 'signed trust/activation/manual-install/sign/publish order changed')
     signed_run.each { |step| strict_step(step) }
-    validate, dmg, sign, publish = signed_run
+    validate, activation, dmg, sign, publish = signed_run
+    require_policy(!activation.key?('env'), 'protected activation assertion must not receive token or secret environment')
+    require_policy(activation.fetch('run').lines.map(&:strip) == [
+      'set -euo pipefail',
+      '[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }',
+      'git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null',
+      'git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }',
+      ACTIVATION_COMMAND
+    ], 'protected activation assertion does not verify exact tracked checkout and compile same gate')
     ordered(validate['run'], ['git rev-parse HEAD', 'git merge-base --is-ancestor', 'shasum -a 256 -c SHA256SUMS.txt',
                               'scripts/sparkle-appcast.py --preflight-archive', 'ditto -x -k', 'codesign --verify --deep --strict',
                               'plutil -extract CFBundleVersion', 'PRIOR_TAG='], 'signed validation')
@@ -290,6 +309,54 @@ class ReleasePolicyTest < Minitest::Test
       proof = 'python3 scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"'
       step['run'] = step['run'].sub(proof, 'true') + "\n#{proof}\n"
     end
+  end
+
+  def test_production_activation_gate_cannot_be_bypassed_or_leak_into_fork
+    build = 'release'
+    signed = 'publish-sparkle'
+    assert_refused { |d| d['jobs'][build]['steps'].reject! { |s| s['name'] == ReleasePolicy::BUILD_ACTIVATION } }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['if'] = '${{ false }}' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['continue-on-error'] = true }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['run'] = 'true' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION)['env'] = {'GH_TOKEN' => 'fixture'} }
+    assert_refused do |d|
+      steps = d['jobs'][build]['steps']
+      first = steps.index(ReleasePolicy.named(d['jobs'][build], ReleasePolicy::BUILD_ACTIVATION))
+      second = steps.index(ReleasePolicy.named(d['jobs'][build], 'Build LiveWall.app'))
+      steps[first], steps[second] = steps[second], steps[first]
+    end
+    assert_refused { |d| d['jobs'][signed]['steps'].reject! { |s| s['name'] == ReleasePolicy::SIGNER_ACTIVATION } }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][signed], ReleasePolicy::SIGNER_ACTIVATION)['if'] = '${{ false }}' }
+    assert_refused { |d| ReleasePolicy.named(d['jobs'][signed], ReleasePolicy::SIGNER_ACTIVATION)['env'] = {'GH_TOKEN' => 'fixture'} }
+    assert_refused do |d|
+      step = ReleasePolicy.named(d['jobs'][signed], ReleasePolicy::SIGNER_ACTIVATION)
+      step['run'] = step['run'].sub('git diff --quiet HEAD', 'true')
+    end
+    assert_refused do |d|
+      steps = d['jobs'][signed]['steps']
+      first = steps.index(ReleasePolicy.named(d['jobs'][signed], ReleasePolicy::SIGNER_ACTIVATION))
+      second = steps.index(ReleasePolicy.named(d['jobs'][signed], ReleasePolicy::SIGN))
+      steps[first], steps[second] = steps[second], steps[first]
+    end
+    assert_refused do |d|
+      d['jobs']['publish-unsigned']['steps'] << {'name' => ReleasePolicy::BUILD_ACTIVATION, 'run' => ReleasePolicy::ACTIVATION_COMMAND}
+    end
+  end
+
+  def test_release_assertion_compiles_the_runtime_function_instead_of_a_second_setting
+    runtime = File.read(File.join(ROOT, 'crates/app/src/updater.rs'))
+    helper = File.read(File.join(ROOT, 'scripts/assert-production-updater.rs'))
+    shell = File.read(File.join(ROOT, 'scripts/assert-production-updater.sh'))
+    assert_includes runtime, 'mod activation;'
+    assert_includes runtime, 'pub(crate) use activation::production_install_enabled;'
+    refute_includes runtime, 'const PRODUCTION_INSTALL_VERIFIED'
+    refute_includes runtime, 'fn production_install_enabled('
+    assert_includes helper, '#[path = "../crates/app/src/updater/activation.rs"]'
+    assert_includes helper, 'activation::production_install_enabled(),'
+    assert_includes helper, 'const _: () = assert!('
+    assert_includes shell, '--emit=metadata -D warnings'
+    assert_includes shell, 'scripts/assert-production-updater.rs -o "$scratch/activation.rmeta"'
+    refute_match(/\bcargo\s+(?:run|build|test)\b/, shell)
   end
 
   def test_duplicate_mapping_keys_refused

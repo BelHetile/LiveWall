@@ -38,8 +38,19 @@ production key or production appcast is checked into this repository.
 
 The canonical `BelHetile/LiveWall` workflow refuses official publication
 without the configured public key or its matching private seed, including
-before the first signed release. There is no unsigned fallback. Only a
-stable version **tag push** can publish an official release; manual dispatch
+before the first signed release. There is no unsigned fallback. A configured
+key, an appcast signature or a successful package build alone is **not** proof
+that the production updater is ready. `crates/app/src/updater/activation.rs`
+contains the single runtime activation gate, currently disabled until native
+negative cancellation/final-authorization and isolated old-version migration
+checks are completed and the maintainer explicitly approves activation.
+`scripts/assert-production-updater.sh` compiles an assertion of that same pure
+function without launching the app. A canonical official release must pass
+this assertion in both the read-only build job and in the protected signer on
+the exact verified tracked tag checkout before the signing secret is exposed.
+Do not create an immutable release tag before the activation evidence and this
+assertion are ready. Neither the workflow nor the key variable enables the gate.
+Only a stable version **tag push** can publish an official release; manual dispatch
 with an empty version remains a read-only test build with updating disabled.
 The optional legacy unsigned upload job is restricted to noncanonical forks.
 The signing key is supplied via standard input to the
@@ -74,7 +85,12 @@ as a prior-feed migration policy; partial, duplicated, misplaced or malformed
 identity fields fail publication. A short signed description links to the full
 release notes; JavaScript and package installers are disabled.
 
-* Bump the workspace and lockfile version, add release notes, and tag a validated
+* Before tagging, verify the production activation evidence, the explicit
+  runtime gate decision, `bash scripts/assert-production-updater.sh`, exact
+  package and isolated upgrade checks. Do not run that assertion as a product
+  launch or bypass it with a build variable. Fork-only legacy releases and
+  unconfigured manual test builds remain unchanged and do not require activation.
+  Bump the workspace and lockfile version, add release notes, and tag a validated
   commit on main (`vMAJOR.MINOR.PATCH`). The app's numeric `CFBundleVersion` is
   the full-history commit count in CI; never decrease it, rewrite history, or
   reuse a version tag. Sparkle compares that build number, not just the display

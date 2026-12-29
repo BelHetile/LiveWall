@@ -28,11 +28,9 @@ pub(super) fn target_allowed(library: &Library, id: ItemId) -> bool {
 pub(super) fn quiet_placement(library: &Library) -> bool {
     let empty = |a: &crate::model::Assignment| a.item.is_none() && a.playlist.is_none();
     let p = &library.placement;
-    empty(&p.default)
-        && p.spaces.values().all(empty)
-        && p.lock.is_none()
-        && p.shortcut_back.is_none()
-        && p.shortcut_lock_back.is_none()
+    // Lock and its legacy shortcut history are local preview metadata.
+    // Actual old native takeover debt is independently checked by Engine.
+    empty(&p.default) && p.spaces.values().all(empty) && p.shortcut_back.is_none()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -50,15 +48,7 @@ pub(super) fn plan_allowed(facts: PlanFacts) -> bool {
     facts.enabled && facts.native && facts.awake_single && facts.clean_idle && facts.quiet && facts.lease_free
 }
 
-pub(super) fn lock_scope_conflicts(held: bool, scope: proto::HotkeyScope) -> bool {
-    held && !matches!(scope, proto::HotkeyScope::Desktop)
-}
-
 impl App {
-    pub(super) fn static_baseline_lock_guard(&self) -> Option<Response> {
-        self.engine.static_baseline_held().then(|| Response::err(ErrorCode::Busy, ACTIVE_LEASE))
-    }
-
     pub(crate) fn static_baseline_status(&self) -> StaticBaselineStatus {
         self.engine.static_baseline_status()
     }
@@ -220,17 +210,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_native_static_lease_blocks_lock_and_both_but_not_live_desktop_scope() {
-        use proto::HotkeyScope::{Both, Desktop, Lock};
-        for scope in [Desktop, Lock, Both] {
-            assert!(!lock_scope_conflicts(false, scope));
-        }
-        assert!(!lock_scope_conflicts(true, Desktop));
-        assert!(lock_scope_conflicts(true, Lock));
-        assert!(lock_scope_conflicts(true, Both));
-    }
-
-    #[test]
     fn static_baseline_requires_all_readiness_facts_and_raw_quiet_placement() {
         let good = PlanFacts {
             enabled: true,
@@ -263,9 +242,12 @@ mod tests {
         assert!(!quiet_placement(&library));
         library.placement.spaces.clear();
         library.placement.shortcut_lock_back = Some(crate::model::LockAssignment { item: Uuid::new_v4(), time: 0.0 });
+        library.placement.lock = library.placement.shortcut_lock_back;
+        assert!(quiet_placement(&library));
+        library.placement.shortcut_back = Some(Uuid::new_v4());
         assert!(!quiet_placement(&library));
-        library.placement.shortcut_lock_back = None;
-        // Safe fallback history alone is not an active assignment.
+        library.placement.shortcut_back = None;
+        // Safe fallback history and local Lock preview are not active desktop assignments.
         library.placement.safe_default = Some(Uuid::new_v4());
         assert!(quiet_placement(&library));
     }
@@ -274,3 +256,7 @@ mod tests {
 #[cfg(test)]
 #[path = "static_baseline_stress.rs"]
 mod static_baseline_stress;
+
+#[cfg(test)]
+#[path = "static_lock_local_stress.rs"]
+mod static_lock_local_stress;

@@ -124,11 +124,7 @@ impl Library {
         // Removing the final member of an active playlist must not retain an obsolete system still.
         return (assignment.playlist.is_some() && assignment.item.is_none())
             || (self.resolve(Some(space), false).is_none() && self.resolve(Some(space), true).is_some())
-            || self.resolve(Some(space), false).is_some_and(|id| self.playable_item(Some(id)).is_none())
-            // An explicit but unavailable Lock image with no valid desktop
-            // fallback must not retain an obsolete system still.
-            || (self.placement.lock.is_some_and(|lock| self.playable_item(Some(lock.item)).is_none())
-                && self.playable_item(self.resolve(Some(space), false)).is_none());
+            || self.resolve(Some(space), false).is_some_and(|id| self.playable_item(Some(id)).is_none());
     }
 
     pub fn remember(&mut self, space: Option<&str>, item: Option<ItemId>) {
@@ -211,8 +207,7 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::SetItem { item: id, .. }
         | Request::Properties { item: id }
         | Request::SetProperty { item: id, .. }
-        | Request::Apply { item: Some(id), .. }
-        | Request::ApplyBoth { item: id, .. } => item(id),
+        | Request::Apply { item: Some(id), .. } => item(id),
         Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderIcon { id, .. } => folder(id),
         _ => false,
     };
@@ -744,14 +739,14 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_explicit_lock_without_desktop_requests_safe_revert() {
+    fn unavailable_local_lock_preview_never_selects_or_blanks_native_desktop() {
         let mut unavailable = item("/missing.png");
         unavailable.availability = crate::model::Availability::Unavailable;
         let open = item("/open.png");
         let (hidden, available) = (unavailable.id, open.id);
         let mut library = Library { items: vec![unavailable, open], ..Library::default() };
         library.placement.lock = Some(LockAssignment { item: hidden, time: 0.0 });
-        assert!(library.blanked("S"), "lock-only source disappeared");
+        assert!(!library.blanked("S"), "local-only missing preview is not a desktop assignment");
         library.placement.default.item = Some(available);
         assert!(!library.blanked("S"), "valid desktop fallback is retained");
         assert!(!library.blanked("another"));
@@ -848,3 +843,7 @@ mod tests {
         assert_eq!(library.visibility(find(hidden)), Visibility::Private);
     }
 }
+
+#[cfg(test)]
+#[path = "privacy_disabled_lock_stress.rs"]
+mod privacy_disabled_lock_stress;

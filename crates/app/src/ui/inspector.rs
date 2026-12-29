@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSButton, NSColor, NSControl, NSControlSize, NSEvent, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSPopUpButton, NSScreen, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
+    NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
     NSStackViewGravity, NSTextAlignment, NSView,
 };
 use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
@@ -55,7 +55,7 @@ pub const ZOOM: isize = 5;
 pub const SCRUB: isize = 6;
 pub const ROTATE_LEFT: isize = 7;
 const ROTATE_RIGHT: isize = 8;
-pub const FRAME_TO_LOCK: &str = "Set This Frame as Lock Screen";
+pub const FRAME_TO_LOCK: &str = "Save This Frame as Lock Preview";
 const MODES: [&str; 5] = ["Fill", "Fit", "Stretch", "Center", "Custom"];
 pub const FILLS: [FillMode; 5] = [FillMode::Fill, FillMode::Fit, FillMode::Stretch, FillMode::Center, FillMode::Custom];
 
@@ -604,7 +604,7 @@ impl Inspector {
         }
         let reset = reset_button(mtm, target);
 
-        let labels = ["View", "Scene", "Lock"].map(widgets::ns);
+        let labels = ["View", "Scene", "Lock Preview"].map(widgets::ns);
         let selector = unsafe {
             NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
                 &NSArray::from_retained_slice(&labels),
@@ -979,7 +979,9 @@ impl Inspector {
         controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
         let available = source_matches(item);
         controls.reset.setEnabled(item.changed && available);
-        controls.both.setEnabled(!crate::staging_active() && available && item.playable);
+        controls.both.setEnabled(
+            super::state::native_lock_supported() && !crate::staging_active() && available && item.playable,
+        );
         widgets::alpha(&controls.reset, if item.changed && available { 1.0 } else { 0.45 });
         if let Some((player, _)) = &self.player {
             #[allow(clippy::cast_possible_truncation)]
@@ -1198,15 +1200,15 @@ fn actions(
     if primary == MainAction::Unavailable {
         wallpaper.setToolTip(Some(&widgets::ns("Wallpaper media is unavailable.")));
     }
-    let lock = widgets::button(mtm, "Lock Screen", Some("lock"), sel!(setLock:), target);
+    let lock = widgets::button(mtm, "Lock Preview", Some("lock"), sel!(setLock:), target);
     lock.setEnabled(available && item.playable);
     lock.setToolTip(Some(&widgets::ns(if available && item.playable {
-        "Set as Lock Screen"
+        "Save as Lock Preview (local only)"
     } else {
         "Wallpaper media is unavailable."
     })));
     lock.setAttributedTitle(&widgets::styled(
-        "Lock Screen",
+        "Lock Preview",
         &widgets::font(12.0, &Weight::Regular),
         &NSColor::secondaryLabelColor(),
     ));
@@ -1220,11 +1222,10 @@ fn actions(
     widgets::secondary(&destination);
     destination.setEnabled(available && item.playable);
     destination.setToolTip(Some(&widgets::ns("Choose a specific desktop")));
-    let both = widgets::button(mtm, "Set as Wallpaper and Lock Screen", Some("link"), sel!(setBoth:), target);
-    both.setEnabled(available && item.playable);
-    both.setToolTip(Some(&widgets::ns(
-        "Assign this wallpaper to the chosen desktop and as a separate Lock Screen still.",
-    )));
+    let both =
+        widgets::button(mtm, "Set as Wallpaper and Lock Screen (Unavailable)", Some("link"), sel!(setBoth:), target);
+    both.setEnabled(super::state::native_lock_supported() && available && item.playable);
+    both.setToolTip(Some(&widgets::ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
     let stack = widgets::stack(mtm, &[&buttons, &destination, &both], true, 8.0);
     stack.setAlignment(NSLayoutAttribute::Leading);
     buttons.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
@@ -1232,10 +1233,10 @@ fn actions(
     destination.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
     destination.trailingAnchor().constraintEqualToAnchor(&wallpaper.trailingAnchor()).setActive(true);
     if video {
-        let frame = widgets::button(mtm, "Use This Frame", None, sel!(lockFrame:), target);
+        let frame = widgets::button(mtm, "Save Preview Frame", None, sel!(lockFrame:), target);
         widgets::secondary(&frame);
         frame.setAttributedTitle(&widgets::styled(
-            "Use This Frame",
+            "Save Preview Frame",
             &widgets::font(12.0, &Weight::Regular),
             &NSColor::secondaryLabelColor(),
         ));
@@ -1342,8 +1343,8 @@ fn placement(
 
 const SCOPES: [(proto::HotkeyScope, &str); 3] = [
     (proto::HotkeyScope::Desktop, "Desktop"),
-    (proto::HotkeyScope::Lock, "Lock Screen"),
-    (proto::HotkeyScope::Both, "Desktop and Lock Screen"),
+    (proto::HotkeyScope::Lock, "Lock Screen (Unavailable)"),
+    (proto::HotkeyScope::Both, "Desktop and Lock Screen (Unavailable)"),
 ];
 
 fn scope_index(scope: proto::HotkeyScope) -> isize {
@@ -1370,6 +1371,17 @@ fn shortcut(
     let scope = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
     let titles: Vec<Retained<NSString>> = SCOPES.iter().map(|(_, title)| widgets::ns(title)).collect();
     scope.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+    if let Some(menu) = scope.menu() {
+        menu.setAutoenablesItems(false);
+    }
+    if !super::state::native_lock_supported() {
+        for index in [1, 2] {
+            if let Some(item) = scope.itemAtIndex(index) {
+                item.setEnabled(false);
+            }
+        }
+        scope.setToolTip(Some(&widgets::ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
+    }
     scope.setControlSize(NSControlSize::Small);
     scope.setFont(Some(&widgets::font(12.0, &Weight::Regular)));
     unsafe {
@@ -1455,15 +1467,7 @@ fn facts(item: &Item) -> (String, String) {
 }
 
 fn reach(item: &Item) -> (f64, f64) {
-    let screen = if crate::staging_active() {
-        Size::new(1920.0, 1080.0)
-    } else {
-        MainThreadMarker::new().and_then(NSScreen::mainScreen).map_or(Size::new(3024.0, 1964.0), |screen| {
-            let frame = screen.frame();
-            let scale = screen.backingScaleFactor();
-            Size::new(frame.size.width * scale, frame.size.height * scale)
-        })
-    };
+    let screen = MainThreadMarker::new().map_or(Size::new(1920.0, 1200.0), screen_size);
     let settings = &item.settings;
     let media = Size::new(f64::from(item.width), f64::from(item.height));
     let rect = geometry::resolve(settings.mode, Geometry { x: 0.0, y: 0.0, zoom: settings.zoom }, media, screen).rect;

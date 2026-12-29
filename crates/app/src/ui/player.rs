@@ -333,9 +333,9 @@ impl Player {
         let tint = if follows { theme.accent.clone() } else { NSColor::tertiaryLabelColor() };
         self.link.setContentTintColor(Some(&tint));
         self.link.setToolTip(Some(&widgets::ns(if follows {
-            "The lock screen follows the desktop. Click to keep the picture it has now."
+            "The local Lock preview follows the desktop. Click to save its current image as a preview."
         } else {
-            "The lock screen has its own wallpaper. Click to follow the desktop again."
+            "A local Lock preview is saved. Click to follow the desktop preview again."
         })));
 
         let (icon, light, tip) = sound(library.status.as_ref().and_then(|status| status.sound), muted);

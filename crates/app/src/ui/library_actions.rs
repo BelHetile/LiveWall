@@ -14,23 +14,24 @@ use objc2_app_kit::{
     NSWindow, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
-use proto::{ApplyTarget, ErrorCode, Request, Response};
+use proto::{ErrorCode, Request, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{self, App};
 use crate::i18n::{text, tr, trf};
 use crate::model::ItemId;
+use crate::ui::state::{Scope, ScopeTicket};
 use crate::ui::{UI, Ui, dialogs, submit, update, widgets};
 
 const CHANGED: &str = "The wallpaper changed or is no longer available. Try again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
-    Apply { target: ApplyTarget, everywhere: bool },
-    ApplyBoth { target: ApplyTarget, everywhere: bool },
+    Apply { ticket: ScopeTicket },
+    ApplyBoth { ticket: ScopeTicket },
     StaticBaselineApply,
     Preview,
-    LockScreen,
+    LockPreview,
     Rotate { turns: u8 },
     Optimize,
     Rename,
@@ -82,24 +83,22 @@ pub fn both_destinations(mtm: MainThreadMarker, ui: &Ui, id: ItemId) -> Retained
 }
 
 fn destination_menu(mtm: MainThreadMarker, ui: &Ui, id: ItemId, both: bool) -> Retained<NSMenu> {
-    let action = |target, everywhere| {
-        if both { Action::ApplyBoth { target, everywhere } } else { Action::Apply { target, everywhere } }
+    let action = |ticket| {
+        if both { Action::ApplyBoth { ticket } } else { Action::Apply { ticket } }
     };
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let actions: &AnyObject = &ui.actions;
-    menu.addItem(&menu_item(mtm, &tr("All Desktops"), id, action(ApplyTarget::Default, true), actions));
-    for (index, space) in ui.library.spaces.iter().enumerate() {
-        if space == crate::platform::spaces::ALL_SPACES {
-            continue;
-        }
-        menu.addItem(&menu_item(
-            mtm,
-            &super::state::desktop_name(index),
-            id,
-            action(ApplyTarget::Space { space: space.clone() }, false),
-            actions,
-        ));
+    if let Some(ticket) = ScopeTicket::capture(Scope::All, &ui.library.spaces) {
+        let all = menu_item(mtm, &tr("All Primary Desktops"), id, action(ticket), actions);
+        all.setEnabled(!both || super::state::native_lock_supported());
+        menu.addItem(&all);
+    }
+    for index in 0..ui.library.spaces.len() {
+        let Some(ticket) = ScopeTicket::capture(Scope::Space(index), &ui.library.spaces) else { continue };
+        let entry = menu_item(mtm, &super::state::desktop_name(index), id, action(ticket), actions);
+        entry.setEnabled(!both || super::state::native_lock_supported());
+        menu.addItem(&entry);
     }
     menu
 }
@@ -123,11 +122,15 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         Action::Apply { .. }
             | Action::ApplyBoth { .. }
             | Action::StaticBaselineApply
-            | Action::LockScreen
+            | Action::LockPreview
             | Action::Finder
             | Action::Relink
     ) && super::staging_denied()
     {
+        return;
+    }
+    if matches!(action, Action::ApplyBoth { .. }) && !super::state::native_lock_supported() {
+        dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
         return;
     }
     if visible_index(id).is_none() {
@@ -146,7 +149,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         Action::Relink => super::storage_ui::relink(mtm, id),
         Action::MakeManagedCopy => super::storage_ui::managed_copy(mtm, id, false),
         Action::Delete => confirm_remove(mtm, id),
-        Action::ApplyBoth { target, everywhere } => {
+        Action::ApplyBoth { ticket } => {
             let expected = UI.with(|slot| {
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
@@ -159,25 +162,35 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 if app.lock_image_revision() != expected_lock {
                     return Some(changed());
                 }
+                let Some((target, everywhere)) = ticket.destination(&app.desktops().0) else {
+                    return Some(super::navigation::desktop_changed());
+                };
                 Some(app.apply_both_checked(id, &target, everywhere, None, path.to_str(), modified, None))
             });
         }
-        Action::LockScreen => {
+        Action::LockPreview => {
             let expected = UI.with(|slot| {
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
                 let source = ui.library.position(id).and_then(|index| ui.library.items.get(index))?;
                 Some((source.path.clone(), source.modified))
             });
-            let Some((path, modified)) = expected else { return };
-            submit(move |app| Some(app.set_lock_checked(Some(id), None, path.to_str(), modified)));
+            let Some((path, modified)) = expected else {
+                return;
+            };
+            submit(move |app| Some(app.set_local_lock_preview_checked(Some(id), None, path.to_str(), modified)));
         }
         action => submit(move |app| {
             if visible(app, id).is_none() {
                 return Some(changed());
             }
             let response = match action {
-                Action::Apply { target, everywhere } => app.apply(Some(&id.to_string()), &target, everywhere, None),
+                Action::Apply { ticket } => {
+                    let Some((target, everywhere)) = ticket.destination(&app.desktops().0) else {
+                        return Some(super::navigation::desktop_changed());
+                    };
+                    app.apply(Some(&id.to_string()), &target, everywhere, None)
+                }
                 Action::Optimize => app.dispatch(&Request::Optimize { id: id.to_string() }),
                 Action::Rotate { turns } => {
                     app.submit(Request::Rotate { id: id.to_string(), turns });
@@ -342,11 +355,17 @@ mod tests {
 
     #[test]
     fn context_choice_preserves_wallpaper_and_space_uuid() {
-        let choice = Choice {
-            id: uuid::Uuid::from_u128(17),
-            action: Action::Apply { target: ApplyTarget::Space { space: "specific-space".into() }, everywhere: false },
-        };
-        assert_eq!(serde_json::from_str::<Choice>(&serde_json::to_string(&choice).unwrap()).unwrap(), choice);
+        let spaces = vec!["specific-space".into(), "other-space".into()];
+        let ticket = ScopeTicket::capture(Scope::Space(0), &spaces).unwrap();
+        let choice = Choice { id: uuid::Uuid::from_u128(17), action: Action::Apply { ticket } };
+        let restored = serde_json::from_str::<Choice>(&serde_json::to_string(&choice).unwrap()).unwrap();
+        assert_eq!(restored, choice);
+        let Action::Apply { ticket } = restored.action else { panic!("wrong action") };
+        assert_eq!(
+            ticket.destination(&spaces),
+            Some((proto::ApplyTarget::Space { space: "specific-space".into() }, false))
+        );
+        assert!(ticket.destination(&[spaces[1].clone(), spaces[0].clone()]).is_none());
         assert!(serde_json::from_str::<Choice>("{}").is_err());
     }
 }

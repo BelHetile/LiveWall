@@ -23,7 +23,7 @@ const RESTORE_POLL: Duration = Duration::from_millis(50);
 
 const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavailable in staging.";
 
-const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.";
+const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop still updates for that Space are unavailable.";
 
 // The API's raw empty token can be returned for the default desktop even
 // when CGS reports a positive numeric Space ID. Neither that ID nor a

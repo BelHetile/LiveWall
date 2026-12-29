@@ -22,6 +22,7 @@ mod sidebar;
 mod signin;
 mod stage;
 mod state;
+pub(crate) use state::ScopeTicket;
 pub(crate) mod status_popover;
 mod storage_ui;
 mod toolbar;
@@ -92,7 +93,7 @@ struct Ui {
     wall: Retained<WallView>,
     pages: pages::Pages,
     sidebar: sidebar::Sidebar,
-    desk_choices: Option<(view::Target, Vec<ItemId>)>,
+    desk_choices: Option<(desks::DeskIntent, Vec<ItemId>)>,
     inspector: Inspector,
     inspector_item: Retained<NSSplitViewItem>,
     toolbar: Toolbar,
@@ -207,6 +208,22 @@ impl Ui {
         self.sidebar.view.setHidden(true);
     }
 
+    /// Remap only a still-identifiable visual scope. Losing an explicit
+    /// target clears the selected wallpaper before it can be applied to a
+    /// different desktop. A queued menu/drag never uses a new ordinal.
+    fn prepare_scope_projection(&mut self, next: &view::Library) -> bool {
+        let scope = state::remap_scope(self.filter.scope, &self.library.spaces, &next.spaces);
+        let explicit =
+            self.inspector.target.and_then(|scope| state::remap_scope(scope, &self.library.spaces, &next.spaces));
+        let target_lost = scope.is_none() || (self.inspector.target.is_some() && explicit.is_none());
+        if self.library.spaces != next.spaces {
+            self.desk_choices = None;
+        }
+        self.filter.scope = scope.unwrap_or(Scope::All);
+        self.inspector.target = explicit;
+        target_lost
+    }
+
     fn reload(&mut self, mtm: MainThreadMarker) {
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
@@ -233,10 +250,11 @@ impl Ui {
         storage_ui::cancel_hidden_sheets(&library);
         cancel_timer(self.countdown_ticker.take());
         self.prepare_artwork_projection(&library);
+        let target_lost = self.prepare_scope_projection(&library);
         self.library = library;
         self.values = values;
         self.hotkeys = hotkeys;
-        self.selected = selected.and_then(|id| self.library.position(id));
+        self.selected = selected.filter(|_| !target_lost).and_then(|id| self.library.position(id));
         self.filter.folder = folder
             .and_then(|id| self.library.folder_ids.iter().position(|other| *other == id))
             .filter(|index| !self.library.sealed(*index));
@@ -247,11 +265,6 @@ impl Ui {
         }
         self.filter.list = appearance.list;
         self.sync_dock(mtm);
-        if let Scope::Space(space) = self.filter.scope
-            && space >= self.library.desktops
-        {
-            self.filter.scope = Scope::Space(self.library.desktops.saturating_sub(1));
-        }
         let fresh = known.and_then(|known| self.library.items.iter().position(|item| !known.contains(&item.id)));
         if let Some(index) = fresh {
             self.awaiting = false;
@@ -578,13 +591,17 @@ impl Ui {
                 self.wall.visible_reference_ids(&self.library)
             }
             Page::Stage => self.pages.stage.visible_reference_ids(&self.library),
+            Page::Desks => self.library.local_lock_reference_id().into_iter().collect(),
             _ => return,
         };
-        let selected = self
-            .visible_selection(self.selected)
-            .and_then(|index| self.library.items.get(index))
-            .filter(|item| item.reference)
-            .map(|item| item.id);
+        let selected = if matches!(self.pages.page, Page::Library | Page::Stage) {
+            self.visible_selection(self.selected)
+                .and_then(|index| self.library.items.get(index))
+                .filter(|item| item.reference)
+                .map(|item| item.id)
+        } else {
+            None
+        };
         let ids = prioritized_reference_ids(selected, visible);
         if !ids.is_empty() {
             app::with(|app| {
@@ -1339,9 +1356,17 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
     let response = match bind {
         settings::Bind::Action(action) => app::with(|app| app.set_hotkey(action, combo)),
         settings::Bind::Item(item) => {
-            let scope = UI.with(|ui| {
-                ui.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| ui.inspector.scope())).unwrap_or_default()
-            });
+            let scope = UI
+                .with(|ui| {
+                    ui.try_borrow().ok().and_then(|ui| {
+                        let ui = ui.as_ref()?;
+                        (ui.inspector.displayed_item() == Some(item)).then(|| ui.inspector.scope())
+                    })
+                })
+                .ok_or_else(|| tr("The wallpaper changed or is no longer available. Try again."))?;
+            if combo.is_some() && scope != proto::HotkeyScope::Desktop && !state::native_lock_supported() {
+                return Err(tr(state::NATIVE_LOCK_UNAVAILABLE));
+            }
             app::with(|app| app.set_item_hotkey(item, combo.as_deref(), scope))
         }
     }
@@ -1795,7 +1820,9 @@ mod tests {
     fn the_dock_switch_patches_its_setting() {
         for on in [true, false] {
             match settings::change(settings::DOCK, &settings::Input::Flag(on)) {
-                Some(settings::Change::Patch(patch)) => assert_eq!(patch, json!({ "dock_icon": on })),
+                Some(settings::Change::Patch(patch)) => {
+                    assert_eq!(patch, json!({ "dock_icon": on }));
+                }
                 _ => panic!("the Dock switch must patch dock_icon"),
             }
         }

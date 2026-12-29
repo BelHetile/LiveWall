@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::app::{Event, post};
 use crate::menu::MenuAction;
 use crate::model::{ItemId, PlaylistId};
+use crate::ui::ScopeTicket;
 use crate::ui::widgets::{self, Weight};
 
 const WIDTH: f64 = 440.0;
@@ -62,6 +63,7 @@ pub(crate) enum Binding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
     pub target: ApplyTarget,
+    pub ticket: ScopeTicket,
     pub label: String,
     pub binding: Binding,
     pub inherits_playlist: bool,
@@ -79,7 +81,7 @@ pub(crate) struct PlaylistChoice {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AssignChoice {
-    pub target: ApplyTarget,
+    pub ticket: ScopeTicket,
     pub previous: Binding,
     pub playlist: Option<PlaylistId>,
     pub revision: Option<u64>,
@@ -87,8 +89,8 @@ pub(crate) struct AssignChoice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ShuffleChoice {
-    Legacy { target: ApplyTarget, previous: bool },
-    Timer { target: ApplyTarget, id: PlaylistId, revision: u64, previous: bool },
+    Legacy { ticket: ScopeTicket, previous: bool },
+    Timer { ticket: ScopeTicket, id: PlaylistId, revision: u64, previous: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,10 +176,10 @@ fn shuffle_choice(state: &State, target: &Destination) -> Option<ShuffleChoice> 
     }
     match target.binding {
         Binding::Unbound => {
-            Some(ShuffleChoice::Legacy { target: target.target.clone(), previous: state.legacy_shuffle })
+            Some(ShuffleChoice::Legacy { ticket: target.ticket.clone(), previous: state.legacy_shuffle })
         }
         Binding::Visible(id) => state.playlists.iter().find(|list| list.id == id && list.timer).map(|list| {
-            ShuffleChoice::Timer { target: target.target.clone(), id, revision: list.revision, previous: list.shuffle }
+            ShuffleChoice::Timer { ticket: target.ticket.clone(), id, revision: list.revision, previous: list.shuffle }
         }),
         Binding::Sealed => None,
     }
@@ -498,22 +500,27 @@ impl Content {
     }
 
     fn refresh_destination(&self, owner: &Target, state: &State) {
-        let selected = self
-            .selected_target
-            .borrow()
-            .clone()
-            .filter(|selected| state.destinations.iter().any(|target| &target.target == selected))
-            .unwrap_or_else(|| state.active_target.clone());
+        // Retain the requested visual identity even if it is now unavailable.
+        // Do not silently select a different desktop or the global default.
+        let selected = self.selected_target.borrow().clone().unwrap_or_else(|| state.active_target.clone());
         self.selected_target.replace(Some(selected.clone()));
         self.target.removeAllItems();
+        let mut selected_index = None;
         for (index, target) in state.destinations.iter().enumerate() {
-            item(&self.target, &target.label, Some(&target.target), true);
+            item(&self.target, &target.label, Some(&target.ticket), true);
             if target.target == selected {
-                self.target.selectItemAtIndex(isize::try_from(index).unwrap_or(0));
+                selected_index = isize::try_from(index).ok();
             }
         }
+        if let Some(index) = selected_index {
+            self.target.selectItemAtIndex(index);
+        } else {
+            self.target.selectItem(None);
+        }
         self.target.setEnabled(!state.destinations.is_empty());
-        self.target.setToolTip(Some(&widgets::ns("Default desktops keeps individual desktop assignments.")));
+        self.target.setToolTip(Some(&widgets::ns(
+            "Default for unassigned primary desktops keeps individual desktop assignments.",
+        )));
         self.refresh_playlist(owner, state);
     }
 
@@ -530,7 +537,7 @@ impl Content {
             self.playlist.setEnabled(false);
         } else {
             let choice = |playlist, revision| AssignChoice {
-                target: target.target.clone(),
+                ticket: target.ticket.clone(),
                 previous: target.binding,
                 playlist,
                 revision,
@@ -603,7 +610,7 @@ impl Content {
             });
             control.setEnabled(choice.is_some());
             control.setToolTip(Some(&widgets::ns(if target.is_some_and(|target| target.inherits_playlist) {
-                "Uses the default playlist. Select Default desktops to modify its shuffle."
+                "Uses the default playlist. Select the default for unassigned primary desktops to modify its shuffle."
             } else if target.is_some_and(|target| target.binding == Binding::Sealed) {
                 "Unlock private folders to change this playlist."
             } else if choice.is_none() {
@@ -645,7 +652,7 @@ impl Content {
             caption.setToolTip(Some(&widgets::ns(title)));
         }
         for control in [&self.prev, &self.pause, &self.next, &self.random] {
-            control.setToolTip(Some(&widgets::ns("Controls the currently displayed desktop.")));
+            control.setToolTip(Some(&widgets::ns("Controls the current desktop on the primary display.")));
         }
         self.retry.setTitle(&widgets::ns("Retry Save"));
         self.prev.setTitle(&widgets::ns("Previous"));
@@ -741,11 +748,16 @@ define_class!(
 
         #[unsafe(method(popoverDestination:))]
         fn destination(&self, sender: &NSPopUpButton) {
-            let Some(target)=represented::<ApplyTarget>(sender) else{return};
+            let Some(ticket)=represented::<ScopeTicket>(sender) else{return};
             if let Some(content)=self.ivars().content.borrow().as_ref() {
                 let state=content.last.borrow().clone();
-                if let Some(state)=state && state.destinations.iter().any(|choice|choice.target==target){
-                    content.selected_target.replace(Some(target));content.refresh_playlist(self,&state);
+                if let Some(state)=state {
+                    if let Some(choice)=state.destinations.iter().find(|choice|choice.ticket==ticket) {
+                        content.selected_target.replace(Some(choice.target.clone()));
+                        content.refresh_playlist(self,&state);
+                    } else {
+                        content.refresh_destination(self,&state);
+                    }
                 }
             }
         }
@@ -754,7 +766,7 @@ define_class!(
             if super::staging_denied() { return; }
             let Some(choice)=represented::<AssignChoice>(sender) else{return};
             if let Some(content)=self.ivars().content.borrow().as_ref() && let Some(state)=content.last.borrow().as_ref(){content.refresh_playlist(self,state);}
-            crate::ui::submit(move|app|Some(app.popover_assign(choice)));
+            crate::ui::submit(move|app|Some(app.popover_assign(&choice)));
         }
         #[unsafe(method(popoverShuffle:))]
         fn shuffle(&self,sender:&NSSwitch){
@@ -933,8 +945,11 @@ mod tests {
     #[test]
     fn shuffle_choices_follow_exact_visible_target_and_timer_revision() {
         let id = PlaylistId::from_u128(17);
+        let raw_target = ApplyTarget::Space { space: "qa-space".into() };
+        let ticket = ScopeTicket::capture_target(&raw_target, &["qa-space".into(), "other-space".into()]).unwrap();
         let mut target = Destination {
-            target: ApplyTarget::Space { space: "qa-space".into() },
+            target: raw_target,
+            ticket,
             label: "QA".into(),
             binding: Binding::Visible(id),
             inherits_playlist: false,
@@ -967,7 +982,7 @@ mod tests {
         };
         assert_eq!(
             shuffle_choice(&state, &target),
-            Some(ShuffleChoice::Timer { target: target.target.clone(), id, revision: 8, previous: true })
+            Some(ShuffleChoice::Timer { ticket: target.ticket.clone(), id, revision: 8, previous: true })
         );
         state.playlists[0].timer = false;
         assert!(shuffle_choice(&state, &target).is_none());
@@ -979,7 +994,7 @@ mod tests {
         target.inherits_playlist = false;
         assert_eq!(
             shuffle_choice(&state, &target),
-            Some(ShuffleChoice::Legacy { target: target.target.clone(), previous: false })
+            Some(ShuffleChoice::Legacy { ticket: target.ticket.clone(), previous: false })
         );
         state.busy = true;
         assert!(shuffle_choice(&state, &target).is_none());
@@ -988,14 +1003,30 @@ mod tests {
     #[test]
     fn playlist_selection_uses_stable_target_and_revision_and_sealed_has_no_identifier() {
         let id = PlaylistId::from_u128(42);
+        let spaces = vec!["specific-space".into(), "other-space".into()];
+        let target = ApplyTarget::Space { space: "specific-space".into() };
         let choice = AssignChoice {
-            target: ApplyTarget::Space { space: "specific-space".into() },
+            ticket: ScopeTicket::capture_target(&target, &spaces).unwrap(),
             previous: Binding::Unbound,
             playlist: Some(id),
             revision: Some(9),
         };
-        assert_eq!(serde_json::from_str::<AssignChoice>(&serde_json::to_string(&choice).unwrap()).unwrap(), choice);
+        let restored = serde_json::from_str::<AssignChoice>(&serde_json::to_string(&choice).unwrap()).unwrap();
+        assert_eq!(restored, choice);
+        assert_eq!(restored.ticket.destination(&spaces), Some((target, false)));
+        assert!(restored.ticket.destination(&[spaces[1].clone(), spaces[0].clone()]).is_none());
         assert_eq!(serde_json::to_value(Binding::Sealed).unwrap(), serde_json::json!("Sealed"));
+    }
+
+    #[test]
+    fn popover_tickets_never_admit_empty_duplicate_or_fallback_space() {
+        for (key, spaces) in [("", vec![""]), ("*", vec!["*"]), ("duplicate", vec!["duplicate", "duplicate"])] {
+            let spaces: Vec<String> = spaces.into_iter().map(str::to_string).collect();
+            let target = ApplyTarget::Space { space: key.into() };
+            assert!(ScopeTicket::capture_target(&target, &spaces).is_none());
+            let default = ScopeTicket::capture_target(&ApplyTarget::Default, &spaces).unwrap();
+            assert!(default.destination(&spaces).is_some());
+        }
     }
 
     #[test]

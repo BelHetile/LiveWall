@@ -224,12 +224,7 @@ fn reference_runtime_needed(
     renderer_active: impl FnOnce() -> bool,
 ) -> bool {
     let assigned = |value: &crate::model::Assignment| value.item.is_some() || value.playlist.is_some();
-    auto_rotate
-        || assigned(&placement.default)
-        || placement.spaces.values().any(assigned)
-        || placement.lock.is_some()
-        || placement.shortcut_lock_back.is_some()
-        || renderer_active()
+    auto_rotate || assigned(&placement.default) || placement.spaces.values().any(assigned) || renderer_active()
 }
 
 fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
@@ -410,7 +405,8 @@ impl App {
         if let Some(space) = self.current_space() {
             active.extend(self.library.placement.spaces.get(&space).and_then(|entry| entry.item));
         }
-        active.extend(self.library.placement.lock.map(|lock| lock.item));
+        // A saved local preview is validated by its visible UI demand, not
+        // a continuing hidden native wallpaper reference scan.
         active.retain(|id| external.contains(id));
         let target = self.current_target();
         let assignment = match &target {
@@ -856,7 +852,7 @@ impl App {
         ok(&json!({"item":id}))
     }
 
-    pub fn set_lock_checked(
+    pub fn set_local_lock_preview_checked(
         &mut self,
         id: Option<ItemId>,
         time: Option<f32>,
@@ -864,9 +860,6 @@ impl App {
         expected_modified: Option<SystemTime>,
     ) -> Response {
         if let Some(error) = self.staging_forbidden() {
-            return error;
-        }
-        if let Some(error) = self.static_baseline_lock_guard() {
             return error;
         }
         if let Some(error) = self.storage_guard() {
@@ -879,6 +872,9 @@ impl App {
             let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
+            if !item.is_playable() || !self.source_path_available(id) {
+                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
+            }
             if expected_modified.is_none()
                 || expected_path != Some(item.path.as_str())
                 || std::fs::metadata(&item.path).and_then(|metadata| metadata.modified()).ok() != expected_modified
@@ -894,14 +890,11 @@ impl App {
             {
                 return Response::err(ErrorCode::Invalid, "Select a valid frame within the wallpaper duration.");
             }
-            if !self.source_ready(id) {
-                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
-            }
             self.references.lock_intent = None;
-            self.set_lock(Some((id, time)))
+            self.set_local_lock_preview(Some((id, time)))
         } else {
             self.references.lock_intent = None;
-            self.set_lock(None)
+            self.set_local_lock_preview(None)
         }
     }
 
@@ -943,11 +936,8 @@ impl App {
         self.paths.managed_item_path(item, self.library.visibility(item)).is_ok()
     }
 
-    pub fn import_lock_image(&mut self, path: String) -> Response {
+    pub fn import_local_lock_preview_image(&mut self, path: String) -> Response {
         if let Some(error) = self.staging_forbidden() {
-            return error;
-        }
-        if let Some(error) = self.static_baseline_lock_guard() {
             return error;
         }
         if let Some(error) = self.media_mutation_guard() {
@@ -959,7 +949,7 @@ impl App {
             return Response::err(ErrorCode::Invalid, "Choose a supported still image.");
         }
         if self.references.lock_intent.is_some() {
-            return Response::err(ErrorCode::Busy, "A lock screen image is already being imported.");
+            return Response::err(ErrorCode::Busy, "A local Lock Screen preview image is already being imported.");
         }
         let token = Uuid::new_v4();
         self.references.lock_intent = Some(token);
@@ -990,12 +980,11 @@ impl App {
         }
         self.references.lock_intent = None;
         let result = (|| -> Result<(), Response> {
-            if self.storage_guard().is_some()
-                || self.static_baseline_lock_guard().is_some()
-                || self.library.placement.lock != expected
-                || self.unlock_epoch != epoch
-            {
-                return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
+            if self.storage_guard().is_some() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
+                return Err(Response::err(
+                    ErrorCode::Invalid,
+                    "Local Lock Screen preview selection changed; import cancelled.",
+                ));
             }
             let staged = staged.map_err(ImportError::response)?;
             if !staged.is_single_kind(ItemKind::Image) {
@@ -1015,7 +1004,7 @@ impl App {
             match self.commit_candidate(&next) {
                 Ok(()) => {
                     self.library = next;
-                    self.reapply();
+                    // Local preview intent only, never refresh native desktop stills.
                     crate::ui::changed();
                     Ok(())
                 }
@@ -1095,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_library_only_reconcile_skips_runtime_only_when_every_assignment_and_renderer_empty() {
+    fn reference_library_only_reconcile_ignores_local_lock_preview_but_not_live_assignments() {
         let mut placement = crate::model::Placement::default();
         let id = Uuid::new_v4();
         assert!(!reference_runtime_needed(&placement, false, || false));
@@ -1113,10 +1102,10 @@ mod tests {
         assert!(reference_runtime_needed(&placement, false, || false));
         placement.spaces.clear();
         placement.lock = Some(LockAssignment { item: id, time: 0.0 });
-        assert!(reference_runtime_needed(&placement, false, || false));
-        placement.lock = None;
+        assert!(!reference_runtime_needed(&placement, false, || false));
         placement.shortcut_lock_back = Some(LockAssignment { item: id, time: 0.0 });
-        assert!(reference_runtime_needed(&placement, false, || false));
+        assert!(!reference_runtime_needed(&placement, false, || false));
+        assert!(reference_runtime_needed(&placement, false, || true));
     }
 
     #[test]
@@ -1250,3 +1239,7 @@ mod tests {
 #[cfg(test)]
 #[path = "reference_stress.rs"]
 mod reference_stress;
+
+#[cfg(test)]
+#[path = "reference_lock_local_stress.rs"]
+mod reference_lock_local_stress;

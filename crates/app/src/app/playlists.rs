@@ -15,7 +15,9 @@ use crate::model::{
     Assignment, CalendarKey, DailySlot, ItemId, Library, Playlist, PlaylistEdit, PlaylistError, PlaylistId,
     PlaylistSchedule,
 };
-use crate::platform::{cancel_timer, schedule_timer, spaces};
+#[cfg(test)]
+use crate::platform::spaces;
+use crate::platform::{cancel_timer, schedule_timer};
 use crate::playlist::{self, Direction, ShuffleCycle};
 use crate::{hotkey, random, rules};
 
@@ -351,7 +353,7 @@ fn rotation_plans(
     known: &[String],
 ) -> BTreeMap<Target, Plan> {
     let mut plans = BTreeMap::new();
-    let known: BTreeSet<&str> = known.iter().map(String::as_str).filter(|space| *space != spaces::ALL_SPACES).collect();
+    let known = super::unique_primary_spaces(known);
     let mut eligible = BTreeMap::new();
     for (target, assignment) in assigned_targets(library) {
         if target.space().is_some_and(|space| !known.contains(space)) {
@@ -617,7 +619,9 @@ impl App {
     }
 
     pub fn next_change(&self) -> Option<f64> {
-        let target = Target::from_apply(&self.current_target());
+        let current = self.current_target();
+        self.validate_primary_target(&current, false).ok()?;
+        let target = Target::from_apply(&current);
         if sealed_playlist(&self.library, self.unlocked, &target) {
             return None;
         }
@@ -638,7 +642,9 @@ impl App {
     /// Honest preview of the next effective list member, without consuming
     /// shuffle state or disclosing sealed private metadata.
     pub fn playlist_next_preview(&self) -> Option<ItemId> {
-        let target = Target::from_apply(&self.current_target());
+        let current = self.current_target();
+        self.validate_primary_target(&current, false).ok()?;
+        let target = Target::from_apply(&current);
         if sealed_playlist(&self.library, self.unlocked, &target) {
             return None;
         }
@@ -659,7 +665,11 @@ impl App {
     }
 
     pub fn playlist_waiting_video(&self) -> bool {
-        let target = Target::from_apply(&self.current_target());
+        let current = self.current_target();
+        if self.validate_primary_target(&current, false).is_err() {
+            return false;
+        }
+        let target = Target::from_apply(&current);
         !sealed_playlist(&self.library, self.unlocked, &target)
             && self.rotation.slots.get(&target).is_some_and(|slot| slot.wait.is_some())
     }
@@ -869,6 +879,9 @@ impl App {
         selection: Selection,
         transition: Option<&Transition>,
     ) -> Response {
+        if let Err(error) = self.validate_primary_target(target, false) {
+            return error;
+        }
         let key = Target::from_apply(target);
         // Never expose the order or public subset of a hidden mixed playlist via manual stepping.
         if sealed_playlist(&self.library, self.unlocked, &key) {
@@ -1120,15 +1133,8 @@ impl App {
         if let Some(error) = self.staging_forbidden() {
             return Err(error);
         }
+        self.validate_primary_target(target, everywhere)?;
         let key = Target::from_apply(target);
-        if everywhere && key != Target::Default {
-            return Err(Response::err(ErrorCode::Invalid, "All-desktop assignment requires the default target."));
-        }
-        if let Some(space) = key.space()
-            && (space == spaces::ALL_SPACES || !self.desktops().0.iter().any(|known| known == space))
-        {
-            return Err(Response::err(ErrorCode::NotFound, "No such desktop Space."));
-        }
         let id = playlist.map(parse_playlist).transpose()?;
         if let Some(id) = id {
             let list = self.library.playlist(id).ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_PLAYLIST))?;
@@ -1300,6 +1306,33 @@ mod tests {
         assert!(repair_assignments(&mut library, true));
         assert_eq!(library.placement.default.item, Some(Uuid::from_u128(3)));
         assert_eq!(library.placement.spaces["S"].item, Some(Uuid::from_u128(3)));
+    }
+
+    #[test]
+    fn unverifiable_legacy_spaces_never_rotate_or_erase_dormant_bindings() {
+        let mut library = Library { items: vec![item(1), item(2)], ..Library::default() };
+        let list = library
+            .create_playlist(PlaylistEdit {
+                name: Some("fixture".into()),
+                items: Some(library.items.iter().map(|item| item.id).collect()),
+                ..PlaylistEdit::default()
+            })
+            .unwrap();
+        library.placement.default.playlist = Some(list);
+        for key in ["verified", "", spaces::ALL_SPACES, "duplicate", "disconnected"] {
+            library.placement.spaces.entry(key.into()).or_default().playlist = Some(list);
+        }
+        let before = library.clone();
+        let settings = crate::model::Settings::default();
+        let known = ["verified", "", spaces::ALL_SPACES, "duplicate", "duplicate"].map(str::to_owned);
+        let plans = rotation_plans(&library, true, &settings, &known);
+        assert_eq!(plans.keys().cloned().collect::<Vec<_>>(), vec![Target::Default, Target::Space("verified".into())]);
+        let raw_empty = [String::new()];
+        assert_eq!(
+            rotation_plans(&library, true, &settings, &raw_empty).keys().cloned().collect::<Vec<_>>(),
+            vec![Target::Default]
+        );
+        assert_eq!(library, before);
     }
 
     #[test]

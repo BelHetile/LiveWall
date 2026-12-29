@@ -37,8 +37,13 @@ define_class!(
     impl Actions {
         #[unsafe(method(scope:))]
         fn scope(&self, sender: &NSMenuItem) {
-            let scope = Scope::from_tag(sender.tag());
-            commit(|ui| ui.filter.scope = scope);
+            commit(|ui| {
+                if let Some(scope) = toolbar::scope_choice(sender, &ui.library) {
+                    ui.filter.scope = scope;
+                } else {
+                    report(&super::navigation::desktop_changed());
+                }
+            });
         }
 
         #[unsafe(method(folder:))]
@@ -239,10 +244,12 @@ define_class!(
 
         #[unsafe(method(deskChange:))]
         fn desk_change(&self, sender: &NSButton) {
-            use super::view::Target;
-            let target = Target::from_tag(sender.tag());
             let mut menu = None;
-            update(|ui, mtm| menu = Some(ui.desk_menu(mtm, target)));
+            update(|ui, mtm| {
+                if let Some(intent) = ui.pages.desks.intent_for(sender, false) {
+                    menu = Some(ui.desk_menu(mtm, intent));
+                }
+            });
             if let Some(menu) = menu {
                 toolbar::drop_down(sender, &menu);
                 update(|ui, _| ui.desk_choices = None);
@@ -254,15 +261,18 @@ define_class!(
             let Ok(index) = usize::try_from(sender.tag()) else { return };
             update(|ui, _| {
                 if let Some((target, choices)) = &ui.desk_choices && let Some(id) = choices.get(index) {
-                    ui.put(*id, *target);
+                    ui.put(*id, target.clone());
                 }
             });
         }
 
         #[unsafe(method(deskReset:))]
         fn desk_reset(&self, sender: &NSButton) {
-            let target = view::Target::from_tag(sender.tag());
-            update(|ui, _| ui.change_desk(None, target));
+            update(|ui, _| {
+                if let Some(intent) = ui.pages.desks.intent_for(sender, true) {
+                    ui.change_desk(None, intent);
+                }
+            });
         }
 
         #[unsafe(method(folderAt:))]
@@ -631,6 +641,11 @@ define_class!(
         fn hotkey_scope(&self, sender: &NSPopUpButton) {
     if super::staging_denied() { return; }
             let scope = inspector::scope_at(sender.indexOfSelectedItem());
+            if scope != proto::HotkeyScope::Desktop && !super::state::native_lock_supported() {
+                dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
+                later(|ui, _| sync_inspector(ui));
+                return;
+            }
             let Some((id, combo)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
                 let item = ui.selected.and_then(|index| ui.library.items.get(index))?;
@@ -699,7 +714,14 @@ define_class!(
 
         #[unsafe(method(applyTo:))]
         fn apply_to(&self, sender: &NSMenuItem) {
-            place(selected_index(), Scope::from_tag(sender.tag()));
+            let scope = UI.with_borrow(|slot| {
+                slot.as_ref().and_then(|ui| toolbar::scope_choice(sender, &ui.library))
+            });
+            if let Some(scope) = scope {
+                place(selected_index(), scope);
+            } else {
+                report(&super::navigation::desktop_changed());
+            }
         }
 
         #[unsafe(method(reveal:))]
@@ -711,6 +733,10 @@ define_class!(
 
         #[unsafe(method(setBoth:))]
         fn set_both(&self, sender: &NSButton) {
+            if !super::state::native_lock_supported() {
+                dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
+                return;
+            }
     if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(id) = ui.inspector.both_item(sender) else { return };
@@ -772,7 +798,7 @@ define_class!(
     if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(choice) = ui.inspector.lock_choice(sender) else {
-                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still at the requested time before applying."); }
+                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still at the requested time before saving the preview."); }
                     return
                 };
                 if inspector_target(ui) != Some(choice.revision.id) { return }
@@ -780,7 +806,7 @@ define_class!(
                     if !choice.revision.still_visible(app) {
                         return proto::Response::err(proto::ErrorCode::Invalid, "The wallpaper changed or is no longer available. Try again.");
                     }
-                    app.set_lock_checked(Some(choice.revision.id), choice.time,
+                    app.set_local_lock_preview_checked(Some(choice.revision.id), choice.time,
                         choice.revision.path.to_str(), choice.revision.modified)
                 }) { report(&response); }
             });
@@ -881,7 +907,13 @@ define_class!(
         fn target(&self, sender: &NSMenuItem) {
             let tag = sender.tag();
             commit(|ui| {
-                ui.inspector.target = (tag != TAG_RESET).then(|| Scope::from_tag(tag));
+                if tag == TAG_RESET {
+                    ui.inspector.target = None;
+                } else if let Some(scope) = toolbar::scope_choice(sender, &ui.library) {
+                    ui.inspector.target = Some(scope);
+                } else {
+                    report(&super::navigation::desktop_changed());
+                }
             });
         }
 
@@ -1238,15 +1270,17 @@ fn assign(ui: &Ui, scope: Scope, index: usize) {
         return;
     };
     let id = ui.library.items[index].id.to_string();
-    let response = match scope {
-        Scope::All => app::with(|app| app.apply(Some(&id), &ApplyTarget::Default, true, None)),
-        Scope::Space(space) => {
-            let Some(space) = ui.library.spaces.get(space).cloned() else {
-                return;
-            };
-            app::with(|app| app.apply(Some(&id), &ApplyTarget::Space { space }, false, None))
-        }
+    let Some(ticket) = super::state::ScopeTicket::capture(scope, &ui.library.spaces) else {
+        report(&super::navigation::desktop_changed());
+        return;
     };
+    let response = app::with(|app| {
+        let (spaces, _) = app.desktops();
+        let Some((target, everywhere)) = ticket.destination(&spaces) else {
+            return super::navigation::desktop_changed();
+        };
+        app.apply(Some(&id), &target, everywhere, None)
+    });
     if let Some(response) = response {
         report(&response);
     }
@@ -1271,7 +1305,8 @@ fn lock(frame: bool) {
         } else {
             None
         };
-        if let Some(response) = app::with(|app| app.set_lock_checked(Some(id), time, item.path.to_str(), item.modified))
+        if let Some(response) =
+            app::with(|app| app.set_local_lock_preview_checked(Some(id), time, item.path.to_str(), item.modified))
         {
             report(&response);
         }
@@ -1335,10 +1370,7 @@ pub fn place(item: Option<usize>, scope: Scope) {
         let Some(ui) = ui.as_ref() else {
             return false;
         };
-        return match scope {
-            Scope::All => true,
-            Scope::Space(space) => space < ui.library.desktops,
-        };
+        return super::state::ScopeTicket::capture(scope, &ui.library.spaces).is_some();
     });
     let Some(item) = item.filter(|_| valid) else {
         NSBeep();

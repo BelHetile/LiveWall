@@ -327,8 +327,8 @@ impl Panel {
         help.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         let progress = widgets::label(mtm, "", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
         progress.setMaximumNumberOfLines(2);
-        let follow = widgets::button(mtm, "Follow Desktop", Some("link"), sel!(lockFollowSelected:), target);
-        let apply = widgets::button(mtm, "Use This Still", Some("lock"), sel!(lockApply:), target);
+        let follow = widgets::button(mtm, "Follow Desktop Preview", Some("link"), sel!(lockFollowSelected:), target);
+        let apply = widgets::button(mtm, "Save Preview Frame", Some("lock"), sel!(lockApply:), target);
         widgets::prominent(&apply, theme);
         let other = widgets::button(mtm, "Choose Other Image…", Some("photo.badge.plus"), sel!(lockOther:), target);
         let import_state = widgets::label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
@@ -467,10 +467,20 @@ impl Panel {
 
     fn sync_identity_warning(&self) {
         let warning = app::with(|app| app.desktop_identity_warning()).flatten();
-        let text = warning.map(widgets::ns);
-        self.identity_warning.setStringValue(text.as_deref().unwrap_or(&widgets::raw("")));
-        self.identity_warning.setToolTip(text.as_deref());
-        self.identity_warning.setHidden(warning.is_none());
+        let message = warning.map_or_else(
+            || crate::i18n::tr(super::super::state::NATIVE_LOCK_UNAVAILABLE),
+            |warning| {
+                format!(
+                    "{}\n{}",
+                    crate::i18n::tr(super::super::state::NATIVE_LOCK_UNAVAILABLE),
+                    crate::i18n::tr(warning)
+                )
+            },
+        );
+        let text = widgets::raw(&message);
+        self.identity_warning.setStringValue(&text);
+        self.identity_warning.setToolTip(Some(&text));
+        self.identity_warning.setHidden(false);
     }
 
     pub fn sync(&mut self, library: &Library, item: &Item, active: bool, current_time: Option<f64>) {
@@ -524,13 +534,13 @@ impl Panel {
             || self.scene_assets != assets;
         self.follow.setEnabled(library.lock_explicit);
         let state = if !library.lock_explicit {
-            "Lock Screen follows the desktop"
+            "Local Lock preview follows the desktop"
         } else if library.lock.is_none() {
-            "Custom Lock Screen (private)"
+            "Saved private Lock preview"
         } else if library.shown(Target::Lock).is_some_and(|index| library.items[index].id == item.id) {
-            "This wallpaper is assigned to Lock Screen"
+            "This wallpaper is saved as the local Lock preview"
         } else {
-            "Custom Lock Screen"
+            "Saved local Lock preview"
         };
         if !changed && self.active {
             self.sync_other(library, item);
@@ -560,17 +570,15 @@ impl Panel {
         self.scene_generate.setEnabled(item.playable && self.scene_assets.is_some());
         self.image.setImage(item.image.as_deref());
         self.help.setStringValue(&widgets::ns(match item.kind {
-            ItemKind::Video if real_timed => "Choose a video frame. Only the still is used on Lock Screen.",
+            ItemKind::Video if real_timed => "Choose a video frame for the local Lock preview.",
             ItemKind::Video => "Video frame selection is unavailable for this wallpaper.",
-            ItemKind::Image => "Use this image as a Lock Screen still.",
-            ItemKind::Gif => "Choose a sampled GIF frame. Only the still is used on Lock Screen.",
+            ItemKind::Image => "Use this image for the local Lock preview.",
+            ItemKind::Gif => "Choose a sampled GIF frame for the local Lock preview.",
             ItemKind::Scene if self.scene_assets.is_some() => {
                 "Author preview until generated. Enter 0–116 seconds and generate an actual scene still."
             }
-            ItemKind::Scene => "Scene assets are unavailable. A lock-screen frame cannot be generated.",
-            ItemKind::Web => {
-                "Author preview. LiveWall generates a still for Lock Screen; animated playback is not supported there."
-            }
+            ItemKind::Scene => "Scene assets are unavailable. A local preview frame cannot be generated.",
+            ItemKind::Web => "Author image preview only. This does not assign a macOS Lock Screen.",
         }));
         self.apply.setEnabled(item.playable && !matches!(item.kind, ItemKind::Video | ItemKind::Gif | ItemKind::Scene));
         self.initial_samples(library, item, current_time, real_timed, gif);
@@ -640,7 +648,7 @@ impl Panel {
         self.other.setToolTip(Some(&widgets::ns(if private {
             "Choose Other Image from a public wallpaper to add a public managed copy."
         } else {
-            "A managed copy is added to the public library and assigned to Lock Screen."
+            "A managed copy is added to the public library and saved as the local Lock preview. macOS is not changed."
         })));
         self.import_state.setHidden(!pending);
         if pending {
@@ -678,7 +686,7 @@ impl Panel {
         panel.setCanCreateDirectories(false);
         panel.setResolvesAliases(false);
         panel.setMessage(Some(&widgets::ns(
-            "A managed copy is added to the public library and assigned to Lock Screen.",
+            "A managed copy is added to the public library and saved as the local Lock preview. macOS is not changed.",
         )));
         panel.setPrompt(Some(&widgets::ns("Choose")));
         let token = ItemId::new_v4();
@@ -716,7 +724,7 @@ impl Panel {
                             "Lock screen selection changed; import cancelled.",
                         );
                     }
-                    app.import_lock_image(path)
+                    app.import_local_lock_preview_image(path)
                 }) {
                     crate::ui::report(&response);
                     if matches!(response.body, proto::ResponseBody::Ok { .. }) {
@@ -823,7 +831,8 @@ impl Panel {
                 self.image.setImage(None);
                 self.apply.setEnabled(false);
                 self.scene_generate.setEnabled(self.playable && self.scene_assets.is_some());
-                self.progress.setStringValue(&widgets::ns("Generate a still at the requested time before applying."));
+                self.progress
+                    .setStringValue(&widgets::ns("Generate a still at the requested time before saving the preview."));
             }
         }
     }
@@ -888,7 +897,8 @@ impl Panel {
         if scene_time(&self.scene_time.stringValue().to_string())
             .is_none_or(|time| time.to_bits() != delivery.time.to_bits())
         {
-            self.progress.setStringValue(&widgets::ns("Generate a still at the requested time before applying."));
+            self.progress
+                .setStringValue(&widgets::ns("Generate a still at the requested time before saving the preview."));
             return;
         }
         if let Some(frame) = delivery.result {

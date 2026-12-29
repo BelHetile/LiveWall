@@ -615,6 +615,7 @@ pub struct Assignment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Persisted local desired Lock Screen preview, not native system assignment proof.
 pub struct LockAssignment {
     pub item: ItemId,
     #[serde(default)]

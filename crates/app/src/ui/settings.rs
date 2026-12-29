@@ -468,7 +468,7 @@ impl LockFollowRows {
     fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
         let label = widgets::label(
             mtm,
-            "Lock Screen follows the desktop",
+            "Local Lock preview follows the desktop",
             12.0,
             &Weight::Regular,
             &NSColor::secondaryLabelColor(),
@@ -506,11 +506,11 @@ impl LockFollowRows {
             return;
         };
         self.label.setStringValue(&widgets::ns(if follow {
-            "Lock Screen follows the desktop"
+            "Local Lock preview follows the desktop"
         } else {
-            "Custom Lock Screen"
+            "Saved local Lock preview"
         }));
-        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop" }));
+        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop Preview" }));
         self.action.setTag(isize::from(follow));
         self.action.setEnabled(!busy && (!follow || pin));
         self.action.setToolTip(Some(&widgets::ns(if busy {
@@ -518,9 +518,9 @@ impl LockFollowRows {
         } else if follow && !pin {
             "Choose a wallpaper first."
         } else if follow {
-            "Use a still from the current wallpaper for Lock Screen."
+            "Save a still from the current wallpaper as a local preview; macOS is not changed."
         } else {
-            "Clear the custom Lock Screen and follow the desktop."
+            "Clear the saved local preview selection and follow the desktop preview."
         })));
     }
 }
@@ -1187,7 +1187,7 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
                 mtm,
                 "Allow Explicit Static Wallpaper Changes",
                 Some(
-                    "Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; Lock Screen is separate.",
+                    "Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; separate native Lock Screen assignment is unavailable.",
                 ),
                 &screen_integration.opt_in,
             ),
@@ -1378,14 +1378,17 @@ fn shortcuts(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Ve
     let library = form(
         mtm,
         "In the Library",
-        &[line(mtm, "Set on Desktop", None, &keys("1 – 9")), line(mtm, "Set on All Desktops", None, &keys("`"))],
+        &[
+            line(mtm, "Set on Desktop", None, &keys("1 – 9")),
+            line(mtm, "Set on All Primary Desktops", None, &keys("`")),
+        ],
     );
     return (page(mtm, &[&global, &footer, &library]), recorders);
 }
 
 fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
     let follow = LockFollowRows::new(mtm, target);
-    let lock_screen = form(mtm, "Lock Screen", &[follow.row(mtm)]);
+    let lock_screen = form(mtm, "Lock Preview (Local)", &[follow.row(mtm)]);
     let screen = switch(mtm, LOCK_SCREEN, target);
     let display = switch(mtm, LOCK_DISPLAY, target);
     let idle = switch(mtm, LOCK_IDLE, target);
@@ -1407,7 +1410,9 @@ fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
         &[line(
             mtm,
             "Take Private Wallpapers off the Desktop",
-            Some("Off: the desktop and the lock screen keep showing them; the library and the menu bar hide them"),
+            Some(
+                "Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.",
+            ),
             &hide,
         )],
     );

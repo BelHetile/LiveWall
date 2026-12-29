@@ -104,6 +104,92 @@
 	<string>После бездействия</string>
 	<key>All</key>
 	<string>Все</string>
+	<key>Separate native Lock Screen assignment is unavailable. This is a local preview.</key>
+	<string>Отдельное системное назначение экрана блокировки недоступно. Это локальный предпросмотр.</string>
+	<key>All Primary Desktops</key>
+	<string>Все рабочие столы основного экрана</string>
+	<key>Desktop selection changed; choose again.</key>
+	<string>Выбор рабочего стола изменился. Выберите его снова.</string>
+	<key>Space identity unavailable; choose All Primary Desktops.</key>
+	<string>Идентификатор рабочего пространства недоступен. Выберите все рабочие столы основного экрана.</string>
+	<key>Space identity unavailable; local preview only.</key>
+	<string>Идентификатор рабочего пространства недоступен; только локальный предпросмотр.</string>
+	<key>Primary display only · Desktops: %ld · Local Lock Preview</key>
+	<string>Только основной экран · Рабочих столов: %ld · Локальный предпросмотр блокировки</string>
+	<key>Lock Preview</key>
+	<string>Предпросмотр блокировки</string>
+	<key>Saved private Lock preview</key>
+	<string>Сохранённый личный предпросмотр блокировки</string>
+	<key>Local preview follows the desktop</key>
+	<string>Локальный предпросмотр следует рабочему столу</string>
+	<key>%@ · saved preview frame %@ (open Inspector)</key>
+	<string>%@ · сохранённый кадр предпросмотра %@ (откройте инспектор)</string>
+	<key>%@ · local preview frame at %@</key>
+	<string>%@ · кадр локального предпросмотра в %@</string>
+	<key>%@ · local preview only</key>
+	<string>%@ · только локальный предпросмотр</string>
+	<key>Follow Desktop Preview</key>
+	<string>Следовать предпросмотру рабочего стола</string>
+	<key>Use Desktop Wallpaper in the Local Lock Preview?</key>
+	<string>Использовать обои рабочего стола в локальном предпросмотре блокировки?</string>
+	<key>Clear the saved local Lock preview selection. The wallpaper remains in your library and macOS is not changed.</key>
+	<string>Очистите сохранённый выбор локального предпросмотра блокировки. Обои останутся в медиатеке, macOS не изменится.</string>
+	<key>Save This Frame as Lock Preview</key>
+	<string>Сохранить этот кадр для предпросмотра блокировки</string>
+	<key>Save as Lock Preview (local only)</key>
+	<string>Сохранить для предпросмотра блокировки (только локально)</string>
+	<key>Save Preview Frame</key>
+	<string>Сохранить кадр предпросмотра</string>
+	<key>Lock Screen (Unavailable)</key>
+	<string>Экран блокировки (недоступно)</string>
+	<key>Desktop and Lock Screen (Unavailable)</key>
+	<string>Рабочий стол и экран блокировки (недоступно)</string>
+	<key>Set as Wallpaper and Lock Screen (Unavailable)</key>
+	<string>Установить обои и экран блокировки (недоступно)</string>
+	<key>Local Lock preview follows the desktop</key>
+	<string>Локальный предпросмотр блокировки следует рабочему столу</string>
+	<key>This wallpaper is saved as the local Lock preview</key>
+	<string>Эти обои сохранены для локального предпросмотра блокировки</string>
+	<key>Saved local Lock preview</key>
+	<string>Сохранённый локальный предпросмотр блокировки</string>
+	<key>Choose a video frame for the local Lock preview.</key>
+	<string>Выберите кадр видео для локального предпросмотра блокировки.</string>
+	<key>Use this image for the local Lock preview.</key>
+	<string>Используйте это изображение для локального предпросмотра блокировки.</string>
+	<key>Choose a sampled GIF frame for the local Lock preview.</key>
+	<string>Выберите полученный кадр GIF для локального предпросмотра блокировки.</string>
+	<key>Scene assets are unavailable. A local preview frame cannot be generated.</key>
+	<string>Ресурсы сцены недоступны. Кадр локального предпросмотра создать невозможно.</string>
+	<key>Author image preview only. This does not assign a macOS Lock Screen.</key>
+	<string>Только предпросмотр изображения автора. Экран блокировки macOS не назначается.</string>
+	<key>A managed copy is added to the public library and saved as the local Lock preview. macOS is not changed.</key>
+	<string>Копия добавляется в общедоступную медиатеку и сохраняется для локального предпросмотра блокировки. macOS не изменяется.</string>
+	<key>Generate a still at the requested time before saving the preview.</key>
+	<string>Перед сохранением предпросмотра создайте кадр на выбранной отметке времени.</string>
+	<key>Save a still from the current wallpaper as a local preview; macOS is not changed.</key>
+	<string>Сохраните кадр текущих обоев для локального предпросмотра; macOS не изменится.</string>
+	<key>Clear the saved local preview selection and follow the desktop preview.</key>
+	<string>Очистите сохранённый локальный предпросмотр и следуйте предпросмотру рабочего стола.</string>
+	<key>Lock Preview (Local)</key>
+	<string>Предпросмотр блокировки (локальный)</string>
+	<key>Local Lock preview · Frame at %@</key>
+	<string>Локальный предпросмотр блокировки · кадр в %@</string>
+	<key>The local Lock preview follows the desktop. Click to save its current image as a preview.</key>
+	<string>Локальный предпросмотр блокировки следует рабочему столу. Нажмите, чтобы сохранить текущее изображение как предпросмотр.</string>
+	<key>A local Lock preview is saved. Click to follow the desktop preview again.</key>
+	<string>Локальный предпросмотр блокировки сохранён. Нажмите, чтобы снова следовать предпросмотру рабочего стола.</string>
+	<key>Save as Lock Preview</key>
+	<string>Сохранить для предпросмотра блокировки</string>
+	<key>%@ · as on all primary desktops</key>
+	<string>%@ · как на всех рабочих столах основного экрана</string>
+	<key>All Primary Desktops (replace overrides)</key>
+	<string>Все рабочие столы основного экрана (заменить отдельные назначения)</string>
+	<key>Default for Unassigned Primary Desktops</key>
+	<string>По умолчанию для неназначенных рабочих столов основного экрана</string>
+	<key>Set on All Primary Desktops</key>
+	<string>Установить на все рабочие столы основного экрана</string>
+	<key>Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; separate native Lock Screen assignment is unavailable.</key>
+	<string>Поддерживаются только один текущий экран и проверенный статичный исходный фон. Сначала отмените обычные назначения обоев LiveWall и автоматическую смену. Используйте «Применить на основном экране» в меню обоев; отдельное системное назначение экрана блокировки недоступно.</string>
 	<key>All Desktops</key>
 	<string>Все рабочие столы</string>
 	<key>All Kinds</key>
@@ -2480,5 +2566,23 @@
 	<string>Ожидание подтверждения исходного фона экрана со стороны macOS.</string>
 	<key>The static screen lease is unresolved. Restore only after verification.</key>
 	<string>Состояние изменения статичного фона не подтверждено. Восстанавливайте его только после проверки.</string>
+	<key>Independent system Lock Screen wallpaper assignment is unavailable. Use the local frame preview.</key>
+	<string>Отдельное системное назначение обоев экрана блокировки недоступно. Используйте локальный предпросмотр кадра.</string>
+	<key>Cannot save the local Lock Screen preview; the previous preview was retained.</key>
+	<string>Не удалось сохранить локальный предпросмотр экрана блокировки. Предыдущий предпросмотр сохранён.</string>
+	<key>A local Lock Screen preview image is already being imported.</key>
+	<string>Изображение для локального предпросмотра экрана блокировки уже импортируется.</string>
+	<key>Local Lock Screen preview selection changed; import cancelled.</key>
+	<string>Выбор локального предпросмотра экрана блокировки изменился. Импорт отменён.</string>
+	<key>macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop still updates for that Space are unavailable.</key>
+	<string>macOS не предоставила проверяемый идентификатор рабочего пространства. Живые обои могут продолжать работать, но обновление системных статичных обоев для этого пространства недоступно.</string>
+	<key>Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.</key>
+	<string>Выкл.: личные обои могут оставаться видимыми на рабочем столе. LiveWall скрывает их в медиатеке, локальных предпросмотрах и строке меню.</string>
+	<key>Default for unassigned primary desktops keeps individual desktop assignments.</key>
+	<string>Настройка по умолчанию для неназначенных рабочих столов основного экрана сохраняет индивидуальные назначения.</string>
+	<key>Uses the default playlist. Select the default for unassigned primary desktops to modify its shuffle.</key>
+	<string>Используется плейлист по умолчанию. Выберите настройку для неназначенных рабочих столов основного экрана, чтобы изменить перемешивание.</string>
+	<key>Controls the current desktop on the primary display.</key>
+	<string>Управляет текущим рабочим столом основного экрана.</string>
 </dict>
 </plist>

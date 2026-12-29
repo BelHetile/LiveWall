@@ -147,7 +147,7 @@ fn wallpaper_menus(mtm: MainThreadMarker, bar: &NSMenu, target: &AnyObject) {
         "Wallpaper",
         &[
             menu_item(mtm, "Set as Wallpaper", sel!(setWallpaper:), Some(target), 0, Some(("\r", command))),
-            menu_item(mtm, "Use for Lock Screen", sel!(setLock:), Some(target), 0, Some(("l", shift))),
+            menu_item(mtm, "Save as Lock Preview", sel!(setLock:), Some(target), 0, Some(("l", shift))),
             menu_item(
                 mtm,
                 inspector::FRAME_TO_LOCK,
@@ -216,15 +216,17 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         screen.setToolTip(Some(&ns("Enable Default Screen Integration in General Settings. Only supported public managed static wallpapers may be applied.")));
         menu.addItem(&screen);
         let both = NSMenuItem::new(mtm);
-        both.setTitle(&ns("Set as Wallpaper and Lock Screen"));
+        both.setTitle(&ns("Set as Wallpaper and Lock Screen (Unavailable)"));
         both.setSubmenu(Some(&super::library_actions::both_destinations(mtm, ui, source.id)));
-        both.setEnabled(source.playable);
+        both.setEnabled(source.playable && super::state::native_lock_supported());
+        both.setToolTip(Some(&ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
         menu.addItem(&both);
         let preview = stable("Preview Wallpaper", Action::Preview);
         preview.setEnabled(source.playable);
         menu.addItem(&preview);
-        let lock = stable("Set as Lock Screen", Action::LockScreen);
+        let lock = stable("Save as Lock Preview", Action::LockPreview);
         lock.setEnabled(source.playable);
+        lock.setToolTip(Some(&ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
         menu.addItem(&lock);
         let turnable = source.kind.turns() && !source.reference && source.playable;
         for (title, turns) in [("Rotate 90° Clockwise", 1), ("Rotate 90° Counterclockwise", 3)] {

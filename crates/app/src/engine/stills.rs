@@ -541,36 +541,24 @@ impl Engine {
 
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
         self.stills.begin_scene_pass();
-        let lock = lock_still_choice(library, self.reveal);
-        let lock_source = lock.and_then(|(id, time)| {
-            let item = library.items.iter().find(|entry| entry.id == id)?;
-            let source = self.stills.source(item, library.visibility(item))?;
-            Some((item, time, source))
-        });
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
-            // The live layer and media preview have their own render path.
-            // Avoid preparing a desktop-only still that cannot be assigned.
-            // Keep explicit Lock still generation for its local UI preview.
-            if lock_source.is_none() && !self.desktop.can_request(target) {
+            // Local Lock frame intent is sampled by the preview UI only. It
+            // is never a native desktop still source or an assignment trigger.
+            if !self.desktop.can_request(target) {
                 continue;
             }
-            let desktop = library.effective_wallpaper(Some(&target.space), self.reveal, self.unlocked);
-            let chosen = if let Some((item, time, source)) = &lock_source {
-                Some((*item, *time, source.clone(), true))
-            } else {
-                desktop.and_then(|id| {
-                    let item = library.items.iter().find(|entry| entry.id == id)?;
-                    let source = self.stills.source(item, library.visibility(item))?;
-                    Some((item, item.still_time, source, false))
-                })
-            };
-            let Some((item, time, source, locked)) = chosen else {
-                // Both unavailable model assignments and failed actual
-                // source ownership checks must restore a safe original,
-                // rather than keep a stale applied image.
-                if library.blanked(&target.space) || lock.is_some() || desktop.is_some() {
+            let desktop = desktop_still_choice(library, &target.space, self.reveal, self.unlocked);
+            let chosen = desktop.and_then(|(id, time)| {
+                let item = library.items.iter().find(|entry| entry.id == id)?;
+                let source = self.stills.source(item, library.visibility(item))?;
+                Some((item, time, source))
+            });
+            let Some((item, time, source)) = chosen else {
+                // Restore only the existing desktop lane's verified owned
+                // takeover, never because a local Lock preview is missing.
+                if library.blanked(&target.space) || desktop.is_some() {
                     blanked.push(target.space.clone());
                 }
                 continue;
@@ -580,8 +568,14 @@ impl Engine {
                 let portrait = self.portrait(item.id);
                 self.stills.ensure_page(item, &source, visibility, longest, portrait)
             } else {
-                let slot = if locked { still::SceneSlot::Lock } else { still::SceneSlot::Desktop(item.id) };
-                self.stills.ensure(item, &source, f64::from(time), visibility, longest, slot)
+                self.stills.ensure(
+                    item,
+                    &source,
+                    f64::from(time),
+                    visibility,
+                    longest,
+                    still::SceneSlot::Desktop(item.id),
+                )
             };
             match still {
                 Still::Ready(path) => {
@@ -600,35 +594,21 @@ fn protected_space(library: &Library, space: &str, reveal: bool) -> bool {
     if reveal {
         return false;
     }
-    // A previous private lock may have been applied even if its media is now
-    // unavailable; protect the takeover before clearing it. A ready public
-    // explicit lock takes precedence over a raw private desktop assignment.
-    if let Some(lock) = library.placement.lock {
-        if library.is_private_id(lock.item) {
-            return true;
-        }
-        if library.playable_item(Some(lock.item)).is_some() {
-            return false;
-        }
-    }
+    // Actual old private takeovers remain separately protected by
+    // Desktop::private_surfaces and durable leases. A local desired frame
+    // is not evidence that the desktop is currently showing that item.
     library.resolve(Some(space), true).is_some_and(|id| library.is_private_id(id))
 }
 
-fn lock_still_choice(library: &Library, reveal: bool) -> Option<(ItemId, f32)> {
-    let shown = |id: &ItemId| reveal || !library.is_private_id(*id);
-    let lock = library.placement.lock?;
-    let item = library.playable_item(Some(lock.item).filter(shown))?;
-    return Some((item, lock.time));
+fn desktop_still_choice(library: &Library, space: &str, reveal: bool, unlocked: bool) -> Option<(ItemId, f32)> {
+    let item = library.effective_wallpaper(Some(space), reveal, unlocked)?;
+    let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
+    Some((item, time))
 }
 
 #[cfg(test)]
 fn still_choice(library: &Library, space: &str, reveal: bool) -> Option<(ItemId, f32)> {
-    if let Some(lock) = lock_still_choice(library, reveal) {
-        return Some(lock);
-    }
-    let item = library.effective_wallpaper(Some(space), reveal, reveal)?;
-    let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
-    return Some((item, time));
+    desktop_still_choice(library, space, reveal, reveal)
 }
 
 #[cfg(test)]
@@ -698,15 +678,19 @@ mod tests {
     }
 
     #[test]
-    fn a_private_lock_screen_follows_the_same_rule() {
+    fn local_lock_frame_never_changes_actual_desktop_still_choice() {
         let (mut library, open, hidden) = private_desktop();
-        library.placement.lock = Some(LockAssignment { item: hidden, time: 7.0 });
-        assert_eq!(still_choice(&library, "S", true), Some((hidden, 7.0)));
-        assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
+        for lock in
+            [Some(LockAssignment { item: hidden, time: 7.0 }), Some(LockAssignment { item: open, time: 2.0 }), None]
+        {
+            library.placement.lock = lock;
+            assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)));
+            assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
+        }
+        library.placement.default.item = None;
         library.placement.lock = Some(LockAssignment { item: open, time: 2.0 });
-        assert_eq!(still_choice(&library, "S", false), Some((open, 2.0)));
-        library.items.iter_mut().for_each(|item| item.playable = item.id != open);
-        assert_eq!(still_choice(&library, "S", true), Some((hidden, 4.0)), "an unplayable lock screen is skipped");
+        assert_eq!(still_choice(&library, "S", true), None);
+        assert_eq!(still_choice(&library, "S", false), None);
     }
 
     #[test]
@@ -722,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_space_tracks_the_private_unmasked_lock_or_wallpaper_only_when_hidden() {
+    fn protected_space_tracks_only_private_unmasked_desktop_assignment() {
         let mut library = Library::default();
         let hidden = entry("/private/hidden.mp4", 1.0);
         let hidden_id = hidden.id;
@@ -735,12 +719,9 @@ mod tests {
         library.placement.default.item = Some(public_id);
         assert!(!protected_space(&library, "S", false));
         library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
-        assert!(protected_space(&library, "S", false), "private lock screen selected even with a public desktop");
+        assert!(!protected_space(&library, "S", false), "local-only private frame is not a desktop takeover");
         library.items[0].availability = Availability::Unavailable;
-        assert!(
-            protected_space(&library, "S", false),
-            "previous private takeover remains protected if source disappears"
-        );
+        assert!(!protected_space(&library, "S", false), "local-only missing frame does not drive desktop protection");
         library.items[0].availability = Availability::Available;
         assert!(!protected_space(&library, "S", true), "explicitly visible/private mode still honored");
         assert_eq!(still_choice(&library, "S", false), Some((public_id, 2.0)));
@@ -908,3 +889,7 @@ mod tests {
         sweep_dir(&dir.path().join("absent"), &HashSet::new());
     }
 }
+
+#[cfg(test)]
+#[path = "stills_lock_local_stress.rs"]
+mod stills_lock_local_stress;

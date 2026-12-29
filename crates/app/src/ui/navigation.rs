@@ -2,7 +2,7 @@
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
-use proto::{ApplyTarget, Request};
+use proto::Request;
 
 use super::sidebar::Place;
 use super::state::{Page, Scope, folder_position};
@@ -207,18 +207,18 @@ impl Ui {
         }
     }
 
-    pub(super) fn put(&self, item: ItemId, target: Target) {
+    pub(super) fn put(&self, item: ItemId, target: super::desks::DeskIntent) {
         self.change_desk(Some(item), target);
     }
 
-    pub(super) fn change_desk(&self, item: Option<ItemId>, target: Target) {
+    pub(super) fn change_desk(&self, item: Option<ItemId>, target: super::desks::DeskIntent) {
         if super::staging_denied() {
             return;
         }
         if item.is_some_and(|id| self.library.position(id).is_none()) {
             return;
         }
-        if target == Target::Lock {
+        if target == super::desks::DeskIntent::LockPreview {
             if item.is_none() {
                 request_follow_desktop();
                 return;
@@ -232,20 +232,24 @@ impl Ui {
             submit(move |app| {
                 let (path, modified) =
                     expected.as_ref().map_or((None, None), |(path, modified)| (path.to_str(), *modified));
-                Some(app.set_lock_checked(item, None, path, modified))
+                Some(app.set_local_lock_preview_checked(item, None, path, modified))
             });
             return;
         }
-        let everywhere = target == Target::All;
-        let target = match target {
-            Target::All => ApplyTarget::Default,
-            Target::Desktop(space) => {
-                let Some(space) = self.library.spaces.get(space).cloned() else { return };
-                ApplyTarget::Space { space }
-            }
-            Target::Lock => return,
+        let super::desks::DeskIntent::Desktop(ticket) = target else {
+            return;
         };
-        submit(move |app| Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None)));
+        if ticket.resolve(&self.library.spaces).is_none() {
+            super::report(&desktop_changed());
+            return;
+        }
+        submit(move |app| {
+            let (spaces, _) = app.desktops();
+            let Some((target, everywhere)) = ticket.destination(&spaces) else {
+                return Some(desktop_changed());
+            };
+            Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None))
+        });
     }
 
     pub(super) fn lock_follow_displayed(displayed_follows: bool) {
@@ -299,12 +303,12 @@ impl Ui {
                         "Lock screen selection changed; try again.",
                     ));
                 }
-                Some(app.set_lock_checked(Some(id), None, Some(&path), modified))
+                Some(app.set_local_lock_preview_checked(Some(id), None, Some(&path), modified))
             });
         }
     }
 
-    pub(super) fn desk_menu(&mut self, mtm: MainThreadMarker, target: Target) -> Retained<NSMenu> {
+    pub(super) fn desk_menu(&mut self, mtm: MainThreadMarker, target: super::desks::DeskIntent) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let mut choices = Vec::new();
@@ -325,6 +329,10 @@ impl Ui {
         self.desk_choices = Some((target, choices));
         menu
     }
+}
+
+pub(super) fn desktop_changed() -> proto::Response {
+    proto::Response::err(proto::ErrorCode::Invalid, "Desktop selection changed; choose again.")
 }
 
 fn request_follow_desktop() {

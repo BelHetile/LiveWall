@@ -89,6 +89,15 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cargo --version
 
+      # A configured public key and tag are not proof that the product can
+      # update. Keep official publication blocked until the runtime's exact
+      # independently reviewed compile-time activation gate is enabled.
+      - name: Require production updater activation
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        run: |
+          set -euo pipefail
+          bash scripts/assert-production-updater.sh
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -312,6 +321,14 @@ jobs:
             mkdir "$CANDIDATE/previous"
             gh release download "$PRIOR_TAG" --pattern appcast.xml --dir "$CANDIDATE/previous"
           fi
+
+      - name: Independently verify production updater activation
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }
+          git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null
+          git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }
+          bash scripts/assert-production-updater.sh
 
       - name: Verify read-only DMG matches signed target
         run: |

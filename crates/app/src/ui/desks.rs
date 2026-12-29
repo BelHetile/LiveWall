@@ -14,7 +14,7 @@ use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 use crate::i18n::{text, tr, trf};
 use crate::ui::palette::Theme;
 use crate::ui::player;
-use crate::ui::state::desktop_name;
+use crate::ui::state::{NATIVE_LOCK_UNAVAILABLE, Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, Target};
 use crate::ui::wall::{TILE_ASPECT, duration};
 use crate::ui::widgets::{self, Weight};
@@ -29,8 +29,35 @@ const BUTTON: CGSize = CGSize::new(118.0, 26.0);
 const SMALL: CGSize = CGSize::new(104.0, 92.0);
 const SHELF_RADIUS: CGFloat = 24.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DeskIntent {
+    Desktop(ScopeTicket),
+    LockPreview,
+}
+
+impl DeskIntent {
+    fn capture(target: Target, library: &Library) -> Option<Self> {
+        match target {
+            Target::Lock => Some(Self::LockPreview),
+            Target::All => ScopeTicket::capture(Scope::All, &library.spaces).map(Self::Desktop),
+            Target::Desktop(index) => ScopeTicket::capture(Scope::Space(index), &library.spaces).map(Self::Desktop),
+        }
+    }
+
+    fn visual_target(&self, library: &Library) -> Option<Target> {
+        match self {
+            Self::LockPreview => Some(Target::Lock),
+            Self::Desktop(ticket) => match ticket.resolve(&library.spaces)? {
+                Scope::All => Some(Target::All),
+                Scope::Space(index) => Some(Target::Desktop(index)),
+            },
+        }
+    }
+}
+
 pub struct DeskIvars {
     target: Target,
+    intent: Option<DeskIntent>,
     large: bool,
     art: Retained<CALayer>,
     ring: Retained<CALayer>,
@@ -63,15 +90,20 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
-            let target = self.ivars().target;
-            if self.ivars().large {
-                later(move |ui, mtm| ui.choose_desk(mtm, target));
+            if self.ivars().large
+                && let Some(intent) = self.ivars().intent.clone()
+            {
+                later(move |ui, mtm| {
+                    if let Some(target) = intent.visual_target(&ui.library) {
+                        ui.choose_desk(mtm, target);
+                    }
+                });
             }
         }
 
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            let welcome = drop::carried(info).is_some();
+            let welcome = self.ivars().intent.is_some() && drop::carried(info).is_some();
             self.light(welcome);
             if welcome { NSDragOperation::Copy } else { NSDragOperation::None }
         }
@@ -93,9 +125,8 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(item) = drop::carried(info) {
-                let target = self.ivars().target;
-                later(move |ui, _| ui.put(item, target));
+            if let (Some(item), Some(intent)) = (drop::carried(info), self.ivars().intent.clone()) {
+                later(move |ui, _| ui.put(item, intent));
                 true
             } else {
                 false
@@ -106,18 +137,41 @@ define_class!(
 
 fn title(target: Target) -> String {
     return match target {
-        Target::All => tr("All Desktops"),
+        Target::All => tr("All Primary Desktops"),
         Target::Desktop(space) => desktop_name(space),
-        Target::Lock => tr("Lock Screen"),
+        Target::Lock => tr("Lock Preview"),
     };
+}
+
+fn local_preview_media(
+    availability: crate::model::Availability,
+    reference: bool,
+    playable: bool,
+) -> Option<&'static str> {
+    use crate::model::Availability::{Unavailable, Unknown};
+    if reference && availability == Unknown {
+        return Some("Checking original…");
+    }
+    if availability == Unavailable || !playable {
+        return Some("Wallpaper media is unavailable.");
+    }
+    None
 }
 
 fn note(library: &Library, target: Target) -> String {
     let own = if target == Target::Lock { library.lock_explicit } else { library.find(target).is_some() };
     if target == Target::Lock && own && library.lock.is_none() {
-        return tr("Custom Lock Screen (private)");
+        return tr("Saved private Lock preview");
     }
-    let name = library.shown(target).map(|index| library.items[index].title.clone());
+    let item = library.shown(target).and_then(|index| library.items.get(index));
+    if target == Target::Lock
+        && own
+        && let Some(item) = item
+        && let Some(reason) = local_preview_media(item.availability, item.reference, item.playable)
+    {
+        return trf("%@ · %@", &[text(item.title.clone()), text(tr(reason))]);
+    }
+    let name = item.map(|item| item.title.clone());
     match library.effective_binding(target) {
         super::view::PlaylistBinding::Sealed => return tr("Private Playlist Locked"),
         super::view::PlaylistBinding::Visible(id) => {
@@ -130,18 +184,30 @@ fn note(library: &Library, target: Target) -> String {
     }
     let Some(name) = name else { return tr("No wallpaper") };
     return match target {
-        Target::Lock if !own => tr("Same as the desktop"),
-        Target::Lock => match library.lock.as_ref().filter(|lock| lock.time > 0.0) {
-            Some(lock) => trf("%@ · frame at %@", &[text(name), text(duration(lock.time))]),
-            None => name,
+        Target::Lock if !own => tr("Local preview follows the desktop"),
+        Target::Lock => match library.lock.as_ref() {
+            Some(lock) if lock.image.is_none() => {
+                trf("%@ · saved preview frame %@ (open Inspector)", &[text(name), text(duration(lock.time))])
+            }
+            Some(lock) if lock.time > 0.0 => {
+                trf("%@ · local preview frame at %@", &[text(name), text(duration(lock.time))])
+            }
+            _ => trf("%@ · local preview only", &[text(name)]),
         },
-        Target::Desktop(_) if !own => trf("%@ · as on all desktops", &[text(name)]),
+        Target::Desktop(_) if !own => trf("%@ · as on all primary desktops", &[text(name)]),
         _ => name,
     };
 }
 
 impl DeskView {
-    fn new(mtm: MainThreadMarker, target: Target, large: bool, theme: &Theme, actions: &AnyObject) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        target: Target,
+        library: &Library,
+        large: bool,
+        theme: &Theme,
+        actions: &AnyObject,
+    ) -> Retained<Self> {
         let radius = if large { 16.0 } else { 9.0 };
         let art = CALayer::new();
         art.setCornerRadius(radius);
@@ -166,12 +232,12 @@ impl DeskView {
         }
         let button = |title: &str, action| {
             let button = widgets::compact(mtm, title, Some(action), Some(actions));
-            button.setTag(target.tag());
             button.setHidden(true);
             return button;
         };
         let this = Self::alloc(mtm).set_ivars(DeskIvars {
             target,
+            intent: DeskIntent::capture(target, library),
             large,
             art,
             ring,
@@ -179,7 +245,10 @@ impl DeskView {
             note,
             time,
             change: button("Change…", sel!(deskChange:)),
-            reset: button("As the Others", sel!(deskReset:)),
+            reset: button(
+                if target == Target::Lock { "Follow Desktop Preview" } else { "As the Others" },
+                sel!(deskReset:),
+            ),
             shown: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -265,11 +334,22 @@ impl DeskView {
             let now = jiff::Zoned::now();
             ivars.time.setStringValue(&widgets::raw(&now.strftime("%H:%M").to_string()));
         }
-        let line = note(library, ivars.target);
-        self.setToolTip(Some(&widgets::raw(&line)));
+        let line = if ivars.intent.is_some() {
+            note(library, ivars.target)
+        } else {
+            tr("Space identity unavailable; local preview only.")
+        };
+        let tip = if ivars.target == Target::Lock {
+            format!("{}\n{}", line, tr(NATIVE_LOCK_UNAVAILABLE))
+        } else {
+            line.clone()
+        };
+        self.setToolTip(Some(&widgets::raw(&tip)));
         if ivars.large {
             ivars.note.setStringValue(&widgets::raw(&line));
             ivars.change.setHidden(false);
+            ivars.change.setEnabled(ivars.intent.is_some());
+            ivars.reset.setEnabled(ivars.intent.is_some());
             ivars.reset.setHidden(
                 !(ivars.target == Target::Lock && library.lock_explicit)
                     && library.find(ivars.target).is_none()
@@ -342,6 +422,14 @@ impl DeskGrid {
         return this;
     }
 
+    pub(super) fn intent_for(&self, sender: &NSButton, reset: bool) -> Option<DeskIntent> {
+        self.ivars().cards.borrow().iter().find_map(|card| {
+            let ivars = card.ivars();
+            let button = if reset { &ivars.reset } else { &ivars.change };
+            if std::ptr::eq(sender, &raw const **button) { ivars.intent.clone() } else { None }
+        })
+    }
+
     pub fn sync_artwork(&self, library: &Library) {
         for card in self.ivars().cards.borrow().iter() {
             card.sync(library);
@@ -351,12 +439,16 @@ impl DeskGrid {
     pub fn sync(&self, library: &Library, theme: &Theme, actions: &AnyObject) {
         let ivars = self.ivars();
         let wanted = targets(library, false);
-        let fits = ivars.cards.borrow().iter().map(|card| card.ivars().target).eq(wanted.iter().copied());
+        let fits = ivars.cards.borrow().len() == wanted.len()
+            && ivars.cards.borrow().iter().zip(&wanted).all(|(card, target)| {
+                card.ivars().target == *target && card.ivars().intent == DeskIntent::capture(*target, library)
+            });
         if !fits {
             for card in ivars.cards.borrow_mut().drain(..) {
                 card.removeFromSuperview();
             }
-            let cards = wanted.into_iter().map(|target| DeskView::new(self.mtm(), target, true, theme, actions));
+            let cards =
+                wanted.into_iter().map(|target| DeskView::new(self.mtm(), target, library, true, theme, actions));
             *ivars.cards.borrow_mut() = cards.collect();
             for card in ivars.cards.borrow().iter() {
                 ivars.document.addSubview(card);
@@ -445,11 +537,16 @@ impl Shelf {
     pub fn show(&self, on: bool, library: &Library, theme: &Theme, actions: &AnyObject) {
         if on {
             let wanted = targets(library, true);
-            let fits = self.cards.borrow().iter().map(|card| card.ivars().target).eq(wanted.iter().copied());
+            let fits = self.cards.borrow().len() == wanted.len()
+                && self.cards.borrow().iter().zip(&wanted).all(|(card, target)| {
+                    card.ivars().target == *target && card.ivars().intent == DeskIntent::capture(*target, library)
+                });
             if !fits {
                 let mtm = self.row.mtm();
-                let cards: Vec<Retained<DeskView>> =
-                    wanted.into_iter().map(|target| DeskView::new(mtm, target, false, theme, actions)).collect();
+                let cards: Vec<Retained<DeskView>> = wanted
+                    .into_iter()
+                    .map(|target| DeskView::new(mtm, target, library, false, theme, actions))
+                    .collect();
                 for card in &cards {
                     card.widthAnchor().constraintEqualToConstant(SMALL.width).setActive(true);
                     card.heightAnchor().constraintEqualToConstant(SMALL.height).setActive(true);
@@ -468,5 +565,24 @@ impl Shelf {
 
 pub fn summary(library: &Library) -> String {
     let count = i64::try_from(library.desktops).unwrap_or(0);
-    return crate::i18n::trf("Desktops: %ld · Lock Screen", &[crate::i18n::Arg::Int(count)]);
+    return crate::i18n::trf(
+        "Primary display only · Desktops: %ld · Local Lock Preview",
+        &[crate::i18n::Arg::Int(count)],
+    );
+}
+
+#[cfg(test)]
+mod local_preview_tests {
+    use super::*;
+    use crate::model::Availability::{Available, Unavailable, Unknown};
+
+    #[test]
+    fn local_preview_media_distinguishes_missing_source_from_unsampled_frame() {
+        assert_eq!(local_preview_media(Unknown, true, false), Some("Checking original…"));
+        assert_eq!(local_preview_media(Unavailable, true, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(local_preview_media(Unavailable, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(local_preview_media(Available, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(local_preview_media(Available, true, true), None);
+        assert_eq!(local_preview_media(Unknown, false, true), None);
+    }
 }

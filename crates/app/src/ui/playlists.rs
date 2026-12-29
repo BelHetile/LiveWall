@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, Playlist, PlaylistId};
-use crate::ui::state::desktop_name;
+use crate::ui::state::{Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, PlaylistBinding, Target};
 use crate::ui::widgets::Weight;
 use crate::ui::{UI, Ui, dialogs, later, submit, toolbar, widgets};
@@ -83,7 +83,7 @@ enum Choice {
     Edit { id: PlaylistId, revision: u64 },
     Delete { id: PlaylistId, revision: u64 },
     Member { id: PlaylistId, revision: u64, item: ItemId, edit: MemberEdit },
-    Assign { id: PlaylistId, target: ApplyTarget, everywhere: bool, assign: bool },
+    Assign { id: PlaylistId, revision: u64, ticket: ScopeTicket, everywhere: bool, assign: bool },
 }
 
 fn changed() -> Response {
@@ -283,12 +283,21 @@ fn assign_item(
     mtm: MainThreadMarker,
     list: &Playlist,
     title: &str,
-    target: ApplyTarget,
+    ticket: ScopeTicket,
     everywhere: bool,
     assign: bool,
     actions: &AnyObject,
 ) -> Retained<NSMenuItem> {
-    item(mtm, title, &Choice::Assign { id: list.id, target, everywhere, assign }, actions)
+    item(mtm, title, &Choice::Assign { id: list.id, revision: list.revision, ticket, everywhere, assign }, actions)
+}
+
+fn assignment_destination(ticket: &ScopeTicket, everywhere: bool, spaces: &[String]) -> Option<(ApplyTarget, bool)> {
+    let (target, all) = ticket.destination(spaces)?;
+    // Everywhere is an explicit choice on Default, never a Space mutation.
+    if everywhere && !all {
+        return None;
+    }
+    Some((target, everywhere))
 }
 
 fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, actions: &AnyObject) -> Retained<NSMenu> {
@@ -296,25 +305,24 @@ fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, ac
     menu.setAutoenablesItems(false);
     let members: std::collections::HashSet<_> = list.items.iter().copied().collect();
     let assignable = library.items.iter().any(|entry| entry.playable && members.contains(&entry.id));
+    let Some(ticket) = ScopeTicket::capture(Scope::All, &library.spaces) else { return menu };
     let all =
-        assign_item(mtm, list, &tr("All Desktops (replace overrides)"), ApplyTarget::Default, true, true, actions);
+        assign_item(mtm, list, &tr("All Primary Desktops (replace overrides)"), ticket.clone(), true, true, actions);
     all.setEnabled(assignable);
     menu.addItem(&all);
     let current = library.playlist_for(Target::All) == PlaylistBinding::Visible(list.id);
-    let title = if current { "Unassign from Default" } else { "Default for Unassigned Desktops" };
-    let default = assign_item(mtm, list, &tr(title), ApplyTarget::Default, false, !current, actions);
+    let title = if current { "Unassign from Default" } else { "Default for Unassigned Primary Desktops" };
+    let default = assign_item(mtm, list, &tr(title), ticket, false, !current, actions);
     default.setEnabled(current || assignable);
     menu.addItem(&default);
-    for (index, space) in library.spaces.iter().enumerate() {
-        // CGS unavailable: the synthetic '*' illustrates the default, not an assignable Space UUID.
-        if space == crate::platform::spaces::ALL_SPACES {
-            continue;
-        }
+    for index in 0..library.spaces.len() {
+        // No empty, wildcard or duplicate raw Space identity represents a
+        // separately assignable desktop.
+        let Some(ticket) = ScopeTicket::capture(Scope::Space(index), &library.spaces) else { continue };
         let current = library.playlist_for(Target::Desktop(index)) == PlaylistBinding::Visible(list.id);
         let name = desktop_name(index);
         let title = if current { trf("Unassign from %@", &[text(name)]) } else { name };
-        let choice =
-            assign_item(mtm, list, &title, ApplyTarget::Space { space: space.clone() }, false, !current, actions);
+        let choice = assign_item(mtm, list, &title, ticket, false, !current, actions);
         choice.setEnabled(current || assignable);
         menu.addItem(&choice);
     }
@@ -498,13 +506,18 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 submit_member(&list, item, edit);
             }
         }
-        Some(Choice::Assign { id, target, everywhere, assign }) => {
+        Some(Choice::Assign { id, revision, ticket, everywhere, assign }) => {
             if super::staging_denied() {
                 return;
             }
             submit(move |app| {
+                let Some((target, everywhere)) = assignment_destination(&ticket, everywhere, &app.desktops().0) else {
+                    return Some(super::navigation::desktop_changed());
+                };
                 let model = app.library();
-                if model.playlist(id).is_none() || (!app.is_unlocked() && model.playlist_private(id)) {
+                if model.playlist(id).is_none_or(|list| list.revision != revision)
+                    || (!app.is_unlocked() && model.playlist_private(id))
+                {
                     return Some(changed());
                 }
                 if !assign {
@@ -799,11 +812,13 @@ mod tests {
     fn deferred_menu_choice_keeps_playlist_revision_item_and_space_identity() {
         let id = Uuid::new_v4();
         let member = Uuid::new_v4();
+        let spaces = vec!["specific-space".into(), "other-space".into()];
         let choices = [
             Choice::Member { id, revision: 3, item: member, edit: MemberEdit::Earlier },
             Choice::Assign {
                 id,
-                target: ApplyTarget::Space { space: "specific-space".into() },
+                revision: 3,
+                ticket: ScopeTicket::capture(Scope::Space(0), &spaces).unwrap(),
                 everywhere: false,
                 assign: false,
             },
@@ -812,5 +827,22 @@ mod tests {
             assert_eq!(serde_json::from_str::<Choice>(&serde_json::to_string(&choice).unwrap()).unwrap(), choice);
         }
         assert!(serde_json::from_str::<Choice>("{}").is_err());
+    }
+
+    #[test]
+    fn deferred_assignment_rejects_reordered_destinations_and_implicit_everywhere() {
+        let spaces = vec!["specific-space".into(), "other-space".into()];
+        let per_space = ScopeTicket::capture(Scope::Space(0), &spaces).unwrap();
+        let default = ScopeTicket::capture(Scope::All, &spaces).unwrap();
+        assert_eq!(
+            assignment_destination(&per_space, false, &spaces),
+            Some((ApplyTarget::Space { space: "specific-space".into() }, false))
+        );
+        assert!(assignment_destination(&per_space, true, &spaces).is_none());
+        assert_eq!(assignment_destination(&default, false, &spaces), Some((ApplyTarget::Default, false)));
+        assert_eq!(assignment_destination(&default, true, &spaces), Some((ApplyTarget::Default, true)));
+        let changed = [spaces[1].clone(), spaces[0].clone()];
+        assert!(assignment_destination(&per_space, false, &changed).is_none());
+        assert!(assignment_destination(&default, true, &changed).is_none());
     }
 }

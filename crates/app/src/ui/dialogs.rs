@@ -125,11 +125,11 @@ pub(super) fn confirm_lock_follow(
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&ns("Use Desktop Wallpaper on Lock Screen?"));
+    alert.setMessageText(&ns("Use Desktop Wallpaper in the Local Lock Preview?"));
     alert.setInformativeText(&ns(
-        "This replaces the separate Lock Screen assignment. The wallpaper remains in your library.",
+        "Clear the saved local Lock preview selection. The wallpaper remains in your library and macOS is not changed.",
     ));
-    alert.addButtonWithTitle(&ns("Follow Desktop"));
+    alert.addButtonWithTitle(&ns("Follow Desktop Preview"));
     alert.addButtonWithTitle(&ns("Cancel"));
     present(&alert, active_dialog_parent(), move |response| {
         if response != NSAlertFirstButtonReturn {
@@ -143,7 +143,7 @@ pub(super) fn confirm_lock_follow(
                     "Lock screen selection changed; try again.",
                 ));
             }
-            Some(app.set_lock_checked(None, None, None, None))
+            Some(app.set_local_lock_preview_checked(None, None, None, None))
         });
     });
 }

@@ -15,12 +15,10 @@ use objc2_core_foundation::CFRetained;
 use objc2_foundation::{NSArray, NSBundle, NSError, NSNumber, NSString, NSURL};
 use objc2_security::{SecCSFlags, SecStaticCode, kSecCSCheckNestedCode, kSecCSStrictValidate};
 
+mod activation;
 mod driver;
 
-// Public cancellation does not prove the external prepared helper has stopped.
-// Production remains disabled pending independent native cancellation, recovery
-// and real-profile release validation; positive staging alone is insufficient.
-const PRODUCTION_INSTALL_VERIFIED: bool = false;
+pub(crate) use activation::production_install_enabled;
 const SPARKLE_VERSION: &str = "2.11.1";
 const SPARKLE_ID: &str = "org.sparkle-project.Sparkle";
 pub(crate) const APP_ID: &str = "io.github.belhetile.livewall";
@@ -210,10 +208,6 @@ pub(crate) fn valid_policy(lookup: impl Fn(&str) -> Option<f64>) -> bool {
     POLICIES.iter().all(|(key, enabled)| {
         lookup(key).is_some_and(|number| number.to_bits() == f64::from(u8::from(*enabled)).to_bits())
     }) && lookup("SUSignedFeedFailureExpirationInterval").is_some_and(|number| number.to_bits() == 0.0f64.to_bits())
-}
-
-pub(crate) const fn production_install_enabled() -> bool {
-    PRODUCTION_INSTALL_VERIFIED
 }
 
 fn production_allowed(bundle_id: &str, profile_override: bool) -> bool {

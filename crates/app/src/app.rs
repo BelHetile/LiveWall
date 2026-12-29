@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -466,22 +466,42 @@ struct RemoveReport {
     retained_cache: usize,
 }
 
-fn both_candidate(library: &Library, id: ItemId, time: f32, target: &ApplyTarget, everywhere: bool) -> Library {
-    let mut next = library.clone();
-    let (assignment, space) = match target {
-        ApplyTarget::Default => (&mut next.placement.default, None),
-        ApplyTarget::Space { space } => (next.placement.spaces.entry(space.clone()).or_default(), Some(space.as_str())),
-    };
-    assignment.item = Some(id);
-    assignment.playlist = None;
-    next.remember(space, Some(id));
-    if everywhere {
-        for assignment in next.placement.spaces.values_mut() {
-            assignment.item = None;
-            assignment.playlist = None;
-        }
+const NATIVE_LOCK_UNAVAILABLE: &str =
+    "Independent system Lock Screen wallpaper assignment is unavailable. Use the local frame preview.";
+
+fn native_lock_unavailable() -> Response {
+    Response::err(ErrorCode::NotImplemented, NATIVE_LOCK_UNAVAILABLE)
+}
+
+/// A v1 target is only an exact logical Space on the current primary
+/// snapshot. No empty, wildcard, missing or duplicate key can acquire a
+/// persistent binding. Physical-display authority is a separate capability.
+fn unique_primary_spaces(known: &[String]) -> BTreeSet<&str> {
+    let mut keys = BTreeMap::new();
+    for space in known.iter().map(String::as_str).filter(|space| !space.is_empty() && *space != spaces::ALL_SPACES) {
+        keys.entry(space).and_modify(|unique| *unique = false).or_insert(true);
     }
-    next.placement.lock = Some(LockAssignment { item: id, time });
+    keys.into_iter().filter_map(|(space, unique)| unique.then_some(space)).collect()
+}
+
+fn primary_target_admission(
+    target: &ApplyTarget,
+    everywhere: bool,
+    known: &[String],
+) -> Result<(), (ErrorCode, &'static str)> {
+    match target {
+        ApplyTarget::Default => Ok(()),
+        ApplyTarget::Space { .. } if everywhere => {
+            Err((ErrorCode::Invalid, "All-desktop assignment requires the default target."))
+        }
+        ApplyTarget::Space { space } if unique_primary_spaces(known).contains(space.as_str()) => Ok(()),
+        ApplyTarget::Space { .. } => Err((ErrorCode::NotFound, "No such desktop Space.")),
+    }
+}
+
+fn local_lock_candidate(library: &Library, assignment: Option<LockAssignment>) -> Library {
+    let mut next = library.clone();
+    next.placement.lock = assignment;
     next
 }
 
@@ -2148,9 +2168,7 @@ impl App {
         let raw = match target {
             ApplyTarget::Default => self.library.placement.default.playlist,
             ApplyTarget::Space { space } => {
-                if space == spaces::ALL_SPACES || !self.desktops().0.iter().any(|known| known == space) {
-                    return None;
-                }
+                self.validate_primary_target(target, false).ok()?;
                 self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
             }
         };
@@ -2182,7 +2200,16 @@ impl App {
         Response::err(ErrorCode::Invalid, "The wallpaper or playlist changed. Choose again.")
     }
 
-    pub(crate) fn popover_assign(&mut self, choice: crate::ui::status_popover::AssignChoice) -> Response {
+    fn popover_ticket_target(&self, ticket: &crate::ui::ScopeTicket) -> Option<ApplyTarget> {
+        let known = self.desktops().0;
+        // A popover's Default means preserve individual overrides, not
+        // Everywhere. Resolve the exact snapshot before inspecting a list.
+        let (target, _) = ticket.destination(&known)?;
+        primary_target_admission(&target, false, &known).ok()?;
+        Some(target)
+    }
+
+    pub(crate) fn popover_assign(&mut self, choice: &crate::ui::status_popover::AssignChoice) -> Response {
         use crate::ui::status_popover::Binding;
         if let Some(error) = self.staging_forbidden() {
             return error;
@@ -2190,7 +2217,8 @@ impl App {
         if let Some(error) = self.storage_guard() {
             return error;
         }
-        if choice.previous == Binding::Sealed || self.popover_binding(&choice.target) != Some(choice.previous) {
+        let Some(target) = self.popover_ticket_target(&choice.ticket) else { return Self::popover_changed() };
+        if choice.previous == Binding::Sealed || self.popover_binding(&target) != Some(choice.previous) {
             return Self::popover_changed();
         }
         match choice.playlist {
@@ -2205,7 +2233,7 @@ impl App {
         }
         self.dispatch(&Request::PlaylistAssign {
             playlist: choice.playlist.map(|id| id.to_string()),
-            target: choice.target,
+            target,
             everywhere: false,
         })
     }
@@ -2220,7 +2248,8 @@ impl App {
             return error;
         }
         match choice {
-            ShuffleChoice::Legacy { target, previous } => {
+            ShuffleChoice::Legacy { ticket, previous } => {
+                let Some(target) = self.popover_ticket_target(&ticket) else { return Self::popover_changed() };
                 if self.popover_binding(&target) != Some(Binding::Unbound)
                     || self.popover_inherits_list(&target)
                     || self.settings.shuffle != previous
@@ -2229,7 +2258,8 @@ impl App {
                 }
                 self.dispatch(&Request::SettingsSet { patch: serde_json::json!({"shuffle":desired}) })
             }
-            ShuffleChoice::Timer { target, id, revision, previous } => {
+            ShuffleChoice::Timer { ticket, id, revision, previous } => {
+                let Some(target) = self.popover_ticket_target(&ticket) else { return Self::popover_changed() };
                 if self.popover_binding(&target) != Some(Binding::Visible(id)) {
                     return Self::popover_changed();
                 }
@@ -2317,6 +2347,7 @@ impl App {
         }
         let target = self.current_target();
         let (spaces, current_space) = self.desktops();
+        let valid_active = primary_target_admission(&target, false, &spaces).is_ok();
         let private: std::collections::HashSet<_> =
             self.library.items.iter().filter(|item| self.library.is_private(item)).map(|item| item.id).collect();
         let eligible: std::collections::HashSet<_> = self
@@ -2354,39 +2385,48 @@ impl App {
             }
         };
         let default_binding = project_binding(self.library.placement.default.playlist);
-        let mut destinations = vec![Destination {
-            target: ApplyTarget::Default,
-            label: self.strings.get("Default desktops"),
-            binding: default_binding,
-            inherits_playlist: false,
-        }];
-        for (index, space) in spaces.iter().enumerate() {
-            if space == spaces::ALL_SPACES {
-                continue;
-            }
+        let mut destinations = Vec::new();
+        if let Some(ticket) = crate::ui::ScopeTicket::capture_target(&ApplyTarget::Default, &spaces) {
+            destinations.push(Destination {
+                target: ApplyTarget::Default,
+                ticket,
+                label: self.strings.get("Default for Unassigned Primary Desktops"),
+                binding: default_binding,
+                inherits_playlist: false,
+            });
+        }
+        let unique = unique_primary_spaces(&spaces);
+        for (index, space) in spaces.iter().enumerate().filter(|(_, space)| unique.contains(space.as_str())) {
             let dest = ApplyTarget::Space { space: space.clone() };
+            let Some(ticket) = crate::ui::ScopeTicket::capture_target(&dest, &spaces) else { continue };
             let raw = self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist);
             let label = self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(index).unwrap_or(0) + 1)]);
             destinations.push(Destination {
                 inherits_playlist: self.popover_inherits_list(&dest),
                 target: dest,
+                ticket,
                 label,
                 binding: project_binding(raw),
             });
         }
-        let destination = match &target {
-            ApplyTarget::Default => self.strings.get("All Desktops"),
-            ApplyTarget::Space { .. } => {
-                self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
+        let destination = if valid_active {
+            match &target {
+                ApplyTarget::Default => self.strings.get("All Primary Desktops"),
+                ApplyTarget::Space { .. } => {
+                    self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
+                }
             }
+        } else {
+            self.strings.get("Space identity unavailable; choose All Primary Desktops.")
         };
-        let active = project_binding(binding);
+        let active = if valid_active { project_binding(binding) } else { Binding::Unbound };
         let playlist = match active {
             Binding::Visible(id) => choices.iter().find(|list| list.id == id).map(|list| list.title.clone()),
             _ => None,
         };
         let busy = self.mutation_busy();
         let transport = !busy
+            && valid_active
             && match active {
                 Binding::Sealed => false,
                 Binding::Unbound => !eligible.is_empty(),
@@ -2617,6 +2657,11 @@ impl App {
         self.engine.desktop_identity_warning()
     }
 
+    fn validate_primary_target(&self, target: &ApplyTarget, everywhere: bool) -> Result<(), Response> {
+        primary_target_admission(target, everywhere, &self.desktops().0)
+            .map_err(|(code, message)| Response::err(code, message))
+    }
+
     fn current_space(&self) -> Option<String> {
         let (spaces, current) = self.desktops();
         return spaces.into_iter().nth(current);
@@ -2788,6 +2833,9 @@ impl App {
         if let Some(error) = self.storage_guard() {
             return error;
         }
+        if let Err(error) = self.validate_primary_target(target, everywhere) {
+            return error;
+        }
         let item = match item.map(parse_item).transpose() {
             Ok(item) => item,
             Err(response) => return response,
@@ -2829,67 +2877,15 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_both_checked(
         &mut self,
-        id: ItemId,
-        target: &ApplyTarget,
-        everywhere: bool,
-        time: Option<f32>,
-        expected_path: Option<&str>,
-        expected_modified: Option<std::time::SystemTime>,
-        transition: Option<&proto::Transition>,
+        _id: ItemId,
+        _target: &ApplyTarget,
+        _everywhere: bool,
+        _time: Option<f32>,
+        _expected_path: Option<&str>,
+        _expected_modified: Option<std::time::SystemTime>,
+        _transition: Option<&proto::Transition>,
     ) -> Response {
-        if let Some(error) = self.staging_forbidden() {
-            return error;
-        }
-        if let Some(error) = self.static_baseline_lock_guard() {
-            return error;
-        }
-        if let Some(error) = self.storage_guard() {
-            return error;
-        }
-        if everywhere && !matches!(target, ApplyTarget::Default) {
-            return Response::err(ErrorCode::Invalid, "All-desktop assignment requires the default target.");
-        }
-        if let ApplyTarget::Space { space } = target
-            && (space == spaces::ALL_SPACES || !self.desktops().0.iter().any(|known| known == space))
-        {
-            return Response::err(ErrorCode::NotFound, "No such desktop Space.");
-        }
-        if !self.unlocked && self.library.is_private_id(id) {
-            return Response::err(ErrorCode::Locked, LOCKED);
-        }
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        };
-        if expected_modified.is_none()
-            || expected_path != Some(entry.path.as_str())
-            || std::fs::metadata(&entry.path).and_then(|meta| meta.modified()).ok() != expected_modified
-        {
-            return Response::err(ErrorCode::Invalid, "Wallpaper changed; choose the frame again.");
-        }
-        let raw_time = time.unwrap_or(entry.still_time);
-        let chosen = match checked_lock_time(entry, raw_time) {
-            Ok(value) => value,
-            Err(error) => return Response::err(ErrorCode::Invalid, error),
-        };
-        if !self.source_ready(id) {
-            return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
-        }
-        let next = both_candidate(&self.library, id, chosen, target, everywhere);
-        if let Err(error) = self.commit_candidate(&next) {
-            return Response::err(
-                ErrorCode::Internal,
-                if error.replaced || self.persistence.recovery_required() {
-                    persistence::RECOVERY_REQUIRED
-                } else {
-                    "Cannot save the desktop and lock screen assignment; the previous assignment was retained."
-                },
-            );
-        }
-        self.library = next;
-        self.invalidate_lock_image_intent();
-        self.reapply_with(transition);
-        self.restart_rotation_for(target);
-        ok(&serde_json::json!({"applied":id,"lock":id,"time":chosen,"target":target,"everywhere":everywhere}))
+        self.staging_forbidden().unwrap_or_else(native_lock_unavailable)
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -3004,20 +3000,26 @@ impl App {
         return Ok(id);
     }
 
-    pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
+    pub(super) fn set_local_lock_preview(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
         if let Some(error) = self.staging_forbidden() {
-            return error;
-        }
-        if let Some(error) = self.static_baseline_lock_guard() {
             return error;
         }
         if let Some(error) = self.storage_guard() {
             return error;
         }
         let assignment = if let Some((item, time)) = lock {
+            if !self.unlocked && self.library.is_private_id(item) {
+                return Response::err(ErrorCode::Locked, LOCKED);
+            }
+            if !self.source_path_available(item) {
+                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
+            }
             let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
+            if !entry.is_playable() {
+                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
+            }
             let time = match checked_lock_time(entry, time.unwrap_or(entry.still_time)) {
                 Ok(value) => value,
                 Err(error) => return Response::err(ErrorCode::Invalid, error),
@@ -3026,25 +3028,26 @@ impl App {
         } else {
             None
         };
-        let mut next = self.library.clone();
-        next.placement.lock = assignment;
+        let next = local_lock_candidate(&self.library, assignment);
         if let Err(error) = self.commit_candidate(&next) {
             return Response::err(
                 ErrorCode::Internal,
                 if error.replaced || self.persistence.recovery_required() {
                     persistence::RECOVERY_REQUIRED
                 } else {
-                    "Cannot save the lock screen assignment; the previous assignment was retained."
+                    "Cannot save the local Lock Screen preview; the previous preview was retained."
                 },
             );
         }
         self.library = next;
         self.invalidate_lock_image_intent();
-        self.reapply();
+        // The stored desired frame is preview metadata only. In particular,
+        // do not refresh the desktop, render a native still, rotate or reapply.
+        crate::ui::changed();
         if let Some(lock) = assignment {
-            ok(&serde_json::json!({"lock":lock.item,"time":lock.time}))
+            ok(&serde_json::json!({"local-preview":lock.item,"time":lock.time,"native-applied":false}))
         } else {
-            ok(&serde_json::json!({"lock":null}))
+            ok(&serde_json::json!({"local-preview":null,"native-applied":false}))
         }
     }
 
@@ -3604,22 +3607,7 @@ impl App {
             Request::Apply { item, target, transition } => {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
-            Request::ApplyBoth { item, target, everywhere, time, transition } => {
-                if let Some(error) = self.static_baseline_lock_guard() {
-                    return Err(error);
-                }
-                let id = parse_item(item)?;
-                let entry = self
-                    .library
-                    .items
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
-                let path = entry.path.clone();
-                let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-                self.apply_both_checked(id, target, *everywhere, *time, Some(&path), modified, transition.as_ref())
-            }
-            Request::LockFollowDesktop => self.set_lock(None),
+            Request::ApplyBoth { .. } | Request::LockFollowDesktop => native_lock_unavailable(),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
             Request::Previous { transition } => self.select(Selection::Previous, transition.as_ref()),
             Request::Random { transition } => self.select(Selection::Random, transition.as_ref()),
@@ -3854,13 +3842,18 @@ impl App {
             return;
         }
         self.item_hotkey_failures.clear();
-        let bound: Vec<(ItemId, KeyCombo)> = self
+        let bound: Vec<(ItemId, KeyCombo, proto::HotkeyScope)> = self
             .library
             .items
             .iter()
-            .filter_map(|item| item.hotkey.as_ref().map(|hotkey| (item.id, hotkey.combo.clone())))
+            .filter_map(|item| item.hotkey.as_ref().map(|hotkey| (item.id, hotkey.combo.clone(), hotkey.scope)))
             .collect();
-        for (item, combo) in bound {
+        for (item, combo, scope) in bound {
+            if !desktop_shortcut_supported(scope) {
+                self.hotkeys.unregister_item(item);
+                self.item_hotkey_failures.insert(item, NATIVE_LOCK_UNAVAILABLE.into());
+                continue;
+            }
             if let Err(error) = self.hotkeys.register_item(item, &combo) {
                 self.item_hotkey_failures.insert(item, register_message(error));
             }
@@ -3890,8 +3883,8 @@ impl App {
             self.persist_library();
             return ok(&serde_json::json!({ "item": item.to_string(), "combo": null }));
         };
-        if static_baseline::lock_scope_conflicts(self.engine.static_baseline_held(), scope) {
-            return Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE);
+        if !desktop_shortcut_supported(scope) {
+            return native_lock_unavailable();
         }
         let combo = match hotkey::parse(text) {
             Ok(combo) => combo,
@@ -3955,79 +3948,46 @@ impl App {
 
     fn register_item_hotkeys_for(&mut self, item: ItemId) {
         let combo = self.library.items.iter().find(|entry| entry.id == item).and_then(|entry| entry.hotkey.clone());
-        if let Some(bound) = combo
-            && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
-        {
-            self.item_hotkey_failures.insert(item, register_message(error));
+        if let Some(bound) = combo {
+            if !desktop_shortcut_supported(bound.scope) {
+                self.hotkeys.unregister_item(item);
+                self.item_hotkey_failures.insert(item, NATIVE_LOCK_UNAVAILABLE.into());
+            } else if let Err(error) = self.hotkeys.register_item(item, &bound.combo) {
+                self.item_hotkey_failures.insert(item, register_message(error));
+            }
         }
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        if self.is_staging() {
+        if self.is_staging() || self.mutation_busy() {
             return;
         }
-        if self.mutation_busy() {
-            return;
-        }
-        if self
-            .library
-            .items
-            .iter()
-            .find(|entry| entry.id == item)
-            .and_then(|entry| entry.hotkey.as_ref())
-            .is_some_and(|bound| static_baseline::lock_scope_conflicts(self.engine.static_baseline_held(), bound.scope))
-        {
-            return;
-        }
-        if !self.source_ready(item) {
-            return;
-        }
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item && entry.is_playable()) else {
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return;
         };
         let scope = entry.hotkey.as_ref().map_or(proto::HotkeyScope::Desktop, |bound| bound.scope);
-        let back = self.showing_raw() == Some(item);
-        let plan = hotkey_toggle(
-            scope,
-            back,
-            self.library.placement.lock.map(|lock| lock.item) == Some(item),
-            self.library.placement.shortcut_back,
-            self.library.placement.shortcut_lock_back,
-        );
-        if let Some(desktop) = plan.desktop {
-            let target = self.current_target();
-            if !back {
-                self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
-            }
-            let next = desktop.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
-            if !back || next.is_some() {
-                self.apply_target(next, &target);
-                self.persist_library();
-                self.reapply();
-                self.restart_rotation_for(&target);
-            }
+        // No stale callback for a saved Lock/Both or ambiguous old Space
+        // binding may begin source access or change a different scope.
+        let target = self.current_target();
+        if !desktop_shortcut_supported(scope)
+            || self.validate_primary_target(&target, false).is_err()
+            || !self.source_ready(item)
+        {
+            return;
         }
-        if let Some(lock) = plan.lock {
-            match lock {
-                LockMove::Show => {
-                    if self.library.placement.lock.map(|lock| lock.item) != Some(item) {
-                        self.library.placement.shortcut_lock_back = self.library.placement.lock;
-                    }
-                    let _ = self.set_lock(Some((item, None)));
-                }
-                LockMove::Restore(previous) => {
-                    let previous = previous.filter(|lock| self.library.items.iter().any(|entry| entry.id == lock.item));
-                    self.library.placement.shortcut_lock_back = Some(LockAssignment { item, time: 0.0 });
-                    match previous {
-                        Some(lock) => {
-                            let _ = self.set_lock(Some((lock.item, Some(lock.time))));
-                        }
-                        None => {
-                            let _ = self.set_lock(None);
-                        }
-                    }
-                }
-            }
+        let back = self.showing_raw() == Some(item);
+        let Some(desktop) = desktop_hotkey_move(scope, back, self.library.placement.shortcut_back) else {
+            return;
+        };
+        if !back {
+            self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
+        }
+        let next = desktop.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
+        if !back || next.is_some() {
+            self.apply_target(next, &target);
+            self.persist_library();
+            self.reapply();
+            self.restart_rotation_for(&target);
         }
     }
 
@@ -4371,41 +4331,20 @@ impl DesktopMove {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum LockMove {
-    Show,
-    Restore(Option<LockAssignment>),
+fn desktop_shortcut_supported(scope: proto::HotkeyScope) -> bool {
+    matches!(scope, proto::HotkeyScope::Desktop)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Toggle {
-    desktop: Option<DesktopMove>,
-    lock: Option<LockMove>,
-}
-
-fn hotkey_toggle(
+fn desktop_hotkey_move(
     scope: proto::HotkeyScope,
     on_desktop: bool,
-    on_lock: bool,
     desktop_back: Option<ItemId>,
-    lock_back: Option<LockAssignment>,
-) -> Toggle {
-    let desktop = || if on_desktop { DesktopMove::Back(desktop_back) } else { DesktopMove::Show };
-    let restore = || LockMove::Restore(lock_back);
-    return match scope {
-        proto::HotkeyScope::Desktop => Toggle { desktop: Some(desktop()), lock: None },
-        proto::HotkeyScope::Lock => {
-            Toggle { desktop: None, lock: Some(if on_lock { restore() } else { LockMove::Show }) }
-        }
-        proto::HotkeyScope::Both => Toggle {
-            desktop: Some(desktop()),
-            lock: match (on_desktop, on_lock) {
-                (false, _) => Some(LockMove::Show),
-                (true, true) => Some(restore()),
-                (true, false) => None,
-            },
-        },
-    };
+) -> Option<DesktopMove> {
+    desktop_shortcut_supported(scope).then_some(if on_desktop {
+        DesktopMove::Back(desktop_back)
+    } else {
+        DesktopMove::Show
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -4817,7 +4756,33 @@ mod tests {
     }
 
     #[test]
-    fn apply_both_candidate_is_atomic_and_ordinary_target_change_keeps_explicit_lock() {
+    fn primary_assignment_requires_one_exact_nonempty_current_space_and_global_everywhere() {
+        let known = vec![
+            "one".into(),
+            "two".into(),
+            String::new(),
+            spaces::ALL_SPACES.into(),
+            "duplicate".into(),
+            "duplicate".into(),
+        ];
+        let for_space = |space: &str| ApplyTarget::Space { space: space.into() };
+        for everywhere in [false, true] {
+            assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &known).is_ok());
+            assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &[]).is_ok());
+        }
+        for space in ["one", "two"] {
+            assert!(primary_target_admission(&for_space(space), false, &known).is_ok());
+            assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
+        }
+        for space in ["", spaces::ALL_SPACES, "duplicate", "disconnected", "ONE"] {
+            assert_eq!(primary_target_admission(&for_space(space), false, &known).unwrap_err().0, ErrorCode::NotFound);
+            assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
+        }
+        assert!(primary_target_admission(&for_space("one"), false, &[]).is_err());
+    }
+
+    #[test]
+    fn local_lock_preview_candidate_does_not_change_any_desktop_intent() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
         let list = Uuid::new_v4();
@@ -4826,19 +4791,20 @@ mod tests {
         lib.placement.default.playlist = Some(list);
         lib.placement.spaces.entry("other".into()).or_default().item = Some(a);
         lib.placement.lock = Some(LockAssignment { item: a, time: 1.0 });
-        let before = lib.clone();
-        let scoped = both_candidate(&lib, b, 2.0, &ApplyTarget::Space { space: "other".into() }, false);
-        assert_eq!(lib, before);
-        assert_eq!(scoped.placement.default.item, Some(a));
-        assert_eq!(scoped.placement.spaces["other"].item, Some(b));
-        assert_eq!(scoped.placement.lock, Some(LockAssignment { item: b, time: 2.0 }));
-        let mut all = both_candidate(&lib, b, 3.0, &ApplyTarget::Default, true);
-        assert_eq!(all.placement.default.item, Some(b));
-        assert_eq!(all.placement.default.playlist, None);
-        assert_eq!(all.placement.spaces["other"].item, None);
-        // Ordinary Apply only mutates its desktop cursor, not the explicit lock.
-        all.placement.default.item = Some(a);
-        assert_eq!(all.placement.lock, Some(LockAssignment { item: b, time: 3.0 }));
+        lib.placement.safe_default = Some(a);
+        lib.placement.shortcut_back = Some(a);
+        lib.placement.shortcut_lock_back = Some(LockAssignment { item: a, time: 0.0 });
+        let new_local = Some(LockAssignment { item: b, time: 2.0 });
+        let edited = local_lock_candidate(&lib, new_local);
+        let mut expected = lib.clone();
+        expected.placement.lock = new_local;
+        assert_eq!(edited, expected);
+        let mut cleared = lib.clone();
+        cleared.placement.lock = None;
+        assert_eq!(local_lock_candidate(&edited, None), cleared);
+        assert!(
+            matches!(native_lock_unavailable().body, proto::ResponseBody::Err(error) if error.code == ErrorCode::NotImplemented)
+        );
     }
 
     #[test]
@@ -4860,25 +4826,27 @@ mod tests {
     fn desktop_shortcut_switches_to_the_wallpaper_and_back() {
         let previous = Uuid::new_v4();
         let item = Uuid::new_v4();
-        let first = hotkey_toggle(HotkeyScope::Desktop, false, false, None, None);
-        assert_eq!(first, Toggle { desktop: Some(DesktopMove::Show), lock: None });
-        assert_eq!(first.desktop.map(|step| step.resolve(item)), Some(Some(item)));
-        let second = hotkey_toggle(HotkeyScope::Desktop, true, false, Some(previous), None);
-        assert_eq!(second.desktop.map(|step| step.resolve(item)), Some(Some(previous)));
-        let nowhere = hotkey_toggle(HotkeyScope::Desktop, true, false, None, None);
-        assert_eq!(nowhere.desktop.map(|step| step.resolve(item)), Some(None));
+        let first = desktop_hotkey_move(HotkeyScope::Desktop, false, None);
+        assert_eq!(first, Some(DesktopMove::Show));
+        assert_eq!(first.map(|step| step.resolve(item)), Some(Some(item)));
+        assert_eq!(
+            desktop_hotkey_move(HotkeyScope::Desktop, true, Some(previous)).map(|step| step.resolve(item)),
+            Some(Some(previous))
+        );
+        assert_eq!(desktop_hotkey_move(HotkeyScope::Desktop, true, None).map(|step| step.resolve(item)), Some(None));
     }
 
     #[test]
-    fn lock_screen_shortcut_restores_the_previous_lock_screen() {
-        let previous = LockAssignment { item: Uuid::new_v4(), time: 3.0 };
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, false, None, None).lock, Some(LockMove::Show));
-        assert_eq!(
-            hotkey_toggle(HotkeyScope::Lock, false, true, None, Some(previous)).lock,
-            Some(LockMove::Restore(Some(previous)))
-        );
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock, Some(LockMove::Restore(None)));
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop, None);
+    fn independent_lock_and_both_shortcuts_never_apply_even_desktop_half() {
+        let previous = Uuid::new_v4();
+        for scope in [HotkeyScope::Lock, HotkeyScope::Both] {
+            assert!(!desktop_shortcut_supported(scope));
+            for on_desktop in [false, true] {
+                for back in [None, Some(previous)] {
+                    assert_eq!(desktop_hotkey_move(scope, on_desktop, back), None);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4996,7 +4964,7 @@ mod tests {
     }
 
     #[test]
-    fn the_second_press_goes_back_after_a_restart() {
+    fn legacy_lock_preview_records_round_trip_but_only_desktop_shortcut_can_restore() {
         let (before, shortcut) = (Uuid::new_v4(), Uuid::new_v4());
         let earlier_lock = LockAssignment { item: before, time: 2.0 };
         let mut library = Library::default();
@@ -5004,30 +4972,21 @@ mod tests {
         library.placement.lock = Some(LockAssignment { item: shortcut, time: 0.0 });
         library.placement.shortcut_back = Some(before);
         library.placement.shortcut_lock_back = Some(earlier_lock);
-        let saved = serde_json::to_string(&library).expect("save");
-        let restarted: Library = serde_json::from_str(&saved).expect("load");
-        let toggle = hotkey_toggle(
-            HotkeyScope::Both,
-            true,
-            true,
-            restarted.placement.shortcut_back,
-            restarted.placement.shortcut_lock_back,
+        let restarted: Library = serde_json::from_str(&serde_json::to_string(&library).expect("save")).expect("load");
+        assert_eq!(restarted, library);
+        assert_eq!(desktop_hotkey_move(HotkeyScope::Both, true, restarted.placement.shortcut_back), None);
+        assert_eq!(
+            desktop_hotkey_move(HotkeyScope::Desktop, true, restarted.placement.shortcut_back)
+                .map(|step| step.resolve(shortcut)),
+            Some(Some(before))
         );
-        assert_eq!(toggle.desktop.map(|step| step.resolve(shortcut)), Some(Some(before)));
-        assert_eq!(toggle.lock, Some(LockMove::Restore(Some(earlier_lock))));
         let empty = serde_json::to_string(&Library::default()).expect("save");
         assert!(!empty.contains("shortcut"), "{empty}");
         let older: Library = serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("older");
         assert!(older.placement.shortcut_back.is_none() && older.placement.shortcut_lock_back.is_none());
     }
-
-    #[test]
-    fn both_lets_the_desktop_decide_the_direction() {
-        let toggle = hotkey_toggle(HotkeyScope::Both, false, true, None, None);
-        assert_eq!(toggle, Toggle { desktop: Some(DesktopMove::Show), lock: Some(LockMove::Show) });
-        let back = hotkey_toggle(HotkeyScope::Both, true, true, None, None);
-        assert_eq!(back, Toggle { desktop: Some(DesktopMove::Back(None)), lock: Some(LockMove::Restore(None)) });
-        let mixed = hotkey_toggle(HotkeyScope::Both, true, false, None, None);
-        assert_eq!(mixed.lock, None, "a lock screen showing something else is left alone");
-    }
 }
+
+#[cfg(test)]
+#[path = "app/app_lock_local_stress.rs"]
+mod app_lock_local_stress;

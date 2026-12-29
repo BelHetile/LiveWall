@@ -31,7 +31,9 @@ impl Crop {
     }
 
     fn frames(self, bounds: CGSize) -> (CGRect, CGRect) {
-        let extent = |value: f64| if value.is_finite() { value.max(0.0) } else { 0.0 };
+        let extent = |value: f64| {
+            if value.is_finite() { value.max(0.0) } else { 0.0 }
+        };
         let (w, h) = (extent(bounds.width), extent(bounds.height));
         let screen = self.screen;
         if screen.w <= 0.0 || screen.h <= 0.0 || !screen.w.is_finite() || !screen.h.is_finite() {
@@ -128,11 +130,17 @@ pub fn screen_size(mtm: MainThreadMarker) -> Size {
     if crate::staging_active() {
         return Size::new(1920.0, 1080.0);
     }
-    NSScreen::mainScreen(mtm).map_or(Size::new(1920.0, 1200.0), |screen| {
-        let frame = screen.frame();
-        let scale = screen.backingScaleFactor();
-        Size::new(frame.size.width * scale, frame.size.height * scale)
-    })
+    // Match the current primary-only renderer, not whichever display owns
+    // the focused Library window. Future multi-display targets supply their
+    // own verified frame/scale instead of guessing here.
+    let screens = NSScreen::screens(mtm);
+    if screens.count() == 0 {
+        return Size::new(1920.0, 1200.0);
+    }
+    let screen = screens.objectAtIndex(0);
+    let frame = screen.frame();
+    let scale = screen.backingScaleFactor();
+    Size::new(frame.size.width * scale, frame.size.height * scale)
 }
 
 #[cfg(test)]

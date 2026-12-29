@@ -92,14 +92,15 @@ cd LiveWall
   whether the wallpaper plays, is paused or unloaded and why, and whether sound is on, muted for this wallpaper or
   muted everywhere. A video paused long enough is unloaded and replaced by its exact paused frame. On battery
   the wallpaper keeps playing.
-- **Lock screen:** the macOS desktop picture follows the wallpaper as a still frame, so the lock screen and
-  Mission Control match. Pick the frame in the inspector, or choose a separate lock screen wallpaper. Your own
-  desktop picture comes back when LiveWall quits, even after a crash.
+- **Local Lock Screen preview:** choose a sampled still frame in the inspector and save the local preview. LiveWall
+  does not support independent macOS Lock Screen assignment or a combined Desktop and Lock Screen setter. Legacy
+  choices are retained as data, not sent to the system. Ordinary live wallpapers and verified native desktop
+  stills are separate; an exact system restoration is not guaranteed after every crash or topology change.
 - **Private folders:** their wallpapers disappear from the library and the menu bar until you unlock with Touch ID
-  (or your Mac password). A private wallpaper already on the desktop or the lock screen stays there, also after
-  LiveWall quits, unless **Settings → Privacy → Take Private Wallpapers off the Desktop** is on. Folders lock again when the screen
-  locks, the display sleeps, after an idle time or with ⌃⌥⌘X, and can be hidden entirely while locked. This keeps
-  wallpapers away from casual glances; the files are not encrypted.
+  (or your Mac password). **Settings → Privacy → Take Private Wallpapers off the Desktop** hides private playback
+  when privacy locks; earlier system desktop artwork or operating-system snapshots may remain until a safe
+  replacement is verified. Folders lock again when the screen locks, the display sleeps, after an idle time or with
+  ⌃⌥⌘X, and can be hidden entirely while locked. This keeps wallpapers away from casual glances; the files are not encrypted.
 - **Automatic change and playlists:** use a timer (1–1440 minutes, ordered or shuffled), a daily schedule in local
   time, a weekly schedule (Monday through Sunday), or manual selection. Daily schedules begin at midnight; an
   unassigned weekly day leaves the current wallpaper in place. Use **New Playlist…** in the sidebar or File menu,
@@ -114,7 +115,7 @@ cd LiveWall
 - **Appearance:** light, dark or system; six color themes plus a custom accent. Save your own styles, and import
   or export them as `.livewall-style` files. In **Settings → Appearance → Live Wallpaper Tint**, choose **macOS Accent**
   to follow the system accent or **LiveWall Theme** to follow your palette. **Original Colors** (the default) turns
-  the tint off. Only the live desktop and stage preview are tinted; files and lock-screen stills keep their colors.
+  the tint off. Only the live desktop and stage preview are tinted; source files and local sampled stills keep their colors.
 - **Languages:** English and Russian everywhere; a new language in Settings applies at once.
 - **Command line:** `lwctl` controls the running app (see below).
 
@@ -153,7 +154,8 @@ You can also drop a wallpaper folder, its `project.json` or a `scene.pkg` on the
 | Not supported | application wallpapers: they are Windows programs |
 
 Scenes and web animations target 30 frames per second by default (**Settings → Playback** has 15 to 120), pause and
-unload like videos, and the lock screen gets a still of them. Scene snapshot times are limited to 116 seconds
+unload like videos. A local sampled still can be previewed and saved; this does not set the macOS Lock Screen.
+Scene snapshot times are limited to 116 seconds
 (plus four seconds of renderer warm-up) to keep simulation work bounded. Optional **Adaptive Frame Rate** switches the scene and
 web animation callback target to 30 FPS on battery or UPS and 60 FPS on external unlimited power. GIFs skip
 intermediate presentation frames above that cap while keeping their original animation timing. Turning it off
@@ -186,9 +188,9 @@ Change or clear them in **Settings → Shortcuts**:
 
 Hotkeys need no permissions. Combinations macOS already uses are refused, and LiveWall says what uses them.
 
-Any wallpaper can have its own shortcut too (**Shortcut** in the inspector): the first press puts it on the
-desktop, the lock screen or both, the next press brings back what was there before. It works for wallpapers in
-locked folders without unlocking them.
+Any wallpaper can have its own desktop shortcut (**Shortcut** in the inspector): the first press selects it for
+the desktop, the next press restores the previous LiveWall selection. Independent Lock Screen and Both scopes
+are unsupported; old shortcut records are retained but are not registered or replayed as desktop shortcuts.
 
 ## Command line
 
@@ -221,10 +223,20 @@ external originals or operating-system snapshots.
 
 Some macOS desktops report an empty native Space identifier, even when the desktop has a positive internal numeric
 ID. LiveWall does not use that ID as a substitute for an unverified native wallpaper setter target. The in-app
-wallpaper renderer and saved assignments are separate from macOS system artwork: a persistent static desktop or
-Lock Screen still cannot be set for such a Space until its exact identity can be verified. The Lock Screen UI
-shows the limitation, and `lwctl desktop` reports `unverified-space-identity` for the affected surface. No new
-original is captured for it, and ambiguous historical artwork or previous restoration evidence is retained.
+wallpaper renderer and saved assignments are separate from macOS system artwork: an ordinary persistent system
+desktop still cannot be set for such a Space. `lwctl desktop` reports `unverified-space-identity` for the affected
+surface; ambiguous historical artwork or previous restoration evidence is retained. The local Lock Screen frame
+preview is useful independently of this limitation, but no system Lock Screen setter is supported.
+
+The separate **Default Screen Integration** preference (off by default) allows an explicitly planned one-shot
+static desktop change on a verified awake single-screen session, with a known personal static original, clean
+unassigned playback state and a public managed image. Enabling the preference changes no system picture. Use a
+fresh plan proof and explicit consent; status must confirm macOS readback, not merely report a request accepted.
+Restore the original explicitly; if source, screen, session or restoration evidence cannot be verified, LiveWall
+retains recovery information instead of guessing. This is not a per-Space, multi-monitor, playlist, private or
+Lock Screen setter. Ordinary `apply` stays the live desktop selection. The legacy `apply-both` and
+`lock-follow-desktop` commands return `NotImplemented` and make no Desktop or Lock change; they remain recognized
+only for wire compatibility (the `lock` command still locks private folders).
 
 If a privacy relocation needs recovery, `lwctl persistence status` reports `recovery-required: true`. Item-bearing
 queries and changes are refused rather than exposing uncertain public/private state. Close and reopen LiveWall to
@@ -238,8 +250,12 @@ storage {status,plan FOLDER,migrate PLAN_ID [--consent],cancel PLAN_ID}
 playlist {list,create,update,delete,assign,unassign}
 folder {create,rename,delete,lock,icon ID [symbol:NAME|image:FILE]}
 rotate ID [--turns 1|2|3]
-item-hotkey ID [COMBO] [--scope desktop|lock|both]
+item-hotkey ID [COMBO] [--scope desktop]
 apply [--item ID] [--target default|space] [--target-id ID]
+static-baseline status
+static-baseline plan ITEM_ID
+static-baseline apply ITEM_ID --proof TOKEN --consent
+static-baseline restore --consent
 set-geometry ID --mode fill|fit|stretch|center|custom [--x N --y N --zoom N]
 set-item ID [--volume N --speed N --muted BOOL --still-time N]
 properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)
@@ -311,8 +327,9 @@ replacement library on another volume. Keep both copies until the new storage ha
 **Copy Added Files into Library** (on by default) affects future ordinary file imports only. Turn it off to add
 regular local images, GIFs or videos as read-only external references instead of duplicating their media. References
 cannot point to LiveWall's own storage, symlink or multiply-linked files, private destinations or unsupported
-project types. Turn copying back on for scene/web projects; Workshop, web downloads, and the separate lock-screen
-image import remain managed copies. LiveWall owns its thumbnail/still caches, not the referenced original.
+project types. Turn copying back on for scene/web projects; Workshop and web downloads remain managed copies.
+LiveWall owns its thumbnail/still caches, not the referenced original. Saving a local sampled frame is not a
+system Lock Screen assignment.
 
 An unavailable/replaced original is skipped, rather than silently following a changed path. Use **Relink…** to
 select the original or another supported file of the same kind; the item ID and playlist memberships stay intact.
