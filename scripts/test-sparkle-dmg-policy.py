@@ -4,7 +4,9 @@
 All files are synthetic under TemporaryDirectory. The actual hdiutil subprocess
 is replaced for every mount-path test; no credentials, updater or app launch.
 """
+import base64
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,11 @@ import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 import sparkle_target_digest as target
+
+APPCAST_SPEC = importlib.util.spec_from_file_location("sparkle_appcast_fixture",
+                                                      Path(__file__).with_name("sparkle-appcast.py"))
+appcast = importlib.util.module_from_spec(APPCAST_SPEC)
+APPCAST_SPEC.loader.exec_module(appcast)
 
 
 def sha(data):
@@ -103,8 +110,16 @@ class CandidateProofTests(unittest.TestCase):
         # hash/proof guard, never claims cryptographic appcast authentication.
         rss = ET.Element("rss")
         item = ET.SubElement(ET.SubElement(rss, "channel"), "item")
-        for field, value in fields.items():
+        for field, value in {**fields, target.ARCHIVE_FIELD: self.proof[target.ARCHIVE_FIELD]}.items():
             ET.SubElement(item, f"{{{target.LIVEWALL_NS}}}{field}").text = value
+        ET.SubElement(item, "enclosure", {
+            "url": "https://example.invalid/synthetic.zip", "length": str(self.zip.stat().st_size),
+            "type": "application/octet-stream",
+            f"{{{target.SPARKLE_NS}}}edSignature": base64.b64encode(b"x" * 64).decode("ascii"),
+        })
+        self.write_xml(rss)
+
+    def write_xml(self, rss):
         self.xml.write_bytes(ET.tostring(rss))
         self.sidecar.write_text(f"{sha(self.xml.read_bytes())}  appcast.xml\n")
 
@@ -128,6 +143,67 @@ class CandidateProofTests(unittest.TestCase):
         self.make_xml({"bundleCDHash": "3" * 40, "executableSHA256": "2" * 64})
         with self.assertRaises(target.TargetDigestError):
             target.verify_release_candidate(self.root)
+
+    def test_archive_signing_rechecks_same_bytes_at_each_boundary(self):
+        original = self.zip.read_bytes()
+        proof = target.TargetProof(self.fields, self.proof["archiveSHA256"], len(original))
+        signature = base64.b64encode(b"x" * 64)
+        signer = self.root / "never-executed-synthetic-signer"
+        changed = b"!" + original[1:]
+        for boundary, expected_calls in (
+            ("before", []), ("archive signing", ["archive signing"]),
+            ("archive verification", ["archive signing", "archive verification"]),
+            (None, ["archive signing", "archive verification"]),
+        ):
+            with self.subTest(boundary=boundary):
+                self.zip.write_bytes(changed if boundary == "before" else original)
+                calls = []
+
+                def mocked_tool(command, seed, label):
+                    self.assertEqual(command[0], str(signer))
+                    self.assertIn(str(self.zip), command)
+                    self.assertEqual(seed, b"synthetic-not-a-key")
+                    calls.append(label)
+                    if label == boundary:
+                        self.zip.write_bytes(changed)
+                    return signature if label == "archive signing" else b""
+
+                with patch.object(appcast, "run_tool", side_effect=mocked_tool), \
+                        patch.object(subprocess, "run", side_effect=AssertionError("native execution forbidden")):
+                    if boundary is None:
+                        self.assertEqual(appcast.sign_verified_archive(signer, self.zip, proof,
+                                                                       b"synthetic-not-a-key"),
+                                         signature.decode("ascii"))
+                    else:
+                        with self.assertRaises(target.TargetDigestError):
+                            appcast.sign_verified_archive(signer, self.zip, proof, b"synthetic-not-a-key")
+                self.assertEqual(calls, expected_calls)
+
+    def test_signed_xml_commitment_even_with_matching_sidecar(self):
+        for change in ("missing-hash", "wrong-hash", "duplicate-hash", "wrong-length", "missing-signature"):
+            with self.subTest(change=change):
+                self.make_xml(self.fields)
+                rss = ET.parse(self.xml).getroot()
+                item = rss.find("channel/item")
+                archive = item.find(f"{{{target.LIVEWALL_NS}}}{target.ARCHIVE_FIELD}")
+                enclosure = item.find("enclosure")
+                if change == "missing-hash":
+                    item.remove(archive)
+                elif change == "wrong-hash":
+                    archive.text = "3" * 64
+                elif change == "duplicate-hash":
+                    ET.SubElement(item, archive.tag).text = archive.text
+                elif change == "wrong-length":
+                    enclosure.set("length", str(self.zip.stat().st_size + 1))
+                else:
+                    del enclosure.attrib[f"{{{target.SPARKLE_NS}}}edSignature"]
+                # Refresh the synthetic sidecar so rejection is specifically
+                # the independent publisher proof, not an earlier byte mismatch.
+                self.write_xml(rss)
+                with self.assertRaises(target.TargetDigestError):
+                    target.verify_release_candidate(self.root)
+        self.make_xml(self.fields)
+        target.verify_release_candidate(self.root)
 
     def test_invalid_or_duplicate_proof_and_manifest(self):
         old = self.proof_path.read_text()

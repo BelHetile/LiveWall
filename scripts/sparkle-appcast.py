@@ -24,8 +24,9 @@ import zipfile
 
 sys.dont_write_bytecode = True
 from sparkle_target_digest import (
-    LIVEWALL_NS, TargetDigestError, compute_target_digest,
-    validate_appcast_target_fields, validate_target_hashes, verify_archive_unchanged,
+    ARCHIVE_FIELD, LIVEWALL_NS, TargetDigestError, compute_target_digest,
+    validate_appcast_target_fields, validate_archive_hash, validate_publisher_appcast,
+    validate_target_hashes, verify_archive_unchanged,
 )
 
 BUNDLE_ID = "io.github.belhetile.livewall"
@@ -276,18 +277,20 @@ def previous_appcast(path, signer, seed, current_version, current_build):
             "previous feed targets a different application")
     items = channel.findall("item")
     require(bool(items), "previous signed feed has no releases")
-    # Explicit migration policy: earlier authentic feeds may omit both target
-    # identities in every item. Partial, mixed, duplicate or wrong-namespace
-    # fields never count as a valid legacy feed.
-    validate_appcast_target_fields(root, allow_legacy=True)
+    # Explicit prior-feed migration only: authentic historic feeds may
+    # uniformly omit identity fields or carry the older exact target pair.
+    # Partial, mixed, duplicate or wrong-namespace fields are always refused.
+    validate_appcast_target_fields(root, allow_legacy=True, archive_policy="optional")
     for item in items:
         old_build = build_number(item.findtext(f"{{{SPARKLE_NS}}}version"))
         old_version = version(item.findtext(f"{{{SPARKLE_NS}}}shortVersionString"))
         require(old_build < current_build and old_version < current_version, "new release must advance both signed feed versions")
 
 
-def make_xml(path, tag, short, build, minimum, length, signature, target):
-    target = validate_target_hashes(target)
+def make_xml(path, tag, short, build, minimum, signature, proof):
+    target = {**validate_target_hashes(proof.fields),
+              ARCHIVE_FIELD: validate_archive_hash(proof.archive_sha256)}
+    length = proof.archive_size
     ET.register_namespace("sparkle", SPARKLE_NS)
     ET.register_namespace("livewall", LIVEWALL_NS)
     def sparkle(name):
@@ -315,6 +318,17 @@ def make_xml(path, tag, short, build, minimum, length, signature, target):
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
     tree.write(path, encoding="UTF-8", xml_declaration=True)
+
+
+def sign_verified_archive(signer, archive, proof, seed):
+    """Sign the verified archive and recheck the same byte commitment at each boundary."""
+    verify_archive_unchanged(archive, proof)
+    signature = run_tool([str(signer), "--ed-key-file", "-", "-p", str(archive)], seed, "archive signing").decode("ascii")
+    canonical_base64(signature, 64)
+    verify_archive_unchanged(archive, proof)
+    run_tool([str(signer), "--verify", "--ed-key-file", "-", str(archive), signature], seed, "archive verification")
+    verify_archive_unchanged(archive, proof)
+    return signature
 
 
 def main():
@@ -359,12 +373,10 @@ def main():
     require(derived == public.encode("ascii"), "private signing key does not match the public key in LiveWall.app")
     if args.previous_appcast is not None:
         previous_appcast(args.previous_appcast, args.sign_tool, seed, current_version, build)
-    signature = run_tool([str(args.sign_tool), "--ed-key-file", "-", "-p", str(args.archive)], seed, "archive signing").decode("ascii")
-    canonical_base64(signature, 64)
-    run_tool([str(args.sign_tool), "--verify", "--ed-key-file", "-", str(args.archive), signature], seed, "archive verification")
+    signature = sign_verified_archive(args.sign_tool, args.archive, proof, seed)
     with tempfile.TemporaryDirectory(prefix=".livewall-appcast-", dir=args.output.parent) as temp:
         path = pathlib.Path(temp) / "appcast.xml"
-        make_xml(path, args.tag, short, build, minimum, length, signature, proof.fields)
+        make_xml(path, args.tag, short, build, minimum, signature, proof)
         run_tool([str(args.sign_tool), "--ed-key-file", "-", str(path)], seed, "appcast signing")
         run_tool([str(args.sign_tool), "--verify", "--ed-key-file", "-", str(path)], seed, "appcast verification")
         require(path.stat().st_size <= MAX_XML, "signed appcast exceeds its size limit")
@@ -372,8 +384,8 @@ def main():
             signed = ET.fromstring(bounded_read(path, MAX_XML))
         except ET.ParseError as error:
             raise Refused("signed appcast XML could not be verified") from error
-        require(validate_appcast_target_fields(signed) == [proof.fields],
-                "signed target fields differ from the verified application")
+        validate_publisher_appcast(signed, proof.fields, proof.archive_sha256, proof.archive_size,
+                                   expected_signature=signature)
         verify_archive_unchanged(args.archive, proof)
         # Atomic no-overwrite publication of the verified feed from scratch.
         os.link(path, args.output)

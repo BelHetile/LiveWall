@@ -272,7 +272,7 @@ def verified_fixture(dist):
                                 "--executable", "LiveWall", "--build", "108"]))
         require(proof["archiveSHA256"] == hashlib.sha256(archive.read_bytes()).hexdigest(),
                 "target proof archive SHA mismatch")
-        for field, size in (("bundleCDHash", 40), ("executableSHA256", 64)):
+        for field, size in (("bundleCDHash", 40), ("executableSHA256", 64), ("archiveSHA256", 64)):
             value = item.findtext(f"{{{TARGET_NS}}}{field}")
             require(value == proof[field] and re.fullmatch(r"[0-9a-f]{%d}" % size, value),
                     "signed target field differs from verified archive/bundle")
@@ -281,7 +281,11 @@ def verified_fixture(dist):
         require(enclosure.get("url") == RELEASE_URL + "v2.4.0/LiveWall-macOS.zip", "non-exact archive URL")
         require(enclosure.get("length") == str(archive.stat().st_size), "wrong signed archive byte length")
         signature = enclosure.get(f"{{{NS}}}edSignature")
-        require(isinstance(signature, str) and len(base64.b64decode(signature, validate=True)) == 64, "invalid EdDSA signature")
+        require(isinstance(signature, str), "missing EdDSA signature")
+        raw_signature = base64.b64decode(signature, validate=True)
+        require(len(raw_signature) == 64 and any(raw_signature)
+                and base64.b64encode(raw_signature).decode("ascii") == signature,
+                "invalid EdDSA signature")
         run("official archive verification", [tool, "--verify", "--ed-key-file", "-", archive, signature], seed(0))
         run("wrong public-key pair rejects archive", [tool, "--verify", "--ed-key-file", "-", archive, signature], seed(1), success=False)
         tampered = temp / "tampered.zip"
@@ -294,7 +298,7 @@ def verified_fixture(dist):
         require(changed != feed.read_bytes(), "tamper fixture did not change")
         altered.write_bytes(changed)
         run("tampered signed feed rejected", [tool, "--verify", "--ed-key-file", "-", altered], seed(0), success=False)
-        for field in ("bundleCDHash", "executableSHA256"):
+        for field in ("bundleCDHash", "executableSHA256", "archiveSHA256"):
             value = proof[field].encode()
             replacement = (b"1" if value[0:1] != b"1" else b"2") + value[1:]
             target_tampered = temp / (field + "-tampered.xml")
@@ -343,7 +347,7 @@ def verified_fixture(dist):
             return path
 
         def remove_fields(target):
-            for field in ("bundleCDHash", "executableSHA256"):
+            for field in ("bundleCDHash", "executableSHA256", "archiveSHA256"):
                 target.remove(target.find(f"{{{TARGET_NS}}}{field}"))
 
         legacy = previous_variant("legacy-target-absent", remove_fields)
@@ -353,12 +357,22 @@ def verified_fixture(dist):
             appcast_command(compatible_host, compatible_zip, compatible_feed, tool, "v2.4.1",
                             ("--previous-appcast", legacy)), seed(0), timeout=90)
         run("verify compatible newer feed", [tool, "--verify", "--ed-key-file", "-", compatible_feed], seed(0))
+        prior_pair = previous_variant("historic-target-pair", lambda item: item.remove(
+            item.find(f"{{{TARGET_NS}}}archiveSHA256")))
+        pair_host, pair_zip, pair_feed = write_fixture(
+            temp / "pair-compatible-newer", synthetic_plist(version="2.4.1", build="109"))
+        run("authentic historic target pair upgrades to archive commitment",
+            appcast_command(pair_host, pair_zip, pair_feed, tool, "v2.4.1",
+                            ("--previous-appcast", prior_pair)), seed(0), timeout=90)
+        run("verify archive commitment after historic pair", [tool, "--verify", "--ed-key-file", "-", pair_feed], seed(0))
         # Newer than prior prevents the version check masking a malformed field.
         for mode, modify in (
             ("partial-target", lambda item: item.remove(item.find(f"{{{TARGET_NS}}}bundleCDHash"))),
             ("duplicate-target", lambda item: ET.SubElement(item, f"{{{TARGET_NS}}}bundleCDHash").__setattr__("text", proof["bundleCDHash"])),
             ("unknown-target", lambda item: ET.SubElement(item, f"{{{TARGET_NS}}}unexpected").__setattr__("text", "fixture")),
             ("shadow-target", lambda item: ET.SubElement(item, "{urn:fixture}executableSHA256").__setattr__("text", proof["executableSHA256"])),
+            ("duplicate-archive", lambda item: ET.SubElement(item, f"{{{TARGET_NS}}}archiveSHA256").__setattr__("text", proof["archiveSHA256"])),
+            ("shadow-archive", lambda item: ET.SubElement(item, "{urn:fixture}archiveSHA256").__setattr__("text", proof["archiveSHA256"])),
         ):
             prior = previous_variant(mode, modify)
             next_host, next_zip, next_feed = write_fixture(

@@ -5,6 +5,7 @@ No signing tool, native executable, feed transport, real bundle, key, process
 or remote file is opened by these tests. A valid parsed pair alone is not
 proof that a feed was signed, fresh or authorized to install.
 """
+import base64
 import json
 import subprocess
 import unittest
@@ -16,6 +17,10 @@ import sparkle_target_digest as policy
 CDHASH = "ab" * 20
 EXECUTABLE = "12" * 32
 PAIR = {"bundleCDHash": CDHASH, "executableSHA256": EXECUTABLE}
+ARCHIVE = "34" * 32
+TRIPLE = {**PAIR, "archiveSHA256": ARCHIVE}
+SIGNATURE = base64.b64encode(bytes(range(64))).decode("ascii")
+SIGNATURE_FIELD = f"{{{policy.SPARKLE_NS}}}edSignature"
 NS = policy.LIVEWALL_NS
 QUAL = "{" + NS + "}"
 OTHER_NS = "urn:fixture:untrusted"
@@ -146,6 +151,99 @@ class TargetPolicyFixtures(unittest.TestCase):
         self.rejected(policy.validate_appcast_target_fields, root)
         self.rejected(policy.validate_appcast_target_fields, ET.Element("feed"))
         self.rejected(policy.validate_appcast_target_fields, feed(), allow_legacy=True)
+
+    def test_archive_commitment_requires_explicit_publisher_or_prior_feed_policy(self):
+        self.rejected(policy.parse_target_fields, item(TRIPLE))
+        self.assertEqual(policy.parse_target_fields(item(TRIPLE), archive_policy="required"), TRIPLE)
+        self.assertEqual(policy.validate_appcast_target_fields(feed(item(TRIPLE)), archive_policy="required"),
+                         [TRIPLE])
+        for prior in (None, PAIR, TRIPLE):
+            self.assertEqual(policy.validate_appcast_target_fields(feed(item(prior), item(prior)),
+                                                                  allow_legacy=True, archive_policy="optional"),
+                             [prior, prior])
+        for partial in (None, PAIR, {"archiveSHA256": ARCHIVE},
+                        {"bundleCDHash": CDHASH, "archiveSHA256": ARCHIVE}):
+            self.rejected(policy.parse_target_fields, item(partial),
+                          allow_legacy=True, archive_policy="required")
+        for prior in (None, PAIR):
+            self.rejected(policy.validate_appcast_target_fields, feed(item(prior), item(TRIPLE)),
+                          allow_legacy=True, archive_policy="optional")
+        self.rejected(policy.parse_target_fields, item(TRIPLE), archive_policy="unknown")
+
+    def test_archive_commitment_invalid_hash_alias_and_placement_refused(self):
+        for value in (None, "", "0" * 64, ARCHIVE[:-1], ARCHIVE + "f",
+                      "A" + ARCHIVE[1:], ARCHIVE + " ", HIDDEN_FIXTURE):
+            with self.subTest(value=value):
+                for schema in ("optional", "required"):
+                    self.rejected(policy.parse_target_fields,
+                                  item({**TRIPLE, "archiveSHA256": value}), archive_policy=schema)
+        for change in ("duplicate", "wrong-namespace", "plain-field", "nested", "attribute", "child"):
+            current = item(TRIPLE)
+            archive = current.find(QUAL + "archiveSHA256")
+            if change == "duplicate":
+                ET.SubElement(current, archive.tag).text = ARCHIVE
+            elif change == "wrong-namespace":
+                archive.tag = "{" + OTHER_NS + "}archiveSHA256"
+            elif change == "plain-field":
+                archive.tag = "archiveSHA256"
+            elif change == "nested":
+                current.remove(archive)
+                ET.SubElement(current, "description").append(archive)
+            elif change == "attribute":
+                archive.set("algorithm", "sha256")
+            else:
+                ET.SubElement(archive, "fixture")
+            self.rejected(policy.validate_appcast_target_fields, feed(current), archive_policy="optional")
+        root = feed(item())
+        ET.SubElement(root.find("channel"), QUAL + "archiveSHA256").text = ARCHIVE
+        self.rejected(policy.validate_appcast_target_fields, root, archive_policy="optional")
+
+    def test_exact_publisher_proof_length_and_signature_encoding(self):
+        def publisher():
+            release = item(TRIPLE)
+            enclosure = ET.SubElement(release, "enclosure", {
+                "url": "https://example.invalid/synthetic.zip", "length": "123",
+                "type": "application/octet-stream", SIGNATURE_FIELD: SIGNATURE,
+            })
+            return feed(release), release, enclosure
+
+        root, _, _ = publisher()
+        policy.validate_publisher_appcast(root, PAIR, ARCHIVE, 123, expected_signature=SIGNATURE)
+        self.rejected(policy.validate_publisher_appcast, root, PAIR, "56" * 32, 123)
+        self.rejected(policy.validate_publisher_appcast, root, PAIR, ARCHIVE, 124)
+        self.rejected(policy.validate_publisher_appcast, root, PAIR, ARCHIVE, True)
+        self.rejected(policy.validate_publisher_appcast, root, PAIR, ARCHIVE, 123, expected_signature="fixture")
+        for field, malformed in (
+            ("length", "0123"), ("length", "123 "), ("length", None),
+            ("length", "0"), ("length", "+123"), ("type", "application/zip"),
+            (SIGNATURE_FIELD, None), (SIGNATURE_FIELD, SIGNATURE + "\n"),
+            (SIGNATURE_FIELD, SIGNATURE[:-2]), (SIGNATURE_FIELD, "@" + SIGNATURE[1:]),
+            (SIGNATURE_FIELD, base64.b64encode(b"\0" * 64).decode("ascii")),
+            # Noncanonical trailing pad bits: same decoded bytes, distinct spelling.
+            (SIGNATURE_FIELD, SIGNATURE[:-3] + "x=="),
+            (SIGNATURE_FIELD, base64.b64encode(b"a" * 63).decode("ascii")),
+        ):
+            with self.subTest(field=field, malformed=malformed):
+                root, _, enclosure = publisher()
+                if malformed is None:
+                    del enclosure.attrib[field]
+                else:
+                    enclosure.set(field, malformed)
+                self.rejected(policy.validate_publisher_appcast, root, PAIR, ARCHIVE, 123)
+        for change in ("duplicate", "nested", "alias", "extra-attribute", "extra-item"):
+            root, release, enclosure = publisher()
+            if change == "duplicate":
+                ET.SubElement(release, "enclosure", enclosure.attrib)
+            elif change == "nested":
+                release.remove(enclosure)
+                ET.SubElement(release, "description").append(enclosure)
+            elif change == "alias":
+                enclosure.tag = "{urn:fixture}enclosure"
+            elif change == "extra-attribute":
+                enclosure.set("edSignature", SIGNATURE)
+            else:
+                root.find("channel").append(item(TRIPLE))
+            self.rejected(policy.validate_publisher_appcast, root, PAIR, ARCHIVE, 123)
 
     def test_redacted_diagnostic_for_synthetic_untrusted_target_values(self):
         malformed = item({**PAIR, "bundleCDHash": HIDDEN_FIXTURE})

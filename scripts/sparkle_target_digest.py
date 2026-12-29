@@ -26,6 +26,8 @@ from dataclasses import dataclass
 
 LIVEWALL_NS = "https://github.com/BelHetile/LiveWall/xml-namespaces/livewall"
 TARGET_FIELDS = ("bundleCDHash", "executableSHA256")
+ARCHIVE_FIELD = "archiveSHA256"
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXECUTABLE = 512 * 1024 * 1024
 MAX_PLIST = 1024 * 1024
@@ -57,31 +59,46 @@ def validate_target_hashes(values):
     return {field: values[field] for field in TARGET_FIELDS}
 
 
+def validate_archive_hash(value):
+    require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+            and any(character != "0" for character in value),
+            "malformed archive SHA256 commitment")
+    return value
+
+
 def _target_node(node):
     if not isinstance(node.tag, str):
         return False
-    return node.tag.startswith("{" + LIVEWALL_NS + "}") or node.tag.rsplit("}", 1)[-1] in TARGET_FIELDS
+    return (node.tag.startswith("{" + LIVEWALL_NS + "}")
+            or node.tag.rsplit("}", 1)[-1] in (*TARGET_FIELDS, ARCHIVE_FIELD))
 
 
-def parse_target_fields(item, *, allow_legacy=False):
-    """Return one exact pair; legacy absence is permitted only explicitly."""
+def parse_target_fields(item, *, allow_legacy=False, archive_policy="forbid"):
+    """Read the exact target pair, with explicit publisher/archive migration policy."""
+    require(archive_policy in ("forbid", "optional", "required"), "invalid archive commitment policy")
+    permitted = TARGET_FIELDS if archive_policy == "forbid" else (*TARGET_FIELDS, ARCHIVE_FIELD)
     values = {}
     children = list(item)
     for node in item.iter():
         if not _target_node(node):
             continue
         name = node.tag.rsplit("}", 1)[-1]
-        require(node in children and name in TARGET_FIELDS
+        require(node in children and name in permitted
                 and node.tag == f"{{{LIVEWALL_NS}}}{name}"
                 and not node.attrib and len(node) == 0 and name not in values,
                 "unexpected, misplaced or duplicate target identity field")
         values[name] = node.text
-    if not values and allow_legacy:
+    if not values and allow_legacy and archive_policy != "required":
         return None
-    return validate_target_hashes(values)
+    has_archive = ARCHIVE_FIELD in values
+    archive = values.pop(ARCHIVE_FIELD, None)
+    target = validate_target_hashes(values)
+    if archive_policy == "required" or has_archive:
+        target[ARCHIVE_FIELD] = validate_archive_hash(archive)
+    return target
 
 
-def validate_appcast_target_fields(root, *, allow_legacy=False):
+def validate_appcast_target_fields(root, *, allow_legacy=False, archive_policy="forbid"):
     """Verify placement of the reserved namespace and all target identities."""
     channels = root.findall("channel")
     require(root.tag == "rss" and len(channels) == 1, "invalid target appcast channel")
@@ -90,12 +107,43 @@ def validate_appcast_target_fields(root, *, allow_legacy=False):
     allowed = {node for item in items for node in item if _target_node(node)}
     require(all(node in allowed for node in root.iter() if _target_node(node)),
             "misplaced target identity field")
-    values = [parse_target_fields(item, allow_legacy=allow_legacy) for item in items]
-    # The migration policy is an entirely legacy signed feed, not mixed or
-    # partial target proofs. Unrelated RSS/Sparkle extension fields are fine.
-    require(all(value is None for value in values) or all(value is not None for value in values),
-            "mixed legacy and identity-bearing appcast items")
+    values = [parse_target_fields(item, allow_legacy=allow_legacy, archive_policy=archive_policy)
+              for item in items]
+    # Historic feeds may uniformly have no proof, the target pair, or the
+    # complete publisher proof. Mixing schemas or partial proofs is refused.
+    schemas = {None if value is None else frozenset(value) for value in values}
+    require(len(schemas) == 1, "mixed legacy or archive-bearing appcast items")
     return values
+
+
+def validate_publisher_appcast(root, target, archive_sha256, archive_size, *, expected_signature=None):
+    """Check a publisher commitment; this is not cryptographic or runtime verification."""
+    fields = {**validate_target_hashes(target), ARCHIVE_FIELD: validate_archive_hash(archive_sha256)}
+    require(validate_appcast_target_fields(root, archive_policy="required") == [fields],
+            "signed appcast target or archive hash differs from verified release proof")
+    require(type(archive_size) is int and 0 < archive_size <= MAX_ARCHIVE,
+            "invalid verified archive length")
+    item = root.find("channel/item")
+    enclosures = [node for node in root.iter()
+                  if isinstance(node.tag, str) and node.tag.rsplit("}", 1)[-1] == "enclosure"]
+    require(len(enclosures) == 1 and enclosures[0] in item and enclosures[0].tag == "enclosure",
+            "expected one exact publisher enclosure")
+    enclosure = enclosures[0]
+    signature_field = f"{{{SPARKLE_NS}}}edSignature"
+    require(set(enclosure.attrib) == {"url", "length", "type", signature_field}
+            and bool(enclosure.get("url")) and enclosure.get("type") == "application/octet-stream"
+            and not len(enclosure) and not (enclosure.text or "").strip()
+            and enclosure.get("length") == str(archive_size),
+            "publisher enclosure differs from verified archive length or schema")
+    signature = enclosure.get(signature_field)
+    require(isinstance(signature, str) and len(signature) == 88, "malformed publisher archive signature")
+    try:
+        raw = base64.b64decode(signature, validate=True)
+    except (ValueError, UnicodeError) as error:
+        raise TargetDigestError("malformed publisher archive signature") from error
+    require(len(raw) == 64 and any(raw) and base64.b64encode(raw).decode("ascii") == signature
+            and (expected_signature is None or signature == expected_signature),
+            "publisher archive signature encoding or value differs")
 
 
 def _stamp(metadata):
@@ -608,6 +656,7 @@ def verify_release_candidate(candidate):
                     f'{proof["dmgSHA256"]}  LiveWall.dmg\n').encode()
         require(_proof_bytes(candidate / "SHA256SUMS.txt", 4096) == expected,
                 "release artifact manifest differs from verified manual-install proof")
+        artifact_sizes = {}
         for filename, field in (("LiveWall-macOS.zip", "archiveSHA256"), ("LiveWall.dmg", "dmgSHA256")):
             path = candidate / filename
             file, metadata = _opened_regular(path, MAX_ARCHIVE)
@@ -615,14 +664,15 @@ def verify_release_candidate(candidate):
                 require(_hash_stream(file, metadata.st_size, MAX_ARCHIVE) == proof[field],
                         "release artifact changed after manual-install verification")
                 _unchanged(path, file, metadata)
+                artifact_sizes[field] = metadata.st_size
         xml = _proof_bytes(candidate / "appcast.xml", MAX_XML)
         expected_feed = f"{hashlib.sha256(xml).hexdigest()}  appcast.xml\n".encode()
         require(_proof_bytes(candidate / "signed-appcast.sha256", 4096) == expected_feed,
                 "signed appcast changed before publication")
         require(b"<!DOCTYPE" not in xml and b"<!ENTITY" not in xml,
                 "unexpected signed appcast XML declaration")
-        require(validate_appcast_target_fields(ET.fromstring(xml)) == [fields],
-                "signed appcast target differs from verified manual-install proof")
+        validate_publisher_appcast(ET.fromstring(xml), fields, proof[ARCHIVE_FIELD],
+                                   artifact_sizes[ARCHIVE_FIELD])
     except TargetDigestError:
         raise
     except (OSError, RuntimeError, ValueError, ET.ParseError, UnicodeError) as error:
