@@ -231,6 +231,7 @@ impl SharedDisplayInventory {
         self.pending_invalidation.set(true);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn qa_live_allowed(&self) -> bool {
         if self.action.get() != InventoryAction::Hidden || !self.qa_live.get() || self.pending_invalidation.get() {
             return false;
