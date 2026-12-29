@@ -492,6 +492,7 @@ impl App {
         if control.verify().is_err() {
             self.storage
                 .fail(Phase::RecoveryRequired, "LiveWall storage owner lock was replaced. Close and reopen LiveWall.");
+            self.refresh_display_inventory(true);
             self.rotation.stop();
             self.stop_reference_checks();
             let _ = self.engine.quiesce_storage();
@@ -524,6 +525,10 @@ impl App {
         });
         self.storage.phase = Phase::Copying;
         self.storage.error = None;
+        // A quiesced/moving library cannot retain an earlier physical
+        // observation as current. This is pure cache invalidation; no native
+        // query while the storage gate is closed.
+        self.refresh_display_inventory(true);
         crate::ui::changed();
         self.handle.spawn(async move {
             let notification = Mutex::new(Instant::now());
@@ -683,6 +688,7 @@ impl App {
             return;
         }
         if !self.stopped && !self.storage_busy() {
+            self.refresh_display_inventory(false);
             self.sync(false);
             self.refresh_rules();
             self.restart_rotation();

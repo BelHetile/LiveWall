@@ -139,6 +139,23 @@ mod tests {
     }
 
     #[test]
+    fn actual_storage_hold_hides_snapshot_until_fresh_resume_observation() {
+        let mut cache = DisplayInventoryCache::default();
+        let normal = InventoryFacts { native_profile: true, ..InventoryFacts::default() };
+        let held = InventoryFacts { storage_or_recovery: true, ..normal };
+        let first = physical_only();
+        let mut next = first.clone();
+        next.single_physical_display.as_mut().unwrap().geometry.width = 1600.0;
+        assert!(cache.refresh_with(normal.action(), false, |_| first.clone()));
+        assert_eq!(cache.visible(normal.action()), Some(&first));
+        assert!(cache.visible(held.action()).is_none());
+        assert!(cache.refresh_with(held.action(), true, |_| panic!("no native query during storage hold")));
+        assert!(cache.visible(normal.action()).is_none(), "old snapshot cannot reappear when hold releases");
+        assert!(cache.refresh_with(normal.action(), false, |_| next.clone()));
+        assert_eq!(cache.visible(normal.action()), Some(&next));
+    }
+
+    #[test]
     fn cache_invalidation_hides_stale_physical_proof_and_unchanged_observation_is_not_republished() {
         let mut cache = DisplayInventoryCache::default();
         let physical = physical_only();
