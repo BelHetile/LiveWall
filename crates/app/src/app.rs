@@ -563,6 +563,7 @@ fn removal_candidate(library: &Library, ids: &[ItemId], unlocked: bool) -> Libra
     next.placement.lock = next.placement.lock.filter(|lock| !ids.contains(&lock.item));
     next.placement.shortcut_back = clear_if_removed(next.placement.shortcut_back, ids);
     next.placement.shortcut_lock_back = next.placement.shortcut_lock_back.filter(|lock| !ids.contains(&lock.item));
+    next.placement.display_targets.forget_items(ids);
     next.forget_safe(ids);
     next.forget_playlist_items(ids);
     playlists::repair_assignments(&mut next, unlocked);
@@ -5108,6 +5109,10 @@ pub fn post(event: Event) {
 mod tests {
     #[test]
     fn removal_manifest_candidate_preserves_original_until_commit_and_repairs_all_references() {
+        use crate::model::Assignment;
+        use crate::model::scoped_assignment::{
+            DisplayKey, ScopedTarget, ShortcutBack, VerifiedSpaceKey, VerifiedTarget,
+        };
         let item = |title: &str| -> Item {
             serde_json::from_value(serde_json::json!({"id":Uuid::new_v4(),"kind":"image","path":title,"title":title,"playable":true,"added_at":"2026-01-01T00:00:00Z"})).unwrap()
         };
@@ -5129,6 +5134,28 @@ mod tests {
         lib.placement.shortcut_lock_back = lib.placement.lock;
         lib.remember(None, Some(a));
         lib.remember(Some("s"), Some(a));
+        let display = |n| DisplayKey::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let scope = VerifiedSpaceKey::parse(&Uuid::from_u128(12).to_string()).unwrap();
+        let bound = ScopedTarget::Space { display: display(11), space: scope.clone() };
+        let removed_static = ScopedTarget::Display(display(21));
+        let retained_display = display(31);
+        let retained = ScopedTarget::Display(retained_display.clone());
+        lib.placement
+            .display_targets
+            .set_assignment(&bound, Assignment { item: Some(a), playlist: Some(list), ..Default::default() })
+            .unwrap();
+        lib.placement
+            .display_targets
+            .set_assignment(&removed_static, Assignment { item: Some(a), ..Default::default() })
+            .unwrap();
+        lib.placement
+            .display_targets
+            .set_assignment(&retained, Assignment { item: Some(b), ..Default::default() })
+            .unwrap();
+        lib.placement.display_targets.remember_public(&retained, a, true);
+        assert!(
+            lib.placement.display_targets.remember_shortcut(&retained, ShortcutBack { shown: b, previous: Some(a) })
+        );
         let original = lib.clone();
         let removed = removal_candidate(&lib, &[a], true);
         assert_eq!(lib, original);
@@ -5141,6 +5168,19 @@ mod tests {
         assert_eq!(removed.placement.shortcut_back, None);
         assert_eq!(removed.placement.shortcut_lock_back, None);
         assert_eq!(removed.placement.safe.get("s"), None);
+        let bound_cursor = removed.placement.display_targets.assignment(&bound).unwrap();
+        assert_eq!(bound_cursor.item, None, "detached bound playlist remains explicitly empty");
+        assert_eq!(bound_cursor.playlist, Some(list));
+        assert!(removed.placement.display_targets.assignment(&removed_static).is_none());
+        let surviving = removed.raw_scoped_binding(Some(VerifiedTarget {
+            display: &retained_display,
+            space: &scope,
+            raw_space: scope.as_str(),
+        }));
+        assert_eq!(surviving.assignment.item, Some(b));
+        assert_eq!(surviving.safe, None);
+        let mut typed = removed.placement.display_targets.clone();
+        assert!(typed.take_shortcut_back(&retained, b).is_none(), "removed previous source cannot regain authority");
     }
 
     #[test]

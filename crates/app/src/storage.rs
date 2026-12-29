@@ -1009,6 +1009,61 @@ mod tests {
     }
 
     #[test]
+    fn migration_preserves_dormant_typed_legacy_placement_and_safe_history() {
+        use crate::model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey};
+        use crate::model::{Assignment, LockAssignment, PlaylistEdit};
+        let (_temp, paths, parent, mut library, owner) = fixture();
+        let public = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"public typed");
+        let private = add(&paths, &mut library, Visibility::Private, ItemKind::Image, b"private typed");
+        let open = library.items[0].id;
+        let hidden = library.items[1].id;
+        let list = library
+            .create_playlist(PlaylistEdit {
+                name: Some("fixture".into()),
+                items: Some(vec![open, hidden]),
+                ..Default::default()
+            })
+            .unwrap();
+        let display = |n| DisplayKey::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let first = ScopedTarget::Display(display(11));
+        let detached = ScopedTarget::Space {
+            display: display(21),
+            space: VerifiedSpaceKey::parse(&Uuid::from_u128(22).to_string()).unwrap(),
+        };
+        library
+            .placement
+            .display_targets
+            .set_assignment(&first, Assignment { item: Some(open), ..Default::default() })
+            .unwrap();
+        library
+            .placement
+            .display_targets
+            .set_assignment(&detached, Assignment { item: Some(hidden), playlist: Some(list), ..Default::default() })
+            .unwrap();
+        library.placement.display_targets.remember_public(&detached, open, true);
+        library.placement.default.item = Some(open);
+        library
+            .placement
+            .spaces
+            .insert("old raw spelling".into(), Assignment { item: Some(hidden), ..Default::default() });
+        library.placement.lock = Some(LockAssignment { item: hidden, time: 0.0 });
+        let before = library.clone();
+        let placement_bytes = serde_json::to_vec(&library.placement).unwrap();
+        let staged = run(plan(&paths, &library, &parent, owner).unwrap()).unwrap();
+        let next = staged.apply_to(&library).unwrap();
+        assert_eq!(library, before);
+        assert_eq!(next.placement, before.placement);
+        assert_eq!(serde_json::to_vec(&next.placement).unwrap(), placement_bytes);
+        let reopened: Library = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert_eq!(reopened.placement, before.placement);
+        assert_eq!(next.placement.display_targets.assignment(&detached).unwrap().playlist, Some(list));
+        assert_eq!(fs::read(&next.items[0].path).unwrap(), b"public typed");
+        assert_eq!(fs::read(&next.items[1].path).unwrap(), b"private typed");
+        assert_eq!(fs::read(public).unwrap(), b"public typed");
+        assert_eq!(fs::read(private).unwrap(), b"private typed");
+    }
+
+    #[test]
     fn migration_copies_only_managed_inventory_retains_old_and_keeps_control_root() {
         let (temp, paths, parent, mut library, owner) = fixture();
         let public = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"public");

@@ -309,6 +309,12 @@ does not downgrade. If you need an older release, use this version to make manag
 older-compatible library manifest and media from backup before opening that release. Do not edit the manifest
 or storage marker to force compatibility, and do not assume the previous media directory alone is a manifest backup.
 
+A library may also contain saved monitor-specific placement records (`placement.display_targets`). This version
+preserves those dormant records but does not yet expose new per-monitor assignment controls or a native system
+wallpaper setter for them. Older versions can silently discard the new records on save. Keep a verified
+compatible manifest and media backup before opening an older release. Use the version that created the records
+to edit them; resetting primary desktops does not erase every monitor's saved placement.
+
 **Change storage location.** In **Settings → General → Library → Location → Change…**, choose an existing folder
 outside LiveWall's storage. LiveWall reviews the exact new child directory, managed media size, and free space
 before asking for confirmation. Unlock private folders first and wait for imports, downloads, conversion and

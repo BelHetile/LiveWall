@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[path = "model/legacy_assignment.rs"]
+mod legacy_assignment;
+#[path = "model/scoped_assignment.rs"]
+pub mod scoped_assignment;
+// Pure typed projection is exercised by model fixtures. This phase only
+// persists and cleans up dormant rows; no production renderer/UI route.
+#[cfg(test)]
+#[path = "model/scoped_privacy.rs"]
+pub(crate) mod scoped_privacy;
+
 pub const LIBRARY_VERSION: u32 = 1;
 
 pub type ItemId = Uuid;
@@ -628,6 +638,8 @@ pub struct Placement {
     pub default: Assignment,
     #[serde(default)]
     pub spaces: BTreeMap<String, Assignment>,
+    #[serde(default, skip_serializing_if = "scoped_assignment::ScopedAssignments::is_empty")]
+    pub display_targets: scoped_assignment::ScopedAssignments,
     #[serde(default)]
     pub lock: Option<LockAssignment>,
     #[serde(default)]
@@ -853,7 +865,7 @@ impl Library {
     /// A removed list becomes an ordinary static assignment. Retain its current
     /// wallpaper and geometry; deleting a playlist never deletes a media item.
     pub fn clear_playlist_assignments(&mut self, id: PlaylistId) -> bool {
-        let mut changed = false;
+        let mut changed = self.placement.display_targets.forget_playlist(id);
         for assignment in std::iter::once(&mut self.placement.default).chain(self.placement.spaces.values_mut()) {
             if assignment.playlist == Some(id) {
                 assignment.playlist = None;
@@ -928,16 +940,22 @@ impl Library {
     }
 
     fn reconcile_playlist_assignments(&mut self) -> bool {
+        let scoped_before = self.placement.display_targets.clone();
         if self.placement.default.playlist.is_none()
             && self.placement.spaces.values().all(|assignment| assignment.playlist.is_none())
+            && self.placement.display_targets.assignments().all(|assignment| assignment.playlist.is_none())
         {
-            return false;
+            self.placement.display_targets.prune_invalid_shortcuts();
+            return self.placement.display_targets != scoped_before;
         }
         let playable: HashSet<ItemId> = self.items.iter().filter(|item| item.playable).map(|item| item.id).collect();
         let members: HashMap<PlaylistId, HashSet<ItemId>> =
             self.playlists.iter().map(|playlist| (playlist.id, playlist.items.iter().copied().collect())).collect();
         let mut changed = false;
-        for assignment in std::iter::once(&mut self.placement.default).chain(self.placement.spaces.values_mut()) {
+        for assignment in std::iter::once(&mut self.placement.default)
+            .chain(self.placement.spaces.values_mut())
+            .chain(self.placement.display_targets.assignments_mut())
+        {
             let Some(id) = assignment.playlist else { continue };
             if let Some(members) = members.get(&id) {
                 if assignment.item.is_some_and(|item| !members.contains(&item) || !playable.contains(&item)) {
@@ -950,7 +968,8 @@ impl Library {
                 changed = true;
             }
         }
-        changed
+        self.placement.display_targets.prune_invalid_shortcuts();
+        changed || self.placement.display_targets != scoped_before
     }
 
     pub fn create_folder(&mut self, name: String) -> FolderId {

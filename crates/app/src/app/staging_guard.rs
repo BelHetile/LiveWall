@@ -307,6 +307,22 @@ mod tests {
         library.placement.default.item = Some(uuid::Uuid::new_v4());
         assert!(validate_library(&paths, &library).is_err());
         library.placement = crate::model::Placement::default();
+        let display =
+            crate::model::scoped_assignment::DisplayKey::parse("00000000-0000-4000-8000-000000000001").unwrap();
+        let target = crate::model::scoped_assignment::ScopedTarget::Display(display);
+        library
+            .placement
+            .display_targets
+            .set_assignment(
+                &target,
+                crate::model::Assignment { item: Some(uuid::Uuid::new_v4()), ..Default::default() },
+            )
+            .unwrap();
+        assert!(
+            validate_library(&paths, &library).is_err(),
+            "dormant typed placement is not a synthetic staging capability"
+        );
+        library.placement = crate::model::Placement::default();
         library.media_root = Some(crate::model::MediaRoot {
             path: "/unrelated".into(),
             owner: uuid::Uuid::new_v4(),

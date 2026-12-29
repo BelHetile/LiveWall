@@ -675,7 +675,21 @@ mod tests {
 
     #[test]
     fn create_private_folder_and_move_member_is_one_authority_or_rolls_back() {
-        let f = fixture(false);
+        use crate::model::{
+            Assignment,
+            scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey, VerifiedTarget},
+        };
+        let mut f = fixture(false);
+        let display = DisplayKey::parse(&Uuid::from_u128(11).to_string()).unwrap();
+        let space = VerifiedSpaceKey::parse(&Uuid::from_u128(12).to_string()).unwrap();
+        let target = ScopedTarget::Space { display: display.clone(), space: space.clone() };
+        f.library
+            .placement
+            .display_targets
+            .set_assignment(&target, Assignment { item: Some(f.id), ..Default::default() })
+            .unwrap();
+        f.library.placement.display_targets.remember_public(&target, f.id, true);
+        f.control.commit(&f.paths.library_file(), &f.library).unwrap();
         let old_bytes = fs::read(f.paths.library_file()).unwrap();
         let old_stamp = fs::symlink_metadata(&f.source).unwrap();
         let mut next = f.library.clone();
@@ -711,6 +725,12 @@ mod tests {
         assert_eq!(f.control.transaction_manifest().unwrap(), retry);
         assert!(retry.is_private_id(f.id));
         assert_eq!(retry.placement.default.item, Some(f.id));
+        assert_eq!(retry.placement.display_targets, f.library.placement.display_targets);
+        let observed = VerifiedTarget { display: &display, space: &space, raw_space: space.as_str() };
+        // The journal retains the logical binding, never declassifies a safe
+        // history when the same owned item becomes private.
+        assert_eq!(retry.effective_wallpaper_for_scope(Some(observed), false, false), None);
+        assert_eq!(retry.raw_scoped_binding(Some(observed)).assignment.item, Some(f.id));
         assert_eq!(Identity::of(&fs::symlink_metadata(destination).unwrap()), Identity::of(&old_stamp));
     }
 

@@ -30,7 +30,10 @@ pub(super) fn quiet_placement(library: &Library) -> bool {
     let p = &library.placement;
     // Lock and its legacy shortcut history are local preview metadata.
     // Actual old native takeover debt is independently checked by Engine.
-    empty(&p.default) && p.spaces.values().all(empty) && p.shortcut_back.is_none()
+    empty(&p.default)
+        && p.spaces.values().all(empty)
+        && p.display_targets.assignments().all(empty)
+        && p.shortcut_back.is_none()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -211,6 +214,10 @@ mod tests {
 
     #[test]
     fn static_baseline_requires_all_readiness_facts_and_raw_quiet_placement() {
+        use crate::model::{
+            Assignment,
+            scoped_assignment::{DisplayKey, ScopedTarget},
+        };
         let good = PlanFacts {
             enabled: true,
             native: true,
@@ -250,6 +257,23 @@ mod tests {
         // Safe fallback history and local Lock preview are not active desktop assignments.
         library.placement.safe_default = Some(Uuid::new_v4());
         assert!(quiet_placement(&library));
+        let target = ScopedTarget::Display(DisplayKey::parse(&Uuid::from_u128(1).to_string()).unwrap());
+        let desired = Uuid::new_v4();
+        library
+            .placement
+            .display_targets
+            .set_assignment(&target, Assignment { item: Some(desired), ..Default::default() })
+            .unwrap();
+        library.placement.display_targets.remember_public(&target, desired, true);
+        assert!(!quiet_placement(&library));
+        library.placement.display_targets.inherit(&target);
+        assert!(quiet_placement(&library), "typed safe history alone is not a desktop assignment");
+        library
+            .placement
+            .display_targets
+            .set_assignment(&target, Assignment { playlist: Some(Uuid::new_v4()), ..Default::default() })
+            .unwrap();
+        assert!(!quiet_placement(&library), "explicitly empty typed playlist is a desired binding");
     }
 }
 
