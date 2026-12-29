@@ -190,12 +190,10 @@ impl Ui {
             let new = projection
                 .position(id, |index| library.items.get(index).map(|item| item.id))
                 .and_then(|index| library.items.get(index));
-            if old.zip(new).is_none_or(|(old, new)| {
-                old.path != new.path
-                    || old.modified != new.modified
-                    || old.source_fingerprint != new.source_fingerprint
-                    || old.availability != new.availability
-            }) {
+            if old
+                .zip(new)
+                .is_none_or(|(old, new)| old.modified != new.modified || old.artwork_source() != new.artwork_source())
+            {
                 self.artwork.source_changed(id);
             }
         }
@@ -798,11 +796,7 @@ impl Ui {
                     .iter()
                     .find(|item| item.id == *id)
                     .filter(|item| app.is_unlocked() || !app.library().is_private(item))
-                    .filter(|item| {
-                        projected.path == std::path::Path::new(&item.path)
-                            && projected.availability == item.availability
-                            && projected.source_fingerprint.as_ref() == item.source_fingerprint()
-                    });
+                    .filter(|item| projected.artwork_source() == crate::media::thumb::ArtworkSource::from_item(item));
                 let read = if let Some(item) = item {
                     self.thumbs.read(app, item)
                 } else {
@@ -1252,12 +1246,34 @@ pub(crate) fn reference_slot_available() {
     });
 }
 
-pub(crate) fn thumbnail_finished(id: ItemId, retry: bool) {
+pub(crate) fn thumbnail_finished(
+    request: crate::media::thumb::RenderRequest,
+    completion: crate::media::thumb::Completion,
+) {
+    use crate::media::thumb::Completion;
     later(move |ui, _| {
-        if ui.seen {
-            ui.artwork.completed(id, retry);
-            ui.schedule_artwork();
+        if !ui.seen || ui.recovery_required {
+            return;
         }
+        let id = request.id;
+        let row = ui
+            .artwork_projection
+            .position(id, |i| ui.library.items.get(i).map(|row| row.id))
+            .and_then(|i| ui.library.items.get(i));
+        match row {
+            Some(row) if row.image.is_none() && row.artwork_source().eligible() => {
+                if row.artwork_source() == request.source() {
+                    ui.artwork.completed(id, completion == Completion::Recheck);
+                } else {
+                    // A read of the current source may have seen the old UUID's
+                    // worker still occupying its slot. Wake it without clearing
+                    // a real failure recorded for that current revision.
+                    ui.artwork.released(id, completion != Completion::Restricted);
+                }
+            }
+            _ => ui.artwork.released(id, false),
+        }
+        ui.schedule_artwork();
     });
 }
 

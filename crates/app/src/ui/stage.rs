@@ -658,6 +658,7 @@ mod tests {
             reference: false,
             availability: crate::model::Availability::Available,
             source_fingerprint: None,
+            media_revision: None,
             optimizable: false,
             progress: None,
             width: 0,

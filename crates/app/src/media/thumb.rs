@@ -261,6 +261,40 @@ pub async fn ensure(id: Uuid, kind: ItemKind, path: PathBuf, duration: f64, thum
     return task.await.ok().flatten();
 }
 
+/// Logical source identity, used only inside this process. Equality is not
+/// authority to access, read or publish a file; each existing filesystem and
+/// visibility check is still required. No extra per-row path allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArtworkSource<'a> {
+    pub id: Uuid,
+    pub path: &'a Path,
+    pub kind: ItemKind,
+    pub duration_bits: u64,
+    pub media_revision: Option<Uuid>,
+    pub reference: Option<SourceFingerprint>,
+    pub availability: Availability,
+}
+
+impl<'a> ArtworkSource<'a> {
+    pub fn from_item(item: &'a Item) -> Self {
+        Self {
+            id: item.id,
+            path: Path::new(&item.path),
+            kind: item.kind,
+            duration_bits: item.duration.to_bits(),
+            media_revision: item.media_revision,
+            reference: item.source_fingerprint().copied(),
+            availability: item.availability,
+        }
+    }
+
+    pub fn eligible(self) -> bool {
+        self.availability != Availability::Unavailable
+            && (self.reference.is_none()
+                || (self.kind.supports_reference() && self.availability == Availability::Available))
+    }
+}
+
 /// Lazy thumbnails are rendered without writing anything to a public (or private) thumbnail directory.
 /// Their final destination is picked from the current library on the main thread.
 #[derive(Clone, Debug)]
@@ -271,7 +305,8 @@ pub struct RenderRequest {
     duration: f64,
     stamp: Option<Stamp>,
     reference: Option<SourceFingerprint>,
-    allowed: bool,
+    availability: Availability,
+    media_revision: Option<Uuid>,
     retry: u8,
 }
 
@@ -311,18 +346,44 @@ impl RenderRequest {
         let path = PathBuf::from(&item.path);
         let reference = item.source_fingerprint().copied();
         let stamp = if reference.is_none() { stamp(&path, item.kind) } else { None };
-        let allowed = item.availability != Availability::Unavailable
-            && (!item.is_external()
-                || (item.kind.supports_reference() && item.availability == Availability::Available));
-        Self { id: item.id, kind: item.kind, path, duration: item.duration, stamp, reference, allowed, retry }
+        Self {
+            id: item.id,
+            kind: item.kind,
+            path,
+            duration: item.duration,
+            stamp,
+            reference,
+            availability: item.availability,
+            media_revision: item.media_revision,
+            retry,
+        }
     }
 
-    pub fn next_retry(&self) -> Option<u8> {
-        (self.retry < 2).then_some(self.retry + 1)
+    pub(crate) fn source(&self) -> ArtworkSource<'_> {
+        ArtworkSource {
+            id: self.id,
+            path: &self.path,
+            kind: self.kind,
+            duration_bits: self.duration.to_bits(),
+            media_revision: self.media_revision,
+            reference: self.reference,
+            availability: self.availability,
+        }
+    }
+
+    pub fn next_retry(&self, item: &Item) -> Option<u8> {
+        let current = ArtworkSource::from_item(item);
+        if self.id != current.id || !current.eligible() {
+            return None;
+        }
+        if self.source() != current {
+            return Some(0); // New logical revision, not another attempt at the old one.
+        }
+        self.retry.checked_add(1).filter(|next| *next <= 2)
     }
 
     fn current_source(&self) -> bool {
-        self.allowed
+        self.source().eligible()
             && match &self.reference {
                 Some(fingerprint) => crate::import::reference_matches(&self.path, fingerprint),
                 None => {
@@ -332,14 +393,7 @@ impl RenderRequest {
     }
 
     fn matches(&self, item: &Item) -> bool {
-        self.id == item.id
-            && self.kind == item.kind
-            && self.path == Path::new(&item.path)
-            && self.duration.to_bits() == item.duration.to_bits()
-            && self.reference.as_ref() == item.source_fingerprint()
-            && item.availability != Availability::Unavailable
-            && (!item.is_external() || item.availability == Availability::Available)
-            && self.current_source()
+        self.source() == ArtworkSource::from_item(item) && self.current_source()
     }
 }
 
@@ -373,6 +427,13 @@ pub async fn render(request: RenderRequest, cancel: CancelToken) -> Rendered {
     .ok()
     .flatten();
     Rendered { request, bytes, _permit: Some(permit) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completion {
+    Recheck,
+    Failed,
+    Restricted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,6 +629,29 @@ mod tests {
         assert_eq!(std::fs::read(&private_thumb).expect("thumbnail"), bytes);
         assert_eq!(late.publish(&paths, &library), Publication::Ready);
         assert!(!public_thumb.exists());
+    }
+
+    #[test]
+    fn exhausted_thumbnail_attempt_only_restarts_for_a_new_eligible_logical_source() {
+        let dir = tempfile::tempdir().expect("folder");
+        let paths = Paths::at(dir.path().to_path_buf());
+        paths.ensure().expect("data directories");
+        let (mut library, _) = test_library(&paths);
+        let item = &mut library.items[0];
+        let old = RenderRequest::new(item, 2);
+        assert_eq!(old.next_retry(item), None);
+        // Replacing only the physical file is not grounds to reset retry count.
+        let moved = dir.path().join("previous.jpg");
+        std::fs::rename(&item.path, moved).expect("park original");
+        std::fs::write(&item.path, b"changed").expect("replace");
+        assert!(!old.matches(item));
+        assert_eq!(old.next_retry(item), None);
+        item.media_revision = Some(Uuid::from_u128(73));
+        assert_eq!(old.next_retry(item), Some(0));
+        let next = RenderRequest::new(item, 0);
+        assert_eq!(next.next_retry(item), Some(1));
+        item.availability = Availability::Unavailable;
+        assert_eq!(old.next_retry(item), None);
     }
 
     #[test]

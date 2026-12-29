@@ -22,6 +22,7 @@ fn fixture(value: u128, reference: bool, availability: Availability) -> Item {
         playable: availability == Availability::Available,
         reference,
         availability,
+        media_revision: None,
         source_fingerprint: reference.then_some(SourceFingerprint {
             identity: SourceIdentity { device: 1, inode: 2, birth: None },
             size: 16,

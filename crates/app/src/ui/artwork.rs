@@ -222,6 +222,20 @@ impl Demand {
                 self.failed(id);
             }
         }
+        self.refill();
+    }
+
+    // An obsolete/inapplicable worker result only releases capacity. Never
+    // manufacture demand, restore a satisfied row, or clear a newer failure.
+    pub fn released(&mut self, id: ItemId, recheck: bool) {
+        self.deferred.remove(&id);
+        if recheck && self.wants(id) && !self.failed.contains(&id) && !self.todo.contains(&id) {
+            self.todo.push_front(id);
+        }
+        self.refill();
+    }
+
+    fn refill(&mut self) {
         for id in &self.ids {
             if self.deferred.remove(id) && !self.todo.contains(id) && !self.failed.contains(id) {
                 self.todo.push_back(*id);
@@ -278,6 +292,33 @@ mod tests {
             assert_eq!(loaded, wanted);
             assert!(!queue.set(wanted));
         }
+    }
+
+    #[test]
+    fn obsolete_completion_wakes_pending_current_source_once_without_erasing_new_failure() {
+        let [id, other] = [1, 2].map(ItemId::from_u128);
+        let mut demand = Demand::default();
+        demand.set(vec![id, other]);
+        assert_eq!(demand.take_batch(), vec![id, other]);
+        demand.source_changed(id);
+        demand.revisit();
+        assert_eq!(demand.take_batch(), vec![id, other]); // current read sees old permit
+        demand.defer(other);
+        demand.released(id, true);
+        demand.released(id, true);
+        assert_eq!(demand.take_batch(), vec![id, other]);
+        demand.completed(id, false); // a real failure at the current revision
+        demand.released(id, true);
+        assert!(!demand.ready());
+        demand.source_changed(id);
+        demand.revisit();
+        assert_eq!(demand.take_batch(), vec![id, other]);
+        demand.defer(other);
+        demand.released(id, false); // satisfied/ineligible; other work still resumes
+        assert_eq!(demand.take_batch(), vec![other]);
+        demand.clear();
+        demand.released(id, true);
+        assert!(!demand.ready());
     }
 
     #[test]

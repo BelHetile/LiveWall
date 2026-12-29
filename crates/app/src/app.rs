@@ -3138,19 +3138,21 @@ impl App {
         if cancelled {
             // A departed window request never publishes art. A promoted
             // essential request can use the newly released queue slot.
-            drop(rendered);
-            if essential && let Some(item) = self.library.items.iter().find(|item| item.id == id) {
+            if essential
+                && let Some(item) = self.library.items.iter().find(|item| item.id == id)
+                && (self.is_unlocked() || !self.library.is_private(item))
+            {
                 let _ = self.queue_thumbnail(item, 0, true);
             }
-            crate::ui::thumbnail_finished(id, true);
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Recheck);
             return;
         }
         if !self.verify_persistence_owner() {
-            crate::ui::thumbnail_finished(id, false);
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Restricted);
             return;
         }
         if self.mutation_busy() {
-            crate::ui::thumbnail_finished(id, true);
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Recheck);
             return;
         }
         let retry = match rendered.publish(&self.paths, &self.library) {
@@ -3161,11 +3163,11 @@ impl App {
                 true
             }
             thumb::Publication::Retry => {
-                let retry = rendered.request.next_retry();
-                drop(rendered);
                 let wanted = essential || self.pending_thumbnails.borrow().wants(id);
                 if wanted
-                    && let (Some(retry), Some(item)) = (retry, self.library.items.iter().find(|item| item.id == id))
+                    && let Some(item) = self.library.items.iter().find(|item| item.id == id)
+                    && (self.is_unlocked() || !self.library.is_private(item))
+                    && let Some(retry) = rendered.request.next_retry(item)
                 {
                     let _ = self.queue_thumbnail(item, retry, essential);
                     true
@@ -3177,7 +3179,10 @@ impl App {
         };
         // Thumbnail completion only affects bounded artwork, not a full
         // library projection or every unrelated row's metadata.
-        crate::ui::thumbnail_finished(id, retry);
+        crate::ui::thumbnail_finished(
+            rendered.request,
+            if retry { thumb::Completion::Recheck } else { thumb::Completion::Failed },
+        );
     }
 
     fn current_item(&self) -> Option<ItemId> {

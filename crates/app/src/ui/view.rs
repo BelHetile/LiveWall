@@ -50,6 +50,7 @@ pub struct Item {
     pub reference: bool,
     pub availability: model::Availability,
     pub source_fingerprint: Option<model::SourceFingerprint>,
+    pub media_revision: Option<ItemId>,
     pub optimizable: bool,
     pub progress: Option<f64>,
     pub width: u32,
@@ -65,6 +66,20 @@ pub struct Item {
     pub sound: bool,
     pub properties: BTreeMap<String, Value>,
     pub problem: Option<Problem>,
+}
+
+impl Item {
+    pub(super) fn artwork_source(&self) -> thumb::ArtworkSource<'_> {
+        thumb::ArtworkSource {
+            id: self.id,
+            path: &self.path,
+            kind: self.kind,
+            duration_bits: self.duration.to_bits(),
+            media_revision: self.media_revision,
+            reference: self.source_fingerprint,
+            availability: self.availability,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -756,6 +771,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 reference: item.is_external(),
                 availability: item.availability,
                 source_fingerprint: fingerprint,
+                media_revision: item.media_revision,
                 optimizable: available && !item.is_external() && item.needs_optimize,
                 progress: (available && !item.is_external() && item.needs_optimize)
                     .then(|| app.optimize_progress(item.id))
