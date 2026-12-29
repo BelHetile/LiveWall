@@ -337,15 +337,15 @@ module ReleasePolicy
                    version.include?('"$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v*'),
                    'canonical release/version fail-closed checks missing')
     output = named(build, 'Upload build')
-    require_policy(output['uses'] == UPLOAD_PIN && output['with'].keys.sort == %w[if-no-files-found name path]
-                   && output['with']['if-no-files-found'] == 'error', 'legacy artifact upload scope changed')
+    require_policy(output['uses'] == UPLOAD_PIN && output['with'].keys.sort == %w[if-no-files-found name path] &&
+                   output['with']['if-no-files-found'] == 'error', 'legacy artifact upload scope changed')
     require_policy(output['with']['path'].split.sort == %w[build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt build/notes.md].sort,
                    'unexpected artifact upload contents')
     require_policy(output['with']['name'] == 'LiveWall-${{ steps.version.outputs.value }}', 'legacy artifact identity mismatch')
     prepare = named(build, BUILD_RAW)
     require_policy(prepare['run'].lines.map(&:strip) ==
-                   ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage build']
-                   && !prepare.key?('env'), 'raw build preparation changed')
+                   ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage build'] &&
+                   !prepare.key?('env'), 'raw build preparation changed')
     build_outputs = {'version' => expr('steps.version.outputs.value'), 'sparkle' => expr('steps.version.outputs.sparkle'),
                      'unsigned' => expr('steps.version.outputs.unsigned'), 'build_attempt' => expr('github.run_attempt')}
     BUILD_SLOTS.each do |slot|
@@ -370,8 +370,8 @@ module ReleasePolicy
                                    'git rev-parse HEAD', 'refs/tags/$TAG', 'shasum -a 256 -c SHA256SUMS.txt',
                                    'gh release view "$TAG"', 'gh release create "$TAG"'], 'unsigned fork trust checks')
 
-    require_policy(validator['needs'] == 'release' && signer['needs'] == %w[release validate-sparkle]
-                   && publisher['needs'] == %w[release validate-sparkle sign-sparkle],
+    require_policy(validator['needs'] == 'release' && signer['needs'] == %w[release validate-sparkle] &&
+                   publisher['needs'] == %w[release validate-sparkle sign-sparkle],
                    'signed validator/signer/publisher dependency separation changed')
     [validator, signer, publisher].each do |job|
       require_policy(job['if'] == SIGNED_IF && job['runs-on'] == 'macos-15',
@@ -383,9 +383,9 @@ module ReleasePolicy
         require_policy((step.keys - permitted).empty?, 'signed stage shell or failure policy widened')
       end
     end
-    require_policy(validator.keys.sort == %w[env if needs outputs permissions runs-on steps]
-                   && signer.keys.sort == %w[env environment if needs outputs permissions runs-on steps]
-                   && publisher.keys.sort == %w[env if needs permissions runs-on steps],
+    require_policy(validator.keys.sort == %w[env if needs outputs permissions runs-on steps] &&
+                   signer.keys.sort == %w[env environment if needs outputs permissions runs-on steps] &&
+                   publisher.keys.sort == %w[env if needs permissions runs-on steps],
                    'signed stage job configuration widened')
     require_policy(validator['permissions'] == {'contents' => 'read', 'actions' => 'read'} &&
                    signer['permissions'] == {'contents' => 'read', 'actions' => 'read'} &&
@@ -455,8 +455,8 @@ module ReleasePolicy
                           'printf \'%s\' "$seed" | python3 scripts/sparkle-appcast.py "${PROOF_ARGS[@]}" "${PRIOR_ARGS[@]}"',
                           '--sign-tool "$DIST/bin/sign_update" --output "$ROOT/signed/appcast.xml"',
                           'unset seed', 'shasum -a 256 "$ROOT/signed/appcast.xml"', 'printf \'sha256=%s\\n\' "$APPCAST_SHA"'], 'private signing scope')
-    require_policy(sign_script.scan('python3 scripts/sparkle-appcast.py').length == 1
-                   && !sign_script.match?(/\b(?:gh|git|curl|wget|ditto|hdiutil|unzip|tar)\s|scripts\/sparkle\.sh prepare|--app(?:\s|=)|--preflight-archive|--create-publisher-proof/),
+    require_policy(sign_script.scan('python3 scripts/sparkle-appcast.py').length == 1 &&
+                   !sign_script.match?(/\b(?:gh|git|curl|wget|ditto|hdiutil|unzip|tar)\s|scripts\/sparkle\.sh prepare|--app(?:\s|=)|--preflight-archive|--create-publisher-proof/),
                    'key-bearing step runs unrelated tool, network or inner archive parser')
     exact_shell(named(signer, APPCAST_RAW), ['set -euo pipefail', 'python3 scripts/sparkle-release-transport.py prepare-upload --stage signer'])
     raw_upload(signer, 'Upload raw signed appcast', 'upload_appcast', RAW_FILES['APPCAST'][1], 'livewall-release-signer/out')
