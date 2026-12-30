@@ -6,7 +6,9 @@ use crate::control::{
     InstallMarker, ProductionBinding, ProductionInstallPhase, StagingBinding, UpdateDocuments, UpdateIdentity,
 };
 
-use super::{ReadinessFacts, UpdateControl, UpdateReadiness, UpdateReservation};
+use super::{
+    ReadinessFacts, RecoveryReviewState, RecoveryReviewTicket, UpdateControl, UpdateReadiness, UpdateReservation,
+};
 
 const DEFAULT_SEED: u32 = 0xb7e1_68a5;
 
@@ -284,6 +286,88 @@ fn production_phase_edges_are_monotone_and_never_mint_legacy_authority() {
             }
         }
     }
+}
+
+#[test]
+fn recovery_review_ticket_is_one_shot_and_cancellation_does_not_release() {
+    let mut state = DEFAULT_SEED;
+    let (observed, generation, identity, _) = fixture(0, &mut state);
+    let initial =
+        InstallMarker::with_production(observed.owner, generation, identity, observed.binding, observed.documents);
+    let marker = initial
+        .advanced_production(ProductionInstallPhase::LateAttempted)
+        .unwrap()
+        .advanced_production(ProductionInstallPhase::LateEligibilityObserved)
+        .unwrap();
+    let mut reopened = UpdateControl::reopened(Some(marker));
+    let ticket = reopened.begin_review(&marker).unwrap();
+    assert!(reopened.begin_review(&marker).is_none());
+    let wrong = RecoveryReviewTicket { nonce: Uuid::nil(), marker: Box::new(marker) };
+    assert!(!reopened.take_confirmed_review(&wrong));
+    reopened.cancel_review(&wrong);
+    assert_eq!(reopened.review, RecoveryReviewState::Pending(ticket.nonce));
+    reopened.cancel_review(&ticket);
+    assert_eq!(reopened.review, RecoveryReviewState::Idle);
+    assert!(reopened.active());
+    assert_eq!(reopened.marker, Some(marker));
+    let fresh = reopened.begin_review(&marker).unwrap();
+    assert_ne!(fresh.nonce, ticket.nonce);
+    assert!(!reopened.take_confirmed_review(&ticket));
+    assert!(reopened.take_confirmed_review(&fresh));
+    assert!(!reopened.take_confirmed_review(&fresh));
+    assert_eq!(reopened.review, RecoveryReviewState::Blocked);
+    assert!(reopened.begin_review(&marker).is_none());
+    // Test only the indicator after a hypothetical successful exact removal;
+    // this does not supply or impersonate actual ControlLock/target proof.
+    assert!(reopened.mark_review_released(&marker));
+    assert_eq!(reopened.review, RecoveryReviewState::Released);
+    assert!(reopened.active());
+    assert_eq!(reopened.marker, Some(marker));
+    assert!(reopened.reopened);
+    assert_eq!(reopened.readiness(ReadinessFacts::default()), UpdateReadiness::Busy);
+    assert!(!reopened.release(UpdateReservation(generation)));
+    assert!(reopened.begin_review(&marker).is_none());
+}
+
+#[test]
+fn recovery_review_refuses_wrong_phase_mode_and_same_generation_changed_marker() {
+    let mut state = DEFAULT_SEED;
+    let (observed, generation, identity, staging_binding) = fixture(0, &mut state);
+    let initial =
+        InstallMarker::with_production(observed.owner, generation, identity, observed.binding, observed.documents);
+    let attempt = initial.advanced_production(ProductionInstallPhase::LateAttempted).unwrap();
+    let marker = attempt.advanced_production(ProductionInstallPhase::LateEligibilityObserved).unwrap();
+    let refused = marker.advanced_production(ProductionInstallPhase::RefusedOrInterrupted).unwrap();
+    let stage = InstallMarker::with_staging(observed.owner, generation, identity, staging_binding, observed.documents)
+        .authorized()
+        .unwrap();
+    let legacy = InstallMarker::new(observed.owner, generation, identity.from_build, identity.target_build);
+    let mut old_wire = serde_json::to_value(marker).unwrap();
+    old_wire["schema"] = 3.into();
+    old_wire["final_authorized"] = true.into();
+    old_wire.as_object_mut().unwrap().remove("production_phase");
+    let old: InstallMarker = serde_json::from_value(old_wire).unwrap();
+    assert!(old.valid_for(observed.owner));
+    for denied in [initial, attempt, refused, stage, legacy, old] {
+        let mut reopened = UpdateControl::reopened(Some(denied));
+        assert!(reopened.begin_review(&denied).is_none());
+        assert_eq!(reopened.review, RecoveryReviewState::Idle);
+        assert!(reopened.active());
+    }
+    let mut outgoing = UpdateControl::default();
+    outgoing.active = Some(UpdateReservation(generation));
+    outgoing.marker = Some(marker);
+    assert!(outgoing.begin_review(&marker).is_none());
+    let mut reopened = UpdateControl::reopened(Some(marker));
+    let ticket = reopened.begin_review(&marker).unwrap();
+    let mut changed = marker;
+    changed.documents.as_mut().unwrap().library[0] ^= 1;
+    reopened.marker = Some(changed);
+    assert!(!reopened.take_confirmed_review(&ticket));
+    assert_eq!(reopened.review, RecoveryReviewState::Blocked);
+    assert!(!reopened.mark_review_released(&marker));
+    assert!(reopened.begin_review(&changed).is_none());
+    assert_eq!(reopened.marker, Some(changed));
 }
 
 #[test]

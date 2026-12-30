@@ -2774,5 +2774,25 @@
 	<string>Требуется восстановление исходных обоев</string>
 	<key>LiveWall could not verify original wallpaper recovery for an older or incompletely initialized profile. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.</key>
 	<string>LiveWall не смог подтвердить восстановление исходных обоев старого или не полностью инициализированного профиля. Библиотека, медиафайлы и журнал восстановления не сброшены. Сохраните исходное приложение, профиль и проверенную резервную копию. Не удаляйте журнал и не считайте завершение старой версии доказательством восстановления. Перед обновлением обратитесь за помощью в безопасном восстановлении.</string>
+	<key>Update reviewed. Quit and reopen LiveWall to resume.</key>
+	<string>Обновление проверено. Закройте и снова откройте LiveWall, чтобы продолжить.</string>
+	<key>Update recovery could not be verified. Changes remain disabled.</key>
+	<string>Не удалось проверить восстановление после обновления. Изменения по-прежнему отключены.</string>
+	<key>Review Update Recovery…</key>
+	<string>Проверить восстановление после обновления…</string>
+	<key>Quit and Reopen</key>
+	<string>Закрыть и открыть снова</string>
+	<key>Update Recovery</key>
+	<string>Восстановление после обновления</string>
+	<key>LiveWall stays read-only during update recovery.</key>
+	<string>Во время восстановления после обновления LiveWall работает только в режиме чтения.</string>
+	<key>Review Update Recovery?</key>
+	<string>Проверить восстановление после обновления?</string>
+	<key>The current installed app and saved library information match the update reservation. LiveWall cannot prove how the previous installer finished. If you choose to resume, only the update hold is removed; this process remains read-only until you quit and reopen LiveWall.</key>
+	<string>Установленное приложение и сохранённые данные библиотеки соответствуют резерву обновления. LiveWall не может доказать, как завершилась работа предыдущего установщика. Если вы решите продолжить, будет снят только резерв обновления; приложение останется в режиме чтения, пока вы не закроете и снова не откроете LiveWall.</string>
+	<key>Keep Read-Only</key>
+	<string>Оставить режим чтения</string>
+	<key>Verify and Resume</key>
+	<string>Проверить и продолжить</string>
 </dict>
 </plist>

@@ -49,9 +49,19 @@ Production schema 4 records initial consent, late attempt, and observed
 eligibility or refusal under the existing owner and document fence. These are
 audit checkpoints, not proof of native reply delivery or helper settlement.
 On every reopened production reservation (including an exact installed target),
-changes remain disabled; no startup path automatically clears it. Legacy
-production markers remain held without conversion. The separately isolated
-schema-2 staging protocol does not authorize production recovery.
+changes remain disabled; no startup path automatically clears it. Only a
+local Settings review of an exact schema-4 observed-eligibility reservation
+can lead to an explicit owner-confirmed removal after fresh current signed
+target, owner, profile, document, journal and restoration-debt checks. It is
+a practical recovery decision under the trusted release publisher, pinned
+Sparkle and cooperative owner-lock/data-fence assumptions, not proof of
+historical reply delivery, helper settlement or absence of a lost refusal.
+Legacy, initial, attempted, durably refused or currently unverifiable markers
+remain held. Only the exact update marker may be removed, never user data or
+debt. The current process remains inert even after confirmed removal; the
+owner must quit and reopen normally. An uncertain removal does not mint a
+new marker or silently resume. The separately isolated schema-2 staging
+protocol does not authorize production recovery.
 `scripts/assert-production-updater.sh` compiles an assertion of that same pure
 function without launching the app. A canonical official release must pass
 this assertion in both the read-only build job and in the protected signer on

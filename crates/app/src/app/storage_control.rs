@@ -196,6 +196,26 @@ impl StorageControl {
         ))
     }
 
+    pub(super) fn verify_production_recovery_candidate(
+        &self,
+        expected: &crate::control::InstallMarker,
+    ) -> std::io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .verify_production_recovery_candidate(expected, &self.restore_debt)
+    }
+
+    pub(super) fn clear_owner_reviewed_production(
+        &self,
+        approval: super::OwnerReviewedRecovery,
+    ) -> std::io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
+            .clear_owner_reviewed_production(approval, &self.restore_debt)
+    }
+
     pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
         self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?.update_documents()
     }

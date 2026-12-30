@@ -12,6 +12,8 @@ pub(crate) const INSTALL_RESERVED: &str =
     "An update is being prepared. Finish or cancel the update before making changes.";
 pub(super) const INSTALL_UNRESOLVED: &str =
     "A previous update installation could not be verified. Changes are disabled until update recovery is verified.";
+pub(crate) const RECOVERY_REVIEWED: &str = "Update reviewed. Quit and reopen LiveWall to resume.";
+pub(crate) const RECOVERY_REVIEW_FAILED: &str = "Update recovery could not be verified. Changes remain disabled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateReadiness {
@@ -59,11 +61,48 @@ impl ReadinessFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UpdateReservation(Uuid);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RecoveryReviewState {
+    #[default]
+    Idle,
+    Pending(Uuid),
+    Blocked,
+    Released,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryReviewAvailability {
+    Hidden,
+    Review,
+    Held,
+    Released,
+}
+
+// No serialization, copying or public constructor. A local sheet captures
+// this exact one-shot candidate; display alone cannot authorize removal.
+pub(crate) struct RecoveryReviewTicket {
+    nonce: Uuid,
+    marker: Box<InstallMarker>,
+}
+
+// Constructed only after a matching confirmed review and fresh App proof.
+// Consumed by ControlLock, which must independently revalidate actual data.
+pub(crate) struct OwnerReviewedRecovery {
+    marker: Box<InstallMarker>,
+}
+
+impl OwnerReviewedRecovery {
+    pub(crate) fn marker(&self) -> &InstallMarker {
+        &self.marker
+    }
+}
+
 #[derive(Default)]
 pub(super) struct UpdateControl {
     active: Option<UpdateReservation>,
     marker: Option<InstallMarker>,
     reopened: bool,
+    review: RecoveryReviewState,
 }
 
 impl UpdateControl {
@@ -72,7 +111,12 @@ impl UpdateControl {
         reason = "one cold startup ownership transfer into the retained control state"
     )]
     pub(super) fn reopened(marker: Option<InstallMarker>) -> Self {
-        Self { active: marker.map(|marker| UpdateReservation(marker.generation)), marker, reopened: marker.is_some() }
+        Self {
+            active: marker.map(|marker| UpdateReservation(marker.generation)),
+            marker,
+            reopened: marker.is_some(),
+            review: RecoveryReviewState::Idle,
+        }
     }
 
     fn readiness(&self, facts: ReadinessFacts) -> UpdateReadiness {
@@ -99,6 +143,46 @@ impl UpdateControl {
         }
         self.active = None;
         self.marker = None;
+        true
+    }
+
+    fn matches_recovery_marker(&self, marker: &InstallMarker) -> bool {
+        self.reopened
+            && self.active == Some(UpdateReservation(marker.generation))
+            && self.marker.as_ref() == Some(marker)
+            && marker.production_phase() == Some(ProductionInstallPhase::LateEligibilityObserved)
+    }
+
+    fn begin_review(&mut self, marker: &InstallMarker) -> Option<RecoveryReviewTicket> {
+        if self.review != RecoveryReviewState::Idle || !self.matches_recovery_marker(marker) {
+            return None;
+        }
+        let nonce = Uuid::new_v4();
+        self.review = RecoveryReviewState::Pending(nonce);
+        Some(RecoveryReviewTicket { nonce, marker: Box::new(*marker) })
+    }
+
+    fn cancel_review(&mut self, ticket: &RecoveryReviewTicket) {
+        if self.review == RecoveryReviewState::Pending(ticket.nonce) {
+            self.review = RecoveryReviewState::Idle;
+        }
+    }
+
+    fn take_confirmed_review(&mut self, ticket: &RecoveryReviewTicket) -> bool {
+        if self.review != RecoveryReviewState::Pending(ticket.nonce) {
+            return false;
+        }
+        // Consume before any revalidation or I/O. Any uncertain result leaves
+        // this process blocked; no stale/repeated callback can retry it.
+        self.review = RecoveryReviewState::Blocked;
+        self.matches_recovery_marker(&ticket.marker)
+    }
+
+    fn mark_review_released(&mut self, marker: &InstallMarker) -> bool {
+        if self.review != RecoveryReviewState::Blocked || !self.matches_recovery_marker(marker) {
+            return false;
+        }
+        self.review = RecoveryReviewState::Released;
         true
     }
 
@@ -177,15 +261,37 @@ impl App {
     }
 
     pub(super) fn update_install_warning(&self) -> Option<&'static str> {
-        self.update_install_reserved().then_some(if self.update_control.reopened {
-            INSTALL_UNRESOLVED
-        } else {
+        self.update_install_reserved().then_some(if !self.update_control.reopened {
             INSTALL_RESERVED
+        } else if self.update_control.review == RecoveryReviewState::Released {
+            RECOVERY_REVIEWED
+        } else {
+            INSTALL_UNRESOLVED
         })
+    }
+
+    pub(super) fn update_recovery_warning(&self) -> Option<&'static str> {
+        if self.update_recovery_held() { self.update_install_warning() } else { None }
     }
 
     pub(super) fn update_mutation_guard(&self) -> Option<Response> {
         self.update_install_warning().map(|message| Response::err(ErrorCode::Busy, message))
+    }
+
+    fn verified_production_recovery_candidate(&self) -> std::io::Result<InstallMarker> {
+        let invalid = || std::io::Error::other(RECOVERY_REVIEW_FAILED);
+        let marker = self.update_control.marker.ok_or_else(invalid)?;
+        if !self.update_recovery_held()
+            || !self.update_control.matches_recovery_marker(&marker)
+            || self.update_facts().evaluate() != UpdateReadiness::Ready
+        {
+            return Err(invalid());
+        }
+        self.storage.verify_production_recovery_candidate(&marker).map_err(|_| invalid())?;
+        if self.update_facts().evaluate() != UpdateReadiness::Ready {
+            return Err(invalid());
+        }
+        Ok(marker)
     }
 
     fn make_install_marker(
@@ -508,38 +614,95 @@ pub fn complete_staging_install() -> std::io::Result<bool> {
     .ok_or_else(invalid)?
 }
 
-/// Product startup never clears a reopened marker. Exact current eligibility
-/// and target/profile evidence can be reported for a future owner review; it
-/// is not proof of helper settlement or historical absence of a lost refusal.
+/// Product startup never clears a reopened marker. Current verified evidence
+/// is review-only; even exact matches stay inert until explicit local review.
 pub fn review_production_install() -> std::io::Result<()> {
-    let invalid =
-        || std::io::Error::other("Production update completion could not be verified; changes remain disabled.");
+    let invalid = || std::io::Error::other(RECOVERY_REVIEW_FAILED);
     super::with(|app| {
         if app.is_staging() {
             return Err(invalid());
         }
-        let Some(marker) = app.update_control.marker else {
+        if app.update_control.marker.is_none() {
             return if app.update_install_reserved() { Err(invalid()) } else { Ok(()) };
-        };
-        if !app.update_recovery_held()
-            || marker.production_phase() != Some(ProductionInstallPhase::LateEligibilityObserved)
-        {
-            return Err(invalid());
         }
-        let actual = crate::update_identity::production_image()?;
-        let binding = app.storage.production_binding(&actual)?;
-        if !marker.matches_production_review_candidate(
-            app.storage.update_owner(),
-            binding,
-            actual.build,
-            actual.cdhash,
-            actual.executable,
-            app.storage.update_documents()?,
-        ) || app.update_facts().evaluate() != UpdateReadiness::Ready
-        {
-            return Err(invalid());
-        }
+        app.verified_production_recovery_candidate()?;
         Err(std::io::Error::other("The exact installed target matches the reservation; owner recovery review is required. Changes remain disabled."))
+    })
+    .ok_or_else(invalid)?
+}
+
+/// Cheap display projection only; it neither hashes the image nor authorizes
+/// recovery. The explicit local Settings action revalidates every fact.
+pub(crate) fn production_recovery_review_availability() -> RecoveryReviewAvailability {
+    super::with(|app| {
+        if !app.update_recovery_held() {
+            RecoveryReviewAvailability::Hidden
+        } else if app.update_control.review == RecoveryReviewState::Released {
+            RecoveryReviewAvailability::Released
+        } else if app.update_control.review == RecoveryReviewState::Idle
+            && app
+                .update_control
+                .marker
+                .as_ref()
+                .is_some_and(|marker| app.update_control.matches_recovery_marker(marker))
+        {
+            RecoveryReviewAvailability::Review
+        } else {
+            RecoveryReviewAvailability::Held
+        }
+    })
+    .unwrap_or(RecoveryReviewAvailability::Hidden)
+}
+
+pub(crate) fn begin_production_recovery_review() -> std::io::Result<RecoveryReviewTicket> {
+    let invalid = || std::io::Error::other(RECOVERY_REVIEW_FAILED);
+    super::with(|app| {
+        if app.update_control.review != RecoveryReviewState::Idle {
+            return Err(invalid());
+        }
+        let marker = app.verified_production_recovery_candidate()?;
+        let ticket = app.update_control.begin_review(&marker).ok_or_else(invalid)?;
+        crate::ui::changed();
+        Ok(ticket)
+    })
+    .ok_or_else(invalid)?
+}
+
+pub(crate) fn cancel_production_recovery_review(ticket: RecoveryReviewTicket) {
+    let _ = super::with(|app| {
+        app.update_control.cancel_review(&ticket);
+        crate::ui::changed();
+    });
+    drop(ticket);
+}
+
+/// Called only by the affirmative response of the local owner-review sheet.
+/// This consumes the exact ticket, not a caller-provided permission flag.
+/// The process stays inert even after verified deletion; ordinary manual
+/// quit/reopen is the only way to resume the application.
+pub(crate) fn confirm_production_recovery_review(ticket: RecoveryReviewTicket) -> std::io::Result<()> {
+    let invalid = || std::io::Error::other(RECOVERY_REVIEW_FAILED);
+    super::with(|app| {
+        if !app.update_control.take_confirmed_review(&ticket) {
+            return Err(invalid());
+        }
+        let result = (|| {
+            if app.verified_production_recovery_candidate()? != *ticket.marker {
+                return Err(invalid());
+            }
+            let expected = *ticket.marker;
+            let approval = OwnerReviewedRecovery { marker: ticket.marker };
+            app.storage.clear_owner_reviewed_production(approval).map_err(|_| invalid())?;
+            if !app.storage.update_marker_matches(None) || !app.update_control.mark_review_released(&expected) {
+                return Err(invalid());
+            }
+            // Active, marker and reopened remain retained. Even after an owner
+            // approved exact removal, this process never resumes effects.
+            Ok(())
+        })();
+        app.sync_menu();
+        crate::ui::changed();
+        result
     })
     .ok_or_else(invalid)?
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::app::OwnerReviewedRecovery;
 use crate::engine::restore_debt::RestoreDebtLatch;
 use crate::model::{Library, Settings};
 use crate::paths::Paths;
@@ -301,6 +302,7 @@ enum InstallMarkerClear<'a> {
     #[cfg(feature = "staging-support")]
     StagingCompletion,
     ProductionCancellation(&'a RestoreDebtLatch),
+    OwnerReviewedProduction(&'a OwnerReviewedRecovery, &'a RestoreDebtLatch),
 }
 
 // Process-local authority is never reconstructed from a durable marker.
@@ -858,6 +860,67 @@ impl ControlLock {
         self.clear_exact_install_marker(expected, InstallMarkerClear::StagingCompletion)
     }
 
+    // The local review is evidence of current eligibility only. It cannot
+    // establish whether a historical native reply or refusal was delivered.
+    fn verify_production_recovery_target(&self, expected: &InstallMarker, latch: &RestoreDebtLatch) -> io::Result<()> {
+        if expected.production_phase() != Some(ProductionInstallPhase::LateEligibilityObserved) {
+            return Err(invalid("Update reservation is not eligible for owner review."));
+        }
+        let actual = crate::update_identity::production_image()?;
+        let binding = self.production_binding(&actual)?;
+        if !expected.matches_production_review_candidate(
+            expected.owner,
+            binding,
+            actual.build,
+            actual.cdhash,
+            actual.executable,
+            self.update_documents()?,
+        ) {
+            return Err(invalid("Production recovery target proof changed."));
+        }
+        self.verify_transition_install_marker(expected, latch)
+    }
+
+    pub(crate) fn verify_production_recovery_candidate(
+        &self,
+        expected: &InstallMarker,
+        latch: &RestoreDebtLatch,
+    ) -> io::Result<()> {
+        let live = self.live_production_install.lock().map_err(|_| invalid("Update authority is unavailable."))?;
+        if live.is_some() {
+            return Err(invalid("A live production reservation cannot enter owner recovery."));
+        }
+        self.verify_production_recovery_target(expected, latch)
+    }
+
+    /// The capability can only be constructed by the exact matching local
+    /// owner-review confirmation path. No general production clear or live
+    /// generation is revived. Keep the same owner lock and live-state mutex
+    /// through independent proof, removal, sync and readback.
+    pub(crate) fn clear_owner_reviewed_production(
+        &self,
+        approval: OwnerReviewedRecovery,
+        latch: &RestoreDebtLatch,
+    ) -> io::Result<()> {
+        let live = self.live_production_install.lock().map_err(|_| invalid("Update authority is unavailable."))?;
+        if live.is_some() {
+            return Err(invalid("A live production reservation cannot enter owner recovery."));
+        }
+        self.clear_exact_install_marker(
+            approval.marker(),
+            InstallMarkerClear::OwnerReviewedProduction(&approval, latch),
+        )?;
+        drop(approval);
+        self.verify_install_marker_absent()
+    }
+
+    fn verify_install_marker_absent(&self) -> io::Result<()> {
+        if self.install_marker()?.is_some() {
+            return Err(invalid("Update reservation removal could not be verified."));
+        }
+        self.verify()
+    }
+
     fn clear_exact_install_marker(&self, expected: &InstallMarker, purpose: InstallMarkerClear<'_>) -> io::Result<()> {
         let production_latch = match purpose {
             InstallMarkerClear::Cancellation if expected.production.is_none() && expected.cancellation_phase() => None,
@@ -865,6 +928,12 @@ impl ControlLock {
             InstallMarkerClear::StagingCompletion if expected.final_authorized && expected.staging.is_some() => None,
             InstallMarkerClear::ProductionCancellation(latch)
                 if expected.production.is_some() && expected.cancellation_phase() =>
+            {
+                Some(latch)
+            }
+            InstallMarkerClear::OwnerReviewedProduction(approval, latch)
+                if approval.marker() == expected
+                    && expected.production_phase() == Some(ProductionInstallPhase::LateEligibilityObserved) =>
             {
                 Some(latch)
             }
@@ -886,10 +955,16 @@ impl ControlLock {
         }
         self.verify()?;
         if let Some(latch) = production_latch {
-            // A production cancellation needs clean current debt evidence.
-            // It removes only the initial marker, never any restoration debt.
+            // Production removal always requires current clean debt evidence.
+            // Owner review independently recaptures the actual canonical image,
+            // documents and durable owner proof immediately at this boundary.
+            // Neither purpose removes debt or proves historical restoration.
+            if matches!(purpose, InstallMarkerClear::OwnerReviewedProduction(..)) {
+                self.verify_production_recovery_target(expected, latch)?;
+            } else {
+                self.verify_install_restore_debt(expected, latch)?;
+            }
             // Revalidate the exact marker after the bounded durable inspection.
-            self.verify_install_restore_debt(expected, latch)?;
             if self.install_marker()?.as_ref() != Some(expected)
                 || identity(&fs::symlink_metadata(&path)?) != identity(&original)
             {
@@ -2054,6 +2129,40 @@ mod tests {
         assert!(legacy.advanced_production(ProductionInstallPhase::RefusedOrInterrupted).is_none());
         assert!(lock.clear_install_marker(&legacy, &latch).is_err());
         assert_eq!(fs::read(lock.root().join(INSTALL_MARKER)).unwrap(), prior);
+    }
+
+    #[test]
+    fn production_owner_review_reader_and_absence_check_never_remove_fixture_marker() {
+        let (_temp, paths, lock, marker) = production_marker_fixture();
+        let latch = RestoreDebtLatch::default();
+        lock.verify_install_marker_absent().unwrap();
+        lock.record_install_marker(&marker, &latch).unwrap();
+        assert!(lock.verify_install_marker_absent().is_err());
+        assert!(lock.verify_production_recovery_candidate(&marker, &latch).is_err());
+        let attempt = marker.advanced_production(ProductionInstallPhase::LateAttempted).unwrap();
+        let observed = attempt.advanced_production(ProductionInstallPhase::LateEligibilityObserved).unwrap();
+        lock.transition_install_marker(&marker, &attempt, &latch).unwrap();
+        lock.transition_install_marker(&attempt, &observed, &latch).unwrap();
+        assert!(lock.verify_production_recovery_candidate(&observed, &latch).is_err());
+        let prior = fs::read(lock.root().join(INSTALL_MARKER)).unwrap();
+        drop(lock);
+        let reopened = ControlLock::acquire(paths.control_dir()).unwrap();
+        assert!(reopened.bootstrap(&paths).unwrap().update_held());
+        // Unit tests cannot supply the actual running production image. An
+        // exact synthetic identity/phase is therefore not a recovery grant.
+        assert!(reopened.verify_production_recovery_candidate(&observed, &latch).is_err());
+        let settings = reopened.root().join("settings.json");
+        fs::write(&settings, b"{}\n").unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(reopened.verify_transition_install_marker(&observed, &latch).is_err());
+        assert!(reopened.verify_install_marker_absent().is_err());
+        assert_eq!(fs::read(reopened.root().join(INSTALL_MARKER)).unwrap(), prior);
+        fs::remove_file(settings).unwrap();
+        plant_swap_debt(&reopened);
+        assert!(reopened.verify_transition_install_marker(&observed, &latch).is_err());
+        assert!(reopened.verify_production_recovery_candidate(&observed, &latch).is_err());
+        assert_eq!(fs::read(reopened.root().join(INSTALL_MARKER)).unwrap(), prior);
+        assert_eq!(fs::read(reopened.root().join("swap-state.json")).unwrap(), FIXTURE_SWAP);
     }
 
     #[test]

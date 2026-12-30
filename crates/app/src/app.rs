@@ -62,8 +62,10 @@ pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 pub(crate) use update_control::{
-    UpdateReadiness, UpdateReservation, authorize_update_final, production_update_source, refuse_update_final,
-    release_update, reserve_update, update_readiness, update_reservation_ready,
+    OwnerReviewedRecovery, RECOVERY_REVIEW_FAILED, RECOVERY_REVIEWED, RecoveryReviewAvailability, UpdateReadiness,
+    UpdateReservation, authorize_update_final, begin_production_recovery_review, cancel_production_recovery_review,
+    confirm_production_recovery_review, production_recovery_review_availability, production_update_source,
+    refuse_update_final, release_update, reserve_update, update_readiness, update_reservation_ready,
 };
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
@@ -3864,7 +3866,7 @@ impl App {
                     locked: !self.unlocked,
                     artwork: self.artwork_metrics(),
                     staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
-                    update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
+                    update_recovery: self.update_recovery_warning(),
                 })
             }
             Request::Pause => self.set_paused(true),
@@ -4033,8 +4035,8 @@ impl App {
                 let mut data = serde_json::json!({"separate_spaces":self.engine.separate_spaces(),"topology":self.engine.spaces()});
                 if self.is_staging() {
                     data["staging"] = Value::String("Synthetic staging topology; no system Spaces operation.".into());
-                } else if self.update_recovery_held() {
-                    data["update_recovery"] = Value::String(update_control::INSTALL_UNRESOLVED.into());
+                } else if let Some(message) = self.update_recovery_warning() {
+                    data["update_recovery"] = Value::String(message.into());
                 }
                 ok(&data)
             }
@@ -4601,7 +4603,7 @@ impl App {
             staging: self
                 .is_staging()
                 .then_some("Isolated staging: no physical playback or system power measurements."),
-            update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
+            update_recovery: self.update_recovery_warning(),
         };
     }
 
@@ -4627,7 +4629,7 @@ impl App {
             surfaces: (!redacted).then(|| self.engine.windows().len()),
             playback_redacted: redacted.then_some(true),
             staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
-            update_recovery: self.update_recovery_held().then_some(update_control::INSTALL_UNRESOLVED),
+            update_recovery: self.update_recovery_warning(),
         };
     }
 
