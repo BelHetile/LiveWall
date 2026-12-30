@@ -242,8 +242,7 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
                 // Isolated and test-support invocations never open this modal.
                 if !mode.isolated()
                     && !cfg!(any(test, feature = "test-support"))
-                    && std::env::var_os("LIVEWALL_DATA_DIR").is_none()
-                    && std::env::var_os("LIVEWALL_SOCKET").is_none()
+                    && control.verified_default_profile_for_notice()
                 {
                     show_legacy_recovery_notice(mtm);
                 }
@@ -330,7 +329,7 @@ fn show_legacy_recovery_notice(mtm: MainThreadMarker) {
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str(&strings.get("Original wallpaper recovery required")));
     alert.setInformativeText(&NSString::from_str(&strings.get(
-        "LiveWall could not verify the older profile's original wallpaper recovery. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.",
+        "LiveWall could not verify original wallpaper recovery for an older or incompletely initialized profile. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.",
     )));
     alert.addButtonWithTitle(&NSString::from_str(&strings.get("OK")));
     let _ = alert.runModal();
