@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use proto::{ErrorCode, Response};
+use proto::{ErrorCode, Response, ResponseBody};
 use serde::Serialize;
 use tokio::sync::oneshot;
 
@@ -65,12 +65,8 @@ impl App {
             .iter()
             .map(|imported| imported.item.clone())
             .collect();
-        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
-        self.add_items(items);
-        if let Some(folder) = folder.filter(|id| self.library.has_folder(*id))
-            && !ids.is_empty()
-        {
-            let _ = self.move_to_folder(&ids, Some(folder));
+        if let Err(response) = self.add_items(items, folder) {
+            return response;
         }
         return ok(&AddReport {
             added,
@@ -79,7 +75,11 @@ impl App {
         });
     }
 
-    fn add_items(&mut self, mut items: Vec<Item>) {
+    fn add_items(
+        &mut self,
+        mut items: Vec<Item>,
+        folder: Option<FolderId>,
+    ) -> Result<(), Response> {
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
@@ -100,11 +100,19 @@ impl App {
                 queue.push(item.id);
             }
         }
+        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
         self.library.items.extend(items);
+        let moved = folder
+            .filter(|id| !ids.is_empty() && self.library.has_folder(*id))
+            .map(|folder| self.move_to_folder(&ids, Some(folder)));
         self.save_and_reapply();
         for item in queue {
             let _ = self.on_optimize_requested(item);
         }
+        return match moved {
+            Some(response) if matches!(response.body, ResponseBody::Err(_)) => Err(response),
+            _ => Ok(()),
+        };
     }
 
     pub(super) fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
@@ -112,7 +120,7 @@ impl App {
             item: item.id.to_string(),
             path: item.path.clone(),
         });
-        self.add_items(items);
+        let _ = self.add_items(items, None);
         if let Some(state) = done {
             self.downloads.complete(job, state);
         }
