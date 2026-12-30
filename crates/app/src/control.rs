@@ -2532,7 +2532,12 @@ mod tests {
             let Err(error) = guard.bootstrap(&paths) else {
                 panic!("unexpected legacy initialization: {kind}");
             };
-            assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()), "{kind}: {error}");
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>),
+                "{kind}: {error}"
+            );
             for leaf in [OWNER_FILE, READY_FILE, ARTIFACT_LEDGER, ARTIFACT_MARKER] {
                 assert!(
                     fs::symlink_metadata(guard.root().join(leaf)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -2575,7 +2580,9 @@ mod tests {
         let owner_stamp = identity(&fs::symlink_metadata(&owner_path).unwrap());
 
         let error = guard.load().unwrap_err();
-        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert_eq!(fs::read(&owner_path).unwrap(), owner_bytes);
         assert_eq!(identity(&fs::symlink_metadata(&owner_path).unwrap()), owner_stamp);
         assert_eq!(fs::read(&manifest).unwrap(), bytes);
@@ -2585,7 +2592,9 @@ mod tests {
         // Merely publishing READY does not establish artwork authority.
         fs::write(guard.root().join(READY_FILE), &owner_bytes).unwrap();
         let error = guard.load().unwrap_err();
-        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert_eq!(fs::read(guard.root().join(READY_FILE)).unwrap(), owner_bytes);
         assert_eq!(fs::read(&owner_path).unwrap(), owner_bytes);
         assert_eq!(fs::read(&swap).unwrap(), b"unresolved original evidence");
@@ -2638,7 +2647,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(!refused.replaced);
-        assert!(refused.cause.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            refused
+                .cause
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert!(!owner_path.exists());
         assert_eq!(fs::read(&swap).unwrap(), b"appeared before commit");
         // New isolated fixture for a late observation; no old evidence is
@@ -2661,11 +2675,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.replaced);
-        assert!(refused.cause.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            refused
+                .cause
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         let written = fs::read(&owner_path).unwrap();
         assert_eq!(serde_json::from_slice::<Owner>(&written).unwrap().id, value.id);
         let error = guard.load().unwrap_err();
-        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert_eq!(fs::read(&owner_path).unwrap(), written);
         assert_eq!(fs::read(&swap).unwrap(), b"appeared after commit");
         assert!(!guard.root().join(READY_FILE).exists());
@@ -2697,7 +2718,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.replaced);
-        assert!(refused.cause.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            refused
+                .cause
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         let written = fs::read(&ready_path).unwrap();
         let owner_bytes = fs::read(&owner_path).unwrap();
         assert_eq!(serde_json::from_slice::<Owner>(&written).unwrap().id, owner.id);
@@ -2708,7 +2734,9 @@ mod tests {
         let Err(error) = reopened.bootstrap(&paths) else {
             panic!("incomplete legacy authority bypassed the late READY refusal");
         };
-        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert_eq!(fs::read(&ready_path).unwrap(), written);
         assert_eq!(identity(&fs::symlink_metadata(&ready_path).unwrap()), ready_identity);
         assert_eq!(fs::read(&owner_path).unwrap(), owner_bytes);
@@ -2771,7 +2799,12 @@ mod tests {
             let Err(error) = guard.bootstrap(&paths) else {
                 panic!("incomplete artwork authority accepted: {fault}");
             };
-            assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()), "{fault}: {error}");
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>),
+                "{fault}: {error}"
+            );
             let after = [&marker, &ledger, &parked].map(snapshot);
             assert_eq!(after, evidence);
             assert_eq!(fs::read(&swap).unwrap(), b"retained recovery evidence");
@@ -2798,7 +2831,9 @@ mod tests {
         let Err(error) = guard.bootstrap(&paths) else {
             panic!("historical swap backup was ignored");
         };
-        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(
+            error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+        );
         assert_eq!(fs::read(&backup).unwrap(), b"retained damaged original");
         assert_eq!(identity(&fs::symlink_metadata(&backup).unwrap()), identity(&meta));
         assert_eq!(fs::read(&manifest).unwrap(), bytes);

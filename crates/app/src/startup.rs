@@ -235,7 +235,10 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
     let startup = match mode.bootstrap(&control, &paths) {
         Ok(startup) => startup,
         Err(error) => {
-            if error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()) {
+            if error
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
+            {
                 tracing::error!(%error, "Legacy profile initialization refused; recovery evidence was retained.");
                 // The ordinary GUI owner gets a fixed refusal before the
                 // App, Engine, workers, cleanup or native desktop setters run.
