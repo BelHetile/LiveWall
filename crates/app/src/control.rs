@@ -1,9 +1,10 @@
 //! The control root owns the authoritative manifest independently of the IPC socket.
 //! Keep the lock inode for the process lifetime; unlinking it permits split-brain writers.
 
+use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +60,162 @@ fn directory(metadata: &fs::Metadata) -> bool {
 
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)
+}
+
+// A missing historical manifest is not proof of an empty profile. These
+// probes inspect fixed leaves relative to held directory descriptors, never
+// read a media file or use a legacy path string as authority.
+fn legacy_leaf(parent: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
+    let mut metadata = std::mem::MaybeUninit::uninit();
+    // SAFETY: parent and NUL-terminated leaf live for the call; stat is
+    // initialized on success. Never follow the final symbolic link.
+    if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), metadata.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
+        == 0
+    {
+        // SAFETY: successful fstatat initialized the value.
+        return Ok(Some(unsafe { metadata.assume_init() }));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) { Ok(None) } else { Err(error) }
+}
+
+fn legacy_fd_identity(file: &File) -> io::Result<(libc::dev_t, libc::ino_t)> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the live descriptor initializes stat on success.
+    if unsafe { libc::fstat(file.as_raw_fd(), metadata.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful fstat initialized the value.
+    let metadata = unsafe { metadata.assume_init() };
+    Ok((metadata.st_dev, metadata.st_ino))
+}
+
+fn legacy_leaf_absent(parent: &File, name: &CStr) -> io::Result<()> {
+    if legacy_leaf(parent, name)?.is_some() {
+        return Err(invalid(
+            "LiveWall library is missing but historical profile evidence remains. Restore a verified backup before opening LiveWall.",
+        ));
+    }
+    Ok(())
+}
+
+fn legacy_owned_dir(parent: &File, name: &CStr) -> io::Result<Option<File>> {
+    let Some(named) = legacy_leaf(parent, name)? else { return Ok(None) };
+    // SAFETY: one fixed leaf relative to the live parent; successful openat
+    // returns a descriptor owned by us. Never traverse aliases or special files.
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat returned a new descriptor.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let meta = file.metadata()?;
+    if !directory(&meta)
+        || meta.mode() & 0o7777 != ROOT_MODE
+        || meta.dev() != parent.metadata()?.dev()
+        || legacy_fd_identity(&file)? != (named.st_dev, named.st_ino)
+    {
+        return Err(invalid("LiveWall historical directory is not an exact owned directory."));
+    }
+    crate::storage::owner_only_acl(&file)?;
+    Ok(Some(file))
+}
+
+fn legacy_dir_stamp_matches(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    identity(before) == identity(after)
+        && before.mode() == after.mode()
+        && before.uid() == after.uid()
+        && before.nlink() == after.nlink()
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+fn verify_legacy_dir(parent: &File, name: &CStr, file: &File, before: &fs::Metadata) -> io::Result<()> {
+    let named = legacy_leaf(parent, name)?.ok_or_else(|| invalid("LiveWall historical directory disappeared."))?;
+    if legacy_fd_identity(file)? != (named.st_dev, named.st_ino) || !legacy_dir_stamp_matches(before, &file.metadata()?)
+    {
+        return Err(invalid("LiveWall historical directory changed."));
+    }
+    crate::storage::owner_only_acl(file)?;
+    Ok(())
+}
+
+fn require_empty_legacy_directory(file: &File) -> io::Result<()> {
+    // Enumerate the held directory through a new open file description,
+    // not a duplicate sharing the prior stream's directory offset. No names
+    // or contents leave the probe.
+    // SAFETY: "." is anchored to the live descriptor; on success openat
+    // returns a new owned descriptor with an independent offset.
+    let raw = unsafe {
+        libc::openat(
+            file.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat returned a new descriptor.
+    let scan = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    if legacy_fd_identity(&scan)? != legacy_fd_identity(file)? {
+        return Err(invalid("LiveWall historical directory changed before verification."));
+    }
+    let raw = scan.into_raw_fd();
+    // SAFETY: raw is a live owned directory descriptor. fdopendir takes it
+    // only on success; closedir consumes it after the scan.
+    let stream = unsafe { libc::fdopendir(raw) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so raw remains ours.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        return Err(error);
+    }
+    let result = loop {
+        // SAFETY: Darwin errno is thread-local. Clear it to distinguish EOF
+        // from readdir failure, then inspect the live DIR stream.
+        unsafe { *libc::__error() = 0 };
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            // SAFETY: same thread's errno immediately after readdir.
+            let error = unsafe { *libc::__error() };
+            break if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error)) };
+        }
+        // SAFETY: the returned Darwin dirent is valid until the next
+        // readdir. Inspect only the bounded dot entries, not other names.
+        let entry = unsafe { &*entry };
+        let dot = entry.d_namlen == 1 && entry.d_name[0] == 46 && entry.d_name[1] == 0;
+        let dot_dot = entry.d_namlen == 2 && entry.d_name[0] == 46 && entry.d_name[1] == 46 && entry.d_name[2] == 0;
+        if !dot && !dot_dot {
+            break Err(invalid(
+                "LiveWall library is missing but historical media remains. Restore a verified backup before opening LiveWall.",
+            ));
+        }
+    };
+    // SAFETY: the live stream owns the duplicate descriptor.
+    if unsafe { libc::closedir(stream) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
+}
+
+fn legacy_empty_dir_if_present(parent: &File, name: &CStr) -> io::Result<()> {
+    if let Some(file) = legacy_owned_dir(parent, name)? {
+        let before = file.metadata()?;
+        require_empty_legacy_directory(&file)?;
+        verify_legacy_dir(parent, name, &file, &before)
+    } else {
+        legacy_leaf_absent(parent, name)
+    }
 }
 
 fn create_control(path: &Path) -> io::Result<()> {
@@ -689,6 +846,53 @@ impl ControlLock {
         })
     }
 
+    // Only the ordinary initialized manifest is authority to interpret
+    // historical library state. Do not initialize missing legacy state if
+    // any recognized media, settings or durable transaction evidence remains.
+    // This is a conservative point-in-time owner-lock proof, not a guarantee
+    // against a same-UID legacy writer or proof of historical absence.
+    fn require_empty_legacy_profile(&self) -> io::Result<()> {
+        self.verify()?;
+        crate::storage::owner_only_acl(&self.dir)?;
+        let before = self.dir.metadata()?;
+        if !directory(&before) || before.mode() & 0o7777 != ROOT_MODE {
+            return Err(invalid("LiveWall control root is not owner-only."));
+        }
+        for leaf in [
+            c"library.json",
+            c"manifest.initialized",
+            c"settings.json",
+            c"swap-state.json",
+            c"media-conversion.json",
+            c"privacy-relocation.json",
+            c"artifacts.json",
+            c"artifacts.initialized",
+            c"default-screen-static.json",
+            c"update-installation.json",
+        ] {
+            legacy_leaf_absent(&self.dir, leaf)?;
+        }
+        // A settings-only old profile cannot prove that its former manifest
+        // did not reference other media locations. No settings parser or
+        // selected external root is trusted without the manifest itself.
+        for leaf in [c"Wallpapers", c"Incoming", c"Stills", c"Thumbs", c"Icons", c"Tools", c"Wallpaper Engine"] {
+            legacy_empty_dir_if_present(&self.dir, leaf)?;
+        }
+        if let Some(private) = legacy_owned_dir(&self.dir, c"private")? {
+            let private_before = private.metadata()?;
+            for leaf in [c"Wallpapers", c"Incoming", c"Stills", c"Thumbs"] {
+                legacy_empty_dir_if_present(&private, leaf)?;
+            }
+            verify_legacy_dir(&self.dir, c"private", &private, &private_before)?;
+        } else {
+            legacy_leaf_absent(&self.dir, c"private")?;
+        }
+        if !legacy_dir_stamp_matches(&before, &self.dir.metadata()?) {
+            return Err(invalid("LiveWall historical profile changed during verification."));
+        }
+        self.verify()
+    }
+
     /// Strictly load before any cleanup. The generic historical recovery path
     /// must never replace a missing/corrupt authoritative manifest with defaults.
     pub(crate) fn load(&self) -> io::Result<(Library, Uuid)> {
@@ -709,6 +913,12 @@ impl ControlLock {
                 "LiveWall library manifest is missing. Restore the original library before opening LiveWall.",
             ));
         }
+        let creating_manifest = existing.is_none();
+        if creating_manifest {
+            // Before creating an owner, default manifest or ready marker,
+            // establish actual absence of recognized prior profile evidence.
+            self.require_empty_legacy_profile()?;
+        }
         let library = match existing {
             Some(bytes) => serde_json::from_slice::<Library>(&bytes)
                 .map_err(|_| invalid("LiveWall library manifest is invalid. The original file has been retained; restore a valid backup."))?,
@@ -724,7 +934,19 @@ impl ControlLock {
                 return Err(invalid("LiveWall storage owner record is missing. Restore the original control files."));
             }
             let id = Uuid::new_v4();
-            self.commit(&owner_path, &Owner { id }).map_err(|error| error.cause)?;
+            if creating_manifest {
+                commit_guarded_limit_phases(
+                    &owner_path,
+                    &Owner { id },
+                    || self.require_empty_legacy_profile(),
+                    || self.verify(),
+                    true,
+                    OWNER_LIMIT,
+                )
+                .map_err(|error| error.cause)?;
+            } else {
+                self.commit(&owner_path, &Owner { id }).map_err(|error| error.cause)?;
+            }
             id
         };
         if owner.is_nil()
@@ -735,8 +957,20 @@ impl ControlLock {
         }
         // A new installation gets a durable manifest before a marker that says
         // one must exist. A crash between those writes is recoverable on startup.
-        if !manifest.exists() {
-            self.commit(&manifest, &library).map_err(|error| error.cause)?;
+        if creating_manifest {
+            // Recheck the read-only proof immediately before create-once
+            // publication. Never clobber a manifest that appeared meanwhile.
+            commit_guarded_limit_phases(
+                &manifest,
+                &library,
+                || self.require_empty_legacy_profile(),
+                || self.verify(),
+                true,
+                MANIFEST_LIMIT,
+            )
+            .map_err(|error| error.cause)?;
+        } else if !manifest.exists() {
+            return Err(invalid("LiveWall library manifest disappeared during initialization."));
         }
         if !initialized {
             self.commit(&ready, &Owner { id: owner }).map_err(|error| error.cause)?;
@@ -1866,6 +2100,228 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(guard.load().is_err());
         assert!(std::fs::symlink_metadata(path).is_ok());
+    }
+
+    fn owned_fixture_dirs(root: &Path, relative: &str) -> PathBuf {
+        let mut current = root.to_path_buf();
+        for leaf in relative.split('/') {
+            current.push(leaf);
+            if !current.exists() {
+                fs::DirBuilder::new().mode(ROOT_MODE).create(&current).unwrap();
+            }
+        }
+        current
+    }
+
+    fn assert_no_manifest_initialization(root: &Path) {
+        for leaf in [MANIFEST, OWNER_FILE, READY_FILE] {
+            assert!(fs::symlink_metadata(root.join(leaf)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        }
+    }
+
+    #[test]
+    fn missing_uninitialized_manifest_can_initialize_only_proven_empty_profile() {
+        for precreated in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+            if precreated {
+                for relative in [
+                    "Wallpapers",
+                    "Incoming",
+                    "Thumbs",
+                    "Stills",
+                    "Icons",
+                    "Tools",
+                    "private/Wallpapers",
+                    "private/Incoming",
+                    "private/Thumbs",
+                    "private/Stills",
+                ] {
+                    owned_fixture_dirs(guard.root(), relative);
+                }
+                // The old layout's unindexed marker is not a user library.
+                fs::write(guard.root().join("private/.metadata_never_index"), b"").unwrap();
+            }
+            guard.require_empty_legacy_profile().unwrap();
+            let (library, owner) = guard.load().unwrap();
+            assert_eq!(library, Library::default());
+            assert!(!owner.is_nil());
+            assert_eq!(guard.load().unwrap(), (library, owner));
+            assert!(guard.root().join(MANIFEST).is_file() && guard.root().join(READY_FILE).is_file());
+        }
+    }
+
+    #[test]
+    fn missing_uninitialized_manifest_never_resets_nonempty_legacy_media() {
+        for relative in [
+            "Wallpapers",
+            "private/Wallpapers",
+            "Incoming",
+            "private/Incoming",
+            "Stills",
+            "private/Stills",
+            "Thumbs",
+            "Icons",
+            "Tools",
+            "Wallpaper Engine",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+            let directory = owned_fixture_dirs(guard.root(), relative);
+            let media = directory.join("fixture.bin");
+            fs::write(&media, b"preserve synthetic media").unwrap();
+            let before = fs::symlink_metadata(&media).unwrap();
+            assert!(guard.load().is_err(), "legacy media must refuse initialization");
+            assert_no_manifest_initialization(guard.root());
+            assert_eq!(fs::read(&media).unwrap(), b"preserve synthetic media");
+            assert_eq!(identity(&fs::symlink_metadata(&media).unwrap()), identity(&before));
+        }
+    }
+
+    #[test]
+    fn missing_uninitialized_manifest_never_interprets_settings_or_journal_as_empty() {
+        let old_swap = br#"{"v":1,"mode":"per-space","surfaces":{"":{"space":"","display_id":17,"config":"fixture-opaque","url":"/fixture/original.png","taken_at":"1970-01-01T00:00:00Z"}}}"#;
+        for (leaf, payload) in [
+            ("settings.json", b"{}".as_slice()),
+            (
+                "settings.json",
+                br#"{"copy_added_files":false,"scenes":{"engine_folder":"/fixture/externals"}}"#.as_slice(),
+            ),
+            ("settings.json", b"malformed".as_slice()),
+            ("swap-state.json", old_swap.as_slice()),
+            ("swap-state.json", b"".as_slice()),
+            (ARTIFACT_LEDGER, b"opaque prior ledger".as_slice()),
+            (ARTIFACT_MARKER, b"opaque prior marker".as_slice()),
+            (MEDIA_JOURNAL, b"opaque prior conversion".as_slice()),
+            (PRIVACY_JOURNAL, b"opaque prior privacy journal".as_slice()),
+            (STATIC_SCREEN, b"opaque older desktop state".as_slice()),
+            (INSTALL_MARKER, b"opaque older install state".as_slice()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+            let path = guard.root().join(leaf);
+            fs::write(&path, payload).unwrap();
+            assert!(guard.load().is_err());
+            assert_no_manifest_initialization(guard.root());
+            assert_eq!(fs::read(&path).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn legacy_inventory_refuses_aliases_wrong_types_and_non_owner_only_directories() {
+        use std::os::unix::fs::symlink;
+
+        for kind in [
+            "media-link",
+            "private-link",
+            "dangling-link",
+            "media-file",
+            "wide-mode",
+            "hardlinked-media",
+            "settings-link",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+            let foreign = owned_fixture_dirs(temp.path(), "foreign");
+            let sentinel = foreign.join("sentinel");
+            fs::write(&sentinel, b"foreign sentinel").unwrap();
+            let library_media = guard.root().join("Wallpapers");
+            match kind {
+                "media-link" => symlink(&foreign, &library_media).unwrap(),
+                "private-link" => symlink(&foreign, guard.root().join("private")).unwrap(),
+                "dangling-link" => symlink(temp.path().join("absent"), &library_media).unwrap(),
+                "media-file" => fs::write(&library_media, b"unclassified").unwrap(),
+                "wide-mode" => {
+                    fs::DirBuilder::new().mode(0o700).create(&library_media).unwrap();
+                    fs::set_permissions(&library_media, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                "hardlinked-media" => {
+                    owned_fixture_dirs(guard.root(), "Wallpapers");
+                    fs::hard_link(&sentinel, library_media.join("hardlink")).unwrap();
+                }
+                "settings-link" => symlink(&sentinel, guard.root().join("settings.json")).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(guard.load().is_err());
+            assert_no_manifest_initialization(guard.root());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"foreign sentinel");
+            if kind == "media-file" {
+                assert_eq!(fs::read(library_media).unwrap(), b"unclassified");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_inventory_repeated_scans_never_reuse_a_directory_eof() {
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let directory = owned_fixture_dirs(guard.root(), "Wallpapers");
+        let file = legacy_owned_dir(&guard.dir, c"Wallpapers").unwrap().unwrap();
+        require_empty_legacy_directory(&file).unwrap();
+        require_empty_legacy_directory(&file).unwrap();
+        let media = directory.join("late-fixture.png");
+        fs::write(&media, b"late synthetic media").unwrap();
+        assert!(require_empty_legacy_directory(&file).is_err());
+        assert_eq!(fs::read(media).unwrap(), b"late synthetic media");
+        assert_no_manifest_initialization(guard.root());
+    }
+
+    #[test]
+    fn legacy_inventory_directory_replacement_invalidates_held_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let original = owned_fixture_dirs(guard.root(), "Wallpapers");
+        let file = legacy_owned_dir(&guard.dir, c"Wallpapers").unwrap().unwrap();
+        let before = file.metadata().unwrap();
+        require_empty_legacy_directory(&file).unwrap();
+        fs::rename(&original, guard.root().join("parked-wallpapers")).unwrap();
+        owned_fixture_dirs(guard.root(), "Wallpapers");
+        assert!(verify_legacy_dir(&guard.dir, c"Wallpapers", &file, &before).is_err());
+        assert_no_manifest_initialization(guard.root());
+    }
+
+    #[test]
+    fn legacy_manifest_probe_rechecks_exact_absence_and_root_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let guard = ControlLock::acquire(&root).unwrap();
+        guard.require_empty_legacy_profile().unwrap();
+        let manifest = guard.root().join(MANIFEST);
+        fs::write(&manifest, b"appeared during migration").unwrap();
+        assert!(guard.require_empty_legacy_profile().is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), b"appeared during migration");
+        let parked = temp.path().join("parked");
+        fs::rename(guard.root(), &parked).unwrap();
+        owned_fixture_dirs(temp.path(), "control");
+        fs::write(root.join("sentinel"), b"replacement root").unwrap();
+        assert!(guard.load().is_err());
+        assert_no_manifest_initialization(&root);
+        assert_eq!(fs::read(root.join("sentinel")).unwrap(), b"replacement root");
+        assert_eq!(fs::read(parked.join(MANIFEST)).unwrap(), b"appeared during migration");
+    }
+
+    #[test]
+    fn valid_old_manifest_with_media_loads_without_rewriting_legacy_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let media_dir = owned_fixture_dirs(guard.root(), "Wallpapers");
+        let id = Uuid::new_v4();
+        let media = media_dir.join(format!("{id}.png"));
+        fs::write(&media, b"synthetic path inventory").unwrap();
+        let legacy = serde_json::json!({
+            "v":1,"items":[{"id":id,"kind":"image","path":media,"title":"Fixture","added_at":"1970-01-01T00:00:00Z"}],
+            "folders":[],"placement":{"spaces":{"":{"item":id}}}
+        });
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let manifest = guard.root().join(MANIFEST);
+        fs::write(&manifest, &bytes).unwrap();
+        let (library, owner) = guard.load().unwrap();
+        assert_eq!(library.items.len(), 1);
+        assert_eq!(library.items[0].id, id);
+        assert_eq!(library.placement.spaces.get("").unwrap().item, Some(id));
+        assert!(!owner.is_nil());
+        assert_eq!(fs::read(manifest).unwrap(), bytes);
+        assert_eq!(fs::read(media).unwrap(), b"synthetic path inventory");
     }
 
     #[test]

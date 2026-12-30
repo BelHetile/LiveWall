@@ -260,8 +260,19 @@ fn private_calendar_projection_and_stale_mutations_do_not_disclose_slot_or_membe
 #[test]
 #[ignore = "native disposable profile; no wallpaper, login item, global time or actual application pause settings are changed"]
 fn settings_rule_tint_and_workshop_preferences_are_atomic_and_persist_across_locale_restart() {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let app = Sandbox::new("phase2-settings");
     std::fs::create_dir_all(app.data_dir()).unwrap();
+    // This is a new disposable legacy profile, not an unknown missing library.
+    let mut manifest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(app.data_dir().join("library.json"))
+        .unwrap();
+    std::io::Write::write_all(&mut manifest, br#"{"v":1,"items":[],"folders":[],"placement":{}}"#).unwrap();
+    drop(manifest);
     std::fs::write(app.data_dir().join("settings.json"), br#"{"appearance":{"wallpaper_tint":"theme"},"volume":0.5}"#)
         .unwrap();
     app.launch();

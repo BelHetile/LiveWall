@@ -148,6 +148,8 @@ def prepare(count: int, kind: str) -> None:
         directory = root / name
         directory.mkdir(mode=0o700)
         need(owned_directory(directory), "unexpected fixture subdirectory permissions")
+    # Explicit empty v1 manifest in this exclusive synthetic profile.
+    owned_file(root / "data" / "library.json", json_bytes({"v": 1, "items": [], "folders": [], "placement": {}}))
     owned_file(root / "data" / "settings.json", json_bytes(fixture_settings(kind)))
     owned_file(root / "destination" / "sentinel.txt", b"Synthetic unrelated destination sentinel; keep unchanged.\n")
     variants = [synthetic_png(i) for i in range(16)]

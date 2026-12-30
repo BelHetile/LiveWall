@@ -83,6 +83,16 @@ impl Sandbox {
         let data = self.data_dir();
         std::fs::create_dir_all(&data).unwrap();
         assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
+        // Settings-only state is not evidence of a fresh ordinary profile.
+        // Seed an explicit empty v1 manifest in this new disposable root.
+        let mut manifest = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(data.join("library.json"))
+            .expect("new disposable library");
+        manifest.write_all(b"{\"v\":1,\"items\":[],\"folders\":[],\"placement\":{}}\n").unwrap();
+        drop(manifest);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
