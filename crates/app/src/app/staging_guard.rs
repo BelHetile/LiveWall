@@ -299,6 +299,18 @@ mod tests {
     }
 
     #[test]
+    fn exact_explicit_empty_fixture_manifest_is_valid_without_creating_data() {
+        let bytes = br#"{"v":1,"items":[],"folders":[],"placement":{}}"#;
+        let library: Library = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(library, Library::default());
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("uncreated-data");
+        let paths = Paths::at(data.clone());
+        assert!(validate_library(&paths, &library).is_ok());
+        assert!(!data.exists());
+    }
+
+    #[test]
     fn legacy_fixture_metadata_is_validated_without_external_or_private_authority() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().join("data"));

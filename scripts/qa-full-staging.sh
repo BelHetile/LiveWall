@@ -124,6 +124,9 @@ marker={'protocol':2,'nonce':nonce,'bundle_id':bid,'feed':feed,'public_key':pub,
 if policy == 'fresh-archive-v1': marker['offer_policy']=policy
 elif policy != 'baseline': raise ValueError('Unknown staging offer policy')
 with open(p,'x') as out: json.dump(marker,out,separators=(',',':'),sort_keys=True)
+# This new, sealed synthetic fixture has an explicit empty v1 manifest.
+# Never infer emptiness from missing library bytes in an ordinary profile.
+with (data/'library.json').open('x') as out: json.dump({'v':1,'items':[],'folders':[],'placement':{}},out,separators=(',',':'))
 settings={'copy_added_files':True,'open_library_at_launch':True,'language':'en','auto_rotate':False,'launch_at_login':False,'optimize_on_import':False,'hotkeys':{k:None for k in ('next','previous','pause','mute','random','volume_up','volume_down','lock')},'muted':True,'volume':0,'scenes':{'engine_folder':None,'steam_account':None,'listen':False}}
 with (data/'settings.json').open('x') as out: json.dump(settings,out,separators=(',',':'))
 def chunk(kind,payload): return struct.pack('>I',len(payload))+kind+payload+struct.pack('>I',zlib.crc32(kind+payload)&0xffffffff)
