@@ -29,11 +29,10 @@ use objc2_image_io::{
 use super::settings::{add_input, dictionary, new_writer, video_input};
 use super::{Codec, Progress, cancel_writing, finish_writing, writer_error};
 use crate::cf::{cf_f64, cf_file_url, downcast_dict};
+use crate::engine::gif::delay_seconds;
 use crate::media::TranscodeError;
 use crate::media::av::{CM_TIMESCALE, image_size, thumbnail_options};
-use crate::media::plan::{
-    Audio, GIF_DEFAULT_DELAY, GIF_MIN_DELAY, GifPlan, VideoPlan, bitrate, even, scale_dims,
-};
+use crate::media::plan::{Audio, GIF_DEFAULT_DELAY, GifPlan, VideoPlan, bitrate, even, scale_dims};
 
 struct Gif {
     source: CFRetained<CGImageSource>,
@@ -208,14 +207,12 @@ fn frame_delay(source: &CGImageSource, index: usize) -> f64 {
     let Some(gif) = downcast_dict(Some(&gif)) else {
         return GIF_DEFAULT_DELAY;
     };
-    let delay = cf_f64(
+    let unclamped = cf_f64(
         gif.get(unsafe { kCGImagePropertyGIFUnclampedDelayTime })
             .as_deref(),
-    )
-    .or_else(|| cf_f64(gif.get(unsafe { kCGImagePropertyGIFDelayTime }).as_deref()));
-    return delay
-        .filter(|value| *value > 0.0)
-        .map_or(GIF_DEFAULT_DELAY, |value| value.max(GIF_MIN_DELAY));
+    );
+    let delay = cf_f64(gif.get(unsafe { kCGImagePropertyGIFDelayTime }).as_deref());
+    return delay_seconds(unclamped, delay);
 }
 
 fn thumbnail(
