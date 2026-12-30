@@ -384,12 +384,16 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.wind_down();
+        quit(self.mtm);
+    }
+
+    fn wind_down(&mut self) {
         if !crate::dev::isolated() {
             self.engine.restore_desktop();
             process::kill_all();
         }
         crate::ui::dismiss_sheets();
-        quit(self.mtm);
     }
 
     fn sync_menu(&self) {
@@ -490,8 +494,13 @@ impl App {
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
-pub fn terminating() -> bool {
-    return TERMINATING.load(Ordering::SeqCst);
+pub fn prepare_to_quit() -> bool {
+    if TERMINATING.load(Ordering::SeqCst) {
+        return true;
+    }
+    let ready = with(App::wind_down).is_some();
+    TERMINATING.store(ready, Ordering::SeqCst);
+    return ready;
 }
 
 fn quit(mtm: MainThreadMarker) {

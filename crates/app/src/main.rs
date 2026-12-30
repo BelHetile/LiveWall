@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use livewall::{
-    App, BindOutcome, Event, Paths, cleanup, install, post, prepare, proto, serve, terminating, ui,
+    App, BindOutcome, Event, Paths, cleanup, install, post, prepare, prepare_to_quit, proto, serve,
+    ui,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -38,7 +39,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _application: &NSApplication) -> NSApplicationTerminateReply {
-            if terminating() {
+            if prepare_to_quit() {
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 post(Event::Quit);

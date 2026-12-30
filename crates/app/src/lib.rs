@@ -24,7 +24,7 @@ mod style;
 mod tools;
 pub mod ui;
 
-pub use app::{App, Event, install, post, terminating};
+pub use app::{App, Event, install, post, prepare_to_quit};
 pub use i18n::{Arg, Catalog};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
 pub use paths::Paths;
