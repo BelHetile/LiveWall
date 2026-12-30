@@ -4,6 +4,20 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.0] - Unreleased
+
+Draft entry. The final feature list, validation and release date will be recorded
+for the approved release candidate. Production in-app update installation is
+not enabled in this draft.
+
+### Upgrade notes
+- LiveWall 2.3.0 does not support in-app updates; the first transition requires
+  manual installation. Preserve a verified backup of library, settings, media
+  and original-wallpaper recovery evidence first. If restoration is unresolved
+  or uncertain, do not quit or replace the running legacy app; seek recovery
+  guidance before proceeding.
+- Separate Lock Screen and multi-display operation are not independently verified.
+
 ## [2.3.0] - 2026-12-28
 
 ### Added
