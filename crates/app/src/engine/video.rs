@@ -140,8 +140,12 @@ impl VideoNode {
     }
 
     pub fn apply_playback(&mut self, playing: bool, muted: bool, volume: f32, speed: f32) {
+        let retimed = self.playing && playing && speed.to_bits() != self.speed.to_bits();
         self.speed = speed;
         unsafe {
+            if retimed {
+                self.player.setRate(speed);
+            }
             self.player.setMuted(muted);
             self.player.setVolume(volume.clamp(0.0, 1.0));
         }
