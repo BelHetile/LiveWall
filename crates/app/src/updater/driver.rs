@@ -513,6 +513,13 @@ impl<R: Copy> Flow<R> {
         !self.uncertain && self.active.is_some_and(|cycle| cycle.generation == generation)
     }
 
+    fn exact_phase_token(&self, generation: u64, phase: Phase, token: R) -> bool
+    where
+        R: PartialEq,
+    {
+        self.current(generation) && self.active.is_some_and(|cycle| cycle.phase == phase && cycle.token == Some(token))
+    }
+
     fn can_reserve(&self, generation: u64) -> bool {
         self.current(generation)
             && self.active.is_some_and(|cycle| cycle.phase == Phase::Offer && cycle.token.is_none())
@@ -604,7 +611,7 @@ impl<R: Copy> Flow<R> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Token {
     App(UpdateReservation),
     #[cfg(feature = "test-support")]
@@ -990,10 +997,12 @@ impl Gate {
             .active
             .filter(|cycle| cycle.generation == generation && cycle.phase == Phase::Reserved)
             .and_then(|cycle| cycle.token);
-        let current = self.flow.borrow().current(generation);
+        let current =
+            token.is_some_and(|token| self.flow.borrow().exact_phase_token(generation, Phase::Reserved, token));
         let ready = current
             && matches!(token, Some(Token::App(reservation)) if app::update_reservation_ready(reservation, false));
-        let ready = ready && self.flow.borrow().current(generation);
+        let ready = ready
+            && token.is_some_and(|token| self.flow.borrow().exact_phase_token(generation, Phase::Reserved, token));
         if !ready {
             self.refuse_matching_production(generation, token);
         }
@@ -1006,7 +1015,9 @@ impl Gate {
         let token = self.flow.borrow().prepared_token(generation);
         let authorized = self.flow.borrow().can_retry_install(generation);
         let ready = authorized && self.final_ready(generation, true);
-        let ready = ready && self.flow.borrow().current(generation);
+        let ready = ready
+            && token
+                .is_some_and(|token| self.flow.borrow().exact_phase_token(generation, Phase::FinalAuthorized, token));
         if authorized && !ready {
             self.refuse_matching_production(generation, token);
         }
@@ -1026,7 +1037,9 @@ impl Gate {
             Some(Token::Disposable) => self.test_ready.get(),
             None => false,
         };
-        let authorized = allowed && self.flow.borrow_mut().authorize(generation);
+        let same_token_and_phase = allowed
+            && token.is_some_and(|token| self.flow.borrow().exact_phase_token(generation, Phase::MayBePrepared, token));
+        let authorized = same_token_and_phase && self.flow.borrow_mut().authorize(generation);
         if !authorized {
             self.refuse_matching_production(generation, token);
         }
@@ -1572,6 +1585,29 @@ mod tests {
         assert!(flow.reserve(flow.generation, 4));
         assert_eq!(flow.terminal(0), Some(4));
         assert_eq!(flow.terminal(0), None);
+    }
+
+    #[test]
+    fn exact_phase_and_token_are_required_after_a_same_generation_state_change() {
+        let mut flow = Flow::default();
+        assert!(flow.begin(0));
+        let generation = flow.generation;
+        assert!(flow.reserve(generation, 9));
+        assert!(flow.exact_phase_token(generation, Phase::Reserved, 9));
+        assert!(!flow.exact_phase_token(generation, Phase::Reserved, 8));
+        assert!(!flow.exact_phase_token(generation + 1, Phase::Reserved, 9));
+        flow.prepared();
+        assert!(flow.current(generation));
+        assert!(!flow.exact_phase_token(generation, Phase::Reserved, 9));
+        assert!(flow.exact_phase_token(generation, Phase::MayBePrepared, 9));
+        assert!(flow.authorize(generation));
+        assert!(flow.exact_phase_token(generation, Phase::FinalAuthorized, 9));
+        flow.installed();
+        assert!(flow.current(generation));
+        assert!(!flow.exact_phase_token(generation, Phase::FinalAuthorized, 9));
+        assert!(flow.exact_phase_token(generation, Phase::Installed, 9));
+        flow.uncertain = true;
+        assert!(!flow.exact_phase_token(generation, Phase::Installed, 9));
     }
 
     #[test]
