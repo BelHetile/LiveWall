@@ -2698,8 +2698,8 @@
 	<string>Локальный предпросмотр блокировки использует сохранённые обои по умолчанию</string>
 	<key>Independent playlist assignment on this display is unavailable.</key>
 	<string>Независимое назначение плейлиста на этот экран недоступно.</string>
-	<key>Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged.</key>
-	<string>В проверенном многоэкранном режиме длина большей стороны буфера изображения ограничена 1448 пикселями, а переходы отключены. Рендеринг на одном экране не меняется.</string>
+	<key>The multi-display live-rendering policy limits the longest artwork backing edge to 1448 pixels and disables transitions. Check each display's live overlay status below. Single-display rendering is unchanged.</key>
+	<string>В многоэкранном режиме живых обоев длина большей стороны буфера изображения ограничена 1448 пикселями, а переходы отключены. Состояние живых обоев на каждом экране указано ниже. Рендеринг на одном экране не меняется.</string>
 	<key>Default Wallpaper</key>
 	<string>Обои по умолчанию</string>
 	<key>Set Default Wallpaper (preserve individual overrides)</key>

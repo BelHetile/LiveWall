@@ -76,8 +76,10 @@ cd LiveWall
 ## Features
 
 - **Wallpapers:** videos (mp4, mov, m4v, webm, mkv), animated GIFs and images (png, jpg, heic, webp, tiff, bmp),
-  below the desktop icons on every Space, including full-screen app Spaces. One wallpaper for all desktops, or a
-  different one per desktop (keys 1–9 in the library, ` for all).
+  below the desktop icons on supported Spaces, including full-screen app Spaces when eligible. Choose one wallpaper
+  for all desktops or a different one per desktop on the primary display (keys 1–9 in the library, ` for all).
+  Live rendering depends on display/Space topology and material support; the limited multi-display path supports
+  eligible public images and GIFs, not arbitrary wallpaper types or independent secondary-display playlists.
 - **Wallpaper Engine:** search the Workshop in the app, download scenes, videos and web wallpapers, and play them
   natively, without Windows or a virtual machine ([details](#wallpaper-engine)).
 - **Library:** add files and folders with a button or by dropping them on the library or the Dock icon (files are
@@ -319,11 +321,15 @@ does not downgrade. If you need an older release, use this version to make manag
 older-compatible library manifest and media from backup before opening that release. Do not edit the manifest
 or storage marker to force compatibility, and do not assume the previous media directory alone is a manifest backup.
 
-A library may also contain saved monitor-specific placement records (`placement.display_targets`). This version
-preserves those dormant records but does not yet expose new per-monitor assignment controls or a native system
-wallpaper setter for them. Older versions can silently discard the new records on save. Keep a verified
-compatible manifest and media backup before opening an older release. Use the version that created the records
-to edit them; resetting primary desktops does not erase every monitor's saved placement.
+A library may also contain saved monitor-specific placement records (`placement.display_targets`). When display
+and Space topology, the source and persistence can be verified, the Library wallpaper menu offers checked saved
+assignments for individual displays and desktops for eligible public images and GIFs. These are LiveWall's logical
+live-wallpaper assignments, not native macOS system wallpaper or independent Lock Screen setters. A saved
+assignment is not proof that its live overlay is attached; check each display's live overlay status in Display
+Inventory. Unverified destinations and unsupported materials are refused. Physical multi-display operation has
+not yet been validated. Older versions can silently discard the records on save. Keep a verified compatible
+manifest and media backup before opening an older release; use a compatible version to edit them. Resetting
+primary desktops does not erase every monitor's saved placement.
 
 **Change storage location.** In **Settings → General → Library → Location → Change…**, choose an existing folder
 outside LiveWall's storage. LiveWall reviews the exact new child directory, managed media size, and free space

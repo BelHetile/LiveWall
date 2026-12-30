@@ -392,7 +392,7 @@ impl Inventory {
             lines.push((tr(native_reason(reason)), false));
         }
         if self.connected.is_some_and(|count| count > 1) && self.monitors.iter().any(|monitor| monitor.live.is_some()) {
-            lines.push((tr("Verified multi-display live mode limits the longest artwork backing edge to 1448 pixels and disables transitions. Single-display rendering is unchanged."), false));
+            lines.push((tr("The multi-display live-rendering policy limits the longest artwork backing edge to 1448 pixels and disables transitions. Check each display's live overlay status below. Single-display rendering is unchanged."), false));
         }
         if !self.scoped.is_empty() {
             lines
