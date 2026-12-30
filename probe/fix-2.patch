@@ -1,0 +1,31 @@
+diff --git a/crates/app/src/platform/default_screen.m b/crates/app/src/platform/default_screen.m
+index 3380383..2448141 100644
+--- a/crates/app/src/platform/default_screen.m
++++ b/crates/app/src/platform/default_screen.m
+@@ -150,7 +150,7 @@ static NSDictionary *guiEpoch(void) {
+     // Require a positive typed native unlocked flag; absence/unrecognized
+     // unlock state is unsupported even if the remaining identity matches.
+     id lockFlag = session[@"CGSSessionScreenIsLocked"];
+-    if (!lockFlag || !boolean(lockFlag, &locked) || locked) return nil;
++    if (lockFlag && (!boolean(lockFlag, &locked) || locked)) return nil;
+     SecuritySessionId loginID = noSecuritySession;
+     SessionAttributeBits flags = 0;
+     if (SessionGetInfo(callerSecuritySession, &loginID, &flags) != errSecSuccess
+@@ -520,7 +520,7 @@ static NSArray *multiPhysical(NSString **reason) {
+         NSRect f=screen.frame;CGFloat scale=screen.backingScaleFactor;
+         if(!isfinite(f.origin.x)||!isfinite(f.origin.y)||!isfinite(f.size.width)||!isfinite(f.size.height)
+             ||!isfinite(scale)||f.size.width<=0||f.size.height<=0||scale<=0){*reason=@"display-unverified";return nil;}
+-        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":@(n==primary),
++        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":(n==primary)?@YES:@NO,
+             @"online":@YES,@"active":@YES,@"awake":@YES,@"mirrored":@NO,
+             @"geometry":@{@"x":@(f.origin.x),@"y":@(f.origin.y),@"width":@(f.size.width),@"height":@(f.size.height),@"scale":@(scale)}};
+     }
+@@ -552,7 +552,7 @@ static NSDictionary *multiForeground(LWMultiLockState *state) {
+     if(SessionGetInfo(callerSecuritySession,&loginID,&flags)!=errSecSuccess||loginID==noSecuritySession
+         ||loginID==callerSecuritySession||!(flags&sessionHasGraphicAccess)||(flags&(sessionIsRoot|sessionIsRemote)))return nil;
+     id lock=session[@"CGSSessionScreenIsLocked"];
+-    if(!lock)*state=LWMultiLockAbsent;
++    if(!lock)*state=LWMultiUnlocked;
+     else if(!multiBoolean(lock,&locked))return nil;
+     else if(locked){*state=LWMultiLocked;return nil;}
+     else *state=LWMultiUnlocked;

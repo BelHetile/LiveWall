@@ -53,6 +53,7 @@ return found
 AS
 }
 prepare() {
+  [ -e "$run/ready" ] && return
   echo "=== tools and fixtures"
   for one in flash look post facts; do swiftc -O "probe/$one.swift" -o "$run/$one" 2>&1 | grep error; done
   clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework Foundation probe/second.m -o "$run/second" 2>&1 | grep error
@@ -67,7 +68,7 @@ prepare() {
   cp "$run/green.png" probe/clock/preview.png
   mkdir -p "$run/old" "$run/new"
   gh release download v2.3.0 -p LiveWall-macOS.zip -D "$run" --clobber && ditto -x -k "$run/LiveWall-macOS.zip" "$run/old"
-  ditto -x -k app-new/LiveWall-macOS.zip "$run/new"
+  gh run download 52766613132 -n app-new -D app-new && ditto -x -k app-new/LiveWall-macOS.zip "$run/new"; touch "$run/ready"
   ls "$run" "$run/old" "$run/new" | tr '\n' ' '; echo
 }
 logs() { log show --last "$1" --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | tail -"$2"; ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i livewall; }

@@ -12,7 +12,7 @@ cost() {
   printf '%-34s LiveWall %6s  screen %6s  decoder %6s  pages %6s  of %s s; %s\n' "$1" "$(less "$(seconds "$(pid)")" "$a")" "$(less "$(seconds "$(servers)")" "$b")" "$(less "$(seconds "$(decoders)")" "$c")" "$(less "$(seconds "$(pages)")" "$d")" "$2" "$(memory)"
 }
 apply() { ctl apply --item "$1" --target default "${@:2}" >/dev/null; }
-mkdir -p "$run/many"; for n in $(seq 150); do cp "$run/green.png" "$run/many/m$n.png"; done
+mkdir -p "$run/many"; for n in $(seq 100 599); do cp "$run/green.png" "$run/many/m$n.png"; done
 measure() {
   v="$1"; echo; echo "################ $v"
   use "$v"; fresh; local t; t=$(clock); start; echo "first start: $(less "$(clock)" "$t") s"; sleep 6
@@ -32,11 +32,11 @@ measure() {
   for turn_ in $(seq 15); do for one in $ids; do ctl apply --item "$one" --target default -t fade --duration 0.2 >/dev/null; sleep 0.35; done; [ $((turn_ % 5)) = 0 ] && echo "  after $((turn_ * 8)): $(memory), LiveWall $(less "$(seconds "$(pid)")" "$a") s"; done
   apply "$(titled green)"; sleep 10; echo "settled on a picture: $(memory)"
   sudo leaks "$(pid)" 2>/dev/null | grep -E 'leaks for|total leaked' | head -2
-  t=$(clock); ctl library add "$run"/many/*.png >/dev/null; for _ in $(seq 240); do [ "$(ctl library list | json "len(data['items'])")" -ge 158 ] 2>/dev/null && break; sleep 0.5; done; echo "150 pictures added in $(less "$(clock)" "$t") s; $(memory)"
-  sleep 5; a=$(seconds "$(pid)"); for _ in $(seq 60); do ctl set-item "$(titled busy)" --volume 0.5 >/dev/null; done; echo "60 small changes of a wallpaper: $(less "$(seconds "$(pid)")" "$a") s"
-  open "$app"; sleep 5; a=$(seconds "$(pid)"); for _ in $(seq 60); do ctl toggle-pause >/dev/null; done; sleep 1; echo "60 pauses with the library of 158 open: $(less "$(seconds "$(pid)")" "$a") s; $(memory)"; shot "$v-library"
-  cost "library of 158 open, a picture" 15
-  stop; t=$(clock); start; echo "start with 158 wallpapers: $(less "$(clock)" "$t") s"; sleep 5; echo "$(memory)"; stop
+  t=$(clock); for part in 1 2 3 4 5; do ctl library add "$run"/many/m$part*.png >/dev/null; done; for _ in $(seq 240); do [ "$(ctl library list | json "len(data['items'])")" -ge 508 ] 2>/dev/null && break; sleep 0.5; done; echo "500 pictures added in $(less "$(clock)" "$t") s; $(memory)"
+  local one; one=$(titled busy); change() { a=$(seconds "$(pid)"); t=$(clock); for _ in $(seq 40); do ctl set-item "$one" --volume 0.5 >/dev/null; done; sleep 1; echo "40 small changes, $1: CPU $(less "$(seconds "$(pid)")" "$a") s, took $(less "$(clock)" "$t") s; $(memory)"; }; sleep 15; change "library of 508 hidden"
+  open "$app"; sleep 8; change "library of 508 open"; a=$(seconds "$(pid)"); for _ in $(seq 60); do ctl toggle-pause >/dev/null; done; sleep 1; echo "60 pauses with the library of 508 open: $(less "$(seconds "$(pid)")" "$a") s; $(memory)"; shot "$v-library"
+  cost "library of 508 open, a picture" 15
+  stop; t=$(clock); start; echo "start with 508 wallpapers: $(less "$(clock)" "$t") s"; sleep 5; echo "$(memory)"; stop
 }
-for v in old new old new; do measure "$v"; done
+for v in old fix3; do measure "$v"; done
 logs 5m 3

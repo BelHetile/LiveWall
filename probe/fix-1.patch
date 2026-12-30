@@ -1,0 +1,13 @@
+diff --git a/crates/app/src/platform/default_screen.m b/crates/app/src/platform/default_screen.m
+index 3380383..9824f43 100644
+--- a/crates/app/src/platform/default_screen.m
++++ b/crates/app/src/platform/default_screen.m
+@@ -520,7 +520,7 @@ static NSArray *multiPhysical(NSString **reason) {
+         NSRect f=screen.frame;CGFloat scale=screen.backingScaleFactor;
+         if(!isfinite(f.origin.x)||!isfinite(f.origin.y)||!isfinite(f.size.width)||!isfinite(f.size.height)
+             ||!isfinite(scale)||f.size.width<=0||f.size.height<=0||scale<=0){*reason=@"display-unverified";return nil;}
+-        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":@(n==primary),
++        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":(n==primary)?@YES:@NO,
+             @"online":@YES,@"active":@YES,@"awake":@YES,@"mirrored":@NO,
+             @"geometry":@{@"x":@(f.origin.x),@"y":@(f.origin.y),@"width":@(f.size.width),@"height":@(f.size.height),@"scale":@(scale)}};
+     }

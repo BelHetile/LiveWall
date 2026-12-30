@@ -1,61 +1,45 @@
 #!/bin/bash
-# What happens to people who come from 2.3.0.
+# People who come from 2.3.0 with a video on the desktop, and which setting makes the new version fall.
 source probe/common.sh
 prepare
 folder_of() { ctl folder create "$1" | json "data.get('id') or data"; }
-old_library() {
-  use old; fresh; start; sleep 2
-  ctl settings set '{"optimize_on_import":false,"open_library_at_launch":false,"auto_rotate":true,"rotate_minutes":17,"volume":0.4,"transition":{"kind":"wave"},"scenes":{"listen":false}}' >/dev/null
-  ctl library add "$run"/{green,red}.png "$run"/{blue,gold,busy}.mp4 "$run/anim.gif" "$root/probe/clock" "$root/probe/drag" >/dev/null; sleep 4
-  nature=$(folder_of Nature); ctl library move "$(titled green)" --folder "$nature" >/dev/null
-  ctl set-item "$(titled blue)" --speed 1.5 >/dev/null; ctl item-hotkey "$(titled red)" ctrl+opt+1 >/dev/null; ctl library rename "$(titled gold)" --title "Моё золото" >/dev/null
-  for one in green blue busy red; do ctl apply --item "$(titled $one)" --target default >/dev/null; sleep 3; done
+storage() { ctl storage status | json "'jobs idle %s, phase %s' % (data.get('media-jobs-idle'), data.get('phase'))"; }
+files() { (cd "$support" && find . -type f | grep -v -E 'Thumbs|Tools|Wallpapers/' | sort | tr '\n' ' '); echo; }
+
+echo; echo "################ 2.3.0 left with a video on the desktop"
+use old; fresh; start; sleep 2
+ctl settings set '{"optimize_on_import":false,"open_library_at_launch":false,"transition":{"kind":"none"},"scenes":{"listen":false},"muted":true}' >/dev/null
+ctl library add "$run"/{green,red}.png "$run"/{blue,gold,busy}.mp4 "$run/anim.gif" "$root/probe/clock" >/dev/null; sleep 4
+for one in green blue busy; do ctl apply --item "$(titled $one)" --target default >/dev/null; sleep 4; done
+echo "2.3.0: $(look); $(windows)"; stop; sleep 1; echo "files after quitting: $(files)"
+use fix3; start; sleep 6; conceal; echo "after the upgrade: $(look); windows $(windows); now $(now)"; echo "files: $(files)"
+echo "delete one that was never shown: $(ctl library remove "$(titled gold)" | head -c 300)"
+echo "delete one that was shown before: $(ctl library remove "$(titled blue)" | head -c 300)"
+echo "delete the one on the desktop: $(ctl library remove "$(titled busy)" | head -c 300)"; sleep 2; echo "now $(now); $(look)"
+secret=$(folder_of Secret); echo "move to a folder: $(ctl library move "$(titled red)" --folder "$secret" | head -c 200)"; echo "lock it: $(ctl folder lock "$secret" --locked true | head -c 300)"
+echo "storage before a rotation: $(storage)"; echo "rotate: $(ctl rotate "$(titled green)" | head -c 80)"; for wait in 5 30; do sleep $wait; echo "  $wait s later: $(storage)"; done
+stop; start; sleep 6; echo "after a restart: $(storage); $(look); now $(now)"; stop; sleep 1; echo "after quitting: $(look); $(pictures)"
+
+echo; echo "################ which setting makes it fall"
+trial() {
+  local v="$1" name="$2" settings="$3" before after reply
+  pgrep -x LiveWall >/dev/null && stop
+  fresh; mkdir -p "$support"; chmod 700 "$support"
+  printf '{"v":1,"items":[],"folders":[],"placement":{}}\n' > "$support/library.json"; [ -n "$settings" ] && echo "$settings" > "$support/settings.json"; chmod 600 "$support"/*.json
+  open "$app" --stderr "$out/stderr-$v-$name.txt"; for _ in $(seq 40); do ctl status >/dev/null && break; sleep 0.25; done
+  reply=$(ctl library add "$run/green.png" | head -c 90); sleep 3; before=$(pgrep -x LiveWall | head -1)
+  echo "$v, $name: $( [ -n "$before" ] && echo alive || echo GONE ); $reply"; [ -s "$out/stderr-$v-$name.txt" ] && head -c 700 "$out/stderr-$v-$name.txt"
 }
-facts_of() {
-  ctl library list | json "json.dumps(data, sort_keys=True, indent=1, ensure_ascii=False)" > "$run/library-$1.txt"
-  ctl settings get | json "json.dumps(data, sort_keys=True, indent=1)" > "$run/settings-$1.txt"
-}
-tree() { (cd "$support" && find . -type f | grep -v -E 'Thumbs|Tools' | sort | head -60); }
-why() { log show --last 1m --info --style compact --predicate 'subsystem == "io.github.belhetile.livewall"' | grep -v 'takeover' | tail -4 | cut -c1-400; }
-
-echo; echo "################ a clean 2.3.0, then 2.4.0"
-old_library; facts_of before; echo "before: $(look); $(windows)"; stop; sleep 1; echo "files:"; tree; cp -R "$support" "$run/kept-2.3.0"
-echo "--- the command of the README, while 2.3.0 is installed"; bash scripts/install.sh 2>&1 | tail -6
-use new; start; sleep 5; conceal; shot upgrade-1
-echo "after: $(look); windows $(windows); now $(now)"; facts_of after
-echo "library, what is different:"; diff "$run/library-before.txt" "$run/library-after.txt" | grep -E '^[<>]' | sort | uniq -c | sort -rn | head -40
-echo "settings, what is different:"; diff "$run/settings-before.txt" "$run/settings-after.txt" | head -40
-echo "--- deleting a wallpaper of 2.3.0 that is not on the desktop"; echo "$(ctl library remove "$(titled busy)" | head -c 400)"
-echo "--- a folder made private with a wallpaper of 2.3.0 in it"
-secret=$(folder_of Secret); echo "move: $(ctl library move "$(titled blue)" --folder "$secret" | head -c 300)"; echo "lock: $(ctl folder lock "$secret" --locked true | head -c 400)"
-echo "--- the same with a wallpaper added now"
-cp "$run/red.png" "$run/late.png"; ctl library add "$run/late.png" >/dev/null; sleep 2; echo "delete: $(ctl library remove "$(titled late)" | head -c 300)"
-echo "--- rotating a picture of 2.3.0, then moving the library"
-echo "rotate: $(ctl rotate "$(titled green)" | head -c 300)"; sleep 4; mkdir -p "$run/disk"
-plan=$(ctl storage plan "$run/disk"); echo "plan: $(echo "$plan" | head -c 500)"; sleep 2
-echo "status: $(ctl storage status | head -c 700)"; id=$(ctl storage status | json "(data.get('plan') or {}).get('id') or data.get('id')"); echo "migrate: $(ctl storage migrate "$id" --consent | head -c 400)"; sleep 8; echo "status: $(ctl storage status | head -c 500)"
-stop; echo "--- a second start of 2.4.0"; start; sleep 3; echo "$(look); now $(now)"; stop
-echo "--- 2.3.0 again after 2.4.0"; use old; start; sleep 4; echo "$(look); now $(now); $(ctl library list | json "len(data['items'])") wallpapers"; stop
-
-echo; echo "################ 2.3.0 was killed, then 2.4.0"
-old_library; pkill -9 -x LiveWall; sleep 2; echo "files:"; tree; echo "the picture of the system: $(pictures)"
-use new; start; sleep 3; shot upgrade-2-killed; why; press 'key code 36' >/dev/null; sleep 2; echo "runs: $(pid)"; pkill -9 -x LiveWall
-echo "2.3.0 once more, quit, then 2.4.0:"; use old; start; sleep 5; stop; echo "files:"; tree | grep -v -E 'Wallpapers|Stills'; use new; start; sleep 3; echo "$(look); now $(now)"; stop
-
-echo; echo "################ 2.3.0 without a single wallpaper, then 2.4.0"
-use old; fresh; start; sleep 2; ctl settings set '{"volume":0.5,"open_library_at_launch":true}' >/dev/null; sleep 1; stop; echo "files:"; tree
-use new; start; sleep 3; shot upgrade-3-no-wallpapers; why; echo "runs: $(pid)"; pkill -9 -x LiveWall
-
-echo; echo "################ a damaged library file"
-for v in old new; do
-  use old; fresh; start; sleep 2; ctl library add "$run/green.png" >/dev/null; sleep 3; stop
-  [ $v = new ] && { use new; start; sleep 3; stop; }
-  use $v; printf '{"v":1,"items":[' > "$support/library.json"; start; sleep 3; echo "$v runs: $(pid)"; shot "upgrade-4-damaged-$v"; why; stop 2>/dev/null
+nothing='{"next":null,"previous":null,"pause":null,"mute":null,"random":null,"volume_up":null,"volume_down":null,"lock":null}'
+for v in new fix3; do
+  use "$v"
+  trial "$v" plain ''
+  trial "$v" all '{"open_library_at_launch":false,"dock_icon":false,"auto_rotate":false,"optimize_on_import":false,"copy_added_files":true,"muted":true,"scenes":{"listen":false},"hotkeys":'"$nothing"'}'
+  trial "$v" dock '{"dock_icon":false}'
+  trial "$v" closed '{"open_library_at_launch":false}'
+  trial "$v" keys '{"hotkeys":'"$nothing"'}'
+  trial "$v" sound '{"scenes":{"listen":false}}'
 done
-
-echo; echo "################ the folder of LiveWall is a link to another disk"
-for v in old new; do
-  use old; fresh; mkdir -p "$run/elsewhere-$v"; ln -s "$run/elsewhere-$v" "$support"
-  use $v; start; sleep 3; echo "$v runs: $(pid)"; why; stop 2>/dev/null; rm -f "$support"
-done
-logs 5m 5
+use old; trial old all '{"open_library_at_launch":false,"dock_icon":false,"auto_rotate":false,"optimize_on_import":false,"muted":true,"scenes":{"listen":false},"hotkeys":'"$nothing"'}'
+stop 2>/dev/null
+python3 probe/crash.py 6
