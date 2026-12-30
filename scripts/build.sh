@@ -77,6 +77,7 @@ echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 # Use the same staged validation and rollback path as the release installer.
 source scripts/install.sh
 install_bundle "$APP" /Applications/LiveWall.app
+require_stopped
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/LiveWall.app >/dev/null 2>&1 || true
-open /Applications/LiveWall.app
+launch_installed /Applications/LiveWall.app
 echo "==> Installed to /Applications and launched."

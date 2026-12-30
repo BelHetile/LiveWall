@@ -7,25 +7,31 @@ fail() {
     exit 1
 }
 
-running() { pgrep -x -u "${USER:-$(id -un)}" LiveWall >/dev/null 2>&1; }
+# Legacy releases may discard an unresolved original-wallpaper journal on Quit.
+# An installer has no authority to settle that debt. Never send Quit or force
+# a termination, and treat process-query failure as unknown, not as stopped.
+require_stopped() {
+    local result
+    if pgrep -x LiveWall >/dev/null 2>&1; then
+        fail "LiveWall is running. The installer will not quit it. Before replacing an older release (including 2.3.0), preserve your library and original-wallpaper recovery evidence; if restoration is unresolved, stop and seek recovery guidance. See the README."
+    else
+        result=$?
+        [[ "$result" == 1 ]] || fail "Could not verify that LiveWall is stopped; no automatic replacement is safe."
+    fi
+}
 
-quit_running() {
-    running || return 0
-    say "Quitting the running LiveWall…"
-    osascript -e 'with timeout of 10 seconds
-        tell application id "io.github.belhetile.livewall" to quit
-    end timeout' >/dev/null 2>&1 || true
-    for _ in {1..20}; do
-        running || return 0
-        sleep 0.5
-    done
-    fail "LiveWall did not quit. Quit it from the menu bar and run the installer again."
+launch_installed() {
+    require_stopped
+    open "$1"
 }
 
 # Shared with build.sh --install; the downloaded installer is still self-contained.
 # Stage on the destination volume, validate the staged copy, then move the old bundle aside.
 # A concurrent one-line/source installer is refused, and a failed replacement restores the old app.
 install_bundle() (
+    # Check before requesting privileges, creating a lock or staging anything.
+    # This is an observation, not an atomic exclusion of an independent launch.
+    require_stopped
     local source="$1" destination="$2" parent="${2%/*}"
     local lock="$parent/.LiveWall.install.lock" work="" locked=0 committed=0 sudo_needed=0
     if [[ ! -w "$parent" ]] || { [[ -e "$destination" ]] && [[ ! -w "$destination" ]]; }; then
@@ -90,17 +96,22 @@ install_bundle() (
     work="$(run mktemp -d "$parent/.LiveWall.install.XXXXXX")" || fail "Could not create staging directory."
     run ditto "$source" "$work/LiveWall.app" || fail "Could not stage LiveWall; the previous app is unchanged."
     validate "$work/LiveWall.app" || fail "The staged bundle failed identity, architecture or signature validation."
+    require_stopped
     # Quarantine removal from the verified new copy only (never from the old installation).
     run xattr -dr com.apple.quarantine "$work/LiveWall.app" 2>/dev/null || true
-    quit_running
+    require_stopped
     ordinary_destination || fail "The installation path changed while preparing the update."
     if exists "$destination"; then
         run mv -h "$destination" "$work/Previous.app" || fail "Could not move the previous app aside."
     fi
+    # A new process could have appeared while moving the previous bundle.
+    # Failure leaves committed=0, so cleanup restores the previous bundle.
+    require_stopped
     # Do not let mv place a new app inside an unexpectedly recreated destination.
     ! exists "$destination" || fail "The installation path was changed by another process."
     local staged_identity
     staged_identity="$(run stat -f '%d:%i' "$work/LiveWall.app")" || fail "Cannot identify staged bundle."
+    require_stopped
     run mv -h "$work/LiveWall.app" "$destination" || fail "Could not replace the app; restoring the previous copy."
     [[ "$(run stat -f '%d:%i' "$destination")" == "$staged_identity" ]] ||
         fail "The destination changed during replacement; retaining any previous copy."
@@ -116,6 +127,7 @@ main() (
     major="$(sw_vers -productVersion | cut -d. -f1)"
     ((major >= 15)) || fail "LiveWall needs macOS 15 Sequoia or newer (you have $(sw_vers -productVersion))."
 
+    require_stopped
     say "Looking up the latest LiveWall release…"
     release="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")" || true
     asset_url() {
@@ -146,7 +158,7 @@ main() (
     install_bundle "$tmp/LiveWall.app" "$APP"
 
     say "Launching LiveWall…"
-    open "$APP"
+    launch_installed "$APP"
     say "Done! LiveWall is in your Applications folder, the Dock and the menu bar."
     say "Command line: $APP/Contents/MacOS/lwctl --help"
 )

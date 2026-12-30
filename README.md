@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/ins
 ```
 
 The script downloads the latest release, checks it against the release's `SHA256SUMS.txt`, installs it to
-`/Applications` and launches it. Run it again to update.
+`/Applications` and launches it only after confirming that no matching LiveWall process is running. The installer never quits LiveWall for you.
 
 In an updater-enabled release, use **LiveWall → Check for Updates…** in the application or menu bar menu.
 **Settings → General → Software Updates** also offers a manual check and optional automatic background checks,
@@ -41,7 +41,17 @@ verifying signed update archives or bundled Sparkle framework is not configured,
 installer or DMG instead. An older version without the updater needs one manual update to an updater-enabled
 release first.
 
-Or from the DMG:
+**Before a first manual upgrade from 2.3.0 (including the DMG):** do not quit or replace a running older
+LiveWall if the original desktop picture has not been restored or recovery is uncertain. The old release can
+discard its recovery journal even when restoration fails. Preserve a verified backup of the complete library,
+settings, managed media and original-wallpaper recovery evidence before any shutdown or replacement. Do not
+delete or edit the journal, guess a Space identity, or regard a missing journal after Quit as proof of restoration.
+If restoration or the backup cannot be verified, stop; use a supervised recovery procedure before upgrading.
+A normal manual upgrade is appropriate only after a verified clean, stopped state. The installer checks for
+matching processes but cannot prove legacy restoration, identify every historical storage location or make
+a concurrent launch impossible. This also applies when dragging the app from a DMG.
+
+Or from the DMG (fresh install or verified clean, stopped upgrade):
 
 1. Download `LiveWall.dmg` from the [latest release](https://github.com/BelHetile/LiveWall/releases/latest).
 2. Open it and drag **LiveWall** to **Applications**.
@@ -381,7 +391,9 @@ and goes when you remove the wallpaper.
 
 ## Uninstall
 
-Quit LiveWall from the menu bar (this puts your desktop picture back), then delete
+Quit LiveWall from the menu bar only after confirming that restoration is safe. If an original desktop picture
+or recovery journal remains unresolved, do not quit a legacy release or delete its evidence. After a confirmed
+restoration and stopped state, delete
 `/Applications/LiveWall.app`. To remove your wallpapers and settings too, delete
 `~/Library/Application Support/LiveWall` and `~/Library/WebKit/io.github.belhetile.livewall`.
 Custom managed storage and retained backups outside those paths are not removed automatically; review their exact

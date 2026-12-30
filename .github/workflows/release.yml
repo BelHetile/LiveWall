@@ -184,6 +184,8 @@ jobs:
             echo
             echo "### Install"
             echo
+            echo "**Upgrading from 2.3.0:** Before using the installer or dragging the DMG, preserve a verified backup of your library, settings, media and original-wallpaper recovery journal. Do not quit or replace a running legacy app if restoration is unresolved or uncertain; stop and seek supervised recovery guidance (see the README). The installer never quits the app automatically."
+            echo
             echo '```bash'
             echo "curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
             echo '```'
