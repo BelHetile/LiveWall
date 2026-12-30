@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import stat
 import subprocess
@@ -165,7 +166,7 @@ class PublisherProofTests(unittest.TestCase):
         with self.assertRaises((TargetDigestError, OSError)):
             self.verify()
         archive.unlink()
-        archive.hardlink_to(backing)
+        os.link(backing, archive)
         with self.assertRaises(TargetDigestError):
             self.verify()
         archive.unlink()
@@ -366,7 +367,7 @@ class PublisherProofTests(unittest.TestCase):
             if alias == "symlink":
                 prior.symlink_to(backing)
             else:
-                prior.hardlink_to(backing)
+                os.link(backing, prior)
             with patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
                 with self.assertRaises((TargetDigestError, OSError)):
                     verify()

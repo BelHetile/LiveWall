@@ -166,7 +166,7 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises((TargetDigestError, OSError)):
             transport.collect_downloads(self.env, "signer")
         raw.unlink()
-        raw.hardlink_to(backing)
+        os.link(backing, raw)
         with self.assertRaises(TargetDigestError):
             transport.collect_downloads(self.env, "signer")
         raw.unlink()
