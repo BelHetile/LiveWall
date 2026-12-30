@@ -338,9 +338,10 @@ fn recovery_review_refuses_wrong_phase_mode_and_same_generation_changed_marker()
     let attempt = initial.advanced_production(ProductionInstallPhase::LateAttempted).unwrap();
     let marker = attempt.advanced_production(ProductionInstallPhase::LateEligibilityObserved).unwrap();
     let refused = marker.advanced_production(ProductionInstallPhase::RefusedOrInterrupted).unwrap();
-    let stage = InstallMarker::with_staging(observed.owner, generation, identity, staging_binding, observed.documents)
-        .authorized()
-        .unwrap();
+    let staging_marker =
+        InstallMarker::with_staging(observed.owner, generation, identity, staging_binding, observed.documents)
+            .authorized()
+            .unwrap();
     let legacy = InstallMarker::new(observed.owner, generation, identity.from_build, identity.target_build);
     let mut old_wire = serde_json::to_value(marker).unwrap();
     old_wire["schema"] = 3.into();
@@ -348,15 +349,14 @@ fn recovery_review_refuses_wrong_phase_mode_and_same_generation_changed_marker()
     old_wire.as_object_mut().unwrap().remove("production_phase");
     let old: InstallMarker = serde_json::from_value(old_wire).unwrap();
     assert!(old.valid_for(observed.owner));
-    for denied in [initial, attempt, refused, stage, legacy, old] {
+    for denied in [initial, attempt, refused, staging_marker, legacy, old] {
         let mut reopened = UpdateControl::reopened(Some(denied));
         assert!(reopened.begin_review(&denied).is_none());
         assert_eq!(reopened.review, RecoveryReviewState::Idle);
         assert!(reopened.active());
     }
-    let mut outgoing = UpdateControl::default();
-    outgoing.active = Some(UpdateReservation(generation));
-    outgoing.marker = Some(marker);
+    let mut outgoing =
+        UpdateControl { active: Some(UpdateReservation(generation)), marker: Some(marker), ..UpdateControl::default() };
     assert!(outgoing.begin_review(&marker).is_none());
     let mut reopened = UpdateControl::reopened(Some(marker));
     let ticket = reopened.begin_review(&marker).unwrap();
