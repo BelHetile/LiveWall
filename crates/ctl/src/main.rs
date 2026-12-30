@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 mod manual_install;
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -21,6 +22,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_mins(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_CHUNK: usize = 8192;
+const MANUAL_INSTALL_UNKNOWN: &str = "UNKNOWN_REQUIRES_REVIEW";
 
 #[derive(Parser)]
 #[command(name = "lwctl", version, about = "Control the running LiveWall app")]
@@ -574,12 +576,13 @@ impl TargetArgs {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl manual_install::State {
     fn label(self) -> &'static str {
         match self {
             Self::NoRecognizedLocalEvidence => "NO_RECOGNIZED_LOCAL_EVIDENCE",
             Self::PriorEvidence => "PRIOR_EVIDENCE_REQUIRES_REVIEW",
-            Self::Unknown => "UNKNOWN_REQUIRES_REVIEW",
+            Self::Unknown => MANUAL_INSTALL_UNKNOWN,
         }
     }
 }
@@ -600,13 +603,21 @@ fn main() -> ExitCode {
             eprintln!("lwctl: manual-install-state takes no arguments or options");
             return ExitCode::from(EXIT_USAGE);
         }
-        let state = manual_install::state(None);
-        println!("{}", state.label());
-        return ExitCode::from(if state == manual_install::State::NoRecognizedLocalEvidence {
-            EXIT_OK
-        } else {
-            EXIT_ERROR
-        });
+        #[cfg(target_os = "macos")]
+        {
+            let state = manual_install::state(None);
+            println!("{}", state.label());
+            return ExitCode::from(if state == manual_install::State::NoRecognizedLocalEvidence {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!("{MANUAL_INSTALL_UNKNOWN}");
+            return ExitCode::from(EXIT_ERROR);
+        }
     }
 
     let streams = matches!(
@@ -1460,6 +1471,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn labels_are_fixed_informational_and_not_restoration_certificates() {
         use manual_install::State;
