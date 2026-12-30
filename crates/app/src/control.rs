@@ -1062,6 +1062,27 @@ impl ControlLock {
         self.verify().map_err(|_| legacy_recovery_required())
     }
 
+    fn require_initialized_legacy_authority(
+        &self,
+        protect_legacy_startup: bool,
+        initialized: bool,
+        owner: Uuid,
+    ) -> io::Result<()> {
+        // A ready marker alone is not complete initialization authority.
+        // A late legacy READY publication can survive a postcheck failure
+        // while artwork authority was never initialized. On a subsequent
+        // ordinary launch with recovery evidence present/unknown, require
+        // the existing full typed, private owner-bound artwork authority
+        // before continuing its established initialized recovery path.
+        if protect_legacy_startup && initialized && self.require_legacy_recovery_evidence_absent().is_err() {
+            self.verify().map_err(|_| legacy_recovery_required())?;
+            crate::storage::owner_only_acl(&self.dir).map_err(|_| legacy_recovery_required())?;
+            crate::engine::artifacts::verify_initialized(self, owner).map_err(|_| legacy_recovery_required())?;
+            self.verify().map_err(|_| legacy_recovery_required())?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn load(&self) -> io::Result<(Library, Uuid)> {
         self.load_checked(true)
@@ -1145,18 +1166,7 @@ impl ControlLock {
         {
             return Err(invalid("LiveWall configured media belongs to a different storage owner."));
         }
-        // A ready marker alone is not complete initialization authority.
-        // A late legacy READY publication can survive a postcheck failure
-        // while artwork authority was never initialized. On a subsequent
-        // ordinary launch with recovery evidence present/unknown, require
-        // the existing full typed, private owner-bound artwork authority
-        // before continuing its established initialized recovery path.
-        if protect_legacy_startup && initialized && self.require_legacy_recovery_evidence_absent().is_err() {
-            self.verify().map_err(|_| legacy_recovery_required())?;
-            crate::storage::owner_only_acl(&self.dir).map_err(|_| legacy_recovery_required())?;
-            crate::engine::artifacts::verify_initialized(self, owner).map_err(|_| legacy_recovery_required())?;
-            self.verify().map_err(|_| legacy_recovery_required())?;
-        }
+        self.require_initialized_legacy_authority(protect_legacy_startup, initialized, owner)?;
         // A new installation gets a durable manifest before a marker that says
         // one must exist. A crash between those writes is recoverable on startup.
         if creating_manifest {
