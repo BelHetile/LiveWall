@@ -1,0 +1,2 @@
+{"general":{"clearcolor":"0.05 0.1 0.2","orthogonalprojection":{"width":1600,"height":900}},"objects":[
+{"id":1,"name":"box","image":"models/box.json","size":"360 220","color":"1 0.25 0.2","origin":{"value":"400 450 0","script":"'use strict';\nlet held = false;\nlet offset;\nexport function cursorDown(event) { held = true; offset = thisLayer.origin.subtract(event.worldPosition); }\nexport function cursorUp() { held = false; }\nexport function cursorMove(event) { if (held) thisLayer.origin = event.worldPosition.add(offset); }"}}]}
