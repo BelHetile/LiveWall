@@ -141,7 +141,7 @@ pub(super) fn review_update_recovery(sender: &NSButton) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&ns("Review Update Recovery?"));
-    alert.setInformativeText(&ns("The current installed app and saved library information match the update reservation. LiveWall cannot prove how the previous installer finished. If you choose to resume, only the update hold is removed; this process remains read-only until you quit and reopen LiveWall."));
+    alert.setInformativeText(&ns("The current installed app and saved library information match the update reservation. LiveWall cannot verify whether the previous installer has stopped or whether its final confirmation or cancellation was received. Continuing accepts that uncertainty and removes only the local update reservation; this process remains read-only until you quit and reopen LiveWall."));
     // The safe first button is the default. Only the exact second response is
     // affirmative; closing, cancellation and repeated callbacks never clear.
     let keep = alert.addButtonWithTitle(&ns("Keep Read-Only"));
