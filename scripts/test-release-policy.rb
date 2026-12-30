@@ -331,6 +331,18 @@ module ReleasePolicy
         require_policy(!step.key?('if') && !step['continue-on-error'], 'build validation may skip or ignore failure')
       end
     end
+    exact_shell(named(build, 'Package'), [
+      'set -euo pipefail',
+      'cd build',
+      'ditto -c -k --norsrc --noextattr --keepParent LiveWall.app LiveWall-macOS.zip',
+      'python3 ../scripts/sparkle-appcast.py --verify-built-zip --app LiveWall.app --archive LiveWall-macOS.zip',
+      'mkdir dmg',
+      'ditto LiveWall.app dmg/LiveWall.app',
+      'ln -s /Applications dmg/Applications',
+      'hdiutil create -volname LiveWall -srcfolder dmg -ov -format UDZO LiveWall.dmg',
+      'shasum -a 256 LiveWall-macOS.zip LiveWall.dmg > SHA256SUMS.txt',
+      'cat SHA256SUMS.txt'
+    ])
     version = named(build, 'Version').fetch('run')
     require_policy(version.include?('[[ -n "$SPARKLE_PUBLIC_KEY" ]]') &&
                    version.include?('"$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY"') &&
@@ -573,6 +585,17 @@ class ReleasePolicyTest < Minitest::Test
       s['run'] = s['run'].sub('cmp -s "$FILE"', 'true "$FILE"')
     end
     assert_refused { |d| ReleasePolicy.named(d['jobs']['release'], 'Upload build')['with']['if-no-files-found'] = 'warn' }
+  end
+
+  def test_production_zip_metadata_or_inventory_refusal_cannot_be_bypassed
+    assert_refused do |d|
+      s = ReleasePolicy.named(d['jobs']['release'], 'Package')
+      s['run'] = s['run'].sub('--norsrc --noextattr', '--sequesterRsrc')
+    end
+    assert_refused do |d|
+      s = ReleasePolicy.named(d['jobs']['release'], 'Package')
+      s['run'] = s['run'].sub('python3 ../scripts/sparkle-appcast.py --verify-built-zip', 'true')
+    end
   end
 
   def test_manual_install_proof_cannot_be_removed_skipped_or_moved_after_signing

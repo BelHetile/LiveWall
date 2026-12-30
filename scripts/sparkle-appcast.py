@@ -25,7 +25,7 @@ import zipfile
 sys.dont_write_bytecode = True
 from sparkle_target_digest import (
     ARCHIVE_FIELD, LIVEWALL_NS, TargetDigestError, compute_target_digest,
-    _opened_regular, _proof_bytes, _unchanged,
+    _hash_stream, _opened_regular, _proof_bytes, _unchanged, bundle_manifest,
     validate_appcast_target_fields, validate_archive_hash, validate_publisher_appcast,
     validate_target_hashes, verify_archive_unchanged, verify_manual_install_dmg,
     verify_production_package_layout,
@@ -47,7 +47,7 @@ MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 MAX_LINK_TARGET = 4096
 MAX_LINK_HOPS = 32
 # Bound both normalized spelling and prefix expansion. Ordinary bundle paths
-# (including Sparkle framework links and AppleDouble metadata) are much shorter.
+# (including Sparkle framework links) are much shorter.
 MAX_PATH_BYTES = 1024
 MAX_COMPONENT_BYTES = 255
 MAX_PATH_DEPTH = 32
@@ -143,23 +143,32 @@ def safe_parts(name):
     return parts
 
 
-def validate_zip(archive):
-    """Validate the artifact before extracting on the protected signer runner.
+def validate_zip(archive, *, expected_bundle=None, proof=None):
+    """No-secret structural preflight, or compare the entire ZIP to a verified app.
 
-    Sparkle's shipped relative links need no parent traversal. Reject symlink
-    targets with '..', ambiguous paths, members beneath a symbolic link, link
-    cycles/dangling links, special files, and unreasonable expanded sizes. Open
-    every local header with zipfile to check its name against central metadata.
-    Only the small metadata and symlink contents are decompressed here.
+    The production ZIP deliberately carries no AppleDouble sidecars. Keep the
+    existing bounded path and symlink graph checks before any native extraction.
+    With an expected bundle, stream every regular entry, including zero-byte
+    files, and compare the exact NFC path, type, bytes, link and execute bits.
     """
     require(archive.name == ARCHIVE_NAME and regular(archive), "expected the release ZIP named LiveWall-macOS.zip")
-    require(0 < archive.stat().st_size <= MAX_ARCHIVE, "invalid archive size")
+    require(proof is None or expected_bundle is not None, "archive proof requires an exact bundle inventory")
+    expected = None if expected_bundle is None else {
+        "LiveWall.app": ("dir",),
+        **{f"LiveWall.app/{path}": value for path, value in expected_bundle.items()},
+    }
     try:
-        with zipfile.ZipFile(archive) as zip_file:
+        raw, metadata = _opened_regular(archive, MAX_ARCHIVE)
+        with raw, zipfile.ZipFile(raw) as zip_file:
+            if proof is not None:
+                raw.seek(0)
+                require(metadata.st_size == proof.archive_size
+                        and _hash_stream(raw, metadata.st_size, MAX_ARCHIVE) == proof.archive_sha256,
+                        "archive changed after target identity verification")
             entries = zip_file.infolist()
             require(len(entries) <= MAX_ZIP_ENTRIES, "archive has too many members")
             require(sum(entry.file_size for entry in entries) <= MAX_EXPANDED_BYTES, "archive expanded size exceeds its limit")
-            members, links, nodes = {}, {}, set()
+            members, links, nodes = {}, {}, {}
             node_bytes = 0
             wanted = "LiveWall.app/Contents/Info.plist"
             info = None
@@ -167,28 +176,46 @@ def validate_zip(archive):
                 require(entry.orig_filename == entry.filename and "\x00" not in entry.orig_filename and not (entry.flag_bits & 1), "unexpected or unsafe archive member")
                 name = entry.filename[:-1] if entry.is_dir() else entry.filename
                 parts = safe_parts(name)
-                require(parts[0] in ("LiveWall.app", "__MACOSX"), "unexpected archive root")
+                require(not any(part.casefold() == "__macosx" or part.startswith("._") for part in parts),
+                        "production archive must not contain AppleDouble metadata")
+                require(parts[0] == "LiveWall.app", "unexpected archive root")
                 normalized = normalized_path(parts)
+                exact = unicodedata.normalize("NFC", name)
                 require(normalized not in members, "archive contains ambiguous duplicate member names")
                 mode = (entry.external_attr >> 16) & 0xFFFF
                 kind = stat.S_IFMT(mode)
                 require(kind in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK), "archive contains a special file")
+                require(not mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX), "archive contains unexpected special permission bits")
                 require(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsupported archive compression")
                 is_link = kind == stat.S_IFLNK
                 require((not entry.is_dir() or (kind in (0, stat.S_IFDIR) and entry.file_size == 0))
                         and (kind != stat.S_IFDIR or entry.is_dir()), "inconsistent archive directory metadata")
                 require(len(parts) > 1 or entry.is_dir(), "archive root is not a directory")
-                require(not is_link or (parts[0] == "LiveWall.app" and not entry.is_dir() and 0 < entry.file_size <= MAX_LINK_TARGET), "unexpected symbolic link")
-                members[normalized] = "link" if is_link else "dir" if entry.is_dir() else "file"
-                # Avoid quadratic prefix-string amplification from arbitrarily
-                # deep names or large numbers of unique implicit directories.
+                require(not is_link or (not entry.is_dir() and 0 < entry.file_size <= MAX_LINK_TARGET), "unexpected symbolic link")
+                member_type = "link" if is_link else "dir" if entry.is_dir() else "file"
+                members[normalized] = member_type
+                # Bound implicit directory expansion, and never allow differing
+                # case or normalization spellings at any shared path prefix.
                 for i in range(1, len(parts) + 1):
+                    prefix = bounded_path(parts[:i])
                     node = normalized_path(parts[:i])
                     if node not in nodes:
-                        node_bytes += len(node.encode("utf-8"))
+                        node_bytes += len(node.encode("utf-8")) + len(prefix.encode("utf-8"))
                         require(len(nodes) < MAX_PREFIX_NODES and node_bytes <= MAX_PREFIX_BYTES,
                                 "archive path prefix inventory exceeds its limit")
-                        nodes.add(node)
+                        nodes[node] = prefix
+                    else:
+                        require(nodes[node] == prefix, "archive contains ambiguous ancestor spelling")
+                    if expected is not None and i < len(parts):
+                        require(expected.get(unicodedata.normalize("NFC", prefix)) == ("dir",),
+                                "archive directory differs from the verified application")
+                if expected is not None:
+                    verified = expected.get(exact)
+                    require(verified is not None and verified[0] == member_type,
+                            "archive member differs from the verified application")
+                    if member_type == "file":
+                        require(verified[1:3] == (mode & 0o111, entry.file_size),
+                                "archive file size or executable mode differs from the verified application")
                 # ZipFile.open verifies the local file name and flags against
                 # its central-directory entry, including overlap detection.
                 with zip_file.open(entry) as file:
@@ -196,9 +223,23 @@ def validate_zip(archive):
                         target = file.read(MAX_LINK_TARGET + 1).decode("utf-8")
                         target_parts = safe_parts(target)
                         links[normalized] = normalized_path(parts[:-1] + target_parts)
+                        if expected is not None:
+                            require(verified == ("link", target),
+                                    "archive symbolic link differs from the verified application")
                     elif name == wanted:
                         require(not entry.is_dir() and kind in (0, stat.S_IFREG) and 0 < entry.file_size <= MAX_PLIST, "invalid archived Info.plist")
                         info = file.read(MAX_PLIST + 1)
+                        if expected is not None:
+                            require(len(info) == entry.file_size and verified[3] == hashlib.sha256(info).hexdigest(),
+                                    "archive file differs from the verified application")
+                    elif expected is not None:
+                        if entry.is_dir() or entry.file_size == 0:
+                            require(not file.read(1), "unexpected contents in empty archive member")
+                            digest = hashlib.sha256(b"").hexdigest()
+                        else:
+                            digest = _hash_stream(file, entry.file_size, MAX_EXPANDED_BYTES)
+                        if not entry.is_dir():
+                            require(verified[3] == digest, "archive file differs from the verified application")
             for name in members:
                 parts = name.split("/")
                 require(all(members.get("/".join(parts[:i]), "dir") == "dir" for i in range(1, len(parts))),
@@ -222,9 +263,39 @@ def validate_zip(archive):
                 else:
                     raise Refused("archive contains a cyclic or excessively deep symbolic link")
             require(info is not None, "release ZIP is missing bundled Info.plist")
+            if expected is not None:
+                require({unicodedata.normalize("NFC", path) for path in nodes.values()} == set(expected),
+                        "archive inventory differs from the verified application")
+            _unchanged(archive, raw, metadata)
             return info
     except (KeyError, zipfile.BadZipFile, RuntimeError, UnicodeError) as error:
         raise Refused("invalid release ZIP or unsafe symbolic link") from error
+
+
+def exact_extracted_root(app):
+    app = app.absolute()
+    parent = app.parent
+    require(app.name == "LiveWall.app" and parent.is_dir() and not parent.is_symlink()
+            and parent.resolve(strict=True) == parent and app.resolve(strict=True) == app,
+            "release extraction root is not canonical")
+    with os.scandir(parent) as entries:
+        found = next(entries, None)
+        require(found is not None and found.name == "LiveWall.app"
+                and found.is_dir(follow_symlinks=False) and next(entries, None) is None,
+                "release extraction root must contain only the real application")
+
+
+def verify_exact_zip_payload(archive, app, *, proof=None, extracted=False):
+    """Full raw member proof for the producer and no-secret validator only."""
+    require(app.name == "LiveWall.app" and app.is_dir() and not app.is_symlink(),
+            "expected the production LiveWall application bundle")
+    if extracted:
+        exact_extracted_root(app)
+    expected = bundle_manifest(app)
+    validate_zip(archive, expected_bundle=expected, proof=proof)
+    require(bundle_manifest(app) == expected, "verified application changed during ZIP inventory comparison")
+    if extracted:
+        exact_extracted_root(app)
 
 
 def app_info(app, archive, tag):
@@ -420,6 +491,7 @@ def create_publisher_receipt(args):
     proof = compute_target_digest(args.app, archive, BUNDLE_ID, "LiveWall", str(build))
     require(proof.archive_size == length, "target archive length changed")
     verify_production_package_layout(args.app, args.official_framework, args.source_root)
+    verify_exact_zip_payload(archive, args.app, proof=proof, extracted=True)
     dmg_sha = verify_manual_install_dmg(dmg, args.app, archive, BUNDLE_ID, "LiveWall", str(build), proof)
     return publisher.create_publisher_proof(candidate, args.create_publisher_proof, context, args.artifact_ref,
                                             proof, dmg_sha, minimum)
@@ -433,6 +505,7 @@ def main():
     parser.add_argument("--tag")
     parser.add_argument("--sign-tool", type=pathlib.Path)
     parser.add_argument("--preflight-archive", type=pathlib.Path, help="Validate ZIP structure without signing, extracting or reading a key")
+    parser.add_argument("--verify-built-zip", action="store_true", help="Compare every raw ZIP member to the locally built app without signing or extracting")
     parser.add_argument("--previous-build", type=int, default=0)
     parser.add_argument("--previous-version")
     parser.add_argument("--previous-appcast", type=pathlib.Path)
@@ -465,11 +538,19 @@ def main():
     has_proof = (any(value is not None for value in new_proof) or bool(args.artifact_ref)
                  or args.check_publisher_proof or args.check_publisher_proof_all)
     if args.preflight_archive is not None:
-        require(not has_prior and not has_proof
+        require(not args.verify_built_zip and not has_prior and not has_proof
                 and all(value is None for value in (args.app, args.archive, args.output, args.tag, args.sign_tool)),
                 "archive preflight cannot be combined with signing arguments")
         validate_zip(args.preflight_archive)
         print("Release ZIP structure preflight passed.")
+        return
+    if args.verify_built_zip:
+        require(args.preflight_archive is None and not has_prior and not has_proof
+                and all(value is None for value in (args.output, args.tag, args.sign_tool))
+                and args.app is not None and args.archive is not None,
+                "built ZIP verification cannot be combined with signing or proof arguments")
+        verify_exact_zip_payload(args.archive, args.app)
+        print("Verified exact metadata-free ZIP application inventory.")
         return
     if args.create_publisher_proof is not None:
         require(not has_prior and not args.check_publisher_proof and not args.check_publisher_proof_all

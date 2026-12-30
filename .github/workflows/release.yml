@@ -159,8 +159,10 @@ jobs:
 
       - name: Package
         run: |
+          set -euo pipefail
           cd build
-          ditto -c -k --sequesterRsrc --keepParent LiveWall.app LiveWall-macOS.zip
+          ditto -c -k --norsrc --noextattr --keepParent LiveWall.app LiveWall-macOS.zip
+          python3 ../scripts/sparkle-appcast.py --verify-built-zip --app LiveWall.app --archive LiveWall-macOS.zip
           mkdir dmg
           ditto LiveWall.app dmg/LiveWall.app
           ln -s /Applications dmg/Applications

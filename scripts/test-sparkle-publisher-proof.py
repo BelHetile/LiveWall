@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Synthetic validator receipt and raw signer tests. No real signing or archive parser."""
+"""Synthetic validator, metadata-free package and raw signer tests. No native execution."""
 import base64
 import hashlib
 import importlib.util
 import io
 import json
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -210,6 +211,7 @@ class PublisherProofTests(unittest.TestCase):
                 patch.object(appcast, "app_info", side_effect=AssertionError("app parser forbidden")), \
                 patch.object(appcast, "compute_target_digest", side_effect=AssertionError("target parser forbidden")), \
                 patch.object(appcast, "verify_manual_install_dmg", side_effect=AssertionError("DMG mount forbidden")), \
+                patch.object(appcast, "verify_exact_zip_payload", side_effect=AssertionError("ZIP inventory forbidden")), \
                 patch.object(appcast, "validate_zip", side_effect=AssertionError("ZIP parser forbidden")):
             appcast.main()
         self.assertEqual(calls, ["public key derivation", "archive signing", "archive verification",
@@ -251,14 +253,29 @@ class PublisherProofTests(unittest.TestCase):
                                            self.context["publicKey"], len(self.archive))) as metadata, \
                 patch.object(appcast, "compute_target_digest", return_value=self.target) as digest, \
                 patch.object(appcast, "verify_production_package_layout") as layout, \
+                patch.object(appcast, "verify_exact_zip_payload") as payload, \
                 patch.object(appcast, "verify_manual_install_dmg", return_value=sha(self.dmg)) as dmg, \
                 patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
             appcast.main()
             metadata.assert_called_once()
             digest.assert_called_once()
             layout.assert_called_once()
+            payload.assert_called_once_with(self.candidate / policy.ARCHIVE, pathlib.Path("synthetic.app"),
+                                            proof=self.target, extracted=True)
             dmg.assert_called_once()
         self.assertEqual(output.read_bytes(), self.original)
+        output.unlink()
+        with patch.object(sys, "argv", args), patch.object(sys, "stdin", SimpleNamespace(buffer=NoInput())), \
+                patch.object(appcast, "app_info",
+                             return_value=("2.4.0", (2, 4, 0), 108, "15.0",
+                                           self.context["publicKey"], len(self.archive))), \
+                patch.object(appcast, "compute_target_digest", return_value=self.target), \
+                patch.object(appcast, "verify_production_package_layout"), \
+                patch.object(appcast, "verify_exact_zip_payload", side_effect=appcast.Refused("extra ZIP member")), \
+                patch.object(appcast, "verify_manual_install_dmg", side_effect=AssertionError("DMG mount forbidden")):
+            with self.assertRaisesRegex(appcast.Refused, "extra ZIP member"):
+                appcast.main()
+        self.assertFalse(output.exists())
 
     def test_existing_prior_requires_exact_asset_identity_and_digest(self):
         prior = self.root / "prior.xml"
@@ -395,6 +412,142 @@ class PublisherProofTests(unittest.TestCase):
                     patch.object(appcast, "app_info", side_effect=AssertionError("app parser forbidden")):
                 with self.assertRaises(appcast.Refused):
                     appcast.main()
+
+
+class ExactProductionZipTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="livewall-exact-package-fixture-")
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+        self.extracted = self.root / "extracted"
+        self.app = self.extracted / "LiveWall.app"
+        self.app.mkdir(parents=True)
+        self.archive = self.root / policy.ARCHIVE
+        # The independent application tree has an explicit empty directory,
+        # zero-length regular file, executable, regular payload and valid link.
+        self.rows = [
+            ("Contents/Info.plist", stat.S_IFREG | 0o644, b"synthetic plist bytes"),
+            ("Contents/MacOS/LiveWall", stat.S_IFREG | 0o755, b"synthetic executable"),
+            ("Contents/Resources/empty", stat.S_IFREG | 0o644, b""),
+            ("Contents/Resources/data", stat.S_IFREG | 0o644, b"abc"),
+            ("Contents/Resources/other", stat.S_IFREG | 0o644, b"def"),
+            ("Contents/Resources/link", stat.S_IFLNK | 0o777, b"data"),
+            ("Contents/Empty/", stat.S_IFDIR | 0o755, b""),
+        ]
+        for relative, mode, raw in self.rows:
+            leaf = self.app / relative
+            leaf.parent.mkdir(parents=True, exist_ok=True)
+            if stat.S_ISDIR(mode):
+                leaf.mkdir()
+            elif stat.S_ISLNK(mode):
+                leaf.symlink_to(raw.decode("ascii"))
+            else:
+                leaf.write_bytes(raw)
+                leaf.chmod(mode & 0o777)
+
+    def write_zip(self, rows=None, *, extra=(), explicit_dirs=False):
+        rows = self.rows if rows is None else rows
+        with zipfile.ZipFile(self.archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            def write(name, mode, data):
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = mode << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                out.writestr(info, data)
+            if explicit_dirs:
+                for name in ("", "Contents/", "Contents/MacOS/", "Contents/Resources/"):
+                    path = "LiveWall.app/" + name
+                    write(path, stat.S_IFDIR | 0o755, b"")
+            for relative, mode, data in rows:
+                write("LiveWall.app/" + relative, mode, data)
+            for name, mode, data in extra:
+                write(name, mode, data)
+        data = self.archive.read_bytes()
+        return TargetProof({"bundleCDHash": "1" * 40, "executableSHA256": "2" * 64}, sha(data), len(data))
+
+    def test_exact_complete_raw_zip_with_explicit_or_implicit_nonempty_dirs(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                proof = self.write_zip(explicit_dirs=explicit)
+                appcast.validate_zip(self.archive)
+                appcast.verify_exact_zip_payload(self.archive, self.app)
+                appcast.verify_exact_zip_payload(self.archive, self.app, proof=proof, extracted=True)
+
+    def test_preflight_refuses_all_metadata_roots_inline_names_and_ancestor_aliases(self):
+        for name in ("__MACOSX/qa-fixture.txt", "__MACOSX/",
+                     "__MACOSX/LiveWall.app/Contents/._Info.plist",
+                     "LiveWall.app/Contents/Resources/._data",
+                     "LiveWall.app/Contents/__macosx/extra",
+                     "Other.app/Contents/Info.plist"):
+            with self.subTest(name=name):
+                mode = stat.S_IFDIR | 0o755 if name.endswith("/") else stat.S_IFREG | 0o644
+                self.write_zip(extra=[(name, mode, b"" if name.endswith("/") else b"fixture")])
+                with self.assertRaises(appcast.Refused):
+                    appcast.validate_zip(self.archive)
+        # Different full paths can still collide at an implicit parent.
+        for first, second in (("Album", "album"), ("caf\u00e9", "cafe\u0301")):
+            self.write_zip(extra=[
+                (f"LiveWall.app/Contents/{first}/a", stat.S_IFREG | 0o644, b"a"),
+                (f"LiveWall.app/Contents/{second}/b", stat.S_IFREG | 0o644, b"b"),
+            ])
+            with self.assertRaisesRegex(appcast.Refused, "ambiguous ancestor spelling"):
+                appcast.validate_zip(self.archive)
+        self.write_zip(extra=[("LiveWall.app/Contents/extra", stat.S_IFREG | 0o4644, b"extra")])
+        with self.assertRaisesRegex(appcast.Refused, "special permission bits"):
+            appcast.validate_zip(self.archive)
+
+    def test_full_payload_refuses_extra_missing_changed_type_content_mode_or_link(self):
+        for label, rows, extra in (
+            ("extra", self.rows, [("LiveWall.app/Contents/Resources/qa-fixture", stat.S_IFREG | 0o644, b"fixture")]),
+            ("missing-empty-dir", self.rows[:-1], []),
+            ("missing-file", [row for row in self.rows if row[0] != "Contents/Resources/empty"], []),
+            ("wrong-bytes", [(name, mode, b"xyz" if name.endswith("/data") else data) for name, mode, data in self.rows], []),
+            ("wrong-mode", [(name, stat.S_IFREG | 0o644 if name.endswith("/LiveWall") else mode, data) for name, mode, data in self.rows], []),
+            ("wrong-link", [(name, mode, b"other" if name.endswith("/link") else data) for name, mode, data in self.rows], []),
+            ("wrong-type", [(name, stat.S_IFREG | 0o644 if name.endswith("/link") else mode, data) for name, mode, data in self.rows], []),
+            ("wrong-case", [(name.replace("Resources/data", "Resources/Data"), mode, data) for name, mode, data in self.rows], []),
+        ):
+            with self.subTest(label=label):
+                proof = self.write_zip(rows, extra=extra)
+                with self.assertRaises(appcast.Refused):
+                    appcast.verify_exact_zip_payload(self.archive, self.app, proof=proof, extracted=True)
+
+    def test_exact_extraction_root_and_prior_archive_digest_refusals(self):
+        proof = self.write_zip()
+        sibling = self.extracted / "unexpected-fixture"
+        sibling.write_bytes(b"not an app member")
+        # A producer's build directory may contain other build outputs; the
+        # validator's fresh extraction directory may never contain siblings.
+        appcast.verify_exact_zip_payload(self.archive, self.app)
+        with self.assertRaisesRegex(appcast.Refused, "extraction root must contain only"):
+            appcast.verify_exact_zip_payload(self.archive, self.app, proof=proof, extracted=True)
+        self.assertEqual(sibling.read_bytes(), b"not an app member")
+        sibling.unlink()
+        sibling.symlink_to(self.app)
+        with self.assertRaisesRegex(appcast.Refused, "extraction root must contain only"):
+            appcast.verify_exact_zip_payload(self.archive, self.app, proof=proof, extracted=True)
+        sibling.unlink()
+        wrong = TargetProof(proof.fields, "f" * 64, proof.archive_size)
+        with self.assertRaisesRegex(appcast.Refused, "archive changed after target identity"):
+            appcast.verify_exact_zip_payload(self.archive, self.app, proof=wrong, extracted=True)
+
+    def test_built_zip_cli_cannot_read_private_input_or_combine_modes(self):
+        self.write_zip()
+        args = ["sparkle-appcast.py", "--verify-built-zip", "--app", str(self.app), "--archive", str(self.archive)]
+
+        class NoInput:
+            def read(self, _):
+                raise AssertionError("private input access forbidden")
+
+        with patch.object(sys, "stdin", SimpleNamespace(buffer=NoInput())), \
+                patch.object(appcast, "run_tool", side_effect=AssertionError("signer forbidden")):
+            with patch.object(sys, "argv", args):
+                appcast.main()
+            for extra in (["--tag", "v2.4.0"], ["--sign-tool", "fixture"], ["--preflight-archive", str(self.archive)],
+                          ["--check-publisher-proof"], ["--create-publisher-proof", "fixture.json"]):
+                with self.subTest(extra=extra), patch.object(sys, "argv", args + extra):
+                    with self.assertRaises(appcast.Refused):
+                        appcast.main()
 
 
 if __name__ == "__main__":
