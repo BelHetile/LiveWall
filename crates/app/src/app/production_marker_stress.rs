@@ -2,7 +2,9 @@
 //! no application, profile, Security.framework, file or updater invocation.
 use uuid::Uuid;
 
-use crate::control::{InstallMarker, ProductionBinding, StagingBinding, UpdateDocuments, UpdateIdentity};
+use crate::control::{
+    InstallMarker, ProductionBinding, ProductionInstallPhase, StagingBinding, UpdateDocuments, UpdateIdentity,
+};
 
 use super::{ReadinessFacts, UpdateControl, UpdateReadiness, UpdateReservation};
 
@@ -38,7 +40,7 @@ struct Observation {
 
 impl Observation {
     fn matches(&self, marker: &InstallMarker) -> bool {
-        marker.matches_production_target(
+        marker.matches_production_review_candidate(
             self.owner,
             self.binding,
             self.build,
@@ -149,8 +151,10 @@ fn seeded_production_proof_rejects_all_single_field_changes_and_cross_mode_repla
         );
         assert!(reserved.valid_for(observation.owner));
         assert!(!observation.matches(&reserved));
-        let final_marker = reserved.authorized().expect("exact production authorization");
-        assert!(final_marker.final_authorized);
+        let attempt = reserved.advanced_production(ProductionInstallPhase::LateAttempted).unwrap();
+        assert!(!observation.matches(&attempt));
+        let final_marker = attempt.advanced_production(ProductionInstallPhase::LateEligibilityObserved).unwrap();
+        assert!(!final_marker.final_authorized);
         assert!(final_marker.authorized().is_none());
         assert!(observation.matches(&final_marker));
         assert!(!matches_stage(&observation, &final_marker, staging_binding));
@@ -197,31 +201,87 @@ fn production_and_staging_schema_presence_matrix_is_mutually_exclusive() {
         InstallMarker::with_production(observed.owner, generation, identity, observed.binding, observed.documents);
     let base = serde_json::to_value(base).unwrap();
     // A separate truth table, not a reconstruction of valid_for's branches:
-    // valid patterns are (identity,docs,staging,production,authorized) bits.
-    // Legacy has no fields. Staging and product each have exactly one binding.
+    // Valid patterns are (identity,docs,staging,production,authorized) bits,
+    // paired with an optional production-only phase. Legacy schema 3 remains
+    // decodable for a hold but never provides new authority or review eligibility.
     for schema in [0_u8, 1, 2, 3, 4, u8::MAX] {
         for bits in 0_u8..32 {
-            let mut wire = base.clone();
-            wire["schema"] = schema.into();
-            for (field, bit, value) in [
-                ("identity", 1, serde_json::to_value(identity).unwrap()),
-                ("documents", 2, serde_json::to_value(observed.documents).unwrap()),
-                ("staging", 4, serde_json::to_value(staging_binding).unwrap()),
-                ("production", 8, serde_json::to_value(observed.binding).unwrap()),
+            for phase in [
+                None,
+                Some(ProductionInstallPhase::InitialConsentHeld),
+                Some(ProductionInstallPhase::LateAttempted),
+                Some(ProductionInstallPhase::LateEligibilityObserved),
+                Some(ProductionInstallPhase::RefusedOrInterrupted),
             ] {
-                if bits & bit == 0 {
-                    wire.as_object_mut().unwrap().remove(field);
-                } else {
-                    wire[field] = value;
+                let mut wire = base.clone();
+                wire["schema"] = schema.into();
+                for (field, bit, value) in [
+                    ("identity", 1, serde_json::to_value(identity).unwrap()),
+                    ("documents", 2, serde_json::to_value(observed.documents).unwrap()),
+                    ("staging", 4, serde_json::to_value(staging_binding).unwrap()),
+                    ("production", 8, serde_json::to_value(observed.binding).unwrap()),
+                ] {
+                    if bits & bit == 0 {
+                        wire.as_object_mut().unwrap().remove(field);
+                    } else {
+                        wire[field] = value;
+                    }
                 }
+                wire["final_authorized"] = (bits & 16 != 0).into();
+                if let Some(phase) = phase {
+                    wire["production_phase"] = serde_json::to_value(phase).unwrap();
+                } else {
+                    wire.as_object_mut().unwrap().remove("production_phase");
+                }
+                let expected = if phase.is_some() {
+                    (schema, bits) == (4, 11)
+                } else {
+                    matches!((schema, bits), (1, 0) | (2, 7 | 23) | (3, 11 | 27))
+                };
+                let marker: InstallMarker = serde_json::from_value(wire).expect("syntactically valid synthetic marker");
+                assert_eq!(marker.valid_for(observed.owner), expected, "schema={schema} mask={bits} phase={phase:?}");
+                assert_eq!(marker.authorized().is_some(), phase.is_none() && (schema, bits) == (2, 7));
+                assert_eq!(
+                    observed.matches(&marker),
+                    (schema, bits) == (4, 11) && phase == Some(ProductionInstallPhase::LateEligibilityObserved)
+                );
+                assert_eq!(
+                    matches_stage(&observed, &marker, staging_binding),
+                    phase.is_none() && (schema, bits) == (2, 23)
+                );
             }
-            wire["final_authorized"] = (bits & 16 != 0).into();
-            let expected = matches!((schema, bits), (1, 0) | (2, 7 | 23) | (3, 11 | 27));
-            let marker: InstallMarker = serde_json::from_value(wire).expect("syntactically valid synthetic marker");
-            assert_eq!(marker.valid_for(observed.owner), expected, "schema={schema} mask={bits}");
-            assert_eq!(marker.authorized().is_some(), matches!((schema, bits), (2, 7) | (3, 11)));
-            assert_eq!(observed.matches(&marker), (schema, bits) == (3, 27));
-            assert_eq!(matches_stage(&observed, &marker, staging_binding), (schema, bits) == (2, 23));
+        }
+    }
+}
+
+#[test]
+fn production_phase_edges_are_monotone_and_never_mint_legacy_authority() {
+    use ProductionInstallPhase::{InitialConsentHeld, LateAttempted, LateEligibilityObserved, RefusedOrInterrupted};
+    let mut state = DEFAULT_SEED;
+    let (observed, generation, identity, _) = fixture(0, &mut state);
+    let initial =
+        InstallMarker::with_production(observed.owner, generation, identity, observed.binding, observed.documents);
+    let phases = [InitialConsentHeld, LateAttempted, LateEligibilityObserved, RefusedOrInterrupted];
+    for (from, phase) in phases.into_iter().enumerate() {
+        let mut wire = serde_json::to_value(initial).unwrap();
+        wire["production_phase"] = serde_json::to_value(phase).unwrap();
+        let marker: InstallMarker = serde_json::from_value(wire).unwrap();
+        assert!(marker.valid_for(observed.owner));
+        assert_eq!(marker.cancellation_phase(), from == 0);
+        assert!(marker.authorized().is_none());
+        for (to, next) in phases.into_iter().enumerate() {
+            let advanced = marker.advanced_production(next);
+            // Independent index table: only five strictly narrowing edges.
+            assert_eq!(advanced.is_some(), matches!((from, to), (0, 1 | 3) | (1, 2 | 3) | (2, 3)));
+            if let Some(advanced) = advanced {
+                assert_eq!(advanced.production_phase(), Some(next));
+                assert_eq!(advanced.identity, marker.identity);
+                assert_eq!(advanced.documents, marker.documents);
+                assert_eq!(advanced.production, marker.production);
+                assert_eq!(advanced.generation, marker.generation);
+                assert_eq!(advanced.owner, marker.owner);
+                assert!(!advanced.final_authorized);
+            }
         }
     }
 }
@@ -252,6 +312,7 @@ fn production_binding_rejects_empty_authority_and_aliased_control_parent() {
         }
         assert!(!malformed.valid_for(observed.owner), "invalid binding {field}");
         assert!(malformed.authorized().is_none());
+        assert!(malformed.advanced_production(ProductionInstallPhase::LateAttempted).is_none());
         assert!(!observed.matches(&malformed));
     }
     let mut separate_volumes = observed;
@@ -265,7 +326,9 @@ fn production_binding_rejects_empty_authority_and_aliased_control_parent() {
         separate_volumes.binding,
         separate_volumes.documents,
     )
-    .authorized()
+    .advanced_production(ProductionInstallPhase::LateAttempted)
+    .unwrap()
+    .advanced_production(ProductionInstallPhase::LateEligibilityObserved)
     .unwrap();
     assert!(separate_volumes.matches(&marker));
     assert!(!observed.matches(&marker));

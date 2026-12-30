@@ -53,17 +53,17 @@ pub(crate) mod staging_guard;
 mod static_baseline;
 mod storage_control;
 mod update_control;
-pub use update_control::complete_production_install;
 #[cfg(feature = "staging-support")]
 pub use update_control::complete_staging_install;
+pub use update_control::review_production_install;
 
 pub(crate) use crate::control::UpdateIdentity;
 pub use persistence::PersistenceStatus;
 pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
 pub(crate) use update_control::{
-    UpdateReadiness, UpdateReservation, authorize_update_final, production_update_source, release_update,
-    reserve_update, update_readiness, update_reservation_ready,
+    UpdateReadiness, UpdateReservation, authorize_update_final, production_update_source, refuse_update_final,
+    release_update, reserve_update, update_readiness, update_reservation_ready,
 };
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
@@ -890,36 +890,6 @@ impl App {
         app.refresh_rules();
         app.sync_idle_timer();
         return (app, warnings);
-    }
-
-    #[allow(clippy::used_underscore_binding, reason = "observer ownership is retained for its RAII lifetime, not read")]
-    pub(super) fn resume_verified_production_update(&mut self) {
-        // Called only after ControlLock verified and durably cleared the exact
-        // target. Ordinary product startup effects may now take place.
-        debug_assert!(!self.update_install_reserved() && !self.is_staging());
-        self.engine =
-            Engine::new(self.mtm, &self.paths, self.storage.conversion_owner(), Rc::clone(&self.display_inventory));
-        self.settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
-        (self.hotkeys, self.hotkey_failures) = register_all(&self.settings.hotkeys);
-        self.displays = system::online_display_count();
-        self.low_power = system::low_power_mode();
-        self.limited_power = crate::platform::power::limited();
-        self.thermal_hot = system::thermal_hot();
-        self._observers = Some(Observers::install(self.mtm));
-        self.validate_startup_sources();
-        let normalized = self.library.normalize_playlists();
-        if self.repair_playlist_assignments() || normalized {
-            self.persist_library();
-        }
-        self.refresh_wallpaper_tint();
-        self.register_item_hotkeys();
-        self.sync_playlist_hotkeys();
-        self.refresh_scene_files();
-        self.verdict = rules::evaluate(&self.detect(), &rules::Config::from_settings(&self.settings));
-        self.refresh_display_inventory(false);
-        self.sync(false);
-        self.refresh_rules();
-        self.sync_idle_timer();
     }
 
     #[allow(clippy::too_many_lines)]

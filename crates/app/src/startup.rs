@@ -134,13 +134,8 @@ define_class!(
                 ui::launched();
                 return;
             }
-            match livewall::complete_production_install() {
-                Ok(cleared) => {
-                    if cleared {
-                        tracing::info!("Verified production target cleared the durable installation reservation");
-                    }
-                    updater::start(self.mtm());
-                }
+            match livewall::review_production_install() {
+                Ok(()) => updater::start(self.mtm()),
                 Err(error) => tracing::warn!(%error,"Production update installation remains unresolved"),
             }
             ui::launched();

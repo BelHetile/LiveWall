@@ -196,18 +196,11 @@ impl StorageControl {
         ))
     }
 
-    pub(super) fn clear_production_target(&self, expected: &crate::control::InstallMarker) -> std::io::Result<()> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_production_target(expected, &self.restore_debt)
-    }
-
     pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
         self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?.update_documents()
     }
 
-    pub(super) fn authorize_update_marker(
+    pub(super) fn transition_update_marker(
         &self,
         expected: &crate::control::InstallMarker,
         next: &crate::control::InstallMarker,
@@ -218,7 +211,7 @@ impl StorageControl {
                 cause: std::io::Error::other("Missing update owner lock."),
                 replaced: false,
             })?
-            .authorize_install_marker(expected, next, &self.restore_debt)
+            .transition_install_marker(expected, next, &self.restore_debt)
     }
 
     pub(super) fn update_owner(&self) -> Uuid {
@@ -255,7 +248,7 @@ impl StorageControl {
         self.control
             .as_ref()
             .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_install_marker(expected)
+            .clear_install_marker(expected, &self.restore_debt)
     }
 
     pub(super) fn update_restore_debt_clear(

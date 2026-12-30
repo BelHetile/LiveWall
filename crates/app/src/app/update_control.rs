@@ -6,7 +6,7 @@ use proto::{ErrorCode, Request, Response};
 use uuid::Uuid;
 
 use super::App;
-use crate::control::{InstallMarker, UpdateIdentity};
+use crate::control::{InstallMarker, ProductionInstallPhase, UpdateIdentity};
 
 pub(crate) const INSTALL_RESERVED: &str =
     "An update is being prepared. Finish or cancel the update before making changes.";
@@ -227,6 +227,40 @@ impl App {
         Err(UpdateReadiness::Busy)
     }
 
+    // A successful write is not a native reply. On any failure retain the
+    // observed marker (if exact) and keep the original process fenced.
+    fn commit_production_phase(&mut self, expected: &InstallMarker, next: &InstallMarker) -> bool {
+        if let Err(error) = self.storage.transition_update_marker(expected, next) {
+            if error.replaced && self.storage.update_marker_matches(Some(next)) {
+                self.update_control.marker = Some(*next);
+            }
+            self.enter_persistence_recovery();
+            return false;
+        }
+        self.update_control.marker = Some(*next);
+        if !self.storage.update_marker_matches(Some(next)) {
+            self.enter_persistence_recovery();
+            return false;
+        }
+        true
+    }
+
+    fn refuse_production_phase(&mut self, token: UpdateReservation) {
+        if self.update_control.active != Some(token) || self.update_control.reopened {
+            return;
+        }
+        let Some(expected) = self.update_control.marker else { return };
+        if expected.production_phase().is_none() {
+            return;
+        }
+        // Best effort, never weaken the existing durable guards or invent a
+        // new marker. A lost refusal cannot be inferred from disk after exit.
+        if let Some(next) = expected.advanced_production(ProductionInstallPhase::RefusedOrInterrupted) {
+            let _ = self.commit_production_phase(&expected, &next);
+        }
+        self.enter_persistence_recovery();
+    }
+
     fn verify_install_bundle(&self) -> bool {
         #[cfg(feature = "staging-support")]
         if let Some(profile) = &self.staging_profile {
@@ -355,25 +389,68 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
     .unwrap_or(Err(UpdateReadiness::Busy))
 }
 
-pub(crate) fn update_reservation_ready(token: UpdateReservation) -> bool {
+pub(crate) fn update_reservation_ready(token: UpdateReservation, retry: bool) -> bool {
     super::with(|app| {
-        app.update_control.marker.is_some()
-            && app.verify_install_bundle()
+        app.update_control.marker.is_some_and(|marker| {
+            if app.is_staging() {
+                true
+            } else {
+                marker.production_phase()
+                    == Some(if retry {
+                        ProductionInstallPhase::LateEligibilityObserved
+                    } else {
+                        ProductionInstallPhase::InitialConsentHeld
+                    })
+            }
+        }) && app.verify_install_bundle()
             && app.update_control.ready(token, app.update_facts())
     })
     .unwrap_or(false)
 }
 
-/// The exact durable `FinalAuthorized` checkpoint precedes the final Sparkle
-/// Install reply. A failed or ambiguous transition keeps the mutation fence.
+/// Narrow authority only for the exact live production reservation. The driver
+/// correlates the current generation before calling; a reopened hold is inert.
+pub(crate) fn refuse_update_final(token: UpdateReservation) {
+    let _ = super::with(|app| app.refuse_production_phase(token));
+}
+
+/// Live production records an attempt, then observed eligibility, before
+/// the final native reply. Neither checkpoint establishes reply delivery.
+/// Isolated schema-2 staging retains its separate proven fixture protocol.
 pub(crate) fn authorize_update_final(token: UpdateReservation) -> bool {
     super::with(|app| {
         if !app.verify_install_bundle() || !app.update_control.ready(token, app.update_facts()) {
+            app.refuse_production_phase(token);
             return false;
         }
         let Some(expected) = app.update_control.marker else { return false };
+        if !app.is_staging() {
+            let Some(attempt) = expected.advanced_production(ProductionInstallPhase::LateAttempted) else {
+                app.refuse_production_phase(token);
+                return false;
+            };
+            if !app.commit_production_phase(&expected, &attempt)
+                || !app.verify_install_bundle()
+                || !app.update_control.ready(token, app.update_facts())
+            {
+                app.refuse_production_phase(token);
+                return false;
+            }
+            let Some(observed) = attempt.advanced_production(ProductionInstallPhase::LateEligibilityObserved) else {
+                app.refuse_production_phase(token);
+                return false;
+            };
+            if !app.commit_production_phase(&attempt, &observed)
+                || !app.verify_install_bundle()
+                || !app.update_control.ready(token, app.update_facts())
+            {
+                app.refuse_production_phase(token);
+                return false;
+            }
+            return true;
+        }
         let Some(next) = expected.authorized() else { return false };
-        if let Err(error) = app.storage.authorize_update_marker(&expected, &next) {
+        if let Err(error) = app.storage.transition_update_marker(&expected, &next) {
             // Retain whichever exact marker can be verified; never authorize
             // Install when durability/result is uncertain.
             if error.replaced && app.storage.update_marker_matches(Some(&next)) {
@@ -431,25 +508,27 @@ pub fn complete_staging_install() -> std::io::Result<bool> {
     .ok_or_else(invalid)?
 }
 
-/// After actual product `AppKit` and IPC startup, only the exact signed
-/// installed target with the same owner, profile, documents, and durable final
-/// authorization can clear the reservation. Legacy/fixture/same-build holds
-/// remain read-only. This can recover a previously authorized target even if
-/// this release has disabled new update installation.
-pub fn complete_production_install() -> std::io::Result<bool> {
+/// Product startup never clears a reopened marker. Exact current eligibility
+/// and target/profile evidence can be reported for a future owner review; it
+/// is not proof of helper settlement or historical absence of a lost refusal.
+pub fn review_production_install() -> std::io::Result<()> {
     let invalid =
         || std::io::Error::other("Production update completion could not be verified; changes remain disabled.");
     super::with(|app| {
         if app.is_staging() {
             return Err(invalid());
         }
-        let Some(marker) = app.update_control.marker else { return Ok(false) };
-        if !app.update_recovery_held() || marker.production.is_none() || !marker.final_authorized {
+        let Some(marker) = app.update_control.marker else {
+            return if app.update_install_reserved() { Err(invalid()) } else { Ok(()) };
+        };
+        if !app.update_recovery_held()
+            || marker.production_phase() != Some(ProductionInstallPhase::LateEligibilityObserved)
+        {
             return Err(invalid());
         }
         let actual = crate::update_identity::production_image()?;
         let binding = app.storage.production_binding(&actual)?;
-        if !marker.matches_production_target(
+        if !marker.matches_production_review_candidate(
             app.storage.update_owner(),
             binding,
             actual.build,
@@ -460,15 +539,7 @@ pub fn complete_production_install() -> std::io::Result<bool> {
         {
             return Err(invalid());
         }
-        if app.storage.clear_production_target(&marker).is_err() || !app.storage.update_marker_matches(None) {
-            app.enter_persistence_recovery();
-            return Err(invalid());
-        }
-        app.update_control = UpdateControl::default();
-        app.resume_verified_production_update();
-        app.sync_menu();
-        crate::ui::changed();
-        Ok(true)
+        Err(std::io::Error::other("The exact installed target matches the reservation; owner recovery review is required. Changes remain disabled."))
     })
     .ok_or_else(invalid)?
 }
@@ -481,10 +552,15 @@ pub(crate) fn release_update(token: UpdateReservation) -> bool {
             return false;
         }
         let Some(marker) = app.update_control.marker else { return false };
-        if marker.final_authorized || !app.verify_install_bundle() {
+        if !marker.cancellation_phase()
+            || !app.verify_install_bundle()
+            || (!app.is_staging() && !app.update_control.ready(token, app.update_facts()))
+        {
             return false;
         }
-        if app.storage.clear_update_marker(&marker).is_err() {
+        if app.storage.clear_update_marker(&marker).is_err()
+            || (!app.is_staging() && !app.storage.update_marker_matches(None))
+        {
             app.enter_persistence_recovery();
             return false;
         }

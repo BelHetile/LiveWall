@@ -950,38 +950,87 @@ impl Gate {
         }
     }
 
-    fn final_ready(&self, generation: u64) -> bool {
+    fn final_ready(&self, generation: u64, retry: bool) -> bool {
         if !self.profile_valid() {
             return false;
         }
         let token = self.flow.borrow().prepared_token(generation);
         match token {
-            Some(Token::App(token)) => app::update_reservation_ready(token),
+            Some(Token::App(token)) => app::update_reservation_ready(token, retry),
             #[cfg(feature = "test-support")]
             Some(Token::Disposable) => self.test_ready.get(),
             None => false,
         }
     }
 
+    fn matching_production_token(&self, generation: u64, token: UpdateReservation) -> bool {
+        matches!(self.mode, Mode::Production)
+            && self.flow.borrow().active.is_some_and(|cycle| {
+                cycle.generation == generation && matches!(cycle.token, Some(Token::App(current)) if current == token)
+            })
+    }
+
+    fn refuse_matching_production(&self, generation: u64, token: Option<Token>) {
+        let Some(Token::App(reservation)) = token else { return };
+        if !matches!(self.mode, Mode::Production) || !self.matching_production_token(generation, reservation) {
+            return;
+        }
+        // Do not hold a RefCell borrow while calling App. A reentrant change
+        // must never cause a refusal write to another cycle's reservation.
+        app::refuse_update_final(reservation);
+        if self.matching_production_token(generation, reservation) {
+            self.flow.borrow_mut().uncertain = true;
+        }
+    }
+
+    fn initial_reply_ready(&self, generation: u64) -> bool {
+        let token = self
+            .flow
+            .borrow()
+            .active
+            .filter(|cycle| cycle.generation == generation && cycle.phase == Phase::Reserved)
+            .and_then(|cycle| cycle.token);
+        let current = self.flow.borrow().current(generation);
+        let ready = current
+            && matches!(token, Some(Token::App(reservation)) if app::update_reservation_ready(reservation, false));
+        let ready = ready && self.flow.borrow().current(generation);
+        if !ready {
+            self.refuse_matching_production(generation, token);
+        }
+        ready
+    }
+
     fn retry_install_ready(&self, generation: u64) -> bool {
         // Retry termination only after the explicit final Install authorization.
-        // Merely reaching extraction/preparation is not permission to quit.
+        // Production additionally requires the exact durable observed phase.
+        let token = self.flow.borrow().prepared_token(generation);
         let authorized = self.flow.borrow().can_retry_install(generation);
-        authorized && self.final_ready(generation)
+        let ready = authorized && self.final_ready(generation, true);
+        let ready = ready && self.flow.borrow().current(generation);
+        if authorized && !ready {
+            self.refuse_matching_production(generation, token);
+        }
+        ready
     }
 
     fn authorize_final(&self, generation: u64) -> bool {
-        if !self.flow.borrow().can_authorize(generation) || !self.final_ready(generation) {
+        let token = self.flow.borrow().prepared_token(generation);
+        let can_authorize = self.flow.borrow().can_authorize(generation);
+        if !can_authorize || !self.final_ready(generation, false) {
+            self.refuse_matching_production(generation, token);
             return false;
         }
-        let token = self.flow.borrow().prepared_token(generation);
         let allowed = match token {
             Some(Token::App(token)) => app::authorize_update_final(token),
             #[cfg(feature = "test-support")]
             Some(Token::Disposable) => self.test_ready.get(),
             None => false,
         };
-        allowed && self.flow.borrow_mut().authorize(generation)
+        let authorized = allowed && self.flow.borrow_mut().authorize(generation);
+        if !authorized {
+            self.refuse_matching_production(generation, token);
+        }
+        authorized
     }
 
     fn release(&self, token: Token) {
@@ -1322,6 +1371,14 @@ impl UserDriver {
                     gate.invalidate_fresh();
                 }
             }
+            if choice == INSTALL && matches!(gate.mode, Mode::Production) && !gate.initial_reply_ready(generation) {
+                if gate.generation() == Some(generation) {
+                    gate.invalidate_fresh();
+                    reply.call((SKIP,));
+                    warning(UNCERTAIN);
+                }
+                return;
+            }
             reply.call((choice,));
         });
         unsafe {
@@ -1346,7 +1403,7 @@ impl UserDriver {
             }
             return;
         }
-        if generation.is_none_or(|generation| !gate.final_ready(generation)) {
+        if generation.is_none_or(|generation| !gate.final_ready(generation, false)) {
             gate.cancel_prepared();
             reply.call((SKIP,));
             warning(UNCERTAIN);

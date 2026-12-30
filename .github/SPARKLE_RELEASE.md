@@ -43,7 +43,15 @@ key, an appcast signature or a successful package build alone is **not** proof
 that the production updater is ready. `crates/app/src/updater/activation.rs`
 contains the single runtime activation gate, currently disabled until native
 negative cancellation/final-authorization and isolated old-version migration
-checks are completed and the maintainer explicitly approves activation.
+checks are completed, the owner-visible production recovery workflow is
+implemented and verified, and the maintainer explicitly approves activation.
+Production schema 4 records initial consent, late attempt, and observed
+eligibility or refusal under the existing owner and document fence. These are
+audit checkpoints, not proof of native reply delivery or helper settlement.
+On every reopened production reservation (including an exact installed target),
+changes remain disabled; no startup path automatically clears it. Legacy
+production markers remain held without conversion. The separately isolated
+schema-2 staging protocol does not authorize production recovery.
 `scripts/assert-production-updater.sh` compiles an assertion of that same pure
 function without launching the app. A canonical official release must pass
 this assertion in both the read-only build job and in the protected signer on

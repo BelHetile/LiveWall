@@ -32,7 +32,7 @@ pub mod updater;
 
 #[cfg(feature = "staging-support")]
 pub use app::complete_staging_install;
-pub use app::{App, Event, complete_production_install, install, post, with};
+pub use app::{App, Event, install, post, review_production_install, with};
 pub use control::{ControlLock, Startup};
 pub use i18n::{Arg, Strings};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
