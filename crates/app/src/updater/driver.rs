@@ -17,6 +17,8 @@ use crate::update_identity::ProductionImage;
 
 #[path = "fresh_offer.rs"]
 mod fresh_offer;
+#[cfg(feature = "staging-support")]
+use fresh_offer::StageArchiveListing;
 use fresh_offer::{ArchiveCommitment, FreshSelection, MAX_ARCHIVE_BYTES, strict_hex};
 
 // SPUUserUpdateChoice and SPUUserUpdateStage are NSInteger, not int/BOOL.
@@ -258,17 +260,17 @@ impl ProductionCommitment {
     }
 }
 
-struct FreshOfferProof {
+struct FreshOfferProof<C> {
     generation: u64,
     check: isize,
     // Retaining the selected item makes exact pointer identity meaningful:
     // a deallocated item's address cannot be recycled into a matching offer.
     item: Retained<AnyObject>,
-    commitment: ProductionCommitment,
+    commitment: C,
 }
 
-impl FreshOfferProof {
-    fn matches(&self, generation: u64, check: isize, item: &AnyObject, commitment: &ProductionCommitment) -> bool {
+impl<C: Eq> FreshOfferProof<C> {
+    fn matches(&self, generation: u64, check: isize, item: &AnyObject, commitment: &C) -> bool {
         self.generation == generation
             && self.check == check
             && std::ptr::eq(&raw const *self.item, item)
@@ -331,6 +333,105 @@ fn staging_offer(item: &AnyObject, builds: (u64, u64)) -> Result<UpdateIdentity,
         from_executable: strict_hex(&current.executable_sha256).ok_or("source-executable-format")?,
         target_executable: proof.executable,
     })
+}
+
+/// Separate sealed fixture commitment, never a production image or source.
+#[cfg(feature = "staging-support")]
+#[derive(PartialEq, Eq)]
+struct StageCommitment {
+    identity: UpdateIdentity,
+    source: crate::staging::StageIdentity,
+    archive: ArchiveCommitment,
+}
+
+#[cfg(feature = "staging-support")]
+impl StageCommitment {
+    fn offer(&self) -> Offer {
+        Offer { target_build: self.identity.target_build, identity: Some(self.identity) }
+    }
+}
+
+#[cfg(feature = "staging-support")]
+fn staging_fresh_offer(item: &AnyObject, builds: (u64, u64)) -> Option<StageCommitment> {
+    let profile = crate::staging::active_profile()?;
+    profile.verify_current().ok()?;
+    let source = profile.identity().clone();
+    if source.offer_policy != crate::staging::OfferPolicy::FreshArchiveV1
+        || builds != (9001, 9002)
+        || builds != (source.from_build, source.target_build)
+        || source.current_build != source.from_build
+    {
+        return None;
+    }
+    let status: isize = unsafe { msg_send![item, signingValidationStatus] };
+    let properties: Option<Retained<NSDictionary<NSString, AnyObject>>> =
+        unsafe { msg_send![item, propertiesDictionary] };
+    let properties = properties?;
+    let proof = target_proof(
+        status,
+        &property_string(&properties, "livewall:bundleCDHash")?,
+        &property_string(&properties, "livewall:executableSHA256")?,
+    )?;
+    let enclosure = properties.objectForKey(&NSString::from_str("enclosure"))?.downcast::<NSDictionary>().ok()?;
+    let enclosure_string = |key| {
+        let key = NSString::from_str(key);
+        let key: &AnyObject = key.as_ref();
+        enclosure.objectForKey(key)?.downcast::<NSString>().ok().map(|value| value.to_string())
+    };
+    // This fixture emits exactly four raw enclosure attributes. Reject DSA,
+    // extra archive choices, and even explicit default-install type aliases.
+    let enclosure_count: usize = unsafe { msg_send![&*enclosure, count] };
+    let deltas: Option<Retained<NSDictionary>> = unsafe { msg_send![item, deltaUpdates] };
+    let delta: bool = unsafe { msg_send![item, isDeltaUpdate] };
+    let informational: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
+    let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
+    let file: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURL] };
+    let info: Option<Retained<NSURL>> = unsafe { msg_send![item, infoURL] };
+    let release: Option<Retained<NSURL>> = unsafe { msg_send![item, releaseNotesURL] };
+    let full: Option<Retained<NSURL>> = unsafe { msg_send![item, fullReleaseNotesURL] };
+    let description: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescription] };
+    let format: Option<Retained<NSString>> = unsafe { msg_send![item, itemDescriptionFormat] };
+    let install_type: Option<Retained<NSString>> = unsafe { msg_send![item, installationType] };
+    let length: u64 = unsafe { msg_send![item, contentLength] };
+    let alternate = enclosure_count != 4
+        || deltas.is_some()
+        || delta
+        || informational
+        || info.is_some()
+        || release.is_some()
+        || full.is_some()
+        || ["link", "sparkle:deltas", "sparkle:releaseNotesLink", "sparkle:fullReleaseNotesLink"]
+            .iter()
+            .any(|key| properties.objectForKey(&NSString::from_str(key)).is_some());
+    let archive = StageArchiveListing {
+        feed: &source.feed,
+        status,
+        parsed_build: builds.1,
+        signed_build: &property_string(&properties, "sparkle:version")?,
+        version: &version?.to_string(),
+        signed_version: &property_string(&properties, "sparkle:shortVersionString")?,
+        file_url: &url_string(file)?,
+        signed_url: &enclosure_string("url")?,
+        length,
+        signed_length: &enclosure_string("length")?,
+        install_type: &install_type?.to_string(),
+        enclosure_type: &enclosure_string("type")?,
+        alternate,
+        description: &description?.to_string(),
+        description_format: &format?.to_string(),
+        sha256: &property_string(&properties, "livewall:archiveSHA256")?,
+        signature: &enclosure_string("sparkle:edSignature")?,
+    }
+    .commitment()?;
+    let identity = UpdateIdentity {
+        from_build: source.from_build,
+        target_build: builds.1,
+        from_cdhash: strict_hex(&source.bundle_cdhash)?,
+        target_cdhash: proof.cdhash,
+        from_executable: strict_hex(&source.executable_sha256)?,
+        target_executable: proof.executable,
+    };
+    identity.valid().then_some(StageCommitment { identity, source, archive })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,17 +613,32 @@ enum Token {
 pub(super) struct Gate {
     mode: Mode,
     flow: RefCell<Flow<Token>>,
-    fresh: RefCell<FreshSelection<FreshOfferProof>>,
+    fresh: RefCell<FreshSelection<FreshOfferProof<ProductionCommitment>>>,
+    #[cfg(feature = "staging-support")]
+    staging_policy: Option<crate::staging::OfferPolicy>,
+    #[cfg(feature = "staging-support")]
+    staging_fresh: Option<RefCell<FreshSelection<FreshOfferProof<StageCommitment>>>>,
     #[cfg(feature = "test-support")]
     test_ready: Cell<bool>,
 }
 
 impl Gate {
     pub fn new(mode: Mode) -> Rc<Self> {
+        #[cfg(feature = "staging-support")]
+        let staging_policy = if matches!(mode, Mode::ProductStaging) {
+            crate::staging::active_profile().map(|profile| profile.identity().offer_policy)
+        } else {
+            None
+        };
         Rc::new(Self {
             mode,
             flow: RefCell::new(Flow::default()),
             fresh: RefCell::new(FreshSelection::default()),
+            #[cfg(feature = "staging-support")]
+            staging_policy,
+            #[cfg(feature = "staging-support")]
+            staging_fresh: (staging_policy == Some(crate::staging::OfferPolicy::FreshArchiveV1))
+                .then(|| RefCell::new(FreshSelection::default())),
             #[cfg(feature = "test-support")]
             test_ready: Cell::new(true),
         })
@@ -545,6 +661,10 @@ impl Gate {
     }
 
     pub fn begin(&self, check: isize) -> Result<(), &'static str> {
+        #[cfg(feature = "staging-support")]
+        if self.product_staging() && self.staging_policy.is_none() {
+            return Err(UNAVAILABLE);
+        }
         if let Err(reason) = self.ready_for_offer() {
             self.invalidate_fresh();
             return Err(reason);
@@ -555,6 +675,10 @@ impl Gate {
         }
         if self.production() {
             self.fresh.borrow_mut().begin();
+        }
+        #[cfg(feature = "staging-support")]
+        if let Some(slot) = &self.staging_fresh {
+            slot.borrow_mut().begin();
         }
         Ok(())
     }
@@ -579,9 +703,27 @@ impl Gate {
         matches!(self.mode, Mode::Production)
     }
 
+    // Fixed for this Gate from the verified, code-sealed Stage capability.
+    // Missing policy cannot fall back to the baseline staging offer.
+    fn requires_fresh(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        {
+            self.production()
+                || (self.product_staging() && self.staging_policy != Some(crate::staging::OfferPolicy::Baseline))
+        }
+        #[cfg(not(feature = "staging-support"))]
+        {
+            self.production()
+        }
+    }
+
     fn invalidate_fresh(&self) {
         if self.production() {
             self.fresh.borrow_mut().invalidate();
+        }
+        #[cfg(feature = "staging-support")]
+        if let Some(slot) = &self.staging_fresh {
+            slot.borrow_mut().invalidate();
         }
     }
 
@@ -638,7 +780,7 @@ impl Gate {
     pub fn validate_offer(&self, item: &AnyObject, check: isize) -> Result<(), &'static str> {
         let result = (|| {
             self.ready_for_offer()?;
-            if !self.production() {
+            if !self.requires_fresh() {
                 return if self.product_install() { self.offer(item).map(|_| ()) } else { Ok(()) };
             }
             let generation = self.generation().ok_or(UNCERTAIN)?;
@@ -646,12 +788,30 @@ impl Gate {
                 return Err(UNCERTAIN);
             }
             let builds = offered_build(item).ok_or(INVALID_BUILD)?;
-            let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
-            if self.offer_check(generation)? != check {
-                return Err(UNCERTAIN);
+            if self.production() {
+                let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
+                if self.offer_check(generation)? != check {
+                    return Err(UNCERTAIN);
+                }
+                let proof = FreshOfferProof { generation, check, item: item.retain(), commitment };
+                return if self.fresh.borrow_mut().select(proof) { Ok(()) } else { Err(UNCERTAIN) };
             }
-            let proof = FreshOfferProof { generation, check, item: item.retain(), commitment };
-            if self.fresh.borrow_mut().select(proof) { Ok(()) } else { Err(UNCERTAIN) }
+            #[cfg(feature = "staging-support")]
+            {
+                let slot = self.staging_fresh.as_ref().ok_or(UNAVAILABLE)?;
+                let commitment = staging_fresh_offer(item, builds).ok_or(INVALID_BUILD)?;
+                if self.offer_check(generation)? != check {
+                    return Err(UNCERTAIN);
+                }
+                let proof = FreshOfferProof { generation, check, item: item.retain(), commitment };
+                if !slot.borrow_mut().select(proof) {
+                    return Err(UNCERTAIN);
+                }
+                tracing::info!("isolated fresh staging offer selected");
+                Ok(())
+            }
+            #[cfg(not(feature = "staging-support"))]
+            Err(UNAVAILABLE)
         })();
         if result.is_err() {
             self.invalidate_fresh();
@@ -660,20 +820,36 @@ impl Gate {
     }
 
     fn display_offer(&self, generation: u64, item: &AnyObject) -> Result<Offer, &'static str> {
-        if !self.production() {
+        if !self.requires_fresh() {
             return self.offer(item);
         }
         let result = (|| {
             self.ready_for_offer()?;
             let check = self.offer_check(generation)?;
             let builds = offered_build(item).ok_or(INVALID_BUILD)?;
-            let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
-            if self.offer_check(generation)? != check
-                || !self.fresh.borrow_mut().display(|proof| proof.matches(generation, check, item, &commitment))
-            {
-                return Err(UNCERTAIN);
+            if self.production() {
+                let commitment = production_offer(item, builds).ok_or(INVALID_BUILD)?;
+                if self.offer_check(generation)? != check
+                    || !self.fresh.borrow_mut().display(|proof| proof.matches(generation, check, item, &commitment))
+                {
+                    return Err(UNCERTAIN);
+                }
+                return Ok(commitment.offer());
             }
-            Ok(commitment.offer())
+            #[cfg(feature = "staging-support")]
+            {
+                let slot = self.staging_fresh.as_ref().ok_or(UNAVAILABLE)?;
+                let commitment = staging_fresh_offer(item, builds).ok_or(INVALID_BUILD)?;
+                if self.offer_check(generation)? != check
+                    || !slot.borrow_mut().display(|proof| proof.matches(generation, check, item, &commitment))
+                {
+                    return Err(UNCERTAIN);
+                }
+                tracing::info!("isolated fresh staging offer displayed");
+                Ok(commitment.offer())
+            }
+            #[cfg(not(feature = "staging-support"))]
+            Err(UNAVAILABLE)
         })();
         if result.is_err() {
             self.invalidate_fresh();
@@ -729,12 +905,30 @@ impl Gate {
             }
             #[cfg(feature = "staging-support")]
             Mode::ProductStaging => {
+                if self.requires_fresh() {
+                    let slot = self.staging_fresh.as_ref().ok_or(UNAVAILABLE)?;
+                    let item = selected_item.ok_or(UNCERTAIN)?;
+                    let check = self.offer_check(generation)?;
+                    let builds = offered_build(item).ok_or(INVALID_BUILD)?;
+                    let commitment = staging_fresh_offer(item, builds).ok_or(INVALID_BUILD)?;
+                    if commitment.offer() != offer
+                        || self.offer_check(generation)? != check
+                        || !slot.borrow_mut().consume(|proof| proof.matches(generation, check, item, &commitment))
+                    {
+                        return Err(UNCERTAIN);
+                    }
+                    tracing::info!("isolated fresh staging offer consumed");
+                }
                 Token::App(app::reserve_update(offer.identity.ok_or(INVALID_BUILD)?).map_err(UpdateReadiness::message)?)
             }
             #[cfg(feature = "test-support")]
             Mode::DisposableTest => Token::Disposable,
         };
         if self.flow.borrow_mut().reserve(generation, token) {
+            #[cfg(feature = "staging-support")]
+            if self.staging_fresh.is_some() {
+                tracing::info!("isolated fresh staging reservation established");
+            }
             Ok(())
         } else {
             // Install was never sent to Sparkle with this newly acquired token.
@@ -747,9 +941,9 @@ impl Gate {
         match self.mode {
             Mode::Production => app::production_update_source().is_some(),
             #[cfg(feature = "staging-support")]
-            Mode::ProductStaging => {
-                crate::staging::active_profile().is_some_and(|profile| profile.verify_current().is_ok())
-            }
+            Mode::ProductStaging => crate::staging::active_profile().is_some_and(|profile| {
+                Some(profile.identity().offer_policy) == self.staging_policy && profile.verify_current().is_ok()
+            }),
             #[cfg(feature = "test-support")]
             Mode::DisposableTest => true,
         }
@@ -1070,9 +1264,9 @@ impl UserDriver {
             warning(UNCERTAIN);
             return;
         }
-        // A downloaded/resumed production offer is never a first install.
+        // A downloaded/resumed freshness-guarded offer is never a first install.
         // Skip requests cancellation, not proof of terminal acknowledgement.
-        if gate.production() && stage != Stage::Available {
+        if gate.requires_fresh() && stage != Stage::Available {
             gate.invalidate_fresh();
             reply.call((SKIP,));
             warning(INVALID_BUILD);
@@ -1080,7 +1274,7 @@ impl UserDriver {
         }
         let Some(generation) = gate.generation() else {
             gate.invalidate_fresh();
-            reply.call((if gate.production() { SKIP } else { DISMISS },));
+            reply.call((if gate.requires_fresh() { SKIP } else { DISMISS },));
             return;
         };
         let information_only: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
@@ -1088,11 +1282,11 @@ impl UserDriver {
         if gate.product_install()
             && let Err(reason) = offer
         {
-            reply.call((if gate.production() { SKIP } else { DISMISS },));
+            reply.call((if gate.requires_fresh() { SKIP } else { DISMISS },));
             warning(reason);
             return;
         }
-        let selected_item = gate.production().then(|| item.retain());
+        let selected_item = gate.requires_fresh().then(|| item.retain());
         let reply = reply.copy();
         let consumed = Cell::new(false);
         let guarded = RcBlock::new(move |choice: isize| {
@@ -1119,7 +1313,7 @@ impl UserDriver {
             };
             // A reentrant modal may have finished the earlier check. Never
             // poison a new cycle or answer the stale native reply block.
-            if gate.production() {
+            if gate.requires_fresh() {
                 if !gate.flow.borrow().current(generation) {
                     return;
                 }
@@ -1186,6 +1380,17 @@ impl UserDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "staging-support")]
+    #[test]
+    fn missing_sealed_staging_profile_never_falls_back_to_baseline_offer() {
+        assert!(crate::staging::active_profile().is_none());
+        let gate = Gate::new(Mode::ProductStaging);
+        assert!(gate.requires_fresh());
+        assert!(gate.staging_fresh.is_none());
+        assert_eq!(gate.begin(0), Err(UNAVAILABLE));
+        assert!(gate.generation().is_none());
+    }
 
     #[test]
     fn production_offer_policy_requires_same_exact_signed_release_and_parsed_urls() {

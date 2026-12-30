@@ -24,10 +24,30 @@ const RESOURCE: &str = "Contents/Resources/QA-staging.json";
 const LIMIT: u64 = 4096;
 static ACTIVE: OnceLock<Arc<VerifiedProfile>> = OnceLock::new();
 
+/// Explicit, sealed test-only selector. Absence alone is legacy baseline;
+/// an explicitly supplied value must be the one exact fresh policy string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OfferPolicy {
+    #[default]
+    Baseline,
+    FreshArchiveV1,
+}
+
+fn deserialize_offer_policy<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<OfferPolicy, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    if value == "fresh-archive-v1" {
+        Ok(OfferPolicy::FreshArchiveV1)
+    } else {
+        Err(serde::de::Error::custom("unknown staging offer policy"))
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Marker {
     protocol: u32,
+    #[serde(default, deserialize_with = "deserialize_offer_policy")]
+    offer_policy: OfferPolicy,
     nonce: String,
     bundle_id: String,
     feed: String,
@@ -50,6 +70,7 @@ struct Marker {
 /// fixture appcast; it is not embedded in its own signed resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageIdentity {
+    pub(crate) offer_policy: OfferPolicy,
     pub nonce: String,
     pub bundle_id: String,
     pub feed: String,
@@ -250,6 +271,7 @@ fn valid_marker(marker: &Marker) -> bool {
         && marker.sources_ino != marker.data_ino
         && marker.from_build != 0
         && marker.target_build > marker.from_build
+        && (marker.offer_policy == OfferPolicy::Baseline || (marker.from_build, marker.target_build) == (9001, 9002))
 }
 
 fn blocked_env(name: &std::ffi::OsStr) -> bool {
@@ -434,6 +456,7 @@ pub fn validate_current_bundle() -> io::Result<VerifiedProfile> {
         return Err(invalid("running staging code does not match the verified bundle"));
     }
     let identity = StageIdentity {
+        offer_policy: marker.offer_policy,
         nonce: marker.nonce,
         bundle_id: marker.bundle_id,
         feed: marker.feed,
@@ -461,6 +484,7 @@ mod tests {
         let nonce = "0123456789abcdef0123456789abcdef".to_owned();
         Marker {
             protocol: 2,
+            offer_policy: OfferPolicy::Baseline,
             bundle_id: format!("{ID_PREFIX}{nonce}"),
             nonce,
             feed: "http://127.0.0.1:49152/appcast.xml".into(),
@@ -477,6 +501,44 @@ mod tests {
             from_build: 9001,
             target_build: 9002,
         }
+    }
+
+    #[test]
+    fn fresh_policy_is_explicit_only_and_bound_to_fixture_build_pair() {
+        let baseline = serde_json::json!({
+            "protocol":2,"nonce":"0123456789abcdef0123456789abcdef",
+            "bundle_id":"io.github.belhetile.livewall.qa.updater.0123456789abcdef0123456789abcdef",
+            "feed":"http://127.0.0.1:49152/appcast.xml","public_key":STANDARD.encode([1u8;32]),
+            "data":"data","socket":"ipc.sock","sources":"sources","root_dev":1,"root_ino":2,
+            "data_dev":1,"data_ino":3,"sources_dev":1,"sources_ino":4,"from_build":9001,"target_build":9002
+        });
+        let legacy: Marker = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(legacy.offer_policy, OfferPolicy::Baseline);
+        assert!(valid_marker(&legacy));
+        let mut fresh = baseline.clone();
+        fresh["offer_policy"] = "fresh-archive-v1".into();
+        let marker: Marker = serde_json::from_value(fresh.clone()).unwrap();
+        assert_eq!(marker.offer_policy, OfferPolicy::FreshArchiveV1);
+        assert!(valid_marker(&marker));
+        let raw = serde_json::to_string(&fresh).unwrap();
+        let duplicate = format!("{},\"offer_policy\":\"fresh-archive-v1\"}}", raw.strip_suffix('}').unwrap());
+        assert!(serde_json::from_str::<Marker>(&duplicate).is_err());
+        for malformed in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!(1),
+            serde_json::json!("baseline"),
+            serde_json::json!("FRESH-ARCHIVE-V1"),
+            serde_json::json!("unknown"),
+            serde_json::json!({"fresh-archive-v1":null}),
+            serde_json::json!(["fresh-archive-v1"]),
+        ] {
+            fresh["offer_policy"] = malformed;
+            assert!(serde_json::from_value::<Marker>(fresh.clone()).is_err());
+        }
+        let mut wrong_build = marker;
+        wrong_build.target_build = 9003;
+        assert!(!valid_marker(&wrong_build));
     }
 
     #[test]

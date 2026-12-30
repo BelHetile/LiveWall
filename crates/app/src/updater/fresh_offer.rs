@@ -48,6 +48,59 @@ impl ArchiveCommitment {
     }
 }
 
+/// The isolated, explicitly sealed Stage fixture is its own trust domain.
+/// This accepts only the generated 9001 -> 9002 loopback offer. Its SHA and
+/// signature are signed item commitments, not observations of downloaded bytes.
+#[cfg(feature = "staging-support")]
+pub(super) struct StageArchiveListing<'a> {
+    pub feed: &'a str,
+    pub status: isize,
+    pub parsed_build: u64,
+    pub signed_build: &'a str,
+    pub version: &'a str,
+    pub signed_version: &'a str,
+    pub file_url: &'a str,
+    pub signed_url: &'a str,
+    pub length: u64,
+    pub signed_length: &'a str,
+    pub install_type: &'a str,
+    pub enclosure_type: &'a str,
+    pub alternate: bool,
+    pub description: &'a str,
+    pub description_format: &'a str,
+    pub sha256: &'a str,
+    pub signature: &'a str,
+}
+
+#[cfg(feature = "staging-support")]
+impl StageArchiveListing<'_> {
+    pub(super) fn commitment(&self) -> Option<ArchiveCommitment> {
+        let port = self.feed.strip_prefix("http://127.0.0.1:")?.strip_suffix("/appcast.xml")?;
+        let number = port.parse::<u16>().ok()?;
+        if number == 0 || port != number.to_string() {
+            return None;
+        }
+        let archive = format!("http://127.0.0.1:{port}/update.zip");
+        if self.status != 1
+            || self.parsed_build != 9002
+            || self.signed_build != "9002"
+            || self.version != "9.0.2"
+            || self.signed_version != self.version
+            || self.file_url != archive
+            || self.signed_url != archive
+            || self.signed_length != self.length.to_string()
+            || self.install_type != "application"
+            || self.enclosure_type != "application/octet-stream"
+            || self.alternate
+            || self.description != "Disposable local full-product staging fixture."
+            || self.description_format != "plain-text"
+        {
+            return None;
+        }
+        ArchiveCommitment::parse(archive, self.length, self.sha256, self.signature)
+    }
+}
+
 /// A successful new check must explicitly open this slot; a duplicate,
 /// mismatch, or abandoned selection poisons it until a new check. The
 /// payload's freshness and identity are verified by the main-thread caller.
@@ -111,6 +164,71 @@ mod tests {
             &STANDARD.encode([1; 64]),
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "staging-support")]
+    #[test]
+    fn stage_claim_requires_exact_sealed_fixture_listing_and_canonical_archive() {
+        let hash = "ab".repeat(32);
+        let sig = STANDARD.encode([1; 64]);
+        let valid = || StageArchiveListing {
+            feed: "http://127.0.0.1:49152/appcast.xml",
+            status: 1,
+            parsed_build: 9002,
+            signed_build: "9002",
+            version: "9.0.2",
+            signed_version: "9.0.2",
+            file_url: "http://127.0.0.1:49152/update.zip",
+            signed_url: "http://127.0.0.1:49152/update.zip",
+            length: 9,
+            signed_length: "9",
+            install_type: "application",
+            enclosure_type: "application/octet-stream",
+            alternate: false,
+            description: "Disposable local full-product staging fixture.",
+            description_format: "plain-text",
+            sha256: &hash,
+            signature: &sig,
+        };
+        let expected = valid().commitment().unwrap();
+        assert!(valid().commitment().is_some_and(|claim| claim == expected));
+        // A structurally valid but changed commitment cannot replay the
+        // selected item after the modal, even with a valid fresh Stage shape.
+        let other_hash = "cd".repeat(32);
+        let mut changed = valid();
+        changed.sha256 = &other_hash;
+        let changed = changed.commitment().unwrap();
+        let mut slot = FreshSelection::default();
+        slot.begin();
+        assert!(slot.select(expected.clone()));
+        assert!(slot.display(|proof| proof == &expected));
+        assert!(!slot.consume(|proof| proof == &changed));
+        assert!(!slot.consume(|proof| proof == &expected));
+        for change in 0..19 {
+            let mut item = valid();
+            match change {
+                0 => item.feed = "http://localhost:49152/appcast.xml",
+                1 => item.feed = "http://127.0.0.1:049152/appcast.xml",
+                2 => item.feed = "http://127.0.0.1:0/appcast.xml",
+                3 => item.status = 0,
+                4 => item.parsed_build = 9003,
+                5 => item.signed_build = "09002",
+                6 => item.version = "9.0.3",
+                7 => item.signed_version = "9.0.3",
+                8 => item.file_url = "http://127.0.0.1:49152/update.zip?x=1",
+                9 => item.signed_url = "http://127.0.0.1:49153/update.zip",
+                10 => item.length = 0,
+                11 => item.signed_length = "09",
+                12 => item.install_type = "package",
+                13 => item.enclosure_type = "application/zip",
+                14 => item.alternate = true,
+                15 => item.description = "Other fixture",
+                16 => item.description_format = "html",
+                17 => item.sha256 = "bad",
+                _ => item.signature = "bad",
+            }
+            assert!(item.commitment().is_none(), "accepted invalid staging item {change}");
+        }
     }
 
     #[test]
