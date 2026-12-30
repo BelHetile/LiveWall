@@ -40,6 +40,7 @@ fi
 script_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(cd "$script_root/.." && pwd -P)"
 source "$script_root/sparkle.sh"
+source "$script_root/qa-full-staging-extract.sh"
 [[ -f $host && ! -L $host && -x $host && $(basename "$host") == LiveWallStaging ]] || { echo 'Expected exact staging executable.' >&2; exit 1; }
 [[ $host_sha =~ ^[0-9a-f]{64}$ && $(shasum -a 256 "$host" | awk '{print $1}') == "$host_sha" ]] || { echo 'Staging executable SHA256 mismatch.' >&2; exit 1; }
 [[ $(lipo -archs "$host") == arm64 ]] || exit 1
@@ -57,22 +58,54 @@ PY
 [[ $root =~ ^/private/tmp/livewall-updater-qa\.[0-9a-f]{32}$ && -d $root && ! -L $root && $(cd "$root" && pwd -P) == "$root" ]] || exit 1
 nonce=${root##*.}; bundle_id="io.github.belhetile.livewall.qa.updater.$nonce"
 app="$root/LiveWallStaging.app"; next="$root/next/LiveWallStaging.app"; key="$root/ephemeral-key"
-# Retain a failed fixture for diagnosis, but never retain the ephemeral signer.
+# Only the attempted ephemeral signer inside this same fresh root may be
+# removed. An uncertain/replaced root is retained, never cleaned by fallback.
 # No recursive deletion, app launch, process stop or user profile inspection.
+root_stamp="$(staging_private_stamp "$root" "$root")" || exit 1
+key_stamp=
 cleanup() {
   local status=$?
   trap - EXIT
-  if [[ -f $key && ! -L $key ]]; then rm -f -- "$key"; fi
+  if [[ -n "$key_stamp" ]] && ! staging_remove_ephemeral_key "$root" "$root_stamp" "$key_stamp"; then
+    status=1
+    echo 'Ephemeral test signer identity uncertain; fixture retained.' >&2
+  fi
   if [[ $status != 0 ]]; then echo "Preparation failed; disposable fixture retained: $root" >&2; fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 mkdir "$root/data" "$root/sources" "$root/dist" "$root/next" "$root/feed"
-tar -xf "$archive" -C "$root/dist"
-sparkle_validate_distribution "$root/dist"
+staging_extract_pinned_distribution "$root" "$archive"
+# The shared bounded tree manifest compares regular bytes, executable bits and
+# exact contained relative symlinks. Load only the exact reviewed helper file,
+# not a searched module or a user-controlled import path.
+staging_framework_manifest() {
+  python3 -I -S -B - "$script_root/sparkle_target_digest.py" "$1" <<'PY'
+import hashlib,importlib.util,json,pathlib,sys
+source=pathlib.Path(sys.argv[1])
+if not source.is_file() or source.is_symlink() or source.resolve(strict=True)!=source:
+    raise ValueError("Expected exact staging manifest helper")
+spec=importlib.util.spec_from_file_location("livewall_staging_target_digest",source)
+if spec is None or spec.loader is None:
+    raise ValueError("Expected exact staging manifest helper")
+module=importlib.util.module_from_spec(spec)
+sys.modules[spec.name]=module
+spec.loader.exec_module(module)
+manifest=module.bundle_manifest(pathlib.Path(sys.argv[2]))
+if not manifest:
+    raise ValueError("Empty staging framework")
+print(hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest())
+PY
+}
+vendor_manifest="$(staging_framework_manifest "$root/dist/Sparkle.framework")"
+[[ $vendor_manifest =~ ^[0-9a-f]{64}$ ]] || exit 1
+[[ "$(staging_private_stamp "$root" "$root")" == "$root_stamp" && ! -e $key && ! -L $key ]] || exit 1
 public_key=$(/usr/bin/swift -e 'import Foundation; import CryptoKit; let key=Curve25519.Signing.PrivateKey(); try Data(key.rawRepresentation.base64EncodedString().utf8).write(to:URL(fileURLWithPath:CommandLine.arguments[1]),options:.withoutOverwriting); print(key.publicKey.rawRepresentation.base64EncodedString())' "$key")
-chmod 600 "$key"
+# Successful creation under umask 077 must already be a private regular file.
+# If generation or identity is uncertain, retain rather than chmod/remove it.
+[[ "$(staging_private_stamp "$root" "$root")" == "$root_stamp" ]] || exit 1
+key_stamp="$(staging_ephemeral_key_stamp "$root")" || exit 1
 feed="http://127.0.0.1:$port/appcast.xml"
 python3 - "$root/.livewall-staging.json" "$nonce" "$bundle_id" "$feed" "$public_key" <<'PY'
 import json,sys,pathlib,os,struct,zlib
@@ -119,6 +152,7 @@ PY
   plutil -lint -s "$target/Contents/Info.plist"
   codesign --force --sign - "$target"
   codesign --verify --deep --strict "$target"
+  [[ $(staging_framework_manifest "$target/Contents/Frameworks/Sparkle.framework") == "$vendor_manifest" ]] || { echo 'Copied staging framework differs from the pinned distribution.' >&2; return 1; }
   cmp -s "$root/.livewall-staging.json" "$target/Contents/Resources/QA-staging.json"
 }
 make_bundle "$app" 9001 9.0.1
@@ -147,6 +181,8 @@ mkdir "$root/archive-proof"
 /usr/bin/ditto -x -k "$zip" "$root/archive-proof"
 extracted="$root/archive-proof/LiveWallStaging.app"
 codesign --verify --deep --strict "$extracted"
+[[ $(staging_framework_manifest "$extracted/Contents/Frameworks/Sparkle.framework") == "$vendor_manifest" &&
+   $(staging_framework_manifest "$root/dist/Sparkle.framework") == "$vendor_manifest" ]] || { echo 'Extracted or pinned staging framework changed.' >&2; exit 1; }
 extracted_proof=$(python3 "$script_root/sparkle_target_digest.py" --app "$extracted" --archive "$zip" --bundle-id "$bundle_id" --executable LiveWallStaging --build 9002)
 [[ $extracted_proof == "$proof" ]] || { echo 'Extracted target proof differs.' >&2; exit 1; }
 cmp -s "$root/.livewall-staging.json" "$extracted/Contents/Resources/QA-staging.json"
@@ -168,8 +204,12 @@ PY
 "$signer" --ed-key-file - "$xml" < "$key" >/dev/null
 "$signer" --verify --ed-key-file - "$xml" < "$key" >/dev/null
 chmod 600 "$xml"
-rm -f -- "$key"
-[[ ! -e $key && ! -L $key ]] || exit 1
+if ! staging_remove_ephemeral_key "$root" "$root_stamp" "$key_stamp"; then
+  key_stamp=
+  echo 'Ephemeral test signer identity uncertain; fixture retained.' >&2
+  exit 1
+fi
+key_stamp=
 python3 - "$root" "$old_cdhash" "$old_sha" "$target_cdhash" "$target_sha" <<'PY'
 import hashlib,json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); old_cd,old_sha,target_cd,target_sha=sys.argv[2:]
