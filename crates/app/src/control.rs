@@ -42,6 +42,24 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// A fixed startup refusal for an older, not yet initialized profile whose
+/// original-wallpaper recovery leaf is present or cannot be verified absent.
+/// It is not a restoration or backup certificate.
+#[derive(Debug)]
+pub struct LegacyRecoveryRequired;
+
+impl std::fmt::Display for LegacyRecoveryRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Original-wallpaper recovery evidence could not be verified for this older profile.")
+    }
+}
+
+impl std::error::Error for LegacyRecoveryRequired {}
+
+fn legacy_recovery_required() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, LegacyRecoveryRequired)
+}
+
 fn owner_uid() -> u32 {
     // SAFETY: no parameters or side effects.
     unsafe { libc::geteuid() }
@@ -361,7 +379,7 @@ impl ControlLock {
     /// The caller holds this lock through shutdown. Only after reading the
     /// authoritative manifest may Paths validate the configured media volume.
     pub fn bootstrap(&self, paths: &Paths) -> io::Result<Startup> {
-        self.bootstrap_checked(paths, |_, installation| {
+        self.bootstrap_checked(paths, true, |_, installation| {
             if installation.is_some_and(|marker| marker.staging.is_some()) {
                 return Err(invalid("An isolated update reservation cannot enter production startup."));
             }
@@ -395,7 +413,7 @@ impl ControlLock {
         {
             return Err(invalid("Staging refuses unresolved media transactions."));
         }
-        let mut startup = self.bootstrap_checked(paths, |library, installation| {
+        let mut startup = self.bootstrap_checked(paths, false, |library, installation| {
             profile.verify_paths()?;
             check_settings()?;
             crate::app::staging_guard::validate_library(paths, library)?;
@@ -413,6 +431,7 @@ impl ControlLock {
     fn bootstrap_checked(
         &self,
         paths: &Paths,
+        protect_legacy_startup: bool,
         preflight: impl FnOnce(&Library, Option<InstallMarker>) -> io::Result<()>,
     ) -> io::Result<Startup> {
         if paths.control_dir().canonicalize()? != self.root {
@@ -443,7 +462,7 @@ impl ControlLock {
             }
             crate::engine::artifacts::verify_initialized(self, owner)?;
         }
-        let (library, owner) = self.load()?;
+        let (library, owner) = self.load_checked(protect_legacy_startup)?;
         preflight(&library, installation)?;
         let conversion = self.media_journal::<serde_json::Value>()?.is_some();
         let privacy = self.privacy_journal::<serde_json::Value>()?.is_some();
@@ -992,9 +1011,27 @@ impl ControlLock {
         self.verify()
     }
 
+    // For ordinary first-run legacy initialization only, establish the exact
+    // absence of the old recovery leaf without opening or decoding it. A
+    // matching held owner lock and no-follow ENOENT are required. Absence is
+    // still not proof that an older release restored the native wallpaper.
+    fn require_uninitialized_legacy_swap_clear(&self) -> io::Result<()> {
+        self.verify().map_err(|_| legacy_recovery_required())?;
+        crate::storage::owner_only_acl(&self.dir).map_err(|_| legacy_recovery_required())?;
+        if !matches!(legacy_leaf(&self.dir, c"swap-state.json"), Ok(None)) {
+            return Err(legacy_recovery_required());
+        }
+        self.verify().map_err(|_| legacy_recovery_required())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load(&self) -> io::Result<(Library, Uuid)> {
+        self.load_checked(true)
+    }
+
     /// Strictly load before any cleanup. The generic historical recovery path
     /// must never replace a missing/corrupt authoritative manifest with defaults.
-    pub(crate) fn load(&self) -> io::Result<(Library, Uuid)> {
+    fn load_checked(&self, protect_legacy_startup: bool) -> io::Result<(Library, Uuid)> {
         self.verify()?;
         let manifest = self.root.join(MANIFEST);
         let ready = self.root.join(READY_FILE);
@@ -1018,6 +1055,10 @@ impl ControlLock {
             // establish actual absence of recognized prior profile evidence.
             self.require_empty_legacy_profile()?;
         }
+        let legacy_uninitialized = protect_legacy_startup && !initialized && !creating_manifest;
+        if legacy_uninitialized {
+            self.require_uninitialized_legacy_swap_clear()?;
+        }
         let library = match existing {
             Some(bytes) => serde_json::from_slice::<Library>(&bytes)
                 .map_err(|_| invalid("LiveWall library manifest is invalid. The original file has been retained; restore a valid backup."))?,
@@ -1039,6 +1080,18 @@ impl ControlLock {
                     &Owner { id },
                     || self.require_empty_legacy_profile(),
                     || self.verify(),
+                    true,
+                    OWNER_LIMIT,
+                )
+                .map_err(|error| error.cause)?;
+            } else if legacy_uninitialized {
+                // Recheck before and after a create-once owner publication.
+                // If evidence appears afterwards, retain the bookkeeping
+                // and refuse; never delete the prior journal or owner file.
+                commit_guarded_limit(
+                    &owner_path,
+                    &Owner { id },
+                    || self.require_uninitialized_legacy_swap_clear(),
                     true,
                     OWNER_LIMIT,
                 )
@@ -1072,7 +1125,18 @@ impl ControlLock {
             return Err(invalid("LiveWall library manifest disappeared during initialization."));
         }
         if !initialized {
-            self.commit(&ready, &Owner { id: owner }).map_err(|error| error.cause)?;
+            if legacy_uninitialized {
+                commit_guarded_limit(
+                    &ready,
+                    &Owner { id: owner },
+                    || self.require_uninitialized_legacy_swap_clear(),
+                    true,
+                    OWNER_LIMIT,
+                )
+                .map_err(|error| error.cause)?;
+            } else {
+                self.commit(&ready, &Owner { id: owner }).map_err(|error| error.cause)?;
+            }
         }
         self.verify()?;
         Ok((library, owner))
@@ -2366,6 +2430,167 @@ mod tests {
         for leaf in [MANIFEST, OWNER_FILE, READY_FILE] {
             assert!(fs::symlink_metadata(root.join(leaf)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         }
+    }
+
+    #[test]
+    fn product_first_run_with_legacy_swap_preserves_profile_before_initialization() {
+        use std::os::unix::fs::symlink;
+
+        let legacy = br#"{"v":1,"items":[],"folders":[],"placement":{}}"#;
+        let settings = br#"{"muted":true}"#;
+        let empty_space = br#"{"v":1,"mode":"per-space","surfaces":{"":{"space":"","display_id":17,"config":"fixture-opaque","url":"/fixture/original.png","taken_at":"1970-01-01T00:00:00Z"}}}"#;
+        for kind in ["legacy-empty-space", "empty", "malformed", "directory", "symlink", "dangling"] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = Paths::at(temp.path().join("control"));
+            let guard = ControlLock::acquire(paths.control_dir()).unwrap();
+            let manifest = guard.root().join(MANIFEST);
+            let settings_path = guard.root().join("settings.json");
+            fs::write(&manifest, legacy).unwrap();
+            fs::write(&settings_path, settings).unwrap();
+            let media = owned_fixture_dirs(guard.root(), "Wallpapers").join("fixture.bin");
+            fs::write(&media, b"preserve synthetic media").unwrap();
+            let before = [&manifest, &settings_path, &media].map(|p| identity(&fs::symlink_metadata(p).unwrap()));
+            let swap = guard.root().join("swap-state.json");
+            let sentinel = temp.path().join("unrelated-sentinel");
+            fs::write(&sentinel, b"untouched target").unwrap();
+            match kind {
+                "legacy-empty-space" => fs::write(&swap, empty_space).unwrap(),
+                "empty" => fs::write(&swap, b"").unwrap(),
+                "malformed" => fs::write(&swap, b"invalid recovery file").unwrap(),
+                "directory" => {
+                    fs::DirBuilder::new().mode(ROOT_MODE).create(&swap).unwrap();
+                    fs::write(swap.join("retained"), b"retained").unwrap();
+                }
+                "symlink" => symlink(&sentinel, &swap).unwrap(),
+                "dangling" => symlink(temp.path().join("absent"), &swap).unwrap(),
+                _ => unreachable!(),
+            }
+            let swap_before = fs::symlink_metadata(&swap).unwrap();
+            let raw = swap_before.is_file().then(|| fs::read(&swap).unwrap());
+            let link = swap_before.file_type().is_symlink().then(|| fs::read_link(&swap).unwrap());
+
+            let Err(error) = guard.bootstrap(&paths) else {
+                panic!("unexpected legacy initialization: {kind}");
+            };
+            assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()), "{kind}: {error}");
+            for leaf in [OWNER_FILE, READY_FILE, ARTIFACT_LEDGER, ARTIFACT_MARKER] {
+                assert!(
+                    fs::symlink_metadata(guard.root().join(leaf)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                );
+            }
+            assert_eq!(fs::read(&manifest).unwrap(), legacy);
+            assert_eq!(fs::read(&settings_path).unwrap(), settings);
+            assert_eq!(fs::read(&media).unwrap(), b"preserve synthetic media");
+            assert_eq!(
+                [&manifest, &settings_path, &media].map(|p| identity(&fs::symlink_metadata(p).unwrap())),
+                before
+            );
+            assert_eq!(identity(&fs::symlink_metadata(&swap).unwrap()), identity(&swap_before));
+            if let Some(raw) = raw {
+                assert_eq!(fs::read(&swap).unwrap(), raw);
+            }
+            if let Some(link) = link {
+                assert_eq!(fs::read_link(&swap).unwrap(), link);
+            }
+            if kind == "directory" {
+                assert_eq!(fs::read(swap.join("retained")).unwrap(), b"retained");
+            }
+            assert_eq!(fs::read(&sentinel).unwrap(), b"untouched target");
+        }
+    }
+
+    #[test]
+    fn uninitialized_partial_owner_with_legacy_swap_is_retained_and_initialized_profiles_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let bytes = br#"{"v":1,"items":[],"folders":[],"placement":{}}"#;
+        let manifest = guard.root().join(MANIFEST);
+        fs::write(&manifest, bytes).unwrap();
+        let owner = Uuid::new_v4();
+        let owner_path = guard.root().join(OWNER_FILE);
+        let owner_bytes = serde_json::to_vec(&Owner { id: owner }).unwrap();
+        fs::write(&owner_path, &owner_bytes).unwrap();
+        let swap = guard.root().join("swap-state.json");
+        fs::write(&swap, b"unresolved original evidence").unwrap();
+        let owner_stamp = identity(&fs::symlink_metadata(&owner_path).unwrap());
+
+        let error = guard.load().unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert_eq!(fs::read(&owner_path).unwrap(), owner_bytes);
+        assert_eq!(identity(&fs::symlink_metadata(&owner_path).unwrap()), owner_stamp);
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        assert_eq!(fs::read(&swap).unwrap(), b"unresolved original evidence");
+        assert!(!guard.root().join(READY_FILE).exists());
+
+        // The guard is for ordinary uninitialized profiles only. Once the
+        // existing exact owner/ready records are present, this load continues
+        // to the existing initialized recovery path, not a legacy refusal.
+        fs::write(guard.root().join(READY_FILE), &owner_bytes).unwrap();
+        assert_eq!(guard.load().unwrap(), (Library::default(), owner));
+        assert_eq!(fs::read(&swap).unwrap(), b"unresolved original evidence");
+    }
+
+    #[test]
+    fn legacy_swap_gate_rechecks_before_and_after_create_once_owner_publication() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        let manifest = guard.root().join(MANIFEST);
+        fs::write(&manifest, br#"{"v":1,"items":[],"folders":[],"placement":{}}"#).unwrap();
+        let swap = guard.root().join("swap-state.json");
+        let owner_path = guard.root().join(OWNER_FILE);
+        let value = Owner { id: Uuid::new_v4() };
+        let calls = Cell::new(0);
+        let verify_before = || {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 1 {
+                fs::write(&swap, b"appeared before commit")?;
+            }
+            guard.require_uninitialized_legacy_swap_clear()
+        };
+        let refused = commit_guarded_limit_phases(
+            &owner_path,
+            &value,
+            verify_before,
+            || guard.require_uninitialized_legacy_swap_clear(),
+            true,
+            OWNER_LIMIT,
+        )
+        .unwrap_err();
+        assert!(!refused.replaced);
+        assert!(refused.cause.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert!(!owner_path.exists());
+        assert_eq!(fs::read(&swap).unwrap(), b"appeared before commit");
+        // New isolated fixture for a late observation; no old evidence is
+        // removed or reused as a false authorization.
+        let later = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&later.path().join("control")).unwrap();
+        fs::write(guard.root().join(MANIFEST), br#"{"v":1,"items":[],"folders":[],"placement":{}}"#).unwrap();
+        let swap = guard.root().join("swap-state.json");
+        let owner_path = guard.root().join(OWNER_FILE);
+        let refused = commit_guarded_limit_phases(
+            &owner_path,
+            &value,
+            || guard.require_uninitialized_legacy_swap_clear(),
+            || {
+                fs::write(&swap, b"appeared after commit")?;
+                guard.require_uninitialized_legacy_swap_clear()
+            },
+            true,
+            OWNER_LIMIT,
+        )
+        .unwrap_err();
+        assert!(refused.replaced);
+        assert!(refused.cause.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        let written = fs::read(&owner_path).unwrap();
+        assert_eq!(serde_json::from_slice::<Owner>(&written).unwrap().id, value.id);
+        let error = guard.load().unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()));
+        assert_eq!(fs::read(&owner_path).unwrap(), written);
+        assert_eq!(fs::read(&swap).unwrap(), b"appeared after commit");
+        assert!(!guard.root().join(READY_FILE).exists());
     }
 
     #[test]

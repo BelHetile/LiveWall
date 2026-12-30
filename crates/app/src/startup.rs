@@ -7,13 +7,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use livewall::{
-    App, BindOutcome, ControlLock, Event, Paths, cleanup, install, post, prepare, proto, serve, ui, updater, with,
+    App, BindOutcome, ControlLock, Event, LegacyRecoveryRequired, Paths, Strings, cleanup, install, post, prepare,
+    proto, select_language, serve, ui, updater, with,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
+use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
+use objc2_foundation::{NSArray, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -234,7 +235,21 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
     let startup = match mode.bootstrap(&control, &paths) {
         Ok(startup) => startup,
         Err(error) => {
-            tracing::error!(%error, "LiveWall storage is unavailable; reconnect the configured media volume or restore the original library manifest. No data was reset.");
+            if error.get_ref().is_some_and(|cause| cause.is::<LegacyRecoveryRequired>()) {
+                tracing::error!(%error, "Legacy profile initialization refused; recovery evidence was retained.");
+                // The ordinary GUI owner gets a fixed refusal before the
+                // App, Engine, workers, cleanup or native desktop setters run.
+                // Isolated and test-support invocations never open this modal.
+                if !mode.isolated()
+                    && !cfg!(any(test, feature = "test-support"))
+                    && std::env::var_os("LIVEWALL_DATA_DIR").is_none()
+                    && std::env::var_os("LIVEWALL_SOCKET").is_none()
+                {
+                    show_legacy_recovery_notice(mtm);
+                }
+            } else {
+                tracing::error!(%error, "LiveWall storage is unavailable; reconnect the configured media volume or restore the original library manifest. No data was reset.");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -303,6 +318,22 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
     cleanup(&socket_path);
     runtime.shutdown_timeout(Duration::from_secs(2));
     return ExitCode::SUCCESS;
+}
+
+// A startup refusal, not a recovery command. Use the system language rather
+// than opening the old profile's settings; no path or payload enters the UI.
+fn show_legacy_recovery_notice(mtm: MainThreadMarker) {
+    let preferred: Vec<_> = NSLocale::preferredLanguages().to_vec().iter().map(ToString::to_string).collect();
+    let strings = Strings::new(select_language(None, &preferred));
+    let _application = NSApplication::sharedApplication(mtm);
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(&strings.get("Original wallpaper recovery required")));
+    alert.setInformativeText(&NSString::from_str(&strings.get(
+        "LiveWall could not verify the older profile's original wallpaper recovery. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.",
+    )));
+    alert.addButtonWithTitle(&NSString::from_str(&strings.get("OK")));
+    let _ = alert.runModal();
 }
 
 // Preserve the existing second launch behavior without ever binding/unlinking

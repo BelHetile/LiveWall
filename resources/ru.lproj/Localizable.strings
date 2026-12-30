@@ -2770,5 +2770,9 @@
 	<string>Общие обои по умолчанию сохраняют индивидуальные назначения экранов и рабочих столов.</string>
 	<key>Uses the default playlist. Select the global default to modify its shuffle.</key>
 	<string>Используется плейлист по умолчанию. Выберите общее назначение по умолчанию, чтобы изменить перемешивание.</string>
+	<key>Original wallpaper recovery required</key>
+	<string>Требуется восстановление исходных обоев</string>
+	<key>LiveWall could not verify the older profile's original wallpaper recovery. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.</key>
+	<string>LiveWall не смог подтвердить восстановление исходных обоев старого профиля. Библиотека, медиафайлы и журнал восстановления не сброшены. Сохраните исходное приложение, профиль и проверенную резервную копию. Не удаляйте журнал и не считайте завершение старой версии доказательством восстановления. Перед обновлением обратитесь за помощью в безопасном восстановлении.</string>
 </dict>
 </plist>
