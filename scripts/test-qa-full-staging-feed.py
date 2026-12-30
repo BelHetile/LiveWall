@@ -140,6 +140,26 @@ class FixtureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             feed.load(self.root)
 
+    def test_fresh_refuses_dtd_entity_expansion_and_alternate_encodings(self):
+        self.fresh_fixture()
+        original = self.xml
+        description = b"Disposable local full-product staging fixture."
+        entity = (b'<!DOCTYPE rss [<!ENTITY fixture "' + description + b'">]>'
+                  + original.replace(description, b"&fixture;"))
+        # ElementTree can expand these internal entities into otherwise
+        # canonical leaves; exact artifact hashes alone must not admit them.
+        self.assertEqual(feed.ET.fromstring(entity).findtext("channel/item/description"), description.decode())
+        for malformed in (entity, b"<!DOCTYPE rss>" + original,
+                          original.decode().encode("utf-16"), b"\xff" + original,
+                          original.replace(b"Isolated full-product", b"Isolated\x00 full-product")):
+            self.xml = malformed
+            self.write_fixture()
+            with self.assertRaises(ValueError):
+                feed.load(self.root)
+        self.xml = original
+        self.write_fixture()
+        self.assertEqual(feed.load(self.root)[0], 49152)
+
     def test_exact_hash_bound_two_routes(self):
         port, routes = feed.load(self.root)
         self.assertEqual(port, 49152)

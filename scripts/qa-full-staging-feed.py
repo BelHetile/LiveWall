@@ -92,6 +92,19 @@ def valid_hex(value: object, size: int) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{" + str(size) + r"}", value) is not None
 
 
+def parse_fresh_xml(xml: bytes) -> ET.Element:
+    # The generated feed is UTF-8. Parse that decoded text, not an alternate
+    # encoding selected by an XML declaration. No DTD/entity expansion.
+    try:
+        text = xml.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise ValueError("Fresh fixture feed must be UTF-8") from error
+    upper = text.upper()
+    need("\x00" not in text and "<!DOCTYPE" not in upper and "<!ENTITY" not in upper,
+         "Fresh fixture feed cannot contain a DTD or entity declaration")
+    return ET.fromstring(text)
+
+
 def validate_fresh_appcast(tree: ET.Element, marker: dict[str, object],
                            evidence: dict[str, object], archive_size: int, port: int) -> None:
     """Canonical generated fixture only; no claim to authenticate raw signatures here."""
@@ -171,7 +184,7 @@ def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
     archive = owned_bytes(root / "feed" / "update.zip", 128 * 1024 * 1024)
     need(digest(xml) == evidence["appcast_sha256"] and digest(archive) == evidence["archive_sha256"],
          "Previously verified signed fixture artifacts changed")
-    tree = ET.fromstring(xml)
+    tree = parse_fresh_xml(xml) if fresh else ET.fromstring(xml)
     # Use the same strict reserved-namespace policy as the signed appcast
     # builder. A first-match lookup would accept a duplicate/conflicting or
     # misplaced digest even if the fixture evidence contained the first one.

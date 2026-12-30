@@ -360,6 +360,7 @@ fn staging_fresh_offer(item: &AnyObject, builds: (u64, u64)) -> Option<StageComm
         || builds != (9001, 9002)
         || builds != (source.from_build, source.target_build)
         || source.current_build != source.from_build
+        || super::string(&NSBundle::mainBundle(), "CFBundleShortVersionString").as_deref() != Some("9.0.1")
     {
         return None;
     }
