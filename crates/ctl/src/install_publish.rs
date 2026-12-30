@@ -16,6 +16,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -551,7 +552,6 @@ fn copy_verified(
     copy.arg(&source.path).arg(&staged_path).stdout(Stdio::null());
     // SAFETY: in the child before exec, only the async-signal-safe umask is
     // called. This changes neither the parent mask nor an existing object.
-    use std::os::unix::process::CommandExt as _;
     unsafe {
         copy.pre_exec(|| {
             libc::umask(0o022);

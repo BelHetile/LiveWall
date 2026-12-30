@@ -27,16 +27,6 @@ pub(super) enum State {
     Unknown,
 }
 
-impl State {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::NoRecognizedLocalEvidence => "NO_RECOGNIZED_LOCAL_EVIDENCE",
-            Self::PriorEvidence => "PRIOR_EVIDENCE_REQUIRES_REVIEW",
-            Self::Unknown => "UNKNOWN_REQUIRES_REVIEW",
-        }
-    }
-}
-
 fn invalid() -> io::Error {
     io::Error::other("Manual installation state could not be verified.")
 }
@@ -438,12 +428,5 @@ mod tests {
         symlink("retained-lock", &path).unwrap();
         assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::PriorEvidence);
         assert!(inspect_held(&home, &applications, Some(&witness)).is_err());
-    }
-
-    #[test]
-    fn labels_are_fixed_informational_and_not_restoration_certificates() {
-        assert_eq!(State::NoRecognizedLocalEvidence.label(), "NO_RECOGNIZED_LOCAL_EVIDENCE");
-        assert_eq!(State::PriorEvidence.label(), "PRIOR_EVIDENCE_REQUIRES_REVIEW");
-        assert_eq!(State::Unknown.label(), "UNKNOWN_REQUIRES_REVIEW");
     }
 }

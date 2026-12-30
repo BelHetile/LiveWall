@@ -574,6 +574,16 @@ impl TargetArgs {
     }
 }
 
+impl manual_install::State {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoRecognizedLocalEvidence => "NO_RECOGNIZED_LOCAL_EVIDENCE",
+            Self::PriorEvidence => "PRIOR_EVIDENCE_REQUIRES_REVIEW",
+            Self::Unknown => "UNKNOWN_REQUIRES_REVIEW",
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -1448,6 +1458,15 @@ mod tests {
         for invalid in [String::new(), "a b".into(), "a\n".into(), "ü".into(), "a".repeat(129)] {
             assert!(!static_baseline_identifier(&invalid));
         }
+    }
+
+    #[test]
+    fn labels_are_fixed_informational_and_not_restoration_certificates() {
+        use manual_install::State;
+
+        assert_eq!(State::NoRecognizedLocalEvidence.label(), "NO_RECOGNIZED_LOCAL_EVIDENCE");
+        assert_eq!(State::PriorEvidence.label(), "PRIOR_EVIDENCE_REQUIRES_REVIEW");
+        assert_eq!(State::Unknown.label(), "UNKNOWN_REQUIRES_REVIEW");
     }
 
     #[test]
