@@ -28,7 +28,7 @@
 ## Установка
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
+curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
 ```
 
 Скрипт предназначен **только для действительно новой установки**. Он скачивает последний релиз, сверяет ZIP

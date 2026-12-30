@@ -184,7 +184,7 @@ fn link_target(parent: &File, name: &CStr) -> io::Result<Vec<u8>> {
 enum Entry {
     Directory(u16),
     Regular(u16, u64, [u8; 32]),
-    Symlink(Vec<u8>),
+    Symlink(u16, Vec<u8>),
 }
 
 type Manifest = BTreeMap<Vec<u8>, Entry>;
@@ -232,7 +232,7 @@ impl Inventory {
             || original.st_dev != self.dev
             || original.st_uid != self.uid
             || original.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || original.st_mode & 0o022 != 0
+            || original.st_mode & 0o7022 != 0
         {
             return Err(refuse());
         }
@@ -260,8 +260,8 @@ impl Inventory {
                     current_leaf(dir, &name, &info)?;
                     continue;
                 }
-                libc::S_IFREG if info.st_mode & 0o022 == 0 => self.regular(dir, &name, &info)?,
-                libc::S_IFLNK => Entry::Symlink(link_target(dir, &name)?),
+                libc::S_IFREG if info.st_mode & 0o7022 == 0 => self.regular(dir, &name, &info)?,
+                libc::S_IFLNK => Entry::Symlink(info.st_mode & 0o7777, link_target(dir, &name)?),
                 _ => return Err(refuse()),
             };
             current_leaf(dir, &name, &info)?;
@@ -427,6 +427,7 @@ fn remove_empty_stage(
     if unsafe { libc::unlinkat(applications.last().as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    applications.last().sync_all()?;
     applications.verify()?;
     if stat_at(applications.last(), name)?.is_some() {
         return Err(refuse());
@@ -459,8 +460,16 @@ fn create_private(
     if !names(chain.last())?.is_empty() {
         return Err(refuse());
     }
+    // Request persistence of the exact newly created directory entry before
+    // any further writes. Unsupported/error => retain and refuse. This is
+    // not a guarantee of persistence through all storage/power failures.
+    chain.last().sync_all()?;
+    applications.last().sync_all()?;
     chain.verify()?;
     applications.verify()?;
+    if !same_directory(&info, &owned_private_stage(chain.last(), uid, dev)?, uid) {
+        return Err(refuse());
+    }
     Ok(PrivateDirectory { chain, name, info })
 }
 
@@ -536,7 +545,20 @@ fn copy_verified(
     let staged_path = Path::new("/Applications").join(OsStr::from_bytes(stage.name.to_bytes())).join("LiveWall.app");
     // Only trusted ditto and these derived verified source/stage paths. Do not
     // strip quarantine, ACLs, extended attributes or modify original bytes.
-    if !tool("/usr/bin/ditto").arg(&source.path).arg(&staged_path).stdout(Stdio::null()).status()?.success() {
+    // Its child-only umask is set to match the verified source metadata. The
+    // parent process and private stage retain their restrictive mode.
+    let mut copy = tool("/usr/bin/ditto");
+    copy.arg(&source.path).arg(&staged_path).stdout(Stdio::null());
+    // SAFETY: in the child before exec, only the async-signal-safe umask is
+    // called. This changes neither the parent mask nor an existing object.
+    use std::os::unix::process::CommandExt as _;
+    unsafe {
+        copy.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+    if !copy.status()?.success() {
         return Err(refuse());
     }
     stage.verify(applications, uid)?;
@@ -605,6 +627,16 @@ fn publish_and_confirm(
     check_lock(lock, applications, witness, uid)?;
     current_leaf(applications.last(), APP, &destination)?;
     if !same_stat(&destination, &stat_fd(&staged.file)?) {
+        return Err(refuse());
+    }
+    // Request persistence of both rename directory entries before releasing
+    // the durable attempt lock. Failure leaves stage/lock evidence; no
+    // assertion of complete bundle-data or storage power-loss durability.
+    stage.chain.last().sync_all()?;
+    applications.last().sync_all()?;
+    check_lock(lock, applications, witness, uid)?;
+    current_leaf(applications.last(), APP, &destination)?;
+    if stat_at(stage.chain.last(), APP)?.is_some() {
         return Err(refuse());
     }
     stage.remove_empty(applications, uid)?;
@@ -704,7 +736,7 @@ mod tests {
         }
         let expected = inventory(&first, uid).unwrap();
         assert_eq!(inventory(&second, uid).unwrap(), expected);
-        fs::write(root.path().join("second/binary"), b"changed").unwrap();
+        fs::write(root.path().join("second/binary"), b"synthetic contenX").unwrap();
         assert_ne!(inventory(&second, uid).unwrap(), expected);
         fs::write(root.path().join("second/binary"), b"synthetic content").unwrap();
         fs::set_permissions(root.path().join("second/binary"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -712,6 +744,9 @@ mod tests {
         fs::remove_file(root.path().join("second/link")).unwrap();
         symlink("../first/binary", root.path().join("second/link")).unwrap();
         assert!(inventory(&second, uid).is_err());
+        // Manifest comparison includes literal link mode even on systems
+        // where lchmod is unavailable or refused for synthetic symlinks.
+        assert_ne!(Entry::Symlink(0o755, b"binary".to_vec()), Entry::Symlink(0o777, b"binary".to_vec()));
     }
 
     #[test]

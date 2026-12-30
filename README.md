@@ -28,7 +28,7 @@
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
+curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
 ```
 
 The script is for a genuinely **fresh installation only**. It downloads the latest release, checks the ZIP against

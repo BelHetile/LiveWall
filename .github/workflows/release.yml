@@ -187,13 +187,13 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "**Upgrading from 2.3.0:** Before using the installer or dragging the DMG, preserve a verified backup of your library, settings, media and original-wallpaper recovery journal. Do not quit or replace a running legacy app if restoration is unresolved or uncertain; stop and seek supervised recovery guidance (see the README). The installer never quits the app automatically."
+            echo "**Existing LiveWall users:** The installer is fresh-only. A safe migration from 2.3.0 is not yet established. Preserve a verified backup of your library, settings, media and original-wallpaper recovery journal before any shutdown or replacement. Do not quit, delete, move or replace a legacy app or use the DMG to bypass refusal if restoration is unresolved, historical data exists or state is uncertain. Seek supervised recovery and migration guidance (see the README)."
             echo
             echo '```bash'
-            echo "curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
+            echo "curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
             echo '```'
             echo
-            echo "Or open **LiveWall.dmg** and drag LiveWall to Applications. LiveWall is not notarized: on first launch open **System Settings → Privacy & Security** and click **Open Anyway** (see the README)."
+            echo "Only for a genuinely fresh installation with no existing destination or earlier evidence: open **LiveWall.dmg** and drag LiveWall to Applications. Cancel if Finder offers **Replace** or **Keep Both**. Do not delete existing profiles or installer locks to bypass refusal. LiveWall is not notarized; use normal macOS approval in **System Settings → Privacy & Security** only if you trust the release (see the README)."
           } >> build/notes.md
           cat build/notes.md
 
