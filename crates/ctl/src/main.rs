@@ -1,3 +1,5 @@
+mod manual_install;
+
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -32,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Read-only metadata check for a fresh-only manual install; not a restoration certificate")]
+    ManualInstallState,
     Pause,
     Resume,
     TogglePause,
@@ -580,6 +584,21 @@ fn main() -> ExitCode {
         }
     };
 
+    // This fixed command has no profile/argument override and never reaches IPC.
+    if matches!(cli.command, Command::ManualInstallState) {
+        if cli.json || std::env::args_os().count() != 2 {
+            eprintln!("lwctl: manual-install-state takes no arguments or options");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        let state = manual_install::state();
+        println!("{}", state.label());
+        return ExitCode::from(if state == manual_install::State::NoRecognizedLocalEvidence {
+            EXIT_OK
+        } else {
+            EXIT_ERROR
+        });
+    }
+
     let streams = matches!(
         cli.command,
         Command::Download { no_wait: false, .. }
@@ -825,6 +844,9 @@ fn static_baseline_request(command: StaticBaselineCommand) -> Result<Request, St
 
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
+        Command::ManualInstallState => {
+            return Err("manual-install-state is a local metadata check, not an IPC request".into());
+        }
         Command::Pause => Request::Pause,
         Command::Resume => Request::Resume,
         Command::TogglePause => Request::TogglePause,
@@ -1426,6 +1448,14 @@ mod tests {
         for invalid in [String::new(), "a b".into(), "a\n".into(), "ü".into(), "a".repeat(129)] {
             assert!(!static_baseline_identifier(&invalid));
         }
+    }
+
+    #[test]
+    fn manual_install_state_is_never_an_ipc_request() {
+        let cli = Cli::try_parse_from(["lwctl", "manual-install-state"]).unwrap();
+        assert!(matches!(cli.command, Command::ManualInstallState));
+        assert!(build_request(cli.command).is_err());
+        assert!(Cli::try_parse_from(["lwctl", "manual-install-state", "other"]).is_err());
     }
 
     #[test]
