@@ -63,8 +63,9 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 // A missing historical manifest is not proof of an empty profile. These
-// probes inspect fixed leaves relative to held directory descriptors, never
-// read a media file or use a legacy path string as authority.
+// probes inspect fixed leaves and known damaged-backup prefixes relative to
+// held directory descriptors, never read a media file or use a legacy path
+// string as authority.
 fn legacy_leaf(parent: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
     let mut metadata = std::mem::MaybeUninit::uninit();
     // SAFETY: parent and NUL-terminated leaf live for the call; stat is
@@ -149,7 +150,7 @@ fn verify_legacy_dir(parent: &File, name: &CStr, file: &File, before: &fs::Metad
     Ok(())
 }
 
-fn require_empty_legacy_directory(file: &File) -> io::Result<()> {
+fn check_legacy_directory(file: &File, check_name: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
     // Enumerate the held directory through a new open file description,
     // not a duplicate sharing the prior stream's directory offset. No names
     // or contents leave the probe.
@@ -190,22 +191,57 @@ fn require_empty_legacy_directory(file: &File) -> io::Result<()> {
             let error = unsafe { *libc::__error() };
             break if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error)) };
         }
-        // SAFETY: the returned Darwin dirent is valid until the next
-        // readdir. Inspect only the bounded dot entries, not other names.
-        let entry = unsafe { &*entry };
-        let dot = entry.d_namlen == 1 && entry.d_name[0] == 46 && entry.d_name[1] == 0;
-        let dot_dot = entry.d_namlen == 2 && entry.d_name[0] == 46 && entry.d_name[1] == 46 && entry.d_name[2] == 0;
-        if !dot && !dot_dot {
-            break Err(invalid(
-                "LiveWall library is missing but historical media remains. Restore a verified backup before opening LiveWall.",
-            ));
+        // SAFETY: readdir returned a live Darwin record until the next
+        // call. Inspect its fixed header before accessing the variable
+        // record name; do not borrow the full nominal dirent size.
+        let (name_len, record_len) = unsafe { (usize::from((*entry).d_namlen), usize::from((*entry).d_reclen)) };
+        // Darwin's pinned libc dirent has d_name[1024]. Require the exact
+        // declared name and NUL to fit both the field and the record.
+        if name_len == 0 || name_len >= 1024 || record_len < std::mem::offset_of!(libc::dirent, d_name) + name_len + 1 {
+            break Err(invalid("LiveWall historical directory changed before verification."));
+        }
+        // SAFETY: the checked name and terminating NUL fit this live record.
+        let name = unsafe { std::slice::from_raw_parts((&raw const (*entry).d_name).cast::<u8>(), name_len + 1) };
+        let Ok(name) = CStr::from_bytes_with_nul(name) else {
+            break Err(invalid("LiveWall historical directory changed before verification."));
+        };
+        if let Err(error) = check_name(name.to_bytes()) {
+            break Err(error);
         }
     };
-    // SAFETY: the live stream owns the duplicate descriptor.
+    // SAFETY: the live stream owns the independently opened descriptor.
     if unsafe { libc::closedir(stream) } != 0 {
         return Err(io::Error::last_os_error());
     }
     result
+}
+
+fn require_empty_legacy_directory(file: &File) -> io::Result<()> {
+    check_legacy_directory(file, |name| {
+        if name == b"." || name == b".." {
+            return Ok(());
+        }
+        Err(invalid(
+            "LiveWall library is missing but historical media remains. Restore a verified backup before opening LiveWall.",
+        ))
+    })
+}
+
+fn require_no_legacy_damaged_backups(file: &File) -> io::Result<()> {
+    // Older builds move corrupt library, settings and desktop swap journals
+    // into uniquely named root backups. Their existence, of any leaf type,
+    // is evidence even if the original documents and media are absent.
+    check_legacy_directory(file, |name| {
+        if [b"library-damaged-".as_slice(), b"settings-damaged-".as_slice(), b"swap-state-damaged-".as_slice()]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return Err(invalid(
+                "LiveWall library is missing but historical profile evidence remains. Restore a verified backup before opening LiveWall.",
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn legacy_empty_dir_if_present(parent: &File, name: &CStr) -> io::Result<()> {
@@ -872,6 +908,9 @@ impl ControlLock {
         ] {
             legacy_leaf_absent(&self.dir, leaf)?;
         }
+        // Read only root entry names for the three exact historical backup
+        // prefixes; do not open, decode or report any backup leaf.
+        require_no_legacy_damaged_backups(&self.dir)?;
         // A settings-only old profile cannot prove that its former manifest
         // did not reference other media locations. No settings parser or
         // selected external root is trusted without the manifest itself.
@@ -2205,6 +2244,73 @@ mod tests {
             assert_no_manifest_initialization(guard.root());
             assert_eq!(fs::read(&path).unwrap(), payload);
         }
+    }
+
+    #[test]
+    fn missing_uninitialized_manifest_preserves_all_known_legacy_damaged_backups() {
+        use std::os::unix::fs::symlink;
+
+        for stem in ["library", "settings", "swap-state"] {
+            for kind in ["directory", "file", "symlink"] {
+                let temp = tempfile::tempdir().unwrap();
+                let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+                let synthetic = b"preserve historical backup fixture";
+                let path = guard.root().join(format!("{stem}-damaged-0-fixture"));
+                let (backup, payload) = match kind {
+                    "directory" => {
+                        let source = guard.root().join(format!("{stem}.json"));
+                        fs::write(&source, synthetic).unwrap();
+                        let payload = crate::store::damaged_backup(&source).unwrap();
+                        assert!(!source.exists());
+                        (payload.parent().unwrap().to_path_buf(), payload)
+                    }
+                    "file" => {
+                        fs::write(&path, synthetic).unwrap();
+                        (path.clone(), path)
+                    }
+                    "symlink" => {
+                        let sentinel = temp.path().join("foreign-sentinel");
+                        fs::write(&sentinel, synthetic).unwrap();
+                        symlink(&sentinel, &path).unwrap();
+                        (path, sentinel)
+                    }
+                    _ => unreachable!(),
+                };
+                let original = fs::symlink_metadata(&backup).unwrap();
+                assert!(guard.load().is_err());
+                assert_no_manifest_initialization(guard.root());
+                assert_eq!(identity(&fs::symlink_metadata(&backup).unwrap()), identity(&original));
+                assert_eq!(fs::read(&payload).unwrap(), synthetic);
+                if kind == "symlink" {
+                    assert_eq!(fs::read_link(&backup).unwrap(), payload);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_damaged_backup_probe_rechecks_root_and_preserves_valid_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let guard = ControlLock::acquire(&temp.path().join("control")).unwrap();
+        // Nonmatching incidental names are not interpreted as backup evidence.
+        fs::write(guard.root().join("unrelated-library-damaged-fixture"), b"unrelated").unwrap();
+        fs::write(guard.root().join("library-damaged"), b"unrelated").unwrap();
+        guard.require_empty_legacy_profile().unwrap();
+        guard.require_empty_legacy_profile().unwrap();
+        let backup = guard.root().join("settings-damaged-0-fixture");
+        fs::write(&backup, b"preserve backup").unwrap();
+        assert!(guard.load().is_err());
+        assert_no_manifest_initialization(guard.root());
+
+        // A separately supplied valid manifest remains authoritative; this
+        // absence guard never consumes or rewrites backups on that route.
+        let manifest = guard.root().join(MANIFEST);
+        let original = br#"{"v":1,"items":[],"folders":[],"placement":{}}"#;
+        fs::write(&manifest, original).unwrap();
+        let (library, _) = guard.load().unwrap();
+        assert_eq!(library, Library::default());
+        assert_eq!(fs::read(manifest).unwrap(), original);
+        assert_eq!(fs::read(backup).unwrap(), b"preserve backup");
     }
 
     #[test]
