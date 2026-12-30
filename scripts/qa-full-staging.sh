@@ -191,8 +191,10 @@ read -r target_cdhash target_sha archive_sha <<< "$(python3 -c 'import json,sys;
 # Prove the *actual* archive's entire nested signature after safe extraction
 # of this just-generated verified ZIP, not merely its source main executable.
 # Retain the private extracted evidence and never launch it.
+[[ "$(staging_private_stamp "$root" "$root")" == "$root_stamp" ]] || exit 1
 mkdir "$root/archive-proof"
-/usr/bin/ditto -x -k "$zip" "$root/archive-proof"
+proof_stamp="$(staging_private_stamp "$root" "$root/archive-proof")" || exit 1
+staging_extract_archive_proof "$root" "$root_stamp" "$proof_stamp" "$archive_sha"
 extracted="$root/archive-proof/LiveWallStaging.app"
 codesign --verify --deep --strict "$extracted"
 [[ $(staging_framework_manifest "$extracted/Contents/Frameworks/Sparkle.framework") == "$vendor_manifest" &&
@@ -201,6 +203,7 @@ extracted_proof=$(python3 "$script_root/sparkle_target_digest.py" --app "$extrac
 [[ $extracted_proof == "$proof" ]] || { echo 'Extracted target proof differs.' >&2; exit 1; }
 cmp -s "$root/.livewall-staging.json" "$extracted/Contents/Resources/QA-staging.json"
 [[ $(cat "$extracted/Contents/Resources/QA-build") == 9002 ]] || exit 1
+staging_proof_current "$root" "$root_stamp" "$proof_stamp" || exit 1
 signer="$root/dist/bin/sign_update"
 sig=$("$signer" --ed-key-file - -p "$zip" < "$key")
 "$signer" --verify --ed-key-file - "$zip" "$sig" < "$key" >/dev/null

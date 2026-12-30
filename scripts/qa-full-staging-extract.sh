@@ -6,7 +6,7 @@
 staging_private_stamp() {
   local root="$1" dir="$2" owner metadata
   [[ $root =~ ^/private/tmp/livewall-updater-qa\.[0-9a-f]{32}$ ]] || return 1
-  [[ "$dir" == "$root" || "$dir" == "$root/dist" ]] || return 1
+  [[ "$dir" == "$root" || "$dir" == "$root/dist" || "$dir" == "$root/archive-proof" ]] || return 1
   [[ -d "$dir" && ! -L "$dir" && "$(cd "$dir" && pwd -P)" == "$dir" ]] || return 1
   owner="$(id -u)" || return 1
   metadata="$(stat -f '%u:%Op:%d:%i' "$dir")" || return 1
@@ -43,6 +43,48 @@ staging_extract_pinned_distribution() {
     # Retain this exact synthetic fixture, including a changed root. No cleanup
     # or chmod fallback, no caller umask change, and no active repo cache.
     sparkle_error "could not validate the extracted pinned staging distribution"; return 1
+  fi
+}
+
+# ditto preserves the archive's symlinks under a distribution umask, not the
+# fixture's more restrictive key/data umask. Keep the surrounding root private.
+staging_proof_current() {
+  local root="$1" rootstamp="$2" proofstamp="$3"
+  [[ -n "$rootstamp" && -n "$proofstamp" &&
+     "$(staging_private_stamp "$root" "$root")" == "$rootstamp" &&
+     "$(staging_private_stamp "$root" "$root/archive-proof")" == "$proofstamp" &&
+     "$(staging_private_stamp "$root" "$root")" == "$rootstamp" ]]
+}
+
+staging_proof_zip_stamp() {
+  local root="$1" archive_sha="$2" zip="$1/feed/update.zip" owner metadata
+  [[ $root =~ ^/private/tmp/livewall-updater-qa\.[0-9a-f]{32}$ &&
+     $archive_sha =~ ^[0-9a-f]{64}$ && -f "$zip" && ! -L "$zip" &&
+     "$(cd "$root/feed" && pwd -P)" == "$root/feed" ]] || return 1
+  owner="$(id -u)" || return 1
+  metadata="$(stat -f '%u:%Op:%d:%i:%l' "$zip")" || return 1
+  [[ "$metadata" =~ ^[0-9]+:100600:[0-9]+:[0-9]+:1$ && "${metadata%%:*}" == "$owner" &&
+     "$(shasum -a 256 "$zip" | awk '{print $1}')" == "$archive_sha" &&
+     "$(stat -f '%u:%Op:%d:%i:%l' "$zip")" == "$metadata" ]] || return 1
+  printf '%s\n' "$metadata"
+}
+
+staging_ditto_proof() {
+  /usr/bin/ditto -x -k "$1" "$2"
+}
+
+staging_extract_archive_proof() {
+  local root="$1" rootstamp="$2" proofstamp="$3" archive_sha="$4" zipstamp
+  if ! staging_proof_current "$root" "$rootstamp" "$proofstamp" ||
+     ! staging_distribution_empty "$root/archive-proof" ||
+     ! zipstamp="$(staging_proof_zip_stamp "$root" "$archive_sha")" ||
+     ! staging_proof_current "$root" "$rootstamp" "$proofstamp" ||
+     ! staging_distribution_empty "$root/archive-proof" ||
+     ! (umask 022; staging_ditto_proof "$root/feed/update.zip" "$root/archive-proof") ||
+     [[ "$(staging_proof_zip_stamp "$root" "$archive_sha")" != "$zipstamp" ]] ||
+     ! staging_proof_current "$root" "$rootstamp" "$proofstamp"; then
+    # Retain exact evidence on failure; never chmod or remove a replaced path.
+    sparkle_error "could not validate the extracted staging archive proof"; return 1
   fi
 }
 
