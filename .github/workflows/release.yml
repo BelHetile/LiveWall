@@ -193,7 +193,7 @@ jobs:
             echo "curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
             echo '```'
             echo
-            echo "Only for a genuinely fresh installation with no existing destination or earlier evidence: open **LiveWall.dmg** and drag LiveWall to Applications. Cancel if Finder offers **Replace** or **Keep Both**. Do not delete existing profiles or installer locks to bypass refusal. LiveWall is not notarized; use normal macOS approval in **System Settings → Privacy & Security** only if you trust the release (see the README)."
+            echo "A Finder copy does not run the fresh-only installer preflight. Only for a genuinely fresh installation with no existing destination or earlier evidence: open **LiveWall.dmg** and drag LiveWall to Applications. Cancel if Finder offers **Replace** or **Keep Both**. Do not delete existing profiles or installer locks to bypass refusal. LiveWall is not notarized; use normal macOS approval in **System Settings → Privacy & Security** only if you trust the release (see the README)."
           } >> build/notes.md
           cat build/notes.md
 

@@ -56,7 +56,8 @@ The fresh-only installer cannot certify legacy restoration, identify every histo
 a concurrent launch impossible. Existing or uncertain users must not use a DMG or other installer as a workaround;
 any manual replacement needs an independently verified, supported recovery and migration procedure first.
 
-Or from the DMG (genuinely fresh install only; not a bypass for refusal or historical evidence):
+Or from the DMG (genuinely fresh install only). A Finder copy does not run the fresh-only installer preflight;
+do not use it to bypass refusal or install over existing or uncertain LiveWall data.
 
 1. Download `LiveWall.dmg` from the [latest release](https://github.com/BelHetile/LiveWall/releases/latest).
 2. Open it and drag **LiveWall** to **Applications** only if you know this is a fresh installation and the destination is absent.
@@ -86,8 +87,9 @@ For other profiles build without `--install` and keep the result separate.
 - **Wallpapers:** videos (mp4, mov, m4v, webm, mkv), animated GIFs and images (png, jpg, heic, webp, tiff, bmp),
   below the desktop icons on supported Spaces, including full-screen app Spaces when eligible. Choose one wallpaper
   for all desktops or a different one per desktop on the primary display (keys 1–9 in the library, ` for all).
-  Live rendering depends on display/Space topology and material support; the limited multi-display path supports
-  eligible public images and GIFs, not arbitrary wallpaper types or independent secondary-display playlists.
+  Live rendering depends on display/Space topology and material support. The limited multi-display implementation
+  is restricted to eligible public images and GIFs, not arbitrary wallpaper types or independent secondary-display
+  playlists. Physical multi-display operation has not been validated.
 - **Wallpaper Engine:** search the Workshop in the app, download scenes, videos and web wallpapers, and play them
   natively, without Windows or a virtual machine ([details](#wallpaper-engine)).
 - **Library:** add files and folders with a button or by dropping them on the library or the Dock icon (files are

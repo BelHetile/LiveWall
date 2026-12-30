@@ -11,12 +11,15 @@ for the approved release candidate. Production in-app update installation is
 not enabled in this draft.
 
 ### Upgrade notes
-- LiveWall 2.3.0 does not support in-app updates; the first transition requires
-  manual installation. Preserve a verified backup of library, settings, media
+- LiveWall 2.3.0 does not support in-app updates. The fresh-only installer does
+  not upgrade existing installations; replacement requires a separately verified
+  recovery and migration procedure. Preserve a verified backup of library, settings, media
   and original-wallpaper recovery evidence first. If restoration is unresolved
   or uncertain, do not quit or replace the running legacy app; seek recovery
   guidance before proceeding.
-- Separate Lock Screen and multi-display operation are not independently verified.
+- Independent or combined system Lock Screen assignment is unsupported; the local
+  still preview does not change it. Exact system restoration after a crash or topology
+  change is not guaranteed. Physical multi-display operation remains unverified.
 
 ## [2.3.0] - 2026-12-28
 

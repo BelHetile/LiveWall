@@ -143,10 +143,11 @@ release notes; JavaScript and package installers are disabled.
   ZIP, DMG, SHA-256 manifest and signed appcast. GitHub's automatic source-code
   archives are separate repository source downloads, not the application bundle;
   they may include source tests and development tooling, never signing secrets.
-* The earlier 2.3.0 build predates Sparkle. Users must manually install the first
-  correctly configured updater-enabled release once; that release can then check
-  for later updates in the app. Legacy unsigned fork releases do not enable
-  the official updater.
+* The earlier 2.3.0 build predates Sparkle. The fresh-only installer does not
+  upgrade existing installations. A separately verified recovery and migration
+  procedure is required before replacement. Only a correctly configured and
+  activated signed release can then check for later in-app updates. Legacy
+  unsigned fork releases do not enable the official updater.
 
 The app requires a signed feed bound to its bundle identifier and verifies each
 archive signature **before extraction**. Signed-feed verification failures never
