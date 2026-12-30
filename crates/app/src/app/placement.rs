@@ -250,9 +250,13 @@ impl App {
         if ids.is_empty() {
             return Response::err(ErrorCode::NotFound, i18n::key("library is empty"));
         }
-        let current = self
-            .current_item()
-            .and_then(|id| ids.iter().position(|existing| *existing == id));
+        let space = self.current_space();
+        let target = self.hotkey_target(space.as_deref());
+        let shown = match &target {
+            ApplyTarget::Default => self.current_item(),
+            ApplyTarget::Space { space } => self.library.resolve(Some(space), self.unlocked),
+        };
+        let current = shown.and_then(|id| ids.iter().position(|existing| *existing == id));
         let index = match selection {
             Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
             Selection::Previous => {
@@ -260,8 +264,7 @@ impl App {
             }
             Selection::Random => random_index(ids.len(), current),
         };
-        self.library.placement.default.item = Some(ids[index]);
-        self.library.remember(None, Some(ids[index]));
+        self.apply_target(Some(ids[index]), &target);
         self.library.mark_used(ids[index]);
         self.commit(transition);
         return ok(&serde_json::json!({ "item": ids[index].to_string() }));
