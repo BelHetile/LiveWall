@@ -111,7 +111,7 @@ fn recovery_settings_window() -> Option<Retained<NSWindow>> {
 fn recovery_settings_parent(sender: &NSButton) -> Option<Retained<NSWindow>> {
     let source = sender.window()?;
     let settings = recovery_settings_window()?;
-    std::ptr::eq(&*source, &*settings).then_some(settings)
+    std::ptr::eq(&raw const *source, &raw const *settings).then_some(settings)
 }
 
 fn recovery_response_confirmed(response: NSModalResponse) -> bool {
@@ -134,7 +134,7 @@ pub(super) fn review_update_recovery(sender: &NSButton) {
     };
     // Signature and document checks can take time. If the initiating local
     // Settings window has changed, do not open a stale confirmation.
-    if recovery_settings_parent(sender).is_none_or(|current| !std::ptr::eq(&*current, &*window)) {
+    if recovery_settings_parent(sender).is_none_or(|current| !std::ptr::eq(&raw const *current, &raw const *window)) {
         app::cancel_production_recovery_review(ticket);
         return;
     }

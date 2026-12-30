@@ -234,6 +234,7 @@ impl StorageControl {
             .transition_install_marker(expected, next, &self.restore_debt)
     }
 
+    #[cfg(feature = "staging-support")]
     pub(super) fn update_owner(&self) -> Uuid {
         self.owner
     }
