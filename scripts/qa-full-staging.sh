@@ -6,6 +6,7 @@ usage() {
   cat <<'HELP'
 Usage: scripts/qa-full-staging.sh --dry-run [PORT]
        scripts/qa-full-staging.sh --prepare STAGING_BINARY SHA256 SPARKLE_TAR_XZ PORT
+       scripts/qa-full-staging.sh --prepare-fresh-offer STAGING_BINARY SHA256 SPARKLE_TAR_XZ PORT
 
 The staging-support build is a separate isolated target:
   cargo build --locked --release -p livewall --features staging-support --bin LiveWallStaging
@@ -19,12 +20,19 @@ removed. It does NOT bind a port, start a server or launch any app/updater.
 Neither production LiveWall nor its profile, account, key or release is used.
 PORT must be reserved by a separately approved exact loopback responder in a
 future test. Do not launch without a fresh, explicitly approved QA window.
+--prepare-fresh-offer creates a NEW fixture with the explicit code-sealed
+fresh-archive-v1 policy and signed archive commitment. It never changes or
+reuses a baseline fixture. Requires the matching dedicated staging executable.
 HELP
 }
 case "${1:-}" in
   --help|-h|'') usage; exit 0 ;;
   --dry-run) [[ $# -le 2 ]] || { usage >&2; exit 64; }; mode=dry; port=${2:-49152} ;;
-  --prepare) [[ $# == 5 ]] || { usage >&2; exit 64; }; mode=prepare; host=$2; host_sha=$3; archive=$4; port=$5 ;;
+  --prepare|--prepare-fresh-offer)
+    [[ $# == 5 ]] || { usage >&2; exit 64; }
+    mode=prepare; host=$2; host_sha=$3; archive=$4; port=$5; offer_policy=baseline
+    if [[ $1 == --prepare-fresh-offer ]]; then offer_policy=fresh-archive-v1; fi
+    ;;
   *) usage >&2; exit 64 ;;
 esac
 [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { echo 'Expected a canonical nonzero TCP port.' >&2; exit 64; }
@@ -107,12 +115,15 @@ public_key=$(/usr/bin/swift -e 'import Foundation; import CryptoKit; let key=Cur
 [[ "$(staging_private_stamp "$root" "$root")" == "$root_stamp" ]] || exit 1
 key_stamp="$(staging_ephemeral_key_stamp "$root")" || exit 1
 feed="http://127.0.0.1:$port/appcast.xml"
-python3 - "$root/.livewall-staging.json" "$nonce" "$bundle_id" "$feed" "$public_key" <<'PY'
+python3 - "$root/.livewall-staging.json" "$nonce" "$bundle_id" "$feed" "$public_key" "$offer_policy" <<'PY'
 import json,sys,pathlib,os,struct,zlib
-p,nonce,bid,feed,pub=sys.argv[1:]
+p,nonce,bid,feed,pub,policy=sys.argv[1:]
 root=pathlib.Path(p).parent; data=root/'data'; sources=root/'sources'
 r,d,s=(os.stat(x,follow_symlinks=False) for x in (root,data,sources))
-with open(p,'x') as out: json.dump({'protocol':2,'nonce':nonce,'bundle_id':bid,'feed':feed,'public_key':pub,'data':'data','socket':'ipc.sock','sources':'sources','root_dev':r.st_dev,'root_ino':r.st_ino,'data_dev':d.st_dev,'data_ino':d.st_ino,'sources_dev':s.st_dev,'sources_ino':s.st_ino,'from_build':9001,'target_build':9002},out,separators=(',',':'),sort_keys=True)
+marker={'protocol':2,'nonce':nonce,'bundle_id':bid,'feed':feed,'public_key':pub,'data':'data','socket':'ipc.sock','sources':'sources','root_dev':r.st_dev,'root_ino':r.st_ino,'data_dev':d.st_dev,'data_ino':d.st_ino,'sources_dev':s.st_dev,'sources_ino':s.st_ino,'from_build':9001,'target_build':9002}
+if policy == 'fresh-archive-v1': marker['offer_policy']=policy
+elif policy != 'baseline': raise ValueError('Unknown staging offer policy')
+with open(p,'x') as out: json.dump(marker,out,separators=(',',':'),sort_keys=True)
 settings={'copy_added_files':True,'open_library_at_launch':True,'language':'en','auto_rotate':False,'launch_at_login':False,'optimize_on_import':False,'hotkeys':{k:None for k in ('next','previous','pause','mute','random','volume_up','volume_down','lock')},'muted':True,'volume':0,'scenes':{'engine_folder':None,'steam_account':None,'listen':False}}
 with (data/'settings.json').open('x') as out: json.dump(settings,out,separators=(',',':'))
 def chunk(kind,payload): return struct.pack('>I',len(payload))+kind+payload+struct.pack('>I',zlib.crc32(kind+payload)&0xffffffff)
@@ -192,13 +203,15 @@ sig=$("$signer" --ed-key-file - -p "$zip" < "$key")
 "$signer" --verify --ed-key-file - "$zip" "$sig" < "$key" >/dev/null
 [[ $(shasum -a 256 "$zip" | awk '{print $1}') == "$archive_sha" ]] || { echo 'Verified target archive changed during signing.' >&2; exit 1; }
 xml="$root/feed/appcast.xml"
-python3 - "$xml" "$bundle_id" "$port" "$zip" "$sig" "$target_cdhash" "$target_sha" <<'PY'
+python3 - "$xml" "$bundle_id" "$port" "$zip" "$sig" "$target_cdhash" "$target_sha" "$archive_sha" "$offer_policy" <<'PY'
 import pathlib,sys,xml.etree.ElementTree as ET
-path,bid,port,zip_path,sig,cdhash,sha=sys.argv[1:]; ns='http://www.andymatuschak.org/xml-namespaces/sparkle'; lw='https://github.com/BelHetile/LiveWall/xml-namespaces/livewall'; ET.register_namespace('sparkle',ns); ET.register_namespace('livewall',lw)
+path,bid,port,zip_path,sig,cdhash,sha,archive_sha,policy=sys.argv[1:]; ns='http://www.andymatuschak.org/xml-namespaces/sparkle'; lw='https://github.com/BelHetile/LiveWall/xml-namespaces/livewall'; ET.register_namespace('sparkle',ns); ET.register_namespace('livewall',lw)
 def sp(k): return f'{{{ns}}}{k}'
 r=ET.Element('rss',{'version':'2.0'}); c=ET.SubElement(r,'channel'); ET.SubElement(c,'title').text='Isolated full-product staging'; ET.SubElement(c,sp('bundleIdentifier')).text=bid
 i=ET.SubElement(c,'item'); ET.SubElement(i,'title').text='Staging fixture 9002'; ET.SubElement(i,sp('version')).text='9002'; ET.SubElement(i,sp('shortVersionString')).text='9.0.2'; ET.SubElement(i,'description',{sp('format'):'plain-text'}).text='Disposable local full-product staging fixture.'
 ET.SubElement(i,f'{{{lw}}}bundleCDHash').text=cdhash; ET.SubElement(i,f'{{{lw}}}executableSHA256').text=sha
+if policy == 'fresh-archive-v1': ET.SubElement(i,f'{{{lw}}}archiveSHA256').text=archive_sha
+elif policy != 'baseline': raise ValueError('Unknown staging offer policy')
 ET.SubElement(i,'enclosure',{'url':f'http://127.0.0.1:{port}/update.zip','length':str(pathlib.Path(zip_path).stat().st_size),'type':'application/octet-stream',sp('edSignature'):sig}); ET.ElementTree(r).write(path,encoding='utf-8',xml_declaration=True)
 PY
 "$signer" --ed-key-file - "$xml" < "$key" >/dev/null

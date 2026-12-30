@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pure fixture-integrity tests; fake bytes, no key/signature/network/app."""
+import base64
 import importlib.util
 import json
 import os
@@ -53,6 +54,91 @@ class FixtureTest(unittest.TestCase):
         self.write("feed/update.zip", self.archive)
         self.evidence.update(marker_sha256=feed.digest(marker), appcast_sha256=feed.digest(self.xml), archive_sha256=feed.digest(self.archive))
         self.write("offer-evidence.json", json.dumps(self.evidence).encode())
+
+    def fresh_fixture(self):
+        # Structural synthetic vectors, not real signed bytes. The paired
+        # publisher/native signature verification remains a separate test.
+        self.marker["offer_policy"] = feed.FRESH_POLICY
+        self.marker["public_key"] = base64.b64encode(bytes([1]) * 32).decode()
+        sig = base64.b64encode(bytes([2]) * 64).decode()
+        self.xml = (f'<rss version="2.0" xmlns:sparkle="{feed.SP[1:-1]}" xmlns:livewall="{feed.LW[1:-1]}"><channel>'
+                    '<title>Isolated full-product staging</title>'
+                    f'<sparkle:bundleIdentifier>{self.marker["bundle_id"]}</sparkle:bundleIdentifier><item>'
+                    '<title>Staging fixture 9002</title><sparkle:version>9002</sparkle:version>'
+                    '<sparkle:shortVersionString>9.0.2</sparkle:shortVersionString>'
+                    '<description sparkle:format="plain-text">Disposable local full-product staging fixture.</description>'
+                    f'<livewall:bundleCDHash>{self.evidence["target_cdhash"]}</livewall:bundleCDHash>'
+                    f'<livewall:executableSHA256>{self.evidence["target_sha256"]}</livewall:executableSHA256>'
+                    f'<livewall:archiveSHA256>{feed.digest(self.archive)}</livewall:archiveSHA256>'
+                    f'<enclosure url="http://127.0.0.1:49152/update.zip" length="{len(self.archive)}" '
+                    f'type="application/octet-stream" sparkle:edSignature="{sig}"/></item></channel></rss>').encode()
+        self.write_fixture()
+
+    def test_fresh_policy_requires_exact_marker_and_triple(self):
+        baseline = self.xml
+        self.fresh_fixture()
+        self.assertEqual(feed.load(self.root)[0], 49152)
+        fresh = self.xml
+        # Even if the alternate profile and feed have newly computed mock
+        # evidence hashes, they cannot downgrade or invent the marker policy.
+        for policy in (None, False, 0, "baseline", "Fresh-archive-v1", "unknown", []):
+            self.marker["offer_policy"] = policy
+            self.write_fixture()
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                feed.load(self.root)
+        self.marker.pop("offer_policy")
+        self.write_fixture()
+        with self.assertRaises(ValueError):
+            feed.load(self.root)  # legacy must forbid the new archive field
+        self.marker["offer_policy"] = feed.FRESH_POLICY
+        self.xml = baseline
+        self.write_fixture()
+        with self.assertRaises(ValueError):
+            feed.load(self.root)  # fresh must require the complete triple
+        self.xml = fresh
+        self.write_fixture()
+        raw = json.dumps(self.marker).encode()
+        self.write(".livewall-staging.json", raw[:-1] + b', "offer_policy":"fresh-archive-v1"}')
+        with self.assertRaises(ValueError):
+            feed.load(self.root)
+        self.write_fixture()
+        self.assertEqual(feed.load(self.root)[0], 49152)
+
+    def test_fresh_raw_signed_claim_and_schema_refusals(self):
+        self.fresh_fixture()
+        original = self.xml
+        archive = feed.digest(self.archive).encode()
+        field = b"<livewall:archiveSHA256>" + archive + b"</livewall:archiveSHA256>"
+        sig = base64.b64encode(bytes([2]) * 64)
+        mutations = (
+            original.replace(field, b""),
+            original.replace(field, field + field),
+            original.replace(field, field.replace(b"livewall:", b"sparkle:")),
+            original.replace(field, field.replace(archive, b"0" * 64)),
+            original.replace(field, field.replace(archive, b"1" * 64)),
+            original.replace(field, field.replace(archive, archive.upper())),
+            original.replace(sig, b"synthetic"),
+            original.replace(sig, base64.b64encode(bytes(64))),
+            original.replace(b'length="' + str(len(self.archive)).encode(), b'length="0' + str(len(self.archive)).encode()),
+            original.replace(b'http://127.0.0.1:', b'http://localhost:'),
+            original.replace(b' type="application/octet-stream"', b' type="application/octet-stream" sparkle:dsaSignature="alias"'),
+            original.replace(b' type="application/octet-stream"', b' type="application/octet-stream" sparkle:installationType="application"'),
+            original.replace(b"</item>", b"<sparkle:deltas/></item>"),
+            original.replace(b"</item>", b"<link>https://example.invalid</link></item>"),
+            original.replace(b"<sparkle:shortVersionString>9.0.2", b"<sparkle:shortVersionString>9.0.3"),
+            original.replace(b'sparkle:format="plain-text"', b'sparkle:format="html"'),
+        )
+        for index, changed in enumerate(mutations):
+            self.assertNotEqual(changed, original)
+            self.xml = changed
+            self.write_fixture()
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                feed.load(self.root)
+        self.xml = original
+        self.marker["public_key"] = base64.b64encode(bytes(32)).decode()
+        self.write_fixture()
+        with self.assertRaises(ValueError):
+            feed.load(self.root)
 
     def test_exact_hash_bound_two_routes(self):
         port, routes = feed.load(self.root)

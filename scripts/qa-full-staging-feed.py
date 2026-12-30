@@ -7,6 +7,7 @@ Only the two hash-verified generated artifacts may be served.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.server
 import json
@@ -19,12 +20,13 @@ import time
 import xml.etree.ElementTree as ET
 from typing import Callable
 
-from sparkle_target_digest import validate_appcast_target_fields
+from sparkle_target_digest import validate_appcast_target_fields, validate_publisher_appcast
 
 PREFIX = "livewall-updater-qa."
 BASE = pathlib.Path("/private/tmp")
 SP = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 LW = "{https://github.com/BelHetile/LiveWall/xml-namespaces/livewall}"
+FRESH_POLICY = "fresh-archive-v1"
 
 
 def need(ok: bool, message: str) -> None:
@@ -72,12 +74,58 @@ def parse(data: bytes, keys: set[str]) -> dict[str, object]:
     return value
 
 
+def parse_marker(data: bytes, keys: set[str]) -> tuple[dict[str, object], bool]:
+    value = json.loads(data, object_pairs_hook=unique)
+    need(type(value) is dict, "Fixture schema mismatch")
+    if value.keys() == keys:
+        return value, False
+    need(value.keys() == keys | {"offer_policy"} and value["offer_policy"] == FRESH_POLICY,
+         "Unknown staging offer policy or marker schema")
+    return value, True
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def valid_hex(value: object, size: int) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{" + str(size) + r"}", value) is not None
+
+
+def validate_fresh_appcast(tree: ET.Element, marker: dict[str, object],
+                           evidence: dict[str, object], archive_size: int, port: int) -> None:
+    """Canonical generated fixture only; no claim to authenticate raw signatures here."""
+    validate_publisher_appcast(
+        tree, {"bundleCDHash": evidence["target_cdhash"], "executableSHA256": evidence["target_sha256"]},
+        evidence["archive_sha256"], archive_size)
+    # The native parser transforms XML into properties. Reject extra/aliased
+    # raw fields before serving, then the native fresh guard checks the parsed
+    # and signed properties and Sparkle authenticates the actual download.
+    def container(node: ET.Element, tags: list[str], attrs: dict[str, str]) -> None:
+        need(node.attrib == attrs and [child.tag for child in node] == tags
+             and not (node.text or "").strip() and all(not (child.tail or "").strip() for child in node),
+             "Fresh fixture XML shape mismatch")
+
+    def leaf(node: ET.Element, content: str, attrs: dict[str, str] | None = None) -> None:
+        need(not len(node) and node.attrib == (attrs or {}) and node.text == content,
+             "Fresh fixture XML leaf mismatch")
+
+    container(tree, ["channel"], {"version": "2.0"})
+    channel = tree[0]
+    container(channel, ["title", SP + "bundleIdentifier", "item"], {})
+    leaf(channel[0], "Isolated full-product staging")
+    leaf(channel[1], str(marker["bundle_id"]))
+    item = channel[2]
+    container(item, ["title", SP + "version", SP + "shortVersionString", "description",
+                     LW + "bundleCDHash", LW + "executableSHA256", LW + "archiveSHA256", "enclosure"], {})
+    leaf(item[0], "Staging fixture 9002")
+    leaf(item[1], "9002")
+    leaf(item[2], "9.0.2")
+    leaf(item[3], "Disposable local full-product staging fixture.", {SP + "format": "plain-text"})
+    # The shared publisher validator already checks the exact three digest
+    # leaves and one canonical enclosure with Ed25519 signature/length/type.
+    need(item[-1].get("url") == f"http://127.0.0.1:{port}/update.zip",
+         "Fresh fixture archive URL mismatch")
 
 
 def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
@@ -90,7 +138,7 @@ def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
     marker_bytes = owned_bytes(root / ".livewall-staging.json", 4096)
     fields = {"protocol", "nonce", "bundle_id", "feed", "public_key", "data", "socket", "sources", "root_dev",
               "root_ino", "data_dev", "data_ino", "sources_dev", "sources_ino", "from_build", "target_build"}
-    marker = parse(marker_bytes, fields)
+    marker, fresh = parse_marker(marker_bytes, fields)
     need(marker["protocol"] == 2 and marker["nonce"] == nonce
          and marker["bundle_id"] == "io.github.belhetile.livewall.qa.updater." + nonce
          and (marker["data"], marker["socket"], marker["sources"]) == ("data", "ipc.sock", "sources")
@@ -101,6 +149,15 @@ def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/appcast\.xml", str(marker["feed"]))
     need(match is not None and 1 <= int(match.group(1)) <= 65535, "Expected canonical numeric loopback feed")
     port = int(match.group(1))
+    if fresh:
+        public_key = marker["public_key"]
+        need(isinstance(public_key, str) and len(public_key) == 44, "Invalid fresh fixture public key")
+        try:
+            raw_key = base64.b64decode(public_key, validate=True)
+        except (ValueError, UnicodeError) as error:
+            raise ValueError("Invalid fresh fixture public key") from error
+        need(len(raw_key) == 32 and any(raw_key) and base64.b64encode(raw_key).decode("ascii") == public_key,
+             "Invalid fresh fixture public key")
     evidence = parse(owned_bytes(root / "offer-evidence.json", 4096),
                      {"protocol", "marker_sha256", "appcast_sha256", "archive_sha256", "from_build", "target_build",
                       "old_cdhash", "old_sha256", "target_cdhash", "target_sha256"})
@@ -118,9 +175,12 @@ def load(root: pathlib.Path) -> tuple[int, dict[str, tuple[str, bytes]]]:
     # Use the same strict reserved-namespace policy as the signed appcast
     # builder. A first-match lookup would accept a duplicate/conflicting or
     # misplaced digest even if the fixture evidence contained the first one.
-    proofs = validate_appcast_target_fields(tree)
-    need(proofs == [{"bundleCDHash": evidence["target_cdhash"],
-                     "executableSHA256": evidence["target_sha256"]}], "Feed target proof mismatch")
+    if fresh:
+        validate_fresh_appcast(tree, marker, evidence, len(archive), port)
+    else:
+        proofs = validate_appcast_target_fields(tree)
+        need(proofs == [{"bundleCDHash": evidence["target_cdhash"],
+                         "executableSHA256": evidence["target_sha256"]}], "Feed target proof mismatch")
     channel = tree.find("channel")
     need(channel is not None and channel.findtext(SP + "bundleIdentifier") == marker["bundle_id"], "Feed identity mismatch")
     items = channel.findall("item")
