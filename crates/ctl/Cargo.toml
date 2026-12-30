@@ -9,6 +9,10 @@ description = "Command-line control client for LiveWall"
 name = "lwctl"
 path = "src/main.rs"
 
+[[bin]]
+name = "lwinstall-publish"
+path = "src/install_publish.rs"
+
 [lints]
 workspace = true
 
@@ -16,6 +20,7 @@ workspace = true
 clap.workspace = true
 libc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 socket2 = "0.6"
 proto = { workspace = true, features = ["clap"] }
 

@@ -18,6 +18,7 @@ const PROFILE_LEAVES: &[&str] = &[
     "Library/Saved Application State/io.github.belhetile.livewall.savedState",
 ];
 const BUNDLE: &CStr = c"LiveWall.app";
+pub(super) const INSTALL_LOCK: &CStr = c".LiveWall.install.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -48,7 +49,7 @@ fn names(path: &Path) -> io::Result<Vec<CString>> {
     path.components().map(normal).collect()
 }
 
-fn canonical_absolute_home(path: &Path) -> io::Result<Vec<CString>> {
+pub(super) fn canonical_absolute_home(path: &Path) -> io::Result<Vec<CString>> {
     let relative = path.strip_prefix("/").map_err(|_| invalid())?;
     let parts = names(relative)?;
     if parts.is_empty() || parts.len() > 64 {
@@ -64,7 +65,7 @@ fn canonical_absolute_home(path: &Path) -> io::Result<Vec<CString>> {
     Ok(parts)
 }
 
-fn account() -> io::Result<(libc::uid_t, Vec<CString>)> {
+pub(super) fn account() -> io::Result<(libc::uid_t, Vec<CString>)> {
     // SAFETY: identity queries have no parameters.
     let (uid, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
     if uid == 0
@@ -96,7 +97,7 @@ fn account() -> io::Result<(libc::uid_t, Vec<CString>)> {
     Ok((uid, canonical_absolute_home(Path::new(home))?))
 }
 
-fn stat_at(parent: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
+pub(super) fn stat_at(parent: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
     let mut info = std::mem::MaybeUninit::uninit();
     // SAFETY: live descriptor and one fixed terminated component. No links followed.
     if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), info.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
@@ -107,7 +108,7 @@ fn stat_at(parent: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
     if error.raw_os_error() == Some(libc::ENOENT) { Ok(None) } else { Err(error) }
 }
 
-fn stat_fd(file: &File) -> io::Result<libc::stat> {
+pub(super) fn stat_fd(file: &File) -> io::Result<libc::stat> {
     let mut info = std::mem::MaybeUninit::uninit();
     // SAFETY: a live descriptor initializes the supplied stat on success.
     if unsafe { libc::fstat(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
@@ -123,7 +124,7 @@ fn trusted_directory(info: &libc::stat, uid: libc::uid_t) -> bool {
         && (info.st_uid == uid || info.st_uid == 0)
 }
 
-fn same_directory(a: &libc::stat, b: &libc::stat, uid: libc::uid_t) -> bool {
+pub(super) fn same_directory(a: &libc::stat, b: &libc::stat, uid: libc::uid_t) -> bool {
     trusted_directory(a, uid)
         && trusted_directory(b, uid)
         && a.st_dev == b.st_dev
@@ -133,7 +134,7 @@ fn same_directory(a: &libc::stat, b: &libc::stat, uid: libc::uid_t) -> bool {
         && a.st_mode == b.st_mode
 }
 
-fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+pub(super) fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.uid() == b.uid()
@@ -147,21 +148,21 @@ fn unchanged(a: &Metadata, b: &Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
-struct HeldChain {
+pub(super) struct HeldChain {
     root: File,
     directories: Vec<(CString, File)>,
     uid: libc::uid_t,
 }
 
 impl HeldChain {
-    fn new(root: &File, uid: libc::uid_t) -> io::Result<Self> {
+    pub(super) fn new(root: &File, uid: libc::uid_t) -> io::Result<Self> {
         if !trusted_directory(&stat_fd(root)?, uid) {
             return Err(invalid());
         }
         Ok(Self { root: root.try_clone()?, directories: Vec::new(), uid })
     }
 
-    fn last(&self) -> &File {
+    pub(super) fn last(&self) -> &File {
         self.directories.last().map_or(&self.root, |(_, file)| file)
     }
 
@@ -189,12 +190,12 @@ impl HeldChain {
         Ok(())
     }
 
-    fn descend(&mut self, name: &CStr) -> io::Result<()> {
+    pub(super) fn descend(&mut self, name: &CStr) -> io::Result<()> {
         let named = stat_at(self.last(), name)?.ok_or_else(invalid)?;
         self.push(name, &named)
     }
 
-    fn verify(&self) -> io::Result<()> {
+    pub(super) fn verify(&self) -> io::Result<()> {
         if !trusted_directory(&stat_fd(&self.root)?, self.uid) {
             return Err(invalid());
         }
@@ -241,7 +242,28 @@ fn absent(anchor: &HeldChain, components: &[CString], between: impl FnOnce()) ->
     Err(invalid())
 }
 
-fn inspect() -> io::Result<State> {
+/// Internal witness produced only by the nonprivileged publisher after an
+/// exclusive private mkdir. Public CLI never supplies this exemption.
+pub(super) struct OwnInstallLock<'a> {
+    pub(super) file: &'a File,
+    pub(super) stamp: &'a Metadata,
+}
+
+fn verify_own_lock(applications: &HeldChain, lock: &OwnInstallLock<'_>) -> io::Result<()> {
+    applications.verify()?;
+    let held = stat_fd(lock.file)?;
+    let named = stat_at(applications.last(), INSTALL_LOCK)?.ok_or_else(invalid)?;
+    if held.st_uid != applications.uid
+        || held.st_mode & 0o7777 != 0o700
+        || !same_directory(&held, &named, applications.uid)
+        || !unchanged(lock.stamp, &lock.file.metadata()?)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn inspect(own_lock: Option<&OwnInstallLock<'_>>) -> io::Result<State> {
     let (uid, home_parts) = account()?;
     let root =
         OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/")?;
@@ -260,13 +282,22 @@ fn inspect() -> io::Result<State> {
     if stat_fd(applications.last())?.st_uid != 0 {
         return Err(invalid());
     }
-    inspect_held(&home, &applications)
+    inspect_held(&home, &applications, own_lock)
 }
 
-fn inspect_held(home: &HeldChain, applications: &HeldChain) -> io::Result<State> {
+fn inspect_held(
+    home: &HeldChain,
+    applications: &HeldChain,
+    own_lock: Option<&OwnInstallLock<'_>>,
+) -> io::Result<State> {
     // Two full observations of every exact known leaf. Never enumerate the
     // user's directories, open a profile, query defaults or connect to IPC.
     for _ in 0..2 {
+        if let Some(lock) = own_lock {
+            verify_own_lock(applications, lock)?;
+        } else if !absent(applications, &[INSTALL_LOCK.to_owned()], || {})? {
+            return Ok(State::PriorEvidence);
+        }
         if !absent(applications, &[BUNDLE.to_owned()], || {})? {
             return Ok(State::PriorEvidence);
         }
@@ -278,11 +309,16 @@ fn inspect_held(home: &HeldChain, applications: &HeldChain) -> io::Result<State>
     }
     home.verify()?;
     applications.verify()?;
+    if let Some(lock) = own_lock {
+        verify_own_lock(applications, lock)?;
+    } else if !absent(applications, &[INSTALL_LOCK.to_owned()], || {})? {
+        return Ok(State::PriorEvidence);
+    }
     Ok(State::NoRecognizedLocalEvidence)
 }
 
-pub(super) fn state() -> State {
-    inspect().unwrap_or(State::Unknown)
+pub(super) fn state(own_lock: Option<&OwnInstallLock<'_>>) -> State {
+    inspect(own_lock).unwrap_or(State::Unknown)
 }
 
 #[cfg(test)]
@@ -366,10 +402,10 @@ mod tests {
     fn every_fixed_evidence_leaf_refuses_using_only_synthetic_anchors() {
         let (_home_temp, home) = fixture();
         let (applications_temp, applications) = fixture();
-        assert_eq!(inspect_held(&home, &applications).unwrap(), State::NoRecognizedLocalEvidence);
+        assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::NoRecognizedLocalEvidence);
         let destination = applications_temp.path().join("LiveWall.app");
         fs::create_dir(&destination).unwrap();
-        assert_eq!(inspect_held(&home, &applications).unwrap(), State::PriorEvidence);
+        assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::PriorEvidence);
         assert!(destination.is_dir());
         fs::remove_dir(&destination).unwrap();
         for leaf in PROFILE_LEAVES {
@@ -377,9 +413,31 @@ mod tests {
             let path = temp.path().join(leaf);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, b"synthetic existing evidence").unwrap();
-            assert_eq!(inspect_held(&home, &applications).unwrap(), State::PriorEvidence);
+            assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::PriorEvidence);
             assert_eq!(fs::read(path).unwrap(), b"synthetic existing evidence");
         }
+    }
+
+    #[test]
+    fn fixed_prior_install_lock_blocks_public_admission_and_only_exact_own_witness_is_exempt() {
+        let (_home_temp, home) = fixture();
+        let (temp, applications) = fixture();
+        let path = temp.path().join(".LiveWall.install.lock");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let file =
+            OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path).unwrap();
+        let stamp = file.metadata().unwrap();
+        let witness = OwnInstallLock { file: &file, stamp: &stamp };
+        assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::PriorEvidence);
+        assert_eq!(inspect_held(&home, &applications, Some(&witness)).unwrap(), State::NoRecognizedLocalEvidence);
+        fs::write(path.join("unexpected"), b"retain").unwrap();
+        assert!(inspect_held(&home, &applications, Some(&witness)).is_err());
+        assert_eq!(fs::read(path.join("unexpected")).unwrap(), b"retain");
+        fs::rename(&path, temp.path().join("retained-lock")).unwrap();
+        symlink("retained-lock", &path).unwrap();
+        assert_eq!(inspect_held(&home, &applications, None).unwrap(), State::PriorEvidence);
+        assert!(inspect_held(&home, &applications, Some(&witness)).is_err());
     }
 
     #[test]

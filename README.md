@@ -31,15 +31,20 @@
 curl -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
 ```
 
-The script downloads the latest release, checks it against the release's `SHA256SUMS.txt`, installs it to
-`/Applications` and launches it only after confirming that no matching LiveWall process is running. The installer never quits LiveWall for you.
+The script is for a genuinely **fresh installation only**. It downloads the latest release, checks the ZIP against
+its `SHA256SUMS.txt`, verifies the bundle identity and strict code seal, and checks for recognized existing local
+LiveWall application or profile evidence. It refuses existing evidence or unknown state, including a stopped older app.
+The installer never quits, replaces, or launches LiveWall; it refuses a residual installer lock and publishes a new app only to an absent `/Applications/LiveWall.app`
+using exclusive filesystem rename. Run as your own account, not with `sudo`. If macOS refuses the helper, the volume
+does not support exclusive publication or you lack write permission, stop; do not strip security attributes or use an old installer.
+If publication fails or is uncertain, preserve the indicated private stage and `.LiveWall.install.lock` in `/Applications`; do not clear them to retry.
+A checksum and ad-hoc code seal do not prove publisher identity, and no recognized local evidence is not proof of no past use.
 
 In an updater-enabled release, use **LiveWall → Check for Updates…** in the application or menu bar menu.
 **Settings → General → Software Updates** also offers a manual check and optional automatic background checks,
 which are off by default. Installation requires your confirmation. If the HTTPS update feed, public key for
-verifying signed update archives or bundled Sparkle framework is not configured, the controls are unavailable; update manually with the
-installer or DMG instead. An older version without the updater needs one manual update to an updater-enabled
-release first.
+verifying signed update archives or bundled Sparkle framework is not configured, the controls are unavailable. Existing users need a separately verified manual migration before replacing an older release;
+the fresh-only installer does not perform upgrades.
 
 **Before a first manual upgrade from 2.3.0 (including the DMG):** do not quit or replace a running older
 LiveWall if the original desktop picture has not been restored or recovery is uncertain. The old release can
@@ -47,17 +52,17 @@ discard its recovery journal even when restoration fails. Preserve a verified ba
 settings, managed media and original-wallpaper recovery evidence before any shutdown or replacement. Do not
 delete or edit the journal, guess a Space identity, or regard a missing journal after Quit as proof of restoration.
 If restoration or the backup cannot be verified, stop; use a supervised recovery procedure before upgrading.
-A normal manual upgrade is appropriate only after a verified clean, stopped state. The installer checks for
-matching processes but cannot prove legacy restoration, identify every historical storage location or make
-a concurrent launch impossible. This also applies when dragging the app from a DMG.
+The fresh-only installer cannot certify legacy restoration, identify every historical storage location or make
+a concurrent launch impossible. Existing or uncertain users must not use a DMG or other installer as a workaround;
+any manual replacement needs an independently verified, supported recovery and migration procedure first.
 
-Or from the DMG (fresh install or verified clean, stopped upgrade):
+Or from the DMG (genuinely fresh install only; not a bypass for refusal or historical evidence):
 
 1. Download `LiveWall.dmg` from the [latest release](https://github.com/BelHetile/LiveWall/releases/latest).
-2. Open it and drag **LiveWall** to **Applications**.
-3. LiveWall is not notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security**,
-   scroll down and click **Open Anyway**. Alternatively run
-   `xattr -dr com.apple.quarantine /Applications/LiveWall.app` once.
+2. Open it and drag **LiveWall** to **Applications** only if you know this is a fresh installation and the destination is absent.
+   If Finder offers **Replace** or **Keep Both**, cancel. Do not remove any earlier application, profile or recovery evidence.
+3. LiveWall is not notarized. If macOS blocks the launch, use the normal **System Settings → Privacy & Security**
+   approval provided by macOS, if you trust the release; otherwise stop.
 
 ## Build from source
 
@@ -69,6 +74,9 @@ git clone https://github.com/BelHetile/LiveWall.git
 cd LiveWall
 ./scripts/build.sh --install
 ```
+
+`--install` uses the same fresh-only, nonprivileged installer; it does not upgrade or automatically launch.
+For other profiles build without `--install` and keep the result separate.
 
 `./scripts/build.sh` alone builds `build/LiveWall.app` without installing it. See
 [CONTRIBUTING](.github/CONTRIBUTING.md) for tests.

@@ -154,7 +154,8 @@ jobs:
           [[ "$ARCHS" == arm64 ]] || { echo "Expected an arm64 binary"; exit 1; }
           codesign --verify --deep --strict "$APP"
           plutil -lint "$APP/Contents/Info.plist"
-          [[ -x "$APP/Contents/MacOS/lwctl" ]] || { echo "Missing executable lwctl." >&2; exit 1; }
+          [[ -x "$APP/Contents/MacOS/lwctl" && -x "$APP/Contents/MacOS/lwinstall-publish" ]] || { echo "Missing required executable." >&2; exit 1; }
+          [[ "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwinstall-publish")" == arm64 ]] || { echo "Expected arm64 helper binaries." >&2; exit 1; }
           [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")" == "$VERSION" && "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$(git rev-list --count HEAD)" ]] || { echo "Built version does not match the candidate." >&2; exit 1; }
 
       - name: Package
@@ -418,7 +419,7 @@ jobs:
           ditto -x -k "$CANDIDATE/LiveWall-macOS.zip" "$ROOT/extracted"
           APP="$ROOT/extracted/LiveWall.app"
           codesign --verify --deep --strict "$APP"
-          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]] || { echo "Extracted release binaries must be arm64." >&2; exit 1; }
+          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwinstall-publish")" == arm64 ]] || { echo "Extracted release binaries must be arm64." >&2; exit 1; }
           plutil -lint "$APP/Contents/Info.plist"
           [[ "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$BUILD" ]] || { echo "Release build number must match the commit count." >&2; exit 1; }
           DIST="$(scripts/sparkle.sh prepare)"

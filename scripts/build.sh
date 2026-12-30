@@ -6,7 +6,7 @@ usage() {
 Builds LiveWall.app from source.
 
   scripts/build.sh             build for this Mac          -> build/LiveWall.app
-  scripts/build.sh --install   build, copy to /Applications and launch
+  scripts/build.sh --install   build, fresh-only exclusive install (no launch)
 
 LIVEWALL_VERSION=2.1.0 scripts/build.sh   sets the version shown in About.
 LIVEWALL_BUILD=42 scripts/build.sh        sets the build number (default: commit count).
@@ -42,13 +42,13 @@ else
 fi
 
 echo "==> Building LiveWall $VERSION ($BUILD)"
-cargo build --release --locked --bin LiveWall --bin lwctl
+cargo build --release --locked --bin LiveWall --bin lwctl --bin lwinstall-publish
 TARGET="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')/release"
 
 APP="build/LiveWall.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$TARGET/LiveWall" "$TARGET/lwctl" "$APP/Contents/MacOS/"
+cp "$TARGET/LiveWall" "$TARGET/lwctl" "$TARGET/lwinstall-publish" "$APP/Contents/MacOS/"
 cp resources/Info.plist "$APP/Contents/Info.plist"
 cp -R resources/en.lproj resources/ru.lproj "$APP/Contents/Resources/"
 cp LICENSE COPYRIGHT.md "$APP/Contents/Resources/"
@@ -68,16 +68,14 @@ trap - EXIT
 plutil -lint -s "$APP/Contents/Info.plist"
 
 codesign --force --sign - "$APP/Contents/MacOS/lwctl"
+codesign --force --sign - "$APP/Contents/MacOS/lwinstall-publish"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 
 [[ "$INSTALL" == 1 ]] || exit 0
 
-# Use the same staged validation and rollback path as the release installer.
+# Use the same fresh-only nonprivileged exclusive publisher as the release installer.
 source scripts/install.sh
 install_bundle "$APP" /Applications/LiveWall.app
-require_stopped
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/LiveWall.app >/dev/null 2>&1 || true
-launch_installed /Applications/LiveWall.app
-echo "==> Installed to /Applications and launched."
+echo "==> Fresh installation published. Open LiveWall yourself through normal macOS approval."

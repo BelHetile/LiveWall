@@ -7,115 +7,94 @@ fail() {
     exit 1
 }
 
-# Legacy releases may discard an unresolved original-wallpaper journal on Quit.
-# An installer has no authority to settle that debt. Never send Quit or force
-# a termination, and treat process-query failure as unknown, not as stopped.
+# Fixed Apple tools; do not resolve installer admission tools from PATH.
+checked_tool() {
+    local name="$1"; shift
+    case "$name" in
+        pgrep|plutil|lipo|codesign|stat) "/usr/bin/$name" "$@" ;;
+        *) return 64 ;;
+    esac
+}
+
+# Never send Quit or force termination. Process-query failure is unknown.
 require_stopped() {
     local result
-    if pgrep -x LiveWall >/dev/null 2>&1; then
-        fail "LiveWall is running. The installer will not quit it. Before replacing an older release (including 2.3.0), preserve your library and original-wallpaper recovery evidence; if restoration is unresolved, stop and seek recovery guidance. See the README."
+    if checked_tool pgrep -x LiveWall >/dev/null 2>&1; then
+        fail "LiveWall is running. This fresh-only installer will not quit or replace it. Preserve all library and recovery evidence and seek supervised migration guidance."
     else
         result=$?
-        [[ "$result" == 1 ]] || fail "Could not verify that LiveWall is stopped; no automatic replacement is safe."
+        [[ "$result" == 1 ]] || fail "Could not verify that LiveWall is stopped; no automatic installation is safe."
     fi
 }
 
-launch_installed() {
-    require_stopped
-    open "$1"
+require_clean_installer_environment() {
+    local name
+    [[ "$UID" != 0 && "$EUID" == "$UID" && -n "${HOME:-}" ]] || fail "Run the installer as your own non-root account, without sudo."
+    while IFS= read -r name; do
+        case "$name" in
+            LIVEWALL_*|LW_*|DYLD_*|LD_*|SUDO_*|DOAS_*) fail "An account, profile or loader override is present; installation refused." ;;
+        esac
+    done < <(compgen -e)
 }
 
-# Shared with build.sh --install; the downloaded installer is still self-contained.
-# Stage on the destination volume, validate the staged copy, then move the old bundle aside.
-# A concurrent one-line/source installer is refused, and a failed replacement restores the old app.
+candidate_stamp() {
+    local path="$1"
+    [[ ! -L "$path" ]] && checked_tool stat -f '%d:%i:%u:%p:%l:%z:%m:%c' "$path"
+}
+
+validate_candidate() {
+    local app="$1" info="$1/Contents/Info.plist" name binary
+    [[ -d "$app" && ! -L "$app" && -d "$app/Contents" && ! -L "$app/Contents" \
+        && -d "$app/Contents/MacOS" && ! -L "$app/Contents/MacOS" && -f "$info" && ! -L "$info" ]] || return 1
+    checked_tool plutil -lint -s "$info" || return 1
+    [[ "$(checked_tool plutil -extract CFBundleIdentifier raw -o - "$info")" == io.github.belhetile.livewall \
+        && "$(checked_tool plutil -extract CFBundleExecutable raw -o - "$info")" == LiveWall ]] || return 1
+    for name in LiveWall lwctl lwinstall-publish; do
+        binary="$app/Contents/MacOS/$name"
+        [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || return 1
+        [[ "$(checked_tool lipo -archs "$binary")" == arm64 ]] || return 1
+    done
+    checked_tool codesign --verify --deep --strict "$app" &&
+        checked_tool codesign --verify --strict "$app/Contents/MacOS/lwinstall-publish"
+}
+
+invoke_candidate() {
+    # The exact validated original helper only; never sudo or remove quarantine.
+    /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LC_ALL=C "$@" </dev/null
+}
+
+# Shared with build.sh --install. No shell move, lock, staging, sudo or launch.
+# The separate native helper owns a fresh private stage and one exclusive
+# rename. A refusal is retained; no old installer or alternate path is tried.
 install_bundle() (
-    # Check before requesting privileges, creating a lock or staging anything.
-    # This is an observation, not an atomic exclusion of an independent launch.
+    require_clean_installer_environment
     require_stopped
-    local source="$1" destination="$2" parent="${2%/*}"
-    local lock="$parent/.LiveWall.install.lock" work="" locked=0 committed=0 sudo_needed=0
-    if [[ ! -w "$parent" ]] || { [[ -e "$destination" ]] && [[ ! -w "$destination" ]]; }; then
-        sudo_needed=1
-        echo "    (your password is needed to write to $parent)"
-    fi
-    run() {
-        if [[ "$sudo_needed" == 1 ]]; then sudo "$@"; else "$@"; fi
-    }
-    exists() { run test -e "$1" || run test -L "$1"; }
-    cleanup() {
-        local result=$? preserve=0
-        trap - EXIT INT TERM
-        if [[ -n "$work" ]]; then
-            if run test -d "$work/Previous.app" && [[ "$committed" == 0 ]]; then
-                if exists "$destination"; then
-                    preserve=1
-                elif ! run mv -h "$work/Previous.app" "$destination"; then
-                    preserve=1
-                fi
-                if [[ "$preserve" == 1 ]]; then
-                    echo "Previous app preserved at $work/Previous.app; restore it manually before retrying." >&2
-                    result=1
-                fi
-            fi
-            if [[ "$preserve" == 0 ]]; then
-                run rm -rf "$work" || {
-                    echo "Could not remove installer staging directory $work." >&2
-                    result=1
-                }
-            fi
-        fi
-        if [[ "$locked" == 1 ]]; then
-            run rmdir "$lock" || {
-                echo "Could not remove installer lock $lock." >&2
-                result=1
-            }
-        fi
-        exit "$result"
-    }
-    validate() {
-        local app="$1" info="$1/Contents/Info.plist"
-        run test -d "$app" && ! run test -L "$app" &&
-            run plutil -lint -s "$info" &&
-            [[ "$(run plutil -extract CFBundleIdentifier raw -o - "$info")" == io.github.belhetile.livewall ]] &&
-            [[ "$(run plutil -extract CFBundleExecutable raw -o - "$info")" == LiveWall ]] &&
-            run test -x "$app/Contents/MacOS/LiveWall" &&
-            run test -x "$app/Contents/MacOS/lwctl" &&
-            [[ "$(run lipo -archs "$app/Contents/MacOS/LiveWall")" == arm64 ]] &&
-            [[ "$(run lipo -archs "$app/Contents/MacOS/lwctl")" == arm64 ]] &&
-            run codesign --verify --deep --strict "$app"
-    }
-    ordinary_destination() {
-        ! exists "$destination" || { run test -d "$destination" && ! run test -L "$destination"; }
-    }
-    trap cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    run mkdir "$lock" || fail "An installer is already running, or its lock remains at $lock."
-    locked=1
-    ordinary_destination || fail "Refusing to replace non-bundle path $destination."
-    work="$(run mktemp -d "$parent/.LiveWall.install.XXXXXX")" || fail "Could not create staging directory."
-    run ditto "$source" "$work/LiveWall.app" || fail "Could not stage LiveWall; the previous app is unchanged."
-    validate "$work/LiveWall.app" || fail "The staged bundle failed identity, architecture or signature validation."
+    local source="$1" destination="$2" prefix app_stamp ctl_stamp publisher_stamp state published
+    [[ "$destination" == /Applications/LiveWall.app && "${source##*/}" == LiveWall.app \
+        && -d "$source" && ! -L "$source" ]] || fail "Unexpected source or destination."
+    prefix="$(cd -P -- "${source%/*}" && pwd -P)" || fail "Cannot verify the source parent."
+    source="$prefix/LiveWall.app"
+    app_stamp="$(candidate_stamp "$source")" || fail "Cannot identify the source bundle."
+    ctl_stamp="$(candidate_stamp "$source/Contents/MacOS/lwctl")" || fail "The release has no verified fresh-install preflight."
+    publisher_stamp="$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" || fail "The release has no exclusive fresh installer."
+    [[ -n "$app_stamp" && -n "$ctl_stamp" && -n "$publisher_stamp" ]] || fail "Unproved source identity."
+    validate_candidate "$source" || fail "The original bundle failed identity, architecture or strict signature validation."
+    [[ "$(candidate_stamp "$source")" == "$app_stamp" \
+        && "$(candidate_stamp "$source/Contents/MacOS/lwctl")" == "$ctl_stamp" \
+        && "$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" == "$publisher_stamp" ]] || fail "Source identity changed."
+    # The sentinel preserves the final newline of the fixed positive line.
+    state="$(invoke_candidate "$source/Contents/MacOS/lwctl" manual-install-state && printf '\037')" ||
+        fail "Fresh-install evidence is present or unknown. Do not quit, delete, move or replace earlier LiveWall data; supervised recovery is required."
+    [[ "$state" == $'NO_RECOGNIZED_LOCAL_EVIDENCE\n\037' ]] || fail "Unexpected fresh-install observation; installation refused."
+    require_clean_installer_environment
     require_stopped
-    # Quarantine removal from the verified new copy only (never from the old installation).
-    run xattr -dr com.apple.quarantine "$work/LiveWall.app" 2>/dev/null || true
-    require_stopped
-    ordinary_destination || fail "The installation path changed while preparing the update."
-    if exists "$destination"; then
-        run mv -h "$destination" "$work/Previous.app" || fail "Could not move the previous app aside."
-    fi
-    # A new process could have appeared while moving the previous bundle.
-    # Failure leaves committed=0, so cleanup restores the previous bundle.
-    require_stopped
-    # Do not let mv place a new app inside an unexpectedly recreated destination.
-    ! exists "$destination" || fail "The installation path was changed by another process."
-    local staged_identity
-    staged_identity="$(run stat -f '%d:%i' "$work/LiveWall.app")" || fail "Cannot identify staged bundle."
-    require_stopped
-    run mv -h "$work/LiveWall.app" "$destination" || fail "Could not replace the app; restoring the previous copy."
-    [[ "$(run stat -f '%d:%i' "$destination")" == "$staged_identity" ]] ||
-        fail "The destination changed during replacement; retaining any previous copy."
-    committed=1
+    validate_candidate "$source" || fail "The original bundle changed before the exclusive installer."
+    [[ "$(candidate_stamp "$source")" == "$app_stamp" \
+        && "$(candidate_stamp "$source/Contents/MacOS/lwctl")" == "$ctl_stamp" \
+        && "$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" == "$publisher_stamp" ]] || fail "Source identity changed."
+    published="$(invoke_candidate "$source/Contents/MacOS/lwinstall-publish" && printf '\037')" ||
+        fail "Fresh installation refused or publication uncertain. Preserve any indicated stage; no replacement or bypass was attempted."
+    [[ "$published" == $'FRESH_INSTALL_PUBLISHED\n\037' ]] || fail "Unexpected publication result; stop and preserve all evidence."
 )
 
 main() (
@@ -127,8 +106,10 @@ main() (
     major="$(sw_vers -productVersion | cut -d. -f1)"
     ((major >= 15)) || fail "LiveWall needs macOS 15 Sequoia or newer (you have $(sw_vers -productVersion))."
 
+    require_clean_installer_environment
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin
     require_stopped
-    say "Looking up the latest LiveWall release…"
+    say "Looking up the latest LiveWall release:"
     release="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")" || true
     asset_url() {
         printf '%s\n' "$release" |
@@ -140,26 +121,38 @@ main() (
     [[ -n "$url" ]] || fail "Could not find a release to download. See https://github.com/$REPO/releases"
     [[ -n "$sums_url" ]] || fail "The release has no SHA256SUMS.txt."
 
+    umask 077
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    tmp="$(cd -P -- "$tmp" && pwd -P)" || fail "Could not verify the private download directory."
+    # Retain this download on refusal/uncertainty; cleanup only the exact
+    # fresh download root on success, never any installer stage/lock.
+    local download_identity
+    download_identity="$(checked_tool stat -f '%d:%i:%u:%p' "$tmp")" || fail "Could not identify the private download root."
+    [[ -n "$download_identity" && ! -L "$tmp" && -d "$tmp" ]] || fail "Invalid private download root."
+    trap 'result=$?; if [[ $result == 0 && ! -L "$tmp" && -d "$tmp" && "$(checked_tool stat -f "%d:%i:%u:%p" "$tmp")" == "$download_identity" ]]; then rm -rf -- "$tmp"; else printf "Download retained: %s\n" "$tmp" >&2; fi' EXIT
 
-    say "Downloading ${ASSET}…"
+    say "Downloading ${ASSET}:"
     curl -fL --progress-bar "$url" -o "$tmp/$ASSET"
-
-    say "Verifying the download…"
+    say "Verifying the download:"
     curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS.txt" || fail "Could not download SHA256SUMS.txt."
-    grep -F " $ASSET" "$tmp/SHA256SUMS.txt" >"$tmp/$ASSET.sha256" || fail "SHA256SUMS.txt has no entry for $ASSET."
-    (cd "$tmp" && shasum -a 256 -c "$ASSET.sha256" >/dev/null) || fail "The download failed its integrity check."
+    local expected="" line actual
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^([0-9a-f]{64})[[:space:]][[:space:]]LiveWall-macOS\.zip$ ]]; then
+            [[ -z "$expected" ]] || fail "Duplicate ZIP checksum."
+            expected="${BASH_REMATCH[1]}"
+        fi
+    done < "$tmp/SHA256SUMS.txt"
+    [[ -n "$expected" ]] || fail "SHA256SUMS.txt has no exact ZIP checksum."
+    actual="$(/usr/bin/shasum -a 256 "$tmp/$ASSET")" || fail "Could not hash the download."
+    [[ "${actual%% *}" == "$expected" ]] || fail "The download failed its integrity check."
 
-    ditto -x -k "$tmp/$ASSET" "$tmp"
+    /usr/bin/ditto -x -k "$tmp/$ASSET" "$tmp"
     [[ -d "$tmp/LiveWall.app" ]] || fail "The download does not contain LiveWall.app."
 
-    say "Installing to /Applications…"
+    say "Fresh-only installation to /Applications:"
     install_bundle "$tmp/LiveWall.app" "$APP"
 
-    say "Launching LiveWall…"
-    launch_installed "$APP"
-    say "Done! LiveWall is in your Applications folder, the Dock and the menu bar."
+    say "Fresh installation published. Open LiveWall from Applications yourself using normal macOS approval."
     say "Command line: $APP/Contents/MacOS/lwctl --help"
 )
 

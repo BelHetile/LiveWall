@@ -36,7 +36,7 @@ class PackageLayoutTests(unittest.TestCase):
         shutil.copytree(self.official, self.app / target.FRAMEWORK_PREFIX.rstrip("/"), symlinks=True)
         for path in target.PRODUCTION_FILES:
             (self.app / path).write_bytes(b"synthetic fixture")
-        for binary_name in ("LiveWall", "lwctl"):
+        for binary_name in ("LiveWall", "lwctl", "lwinstall-publish"):
             (self.app / "Contents" / "MacOS" / binary_name).chmod(0o755)
         for bundled, source_relative in target.SOURCE_RESOURCES.items():
             source_path = self.source / source_relative
@@ -74,6 +74,7 @@ class PackageLayoutTests(unittest.TestCase):
         for relative in (
             "Contents/MacOS/LiveWallStaging",
             "Contents/MacOS/lwctl-demo",
+            "Contents/MacOS/lwinstall-publish-fixture",
             "Contents/Resources/QA-staging.json",
             "Contents/Resources/qa-full-staging-feed.py",
             "Contents/Resources/ephemeral-key",
@@ -157,10 +158,12 @@ class PackageLayoutTests(unittest.TestCase):
                 self.verify()
 
     def test_required_executable_bit(self):
-        binary = self.app / "Contents/MacOS/lwctl"
-        binary.chmod(0o600)
-        with self.assertRaises(target.TargetDigestError):
-            self.verify()
+        for name in ("lwctl", "lwinstall-publish"):
+            binary = self.app / "Contents/MacOS" / name
+            binary.chmod(0o600)
+            with self.assertRaises(target.TargetDigestError):
+                self.verify()
+            binary.chmod(0o755)
 
 
 if __name__ == "__main__":

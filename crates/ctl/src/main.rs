@@ -590,7 +590,7 @@ fn main() -> ExitCode {
             eprintln!("lwctl: manual-install-state takes no arguments or options");
             return ExitCode::from(EXIT_USAGE);
         }
-        let state = manual_install::state();
+        let state = manual_install::state(None);
         println!("{}", state.label());
         return ExitCode::from(if state == manual_install::State::NoRecognizedLocalEvidence {
             EXIT_OK
