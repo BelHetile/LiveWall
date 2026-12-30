@@ -443,7 +443,7 @@ def verified_fixture(dist):
         # clobber the previous feed even with valid inputs.
         original = feed.read_bytes()
         run("existing feed output cannot be overwritten", command, seed(0), success=False,
-            expected_error="output must be a fresh XML path")
+            expected_error="signing requires pinned tool and fresh XML output")
         require(feed.read_bytes() == original, "existing signed feed changed")
 
         for mode in ("traversal", "duplicate", "symlink-plist"):
