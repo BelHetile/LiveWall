@@ -106,7 +106,10 @@ impl App {
     }
 
     pub(super) fn on_display_changed(&mut self) {
-        if self.settings.privacy.lock_on_display && system::online_display_count() > 1 {
+        let displays = system::online_display_count();
+        let connected = displays > self.displays && displays > 1;
+        self.displays = displays;
+        if self.settings.privacy.lock_on_display && connected {
             self.lock();
         }
         self.sync(false);

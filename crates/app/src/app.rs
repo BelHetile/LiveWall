@@ -162,6 +162,7 @@ pub struct App {
     preparing_downloads: usize,
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
+    displays: usize,
 }
 
 impl App {
@@ -231,6 +232,7 @@ impl App {
             preparing_downloads: 0,
             shown_status: None,
             previewing: None,
+            displays: system::online_display_count(),
             paths: paths.clone(),
         };
         if app.library.migrate_colors() {
