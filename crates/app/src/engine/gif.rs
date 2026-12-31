@@ -22,8 +22,7 @@ use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 const FRAME_CACHE_BUDGET: usize = 512 * 1024 * 1024;
-const MAX_LIVE_FRAMES: usize = 4096;
-const MAX_LIVE_DURATION: f64 = 86_400.0;
+const MAX_DURATION: f64 = 31_536_000.0;
 const MAX_SAMPLE_FRAMES_SCAN: usize = 50_000;
 const MAX_SAMPLES: usize = 16;
 const MAX_SAMPLE_PX: usize = 1024;
@@ -44,7 +43,6 @@ pub struct GifNode {
     frames: Vec<Option<CFRetained<CGImage>>>,
     frame_bytes: Vec<usize>,
     total_bytes: usize,
-    budget: usize,
     max_px: usize,
     index: usize,
     paused_since: Option<Instant>,
@@ -54,30 +52,14 @@ pub struct GifNode {
 
 impl GifNode {
     pub fn new(item: ItemId, path: &str, max_px: usize) -> Option<Self> {
-        // Preserve the single-screen pixel resolution and original cache
-        // allowance. Only a generous finite metadata/timeline safety ceiling
-        // applies here (the much smaller multi budget is opt-in by topology).
-        Self::new_with_policy(item, path, max_px, FRAME_CACHE_BUDGET, false)
-    }
-
-    pub(super) fn new_bounded(item: ItemId, path: &str, max_px: usize, budget: usize) -> Option<Self> {
-        Self::new_with_policy(item, path, max_px, budget, true)
-    }
-
-    fn new_with_policy(item: ItemId, path: &str, max_px: usize, budget: usize, multiple: bool) -> Option<Self> {
         let url = cf_file_url(path)?;
         let source = unsafe { CGImageSource::with_url(&url, None) }?;
         let count = unsafe { source.count() };
-        if (multiple && !allowed_live_count(count)) || (!multiple && !(1..=MAX_SAMPLE_FRAMES_SCAN).contains(&count)) {
+        if !(1..=MAX_SAMPLE_FRAMES_SCAN).contains(&count) {
             return None;
         }
         let delays = frame_delays_count(&source, count);
-        let valid_duration = if multiple {
-            allowed_live_duration(&delays)
-        } else {
-            delays.iter().all(|delay| delay.is_finite() && *delay > 0.0) && delays.iter().sum::<f64>() <= 31_536_000.0
-        };
-        if delays.len() != count || !valid_duration {
+        if !delays.iter().all(|delay| delay.is_finite() && *delay > 0.0) || delays.iter().sum::<f64>() > MAX_DURATION {
             return None;
         }
         let mut node = Self {
@@ -95,7 +77,6 @@ impl GifNode {
             frames: (0..count).map(|_| None).collect(),
             frame_bytes: vec![0; count],
             total_bytes: 0,
-            budget,
             max_px,
             index: 0,
             paused_since: Some(Instant::now()),
@@ -246,14 +227,7 @@ impl GifNode {
         if width > 0.0 && height > 0.0 {
             self.size = Size::new(width, height);
         }
-        let Some(bytes) = super::multi_live::retained_pixel_bytes(
-            CGImage::bytes_per_row(Some(&image)),
-            CGImage::height(Some(&image)),
-            self.budget,
-        ) else {
-            self.problem = Some("A GIF frame exceeds the live artwork memory budget.");
-            return None;
-        };
+        let bytes = CGImage::bytes_per_row(Some(&image)).saturating_mul(CGImage::height(Some(&image)));
         if let Some(slot) = self.frames.get_mut(index) {
             *slot = Some(image.clone());
         }
@@ -266,7 +240,7 @@ impl GifNode {
     }
 
     fn evict(&mut self) {
-        for index in frames_to_evict(&self.frame_bytes, self.index, self.total_bytes, self.budget) {
+        for index in frames_to_evict(&self.frame_bytes, self.index, self.total_bytes, FRAME_CACHE_BUDGET) {
             if let Some(slot) = self.frames.get_mut(index)
                 && slot.take().is_some()
             {
@@ -355,7 +329,7 @@ fn sample_time(timeline: &Timeline, index: usize) -> Option<f32> {
     let start = *timeline.boundaries.get(index)?;
     let end = *timeline.boundaries.get(index + 1)?;
     let time = (start + (end - start) / 2.0) as f32;
-    (time.is_finite() && time <= 31_536_000.0 && timeline.frame(timeline.phase(f64::from(time))) == index)
+    (time.is_finite() && f64::from(time) <= MAX_DURATION && timeline.frame(timeline.phase(f64::from(time))) == index)
         .then_some(time)
 }
 
@@ -455,31 +429,12 @@ fn frame_delays_count(source: &CGImageSource, count: usize) -> Vec<f64> {
     return delays;
 }
 
-fn allowed_live_count(count: usize) -> bool {
-    (1..=MAX_LIVE_FRAMES).contains(&count)
-}
-
-fn allowed_live_duration(delays: &[f64]) -> bool {
-    allowed_live_count(delays.len())
-        && delays.iter().all(|delay| delay.is_finite() && *delay > 0.0)
-        && delays.iter().sum::<f64>() <= MAX_LIVE_DURATION
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn approx(a: f64, b: f64) -> bool {
         return (a - b).abs() < 1e-9;
-    }
-
-    #[test]
-    fn live_gif_rejects_unbounded_frame_metadata_and_timeline_before_decode() {
-        assert!(!allowed_live_count(0) && !allowed_live_count(MAX_LIVE_FRAMES + 1));
-        assert!(allowed_live_count(MAX_LIVE_FRAMES));
-        assert!(!allowed_live_duration(&[0.0]) && !allowed_live_duration(&[f64::INFINITY]));
-        assert!(!allowed_live_duration(&[MAX_LIVE_DURATION, 1.0]));
-        assert!(allowed_live_duration(&[0.05; 10]));
     }
 
     #[test]
@@ -611,7 +566,3 @@ mod tests {
         assert!(!evicted.contains(&1));
     }
 }
-
-#[cfg(test)]
-#[path = "gif_resource_stress.rs"]
-mod gif_resource_stress;

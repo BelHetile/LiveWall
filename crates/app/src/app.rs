@@ -136,6 +136,8 @@ pub enum Event {
     Quit,
     DisplayChanged,
     SpacesChanged,
+    /// The displays could not be read completely, or a reading in between found them changed.
+    DisplaysRetry,
     FrontmostChanged,
     DisplayAsleep(bool),
     LowPowerChanged,
@@ -283,6 +285,7 @@ pub struct App {
     screensaver: bool,
     displays: usize,
     display_inventory: Rc<display_inventory::SharedDisplayInventory>,
+    display_retry: display_inventory::Retry,
     low_power: bool,
     limited_power: bool,
     thermal_hot: bool,
@@ -513,12 +516,10 @@ fn unavailable_legacy_selection(protected: bool, typed: impl FnOnce() -> bool) -
     Response::err(ErrorCode::Busy, reason)
 }
 
-/// A v1 target is only an exact logical Space on the current primary
-/// snapshot. No empty, wildcard, missing or duplicate key can acquire a
-/// persistent binding. Physical-display authority is a separate capability.
+/// The desktops that can be chosen by their name. The first one has an empty name.
 fn unique_primary_spaces(known: &[String]) -> BTreeSet<&str> {
     let mut keys = BTreeMap::new();
-    for space in known.iter().map(String::as_str).filter(|space| !space.is_empty() && *space != spaces::ALL_SPACES) {
+    for space in known.iter().map(String::as_str).filter(|space| *space != spaces::ALL_SPACES) {
         keys.entry(space).and_modify(|unique| *unique = false).or_insert(true);
     }
     keys.into_iter().filter_map(|(space, unique)| unique.then_some(space)).collect()
@@ -539,20 +540,18 @@ fn primary_target_admission(
     }
 }
 
-fn active_legacy_targets(
+/// Where the wallpapers of these desktops are set, each place once. One chosen for a display has no controls here.
+fn active_legacy_targets<'a>(
     library: &Library,
-    scopes: impl IntoIterator<Item = crate::engine::LiveScope>,
+    scopes: impl IntoIterator<Item = &'a crate::engine::LiveScope>,
 ) -> Vec<ApplyTarget> {
+    use crate::model::scoped_assignment::BindingOrigin;
     let mut targets = Vec::new();
     for scope in scopes {
-        use crate::model::scoped_assignment::BindingOrigin;
-        let binding = scope.binding(library);
-        let target = match binding.origin {
+        let target = match scope.binding(library).origin {
             BindingOrigin::Global => ApplyTarget::Default,
-            BindingOrigin::LegacySpace(space) if scope.primary || binding.assignment.playlist.is_none() => {
-                ApplyTarget::Space { space: space.to_owned() }
-            }
-            BindingOrigin::LegacySpace(_) | BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => continue,
+            BindingOrigin::LegacySpace(space) => ApplyTarget::Space { space: space.to_owned() },
+            BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => continue,
         };
         if !targets.contains(&target) {
             targets.push(target);
@@ -561,9 +560,7 @@ fn active_legacy_targets(
     targets
 }
 
-/// Only old explicit raw-Space v1 wire mutations need a fresh current
-/// observation here. UI delayed actions have their own bound ticket and
-/// perform exactly one fresh proof, never a second implicit rebind.
+/// A request from outside that names a desktop. One that was added a moment ago is not known yet.
 fn explicit_legacy_space_request(request: &Request) -> Option<&ApplyTarget> {
     match request {
         Request::Apply { target: target @ ApplyTarget::Space { .. }, .. }
@@ -792,9 +789,7 @@ impl App {
         let downloads = Arc::new(download::Queue::new(handle.clone()));
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
         let artifact_owner = storage.conversion_owner();
-        // One Observer shared by App and Engine. Default Hidden before any
-        // actual startup policy admission; renderer construction cannot read
-        // a native snapshot or set a picture from an unverified initial mode.
+        // Nothing is read before the settings and the state of the screen are known.
         let display_inventory = Rc::new(display_inventory::SharedDisplayInventory::default());
         #[cfg(feature = "staging-support")]
         let engine = if let Some(profile) = &staging_profile {
@@ -818,6 +813,7 @@ impl App {
             screensaver: false,
             displays: if inert { 0 } else { system::online_display_count() },
             display_inventory,
+            display_retry: display_inventory::Retry::default(),
             low_power: !inert && system::low_power_mode(),
             limited_power: !inert && crate::platform::power::limited(),
             thermal_hot: !inert && system::thermal_hot(),
@@ -900,6 +896,7 @@ impl App {
             &event,
             Event::DisplayChanged
                 | Event::SpacesChanged
+                | Event::DisplaysRetry
                 | Event::DisplayAsleep(_)
                 | Event::ScreensaverChanged(_)
                 | Event::ScreenLocked
@@ -1077,11 +1074,7 @@ impl App {
             }
             Event::Pressed(down) => self.engine.press(down),
             Event::PageTick { item, token } => {
-                if self.engine.on_page_tick(item, token) {
-                    self.refresh_power();
-                    self.publish_status();
-                    self.publish_live_projection();
-                }
+                self.engine.on_page_tick(item, token);
                 return;
             }
             Event::WallpaperChanged { item } => {
@@ -1116,11 +1109,7 @@ impl App {
             Event::DesktopVerify => {
                 let before = self.engine.static_baseline_status();
                 if !self.persistence.recovery_required() && self.verify_persistence_owner() {
-                    if self.engine.on_desktop_verify() {
-                        self.refresh_power();
-                        self.publish_status();
-                        self.publish_live_projection();
-                    }
+                    self.engine.on_desktop_verify();
                 } else {
                     self.engine.static_baseline_authority_changed();
                 }
@@ -1170,6 +1159,11 @@ impl App {
                 self.sync(true);
                 self.refresh_rules();
             }
+            Event::DisplaysRetry => {
+                self.read_displays(false);
+                self.sync(false);
+                self.refresh_rules();
+            }
             Event::DisplayAsleep(asleep) => self.on_display_asleep(asleep),
             Event::PowerSourceChanged => {
                 let limited = crate::platform::power::limited();
@@ -1200,7 +1194,7 @@ impl App {
             Event::ScreenLocked => self.on_screen_locked(),
             Event::ScreenUnlocked => self.on_screen_unlocked(),
             Event::SystemWake => {
-                self.engine.invalidate_live_authority();
+                self.engine.suspend_native();
                 self.refresh_display_inventory(true);
                 self.sync_after_session_return();
                 self.limited_power = crate::platform::power::limited();
@@ -1220,29 +1214,22 @@ impl App {
         let displays = system::online_display_count();
         let connected = displays > std::mem::replace(&mut self.displays, displays).max(1);
         if self.settings.privacy.lock_on_display && connected {
-            // Retire old public/private contexts AND observer continuity
-            // before locking can reapply through an obsolete topology.
-            self.engine.invalidate_live_authority();
-            self.refresh_display_inventory(true);
+            // First, so that nothing private gets to the new display.
             self.lock();
-        } else {
-            self.refresh_display_inventory(false);
         }
+        self.refresh_display_inventory(false);
         self.sync(false);
         self.refresh_rules();
     }
 
     fn on_display_asleep(&mut self, asleep: bool) {
         self.display_asleep = asleep;
-        if asleep {
-            self.engine.invalidate_live_authority();
-        }
         self.refresh_display_inventory(asleep);
-        if !asleep {
+        if asleep {
+            self.engine.suspend_native();
+            self.lock_with_screen();
+        } else {
             self.sync_after_session_return();
-        }
-        if asleep && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
         }
         self.refresh_rules();
         if !asleep && !self.persistence.privacy_recovery_required() {
@@ -1253,28 +1240,29 @@ impl App {
 
     fn on_screensaver(&mut self, active: bool) {
         self.screensaver = active;
-        if active {
-            self.engine.invalidate_live_authority();
-        }
         self.refresh_display_inventory(active);
-        if !active {
+        if active {
+            self.engine.suspend_native();
+            self.lock_with_screen();
+        } else {
             self.sync_after_session_return();
-        }
-        if active && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
         }
         self.refresh_rules();
     }
 
     fn on_screen_locked(&mut self) {
         self.screen_locked = true;
-        self.engine.invalidate_live_authority();
         self.refresh_display_inventory(true);
+        self.engine.suspend_native();
+        self.lock_with_screen();
+        self.engine.on_lock();
+        self.refresh_rules();
+    }
+
+    fn lock_with_screen(&mut self) {
         if self.settings.privacy.lock_on_screen_lock {
             self.lock();
         }
-        self.engine.on_lock();
-        self.refresh_rules();
     }
 
     fn on_screen_unlocked(&mut self) {
@@ -1283,12 +1271,11 @@ impl App {
         if self.persistence.privacy_recovery_required() {
             return;
         }
-        self.engine.on_unlock(&self.library);
         self.sync_after_session_return();
+        self.engine.on_unlock(&self.library);
         self.refresh_rules();
         self.engine.on_wake();
     }
-
     fn sync_after_session_return(&mut self) {
         if !self.is_staging()
             && !self.mutation_busy()
@@ -1297,8 +1284,6 @@ impl App {
             && !self.screen_locked
             && !self.screensaver
         {
-            // The caller already refreshed the single shared Observer.
-            // Engine sync consumes that exact snapshot, not another query.
             self.sync(false);
         } else {
             self.publish_live_projection();
@@ -1328,15 +1313,12 @@ impl App {
             return;
         }
         if wire && let Some(target) = explicit_legacy_space_request(&request) {
-            if let Some(error) = self.deny(&request).or_else(|| self.validate_primary_target(target, false).err()) {
+            let denied = self.deny(&request).or_else(|| {
+                self.displays_unchanged();
+                self.validate_primary_target(target, false).err()
+            });
+            if let Some(error) = denied {
                 let _ = reply.send(error);
-                return;
-            }
-            let before = self.display_inventory();
-            let after = self.display_inventory.capture_current(self.mtm);
-            if before.is_none() || before != after {
-                self.sync(false);
-                let _ = reply.send(Self::popover_changed());
                 return;
             }
         }
@@ -2810,9 +2792,6 @@ impl App {
 
     fn display_inventory_facts(&self) -> display_inventory::InventoryFacts {
         display_inventory::InventoryFacts {
-            native_profile: !cfg!(any(test, feature = "test-support"))
-                && !crate::update_identity::production_overrides(),
-            qa_profile: cfg!(all(feature = "test-support", not(test))),
             staging: self.is_staging(),
             install_reserved: self.update_install_reserved(),
             storage_or_recovery: self.storage_busy(),
@@ -2823,14 +2802,29 @@ impl App {
         }
     }
 
-    /// Actual lifecycle events refresh the shared Observer once. `NativeGate`
-    /// may revalidate the same observer only at deliberate install/decode
-    /// boundaries. UI getters and playback frames never sample native state.
-    fn refresh_display_inventory(&self, continuity_lost: bool) {
-        let facts = self.display_inventory_facts();
-        if self.display_inventory.refresh(facts.action(), facts.qa_live_allowed(), continuity_lost, self.mtm) {
+    /// After an event of the system. Everything in between works with this reading.
+    fn refresh_display_inventory(&mut self, session_lost: bool) {
+        self.display_retry.restart();
+        self.read_displays(session_lost);
+    }
+
+    fn read_displays(&mut self, session_lost: bool) {
+        if self.display_inventory.refresh(self.display_inventory_facts().action(), session_lost, self.mtm) {
             crate::ui::changed();
         }
+        self.display_retry.arm(self.display_inventory.wanting());
+    }
+
+    /// Reads the displays again right before a choice for one of their desktops is carried out. Tells whether they are
+    /// still the ones the choice was made for.
+    fn displays_unchanged(&mut self) -> bool {
+        let seen = self.display_inventory().map(|capture| capture.revision);
+        let now = self.display_inventory.capture_current(self.mtm).map(|capture| capture.revision);
+        let same = seen.is_some() && seen == now;
+        if !same {
+            self.sync(false);
+        }
+        same
     }
 
     fn hide_display_inventory(&self) {
@@ -2840,78 +2834,27 @@ impl App {
     }
 
     pub(crate) fn display_inventory(&self) -> Option<crate::platform::multi_display::Capture> {
-        self.display_inventory.visible(self.display_inventory_facts().action())
+        self.display_inventory.current()
     }
 
+    /// What every display shows. Nothing while the windows still follow an older reading.
     pub(crate) fn display_live_projection(&self) -> DisplayLiveProjection {
-        use crate::platform::multi_display_planner as plan;
         let capture = self.display_inventory();
-        let live = capture.as_ref().and_then(|capture| {
-            let revision = capture.revision?;
-            if self.engine.live_render_revision() != Some(revision) {
-                return None;
-            }
-            let accepted = plan::plan(&capture.displays).ok()?;
-            let mut rows = Vec::new();
-            let mut seen = BTreeSet::new();
-            for report in self.engine.live_display_reports() {
-                if report.revision != revision {
-                    return None;
-                }
-                let display = plan::DisplayKey::parse(&report.display)?;
-                if display.as_str() != report.display || report.primary != (accepted.primary.as_ref() == Some(&display))
-                {
-                    return None;
-                }
-                let space = if let Some(raw) = report.space.as_deref() {
-                    plan::SpaceKey::Verified(plan::VerifiedSpaceKey::parse(raw)?)
-                } else {
-                    plan::SpaceKey::RuntimeDefaultOnly
-                };
-                let native = capture
-                    .displays
-                    .iter()
-                    .find(|row| plan::DisplayKey::parse(&row.physical_uuid).as_ref() == Some(&display))?
-                    .topology
-                    .as_ref()?;
-                if match report.space.as_deref() {
-                    Some(raw) => native.current.raw_uuid.as_deref() != Some(raw),
-                    None => native.current.raw_uuid.as_deref() != Some(""),
-                } {
-                    return None;
-                }
-                let key = plan::SurfaceKey { display, space };
-                if !accepted.surfaces.get(&key).is_some_and(|spec| spec.active) || !seen.insert(key.clone()) {
-                    return None;
-                }
-                // Scope is a renderer proof, not another identity source.
-                // Reject a mismatched report rather than misclassify privacy.
-                if report.scope.primary != report.primary {
-                    return None;
-                }
-                match (report.scope.verified_target(), &key.space) {
-                    (Some(scope), plan::SpaceKey::Verified(space))
-                        if scope.display.as_str() == report.display
-                            && scope.space.as_str() == space.as_str()
-                            && Some(scope.raw_space) == report.space.as_deref() => {}
-                    (None, plan::SpaceKey::RuntimeDefaultOnly) => {}
-                    _ => return None,
-                }
-                let state = if report.scope.protected(&self.library, self.unlocked) {
+        let current = capture.as_ref().filter(|capture| self.engine.live_render_revision() == Some(capture.revision));
+        let live = current.map(|capture| {
+            let reports = self.engine.live_display_reports(&self.library).into_iter();
+            let public = reports.map(|report| PublicLiveTargetStatus {
+                display: report.scope.display_key().as_str().to_owned(),
+                space: report.scope.raw_space().map(str::to_owned),
+                primary: report.scope.primary,
+                state: if report.scope.protected(&self.library, self.unlocked) {
                     crate::engine::LiveTargetState::Protected
                 } else {
                     report.state
-                };
-                rows.push(PublicLiveTargetStatus {
-                    display: report.display,
-                    space: report.space,
-                    primary: report.primary,
-                    state,
-                    revision,
-                });
-            }
-            rows.sort_by(|a, b| a.display.cmp(&b.display).then(a.space.cmp(&b.space)));
-            Some(rows)
+                },
+                revision: capture.revision,
+            });
+            public.collect()
         });
         DisplayLiveProjection { capture, live }
     }
@@ -2928,32 +2871,20 @@ impl App {
         self.engine.primary_live_scope().is_some()
     }
 
-    /// The displayed physical role and accepted observation are captured
-    /// together. A delayed Space control never binds a later primary by raw
-    /// UUID or ordinal alone. Global Default remains explicit logical intent.
+    /// Which display is the primary one, and in which reading. A menu that was opened before a change cannot choose for
+    /// another display.
     pub(crate) fn primary_scope_ticket(&self) -> Option<crate::ui::PrimaryScopeTicket> {
-        use crate::platform::multi_display_planner as plan;
         let capture = self.display_inventory()?;
-        capture.epoch?;
-        let observation = capture.revision?;
-        let primary = plan::plan(&capture.displays).ok()?.primary?;
-        Some(crate::ui::PrimaryScopeTicket { display: primary.as_str().to_owned(), observation })
+        let display = capture.primary()?.physical_uuid.as_str().to_owned();
+        Some(crate::ui::PrimaryScopeTicket { display, observation: capture.revision })
     }
 
     pub(crate) fn validate_scope_ticket(&mut self, ticket: &crate::ui::ScopeTicket) -> Option<(ApplyTarget, bool)> {
         if self.storage_guard().is_some() || self.stopped {
             return None;
         }
-        if matches!(ticket, crate::ui::ScopeTicket::Space { .. }) {
-            // A deliberate delayed assignment is an authority boundary,
-            // not a UI refresh or polling action. The same shared Observer
-            // publishes changed/refused snapshots before any mutation.
-            let before = self.display_inventory();
-            let after = self.display_inventory.capture_current(self.mtm);
-            if before != after {
-                self.sync(false);
-                return None;
-            }
+        if matches!(ticket, crate::ui::ScopeTicket::Space { .. }) && !self.displays_unchanged() {
+            return None;
         }
         let known = self.desktops().0;
         let primary = self.primary_scope_ticket();
@@ -2962,62 +2893,38 @@ impl App {
         Some((target, everywhere))
     }
 
-    /// The actual logical origins of accepted current render contexts, even
-    /// if their desired media is unavailable/no node. Secondary explicit
-    /// legacy playlists are unsupported in C1 and never get an independent
-    /// scheduler or source demand. Global inherited origins deduplicate.
+    /// Where the wallpapers of all desktops are set, those that nobody looks at now included.
     fn active_live_targets(&self) -> Vec<ApplyTarget> {
-        active_legacy_targets(&self.library, self.engine.active_live_scopes())
+        active_legacy_targets(&self.library, self.engine.live_scopes())
     }
 
-    /// No aggregate material/count/timing from a protected raw origin, even
-    /// when a public substitute is shown or a hidden playlist is unsupported.
+    /// Where the wallpapers on the screen now are set.
+    fn visible_live_targets(&self) -> Vec<ApplyTarget> {
+        active_legacy_targets(&self.library, self.engine.front_live_scopes())
+    }
+
+    /// Whether a sealed library must keep quiet about what is on the screen, even if it is a public substitute.
     fn playback_redacted(&self) -> bool {
         !self.unlocked
             && (self.engine.has_protected_live_material(&self.library)
-                || self.engine.active_live_scopes().iter().any(|scope| scope.protected(&self.library, self.unlocked)))
+                || self.engine.front_live_scopes().any(|scope| scope.protected(&self.library, self.unlocked)))
     }
 
+    /// The desktops of the primary display in the order of Mission Control, and which of them is in front.
     pub fn desktops(&self) -> (Vec<String>, usize) {
-        use crate::platform::multi_display_planner as plan;
-        if self.is_staging() {
+        let (spaces, front) = if self.is_staging() {
             let topology = self.engine.spaces();
-            let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
-            let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(spaces.len());
-            return (spaces, current);
-        }
-        let Some(capture) =
-            self.display_inventory().filter(|capture| capture.epoch.is_some() && capture.revision.is_some())
-        else {
-            return (Vec::new(), 0);
+            (spaces::plan(topology), Some(topology.current.clone()))
+        } else {
+            let Some(capture) = self.display_inventory() else { return (Vec::new(), 0) };
+            let spaces =
+                capture.primary().map(|display| display.desktops().map(|space| space.raw_uuid.clone()).collect());
+            let front = self.engine.primary_live_scope().and_then(|scope| scope.raw_space());
+            (spaces.unwrap_or_default(), front.map(str::to_owned))
         };
-        let Ok(accepted) = plan::plan(&capture.displays) else { return (Vec::new(), 0) };
-        let Some(primary) = accepted.primary else { return (Vec::new(), 0) };
-        let Some(topology) = capture
-            .displays
-            .iter()
-            .find(|row| plan::DisplayKey::parse(&row.physical_uuid).as_ref() == Some(&primary))
-            .and_then(|row| row.topology.as_ref())
-        else {
-            return (Vec::new(), 0);
-        };
-        let spaces: Vec<String> = topology
-            .spaces
-            .iter()
-            .filter_map(|space| {
-                let raw = space.raw_uuid.as_ref()?;
-                let key = plan::SurfaceKey {
-                    display: primary.clone(),
-                    space: plan::SpaceKey::Verified(plan::VerifiedSpaceKey::parse(raw)?),
-                };
-                accepted.surfaces.contains_key(&key).then(|| raw.clone())
-            })
-            .collect();
-        let current =
-            spaces.iter().position(|space| topology.current.raw_uuid.as_ref() == Some(space)).unwrap_or(spaces.len());
+        let current = spaces.iter().position(|space| front.as_ref() == Some(space)).unwrap_or(spaces.len());
         (spaces, current)
     }
-
     pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
         self.engine.desktop_identity_warning()
     }
@@ -5233,8 +5140,8 @@ mod tests {
         assert!(removed.placement.display_targets.assignment(&removed_static).is_none());
         let surviving = removed.raw_scoped_binding(Some(VerifiedTarget {
             display: &retained_display,
-            space: &scope,
-            raw_space: scope.as_str(),
+            space: Some(&scope),
+            raw_space: Some(scope.as_str()),
         }));
         assert_eq!(surviving.assignment.item, Some(b));
         assert_eq!(surviving.safe, None);
@@ -5265,71 +5172,60 @@ mod tests {
     }
 
     #[test]
-    fn actual_active_origins_deduplicate_global_and_never_schedule_secondary_legacy_playlist() {
+    fn the_wallpapers_on_all_displays_have_controls_and_each_place_once() {
         use crate::engine::LiveScope;
         use crate::model::Assignment;
-        let primary = "00000000-0000-4000-8000-000000000001";
-        let secondary = "00000000-0000-4000-8000-000000000002";
-        let dormant = "00000000-0000-4000-8000-000000000003";
+        use crate::model::scoped_assignment::{DisplayKey, ScopedTarget};
+        let here = DisplayKey::parse("00000000-0000-4000-8000-000000000098").unwrap();
+        let there = DisplayKey::parse("00000000-0000-4000-8000-000000000099").unwrap();
+        let [first, second, dormant] = [1, 2, 3].map(|n| format!("00000000-0000-4000-8000-{n:012}"));
         let mut library = Library::default();
-        for raw in [primary, secondary, dormant] {
-            library
-                .placement
-                .spaces
-                .insert(raw.to_owned(), Assignment { playlist: Some(ItemId::new_v4()), ..Assignment::default() });
+        let playlist = || Assignment { playlist: Some(ItemId::new_v4()), ..Assignment::default() };
+        for raw in [&first, &second, &dormant] {
+            library.placement.spaces.insert(raw.clone(), playlist());
         }
-        let scope = |raw: Option<&str>, primary| {
-            raw.map_or_else(
-                || LiveScope::runtime_default(primary),
-                |raw| LiveScope::verified("00000000-0000-4000-8000-000000000099", raw, raw, primary).unwrap(),
-            )
-        };
-        let observed =
-            || [scope(Some(primary), true), scope(Some(secondary), false), scope(None, false), scope(None, false)];
+        let scopes = [
+            LiveScope::desktop(&here, &first, true).unwrap(),
+            LiveScope::desktop(&here, "", true).unwrap(),
+            LiveScope::desktop(&there, &second, false).unwrap(),
+            LiveScope::desktop(&there, "", false).unwrap(),
+            LiveScope::display(&there, false),
+        ];
+        let place = |space: &str| ApplyTarget::Space { space: space.into() };
         assert_eq!(
-            active_legacy_targets(&library, observed()),
-            [ApplyTarget::Space { space: primary.into() }, ApplyTarget::Default],
+            active_legacy_targets(&library, &scopes),
+            [place(&first), ApplyTarget::Default, place(&second)],
+            "a playlist of the second display runs too"
         );
-        let secondary_assignment = library.placement.spaces.get_mut(secondary).unwrap();
-        secondary_assignment.playlist = None;
-        secondary_assignment.item = Some(ItemId::new_v4());
+        library.placement.spaces.insert(String::new(), playlist());
         assert_eq!(
-            active_legacy_targets(&library, observed()),
-            [
-                ApplyTarget::Space { space: primary.into() },
-                ApplyTarget::Space { space: secondary.into() },
-                ApplyTarget::Default,
-            ],
+            active_legacy_targets(&library, &scopes),
+            [place(&first), place(""), place(&second), ApplyTarget::Default],
+            "the first desktop of the primary display has one of its own"
         );
+        library.placement.display_targets.set_assignment(&ScopedTarget::Display(there), playlist()).unwrap();
+        assert_eq!(active_legacy_targets(&library, &scopes), [place(&first), place(""), place(&second)]);
         assert!(active_legacy_targets(&library, []).is_empty());
     }
 
     #[test]
-    fn primary_assignment_requires_one_exact_nonempty_current_space_and_global_everywhere() {
-        let known = vec![
-            "one".into(),
-            "two".into(),
-            String::new(),
-            spaces::ALL_SPACES.into(),
-            "duplicate".into(),
-            "duplicate".into(),
-        ];
+    fn a_wallpaper_goes_only_to_a_desktop_that_is_there_once() {
+        let known = ["one", "two", "", spaces::ALL_SPACES, "duplicate", "duplicate"].map(String::from);
         let for_space = |space: &str| ApplyTarget::Space { space: space.into() };
         for everywhere in [false, true] {
             assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &known).is_ok());
             assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &[]).is_ok());
         }
-        for space in ["one", "two"] {
+        for space in ["one", "two", ""] {
             assert!(primary_target_admission(&for_space(space), false, &known).is_ok());
             assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
         }
-        for space in ["", spaces::ALL_SPACES, "duplicate", "disconnected", "ONE"] {
+        for space in [spaces::ALL_SPACES, "duplicate", "disconnected", "ONE"] {
             assert_eq!(primary_target_admission(&for_space(space), false, &known).unwrap_err().0, ErrorCode::NotFound);
             assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
         }
         assert!(primary_target_admission(&for_space("one"), false, &[]).is_err());
     }
-
     #[test]
     fn local_lock_preview_candidate_does_not_change_any_desktop_intent() {
         let a = Uuid::new_v4();

@@ -751,13 +751,11 @@ impl App {
         if changed.is_empty() {
             return;
         }
-        // Only a changed, visible target gets its own transition. Offscreen
-        // Spaces update their stills/assignment in the same batched refresh.
+        // Only what can be seen gets a transition.
+        let visible = self.visible_live_targets();
         let mut scoped = std::collections::HashMap::new();
         let mut global = None;
-        if let Some(target) =
-            self.current_target().as_ref().map(Target::from_apply).filter(|target| changed.contains(target))
-        {
+        for target in visible.iter().map(Target::from_apply).filter(|target| changed.contains(target)) {
             let preferred = self.playlist_transition(&target, None);
             let resolved = crate::engine::transition::resolve(&self.settings.transition, Some(&preferred));
             match target {
@@ -767,9 +765,6 @@ impl App {
                 }
             }
         }
-        // In C1 only one actual primary can animate; multi contexts update
-        // instantaneously in Engine. Shared Global origin changes fan out
-        // one logical cursor; no raw-empty / wildcard transition key.
         self.persist_library();
         let playback = self.playback();
         self.engine.reapply_scoped(&self.library, &playback, global.as_ref(), &scoped);
@@ -1451,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn unverifiable_legacy_spaces_never_rotate_or_erase_dormant_bindings() {
+    fn only_desktops_that_are_there_rotate_and_the_others_keep_their_playlists() {
         let mut library = Library { items: vec![item(1), item(2)], ..Library::default() };
         let list = library
             .create_playlist(PlaylistEdit {
@@ -1468,11 +1463,15 @@ mod tests {
         let settings = crate::model::Settings::default();
         let known = ["verified", "", spaces::ALL_SPACES, "duplicate", "duplicate"].map(str::to_owned);
         let plans = rotation_plans(&library, true, &settings, &known);
-        assert_eq!(plans.keys().cloned().collect::<Vec<_>>(), vec![Target::Default, Target::Space("verified".into())]);
-        let raw_empty = [String::new()];
+        // The first desktop has an empty name.
+        let first = Target::Space(String::new());
         assert_eq!(
-            rotation_plans(&library, true, &settings, &raw_empty).keys().cloned().collect::<Vec<_>>(),
-            vec![Target::Default]
+            plans.keys().cloned().collect::<Vec<_>>(),
+            [Target::Default, first.clone(), Target::Space("verified".into())]
+        );
+        assert_eq!(
+            rotation_plans(&library, true, &settings, &[String::new()]).keys().cloned().collect::<Vec<_>>(),
+            [Target::Default, first]
         );
         assert_eq!(library, before);
     }

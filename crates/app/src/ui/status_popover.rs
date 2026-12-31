@@ -1087,8 +1087,8 @@ mod tests {
     }
 
     #[test]
-    fn popover_tickets_never_admit_empty_duplicate_or_fallback_space() {
-        for (key, spaces) in [("", vec![""]), ("*", vec!["*"]), ("duplicate", vec!["duplicate", "duplicate"])] {
+    fn popover_tickets_never_admit_duplicate_or_fallback_space() {
+        for (key, spaces) in [("*", vec!["*"]), ("duplicate", vec!["duplicate", "duplicate"])] {
             let spaces: Vec<String> = spaces.into_iter().map(str::to_string).collect();
             let target = ApplyTarget::Space { space: key.into() };
             assert!(ScopeTicket::capture_target(&target, &spaces).is_none());

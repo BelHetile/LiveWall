@@ -5,7 +5,7 @@ use crate::model::{ItemId, ItemKind};
 fn window(item: Option<ItemId>) -> WindowReport {
     WindowReport {
         space: "fixture-space".into(),
-        display: None,
+        display: "fixture-display".into(),
         scale: 1.0,
         number: 1,
         level: 0,

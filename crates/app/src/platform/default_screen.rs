@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
@@ -360,17 +361,27 @@ fn server_pid() -> Option<i32> {
     parse_pid(&bytes)
 }
 
-/// Read-only all-screen snapshot wire; never calls the static setter. The
-/// adapter interprets category-only refusals and process-local epochs.
+/// All displays and their desktops. Where the system picture must not be touched the session stays unproven.
 pub(super) fn read_multi_display<T: DeserializeOwned>(_mtm: MainThreadMarker) -> Option<T> {
-    if !allowed() {
+    if cfg!(test) || crate::staging_active() {
         return None;
     }
-    // A missing targeted WindowServer epoch is a refusal, never a fallback
-    // witness. Native code can classify it without any wallpaper/media reads.
-    let pid = server_pid().unwrap_or(0);
+    let pid = known_server_pid();
     // SAFETY: typed main-thread token, initialized bounded native output.
     wire::<T>(|out| unsafe { lw_multi_display_snapshot(pid, out) })
+}
+
+/// No app outlives the `WindowServer`, so one successful lookup is enough. 0 is nobody.
+fn known_server_pid() -> i32 {
+    static KNOWN: AtomicI32 = AtomicI32::new(0);
+    match KNOWN.load(Ordering::Relaxed) {
+        0 => {
+            let pid = server_pid().unwrap_or(0);
+            KNOWN.store(pid, Ordering::Relaxed);
+            pid
+        }
+        pid => pid,
+    }
 }
 
 fn parse_pid(bytes: &[u8]) -> Option<i32> {

@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_legacy_origin_refuses_raw_empty_wildcard_and_historical_case_alias_without_mutating() {
+    fn a_saved_desktop_is_found_only_under_its_own_name() {
         let global = item("/global.png");
         let scoped = item("/scope.png");
         let (global_id, scoped_id) = (global.id, scoped.id);
@@ -641,7 +641,7 @@ mod tests {
         let lower = "abcdef01-2345-4321-9876-abcdef012345";
         let upper = lower.to_ascii_uppercase();
         let assignment = Assignment { item: Some(scoped_id), ..Assignment::default() };
-        for raw in ["", "*", "Main"] {
+        for raw in ["*", "Main"] {
             library.placement.spaces.insert(raw.into(), assignment.clone());
         }
         library.placement.spaces.insert(upper.clone(), assignment);
@@ -651,6 +651,9 @@ mod tests {
             assert_eq!(library.effective_wallpaper_for_verified_legacy(raw, true, true), Some(global_id));
         }
         assert_eq!(library.placement, before);
+        // The first desktop has an empty name.
+        library.placement.spaces.insert(String::new(), Assignment { item: Some(scoped_id), ..Assignment::default() });
+        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(""), true, true), Some(scoped_id));
         library.placement.spaces.insert(lower.into(), Assignment { item: Some(global_id), ..Assignment::default() });
         let ambiguous = library.placement.clone();
         for raw in [Some(lower), Some(upper.as_str())] {

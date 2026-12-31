@@ -1791,6 +1791,8 @@ fn commit_guarded_mode<T: Serialize>(
     commit_guarded_limit(path, value, verify, exclusive, limit)
 }
 
+const WRITE_BUFFER: usize = 64 * 1024;
+
 struct BoundedWriter<W> {
     inner: W,
     remaining: u64,
@@ -1807,6 +1809,15 @@ impl<W: Write> Write for BoundedWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+// serde_json hands over every bracket and comma on its own. Without a buffer each of
+// them becomes a system call, tens of thousands for a large library.
+fn write_bounded<T: Serialize>(inner: impl Write, value: &T, limit: u64) -> io::Result<()> {
+    let mut writer = io::BufWriter::with_capacity(WRITE_BUFFER, BoundedWriter { inner, remaining: limit });
+    serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 fn commit_guarded_limit<T: Serialize>(
@@ -1839,11 +1850,7 @@ fn commit_guarded_limit_phases<T: Serialize>(
     ) {
         crate::storage::owner_only_acl(temporary.as_file()).map_err(before)?;
     }
-    {
-        let mut writer = BoundedWriter { inner: &mut temporary, remaining: limit };
-        serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other).map_err(before)?;
-        writer.write_all(b"\n").map_err(before)?;
-    }
+    write_bounded(&mut temporary, value, limit).map_err(before)?;
     temporary.as_file_mut().sync_all().map_err(before)?;
     verify_before().map_err(before)?;
     if identity(&directory.metadata().map_err(before)?) != identity(&fs::symlink_metadata(parent).map_err(before)?) {
@@ -1861,6 +1868,36 @@ fn commit_guarded_limit_phases<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        calls: usize,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_large_library_is_saved_in_a_few_writes_and_never_over_its_limit() {
+        let items: Vec<_> =
+            (0..2_000).map(|index| serde_json::json!({"id": index, "title": format!("Wallpaper {index}")})).collect();
+        let mut writer = CountingWriter::default();
+        write_bounded(&mut writer, &items, MANIFEST_LIMIT).unwrap();
+        assert!(writer.bytes.len() > WRITE_BUFFER && writer.bytes.ends_with(b"]\n"));
+        assert!(writer.calls <= writer.bytes.len() / WRITE_BUFFER + 1, "{} writes", writer.calls);
+        assert_eq!(serde_json::from_slice::<Vec<serde_json::Value>>(&writer.bytes).unwrap(), items);
+        let exact = u64::try_from(writer.bytes.len()).unwrap();
+        write_bounded(io::sink(), &items, exact).unwrap();
+        assert!(write_bounded(io::sink(), &items, exact - 1).is_err());
+    }
 
     #[test]
     fn static_screen_journal_is_owner_only_bounded_exact_and_missing_ledger_never_reseeded() {

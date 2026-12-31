@@ -32,9 +32,6 @@ pub struct Waiting {
 
 impl Engine {
     pub fn on_transition_done(&mut self, key: &SurfaceKey, generation: ItemId) -> bool {
-        if self.retire_if_live_authority_lost() {
-            return true;
-        }
         let Some(active) = take_current(&mut self.transitions, key, generation) else { return false };
         self.end_transition(key, active);
         return true;
@@ -47,9 +44,8 @@ impl Engine {
     ) {
         for (key, old) in std::mem::take(&mut self.pending_starts) {
             let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
-            let spec =
-                (key.live.is_some() && !key.space.is_empty()).then(|| scoped.get(&key.space)).flatten().or(fallback);
-            match spec {
+            let space = self.multi_live.place(&key).and_then(|place| place.scope.library_space());
+            match space.and_then(|space| scoped.get(space)).or(fallback) {
                 Some(spec) if node.is_some_and(|node| !node.ready(&key)) => {
                     if let Some(video) = node.and_then(Node::video) {
                         self.veil(&key, true);
@@ -123,12 +119,7 @@ impl Engine {
                 continue;
             }
             if let Some(node) = surface.item.and_then(|item| self.nodes.get(&item)) {
-                let max_px = if self.multi_live.mode() == super::multi_live::LiveMode::VerifiedMultiple {
-                    self.multi_live.decode_px()
-                } else {
-                    self.display.max_px()
-                };
-                node.show_cover(key, usize::try_from(max_px).unwrap_or(0));
+                node.show_cover(key, usize::try_from(self.display.max_px()).unwrap_or(0));
             }
         }
     }

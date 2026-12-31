@@ -180,6 +180,7 @@ fn confirm(ledger: &mut Ledger, oracle: &mut Oracle, surface: &Surface, id: Uuid
         let state = oracle.get_mut(surface).unwrap();
         let completed = state.request.take().unwrap();
         state.stable = completed.desired.artifact();
+        state.unknown.clear();
         state.history.push(completed);
     }
     success
@@ -326,7 +327,12 @@ fn exercise(ledger: &mut Ledger, oracle: &mut Oracle, surfaces: &[Surface], rng:
         13 => invalid_begin(ledger, surface, id, rng.choose(6)),
         // Timeout/disconnect/unknown readback invokes no confirm at all.
         // Subsequent independent oracle comparison must retain every hold.
-        14 => {}
+        14 if rng.choose(8) != 0 => {}
+        // The desktop is gone or shows somebody else's picture.
+        14 => {
+            let held = oracle.remove(surface).is_some();
+            assert_eq!(ledger.settle(|target| *target == surface.target()), held);
+        }
         _ => {
             // Round-trip pure state, including superseded/opaque unresolved
             // holds. This is not a valid durable Store without registered
@@ -370,10 +376,10 @@ fn establish_release(ledger: &mut Ledger, oracle: &mut Oracle, surfaces: &[Surfa
     begin(ledger, oracle, a, Pending { id: current, desired: Desired::Artifact(latest) });
     assert!(confirm(ledger, oracle, a, current, &owned(latest)));
     assert!(!ledger.leased(&owned(new)));
-    assert!(ledger.leased(&owned(uncertain)), "unacknowledged superseded setter remains uncertain");
+    assert!(!ledger.leased(&owned(uncertain)), "the system carries changes out in order");
     assert!(!confirm(ledger, oracle, a, superseded, &owned(uncertain)));
     assert!(!confirm(ledger, oracle, a, current, &owned(latest)));
-    assert!(ledger.leased(&owned(uncertain)) && ledger.leased(&owned(latest)));
+    assert!(ledger.leased(&owned(latest)));
 }
 
 #[test]

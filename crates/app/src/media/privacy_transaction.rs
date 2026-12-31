@@ -726,7 +726,7 @@ mod tests {
         assert!(retry.is_private_id(f.id));
         assert_eq!(retry.placement.default.item, Some(f.id));
         assert_eq!(retry.placement.display_targets, f.library.placement.display_targets);
-        let observed = VerifiedTarget { display: &display, space: &space, raw_space: space.as_str() };
+        let observed = VerifiedTarget { display: &display, space: Some(&space), raw_space: Some(space.as_str()) };
         // The journal retains the logical binding, never declassifies a safe
         // history when the same owned item becomes private.
         assert_eq!(retry.effective_wallpaper_for_scope(Some(observed), false, false), None);

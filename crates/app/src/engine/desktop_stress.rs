@@ -153,7 +153,7 @@ fn assert_restore(
 ) {
     let actual = restore_list(recorded, roots);
     let actual_by_tuple: BTreeMap<_, _> =
-        actual.iter().map(|original| (original_identity(mode, original), original)).collect();
+        actual.values().map(|original| (original_identity(mode, original), original)).collect();
     let want: BTreeMap<_, _> =
         expected.iter().filter(|(_, row)| !row.owned).map(|(key, row)| (key.clone(), &row.original)).collect();
     assert_eq!(actual.len(), want.len(), "restore count seed={seed} step={step} mode={mode:?}");

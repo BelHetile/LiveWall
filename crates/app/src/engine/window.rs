@@ -60,6 +60,8 @@ impl WallpaperWindow {
         window.setBackgroundColor(Some(&NSColor::blackColor()));
         window.setCanHide(false);
         window.setExcludedFromWindowsMenu(true);
+        // Until its wallpaper has something to show.
+        window.setAlphaValue(0.0);
         unsafe { window.setReleasedWhenClosed(false) };
 
         let view = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
@@ -92,8 +94,13 @@ impl WallpaperWindow {
         return Some(Self { window, view, root, tint, occlusion });
     }
 
+    /// Puts the window in its place. It draws there, but cannot be seen before `reveal`.
     pub fn show(&self) {
         self.window.orderFrontRegardless();
+    }
+
+    pub fn reveal(&self) {
+        self.window.setAlphaValue(1.0);
     }
 
     pub fn set_tint(&self, style: Tint) {
@@ -110,31 +117,6 @@ impl WallpaperWindow {
 
     pub fn window_number(&self) -> u32 {
         return u32::try_from(self.window.windowNumber()).unwrap_or(0);
-    }
-
-    pub(super) fn matches_display(
-        &self,
-        mtm: MainThreadMarker,
-        id: u32,
-        physical: &str,
-        frame: CGRect,
-        scale: f64,
-    ) -> bool {
-        if crate::staging_active() || self.window.frame() != frame {
-            return false;
-        }
-        let Some(screen) = self.window.screen() else {
-            return false;
-        };
-        let description = screen.deviceDescription();
-        let actual =
-            description.objectForKey(&objc2_foundation::NSString::from_str("NSScreenNumber")).and_then(|value| {
-                value.downcast_ref::<objc2_foundation::NSNumber>().map(objc2_foundation::NSNumber::unsignedIntValue)
-            });
-        actual == Some(id)
-            && screen.frame() == frame
-            && screen.backingScaleFactor().to_bits() == scale.to_bits()
-            && super::display::lease_uuid(mtm, id).is_some_and(|uuid| uuid.eq_ignore_ascii_case(physical))
     }
 
     pub fn is_on_active_space(&self) -> bool {

@@ -12,7 +12,7 @@ fn next(bits: &mut u64) -> u64 {
 }
 
 fn unique_index(topology: &[String], name: &str) -> Option<usize> {
-    if name.is_empty() || name == "*" {
+    if name == "*" {
         return None;
     }
     let indices: Vec<_> = (0..topology.len()).filter(|&i| topology[i] == name).collect();

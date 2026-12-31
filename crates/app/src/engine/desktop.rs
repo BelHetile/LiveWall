@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::app::Event;
 use crate::engine::multi_live::NativeGate;
 use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
-use crate::engine::{artifacts, display};
+use crate::engine::artifacts;
+use crate::model::scoped_assignment::DisplayKey;
 use crate::model::{Item, ItemId};
 use crate::paths::Paths;
 use crate::platform::desktop as ffi;
+use crate::platform::multi_display::{Capture, Whereabouts};
 #[cfg(test)]
 use crate::platform::spaces;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -20,16 +22,26 @@ use uuid::Uuid;
 
 const SWAP_VERSION: u32 = 1;
 const VERIFY_INTERVAL: f64 = 0.5;
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
-const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
-const RESTORE_POLL: Duration = Duration::from_millis(50);
+/// Of two changes in a row the system can lose the second one, so a picture that does not show up is sent again.
+const RESEND: Duration = milliseconds(1500);
+const TRIES: u8 = 4;
+const RESTORE_TIMEOUT: Duration = milliseconds(2500);
+const RESTORE_RESEND: Duration = milliseconds(600);
+const RESTORE_POLL: Duration = milliseconds(50);
+/// How long a picture that was sent a moment before may take to show up.
+const LANDING: Duration = milliseconds(1000);
+
+/// The system of the tests is five times as fast.
+const fn milliseconds(real: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { real / 5 } else { real })
+}
 
 const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavailable in staging.";
 
-const MULTI_NATIVE_WARNING: &str =
-    "System desktop artwork is unchanged while exact single-screen native authority is unverified.";
+const MULTI_NATIVE_WARNING: &str = "With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.";
 
-const SPACE_IDENTITY_WARNING: &str = "macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop still updates for that Space are unavailable.";
+const SPACE_IDENTITY_WARNING: &str =
+    "LiveWall leaves the macOS picture of the first desktop alone. The Lock Screen may show that one.";
 
 // The API's raw empty token can be returned for the default desktop even
 // when CGS reports a positive numeric Space ID. Neither that ID nor a
@@ -202,11 +214,53 @@ fn captured_identity(original: &Original, target: &Target, display_uuid: &str) -
     !target.space.is_empty()
         && original.display_id == target.display_id
         && original.space == target.space
-        && original.display_uuid.as_deref() == Some(display_uuid)
+        && original.display_uuid.as_deref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(display_uuid))
 }
 
-pub fn restore_list(recorded: &BTreeMap<String, Original>, owned: &[PathBuf]) -> Vec<Original> {
-    return recorded.values().filter(|original| !is_owned(original, owned)).cloned().collect();
+/// The originals that can be given back. A picture of the library is nothing to go back to.
+fn restore_list(recorded: &BTreeMap<String, Original>, owned: &[PathBuf]) -> BTreeMap<String, Original> {
+    recorded
+        .iter()
+        .filter(|(_, original)| !is_owned(original, owned))
+        .map(|(key, original)| (key.clone(), original.clone()))
+        .collect()
+}
+
+/// The picture a desktop has now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    File(String),
+    /// A colour or something else macOS does not name a file for.
+    Other,
+}
+
+impl Shown {
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Other => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Done,
+    Send,
+    Wait,
+}
+
+/// The next step on the way back to an original. `ours` tells whose picture the desktop shows, if that is known.
+/// Somebody else's is the original or one the user has chosen since, both are right. `landing` is a picture of ours that
+/// was sent a moment ago.
+fn restore_step(ours: Option<bool>, landing: bool, sent: Option<Duration>) -> Step {
+    match (ours, sent) {
+        (None, _) => Step::Wait,
+        (Some(false), None) if landing => Step::Wait,
+        (Some(false), _) => Step::Done,
+        (Some(true), Some(ago)) if ago < RESTORE_RESEND => Step::Wait,
+        (Some(true), _) => Step::Send,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -214,16 +268,19 @@ struct Pending {
     display_id: u32,
     space: String,
     still: String,
+    sent: Instant,
+    tries: u8,
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct Desktop {
     api: ffi::DesktopApi,
     mode: Mode,
     inert: bool,
     native_gate: Option<NativeGate>,
-    lease_cursor: std::cell::Cell<usize>,
-    verify_cursor: usize,
     swap_blocked: bool,
+    /// The records are from a previous run that did not give the pictures back.
+    leftover: bool,
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
     artifacts: Option<artifacts::Store>,
@@ -232,7 +289,6 @@ pub struct Desktop {
     applied: BTreeMap<String, String>,
     pending: BTreeMap<String, Pending>,
     deferred: BTreeMap<String, (Target, String)>,
-    verify_started: Option<Instant>,
     timer: Option<objc2::rc::Retained<NSTimer>>,
     locked: bool,
     last_error: Option<String>,
@@ -271,9 +327,8 @@ impl Desktop {
             mode,
             inert,
             native_gate: None,
-            lease_cursor: std::cell::Cell::new(0),
-            verify_cursor: 0,
             swap_blocked: false,
+            leftover: false,
             owned: root_paths(owned),
             private: root_paths(private),
             artifacts,
@@ -282,7 +337,6 @@ impl Desktop {
             applied: BTreeMap::new(),
             pending: BTreeMap::new(),
             deferred: BTreeMap::new(),
-            verify_started: None,
             timer: None,
             locked: false,
             last_error: inert.then(|| STAGING_WARNING.to_owned()),
@@ -298,17 +352,13 @@ impl Desktop {
     /// or the dedicated static lane's authority. Unissued deferred attempts
     /// may be discarded, issued records and durable leases must remain.
     pub(super) fn set_native_gate(&mut self, gate: Option<NativeGate>) {
-        let suspended = gate.is_none();
-        let was_suspended = self.native_gate.is_none();
         self.native_gate = gate;
-        if suspended {
+        if self.native_suspended() {
             self.deferred.clear();
             if !self.static_lane.held() {
                 cancel_timer(self.timer.take());
-                self.verify_started = None;
             }
-        } else if was_suspended && !self.pending.is_empty() {
-            self.verify_started = Some(Instant::now());
+        } else {
             self.schedule();
         }
     }
@@ -322,18 +372,37 @@ impl Desktop {
     }
 
     pub(super) fn native_targets(&self) -> Vec<Target> {
-        self.native_gate.as_ref().and_then(|gate| gate.exact_targets(self.mode)).unwrap_or_default()
+        self.native_gate.as_ref().map(|gate| gate.targets(self.mode)).unwrap_or_default()
     }
 
-    fn physical_matches(&self, target: &Target, raw_uuid: &str) -> bool {
-        self.native_gate.as_ref().is_some_and(|gate| gate.physical_matches(target.display_id, raw_uuid))
+    fn physical_matches(&self, display: u32, raw_uuid: &str) -> bool {
+        self.native_gate.as_ref().is_some_and(|gate| gate.physical_matches(display, raw_uuid))
     }
 
     fn fresh_target(&self, mtm: MainThreadMarker, target: &Target) -> bool {
         self.can_request(target) && self.fresh_native(mtm)
     }
 
-    pub fn recover(&mut self, mtm: MainThreadMarker) {
+    /// Nothing when the system does not tell.
+    fn picture(&self, mtm: MainThreadMarker, display: u32, space: &str) -> Option<Shown> {
+        match self.mode {
+            Mode::PerSpace => {
+                let config = self.api.copy(display, space).filter(|config| !ffi::is_empty(config))?;
+                Some(ffi::image_path(&config).map_or(Shown::Other, Shown::File))
+            }
+            Mode::Screen => ffi::screen_path(mtm, display).map(Shown::File),
+        }
+    }
+
+    fn ours(&self, shown: &Shown) -> bool {
+        shown.path().is_some_and(|path| {
+            under_roots(path, &self.owned)
+                || self.applied.values().any(|still| still == path)
+                || self.artifacts.as_ref().is_some_and(|store| store.knows(path))
+        })
+    }
+    /// Reads what a previous run wrote down. The pictures come back with the next `restore`.
+    pub fn recover(&mut self) {
         if self.unavailable() || self.static_lane.held() {
             return;
         }
@@ -352,7 +421,6 @@ impl Desktop {
                 return;
             }
         };
-        tracing::info!(surfaces = state.surfaces.len(), "restoring desktop pictures from a previous run");
         let Some(recorded) = rekey_recorded(state.mode, state.surfaces) else {
             self.swap_blocked = true;
             self.last_error =
@@ -360,13 +428,17 @@ impl Desktop {
             tracing::warn!("preserving ambiguous historical desktop original manifest");
             return;
         };
+        tracing::info!(desktops = recorded.len(), "a previous run did not give the desktop pictures back");
         self.mode = state.mode;
+        self.leftover = !recorded.is_empty();
         self.recorded = recorded;
-        if !self.native_suspended() {
-            let _ = self.send_originals(mtm);
-        }
     }
 
+    /// Whether pictures have to be given back now: those a previous run left behind, and all of them once the app does
+    /// not set any more.
+    pub(super) fn owes_originals(&self, following: bool) -> bool {
+        self.leftover || (!following && !self.applied.is_empty())
+    }
     pub fn update(
         &mut self,
         mtm: MainThreadMarker,
@@ -388,7 +460,7 @@ impl Desktop {
         }
         self.observe_leases(mtm);
         if force {
-            self.recheck(targets);
+            self.recheck(mtm, targets);
         }
         // Do not record or later restore an unrelated desktop which has no
         // actual still to apply.
@@ -399,7 +471,7 @@ impl Desktop {
     }
 
     // A picture that is set again is loaded again by the system, so only one that is no longer ours is.
-    fn recheck(&mut self, targets: &[Target]) {
+    fn recheck(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
         if self.mode == Mode::Screen {
             // Only refresh the current targets. Keep takeovers on a previously
             // primary display tracked for privacy restoration and final quit.
@@ -408,14 +480,19 @@ impl Desktop {
             }
             return;
         }
-        let api = self.api;
-        self.applied.retain(|space, still| {
-            let display = targets.iter().find(|target| target.space == *space).map(|target| target.display_id);
-            let config = display.and_then(|display| api.copy(display, space));
-            return config.and_then(|config| ffi::image_path(&config)).as_ref() == Some(still);
-        });
+        self.applied.retain(|space, _| targets.iter().any(|target| target.space == *space));
+        for target in targets {
+            let Some(shown) = self.picture(mtm, target.display_id, &target.space) else { continue };
+            if shown.path().is_some_and(|path| self.applied.get(&target.space).is_some_and(|still| still == path)) {
+                continue;
+            }
+            // The user has chosen another picture since. That is the one to give back.
+            if !self.pending.contains_key(&target.space) && !self.ours(&shown) {
+                self.recorded.remove(&target.space);
+            }
+            self.applied.remove(&target.space);
+        }
     }
-
     pub(super) fn can_request(&self, target: &Target) -> bool {
         !self.unavailable()
             && !self.native_suspended()
@@ -443,7 +520,6 @@ impl Desktop {
         self.static_lane.authority_changed();
         if self.static_lane.held() && self.pending.is_empty() {
             cancel_timer(self.timer.take());
-            self.verify_started = None;
         }
     }
     fn static_quiet(&self) -> bool {
@@ -507,45 +583,34 @@ impl Desktop {
             Some(STAGING_WARNING)
         } else if self.native_suspended() {
             Some(MULTI_NATIVE_WARNING)
-        } else if targets.is_empty() {
+        } else if targets.is_empty() || self.native_gate.as_ref().is_some_and(|gate| !gate.names_every_desktop()) {
             Some(SPACE_IDENTITY_WARNING)
         } else {
             identity_warning(self.mode, targets)
         }
     }
 
-    fn lease_target(&self, mtm: MainThreadMarker, target: &Target) -> Option<artifacts::LeaseTarget> {
+    fn lease_target(&self, target: &Target) -> Option<artifacts::LeaseTarget> {
         if !self.can_request(target) {
-            return None;
-        }
-        let uuid = display::lease_uuid(mtm, target.display_id)?;
-        if !self.physical_matches(target, &uuid) {
             return None;
         }
         Some(artifacts::LeaseTarget {
             mode: self.mode,
             display_id: target.display_id,
-            display_uuid: uuid,
+            display_uuid: self.native_gate.as_ref()?.identity(target.display_id)?.as_str().to_owned(),
             space: target.space.clone(),
             default_authority: None,
         })
     }
-
     // No OS setter is called until the exact potential use is durable.
-    fn begin_lease(
-        &self,
-        mtm: MainThreadMarker,
-        target: &Target,
-        artifact: Option<String>,
-        expected: Option<String>,
-    ) -> bool {
+    fn begin_lease(&self, target: &Target, artifact: Option<String>, expected: Option<String>) -> bool {
         if self.swap_blocked || !self.can_request(target) {
             return false;
         }
         let Some(store) = &self.artifacts else {
             return false;
         };
-        let Some(target) = self.lease_target(mtm, target) else {
+        let Some(target) = self.lease_target(target) else {
             return false;
         };
         if let Err(error) = store.begin(target, uuid::Uuid::new_v4(), artifact, expected) {
@@ -555,8 +620,7 @@ impl Desktop {
         true
     }
 
-    /// Only actual readback on the same display and Space can release a
-    /// predecessor. No timeout, lack of a screen, or missing URL is a release.
+    /// Lets go of the files the desktops do not show any more, by what the system says they show. No timeout is a proof.
     pub(super) fn observe_leases(&self, mtm: MainThreadMarker) {
         if self.unavailable() || self.native_suspended() || self.static_lane.held() {
             return;
@@ -564,100 +628,80 @@ impl Desktop {
         let Some(store) = &self.artifacts else {
             return;
         };
-        let Ok(pending) = store.pending() else {
-            return;
-        };
-        // Filter exact current authority in memory before any native query.
-        // One eligible target per invocation, stable advancing cursor; no
-        // deadline/omission is ever an affirmative lease release.
-        let eligible: Vec<_> = pending
-            .into_iter()
-            .filter(|(target, _)| {
-                let actual = Target { display_id: target.display_id, space: target.space.clone() };
-                target.default_authority.is_none()
-                    && target.mode == self.mode
-                    && self.can_request(&actual)
-                    && self.physical_matches(&actual, &target.display_uuid)
-            })
-            .collect();
-        if eligible.is_empty() {
-            self.lease_cursor.set(0);
+        let mut held = store.held().unwrap_or_default();
+        held.retain(|(target, _)| {
+            let actual = Target { display_id: target.display_id, space: target.space.clone() };
+            target.mode == self.mode
+                && self.can_request(&actual)
+                && self.physical_matches(target.display_id, &target.display_uuid)
+        });
+        if held.is_empty() || !self.fresh_native(mtm) {
             return;
         }
-        let index = self.lease_cursor.get() % eligible.len();
-        self.lease_cursor.set(index.wrapping_add(1));
-        let (target, attempt) = &eligible[index];
-        let actual = Target { display_id: target.display_id, space: target.space.clone() };
-        if !self.fresh_target(mtm, &actual)
-            || !display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| self.physical_matches(&actual, &uuid))
-        {
+        let shown: Vec<_> =
+            held.iter().map(|(target, _)| self.picture(mtm, target.display_id, &target.space)).collect();
+        if !self.fresh_native(mtm) {
             return;
         }
-        let observed = match target.mode {
-            Mode::PerSpace => {
-                self.api.copy(target.display_id, &target.space).and_then(|config| ffi::image_path(&config))
+        for ((target, last), shown) in held.iter().zip(shown) {
+            let result = match (last, shown) {
+                (Some(last), Some(Shown::File(path))) if last.expected.as_ref() == Some(&path) => {
+                    store.confirm(target, last.token, &path).map(|_| ())
+                }
+                // Somebody else's picture, and none of ours is on its way.
+                (last, Some(shown))
+                    if last.as_ref().is_none_or(|last| last.artifact.is_none()) && !self.ours(&shown) =>
+                {
+                    store.settle(|one| one == target)
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "retaining unresolved artwork lease");
             }
-            Mode::Screen => ffi::screen_path(mtm, target.display_id),
-        };
-        if let Some(observed) = observed.filter(|observed| attempt.expected.as_ref() == Some(observed))
-            && self.fresh_target(mtm, &actual)
-            && display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| self.physical_matches(&actual, &uuid))
-            && let Err(error) = store.confirm(target, attempt.token, &observed)
-        {
-            tracing::warn!(%error,"retaining unresolved artwork lease");
         }
     }
 
-    pub(super) fn exact_readbacks(&self, mtm: MainThreadMarker) -> Option<std::collections::HashSet<String>> {
+    /// Lets go of the files of desktops that were removed.
+    pub(super) fn release_removed(&self, displays: &Capture) {
+        let removed = |target: &artifacts::LeaseTarget| {
+            let display = DisplayKey::parse(&target.display_uuid);
+            displays.whereabouts(&target.space, display.as_ref(), target.display_id) == Whereabouts::Removed
+        };
+        if !self.unavailable()
+            && let Some(store) = &self.artifacts
+            && let Err(error) = store.settle(removed)
+        {
+            tracing::warn!(%error, "cannot release the pictures of removed desktops");
+        }
+    }
+
+    /// The files all desktops show now. Nothing when that is not known for every one of them, or a picture is on its way.
+    pub(super) fn pictures(&self, displays: &Capture) -> Option<HashSet<String>> {
         if self.unavailable()
-            || self.native_suspended()
             || self.static_lane.held()
-            || self.swap_blocked
             || self.mode != Mode::PerSpace
             || !self.pending.is_empty()
             || !self.deferred.is_empty()
-            || !self.fresh_native(mtm)
+            || !displays.complete()
         {
             return None;
         }
-        let targets = self.native_gate.as_ref()?.exact_targets(Mode::PerSpace)?;
-        let mut known = BTreeSet::new();
-        let mut observed = std::collections::HashSet::new();
-        for target in &targets {
-            let uuid = display::lease_uuid(mtm, target.display_id)?;
-            if !self.can_request(target) || !self.physical_matches(target, &uuid) {
-                return None;
+        let mut seen = HashSet::new();
+        for display in &displays.displays {
+            for desktop in display.desktops() {
+                let config = self.api.copy(display.display_number, &desktop.raw_uuid)?;
+                if ffi::is_empty(&config) {
+                    return None;
+                }
+                if let Some(path) = ffi::image_path(&config) {
+                    seen.extend(Path::new(&path).canonicalize().ok().and_then(|path| path.into_os_string().into_string().ok()));
+                    seen.insert(path);
+                }
             }
-            let physical = crate::platform::multi_display_planner::DisplayKey::parse(&uuid)?;
-            if !known.insert((target.display_id, physical, target.space.clone())) {
-                return None;
-            }
-            let config = self.api.copy(target.display_id, &target.space)?;
-            let path = ffi::image_path(&config)?;
-            if let Ok(canonical) = Path::new(&path).canonicalize() {
-                observed.insert(canonical.to_string_lossy().into_owned());
-            }
-            observed.insert(path);
         }
-        if known.len() != targets.len()
-            || known.is_empty()
-            || self.recorded.values().any(|original| {
-                original
-                    .display_uuid
-                    .as_ref()
-                    .and_then(|uuid| crate::platform::multi_display_planner::DisplayKey::parse(uuid))
-                    .is_none_or(|physical| !known.contains(&(original.display_id, physical, original.space.clone())))
-            })
-        {
-            return None;
-        }
-        let store = self.artifacts.as_ref()?;
-        if !store.all_lease_targets_observed(Mode::PerSpace, &known).ok()? || !self.fresh_native(mtm) {
-            return None;
-        }
-        Some(observed)
+        Some(seen)
     }
-
     pub fn on_lock(&mut self) {
         if !self.unavailable() {
             self.locked = true;
@@ -701,6 +745,15 @@ impl Desktop {
     }
 
     fn capture(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
+        for target in targets {
+            // The number of a display can be another one after a restart.
+            if let Some(original) = self.recorded.get_mut(&target.key(self.mode))
+                && let Some(gate) = &self.native_gate
+                && original.display_uuid.as_deref().is_some_and(|uuid| gate.physical_matches(target.display_id, uuid))
+            {
+                original.display_id = target.display_id;
+            }
+        }
         let needed = capture_targets(self.mode, &self.recorded, targets);
         if needed.is_empty() {
             return;
@@ -711,24 +764,26 @@ impl Desktop {
                 continue;
             }
             let surface = target.key(self.mode);
-            let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
+            let Some(display_uuid) = self.lease_target(&target).map(|lease| lease.display_uuid) else {
                 continue;
             };
-            if !self.physical_matches(&target, &display_uuid) {
-                continue;
-            }
             let original = match self.mode {
-                Mode::PerSpace => match self.api.copy(target.display_id, &target.space) {
-                    Some(config) => Original {
+                Mode::PerSpace => {
+                    // Without something to go back to the desktop is left alone.
+                    let config = self.api.copy(target.display_id, &target.space).filter(|config| !ffi::is_empty(config));
+                    let Some((url, encoded)) = config.and_then(|config| Some((ffi::image_path(&config), ffi::encode(&config)?)))
+                    else {
+                        continue;
+                    };
+                    Original {
                         space: target.space.clone(),
                         display_id: target.display_id,
                         display_uuid: Some(display_uuid.clone()),
-                        url: ffi::image_path(&config),
-                        config: ffi::encode(&config),
+                        url,
+                        config: Some(encoded),
                         taken_at: jiff::Timestamp::now(),
-                    },
-                    None => continue,
-                },
+                    }
+                }
                 Mode::Screen => {
                     let Some(url) = ffi::screen_path(mtm, target.display_id) else { continue };
                     Original {
@@ -784,11 +839,13 @@ impl Desktop {
             return;
         }
         let surface = target.key(self.mode);
-        let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
+        let Some(identity) = self.lease_target(target) else {
             return;
         };
-        if !self.physical_matches(target, &display_uuid)
-            || self.recorded.get(&surface).is_none_or(|original| !captured_identity(original, target, &display_uuid))
+        if self
+            .recorded
+            .get(&surface)
+            .is_none_or(|original| !captured_identity(original, target, &identity.display_uuid))
         {
             // Legacy or recycled numeric display IDs do not authorize a new
             // system wallpaper change. Preserve the unresolved original.
@@ -796,7 +853,7 @@ impl Desktop {
         }
         let neutral = self.artifacts.as_ref().is_some_and(|store| store.is_neutral(&still));
         let artifact = (!neutral).then(|| still.clone());
-        if !self.begin_lease(mtm, target, artifact, Some(still.clone())) {
+        if !self.begin_lease(target, artifact, Some(still.clone())) {
             return;
         }
         if !self.fresh_target(mtm, target) {
@@ -819,16 +876,22 @@ impl Desktop {
             }
         }
         self.applied.insert(surface.clone(), still.clone());
-        self.pending.insert(surface, Pending { display_id: target.display_id, space: target.space.clone(), still });
-        self.verify_started = Some(Instant::now());
+        let tries = self.pending.get(&surface).filter(|last| last.still == still).map_or(1, |last| last.tries);
+        self.pending.insert(
+            surface,
+            Pending {
+                display_id: target.display_id,
+                space: target.space.clone(),
+                still,
+                sent: Instant::now(),
+                tries,
+            },
+        );
     }
 
     fn schedule(&mut self) {
         if (self.pending.is_empty() && !self.static_lane.needs_tick()) || self.timer.is_some() {
             return;
-        }
-        if !self.pending.is_empty() && self.verify_started.is_none() {
-            self.verify_started = Some(Instant::now());
         }
         let interval = if self.static_lane.needs_tick() { 0.25 } else { VERIFY_INTERVAL };
         self.timer = Some(schedule_timer(interval, true, || Event::DesktopVerify));
@@ -844,7 +907,6 @@ impl Desktop {
             }
             if !self.static_lane.needs_tick() {
                 cancel_timer(self.timer.take());
-                self.verify_started = None;
             }
             return;
         }
@@ -852,32 +914,29 @@ impl Desktop {
             self.set_native_gate(None);
             return;
         }
-        let timed_out = self.verify_started.is_some_and(|started| started.elapsed() >= VERIFY_TIMEOUT);
-        if timed_out {
-            tracing::warn!(pending = self.pending.len(), "desktop picture takeover remains unconfirmed");
-            cancel_timer(self.timer.take());
-            self.verify_started = None;
-            self.deferred.clear(); // unissued intentions only; retain issued pending and ledger
-            return;
-        }
         self.observe_leases(mtm);
-        if self.pending.is_empty() {
-            self.stop_verify();
-            return;
-        }
-        let index = self.verify_cursor % self.pending.len();
-        self.verify_cursor = index.wrapping_add(1);
-        let Some((surface, pending)) = self.pending.iter().nth(index).map(|(key, value)| (key.clone(), value.clone()))
-        else {
-            return;
-        };
-        let target = Target { display_id: pending.display_id, space: pending.space.clone() };
-        let confirmed = self
-            .lease_target(mtm, &target)
-            .is_some_and(|lease| self.artifacts.as_ref().is_some_and(|store| store.confirmed(&lease, &pending.still)))
-            && self.fresh_target(mtm, &target);
-        if confirmed {
+        for surface in self.pending.keys().cloned().collect::<Vec<_>>() {
+            let Some(pending) = self.pending.get_mut(&surface) else { continue };
+            let target = Target { display_id: pending.display_id, space: pending.space.clone() };
+            let (still, late, tries) = (pending.still.clone(), pending.sent.elapsed() >= RESEND, pending.tries);
+            let arrived = self
+                .lease_target(&target)
+                .is_some_and(|lease| self.artifacts.as_ref().is_some_and(|store| store.confirmed(&lease, &still)));
+            if !arrived && !late {
+                continue;
+            }
+            if !arrived && tries < TRIES && !self.deferred.contains_key(&surface) {
+                if let Some(pending) = self.pending.get_mut(&surface) {
+                    (pending.sent, pending.tries) = (Instant::now(), tries + 1);
+                }
+                self.send(mtm, &target, still);
+                continue;
+            }
             self.pending.remove(&surface);
+            if !arrived {
+                tracing::warn!(tries, "macOS does not take the desktop picture");
+                self.applied.remove(&surface);
+            }
             if let Some((target, still)) = self.deferred.remove(&surface) {
                 self.send(mtm, &target, still);
             }
@@ -886,15 +945,15 @@ impl Desktop {
             self.stop_verify();
         }
     }
-
     fn stop_verify(&mut self) {
         cancel_timer(self.timer.take());
-        self.verify_started = None;
         self.pending.clear();
         self.deferred.clear();
     }
 
-    pub fn restore(&mut self, mtm: MainThreadMarker) {
+    /// Gives the desktops the pictures back they had before. `look` reads the displays. What is not back within a moment
+    /// stays written down for the next time.
+    pub fn restore(&mut self, mtm: MainThreadMarker, look: impl Fn() -> Option<Capture>) {
         if self.unavailable() {
             return;
         }
@@ -905,59 +964,104 @@ impl Desktop {
             self.stop_verify();
             return;
         }
-        if !self.fresh_native(mtm) {
-            self.set_native_gate(None);
-            return;
-        }
-        self.stop_verify();
         if self.swap_blocked || self.artifacts.is_none() {
+            self.stop_verify();
             return;
         }
-        let restored = self.send_originals(mtm);
-        if !self.fresh_native(mtm) {
-            self.set_native_gate(None);
-            return;
-        }
-        // A disconnected display or unconfirmed/superseded lease is not a
-        // confirmed restoration. Preserve its exact original for a later run.
-        let gate = self.native_gate.clone();
-        let mode = self.mode;
-        self.recorded.retain(|key, original| {
-            let target = Target { display_id: original.display_id, space: original.space.clone() };
-            if !gate.as_ref().is_some_and(|gate| {
-                gate.target(&target, mode)
-                    && original
-                        .display_uuid
-                        .as_deref()
-                        .is_some_and(|uuid| gate.physical_matches(original.display_id, uuid))
-            }) {
-                return true;
-            }
-            if !setter_space(self.mode, &original.space) {
-                return true; // ambiguous prior original is evidence, not a restored target
-            }
-            let leased = self.artifacts.as_ref().is_none_or(|store| {
-                store
-                    .has_target_lease(self.mode, original.display_id, original.display_uuid.as_deref(), &original.space)
-                    .unwrap_or(true)
-            });
-            leased || (!restored.contains(key) && !is_owned(original, &self.owned))
-        });
-        if !self.recorded.is_empty() {
-            tracing::warn!(pending = self.recorded.len(), "desktop originals await confirmed restoration");
-            self.persist();
-            self.applied.clear();
-            return;
-        }
-        if let Some(artifacts) = &self.artifacts
-            && let Err(error) = artifacts.clear_swap()
-        {
-            tracing::warn!(%error,"cannot clear verified desktop original manifest");
-        }
-        self.recorded.clear();
+        let mut open = restore_list(&self.recorded, &self.owned);
+        let over = self.give_back(mtm, &mut open, look);
+        self.stop_verify();
         self.applied.clear();
+        self.leftover = false;
+        self.recorded = open;
+        let Some(store) = &self.artifacts else { return };
+        let released = store.settle(|target| {
+            over.iter().any(|original| {
+                target.space == original.space
+                    && original.display_uuid.as_ref().is_none_or(|uuid| uuid.eq_ignore_ascii_case(&target.display_uuid))
+            })
+        });
+        if let Err(error) = released {
+            tracing::warn!(%error, "cannot release the desktop pictures");
+        }
+        if !self.recorded.is_empty() {
+            tracing::warn!(left = self.recorded.len(), "not all desktop pictures are back");
+            self.persist();
+        } else if let Err(error) = store.clear_swap() {
+            tracing::warn!(%error, "cannot remove the record of the desktop pictures");
+        }
     }
 
+    /// Takes what is done out of `open` and returns it.
+    fn give_back(
+        &self,
+        mtm: MainThreadMarker,
+        open: &mut BTreeMap<String, Original>,
+        look: impl Fn() -> Option<Capture>,
+    ) -> Vec<Original> {
+        let start = Instant::now();
+        let mut sent = BTreeMap::<String, Instant>::new();
+        let mut over = Vec::new();
+        while !open.is_empty() {
+            let displays = look();
+            let mut waiting = displays.is_none() && start.elapsed() < LANDING;
+            for (key, original) in open.clone() {
+                let Some(displays) = &displays else { break };
+                let step = match self.find(displays, &original) {
+                    Whereabouts::Unknown => continue,
+                    Whereabouts::Removed => Step::Done,
+                    Whereabouts::Here(display) => {
+                        let landing = self.pending.contains_key(&key) && start.elapsed() < LANDING;
+                        let ours = self.picture(mtm, display, &original.space).map(|shown| self.ours(&shown));
+                        let step = restore_step(ours, landing, sent.get(&key).map(Instant::elapsed));
+                        if step == Step::Send {
+                            if !self.put_back(mtm, display, &original) {
+                                continue;
+                            }
+                            sent.insert(key.clone(), Instant::now());
+                        }
+                        step
+                    }
+                };
+                if step == Step::Done {
+                    over.extend(open.remove(&key));
+                } else {
+                    waiting = true;
+                }
+            }
+            if !waiting || start.elapsed() >= RESTORE_TIMEOUT {
+                break;
+            }
+            std::thread::sleep(RESTORE_POLL);
+        }
+        over
+    }
+
+    fn find(&self, displays: &Capture, original: &Original) -> Whereabouts {
+        if self.mode == Mode::Screen {
+            // Only the picture of the desktop in front can be set.
+            let in_front = displays.displays.iter().any(|display| {
+                display.display_number == original.display_id
+                    && display.desktops().any(|desktop| desktop.raw_uuid == original.space && display.shows(desktop))
+            });
+            return if in_front { Whereabouts::Here(original.display_id) } else { Whereabouts::Unknown };
+        }        let display = original.display_uuid.as_deref().and_then(DisplayKey::parse);
+        displays.whereabouts(&original.space, display.as_ref(), original.display_id)
+    }
+
+    fn put_back(&self, mtm: MainThreadMarker, display: u32, original: &Original) -> bool {
+        match self.mode {
+            Mode::PerSpace => original
+                .config
+                .as_deref()
+                .and_then(ffi::decode)
+                .filter(|config| !ffi::is_empty(config))
+                .is_some_and(|config| self.api.set(display, &config, &original.space)),
+            Mode::Screen => {
+                original.url.as_deref().is_some_and(|path| ffi::screen_set(mtm, display, path).is_ok())
+            }
+        }
+    }
     pub(super) fn surface_key(&self, target: &Target) -> String {
         target.key(self.mode)
     }
@@ -973,7 +1077,7 @@ impl Desktop {
                 target.default_authority.is_none()
                     && target.mode == self.mode
                     && self.can_request(&actual)
-                    && self.physical_matches(&actual, &target.display_uuid)
+                    && self.physical_matches(target.display_id, &target.display_uuid)
             })
             .map(|target| surface_key(target.mode, target.display_id, &target.space))
             .collect()
@@ -990,7 +1094,10 @@ impl Desktop {
                 self.recorded.get(key).is_some_and(|original| {
                     let target = Target { display_id: original.display_id, space: original.space.clone() };
                     self.can_request(&target)
-                        && original.display_uuid.as_deref().is_some_and(|uuid| self.physical_matches(&target, uuid))
+                        && original
+                            .display_uuid
+                            .as_deref()
+                            .is_some_and(|uuid| self.physical_matches(original.display_id, uuid))
                 })
             })
             .collect()
@@ -1026,7 +1133,7 @@ impl Desktop {
                     || self.applied.contains_key(space)
                     || self.pending.contains_key(space)
                     || target.or(captured.as_ref()).is_some_and(|target| {
-                        self.lease_target(mtm, target).is_some_and(|lease| {
+                        self.lease_target(target).is_some_and(|lease| {
                             self.artifacts.as_ref().is_some_and(|store| store.safe_target_already_requested(&lease))
                         })
                     }))
@@ -1109,117 +1216,19 @@ impl Desktop {
         }
     }
 
-    fn send_originals(&self, mtm: MainThreadMarker) -> BTreeSet<String> {
-        let originals = restore_list(&self.recorded, &self.owned);
-        let mut attempted = Vec::new();
-        let mut restored = BTreeSet::new();
-        for original in originals {
-            let key = surface_key(self.mode, original.display_id, &original.space);
-            if !setter_space(self.mode, &original.space) {
-                continue; // retain an unresolved legacy target; no setter or inferred restoration
-            }
-            // Screen readback is current for this exact display. Don't rewrite
-            // it when the original is already there. Per-Space uses the existing
-            // best-effort restoration including complete config (not just URL).
-            if self.mode == Mode::Screen && self.restored(mtm, &original) {
-                restored.insert(key);
-            } else if self.send_original(mtm, &original) {
-                attempted.push(original);
-            }
-        }
-        self.await_restore(mtm, &attempted);
-        self.observe_leases(mtm);
-        for original in attempted {
-            if self.restored(mtm, &original) {
-                restored.insert(surface_key(self.mode, original.display_id, &original.space));
-            }
-        }
-        restored
-    }
-
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
         let target = Target { space: original.space.clone(), display_id: original.display_id };
         if !self.fresh_target(mtm, &target) {
             return false;
         }
-        let Some(display_uuid) = display::lease_uuid(mtm, target.display_id) else {
+        let Some(identity) = self.lease_target(&target) else {
             return false;
         };
-        if !self.physical_matches(&target, &display_uuid) || !captured_identity(original, &target, &display_uuid) {
-            return false;
-        }
-        match self.mode {
-            Mode::PerSpace => {
-                let Some(encoded) = &original.config else { return false };
-                let Some(config) = ffi::decode(encoded) else { return false };
-                if ffi::is_empty(&config) {
-                    tracing::warn!(space = %original.space, "skipping restore of an empty desktop picture config");
-                    return false;
-                }
-                if !self.begin_lease(mtm, &target, None, original.url.clone()) {
-                    return false;
-                }
-                if !self.fresh_target(mtm, &target) {
-                    return false;
-                }
-                if !self.api.set(original.display_id, &config, &original.space) {
-                    return false;
-                }
-                self.observe_leases(mtm);
-                true
-            }
-            Mode::Screen => original.url.as_deref().is_some_and(|url| {
-                if !self.begin_lease(mtm, &target, None, Some(url.to_owned())) {
-                    return false;
-                }
-                if !self.fresh_target(mtm, &target) {
-                    return false;
-                }
-                let sent = ffi::screen_set(mtm, original.display_id, url).is_ok();
-                if sent {
-                    self.observe_leases(mtm);
-                }
-                sent
-            }),
-        }
+        captured_identity(original, &target, &identity.display_uuid)
+            && self.begin_lease(&target, None, original.url.clone())
+            && self.fresh_target(mtm, &target)
+            && self.put_back(mtm, target.display_id, original)
     }
-
-    fn await_restore(&self, mtm: MainThreadMarker, originals: &[Original]) {
-        let deadline = Instant::now() + RESTORE_TIMEOUT;
-        loop {
-            let confirmed = originals.iter().all(|original| Instant::now() < deadline && self.restored(mtm, original));
-            if confirmed || Instant::now() >= deadline {
-                return;
-            }
-            std::thread::sleep(RESTORE_POLL);
-        }
-    }
-
-    fn restored(&self, mtm: MainThreadMarker, original: &Original) -> bool {
-        let target = Target { space: original.space.clone(), display_id: original.display_id };
-        if !self.fresh_target(mtm, &target)
-            || !display::lease_uuid(mtm, target.display_id).is_some_and(|uuid| {
-                self.physical_matches(&target, &uuid) && captured_identity(original, &target, &uuid)
-            })
-        {
-            return false;
-        }
-        let Some(url) = &original.url else {
-            return false;
-        };
-        let matched = match self.mode {
-            Mode::PerSpace => self
-                .api
-                .copy(original.display_id, &original.space)
-                .and_then(|config| ffi::image_path(&config))
-                .is_some_and(|value| value.as_str() == url.as_str()),
-            Mode::Screen => {
-                ffi::screen_path(mtm, original.display_id).is_some_and(|value| value.as_str() == url.as_str())
-            }
-        };
-        matched && self.fresh_target(mtm, &target)
-    }
-
     fn persist(&self) -> bool {
         let state = SwapState { v: SWAP_VERSION, mode: self.mode, surfaces: self.recorded.clone() };
         if let Err(error) = self
@@ -1248,7 +1257,7 @@ impl Desktop {
         let mut surfaces = Vec::new();
         for target in targets {
             let surface = target.key(self.mode);
-            let identity = if fresh { self.lease_target(mtm, target) } else { None };
+            let identity = if fresh { self.lease_target(target) } else { None };
             let blocked = identity.is_none();
             let original = identity.as_ref().and_then(|identity| {
                 self.recorded
@@ -1386,7 +1395,13 @@ mod tests {
         assert!(!desktop.update_install_idle(false));
         desktop.pending.insert(
             "fixture".into(),
-            Pending { display_id: 1, space: "fixture".into(), still: "/synthetic/fixture.png".into() },
+            Pending {
+                display_id: 1,
+                space: "fixture".into(),
+                still: "/synthetic/fixture.png".into(),
+                sent: Instant::now(),
+                tries: 1,
+            },
         );
         assert!(!desktop.update_install_idle(true));
         assert!(!desktop.update_install_idle(false));
@@ -1487,7 +1502,7 @@ mod tests {
                 (concrete.key(mode), original("S1")),
             ]);
             assert!(!captured_identity(&recorded[&empty.key(mode)], &empty, "display-one"));
-            assert!(restore_list(&recorded, &[]).iter().any(|entry| entry.space.is_empty()));
+            assert!(restore_list(&recorded, &[]).values().any(|entry| entry.space.is_empty()));
             let apply = apply_targets(mode, &recorded, &BTreeMap::new(), &stills, &targets);
             assert_eq!(apply.iter().map(|(target, _)| target).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
 
@@ -1503,15 +1518,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_default_uuid_with_positive_native_id_remains_live_plan_not_exact_legacy_readback() {
+    fn the_first_desktop_gets_live_wallpaper_but_no_system_picture_of_its_own() {
         let user = |uuid: &str, id| spaces::Space { uuid: uuid.into(), id, kind: spaces::SpaceKind::User };
         let empty = spaces::Topology { current: String::new(), spaces: vec![user("", 42)], fallback: false };
         assert!(empty.is_active(""));
-        let plan = spaces::plan(&empty);
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].space_id, Some(42));
-        assert_eq!(plan[0].key.space, "");
-        assert!(!plan[0].can_join_all);
+        assert_eq!(spaces::plan(&empty), [""]);
         assert!(exact_user_spaces(&empty).is_none());
         let exact = spaces::Topology { current: "S1".into(), spaces: vec![user("S1", 1)], fallback: false };
         assert_eq!(exact_user_spaces(&exact), Some(BTreeSet::from(["S1"])));
@@ -1564,9 +1575,7 @@ mod tests {
             vec![(second, "/still.png".into())]
         );
         let originals = restore_list(&recorded, &[]);
-        assert_eq!(originals.len(), 2);
-        assert!(originals.contains(&first_original));
-        assert!(originals.contains(&second_original));
+        assert_eq!(originals.into_values().collect::<Vec<_>>(), [first_original, second_original]);
         assert_eq!(rekey_recorded(mode, recorded.clone()).unwrap(), recorded);
     }
 
@@ -1625,9 +1634,7 @@ mod tests {
     #[test]
     fn restore_list_covers_every_recorded_surface() {
         let recorded = BTreeMap::from([("S1".to_string(), original("S1")), ("S2".to_string(), original("S2"))]);
-        let mut restored: Vec<String> = restore_list(&recorded, &[]).into_iter().map(|value| value.space).collect();
-        restored.sort();
-        assert_eq!(restored, vec!["S1".to_string(), "S2".to_string()]);
+        assert_eq!(restore_list(&recorded, &[]), recorded);
     }
 
     #[test]
@@ -1635,11 +1642,15 @@ mod tests {
         let owned = vec![PathBuf::from("/data/Stills"), PathBuf::from("/data/private/Stills")];
         let leftover = Original { url: Some("/data/Stills/old.png".into()), ..original("S1") };
         let recorded = BTreeMap::from([("S1".to_string(), leftover), ("S2".to_string(), original("S2"))]);
-        let restored: Vec<String> = restore_list(&recorded, &owned).into_iter().map(|value| value.space).collect();
-        assert_eq!(restored, vec!["S2".to_string()], "the picture on screen stays instead of an old still");
+        let restored = restore_list(&recorded, &owned);
+        assert_eq!(restored.into_keys().collect::<Vec<_>>(), ["S2"], "the picture on screen stays instead of an old still");
     }
 }
 
 #[cfg(test)]
 #[path = "desktop_privacy_tests.rs"]
 mod privacy_tests;
+
+#[cfg(test)]
+#[path = "desktop_tests.rs"]
+mod whole_tests;

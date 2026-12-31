@@ -75,8 +75,7 @@ impl Library {
         self.playlist_eligible(id, unlocked && reveal).first().copied()
     }
 
-    /// None is the strict runtime-default-only lane. Never guess a durable
-    /// monitor/Space from a raw empty UUID, wildcard, ordinal or name.
+    /// Without a display only the wallpaper for all desktops counts.
     pub(crate) fn effective_wallpaper_for_scope(
         &self,
         verified: Option<VerifiedTarget<'_>>,
@@ -125,7 +124,7 @@ mod tests {
         }
 
         fn observed(&self) -> VerifiedTarget<'_> {
-            VerifiedTarget { display: &self.display, space: &self.space, raw_space: self.space.as_str() }
+            VerifiedTarget { display: &self.display, space: Some(&self.space), raw_space: Some(self.space.as_str()) }
         }
 
         fn target(&self) -> ScopedTarget {

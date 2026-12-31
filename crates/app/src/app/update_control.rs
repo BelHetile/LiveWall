@@ -475,9 +475,7 @@ pub(crate) fn reserve_update(identity: UpdateIdentity) -> Result<UpdateReservati
         app.rotation.stop();
         app.engine.clear_static_baseline_plan();
         app.stop_reference_checks();
-        app.engine.invalidate_live_authority();
-        // The shared observer and renderer are now retired. Do not retain
-        // geometry polling or an App Nap assertion while the hold is active.
+        app.engine.take_down();
         app.refresh_power();
         // Recheck the same process latch and durable boundary after the hold
         // is established, before the driver receives a token. If anything

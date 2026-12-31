@@ -291,6 +291,9 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
 
     {
         let _guard = runtime.enter();
+        // The menu bar item is created with the App. Without an application object
+        // AppKit stops the process on macOS 15 when nothing else has made one before.
+        let _ = NSApplication::sharedApplication(mtm);
         let (app, warnings) = match mode.app(startup, Arc::clone(&control), mtm) {
             Ok(value) => value,
             Err(error) => {

@@ -82,17 +82,13 @@ impl Library {
         self.playlist_eligible(id, unlocked && reveal).first().copied()
     }
 
-    /// C1 legacy compatibility only: caller has positively verified the
-    /// exact current ordinary User Space. A raw UUID is not native setter
-    /// authority. Old malformed, wildcard, missing or canonical-alias
-    /// collisions stay saved but dormant; no implicit remapping.
+    /// The wallpaper saved for a desktop the system tells now, under its exact spelling. The first desktop has an empty
+    /// name. Rows under a wildcard, a malformed name or two spellings of one desktop stay saved but show nothing.
     pub(crate) fn raw_assignment_for_verified_legacy(
         &self,
         raw: Option<&str>,
     ) -> (&crate::model::Assignment, Option<&str>) {
-        use crate::model::scoped_assignment::VerifiedSpaceKey;
         let scoped = raw.and_then(|raw| {
-            VerifiedSpaceKey::parse(raw)?;
             let (exact, assignment) = self.placement.spaces.get_key_value(raw)?;
             if self.legacy_scope_ambiguous(exact) {
                 return None;
@@ -106,7 +102,7 @@ impl Library {
     /// key whose spelling does not match the currently verified observation.
     pub(crate) fn legacy_scope_ambiguous(&self, raw: &str) -> bool {
         use crate::model::scoped_assignment::VerifiedSpaceKey;
-        let Some(key) = VerifiedSpaceKey::parse(raw) else { return true };
+        let Some(key) = VerifiedSpaceKey::parse(raw) else { return !raw.is_empty() };
         self.placement.spaces.iter().any(|(other, assignment)| {
             other != raw
                 && (assignment.item.is_some() || assignment.playlist.is_some())
@@ -210,7 +206,7 @@ mod tests {
             .display_targets
             .set_assignment(&target, Assignment { item: Some(typed), ..Default::default() })
             .unwrap();
-        let observed = VerifiedTarget { display: &display, space: &space, raw_space: &upper };
+        let observed = VerifiedTarget { display: &display, space: Some(&space), raw_space: Some(&upper) };
         let before = library.placement.clone();
         assert!(!library.legacy_scope_ambiguous(&upper));
         assert_eq!(library.raw_assignment_for_verified_legacy(Some(&upper)).1, Some(upper.as_str()));

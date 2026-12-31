@@ -182,6 +182,97 @@ pub fn still_config(path: &str) -> CFRetained<CFDictionary<CFString, CFType>> {
     return CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
 }
 
+/// A macOS of its own for every test: it takes a picture a moment after it was set, and can lose one on the way.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::time::{Duration, Instant};
+
+    use super::{CFDictionary, CFRetained, CFString, CFType, DesktopApi, SpaceFns, c_void, image_path, ptr};
+
+    const LANDING: Duration = Duration::from_millis(30);
+
+    type Place = (u32, String);
+
+    #[derive(Default)]
+    struct System {
+        shown: BTreeMap<Place, Option<String>>,
+        coming: VecDeque<(Instant, Place, Option<String>)>,
+        lose: usize,
+        sent: usize,
+    }
+
+    thread_local! {
+        static SYSTEM: RefCell<System> = RefCell::default();
+    }
+
+    fn system<R>(run: impl FnOnce(&mut System) -> R) -> R {
+        SYSTEM.with_borrow_mut(|system| {
+            while system.coming.front().is_some_and(|(due, _, _)| *due <= Instant::now()) {
+                let Some((_, place, path)) = system.coming.pop_front() else { break };
+                system.shown.insert(place, path);
+            }
+            run(system)
+        })
+    }
+
+    pub fn start(shown: &[(u32, &str, Option<&str>)]) -> DesktopApi {
+        let place = |(display, space, path): &(u32, &str, Option<&str>)| {
+            ((*display, (*space).to_owned()), path.map(str::to_owned))
+        };
+        SYSTEM.set(System { shown: shown.iter().map(place).collect(), ..System::default() });
+        DesktopApi { space: Some(SpaceFns { copy, set }) }
+    }
+
+    /// The user or somebody else changes a picture.
+    pub fn choose(display: u32, space: &str, path: Option<&str>) {
+        system(|system| system.shown.insert((display, space.to_owned()), path.map(str::to_owned)));
+    }
+
+    pub fn shown(display: u32, space: &str) -> Option<String> {
+        system(|system| system.shown.get(&(display, space.to_owned())).cloned().flatten())
+    }
+
+    /// Loses the next changes and returns how many there have been so far.
+    pub fn lose(next: usize) -> usize {
+        system(|system| {
+            system.lose = next;
+            system.sent
+        })
+    }
+
+    unsafe extern "C" fn copy(display: u32, _: i32, space: *const c_void) -> *mut c_void {
+        let space = unsafe { &*space.cast::<CFString>() }.to_string();
+        match system(|system| system.shown.get(&(display, space)).cloned()) {
+            None => ptr::null_mut(),
+            Some(path) => {
+                let config = path.map_or_else(
+                    || {
+                        let (key, value) = (CFString::from_str("Placement"), CFString::from_str("Crop"));
+                        CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[super::cf_ref(&*value)])
+                    },
+                    |path| super::still_config(&path),
+                );
+                CFRetained::into_raw(config).as_ptr().cast()
+            }
+        }
+    }
+
+    unsafe extern "C" fn set(display: u32, config: *const c_void, _: i32, _: i32, space: *const c_void) {
+        let space = unsafe { &*space.cast::<CFString>() }.to_string();
+        let path = image_path(unsafe { &*config.cast::<CFDictionary<CFString, CFType>>() });
+        system(|system| {
+            system.sent += 1;
+            if system.lose > 0 {
+                system.lose -= 1;
+            } else {
+                system.coming.push_back((Instant::now() + LANDING, (display, space), path));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

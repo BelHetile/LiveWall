@@ -129,7 +129,7 @@ pub(crate) enum ScopeTicket {
 }
 
 fn unique_space(spaces: &[String], raw: &str) -> Option<usize> {
-    if raw.is_empty() || raw == crate::platform::spaces::ALL_SPACES {
+    if raw == crate::platform::spaces::ALL_SPACES {
         return None;
     }
     let mut matching = spaces.iter().enumerate().filter(|(_, key)| key.as_str() == raw);
@@ -276,9 +276,13 @@ mod scope_identity_tests {
         for changed in [spaces(&["space-b", "space-a"]), spaces(&["space-b"]), spaces(&["space-a", "space-a"])] {
             assert!(choice.destination(&changed).is_none());
         }
-        for invalid in [spaces(&[""]), spaces(&["*"]), spaces(&["duplicate", "duplicate"])] {
+        for invalid in [spaces(&["*"]), spaces(&["duplicate", "duplicate"])] {
             assert!(ScopeTicket::capture(Scope::Space(0), &invalid).is_none());
         }
+        // The first desktop has an empty name.
+        let first = spaces(&["", "space-b"]);
+        let choice = ScopeTicket::capture(Scope::Space(0), &first).unwrap();
+        assert_eq!(choice.destination(&first), Some((proto::ApplyTarget::Space { space: String::new() }, false)));
         assert!(
             ScopeTicket::capture(Scope::All, &original)
                 .unwrap()

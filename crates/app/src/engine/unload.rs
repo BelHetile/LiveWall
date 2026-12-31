@@ -19,7 +19,8 @@ use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 const COVER_POLL: f64 = 0.05;
-const COVER_LIMIT: Duration = Duration::from_secs(3);
+/// Nothing waits longer for the first frame of a wallpaper.
+pub(super) const COVER_LIMIT: Duration = Duration::from_secs(3);
 
 struct Waiting {
     generation: ItemId,
@@ -121,9 +122,6 @@ impl Unload {
 impl Engine {
     // Refresh playback bookkeeping only on actual settlement, not each 50 ms poll.
     pub fn check_cover(&mut self, item: ItemId) -> bool {
-        if self.retire_if_live_authority_lost() {
-            return true;
-        }
         let covered = self.unload.covers.get(&item).map(|(_, since)| *since);
         let age = covered.or_else(|| self.waits_since(item)).map(|since| since.elapsed());
         match cover_progress(age, || self.is_drawn(item)) {
@@ -154,14 +152,12 @@ impl Engine {
     }
 
     pub fn on_cover_tick(&mut self, item: ItemId, generation: ItemId) -> bool {
-        if self.retire_if_live_authority_lost() {
-            return true;
-        }
         let Some(timer) = take_current(&mut self.unload.cover_ticks, &item, generation) else {
             return false;
         };
         cancel_timer(Some(timer));
-        self.check_cover(item)
+        let settled = self.check_cover(item);
+        self.show_windows() || settled
     }
 
     // Other desktops draw once they are looked at.
@@ -174,9 +170,6 @@ impl Engine {
     }
 
     pub fn on_unload_tick(&mut self, item: ItemId, generation: ItemId, library: &Library, playback: &Playback) -> bool {
-        if self.retire_if_live_authority_lost() {
-            return true;
-        }
         let Some(timer) = take_current(&mut self.unload.timers, &item, generation) else {
             return false;
         };
@@ -201,14 +194,11 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) {
-        if self.retire_if_live_authority_lost() {
-            return;
-        }
         let Some(wait) = self.unload.take_waiting(item, generation) else {
             return;
         };
         if self.media_source(library, item).as_ref() != Some(&wait.source) {
-            self.forget(item);
+            self.lose(item);
             return;
         }
         let Some(video) = self.nodes.get(&item).and_then(Node::video) else {
@@ -237,11 +227,11 @@ impl Engine {
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
         let Some(source) = self.media_source(library, item) else {
-            self.forget(item);
+            self.lose(item);
             return;
         };
         let Some(path) = source.path_str() else {
-            self.forget(item);
+            self.lose(item);
             return;
         };
         let Some(video) = VideoNode::new(self.mtm, item, path) else {
@@ -281,12 +271,12 @@ impl Engine {
             return;
         }
         let Some(source) = self.media_source(library, item) else {
-            self.forget(item);
+            self.lose(item);
             return;
         };
         let generation = ItemId::new_v4();
         let Some(generator) = still::freeze_video(item, generation, source.clone(), time) else {
-            self.forget(item);
+            self.lose(item);
             return;
         };
         self.unload.waiting.insert(item, Waiting { generation, time, source, generator: Some(generator) });

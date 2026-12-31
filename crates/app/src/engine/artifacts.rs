@@ -198,8 +198,8 @@ pub(super) struct PendingLease {
 struct Lease {
     target: LeaseTarget,
     confirmed: Option<String>,
-    // A superseded, unconfirmed setter may still take effect. An unrelated
-    // later acknowledgement is not proof that its artwork was released.
+    // A superseded, unconfirmed setter may still take effect. The system
+    // carries them out in order, so the next confirmed one ends them all.
     uncertain: BTreeSet<String>,
     pending: Option<PendingLease>,
     latest: Uuid,
@@ -365,7 +365,15 @@ impl Ledger {
             return false;
         }
         lease.confirmed = lease.pending.take().and_then(|pending| pending.artifact);
+        lease.uncertain.clear();
         true
+    }
+
+    /// Lets go of desktops that show somebody else's picture or do not exist any more.
+    pub(super) fn settle(&mut self, over: impl Fn(&LeaseTarget) -> bool) -> bool {
+        let before = self.leases.len();
+        self.leases.retain(|lease| lease.target.default_authority.is_some() || !over(&lease.target));
+        self.leases.len() != before
     }
 
     pub(super) fn leased(&self, path: &str) -> bool {
@@ -384,6 +392,16 @@ impl Ledger {
 
     pub(super) fn pending(&self) -> Vec<(LeaseTarget, PendingLease)> {
         self.leases.iter().filter_map(|lease| Some((lease.target.clone(), lease.pending.clone()?))).collect()
+    }
+
+    /// Desktops that may show one of these files, and what was sent to them last.
+    fn held(&self) -> Vec<(LeaseTarget, Option<PendingLease>)> {
+        self.leases
+            .iter()
+            .filter(|lease| lease.target.default_authority.is_none())
+            .filter(|lease| lease.confirmed.is_some() || lease.pending.is_some() || !lease.uncertain.is_empty())
+            .map(|lease| (lease.target.clone(), lease.pending.clone()))
+            .collect()
     }
 }
 
@@ -756,8 +774,19 @@ impl Store {
         })
     }
 
-    pub(super) fn pending(&self) -> io::Result<Vec<(LeaseTarget, PendingLease)>> {
-        Ok(load(&self.control, self.owner)?.pending())
+    pub(super) fn held(&self) -> io::Result<Vec<(LeaseTarget, Option<PendingLease>)>> {
+        Ok(load(&self.control, self.owner)?.held())
+    }
+
+    pub(super) fn settle(&self, over: impl Fn(&LeaseTarget) -> bool) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
+        let mut ledger = load(&self.control, self.owner)?;
+        if ledger.settle(over) { save(&self.control, &ledger) } else { Ok(()) }
+    }
+
+    /// Whether the file belongs to the library, also in a folder it was moved out of.
+    pub(super) fn knows(&self, path: &str) -> bool {
+        load(&self.control, self.owner).is_ok_and(|ledger| ledger.artifacts.contains_key(path))
     }
 
     pub(super) fn private_targets(&self) -> io::Result<Vec<LeaseTarget>> {
@@ -778,29 +807,6 @@ impl Store {
             .collect())
     }
 
-    pub(super) fn has_target_lease(
-        &self,
-        mode: Mode,
-        display_id: u32,
-        physical: Option<&str>,
-        space: &str,
-    ) -> io::Result<bool> {
-        let Some(physical) = physical.and_then(crate::platform::multi_display_planner::DisplayKey::parse) else {
-            return Ok(true);
-        };
-        let ledger = load(&self.control, self.owner)?;
-        Ok(ledger.leases.iter().any(|lease| {
-            lease.target.mode == mode
-                && lease.target.display_id == display_id
-                && lease.target.space == space
-                && crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
-                    .is_none_or(|key| key == physical)
-                && (lease.confirmed.is_some()
-                    || !lease.uncertain.is_empty()
-                    || lease.pending.as_ref().is_some_and(|pending| pending.artifact.is_some()))
-        }))
-    }
-
     pub(super) fn safe_target_already_requested(&self, target: &LeaseTarget) -> bool {
         load(&self.control, self.owner).is_ok_and(|ledger| {
             ledger.leases.iter().any(|lease| {
@@ -808,8 +814,8 @@ impl Store {
                     || lease.target.display_id != target.display_id
                     || lease.target.space != target.space
                     || lease.target.default_authority != target.default_authority
-                    || crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
-                        .zip(crate::platform::multi_display_planner::DisplayKey::parse(&target.display_uuid))
+                    || crate::model::scoped_assignment::DisplayKey::parse(&lease.target.display_uuid)
+                        .zip(crate::model::scoped_assignment::DisplayKey::parse(&target.display_uuid))
                         .is_none_or(|(a, b)| a != b)
                 {
                     return false;
@@ -820,28 +826,6 @@ impl Store {
                 !candidate.is_some_and(private)
             })
         })
-    }
-
-    /// Current exact readback cannot erase debt for a historical, disconnected,
-    /// untyped or otherwise unmatched physical/Space lease.
-    pub(super) fn all_lease_targets_observed(
-        &self,
-        mode: Mode,
-        known: &std::collections::BTreeSet<(u32, crate::platform::multi_display_planner::DisplayKey, String)>,
-    ) -> io::Result<bool> {
-        let ledger = load(&self.control, self.owner)?;
-        Ok(ledger.leases.iter().all(|lease| {
-            let debt = lease.confirmed.is_some()
-                || !lease.uncertain.is_empty()
-                || lease.pending.as_ref().is_some_and(|pending| pending.artifact.is_some());
-            !debt
-                || (lease.target.mode == mode
-                    && lease.target.default_authority.is_none()
-                    && crate::platform::multi_display_planner::DisplayKey::parse(&lease.target.display_uuid)
-                        .is_some_and(|display| {
-                            known.contains(&(lease.target.display_id, display, lease.target.space.clone()))
-                        }))
-        }))
     }
 
     pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {

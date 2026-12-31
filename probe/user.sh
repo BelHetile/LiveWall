@@ -79,6 +79,6 @@ steps() {
   "$run/second" 14 & extra=$!; sleep 7; stop; sleep 2; echo "quit with two displays: $(look); $(pictures)"; wait $extra; sleep 2; echo "and one again: $(look); $(pictures)"
 }
 
-for v in old fix3; do steps "$v"; done
-for v in fix1 fix2; do steps "$v" short; done
+for v in ${full:-old fix3}; do steps "$v"; done
+for v in ${short-fix1 fix2}; do steps "$v" short; done
 echo "=== log"; logs 30m 25

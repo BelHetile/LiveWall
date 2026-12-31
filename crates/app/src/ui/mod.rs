@@ -73,21 +73,18 @@ fn progress_poll_needed(busy: bool, visible: [bool; 3]) -> bool {
     return busy && visible.contains(&true);
 }
 
-// Only the existing visible Desks refresh reads this cached observation.
-// It never calls a native topology adapter or schedules another timer.
 fn visible_monitor_inventory(page: Page) -> monitor_inventory::Inventory {
-    if page == Page::Desks {
-        app::with(|app| {
-            let snapshot = app.display_live_projection();
-            monitor_inventory::Inventory::project_live(snapshot.capture.as_ref(), snapshot.live.as_deref())
-                .with_scoped(app.direct_assignment_destinations())
-        })
-        .unwrap_or_default()
-    } else {
-        monitor_inventory::Inventory::default()
+    if page != Page::Desks {
+        return monitor_inventory::Inventory::default();
     }
+    app::with(|app| {
+        let snapshot = app.display_live_projection();
+        let displays = snapshot.capture.map(|capture| capture.displays).unwrap_or_default();
+        let live = snapshot.live.unwrap_or_default();
+        monitor_inventory::Inventory::new(&displays, &live, app.direct_assignment_destinations())
+    })
+    .unwrap_or_default()
 }
-
 fn window_seen(window: &NSWindow) -> bool {
     return window.isVisible()
         && !window.isMiniaturized()

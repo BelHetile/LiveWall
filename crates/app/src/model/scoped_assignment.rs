@@ -226,15 +226,25 @@ pub struct RawBinding<'a> {
     pub safe: Option<ItemId>,
 }
 
-/// Only pass a legacy raw scope if the current full topology positively
-/// verified this exact nonempty original raw UUID as a unique ordinary User
-/// Space and tied it to this physical display. Compare exact raw strings, not
-/// canonical aliases. No implicit manifest relabeling/per-display migration.
+/// A desktop of a display as the system tells it now. The library keeps wallpapers of desktops under the exact spelling
+/// of the system, so that is passed on next to the key.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedTarget<'a> {
     pub display: &'a DisplayKey,
-    pub space: &'a VerifiedSpaceKey,
-    pub raw_space: &'a str,
+    /// The first desktop of a display has none.
+    pub space: Option<&'a VerifiedSpaceKey>,
+    /// Empty for the first desktop, missing while the desktop is unknown.
+    pub raw_space: Option<&'a str>,
+}
+
+impl VerifiedTarget<'_> {
+    fn consistent(&self) -> bool {
+        match (self.space, self.raw_space) {
+            (Some(space), Some(raw)) => VerifiedSpaceKey::parse(raw).as_ref() == Some(space),
+            (Some(_), None) => false,
+            (None, raw) => raw.is_none_or(str::is_empty),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,14 +263,16 @@ pub fn exact_legacy<'a>(
     assignments: &'a BTreeMap<String, Assignment>,
     safe: &BTreeMap<String, ItemId>,
 ) -> Option<VerifiedLegacy<'a>> {
-    if VerifiedSpaceKey::parse(observed.raw_space).as_ref() != Some(observed.space) {
+    if !observed.consistent() {
         return None;
     }
-    let (raw, assignment) = assignments.get_key_value(observed.raw_space)?;
-    if assignments.iter().any(|(key, other)| {
-        key != raw
-            && (other.item.is_some() || other.playlist.is_some())
-            && VerifiedSpaceKey::parse(key).as_ref() == Some(observed.space)
+    let (raw, assignment) = assignments.get_key_value(observed.raw_space?)?;
+    if observed.space.is_some_and(|space| {
+        assignments.iter().any(|(key, other)| {
+            key != raw
+                && (other.item.is_some() || other.playlist.is_some())
+                && VerifiedSpaceKey::parse(key).as_ref() == Some(space)
+        })
     }) {
         return None;
     }
@@ -472,8 +484,7 @@ impl ScopedAssignments {
     }
 
     /// This is raw assignment resolution, not current playback, eligibility,
-    /// privacy projection or native authorization. `RuntimeDefaultOnly` returns
-    /// the compatible global Default and cannot read any persisted scope.
+    /// privacy projection or native authorization.
     pub fn resolve<'a>(
         &'a self,
         verified: Option<VerifiedTarget<'a>>,
@@ -481,11 +492,11 @@ impl ScopedAssignments {
         global: &'a Assignment,
         safe_global: Option<ItemId>,
     ) -> RawBinding<'a> {
-        if let Some(VerifiedTarget { display, space, raw_space }) = verified
-            && VerifiedSpaceKey::parse(raw_space).as_ref() == Some(space)
-        {
+        if let Some(VerifiedTarget { display, space, raw_space }) = verified.filter(VerifiedTarget::consistent) {
             let saved = self.0.get(display);
-            if let Some(entry) = saved.and_then(|saved| saved.spaces.get(space)).filter(|entry| entry.has_binding()) {
+            if let Some(space) = space
+                && let Some(entry) = saved.and_then(|saved| saved.spaces.get(space)).filter(|entry| entry.has_binding())
+            {
                 return RawBinding {
                     origin: BindingOrigin::VerifiedSpace(display, space),
                     assignment: &entry.assignment,
@@ -495,7 +506,8 @@ impl ScopedAssignments {
             if let Some(legacy) = legacy.filter(|legacy| {
                 // Recheck the exact raw observation, never merely its
                 // canonical case alias. Only exact_legacy constructs this.
-                legacy.raw == raw_space && (legacy.assignment.item.is_some() || legacy.assignment.playlist.is_some())
+                raw_space == Some(legacy.raw)
+                    && (legacy.assignment.item.is_some() || legacy.assignment.playlist.is_some())
             }) {
                 return RawBinding {
                     origin: BindingOrigin::LegacySpace(legacy.raw),
@@ -578,9 +590,10 @@ mod tests {
         let global = wallpaper(10);
         let legacy = BTreeMap::from([(first_space.as_str().to_owned(), wallpaper(20))]);
         let legacy_safe = BTreeMap::from([(first_space.as_str().to_owned(), id(300))]);
-        let first_observed = VerifiedTarget { display: &first, space: &first_space, raw_space: first_space.as_str() };
+        let first_observed =
+            VerifiedTarget { display: &first, space: Some(&first_space), raw_space: Some(first_space.as_str()) };
         let second_observed =
-            VerifiedTarget { display: &second, space: &second_space, raw_space: second_space.as_str() };
+            VerifiedTarget { display: &second, space: Some(&second_space), raw_space: Some(second_space.as_str()) };
         let mut scopes = ScopedAssignments::default();
         let first_default = ScopedTarget::Display(first.clone());
         let second_default = ScopedTarget::Display(second.clone());
@@ -626,9 +639,9 @@ mod tests {
         let upper = canonical.to_ascii_uppercase();
         let other = "abcdef01-2345-4321-9876-abcdef012346";
         let key = VerifiedSpaceKey::parse(canonical).unwrap();
-        let lower_observed = VerifiedTarget { display: &display, space: &key, raw_space: canonical };
-        let upper_observed = VerifiedTarget { raw_space: &upper, ..lower_observed };
-        let wrong_observed = VerifiedTarget { raw_space: other, ..lower_observed };
+        let lower_observed = VerifiedTarget { display: &display, space: Some(&key), raw_space: Some(canonical) };
+        let upper_observed = VerifiedTarget { raw_space: Some(&upper), ..lower_observed };
+        let wrong_observed = VerifiedTarget { raw_space: Some(other), ..lower_observed };
         let mut history = BTreeMap::from([(upper.clone(), wallpaper(10))]);
         let safe = BTreeMap::from([(upper.clone(), id(11))]);
         let before = history.clone();
@@ -655,6 +668,41 @@ mod tests {
         assert_eq!(history, cleared);
         history.insert(canonical.to_owned(), Assignment { playlist: Some(id(14)), ..Assignment::default() });
         assert!(exact_legacy(upper_observed, &history, &safe).is_none());
+    }
+
+    #[test]
+    fn the_first_desktop_has_its_old_wallpaper_then_the_one_of_its_display() {
+        let here = display(1);
+        let other = display(2);
+        let global = wallpaper(10);
+        let history = BTreeMap::from([(String::new(), wallpaper(20))]);
+        let safe = BTreeMap::from([(String::new(), id(21))]);
+        let mut scopes = ScopedAssignments::default();
+        scopes.set_assignment(&ScopedTarget::Display(here.clone()), wallpaper(30)).unwrap();
+        let first = VerifiedTarget { display: &here, space: None, raw_space: Some("") };
+        let old = exact_legacy(first, &history, &safe).unwrap();
+        let shown = scopes.resolve(Some(first), Some(old), &global, None);
+        assert_eq!(
+            (shown.origin, shown.assignment.item, shown.safe),
+            (BindingOrigin::LegacySpace(""), Some(id(20)), Some(id(21)))
+        );
+        let without = scopes.resolve(Some(first), None, &global, None);
+        assert_eq!((without.origin, without.assignment.item), (BindingOrigin::Display(&here), Some(id(30))));
+        let elsewhere = VerifiedTarget { display: &other, ..first };
+        assert_eq!(scopes.resolve(Some(elsewhere), None, &global, None).origin, BindingOrigin::Global);
+        // Of a display whose desktops are unknown only its own wallpaper is known.
+        let unknown = VerifiedTarget { raw_space: None, ..first };
+        assert!(exact_legacy(unknown, &history, &safe).is_none());
+        assert_eq!(scopes.resolve(Some(unknown), Some(old), &global, None).origin, BindingOrigin::Display(&here));
+        let key = space(3);
+        for wrong in [
+            VerifiedTarget { space: Some(&key), ..first },
+            VerifiedTarget { space: Some(&key), ..unknown },
+            VerifiedTarget { raw_space: Some("*"), ..first },
+        ] {
+            assert!(exact_legacy(wrong, &history, &safe).is_none());
+            assert_eq!(scopes.resolve(Some(wrong), Some(old), &global, None).origin, BindingOrigin::Global);
+        }
     }
 
     #[test]

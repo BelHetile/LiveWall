@@ -2434,8 +2434,6 @@
 	<string>Требуется восстановление</string>
 	<key>Removal was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.</key>
 	<string>Удаление не выполнено. Выберите другие обои и повторите попытку, когда изображения рабочего стола можно будет проверить.</string>
-	<key>macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop and Lock Screen still updates for that Space are unavailable.</key>
-	<string>macOS не предоставила проверяемый идентификатор рабочего пространства (Space). Живые обои могут продолжать работать, но обновление статичных изображений рабочего стола и экрана блокировки в этом пространстве недоступно.</string>
 	<key>Ready to update.</key>
 	<string>Готово к обновлению.</string>
 	<key>Save your changes before installing an update.</key>
@@ -2576,8 +2574,10 @@
 	<string>Изображение для локального предпросмотра экрана блокировки уже импортируется.</string>
 	<key>Local Lock Screen preview selection changed; import cancelled.</key>
 	<string>Выбор локального предпросмотра экрана блокировки изменился. Импорт отменён.</string>
-	<key>macOS did not provide a verifiable Space identifier. Live wallpaper can continue, but system desktop still updates for that Space are unavailable.</key>
-	<string>macOS не предоставила проверяемый идентификатор рабочего пространства. Живые обои могут продолжать работать, но обновление системных статичных обоев для этого пространства недоступно.</string>
+	<key>LiveWall leaves the macOS picture of the first desktop alone. The Lock Screen may show that one.</key>
+	<string>LiveWall не меняет системную картинку первого рабочего стола. На экране блокировки может быть видна она.</string>
+	<key>With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.</key>
+	<string>Когда экранов несколько или обои выбраны для отдельного экрана, LiveWall не меняет системные картинки рабочих столов. На экране блокировки видны они.</string>
 	<key>Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.</key>
 	<string>Выкл.: личные обои могут оставаться видимыми на рабочем столе. LiveWall скрывает их в медиатеке, локальных предпросмотрах и строке меню.</string>
 	<key>Default for unassigned primary desktops keeps individual desktop assignments.</key>
@@ -2586,108 +2586,40 @@
 	<string>Используется плейлист по умолчанию. Выберите настройку для неназначенных рабочих столов основного экрана, чтобы изменить перемешивание.</string>
 	<key>Controls the current desktop on the primary display.</key>
 	<string>Управляет текущим рабочим столом основного экрана.</string>
-	<key>Backing pixels: %ld × %ld · Scale %@</key>
-	<string>Пиксели буфера: %ld × %ld · Масштаб %@</string>
-	<key>Display identity could not be verified.</key>
-	<string>Не удалось проверить идентификатор экрана.</string>
-	<key>Display inventory exceeds the observation limit.</key>
-	<string>Количество экранов превышает предел наблюдения.</string>
-	<key>Mirrored displays cannot be verified independently.</key>
-	<string>Дублируемые экраны нельзя проверить независимо.</string>
-	<key>A display is asleep; inventory is unavailable.</key>
-	<string>Один из экранов спит; список экранов недоступен.</string>
-	<key>An inactive display prevents a complete inventory.</key>
-	<string>Неактивный экран не позволяет получить полный список.</string>
-	<key>Screen lock state could not be verified.</key>
-	<string>Не удалось проверить состояние блокировки экрана.</string>
-	<key>Display inventory is unavailable while the screen is locked.</key>
-	<string>Список экранов недоступен, пока экран заблокирован.</string>
-	<key>Display session authority could not be verified.</key>
-	<string>Не удалось проверить полномочия текущего сеанса экранов.</string>
-	<key>Space topology could not be verified.</key>
-	<string>Не удалось проверить структуру рабочих пространств.</string>
-	<key>Display topology changed during observation.</key>
-	<string>Конфигурация экранов изменилась во время проверки.</string>
-	<key>Display inventory could not be verified.</key>
-	<string>Не удалось проверить список экранов.</string>
-	<key>Display observation authority is unavailable.</key>
-	<string>Подтверждённое наблюдение экранов недоступно.</string>
-	<key>Display inventory is unavailable.</key>
-	<string>Список экранов недоступен.</string>
-	<key>Display geometry is unavailable.</key>
-	<string>Геометрия экрана недоступна.</string>
-	<key>Space inventory exceeds the observation limit.</key>
-	<string>Количество рабочих пространств превышает предел наблюдения.</string>
-	<key>Space metadata could not be verified.</key>
-	<string>Не удалось проверить сведения о рабочем пространстве.</string>
-	<key>Space identity is ambiguous.</key>
-	<string>Идентификатор рабочего пространства неоднозначен.</string>
-	<key>User Space identity could not be verified.</key>
-	<string>Не удалось проверить идентификатор пользовательского рабочего пространства.</string>
-	<key>A Space identity is shared across displays.</key>
-	<string>Идентификатор рабочего пространства используется несколькими экранами.</string>
-	<key>No user desktops detected.</key>
-	<string>Пользовательские рабочие столы не обнаружены.</string>
-	<key>Primary display renderer only</key>
-	<string>Рендеринг только на основном экране</string>
-	<key>Detected only · Secondary rendering unavailable</key>
-	<string>Только обнаружен · Рендеринг на дополнительном экране недоступен</string>
-	<key>Physical display observed; Space topology unavailable.</key>
-	<string>Физический экран обнаружен; структура рабочих пространств недоступна.</string>
-	<key>Current user desktop verified</key>
-	<string>Текущий пользовательский рабочий стол проверен</string>
-	<key>Current Space identity unavailable (default only)</key>
-	<string>Идентификатор текущего пространства недоступен (только по умолчанию)</string>
-	<key>No active user desktop</key>
-	<string>Нет активного пользовательского рабочего стола</string>
-	<key>Display count unavailable</key>
-	<string>Количество экранов недоступно</string>
-	<key>Connected displays: %ld</key>
-	<string>Подключено экранов: %ld</string>
-	<key>Primary display only · %@ · Local Lock Preview</key>
-	<string>Только основной экран · %@ · Локальный предпросмотр блокировки</string>
-	<key>Display inventory has not been verified.</key>
-	<string>Список экранов не проверен.</string>
-	<key>Detected displays are listed for information. Rendering and assignments remain primary-display only.</key>
-	<string>Обнаруженные экраны показаны для сведения. Рендеринг и назначения доступны только на основном экране.</string>
-	<key>Some display topologies could not be verified. No secondary display assignments are enabled.</key>
-	<string>Не удалось проверить конфигурацию некоторых экранов. Назначения на дополнительные экраны недоступны.</string>
-	<key>One physical display observed; Space topology unavailable.</key>
-	<string>Обнаружен один физический экран; структура рабочих пространств недоступна.</string>
-	<key>Display Inventory</key>
-	<string>Список экранов</string>
+	<key>Displays</key>
+	<string>Экраны</string>
+	<key>Displays: %ld · Desktops: %ld</key>
+	<string>Экранов: %ld · Рабочих столов: %ld</string>
+	<key>Desktops: %ld</key>
+	<string>Рабочих столов: %ld</string>
+	<key>%ld × %ld pixels</key>
+	<string>%ld × %ld пикс.</string>
+	<key>To give a display or one of its desktops an image or a GIF of its own, open the menu of a wallpaper in the Library.</key>
+	<string>Чтобы выбрать для экрана или его рабочего стола отдельную картинку или GIF, откройте меню обоев в медиатеке.</string>
+	<key>No wallpaper is chosen.</key>
+	<string>Обои не выбраны.</string>
+	<key>Only the primary display shows videos, scenes and web pages.</key>
+	<string>Видео, сцены и веб-страницы показывает только основной экран.</string>
+	<key>The wallpaper is loading…</key>
+	<string>Обои загружаются…</string>
+	<key>The wallpaper is shown.</key>
+	<string>Обои показываются.</string>
+	<key>The wallpaper cannot be loaded.</key>
+	<string>Обои не удалось загрузить.</string>
+	<key>The wallpaper is private.</key>
+	<string>Обои из закрытой папки.</string>
+	<key>Own wallpaper: %@</key>
+	<string>Свои обои: %@</string>
+	<key>Own wallpapers are shown instead of the ones on the cards below.</key>
+	<string>Свои обои показываются вместо выбранных на карточках ниже.</string>
 	<key>Primary display</key>
 	<string>Основной экран</string>
 	<key>Display %ld</key>
 	<string>Экран %ld</string>
-	<key>Observed user desktops: %ld</key>
-	<string>Обнаружено пользовательских рабочих столов: %ld</string>
-	<key>Primary display detected</key>
-	<string>Основной экран обнаружен</string>
-	<key>Secondary display detected</key>
-	<string>Дополнительный экран обнаружен</string>
 	<key>Live overlay status unavailable.</key>
 	<string>Статус живых обоев недоступен.</string>
-	<key>No playable live wallpaper.</key>
-	<string>Нет доступных для показа живых обоев.</string>
-	<key>Wallpaper type unsupported on this display.</key>
-	<string>Этот тип обоев не поддерживается на данном экране.</string>
-	<key>Preparing live overlay…</key>
-	<string>Подготовка живых обоев…</string>
-	<key>Live overlay attached.</key>
-	<string>Слой живых обоев подключён.</string>
-	<key>Requested live overlay unavailable.</key>
-	<string>Запрошенные живые обои недоступны.</string>
 	<key>Protected wallpaper status hidden.</key>
 	<string>Статус защищённых обоев скрыт.</string>
-	<key>%@ · Live overlay status · Local Lock Preview</key>
-	<string>%@ · Статус живых обоев · Локальный предпросмотр блокировки</string>
-	<key>Detected displays and current live overlays are shown separately. Individual monitor assignments are not available.</key>
-	<string>Обнаруженные экраны и текущие живые обои отображаются отдельно. Индивидуальные назначения для экранов недоступны.</string>
-	<key>Some display topologies could not be verified. Individual monitor assignments are not available.</key>
-	<string>Не удалось проверить конфигурацию некоторых экранов. Индивидуальные назначения для экранов недоступны.</string>
-	<key>Secondary live overlays support images and GIFs only.</key>
-	<string>На дополнительных экранах живые обои поддерживают только изображения и GIF.</string>
 	<key>Current desktop unavailable</key>
 	<string>Текущий рабочий стол недоступен</string>
 	<key>No visible current wallpaper</key>
@@ -2696,10 +2628,6 @@
 	<string>Выбор сохранён; живые обои подготавливаются или недоступны.</string>
 	<key>Local Lock preview follows the saved default</key>
 	<string>Локальный предпросмотр блокировки использует сохранённые обои по умолчанию</string>
-	<key>Independent playlist assignment on this display is unavailable.</key>
-	<string>Независимое назначение плейлиста на этот экран недоступно.</string>
-	<key>The multi-display live-rendering policy limits the longest artwork backing edge to 1448 pixels and disables transitions. Check each display's live overlay status below. Single-display rendering is unchanged.</key>
-	<string>В многоэкранном режиме живых обоев длина большей стороны буфера изображения ограничена 1448 пикселями, а переходы отключены. Состояние живых обоев на каждом экране указано ниже. Рендеринг на одном экране не меняется.</string>
 	<key>Default Wallpaper</key>
 	<string>Обои по умолчанию</string>
 	<key>Set Default Wallpaper (preserve individual overrides)</key>
@@ -2732,14 +2660,6 @@
 	<string>Сохраняет прежнее назначение основного рабочего стола; индивидуальное назначение экрана имеет приоритет.</string>
 	<key>%@ · inherited from default</key>
 	<string>%@ · унаследовано из настроек по умолчанию</string>
-	<key>Saved direct assignments are separate from current live overlays. Choose public images or GIFs in the Library.</key>
-	<string>Сохранённые индивидуальные назначения отображаются отдельно от текущих живых обоев. Выберите изображение или GIF из общей части медиатеки.</string>
-	<key>Saved legacy desktop cards below may be overridden by direct display assignments.</key>
-	<string>Сохранённые прежние назначения рабочих столов ниже могут быть переопределены индивидуальными назначениями экранов.</string>
-	<key>Saved direct override</key>
-	<string>Индивидуальное назначение сохранено</string>
-	<key>No visible direct override</key>
-	<string>Нет видимого индивидуального назначения</string>
 	<key>Saved Legacy Desktop %ld</key>
 	<string>Сохранённое прежнее назначение рабочего стола %ld</string>
 	<key>Display or assignment changed. Open the selection and try again.</key>

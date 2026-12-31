@@ -47,11 +47,7 @@ impl DirectAssignmentState {
     }
 
     fn observation(&self, capture: &Capture) -> Option<String> {
-        if capture.refusal.is_some() {
-            return None;
-        }
-        capture.epoch?;
-        self.token(b"observation-v1", &capture.revision?)
+        self.token(b"observation-v1", &capture.revision)
     }
 }
 
@@ -215,26 +211,17 @@ impl App {
         };
         // Reobserve after candidate construction and source capture, as close
         // to the durable logical mutation as possible. No ordinal rebind.
-        let capture = if ticket.observation.is_some() {
-            let after = self.display_inventory.capture_current(self.mtm);
-            if before != after || after.is_none() {
-                self.engine.invalidate_live_authority();
-                self.refresh_power();
-                self.publish_status();
-                self.publish_live_projection();
-                return failure(DirectError::Changed);
-            }
-            after
-        } else {
-            None
-        };
+        if ticket.observation.is_some() && !self.displays_unchanged() {
+            return failure(DirectError::Changed);
+        }
+        let capture = before.filter(|_| ticket.observation.is_some());
         if ticket.assignment_revision != self.direct_assignment.revision() {
             return failure(DirectError::Changed);
         }
         // Historic system state is retained; no native setter is enabled by
         // applying or clearing a typed binding, including Replace All.
         self.engine.clear_static_baseline_plan();
-        self.engine.suspend_native_for_typed_mutation();
+        self.engine.suspend_native();
         let inventory = &self.display_inventory;
         match self.commit_candidate_checked(&next, || {
             if capture.as_ref().is_some_and(|expected| !inventory.matches_current(expected))
@@ -246,16 +233,7 @@ impl App {
         }) {
             Ok(()) => self.library = next,
             Err(error) => {
-                // The old logical manifest remains current on a known
-                // pre-rename refusal. Retain its live surfaces only if the
-                // same typed observation is still valid. Never restore the
-                // old consent or re-enable a suspended native setter here.
-                if capture.as_ref().is_some_and(|expected| !self.display_inventory.matches_current(expected)) {
-                    self.engine.invalidate_live_authority();
-                    self.refresh_power();
-                    self.publish_status();
-                    self.publish_live_projection();
-                }
+                // The old library is still the current one, so everything on the screen stays.
                 self.sync_menu();
                 let message = if error.replaced || self.persistence.recovery_required() {
                     super::persistence::RECOVERY_REQUIRED
@@ -266,7 +244,8 @@ impl App {
             }
         }
         let playback = self.playback();
-        self.engine.reapply_typed(&self.library, &playback);
+        let transition = crate::engine::transition::resolve(&self.settings.transition, None);
+        self.engine.reapply_typed(&self.library, &playback, &transition);
         self.restart_rotation_after_direct_assignment(&ticket.target);
         self.refresh_active_references();
         self.refresh_power();

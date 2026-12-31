@@ -64,7 +64,7 @@ impl CaseScope {
         }
     }
     fn observed<'a>(&'a self, raw: &'a str) -> VerifiedTarget<'a> {
-        VerifiedTarget { display: &self.display, space: &self.space, raw_space: raw }
+        VerifiedTarget { display: &self.display, space: Some(&self.space), raw_space: Some(raw) }
     }
 }
 

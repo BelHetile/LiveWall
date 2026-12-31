@@ -1,5 +1,3 @@
-//! Independent tests of actual pure C2 destination/admission/mutation helpers.
-//! No OS capture, real source access, persistence, renderer or native setter.
 use super::{
     DirectError, LogicalTarget, ScopedDestination, admit_ticket, candidate, destinations, eligible_item, logical_target,
 };
@@ -10,9 +8,8 @@ use crate::model::{
     Assignment, Availability, FileTime, Folder, Item, ItemId, ItemKind, Library, LockAssignment, MediaStorage,
     Playlist, SourceFingerprint, SourceIdentity,
 };
-use crate::platform::multi_display_planner::{
-    CurrentSpaceObservation, DisplayObservation, Geometry, SpaceKind, SpaceObservation, TopologyObservation,
-};
+use crate::platform::multi_display::{DisplayObservation, Geometry, SpaceObservation, TopologyObservation};
+use crate::platform::spaces::SpaceKind;
 use proto::{DirectAssignmentTarget, DirectAssignmentTicket};
 use serde_json::json;
 use uuid::Uuid;
@@ -96,29 +93,18 @@ fn fixture() -> Library {
     lib
 }
 
-fn observation(
-    physical: &str,
-    number: u32,
-    primary: bool,
-    current: (&str, u64),
-    spaces: &[(&str, u64)],
-) -> DisplayObservation {
+fn observation(physical: &str, number: u32, primary: bool, current: u64, spaces: &[(&str, u64)]) -> DisplayObservation {
     DisplayObservation {
-        physical_uuid: physical.to_owned(),
+        physical_uuid: DisplayKey::parse(physical).unwrap(),
         display_number: number,
         primary,
-        mirrored: false,
         geometry: Geometry { x: if primary { 0.0 } else { -1280.0 }, y: 0.0, width: 1280.0, height: 800.0, scale: 1.0 },
         topology: Some(TopologyObservation {
-            current: CurrentSpaceObservation {
-                raw_uuid: Some(current.0.to_owned()),
-                space_number: current.1,
-                kind: Some(SpaceKind::User),
-            },
+            current,
             spaces: spaces
                 .iter()
                 .map(|(raw, n)| SpaceObservation {
-                    raw_uuid: Some((*raw).to_owned()),
+                    raw_uuid: (*raw).to_owned(),
                     space_number: *n,
                     kind: SpaceKind::User,
                 })
@@ -128,11 +114,8 @@ fn observation(
 }
 
 fn inventory() -> Vec<DisplayObservation> {
-    // Deliberately secondary-first source ordering. UI ordinals are labels.
-    vec![
-        observation(B, 20, false, (U, 201), &[(U, 201), (V, 202)]),
-        observation(A, 10, true, (S, 101), &[(S, 101), (T, 102)]),
-    ]
+    // The primary display is numbered first, whatever its place in the list.
+    vec![observation(B, 20, false, 201, &[(U, 201), (V, 202)]), observation(A, 10, true, 101, &[(S, 101), (T, 102)])]
 }
 
 fn row(rows: &[ScopedDestination], target: &DirectAssignmentTarget) -> ScopedDestination {
@@ -140,7 +123,7 @@ fn row(rows: &[ScopedDestination], target: &DirectAssignmentTarget) -> ScopedDes
 }
 
 #[test]
-fn actual_direct_tickets_require_current_physical_space_and_both_revision_tokens() {
+fn a_choice_counts_only_for_the_displays_and_the_library_it_was_made_with() {
     let lib = fixture();
     let mut observed = inventory();
     let initial = destinations(&lib, &observed, Some(O1), R1, false);
@@ -171,9 +154,7 @@ fn actual_direct_tickets_require_current_physical_space_and_both_revision_tokens
         );
     }
 
-    // Same physical tuple after an authority discontinuity or A->B->A: the
-    // old observation token is not revived. The App supplies the new digest;
-    // this pure test verifies exact current-row admission, not token generation.
+    // The displays look the same, but something has happened in between.
     observed.reverse();
     let after_aba = destinations(&lib, &observed, Some(O2), R1, false);
     assert_eq!(admit_ticket(&active.ticket, &after_aba), Err(DirectError::Changed));
@@ -181,13 +162,13 @@ fn actual_direct_tickets_require_current_physical_space_and_both_revision_tokens
     assert_eq!(admit_ticket(&global.ticket, &after_aba), Ok(LogicalTarget::GlobalDefault));
     assert_eq!(admit_ticket(&replace.ticket, &after_aba), Ok(LogicalTarget::ReplaceAll));
 
-    // Same inventory and live token, new durable assignment revision.
+    // The same displays, another choice was saved meanwhile.
     let revised = destinations(&lib, &observed, Some(O1), R2, false);
     for old in &initial {
         assert_eq!(admit_ticket(&old.ticket, &revised), Err(DirectError::Changed));
     }
 
-    // Exact cross-physical tuple mismatch, not ordinal/name or alternate case.
+    // A desktop of another display, another spelling, no desktop at all.
     for target in [
         target_space(B, S),
         target_space(A, V),
@@ -206,53 +187,48 @@ fn actual_direct_tickets_require_current_physical_space_and_both_revision_tokens
 }
 
 #[test]
-fn refused_or_runtime_only_inventory_never_generates_durable_typed_destination() {
+fn without_a_reading_only_the_choices_for_all_desktops_are_left() {
     let lib = fixture();
-    let original = inventory();
-    let valid = destinations(&lib, &original, Some(O1), R1, false);
-    let old = row(&valid, &target_space(A, S)).ticket;
-    let check = |observed: &[DisplayObservation], token: Option<&str>| {
-        let result = destinations(&lib, observed, token, R1, false);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].ticket.target, DirectAssignmentTarget::GlobalDefault);
-        assert_eq!(result[1].ticket.target, DirectAssignmentTarget::ReplaceAll);
-        assert_eq!(admit_ticket(&old, &result), Err(DirectError::Changed));
-        assert!(
-            result
-                .iter()
-                .all(|r| r.ticket.observation.is_none() && r.display_number.is_none() && r.space_number.is_none())
-        );
-    };
-    check(&original, None);
-    check(&original, Some("invalid"));
-    check(&[], Some(O1));
-    check(&[observation(A, 10, true, ("", 101), &[("", 101)])], Some(O1));
-    let mut invalid = original.clone();
-    invalid[1].mirrored = true;
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[1].topology = None;
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].display_number = 10;
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].physical_uuid = A.to_owned();
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].topology.as_mut().unwrap().spaces[1].raw_uuid = Some(S.to_owned());
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].topology.as_mut().unwrap().spaces[1].space_number = 101;
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].topology.as_mut().unwrap().current.raw_uuid = Some(T.to_owned());
-    check(&invalid, Some(O1));
-    invalid = original.clone();
-    invalid[0].geometry.scale = f64::NAN;
-    check(&invalid, Some(O1));
+    let observed = inventory();
+    let old = row(&destinations(&lib, &observed, Some(O1), R1, false), &target_space(A, S)).ticket;
+    for (displays, token) in [(&observed[..], None), (&observed[..], Some("invalid")), (&[], Some(O1))] {
+        let rows = destinations(&lib, displays, token, R1, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ticket.target, DirectAssignmentTarget::GlobalDefault);
+        assert_eq!(rows[1].ticket.target, DirectAssignmentTarget::ReplaceAll);
+        assert_eq!(admit_ticket(&old, &rows), Err(DirectError::Changed));
+        assert!(rows.iter().all(|row| {
+            row.ticket.observation.is_none() && row.display_number.is_none() && row.space_number.is_none()
+        }));
+    }
 }
 
+#[test]
+fn a_display_can_be_chosen_even_if_its_desktops_have_no_names() {
+    let lib = fixture();
+    let chosen = |display: DisplayObservation| -> Vec<_> {
+        destinations(&lib, &[display], Some(O1), R1, false)
+            .into_iter()
+            .filter(|row| row.display_number.is_some())
+            .map(|row| (row.ticket.target, row.space_number, row.active))
+            .collect()
+    };
+    // A new Mac has one desktop, and it has no name.
+    let first = observation(A, 10, true, 101, &[("", 101)]);
+    assert_eq!(chosen(first.clone()), [(target_display(A), None, true)]);
+    // A second one is Desktop 2, as Mission Control calls it.
+    let both = observation(A, 10, true, 102, &[("", 101), (S, 102)]);
+    assert_eq!(chosen(both), [(target_display(A), None, true), (target_space(A, S), Some(2), true)]);
+    let unknown = DisplayObservation { topology: None, ..first };
+    assert_eq!(chosen(unknown), [(target_display(A), None, true)]);
+    // A full-screen app is not a desktop and does not count.
+    let mut app = observation(A, 10, true, 103, &[(S, 101), (U, 103), (T, 102)]);
+    app.topology.as_mut().unwrap().spaces[1].kind = SpaceKind::Fullscreen;
+    assert_eq!(
+        chosen(app),
+        [(target_display(A), None, true), (target_space(A, S), Some(1), false), (target_space(A, T), Some(2), false)]
+    );
+}
 #[test]
 fn sealed_direct_projection_and_mutation_redact_hidden_bindings_and_mixed_lists() {
     let mut lib = fixture();

@@ -1,11 +1,10 @@
-//! Pure bounded logical destination and assignment candidate admission.
-//! No native query, filesystem access, renderer mutation or durable commit.
+//! Where a wallpaper can be put and what the library looks like afterwards. Changes nothing itself.
 use proto::{DirectAssignmentTarget, DirectAssignmentTicket};
 use serde::Serialize;
 
 use crate::model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey};
 use crate::model::{Assignment, ItemId, ItemKind, Library};
-use crate::platform::multi_display_planner as planner;
+use crate::platform::multi_display::DisplayObservation;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -59,12 +58,11 @@ pub(super) fn logical_target(target: &DirectAssignmentTarget) -> Option<LogicalT
     })
 }
 
-/// The observation string is process-bound by App to the exact accepted
-/// Capture revision. The planner independently admits only real canonical
-/// physical/Space identities; ordinals are labels and never authority.
+/// Everything a wallpaper can be chosen for: all desktops, every display and every desktop of it, the primary display
+/// first. The observation stands for the reading the numbers come from.
 pub(super) fn destinations(
     library: &Library,
-    observations: &[planner::DisplayObservation],
+    displays: &[DisplayObservation],
     observation: Option<&str>,
     assignment_revision: &str,
     unlocked: bool,
@@ -92,53 +90,37 @@ pub(super) fn destinations(
         false,
         visible_bound(library, Some(&library.placement.default), unlocked),
     )];
-    if let Some(token) = observation.filter(|token| proto::direct_digest(token))
-        && let Ok(plan) = planner::plan(observations)
-        && plan.refusals.is_empty()
-    {
-        let mut displays: Vec<_> = observations.iter().collect();
+    if let Some(token) = observation.filter(|token| proto::direct_digest(token)) {
+        let saved = |target: &ScopedTarget| {
+            visible_bound(library, library.placement.display_targets.assignment(target), unlocked)
+        };
+        let mut displays: Vec<_> = displays.iter().collect();
         displays.sort_by_key(|display| !display.primary);
-        for (display_index, observed) in displays.into_iter().enumerate() {
-            let Some(display) = planner::DisplayKey::parse(&observed.physical_uuid) else { continue };
-            let Some(topology) = observed.topology.as_ref() else { continue };
-            let mut spaces = Vec::new();
-            for raw in &topology.spaces {
-                let Some(space) = raw.raw_uuid.as_deref().and_then(planner::VerifiedSpaceKey::parse) else { continue };
-                let key =
-                    planner::SurfaceKey { display: display.clone(), space: planner::SpaceKey::Verified(space.clone()) };
-                let Some(spec) = plan.surfaces.get(&key) else { continue };
-                spaces.push((space, spec.active));
-            }
-            // Runtime-default-only displays cannot create durable typed rows.
-            if spaces.is_empty() {
-                continue;
-            }
-            let display_target = DirectAssignmentTarget::Display { display: display.as_str().to_owned() };
-            let Some(LogicalTarget::Typed(model_target)) = logical_target(&display_target) else { continue };
-            let ordinal = display_index + 1;
+        for (display, number) in displays.into_iter().zip(1..) {
+            let key = &display.physical_uuid;
             result.push(row(
-                display_target,
+                DirectAssignmentTarget::Display { display: key.as_str().to_owned() },
                 Some(token),
-                Some(ordinal),
+                Some(number),
                 None,
-                observed.primary,
-                spaces.iter().any(|(_, active)| *active),
-                visible_bound(library, library.placement.display_targets.assignment(&model_target), unlocked),
+                display.primary,
+                true,
+                saved(&ScopedTarget::Display(key.clone())),
             ));
-            for (space_index, (space, active)) in spaces.into_iter().enumerate() {
-                let target = DirectAssignmentTarget::DisplaySpace {
-                    display: display.as_str().to_owned(),
-                    space: space.as_str().to_owned(),
-                };
-                let Some(LogicalTarget::Typed(model_target)) = logical_target(&target) else { continue };
+            for (desktop, desktop_number) in display.desktops().zip(1..) {
+                // The first desktop has no name to save a wallpaper under. It shows the one of its display.
+                let Some(space) = VerifiedSpaceKey::parse(&desktop.raw_uuid) else { continue };
                 result.push(row(
-                    target,
+                    DirectAssignmentTarget::DisplaySpace {
+                        display: key.as_str().to_owned(),
+                        space: space.as_str().to_owned(),
+                    },
                     Some(token),
-                    Some(ordinal),
-                    Some(space_index + 1),
-                    observed.primary,
-                    active,
-                    visible_bound(library, library.placement.display_targets.assignment(&model_target), unlocked),
+                    Some(number),
+                    Some(desktop_number),
+                    display.primary,
+                    display.shows(desktop),
+                    saved(&ScopedTarget::Space { display: key.clone(), space }),
                 ));
             }
         }

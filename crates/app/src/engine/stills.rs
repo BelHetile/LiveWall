@@ -383,18 +383,17 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
-        self.suspend_native_if_typed(library, super::scoped_live::NativePolicy::Ordinary);
+        self.suspend_native_if_typed(library);
         if self.staging_unsupported() || self.desktop.native_suspended() || self.desktop.static_baseline_held() {
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
         self.desktop.update(self.mtm, &targets, &stills, force);
-        self.retire_if_live_authority_lost();
         self.sweep_stills();
     }
 
     pub fn on_unlock(&mut self, library: &Library) {
-        self.suspend_native_if_typed(library, super::scoped_live::NativePolicy::Ordinary);
+        self.suspend_native_if_typed(library);
         if self.staging_unsupported() {
             return;
         }
@@ -414,16 +413,14 @@ impl Engine {
         self.desktop.on_lock();
     }
 
-    pub fn on_desktop_verify(&mut self) -> bool {
+    pub fn on_desktop_verify(&mut self) {
         if self.staging_unsupported() {
-            return false;
+            return;
         }
         self.desktop.verify_tick(self.mtm);
-        let retired = self.retire_if_live_authority_lost();
         if self.desktop.settled() {
             self.sweep_stills();
         }
-        retired
     }
 
     pub fn desktop_report(&self, unlocked: bool) -> desktop::DesktopReport {
@@ -446,7 +443,7 @@ impl Engine {
         if self.staging_unsupported() {
             return;
         }
-        self.desktop.restore(self.mtm);
+        self.desktop.restore(self.mtm, || self.multi_live.look(self.mtm));
     }
 
     pub fn desktop_targets(&self) -> Vec<Target> {

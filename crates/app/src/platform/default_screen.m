@@ -147,10 +147,10 @@ static NSDictionary *guiEpoch(void) {
     NSDictionary *consoleSet = consoleSetIdentity(session[(__bridge NSString *)kCGSessionConsoleSetKey]);
     if (!consoleSet) return nil;
     // Production IPC consent is not evidence of an awake human operator.
-    // Require a positive typed native unlocked flag; absence/unrecognized
-    // unlock state is unsupported even if the remaining identity matches.
+    // macOS publishes this key only while the screen is locked, so an absent
+    // key is the ordinary unlocked state. An unrecognized value is refused.
     id lockFlag = session[@"CGSSessionScreenIsLocked"];
-    if (!lockFlag || !boolean(lockFlag, &locked) || locked) return nil;
+    if (lockFlag && (!boolean(lockFlag, &locked) || locked)) return nil;
     SecuritySessionId loginID = noSecuritySession;
     SessionAttributeBits flags = 0;
     if (SessionGetInfo(callerSecuritySession, &loginID, &flags) != errSecSuccess
@@ -462,24 +462,21 @@ int lw_default_set(int32_t pid,const uint8_t *request,size_t length) {
     }@catch(__unused NSException *e){return attempted?2:0;}}
 }
 
-// Read-only all-display topology inventory, independent of the static setter.
-// No wallpaper/URL/media reads, native setters, windows, CGS pins or other mutations.
-#define LW_MULTI_MAX_DISPLAYS 4
-#define LW_MULTI_MAX_SPACES 16
-
+// Read-only reading of all displays and their desktops, independent of the static setter.
+// No wallpaper/URL/media reads, native setters, windows or other mutations.
 typedef struct { MainConnectionFn connection; CopySpacesFn spaces; } LWMultiReadApis;
-static BOOL multiLoadReadApis(LWMultiReadApis *apis) {
+static LWMultiReadApis multiReadApis(void) {
     // CoreGraphics read symbols only; main-thread process-lifetime cache.
     static BOOL attempted=NO;static LWMultiReadApis cache={0};
     if (!attempted) {
         attempted=YES;void *graphics=dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",RTLD_LAZY|RTLD_LOCAL);
         if(graphics){cache.connection=(MainConnectionFn)dlsym(graphics,"CGSMainConnectionID");cache.spaces=(CopySpacesFn)dlsym(graphics,"CGSCopyManagedDisplaySpaces");}
     }
-    *apis=cache;return cache.connection&&cache.spaces;
+    return cache;
 }
 static NSString *multiUUID(id raw) {
     if (![raw isKindOfClass:[NSString class]]||[raw length]!=36) return nil;
-    NSString *uuid=uuidString(raw);
+    NSString *uuid=uuidString(raw).lowercaseString;
     return uuid&&![uuid isEqualToString:@"00000000-0000-0000-0000-000000000000"]?uuid:nil;
 }
 static NSString *multiPhysicalUUID(CGDirectDisplayID display) {
@@ -487,58 +484,30 @@ static NSString *multiPhysicalUUID(CGDirectDisplayID display) {
     CFStringRef text=CFUUIDCreateString(NULL,raw);CFRelease(raw);
     return text?multiUUID(CFBridgingRelease(text)):nil;
 }
-// Independently prove the entire public physical inventory. This geometry is
-// actual AppKit window frame, not CGDisplayBounds or physical pixel dimensions.
-// A single-screen witness is not new renderer, Space or native setter authority.
-static NSArray *multiPhysical(NSString **reason) {
-    CGDirectDisplayID online[LW_MULTI_MAX_DISPLAYS+1]={0},active[LW_MULTI_MAX_DISPLAYS+1]={0};
-    uint32_t onlineCount=0,activeCount=0;
-    if(CGGetOnlineDisplayList(LW_MULTI_MAX_DISPLAYS+1,online,&onlineCount)!=kCGErrorSuccess
-        ||CGGetActiveDisplayList(LW_MULTI_MAX_DISPLAYS+1,active,&activeCount)!=kCGErrorSuccess){*reason=@"display-unverified";return nil;}
-    if(onlineCount>LW_MULTI_MAX_DISPLAYS||activeCount>LW_MULTI_MAX_DISPLAYS){*reason=@"display-limit";return nil;}
-    if(!onlineCount||!activeCount){*reason=@"inactive-display";return nil;}
-    NSMutableSet *onlineIDs=[NSMutableSet set],*activeIDs=[NSMutableSet set];
-    for(uint32_t i=0;i<onlineCount;i++){
-        if(!online[i]||[onlineIDs containsObject:@(online[i])]){*reason=@"display-unverified";return nil;}
-        [onlineIDs addObject:@(online[i])];
-        if(CGDisplayIsInMirrorSet(online[i])||CGDisplayMirrorsDisplay(online[i])!=kCGNullDirectDisplay){*reason=@"mirrored-display";return nil;}
-        if(CGDisplayIsAsleep(online[i])){*reason=@"asleep-display";return nil;}
+// One row per screen of AppKit, the primary one first. Mirrored displays are one screen, and a sleeping one still
+// counts. The geometry is the one of windows, not CGDisplayBounds. A screen that makes no sense is left out alone.
+static NSArray *multiScreens(void) {
+    NSMutableArray *rows=[NSMutableArray array];NSMutableSet *known=[NSMutableSet set];
+    for(NSScreen *screen in NSScreen.screens){
+        int64_t n=0;if(!integer(screen.deviceDescription[@"NSScreenNumber"],&n)||n<=0||n>UINT32_MAX)continue;
+        NSString *uuid=multiPhysicalUUID((CGDirectDisplayID)n);NSRect f=screen.frame;CGFloat scale=screen.backingScaleFactor;
+        if(!uuid||[known containsObject:uuid]||[known containsObject:@(n)]||!isfinite(f.origin.x)||!isfinite(f.origin.y)
+            ||!isfinite(f.size.width)||!isfinite(f.size.height)||!isfinite(scale)||f.size.width<=0||f.size.height<=0||scale<=0)continue;
+        [known addObject:uuid];[known addObject:@(n)];
+        // A comparison is an int in Objective-C and would be boxed as 1, not as true.
+        [rows addObject:@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":rows.count==0?@YES:@NO,
+            @"geometry":@{@"x":@(f.origin.x),@"y":@(f.origin.y),@"width":@(f.size.width),@"height":@(f.size.height),@"scale":@(scale)}}];
     }
-    for(uint32_t i=0;i<activeCount;i++){
-        if(!active[i]||[activeIDs containsObject:@(active[i])]){*reason=@"display-unverified";return nil;}
-        [activeIDs addObject:@(active[i])];
-    }
-    if(![onlineIDs isEqualToSet:activeIDs]){*reason=@"inactive-display";return nil;}
-    NSArray<NSScreen*> *screens=NSScreen.screens;CGDirectDisplayID primary=CGMainDisplayID();
-    if(!primary||![onlineIDs containsObject:@(primary)]||screens.count!=onlineCount){*reason=@"display-unverified";return nil;}
-    NSMutableDictionary *byUUID=[NSMutableDictionary dictionary];NSMutableSet *screenIDs=[NSMutableSet set];
-    for(NSScreen *screen in screens){
-        int64_t n=0;if(!integer(screen.deviceDescription[@"NSScreenNumber"],&n)||n<=0||n>UINT32_MAX
-            ||![onlineIDs containsObject:@(n)]||[screenIDs containsObject:@(n)]){*reason=@"display-unverified";return nil;}
-        [screenIDs addObject:@(n)];NSString *uuid=multiPhysicalUUID((CGDirectDisplayID)n);
-        if(!uuid||byUUID[uuid]){*reason=@"display-unverified";return nil;}
-        NSRect f=screen.frame;CGFloat scale=screen.backingScaleFactor;
-        if(!isfinite(f.origin.x)||!isfinite(f.origin.y)||!isfinite(f.size.width)||!isfinite(f.size.height)
-            ||!isfinite(scale)||f.size.width<=0||f.size.height<=0||scale<=0){*reason=@"display-unverified";return nil;}
-        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":@(n==primary),
-            @"online":@YES,@"active":@YES,@"awake":@YES,@"mirrored":@NO,
-            @"geometry":@{@"x":@(f.origin.x),@"y":@(f.origin.y),@"width":@(f.size.width),@"height":@(f.size.height),@"scale":@(scale)}};
-    }
-    if(![screenIDs isEqualToSet:onlineIDs]){*reason=@"display-unverified";return nil;}
-    NSMutableArray *ordered=[NSMutableArray arrayWithCapacity:onlineCount];
-    for(NSString *uuid in [[byUUID allKeys] sortedArrayUsingSelector:@selector(compare:)])[ordered addObject:byUUID[uuid]];
-    return ordered;
+    return rows;
 }
-// A separately typed *absent* lock key may support only legacy live overlays
-// with positive foreground GUI/owner/epoch proof. False login/console, wrong
-// owner, malformed flags, remote sessions and explicit locked never qualify.
-typedef enum { LWMultiLockInvalid,LWMultiLockAbsent,LWMultiLocked,LWMultiUnlocked } LWMultiLockState;
+// macOS publishes the lock key only while the screen is locked: absent means
+// unlocked. False login/console, wrong owner, malformed flags, remote sessions
+// and explicit locked never qualify.
 static BOOL multiBoolean(id value,BOOL *out) {
     if(!value||CFGetTypeID((__bridge CFTypeRef)value)!=CFBooleanGetTypeID())return NO;
     *out=CFBooleanGetValue((__bridge CFBooleanRef)value);return YES;
 }
-static NSDictionary *multiForeground(LWMultiLockState *state) {
-    *state=LWMultiLockInvalid;
+static NSDictionary *multiForeground(void) {
     if(getuid()==0||getuid()!=geteuid())return nil;
     struct stat consoleOwner={0};if(stat("/dev/console",&consoleOwner)!=0||consoleOwner.st_uid!=getuid())return nil;
     CFDictionaryRef raw=CGSessionCopyCurrentDictionary();if(!raw)return nil;
@@ -547,127 +516,70 @@ static NSDictionary *multiForeground(LWMultiLockState *state) {
     if(!multiBoolean(session[(__bridge NSString*)kCGSessionOnConsoleKey],&onConsole)||!onConsole
         ||!multiBoolean(session[(__bridge NSString*)kCGSessionLoginDoneKey],&login)||!login
         ||!integer(session[(__bridge NSString*)kCGSessionUserIDKey],&user)||user!=(int64_t)getuid())return nil;
+    id lock=session[@"CGSSessionScreenIsLocked"];if(lock&&(!multiBoolean(lock,&locked)||locked))return nil;
     NSDictionary *console=consoleSetIdentity(session[(__bridge NSString*)kCGSessionConsoleSetKey]);if(!console)return nil;
     SecuritySessionId loginID=noSecuritySession;SessionAttributeBits flags=0;
     if(SessionGetInfo(callerSecuritySession,&loginID,&flags)!=errSecSuccess||loginID==noSecuritySession
         ||loginID==callerSecuritySession||!(flags&sessionHasGraphicAccess)||(flags&(sessionIsRoot|sessionIsRemote)))return nil;
-    id lock=session[@"CGSSessionScreenIsLocked"];
-    if(!lock)*state=LWMultiLockAbsent;
-    else if(!multiBoolean(lock,&locked))return nil;
-    else if(locked){*state=LWMultiLocked;return nil;}
-    else *state=LWMultiUnlocked;
     return @{@"login":@(loginID),@"user":@(user),@"console":console};
 }
-static NSDictionary *multiAuthority(LWMultiReadApis apis,pid_t pid,LWMultiLockState *state) {
-    NSDictionary *gui=multiForeground(state);if(!gui)return nil;
-    NSString *boot=bootEpoch();NSDictionary *server=windowServerEpoch(pid);uint32_t connection=apis.connection();
-    LWMultiLockState afterState=LWMultiLockInvalid;NSDictionary *after=multiForeground(&afterState);
-    if(!boot||!server||!connection||![gui isEqual:after]||*state!=afterState){*state=LWMultiLockInvalid;return nil;}
+// Who owns the screen right now. Only the system picture needs this proof, live windows are shown without it.
+static NSDictionary *multiAuthority(LWMultiReadApis apis,pid_t pid) {
+    NSDictionary *gui=pid>0?multiForeground():nil;if(!gui)return nil;
+    NSString *boot=bootEpoch();NSDictionary *server=windowServerEpoch(pid);uint32_t connection=apis.connection?apis.connection():0;
+    if(!boot||!server||!connection)return nil;
     return @{@"boot":boot,@"gui":gui,@"windowserver":server,@"connection":@(connection)};
 }
-static NSString *multiSpaceUUID(id raw) {
-    if(![raw isKindOfClass:[NSString class]])return nil;
-    if([raw length]==0)return @""; // raw empty is observational only
-    // Canonical identity is parsed separately. Preserve exact observed spelling
-    // so old raw-key assignments are never silently remapped to this Space.
-    return multiUUID(raw)?raw:nil;
-}
-static NSString *multiKind(id raw) {
-    int64_t n=-1;if(!integer(raw,&n))return nil;
-    if(n==0)return @"user";if(n==2)return @"system";if(n==4)return @"fullscreen";
-    return nil; // never coerce unknown type to User
-}
-static NSDictionary *multiSpace(id object,BOOL current) {
+static NSDictionary *multiSpace(id object) {
     if(![object isKindOfClass:[NSDictionary class]])return nil;
-    NSDictionary *row=object;int64_t n=0;NSString *uuid=multiSpaceUUID(row[@"uuid"]);
-    if(!uuid||!integer(row[@"id64"],&n)||n<=0)return nil;
-    NSString *kind=row[@"type"]?multiKind(row[@"type"]):nil;
-    if((!current||row[@"type"])&&!kind)return nil;
-    id type=kind?(id)kind:[NSNull null];return @{@"raw_uuid":uuid,@"space_number":@(n),@"kind":type};
+    NSDictionary *row=object;int64_t n=0,type=0;NSString *uuid=row[@"uuid"];
+    if(![uuid isKindOfClass:[NSString class]]||!integer(row[@"id64"],&n)||n<=0)return nil;
+    // The first desktop of a display has an empty name. The spelling stays as observed, saved wallpapers use it as a key.
+    if(uuid.length&&!multiUUID(uuid))return nil;
+    if(row[@"type"]&&!integer(row[@"type"],&type))return nil;
+    return @{@"raw_uuid":uuid,@"space_number":@(n),@"kind":type==0?@"user":type==4?@"fullscreen":@"system"};
 }
+// The desktops of a display in the order of Mission Control, or nil while the current one is not among them.
 static NSDictionary *multiTopology(NSDictionary *display) {
-    NSArray *spaces=display[@"Spaces"];
-    if(![spaces isKindOfClass:[NSArray class]]||spaces.count==0||spaces.count>LW_MULTI_MAX_SPACES)return nil;
-    NSDictionary *current=multiSpace(display[@"Current Space"],YES);if(!current)return nil;
-    NSMutableDictionary *byNumber=[NSMutableDictionary dictionary];NSMutableSet *uuids=[NSMutableSet set];
+    NSArray *spaces=display[@"Spaces"];NSDictionary *current=multiSpace(display[@"Current Space"]);
+    if(![spaces isKindOfClass:[NSArray class]]||!current)return nil;
+    NSMutableArray *rows=[NSMutableArray arrayWithCapacity:spaces.count];NSMutableSet *known=[NSMutableSet set];BOOL found=NO;
     for(id object in spaces){
-        NSDictionary *row=multiSpace(object,NO);if(!row)return nil;
-        NSNumber *number=row[@"space_number"];NSString *uuid=row[@"raw_uuid"];
-        NSString *canonical=[uuid length]?multiUUID(uuid):nil;
-        if(byNumber[number]||(canonical&&[uuids containsObject:canonical]))return nil;
-        if(canonical)[uuids addObject:canonical];
-        byNumber[number]=row;
+        NSDictionary *row=multiSpace(object);if(!row)continue;
+        NSString *name=[row[@"raw_uuid"] lowercaseString];
+        if([known containsObject:row[@"space_number"]]||[known containsObject:name])continue;
+        [known addObject:row[@"space_number"]];[known addObject:name];[rows addObject:row];
+        if([row[@"space_number"] isEqual:current[@"space_number"]])found=YES;
     }
-    NSDictionary *matched=byNumber[current[@"space_number"]];
-    if(!matched||![matched[@"raw_uuid"] isEqual:current[@"raw_uuid"]]
-        ||(current[@"kind"]!=[NSNull null]&&![current[@"kind"] isEqual:matched[@"kind"]]))return nil;
-    NSMutableArray *ordered=[NSMutableArray arrayWithCapacity:spaces.count];
-    for(NSNumber *number in [[byNumber allKeys] sortedArrayUsingSelector:@selector(compare:)])[ordered addObject:byNumber[number]];
-    return @{@"current":current,@"spaces":ordered};
+    return found?@{@"current":current[@"space_number"],@"spaces":rows}:nil;
 }
-// Never omit an invalid peer/Space row. Require the exact complete set.
-static NSArray *multiSnapshot(LWMultiReadApis apis,NSDictionary *authority,NSArray *physical) {
-    CFArrayRef raw=apis.spaces([authority[@"connection"] unsignedIntValue]);if(!raw)return nil;
+// Desktops by display. "Main" stands for all displays while they do not have separate Spaces.
+static NSDictionary *multiTopologies(LWMultiReadApis apis) {
+    uint32_t connection=apis.connection?apis.connection():0;
+    CFArrayRef raw=connection&&apis.spaces?apis.spaces(connection):NULL;if(!raw)return nil;
     if(CFGetTypeID(raw)!=CFArrayGetTypeID()){CFRelease(raw);return nil;}
-    NSArray *entries=CFBridgingRelease(raw);if(entries.count!=physical.count||entries.count>LW_MULTI_MAX_DISPLAYS)return nil;
-    NSMutableDictionary *known=[NSMutableDictionary dictionary],*found=[NSMutableDictionary dictionary];
-    for(NSDictionary *row in physical)known[row[@"physical_uuid"]]=row;
-    for(id object in entries){
-        if(![object isKindOfClass:[NSDictionary class]])return nil;
-        NSDictionary *entry=object;NSString *uuid=multiUUID(entry[@"Display Identifier"]);
-        if(!uuid||!known[uuid]||found[uuid])return nil;
-        NSDictionary *topology=multiTopology(entry);if(!topology)return nil;found[uuid]=topology;
+    NSMutableDictionary *found=[NSMutableDictionary dictionary];
+    for(id object in (NSArray *)CFBridgingRelease(raw)){
+        if(![object isKindOfClass:[NSDictionary class]])continue;
+        id name=object[@"Display Identifier"];NSString *key=[name isEqual:@"Main"]?name:multiUUID(name);
+        NSDictionary *topology=key&&!found[key]?multiTopology(object):nil;if(topology)found[key]=topology;
     }
-    if(found.count!=known.count)return nil;
-    NSMutableArray *result=[NSMutableArray arrayWithCapacity:physical.count];
-    for(NSDictionary *row in physical)[result addObject:@{@"physical":row,@"topology":found[row[@"physical_uuid"]]}];
-    return result;
+    return found;
 }
-static int multiRefused(NSString *reason,LWDefaultBuffer *out) {
-    return output(@{@"status":@"refused",@"reason":reason,@"legacy":[NSNull null]},out);
-}
-// Exact missing lock key, positive GUI/owner + boot/WindowServer/CGS epoch,
-// and repeat physical/authority bracket. Never grants new renderer/pin/target.
-static int multiLegacyWitness(LWMultiReadApis apis,pid_t pid,NSArray *physical,NSDictionary *before,LWDefaultBuffer *out) {
-    if(physical.count==1){
-        LWMultiLockState middle=LWMultiLockInvalid,after=LWMultiLockInvalid;NSString *reason=nil;
-        NSDictionary *first=multiAuthority(apis,pid,&middle);
-        NSArray *second=multiPhysical(&reason);NSDictionary *last=multiAuthority(apis,pid,&after);
-        if(middle==LWMultiLockAbsent&&after==LWMultiLockAbsent&&[before isEqual:first]
-            &&[before isEqual:last]&&[physical isEqual:second]){
-            NSDictionary *legacy=@{@"physical":physical[0],@"authority":before,@"lock":@"absent"};
-            return output(@{@"status":@"refused",@"reason":@"lock-unverified",@"legacy":legacy},out);
-        }
-        return multiRefused(@"snapshot-changed",out);
-    }
-    return multiRefused(@"lock-unverified",out);
-}
+
 int lw_multi_display_snapshot(int32_t pid,LWDefaultBuffer *out) {
     @autoreleasepool {@try {
         if(!NSThread.isMainThread)return 0;
-        NSString *reason=nil;NSArray *physical=multiPhysical(&reason);
-        if(!physical)return multiRefused(reason?:@"display-unverified",out);
-        LWMultiReadApis apis={0};
-        if(!multiLoadReadApis(&apis))return multiRefused(@"topology-unverified",out);
-        LWMultiLockState lock=LWMultiLockInvalid;
-        NSDictionary *before=multiAuthority(apis,pid,&lock);
-        if(lock==LWMultiLocked)return multiRefused(@"locked-session",out);
-        if(!before)return multiRefused(@"authority-unverified",out);
-        if(lock==LWMultiLockAbsent)return multiLegacyWitness(apis,pid,physical,before,out);
-        if(lock!=LWMultiUnlocked)return multiRefused(@"authority-unverified",out);
-        NSArray *first=multiSnapshot(apis,before,physical);
-        if(!first)return multiRefused(@"topology-unverified",out);
-        LWMultiLockState middleLock=LWMultiLockInvalid;
-        NSDictionary *middle=multiAuthority(apis,pid,&middleLock);NSArray *again=multiPhysical(&reason);
-        if(middleLock!=LWMultiUnlocked||![before isEqual:middle]||![physical isEqual:again])return multiRefused(@"snapshot-changed",out);
-        NSArray *second=multiSnapshot(apis,middle,again);LWMultiLockState afterLock=LWMultiLockInvalid;
-        NSDictionary *after=multiAuthority(apis,pid,&afterLock);
-        NSArray *finalPhysical=multiPhysical(&reason);LWMultiLockState finalLock=LWMultiLockInvalid;
-        NSDictionary *finalAuthority=multiAuthority(apis,pid,&finalLock);
-        if(afterLock!=LWMultiUnlocked||finalLock!=LWMultiUnlocked||![first isEqual:second]
-            ||![before isEqual:after]||![physical isEqual:finalPhysical]||![before isEqual:finalAuthority])
-            return multiRefused(@"snapshot-changed",out);
-        id single=physical.count==1?physical[0]:[NSNull null];
-        return output(@{@"status":@"snapshot",@"authority":before,@"displays":first,@"single":single},out);
+        LWMultiReadApis apis=multiReadApis();NSDictionary *before=multiAuthority(apis,pid);
+        NSArray *screens=multiScreens();NSDictionary *topologies=multiTopologies(apis);
+        NSMutableArray *rows=[NSMutableArray arrayWithCapacity:screens.count];
+        for(NSDictionary *screen in screens){
+            NSMutableDictionary *row=[screen mutableCopy];id topology=topologies[screen[@"physical_uuid"]]?:topologies[@"Main"];
+            row[@"topology"]=topology?:[NSNull null];[rows addObject:row];
+        }
+        // Displays that change right now are read again a moment later.
+        if(!rows.count||![screens isEqual:multiScreens()])return 0;
+        id authority=before&&[before isEqual:multiAuthority(apis,pid)]?(id)before:[NSNull null];
+        return output(@{@"authority":authority,@"displays":rows},out);
     }@catch(__unused NSException *e){return 0;}}
 }
