@@ -203,7 +203,8 @@ impl Menu {
         self.mute.setTitle(&NSString::from_str(&if state.muted { strings.get("Unmute") } else { strings.get("Mute") }));
         self.login.setTitle(&NSString::from_str(&strings.get("Launch at login")));
         self.login.setState(if state.launch_at_login { NSControlStateValueOn } else { NSControlStateValueOff });
-        self.updates.setTitle(&NSString::from_str(&strings.get("Check for Updates…")));
+        let updates = crate::ui::updates::check_title(self.root.mtm(), "Check for Updates…");
+        self.updates.setTitle(&NSString::from_str(&strings.get(updates)));
         self.quit.setTitle(&NSString::from_str(&strings.get("Quit LiveWall")));
     }
 

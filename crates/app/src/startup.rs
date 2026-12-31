@@ -7,18 +7,21 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use livewall::{
-    App, BindOutcome, ControlLock, Event, LegacyRecoveryRequired, Paths, Strings, cleanup, install, post, prepare,
-    proto, select_language, serve, ui, updater, with,
+    App, BindOutcome, ControlLock, Event, Notice, Paths, Refusal, Strings, Words, cleanup, install, ordinary_start,
+    post, prepare, proto, select_language, serve, ui, updater, with,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply,
+};
 use objc2_foundation::{NSArray, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 
 static SOCKET_PATH: OnceLock<PathBuf> = OnceLock::new();
+static NOTICES: OnceLock<Vec<Notice>> = OnceLock::new();
 
 // This source is compiled into both distinct binaries. Each entry constructs
 // only its own variant; neither can silently fall back to the other.
@@ -45,7 +48,7 @@ impl Mode {
                 if livewall::staging_active() {
                     return Err(std::io::Error::other("staging capability cannot enter production startup"));
                 }
-                Ok((Paths::detect(), proto::socket_path()))
+                Ok((Paths::detect().follow_link()?, proto::socket_path()))
             }
             #[cfg(feature = "staging-support")]
             Self::Staging(profile) => {
@@ -109,37 +112,16 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            #[cfg(feature = "staging-support")]
-            if *self.ivars() {
-                // A target relaunch must prove the exact durable installation
-                // before enabling the staging updater again. Unknown holds
-                // remain read-only; there is never a production fallback.
-                match livewall::complete_staging_install() {
-                    Ok(cleared) => {
-                        if cleared {
-                            match livewall::staging::record_completion_receipt() {
-                                Ok(()) => tracing::info!(
-                                    "Verified staging target cleared the durable installation reservation"
-                                ),
-                                Err(error) => {
-                                    tracing::warn!(%error,"verified staging completion receipt could not be retained");
-                                }
-                            }
-                        }
-                        if let Err(reason) = updater::start_staging(self.mtm()) {
-                            tracing::warn!(%reason,"isolated staging updater unavailable");
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error,"isolated staging install remains unresolved"),
-                }
-                ui::launched();
-                return;
-            }
-            match livewall::review_production_install() {
-                Ok(()) => updater::start(self.mtm()),
-                Err(error) => tracing::warn!(%error,"Production update installation remains unresolved"),
-            }
+            livewall::settle_update(self.mtm());
             ui::launched();
+            if let Some(notices) = NOTICES.get().filter(|_| may_ask(*self.ivars())) {
+                notices.iter().for_each(ui::tell);
+            }
+        }
+
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _notification: &NSNotification) {
+            ui::became_active();
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
@@ -181,139 +163,115 @@ impl Delegate {
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "keep the ordered startup checks, socket ownership, App installation and runtime shutdown visibly in one path"
-)]
+/// Why the start failed, and whether another try in this process makes sense.
+struct Failure {
+    refusal: Refusal,
+    again: bool,
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        Self { refusal, again: true }
+    }
+}
+
+fn unable(error: impl std::fmt::Display) -> Failure {
+    Refusal::Start(error.to_string()).into()
+}
+
 pub(super) fn run(mode: &Mode) -> ExitCode {
     init_logging(mode.isolated());
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::error!("must run on the main thread");
         return ExitCode::FAILURE;
     };
-
-    let (paths, socket_path) = match mode.paths() {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::error!(%error,"startup identity unavailable");
+    loop {
+        // By now the folder and the socket are free again: `lwctl` must not wait for an answer to the alert.
+        let failure = match start(mode, mtm) {
+            Ok(code) => return code,
+            Err(failure) => failure,
+        };
+        tracing::error!(error = %failure.refusal, "LiveWall did not start");
+        if !may_ask(mode.isolated()) || !ask_again(mtm, &failure) {
             return ExitCode::FAILURE;
         }
-    };
+    }
+}
+
+/// Tests and starts with a folder of their own only write to the log.
+fn may_ask(isolated: bool) -> bool {
+    !isolated && !cfg!(any(test, feature = "test-support")) && ordinary_start()
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the ordered startup checks, socket ownership, App installation and runtime shutdown visibly in one path"
+)]
+fn start(mode: &Mode, mtm: MainThreadMarker) -> Result<ExitCode, Failure> {
+    let (paths, socket_path) = mode.paths().map_err(|error| Refusal::storage(Paths::detect().control_dir(), error))?;
+    let refused = |error| Failure::from(Refusal::storage(paths.control_dir(), error));
     let control = match ControlLock::acquire(paths.control_dir()) {
         Ok(lock) => Arc::new(lock),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             if running_socket(&socket_path) {
                 println!("already running");
-                return ExitCode::SUCCESS;
+                return Ok(ExitCode::SUCCESS);
             }
-            tracing::error!("LiveWall data directory is already in use by another process.");
-            return ExitCode::FAILURE;
+            return Err(Refusal::InUse.into());
         }
-        Err(error) => {
-            tracing::error!(%error, "cannot acquire LiveWall data directory owner lock");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return Err(refused(error)),
     };
-    if let Err(error) = mode.verify() {
-        tracing::error!(%error,"isolated startup identity changed");
-        return ExitCode::FAILURE;
-    }
+    mode.verify().map_err(refused)?;
     let _ = SOCKET_PATH.set(socket_path.clone());
 
     let listener = match prepare(&socket_path) {
         Ok(BindOutcome::Bound(listener)) => listener,
         Ok(BindOutcome::AlreadyRunning) => {
             println!("already running");
-            return ExitCode::SUCCESS;
+            return Ok(ExitCode::SUCCESS);
         }
-        Err(error) => {
-            tracing::error!(%error, socket = %socket_path.display(), "cannot bind socket");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return Err(unable(format!("{}: {error}", socket_path.display()))),
     };
     let _socket_guard = SocketGuard(socket_path.clone());
-    let startup = match mode.bootstrap(&control, &paths) {
-        Ok(startup) => startup,
-        Err(error) => {
-            if error
-                .get_ref()
-                .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<LegacyRecoveryRequired>)
-            {
-                tracing::error!(%error, "Legacy profile initialization refused; recovery evidence was retained.");
-                // The ordinary GUI owner gets a fixed refusal before the
-                // App, Engine, workers, cleanup or native desktop setters run.
-                // Isolated and test-support invocations never open this modal.
-                if !mode.isolated()
-                    && !cfg!(any(test, feature = "test-support"))
-                    && control.verified_default_profile_for_notice()
-                {
-                    show_legacy_recovery_notice(mtm);
-                }
-            } else {
-                tracing::error!(%error, "LiveWall storage is unavailable; reconnect the configured media volume or restore the original library manifest. No data was reset.");
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(error) = mode.verify() {
-        tracing::error!(%error,"isolated startup identity changed");
-        return ExitCode::FAILURE;
-    }
+    let mut startup = mode.bootstrap(&control, &paths).map_err(refused)?;
+    mode.verify().map_err(refused)?;
+    let mut notices: Vec<_> = startup.notice.take().into_iter().collect();
     let paths = &startup.paths;
     // Production preserves existing cleanup. Staging refuses unsupported
     // journals/scratch during its own guarded bootstrap, never broadly purges.
-    if !mode.isolated() && !startup.update_held() {
+    if !mode.isolated() {
         if let Err(error) = paths.reset_incoming() {
             tracing::warn!(%error, "cannot reset the incoming directory");
         }
         paths.discard_unfinished();
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::error!(%error, "cannot start tokio runtime");
-            return ExitCode::FAILURE;
-        }
-    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(unable)?;
 
     let adopted = {
         let _guard = runtime.enter();
         tokio::net::UnixListener::from_std(listener)
     };
-    let listener = match adopted {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%error, "cannot adopt socket");
-            return ExitCode::FAILURE;
-        }
-    };
+    let listener = adopted.map_err(unable)?;
 
     {
         let _guard = runtime.enter();
         // The menu bar item is created with the App. Without an application object
         // AppKit stops the process on macOS 15 when nothing else has made one before.
         let _ = NSApplication::sharedApplication(mtm);
-        let (app, warnings) = match mode.app(startup, Arc::clone(&control), mtm) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::error!(%error,"App startup refused");
-                return ExitCode::FAILURE;
-            }
-        };
+        let (app, warnings) = mode.app(startup, Arc::clone(&control), mtm).map_err(unable)?;
         install(app);
         for warning in warnings {
             tracing::warn!(%warning, "store");
+            notices.extend(warning.backup.map(|copy| Notice::SettingsLost { copy }));
         }
+        let _ = NOTICES.set(notices);
 
         runtime.spawn(serve(listener));
         runtime.spawn(watch_signals());
 
         ui::show_in_dock(mtm, false);
-        if let Err(error) = ui::install(mtm) {
-            tracing::error!(%error, "cannot build the library window");
-            return ExitCode::FAILURE;
-        }
+        ui::install(mtm).map_err(|error| Failure { again: false, ..unable(error) })?;
         let application = NSApplication::sharedApplication(mtm);
         let delegate = Delegate::new(mtm, mode.isolated());
         application.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -322,25 +280,29 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
 
     cleanup(&socket_path);
     runtime.shutdown_timeout(Duration::from_secs(2));
-    return ExitCode::SUCCESS;
+    return Ok(ExitCode::SUCCESS);
 }
 
-// A startup refusal, not a recovery command. Use the system language rather
-// than opening the old profile's settings; no path or payload enters the UI.
-fn show_legacy_recovery_notice(mtm: MainThreadMarker) {
+// The settings may be what cannot be read, so the language is the one of the system.
+fn ask_again(mtm: MainThreadMarker, failure: &Failure) -> bool {
     let preferred: Vec<_> = NSLocale::preferredLanguages().to_vec().iter().map(ToString::to_string).collect();
     let strings = Strings::new(select_language(None, &preferred));
-    let _application = NSApplication::sharedApplication(mtm);
+    let Words { title, text } = failure.refusal.words(&strings);
+    let application = NSApplication::sharedApplication(mtm);
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(&strings.get("Original wallpaper recovery required")));
-    alert.setInformativeText(&NSString::from_str(&strings.get(
-        "LiveWall could not verify original wallpaper recovery for an older or incompletely initialized profile. The library, media and recovery journal have not been reset. Preserve the original app, profile and verified backup. Do not delete the journal or consider quitting an older release proof of restoration. Seek supervised recovery before upgrading.",
-    )));
-    alert.addButtonWithTitle(&NSString::from_str(&strings.get("OK")));
-    let _ = alert.runModal();
+    alert.setMessageText(&NSString::from_str(&title));
+    alert.setInformativeText(&NSString::from_str(&text));
+    if failure.again {
+        alert.addButtonWithTitle(&NSString::from_str(&strings.get("Try Again")));
+    }
+    alert.addButtonWithTitle(&NSString::from_str(&strings.get("Quit LiveWall")));
+    ui::show_in_dock(mtm, true);
+    #[allow(deprecated, reason = "the way the rest of the app comes to the front")]
+    application.activateIgnoringOtherApps(true);
+    let answer = alert.runModal();
+    failure.again && answer == NSAlertFirstButtonReturn
 }
-
 // Preserve the existing second launch behavior without ever binding/unlinking
 // a socket when another process owns the control root.
 fn running_socket(path: &Path) -> bool {

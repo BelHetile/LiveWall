@@ -1735,6 +1735,11 @@ pub fn launched() {
     });
 }
 
+/// Something the user has to know about the start, once the windows are there.
+pub fn tell(notice: &crate::Notice) {
+    dialogs::tell(&notice.words(crate::i18n::table(crate::i18n::active())));
+}
+
 pub fn relocalize() {
     DispatchQueue::main().exec_async(|| {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -1804,6 +1809,26 @@ pub fn relocalize() {
 
 pub fn reopen() {
     later(Ui::open);
+    DispatchQueue::main().exec_async(became_active);
+}
+
+/// The user has come back to `LiveWall`.
+pub fn became_active() {
+    // The window comes to the front first.
+    DispatchQueue::main().exec_async(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            updates::show_offer(mtm);
+        }
+    });
+}
+
+fn window_open() -> bool {
+    UI.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else { return false };
+        slot.as_ref().is_some_and(|ui| {
+            ui.window.isVisible() || ui.settings.as_ref().is_some_and(|settings| settings.window.isVisible())
+        })
+    })
 }
 
 pub(crate) fn open_settings() {

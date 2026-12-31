@@ -7,9 +7,9 @@ use objc2_foundation::NSTimer;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Event;
+use crate::engine::artifacts;
 use crate::engine::multi_live::NativeGate;
 use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
-use crate::engine::artifacts;
 use crate::model::scoped_assignment::DisplayKey;
 use crate::model::{Item, ItemId};
 use crate::paths::Paths;
@@ -386,27 +386,29 @@ impl Desktop {
         let Some(artifacts) = &self.artifacts else {
             return;
         };
-        let state = match artifacts.load_swap::<SwapState>() {
-            Ok(Some(state)) if state.v == SWAP_VERSION => state,
+        let (state, error) = match artifacts.load_swap::<SwapState>() {
             Ok(None) => return,
-            _ => {
-                self.swap_blocked = true;
-                self.last_error = Some(
-                    "Desktop original manifest could not be verified; system wallpaper changes are suspended.".into(),
-                );
-                tracing::warn!("preserving unresolved desktop original manifest");
-                return;
-            }
+            Ok(state) => (state.filter(|state| state.v == SWAP_VERSION), None),
+            Err(error) => (None, Some(error)),
         };
-        let Some(recorded) = rekey_recorded(state.mode, state.surfaces) else {
-            self.swap_blocked = true;
-            self.last_error =
-                Some("Desktop original identities are ambiguous; system wallpaper changes are suspended.".into());
-            tracing::warn!("preserving ambiguous historical desktop original manifest");
+        let Some((mode, recorded)) =
+            state.and_then(|state| Some((state.mode, rekey_recorded(state.mode, state.surfaces)?)))
+        else {
+            match artifacts.set_swap_aside(error.as_ref()) {
+                Ok(copy) => tracing::warn!(?error, copy = %copy.display(), "the original desktop pictures are lost"),
+                Err(cause) => {
+                    self.swap_blocked = true;
+                    self.last_error = Some(
+                        "Desktop original manifest could not be verified; system wallpaper changes are suspended."
+                            .into(),
+                    );
+                    tracing::warn!(?error, %cause, "preserving unresolved desktop original manifest");
+                }
+            }
             return;
         };
         tracing::info!(desktops = recorded.len(), "a previous run did not give the desktop pictures back");
-        self.mode = state.mode;
+        self.mode = mode;
         self.leftover = !recorded.is_empty();
         self.recorded = recorded;
     }
@@ -672,7 +674,9 @@ impl Desktop {
                     return None;
                 }
                 if let Some(path) = ffi::image_path(&config) {
-                    seen.extend(Path::new(&path).canonicalize().ok().and_then(|path| path.into_os_string().into_string().ok()));
+                    seen.extend(
+                        Path::new(&path).canonicalize().ok().and_then(|path| path.into_os_string().into_string().ok()),
+                    );
                     seen.insert(path);
                 }
             }
@@ -688,12 +692,6 @@ impl Desktop {
 
     pub fn settled(&self) -> bool {
         return self.pending.is_empty() && !self.static_lane.held();
-    }
-
-    /// Inert reopened production holds have no in-memory desktop effects.
-    /// Their durable evidence is checked separately through the App owner lock.
-    pub(super) fn update_restore_memory_clear(&self) -> bool {
-        self.inert || (!self.swap_blocked && self.recorded.is_empty() && self.applied.is_empty())
     }
 
     /// Installation must not begin while an already-issued native setter is
@@ -747,8 +745,10 @@ impl Desktop {
             let original = match self.mode {
                 Mode::PerSpace => {
                     // Without something to go back to the desktop is left alone.
-                    let config = self.api.copy(target.display_id, &target.space).filter(|config| !ffi::is_empty(config));
-                    let Some((url, encoded)) = config.and_then(|config| Some((ffi::image_path(&config), ffi::encode(&config)?)))
+                    let config =
+                        self.api.copy(target.display_id, &target.space).filter(|config| !ffi::is_empty(config));
+                    let Some((url, encoded)) =
+                        config.and_then(|config| Some((ffi::image_path(&config), ffi::encode(&config)?)))
                     else {
                         continue;
                     };
@@ -856,13 +856,7 @@ impl Desktop {
         let tries = self.pending.get(&surface).filter(|last| last.still == still).map_or(1, |last| last.tries);
         self.pending.insert(
             surface,
-            Pending {
-                display_id: target.display_id,
-                space: target.space.clone(),
-                still,
-                sent: Instant::now(),
-                tries,
-            },
+            Pending { display_id: target.display_id, space: target.space.clone(), still, sent: Instant::now(), tries },
         );
     }
 
@@ -1022,7 +1016,8 @@ impl Desktop {
                     && display.desktops().any(|desktop| desktop.raw_uuid == original.space && display.shows(desktop))
             });
             return if in_front { Whereabouts::Here(original.display_id) } else { Whereabouts::Unknown };
-        }        let display = original.display_uuid.as_deref().and_then(DisplayKey::parse);
+        }
+        let display = original.display_uuid.as_deref().and_then(DisplayKey::parse);
         displays.whereabouts(&original.space, display.as_ref(), original.display_id)
     }
 
@@ -1034,9 +1029,7 @@ impl Desktop {
                 .and_then(ffi::decode)
                 .filter(|config| !ffi::is_empty(config))
                 .is_some_and(|config| self.api.set(display, &config, &original.space)),
-            Mode::Screen => {
-                original.url.as_deref().is_some_and(|path| ffi::screen_set(mtm, display, path).is_ok())
-            }
+            Mode::Screen => original.url.as_deref().is_some_and(|path| ffi::screen_set(mtm, display, path).is_ok()),
         }
     }
     pub(super) fn surface_key(&self, target: &Target) -> String {
@@ -1392,27 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_memory_restore_debt_is_distinct_from_inert_hold() {
-        let mut desktop =
-            Desktop::with_api(ffi::DesktopApi::disabled(), Mode::PerSpace, Vec::new(), Vec::new(), None, false);
-        assert!(desktop.update_restore_memory_clear());
-        assert!(
-            Desktop::staging().update_restore_memory_clear(),
-            "only the ordinary owner probe then determines readiness"
-        );
-        let mut prior = original("");
-        prior.display_uuid = None;
-        desktop.recorded.insert(String::new(), prior);
-        assert!(!desktop.update_restore_memory_clear());
-        desktop.recorded.clear();
-        desktop.applied.insert("fixture".into(), "/fixture/old.png".into());
-        assert!(!desktop.update_restore_memory_clear());
-        desktop.applied.clear();
-        desktop.swap_blocked = true;
-        assert!(!desktop.update_restore_memory_clear());
-    }
-
-    #[test]
     fn inert_staging_desktop_has_no_native_authority_even_for_exact_nonempty_target() {
         let desktop = Desktop::staging();
         assert!(desktop.unavailable());
@@ -1596,7 +1568,11 @@ mod tests {
         let leftover = Original { url: Some("/data/Stills/old.png".into()), ..original("S1") };
         let recorded = BTreeMap::from([("S1".to_string(), leftover), ("S2".to_string(), original("S2"))]);
         let restored = restore_list(&recorded, &owned);
-        assert_eq!(restored.into_keys().collect::<Vec<_>>(), ["S2"], "the picture on screen stays instead of an old still");
+        assert_eq!(
+            restored.into_keys().collect::<Vec<_>>(),
+            ["S2"],
+            "the picture on screen stays instead of an old still"
+        );
     }
 }
 

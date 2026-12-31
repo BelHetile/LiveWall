@@ -577,11 +577,6 @@ define_class!(
             super::updates::check(self.mtm());
         }
 
-        #[unsafe(method(reviewUpdateRecovery:))]
-        fn review_update_recovery(&self, sender: &NSButton) {
-            super::dialogs::review_update_recovery(sender);
-        }
-
         #[unsafe(method(automaticUpdateChecks:))]
         fn automatic_update_checks(&self, sender: &NSSwitch) {
             super::updates::toggle(self.mtm(), sender);

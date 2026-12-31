@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::control::ControlLock;
 use crate::engine::{
     desktop::{Mode, names_desktop, setter_space},
+    old_stills::{self, Fate},
     source::Source,
     still,
 };
@@ -128,10 +129,7 @@ impl Artifact {
         }
         match self.kind {
             Kind::Still => {
-                let valid = name.strip_suffix(".png").is_some_and(|stem| {
-                    stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                });
-                if !valid {
+                if !old_stills::is_still(name) {
                     return Err(invalid("Unrecognized owned still filename."));
                 }
             }
@@ -454,35 +452,6 @@ fn load(control: &ControlLock, owner: Uuid) -> io::Result<Ledger> {
     Ok(ledger)
 }
 
-/// Read-only updater admission; even an empty or malformed swap leaf is debt.
-/// The ordinary owner lock must already be held by the caller. No acquisition,
-/// native readback, file decoding/repair, cleanup or reassignment is attempted.
-pub(crate) fn update_restore_debt_clear(control: &ControlLock, paths: &Paths, owner: Uuid) -> io::Result<bool> {
-    if control.root() != paths.control_dir() {
-        return Err(invalid("Desktop original owner does not match the control root."));
-    }
-    update_restore_debt_clear_locked(control, owner)
-}
-
-/// Same read-only proof for callers already holding the exact control lock.
-/// Access only the fixed ordinary control-root leaf, never discover a profile.
-pub(crate) fn update_restore_debt_clear_locked(control: &ControlLock, owner: Uuid) -> io::Result<bool> {
-    require_native_artifact(crate::staging_active())?;
-    let absent = || {
-        super::restore_debt::exact_absence(
-            || control.verify(),
-            || fs::symlink_metadata(control.root().join("swap-state.json")).map(|_| ()),
-        )
-    };
-    if !absent()? {
-        return Ok(false);
-    }
-    if !load(control, owner)?.restore_debt_clear() {
-        return Ok(false);
-    }
-    absent()
-}
-
 #[derive(Clone)]
 pub(super) struct Store {
     control: Arc<ControlLock>,
@@ -519,6 +488,19 @@ impl Store {
         }
         self.control.verify()?;
         serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other)
+    }
+
+    /// Puts originals nobody can read aside, so that they do not hold up the desktop. A file that was not read at all
+    /// may be fine and stays.
+    pub(super) fn set_swap_aside(&self, error: Option<&io::Error>) -> io::Result<PathBuf> {
+        require_native_artifact(crate::staging_active())?;
+        if let Some(code) = error.and_then(io::Error::raw_os_error) {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        self.control.verify()?;
+        let copy = crate::store::damaged_backup(&self.paths.swap_state_file())?;
+        sync_directory(self.control.root())?;
+        Ok(copy)
     }
 
     pub(super) fn save_swap<T: Serialize>(&self, value: &T) -> io::Result<()> {
@@ -868,9 +850,26 @@ impl Store {
         Ok(())
     }
 
+    /// Wallpapers whose replaced file stays only because a release without a ledger may have put it on a desktop.
+    pub(super) fn waiting(&self) -> Vec<ItemId> {
+        load(&self.control, self.owner).map_or_else(
+            |_| Vec::new(),
+            |ledger| {
+                let waits = |record: &&Artifact| record.retired && record.legacy_uncertain;
+                ledger.artifacts.values().filter(waits).map(|record| record.item).collect()
+            },
+        )
+    }
+
+    /// A replaced file that a desktop shows is about to be exchanged. One that merely was not cleaned up yet keeps
+    /// nobody from moving the library: its record names the folder it is in.
     pub(super) fn storage_idle(&self) -> bool {
-        load(&self.control, self.owner)
-            .is_ok_and(|ledger| ledger.artifacts.values().all(|record| !(record.kind == Kind::Media && record.retired)))
+        load(&self.control, self.owner).is_ok_and(|ledger| {
+            ledger
+                .artifacts
+                .iter()
+                .all(|(path, record)| !(record.kind == Kind::Media && record.retired && ledger.leased(path)))
+        })
     }
 
     pub(super) fn is_neutral(&self, path: &str) -> bool {
@@ -909,7 +908,8 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn prepare_privacy(&self, ids: &[ItemId]) -> io::Result<()> {
+    /// `shown` are the files the desktops have now, if that is known for all of them.
+    pub(super) fn prepare_privacy(&self, ids: &[ItemId], shown: Option<&HashSet<String>>) -> io::Result<()> {
         let mut ledger = load(&self.control, self.owner)?;
         if ids.iter().any(|id| ledger.legacy_direct.contains_key(id))
             || ledger
@@ -919,27 +919,15 @@ impl Store {
         {
             return Err(busy());
         }
-        if ids.iter().any(|id| ledger.legacy_ids.contains(id)) {
-            // Opaque pre-ledger hashes cannot be assigned to an old UUID by
-            // guessing. New UUIDs are known not to own these files.
-            for visibility in [Visibility::Public, Visibility::Private] {
-                for entry in fs::read_dir(self.paths.owned_cache_dir(DirKind::Stills, visibility)?)? {
-                    let path = entry?.path();
-                    if path.extension().is_some_and(|ext| ext == "png")
-                        && !(visibility == Visibility::Public
-                            && path.file_name().is_some_and(|name| name == "privacy-hold.png")
-                            && neutral_valid(&path))
-                        && !ledger.artifacts.contains_key(path.to_str().unwrap_or_default())
-                    {
-                        return Err(busy());
-                    }
-                }
-            }
-        }
         // An older release may have left an extra exact UUID or versioned
         // media file. It cannot be made private by only moving today's path.
         // Never delete an untracked historical revision by guessing.
         let library = self.control.transaction_manifest()?;
+        let old = if ids.iter().any(|id| ledger.legacy_ids.contains(id)) {
+            self.old_stills(&ledger, &library, ids, shown)?
+        } else {
+            Vec::new()
+        };
         let current: HashSet<_> = library
             .items
             .iter()
@@ -989,8 +977,67 @@ impl Store {
         if !candidates.is_empty() {
             save(&self.control, &ledger)?;
         }
+        for (path, leaving) in old {
+            if let Err(error) = remove_old_still(&path) {
+                tracing::warn!(%error, "cannot remove an old desktop picture");
+                if leaving {
+                    return Err(busy());
+                }
+            }
+        }
         Ok(())
     }
+
+    /// The pictures of 2.3.0 that no desktop shows, and whether one of these wallpapers is on them.
+    fn old_stills(
+        &self,
+        ledger: &Ledger,
+        library: &Library,
+        ids: &[ItemId],
+        shown: Option<&HashSet<String>>,
+    ) -> io::Result<Vec<(PathBuf, bool)>> {
+        let leaving: HashSet<_> = library
+            .items
+            .iter()
+            .filter(|item| ids.contains(&item.id) && !item.is_external())
+            .flat_map(|item| old_still_names(item, library))
+            .collect();
+        let mut old = Vec::new();
+        for visibility in [Visibility::Public, Visibility::Private] {
+            for entry in fs::read_dir(self.paths.owned_cache_dir(DirKind::Stills, visibility)?)? {
+                let entry = entry?;
+                let path = entry.path();
+                let (Ok(name), Some(text)) = (entry.file_name().into_string(), path.to_str()) else { continue };
+                if !old_stills::is_still(&name) || ledger.artifacts.contains_key(text) {
+                    continue;
+                }
+                let leaving = leaving.contains(&name);
+                match old_stills::fate(shown.map(|shown| shown.contains(text)), leaving) {
+                    Fate::Remove => old.push((path, leaving)),
+                    Fate::Wait => return Err(busy()),
+                    Fate::LeaveAlone => {}
+                }
+            }
+        }
+        Ok(old)
+    }
+}
+
+/// Every name 2.3.0 can have given to a picture of this wallpaper: at the moment chosen for the desktop, at the one
+/// chosen for the lock screen, and a page as it was drawn or as its author shows it.
+fn old_still_names(item: &Item, library: &Library) -> Vec<String> {
+    let modified = fs::metadata(&item.path).map_or(0, |metadata| metadata.mtime());
+    let source = if item.properties.is_empty() {
+        item.path.clone()
+    } else {
+        format!("{}\n{}", item.path, serde_json::to_string(&item.properties).unwrap_or_default())
+    };
+    let lock = library.placement.lock.iter().filter(|lock| lock.item == item.id).map(|lock| f64::from(lock.time));
+    [f64::from(item.still_time), 0.0, still::PAGE_COVER_TIME]
+        .into_iter()
+        .chain(lock)
+        .map(|time| format!("{}.png", still::cache_key(&source, modified, time)))
+        .collect()
 }
 
 fn verify_removal(paths: &Paths, path: &str, record: &Artifact) -> io::Result<bool> {
@@ -1057,17 +1104,30 @@ fn remove_verified(paths: &Paths, path: &str, record: &Artifact) -> io::Result<(
     let parent = Path::new(path).parent().ok_or_else(|| invalid("Artifact directory missing."))?;
     let directory = owned_directory(parent)?;
     if verify_removal(paths, path, record)? {
-        let leaf = Path::new(path).file_name().ok_or_else(|| invalid("Artifact leaf missing."))?;
-        let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(io::Error::other)?;
-        // Anchor deletion to the verified opened parent; never follow a
-        // replaced directory. Same-UID concurrent leaf tampering is not a sandbox.
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        remove_leaf(&directory, Path::new(path))?;
     }
     // Even a previously missing leaf needs durable directory settlement before
     // forgetting attribution; a crash must not resurrect public artwork.
     directory.sync_all()
+}
+
+fn remove_old_still(path: &Path) -> io::Result<()> {
+    require_native_artifact(crate::staging_active())?;
+    let directory = owned_directory(path.parent().ok_or_else(|| invalid("Artifact directory missing."))?)?;
+    proof(path)?;
+    remove_leaf(&directory, path)?;
+    directory.sync_all()
+}
+
+fn remove_leaf(directory: &fs::File, path: &Path) -> io::Result<()> {
+    let leaf = path.file_name().ok_or_else(|| invalid("Artifact leaf missing."))?;
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(io::Error::other)?;
+    // Anchor deletion to the verified opened parent; never follow a
+    // replaced directory. Same-UID concurrent leaf tampering is not a sandbox.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Conversion authority has already committed the new manifest. Transfer the
@@ -1158,6 +1218,21 @@ mod tests {
             space: "space-1".into(),
             default_authority: None,
         }
+    }
+
+    #[test]
+    fn unreadable_original_pictures_are_kept_aside_and_do_not_hold_up_the_desktop() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, control, paths, owner) = fixture();
+        let store = Store::new(Arc::clone(&control), &paths, owner);
+        fs::write(paths.swap_state_file(), b"{bad").unwrap();
+        fs::set_permissions(paths.swap_state_file(), fs::Permissions::from_mode(0o600)).unwrap();
+        let error = store.load_swap::<serde_json::Value>().unwrap_err();
+        assert!(store.set_swap_aside(Some(&io::Error::from_raw_os_error(libc::EIO))).is_err());
+        assert!(paths.swap_state_file().is_file());
+        assert_eq!(fs::read(store.set_swap_aside(Some(&error)).unwrap()).unwrap(), b"{bad");
+        assert!(store.load_swap::<serde_json::Value>().unwrap().is_none());
+        store.save_swap(&serde_json::json!({"fixture": true})).unwrap();
     }
 
     #[test]
@@ -1272,43 +1347,102 @@ mod tests {
         store.record(&active, &source, Visibility::Public, &source.path, None, true).unwrap();
         let first = Uuid::new_v4();
         store.begin(target(), first, Some(active.path.clone()), Some(active.path.clone())).unwrap();
-        assert_eq!(store.prepare_privacy(&[active.id]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(store.prepare_privacy(&[active.id], None).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(&active.path).unwrap(), b"owned media fixture");
         assert!(store.confirm(&target(), first, &active.path).unwrap());
         let next = Uuid::new_v4();
         store.begin(target(), next, None, Some("/foreign-safe.png".into())).unwrap();
         assert!(store.confirm(&target(), next, "/foreign-safe.png").unwrap());
-        store.prepare_privacy(&[active.id]).unwrap();
+        store.prepare_privacy(&[active.id], None).unwrap();
         assert_eq!(fs::read(&active.path).unwrap(), b"owned media fixture");
         assert_eq!(fs::read(foreign).unwrap(), b"foreign sentinel");
     }
 
-    #[test]
-    fn legacy_opaque_still_blocks_only_preledger_ids_and_never_guesses_orphan_revision() {
-        let (_temp, control, paths, owner) = fixture();
-        let legacy = media(&paths);
-        let fresh = media(&paths);
-        let mut old = Library::default();
-        old.items.push(legacy.clone());
-        save(&control, &Ledger::new(owner, &old)).unwrap();
-        let mut library = old;
-        library.items.push(fresh.clone());
+    /// A profile with wallpapers of a release that kept no ledger.
+    fn upgraded(control: &ControlLock, paths: &Paths, owner: Uuid, items: &[&Item]) -> Library {
+        let mut library = Library::default();
+        library.items.extend(items.iter().map(|item| (*item).clone()));
+        save(control, &Ledger::new(owner, &library)).unwrap();
         control.commit(&paths.library_file(), &library).unwrap();
+        library
+    }
+
+    fn old_still(paths: &Paths, name: &str) -> PathBuf {
+        let path = paths.stills_dir().join(name);
+        fs::write(&path, b"picture of 2.3.0").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_picture_left_by_an_older_release_never_blocks_other_wallpapers() {
+        let (_temp, control, paths, owner) = fixture();
+        let (first, second) = (media(&paths), media(&paths));
+        let library = upgraded(&control, &paths, owner, &[&first, &second]);
         let store = Store::new(control.clone(), &paths, owner);
-        let unknown = paths.stills_dir().join(format!("{}.png", "a".repeat(64)));
-        fs::write(&unknown, b"legacy unknown").unwrap();
-        store.clear_known_legacy(&[legacy.id], &HashSet::new()).unwrap();
-        assert_eq!(store.prepare_privacy(&[legacy.id]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        store.prepare_privacy(&[fresh.id]).unwrap();
-        let orphan = paths.wallpapers_dir().join(format!("{}--{}.png", fresh.id, Uuid::new_v4()));
+        store.clear_known_legacy(&[first.id, second.id], &HashSet::new()).unwrap();
+        let picture = old_still(&paths, &old_still_names(&first, &library)[0]);
+        let shown = HashSet::from([picture.to_string_lossy().into_owned()]);
+        for known in [None, Some(&shown)] {
+            store.prepare_privacy(&[second.id], known).unwrap();
+            assert_eq!(store.prepare_privacy(&[first.id], known).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(picture.exists());
+        }
+        let foreign = old_still(&paths, "holiday.png");
+        store.prepare_privacy(&[first.id], Some(&HashSet::new())).unwrap();
+        assert!(!picture.exists() && foreign.exists());
+        assert!(Path::new(&first.path).exists() && Path::new(&second.path).exists());
+    }
+
+    #[test]
+    fn a_picture_nobody_can_name_lets_every_wallpaper_go() {
+        let (_temp, control, paths, owner) = fixture();
+        let item = media(&paths);
+        upgraded(&control, &paths, owner, &[&item]);
+        let store = Store::new(control.clone(), &paths, owner);
+        store.clear_known_legacy(&[item.id], &HashSet::new()).unwrap();
+        let picture = old_still(&paths, &format!("{}.png", "a".repeat(64)));
+        let shown = HashSet::from([picture.to_string_lossy().into_owned()]);
+        store.prepare_privacy(&[item.id], Some(&shown)).unwrap();
+        assert!(picture.exists(), "it is on a desktop");
+        store.prepare_privacy(&[item.id], Some(&HashSet::new())).unwrap();
+        assert!(!picture.exists());
+    }
+
+    #[test]
+    fn unknown_revisions_of_a_wallpaper_are_never_guessed_away() {
+        let (_temp, control, paths, owner) = fixture();
+        let item = media(&paths);
+        upgraded(&control, &paths, owner, &[&item]);
+        let store = Store::new(control.clone(), &paths, owner);
+        store.clear_known_legacy(&[item.id], &HashSet::new()).unwrap();
+        let orphan = paths.wallpapers_dir().join(format!("{}--{}.png", item.id, Uuid::new_v4()));
         fs::write(&orphan, b"unknown prior revision").unwrap();
-        assert_eq!(store.prepare_privacy(&[fresh.id]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(fs::read(unknown).unwrap(), b"legacy unknown");
+        let refused = store.prepare_privacy(&[item.id], Some(&HashSet::new())).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(orphan).unwrap(), b"unknown prior revision");
     }
 
     #[test]
-    fn update_admission_holds_foreign_pending_and_historical_lease_debt() {
+    fn a_rotated_old_picture_does_not_keep_the_library_busy() {
+        let (_temp, control, paths, owner) = fixture();
+        let item = media(&paths);
+        upgraded(&control, &paths, owner, &[&item]);
+        let path = Path::new(&item.path);
+        retire_media(&control, &paths, owner, item.id, None, Visibility::Public, path).unwrap();
+        let store = Store::new(control.clone(), &paths, owner);
+        assert!(path.exists(), "a desktop may still show it");
+        assert!(store.storage_idle());
+        assert_eq!(store.waiting(), [item.id]);
+        store.clear_known_legacy(&store.waiting(), &HashSet::from([item.path.clone()])).unwrap();
+        store.sweep(&HashSet::new()).unwrap();
+        assert!(path.exists() && !store.waiting().is_empty());
+        store.clear_known_legacy(&store.waiting(), &HashSet::new()).unwrap();
+        store.sweep(&HashSet::new()).unwrap();
+        assert!(!path.exists() && store.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_pending_or_confirmed_lease_is_a_debt_and_history_is_not() {
         let owner = Uuid::new_v4();
         let mut ledger = Ledger::new(owner, &Library::default());
         let target = target();
@@ -1336,60 +1470,6 @@ mod tests {
             Some("/fixture/owned.png".into())
         ));
         assert!(!ledger.restore_debt_clear());
-    }
-
-    #[test]
-    fn update_admission_preserves_legacy_malformed_and_aliased_swap_leaves() {
-        let (temp, control, paths, owner) = fixture();
-        let probe = || update_restore_debt_clear(&control, &paths, owner);
-        assert!(probe().unwrap());
-        // Exact v2.3.0 field layout: no physical display UUID. Even a
-        // positive numeric display and matching URL cannot bind a raw-empty token.
-        let old = br#"{"v":1,"mode":"per-space","surfaces":{"":{"space":"","display_id":17,"config":"fixture-opaque","url":"/fixture/original.png","taken_at":"1970-01-01T00:00:00Z"}}}"#;
-        for bytes in [old.as_slice(), br#"{"v":1,"mode":"per-space","surfaces":{}}"#, b"malformed", b""] {
-            fs::write(paths.swap_state_file(), bytes).unwrap();
-            assert!(!probe().unwrap());
-            assert_eq!(fs::read(paths.swap_state_file()).unwrap(), bytes);
-            fs::remove_file(paths.swap_state_file()).unwrap();
-        }
-        fs::create_dir(paths.swap_state_file()).unwrap();
-        assert!(!probe().unwrap());
-        assert!(fs::symlink_metadata(paths.swap_state_file()).unwrap().is_dir());
-        fs::remove_dir(paths.swap_state_file()).unwrap();
-        let other = temp.path().join("unrelated-fixture.json");
-        fs::write(&other, b"sentinel").unwrap();
-        fs::hard_link(&other, paths.swap_state_file()).unwrap();
-        assert!(!probe().unwrap());
-        assert_eq!(fs::read(paths.swap_state_file()).unwrap(), b"sentinel");
-        fs::remove_file(paths.swap_state_file()).unwrap();
-        std::os::unix::fs::symlink(&other, paths.swap_state_file()).unwrap();
-        assert!(!probe().unwrap());
-        assert_eq!(fs::read_link(paths.swap_state_file()).unwrap(), other);
-        assert_eq!(fs::read(&other).unwrap(), b"sentinel");
-        fs::remove_file(paths.swap_state_file()).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("nonexistent-fixture"), paths.swap_state_file()).unwrap();
-        assert!(!probe().unwrap(), "dangling links are present, not absence");
-        fs::remove_file(paths.swap_state_file()).unwrap();
-        assert!(probe().unwrap());
-        // Wrong control path/owner never infer absence.
-        assert!(update_restore_debt_clear(&control, &Paths::at(temp.path().join("foreign")), owner).is_err());
-        assert!(update_restore_debt_clear(&control, &paths, Uuid::new_v4()).is_err());
-        fs::remove_file(control.root().join("artifacts.json")).unwrap();
-        assert!(probe().is_err());
-    }
-
-    #[test]
-    fn update_admission_checks_durable_foreign_pending_without_mutation() {
-        let (_temp, control, paths, owner) = fixture();
-        let target = target();
-        let token = Uuid::new_v4();
-        let store = Store::new(control.clone(), &paths, owner);
-        store.begin(target.clone(), token, None, Some("/fixture/original.png".into())).unwrap();
-        let prior = fs::read(control.root().join("artifacts.json")).unwrap();
-        assert!(!update_restore_debt_clear(&control, &paths, owner).unwrap());
-        assert_eq!(fs::read(control.root().join("artifacts.json")).unwrap(), prior);
-        assert!(store.confirm(&target, token, "/fixture/original.png").unwrap());
-        assert!(update_restore_debt_clear(&control, &paths, owner).unwrap());
     }
 
     #[test]

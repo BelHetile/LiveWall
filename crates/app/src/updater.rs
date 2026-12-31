@@ -155,17 +155,14 @@ define_class!(
         }
 
         #[unsafe(method(updater:mayPerformUpdateCheck:error:))]
-        fn may_check(&self, _updater: &AnyObject, check: isize, error: *mut *mut NSError) -> bool {
-            if let Err(reason) = self.ivars().gate.begin(check) {
-                driver::set_error(error, reason);
-                return false.into();
-            }
+        fn may_check(&self, _updater: &AnyObject, _check: isize, _error: *mut *mut NSError) -> bool {
+            self.ivars().gate.begin();
             true
         }
 
         #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
-        fn may_offer(&self, _updater: &AnyObject, item: &AnyObject, check: isize, error: *mut *mut NSError) -> bool {
-            if let Err(reason) = self.ivars().gate.validate_offer(item, check) {
+        fn may_offer(&self, _updater: &AnyObject, item: &AnyObject, _check: isize, error: *mut *mut NSError) -> bool {
+            if let Err(reason) = self.ivars().gate.validate_offer(item) {
                 driver::set_error(error, reason);
                 return false.into();
             }
@@ -173,8 +170,8 @@ define_class!(
         }
 
         #[unsafe(method(updater:didFinishUpdateCycleForUpdateCheck:error:))]
-        fn finished(&self, _updater: &AnyObject, check: isize, _error: Option<&NSError>) {
-            self.ivars().gate.terminal(check);
+        fn finished(&self, _updater: &AnyObject, _check: isize, _error: Option<&NSError>) {
+            self.ivars().gate.finish();
         }
     }
 );
@@ -241,7 +238,7 @@ fn allowed(mode: Mode, app: &Path, id: &str, feed: &str) -> bool {
         Mode::Production => {
             let profile =
                 std::env::var_os("LIVEWALL_DATA_DIR").is_some() || std::env::var_os("LIVEWALL_SOCKET").is_some();
-            production_allowed(id, profile) && app == Path::new(APP_PATH) && feed == FEED
+            production_allowed(id, profile) && crate::update_identity::product_location(app) && feed == FEED
         }
         #[cfg(feature = "test-support")]
         Mode::DisposableTest => {
@@ -430,7 +427,7 @@ impl Controller {
     }
 
     fn can_check(&self) -> bool {
-        self.gate.checkable() && unsafe { msg_send![&*self.updater, canCheckForUpdates] }
+        unsafe { msg_send![&*self.updater, canCheckForUpdates] }
     }
 
     fn automatically_checks(&self) -> bool {
@@ -447,12 +444,7 @@ impl Controller {
         if !self.can_check() {
             return Err(BUSY);
         }
-        // An existing session may be brought into focus, but this property
-        // is never used as evidence that an external installer terminated.
-        let in_progress: bool = unsafe { msg_send![&*self.updater, sessionInProgress] };
-        if !in_progress {
-            self.gate.ready_for_offer()?;
-        }
+        // Sparkle brings an offer that is already there to the front.
         let () = unsafe { msg_send![&*self.updater, checkForUpdates] };
         Ok(())
     }
@@ -493,6 +485,16 @@ pub fn set_test_install_ready(_mtm: MainThreadMarker, ready: bool) -> bool {
 /// update which Sparkle is finishing after the process has quit.
 pub fn stopping(_mtm: MainThreadMarker) {
     UPDATER.with(Runtime::stop);
+}
+
+/// The updater starts only when the last update is over.
+pub fn waiting(_mtm: MainThreadMarker) -> bool {
+    UPDATER.with(|runtime| !runtime.attempted.get())
+}
+
+/// An update was found by itself and waits for the user to look at it.
+pub fn offer_unseen(_mtm: MainThreadMarker) -> bool {
+    driver::unseen()
 }
 
 pub fn available(_mtm: MainThreadMarker) -> bool {

@@ -18,6 +18,7 @@ use crate::control::{CommitFailure, ControlLock, commit_manifest};
 use crate::model::{Library, MediaRoot};
 use crate::platform::cancel_timer;
 use crate::storage::{self, MigrationPlan, StagedMigration, StorageError};
+use crate::update_plan::{InstallMarker, LastUpdate};
 
 const PLAN_LIFETIME: Duration = Duration::from_mins(10);
 const BUSY: &str = "Wait for imports, downloads, conversion, and previews to finish before moving storage.";
@@ -68,7 +69,6 @@ pub(super) struct StorageControl {
     control: Option<Arc<ControlLock>>,
     owner: Uuid,
     phase: Phase,
-    restore_debt: crate::engine::restore_debt::RestoreDebtLatch,
     planning: Option<Uuid>,
     ready: Option<Ready>,
     job: Option<Running>,
@@ -85,7 +85,6 @@ impl StorageControl {
             control,
             owner,
             phase: Phase::Idle,
-            restore_debt: crate::engine::restore_debt::RestoreDebtLatch::default(),
             planning: None,
             ready: None,
             job: None,
@@ -155,133 +154,17 @@ impl StorageControl {
             && self.ready.is_none()
     }
 
-    #[cfg(feature = "staging-support")]
-    pub(super) fn staging_marker(
-        &self,
-        generation: Uuid,
-        identity: crate::control::UpdateIdentity,
-        staging: crate::control::StagingBinding,
-    ) -> std::io::Result<crate::control::InstallMarker> {
-        Ok(crate::control::InstallMarker::with_staging(
-            self.owner,
-            generation,
-            identity,
-            staging,
-            self.update_documents()?,
-        ))
+    pub(super) fn last_update(&self) -> LastUpdate {
+        self.control.as_ref().map_or(LastUpdate::None, |control| control.last_update())
     }
 
-    pub(super) fn production_binding(
-        &self,
-        image: &crate::update_identity::ProductionImage,
-    ) -> std::io::Result<crate::control::ProductionBinding> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .production_binding(image)
+    pub(super) fn record_install_marker(&self, marker: &InstallMarker) -> std::io::Result<()> {
+        let control = self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?;
+        control.record_install_marker(marker).map_err(|error| error.cause)
     }
 
-    pub(super) fn production_marker(
-        &self,
-        generation: Uuid,
-        identity: crate::control::UpdateIdentity,
-        binding: crate::control::ProductionBinding,
-    ) -> std::io::Result<crate::control::InstallMarker> {
-        Ok(crate::control::InstallMarker::with_production(
-            self.owner,
-            generation,
-            identity,
-            binding,
-            self.update_documents()?,
-        ))
-    }
-
-    pub(super) fn verify_production_recovery_candidate(
-        &self,
-        expected: &crate::control::InstallMarker,
-    ) -> std::io::Result<()> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .verify_production_recovery_candidate(expected, &self.restore_debt)
-    }
-
-    pub(super) fn clear_owner_reviewed_production(
-        &self,
-        approval: super::OwnerReviewedRecovery,
-    ) -> std::io::Result<()> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_owner_reviewed_production(approval, &self.restore_debt)
-    }
-
-    pub(super) fn update_documents(&self) -> std::io::Result<crate::control::UpdateDocuments> {
-        self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing update owner lock."))?.update_documents()
-    }
-
-    pub(super) fn transition_update_marker(
-        &self,
-        expected: &crate::control::InstallMarker,
-        next: &crate::control::InstallMarker,
-    ) -> Result<(), CommitFailure> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| CommitFailure {
-                cause: std::io::Error::other("Missing update owner lock."),
-                replaced: false,
-            })?
-            .transition_install_marker(expected, next, &self.restore_debt)
-    }
-
-    #[cfg(feature = "staging-support")]
-    pub(super) fn update_owner(&self) -> Uuid {
-        self.owner
-    }
-
-    pub(super) fn record_update_marker(&self, marker: &crate::control::InstallMarker) -> Result<(), CommitFailure> {
-        let control = self.control.as_ref().ok_or_else(|| CommitFailure {
-            cause: std::io::Error::other("Missing update owner lock."),
-            replaced: false,
-        })?;
-        control.record_install_marker(marker, &self.restore_debt)
-    }
-
-    pub(super) fn update_marker_matches(&self, expected: Option<&crate::control::InstallMarker>) -> bool {
-        self.control
-            .as_ref()
-            .is_some_and(|control| control.install_marker().is_ok_and(|value| value.as_ref() == expected))
-    }
-
-    #[cfg(feature = "staging-support")]
-    pub(super) fn clear_staging_target(
-        &self,
-        expected: &crate::control::InstallMarker,
-        profile: &crate::staging::VerifiedProfile,
-    ) -> std::io::Result<()> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_staging_target(expected, profile)
-    }
-
-    pub(super) fn clear_update_marker(&self, expected: &crate::control::InstallMarker) -> std::io::Result<()> {
-        self.control
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Missing update owner lock."))?
-            .clear_install_marker(expected, &self.restore_debt)
-    }
-
-    pub(super) fn update_restore_debt_clear(
-        &self,
-        paths: &crate::paths::Paths,
-        staging: bool,
-        memory_clear: bool,
-    ) -> bool {
-        self.restore_debt.permits_update(staging, memory_clear, || {
-            let control = self.control.as_ref().ok_or_else(|| std::io::Error::other("Missing desktop owner lock."))?;
-            crate::engine::artifacts::update_restore_debt_clear(control, paths, self.owner)
-        })
+    pub(super) fn clear_install_marker(&self) -> std::io::Result<()> {
+        self.control.as_ref().map_or(Ok(()), |control| control.clear_install_marker())
     }
 
     pub(super) fn update_journals_clear(&self) -> bool {

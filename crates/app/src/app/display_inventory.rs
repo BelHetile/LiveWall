@@ -15,7 +15,6 @@ const RETRY_SECONDS: [f64; 10] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.
 #[allow(clippy::struct_excessive_bools, reason = "independent states of the app and the screen")]
 pub(super) struct InventoryFacts {
     pub staging: bool,
-    pub install_reserved: bool,
     pub storage_or_recovery: bool,
     pub stopped: bool,
     pub display_asleep: bool,
@@ -35,7 +34,7 @@ pub(crate) enum InventoryAction {
 
 impl InventoryFacts {
     pub fn action(self) -> InventoryAction {
-        if self.staging || self.install_reserved || self.storage_or_recovery || self.stopped {
+        if self.staging || self.storage_or_recovery || self.stopped {
             InventoryAction::Hidden
         } else if self.display_asleep || self.screen_locked || self.screensaver {
             InventoryAction::Keep
@@ -169,23 +168,22 @@ mod tests {
 
     #[test]
     fn the_displays_are_read_only_while_somebody_can_look_at_them() {
-        for mask in 0_u8..128 {
+        for mask in 0_u8..64 {
             let bit = |index: u8| mask & (1 << index) != 0;
             let facts = InventoryFacts {
                 staging: bit(0),
-                install_reserved: bit(1),
-                storage_or_recovery: bit(2),
-                stopped: bit(3),
-                display_asleep: bit(4),
-                screen_locked: bit(5),
-                screensaver: bit(6),
+                storage_or_recovery: bit(1),
+                stopped: bit(2),
+                display_asleep: bit(3),
+                screen_locked: bit(4),
+                screensaver: bit(5),
             };
             let expected = match mask {
                 0 => InventoryAction::Observe,
-                mask if mask & 0b1111 != 0 => InventoryAction::Hidden,
+                mask if mask & 0b111 != 0 => InventoryAction::Hidden,
                 _ => InventoryAction::Keep,
             };
-            assert_eq!(facts.action(), expected, "mask {mask:#09b}");
+            assert_eq!(facts.action(), expected, "mask {mask:#08b}");
         }
     }
 

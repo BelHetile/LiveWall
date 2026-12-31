@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt as UnixMetadataExt, OpenOptionsExt, Permissi
 use std::path::{Path, PathBuf};
 
 use crate::model::{Item, ItemKind, MediaRoot};
+use crate::opening::Refusal;
 
 const DIR_MODE: u32 = 0o700;
 pub const CONVERTING: &str = ".optimize.";
@@ -46,32 +47,53 @@ pub enum DirKind {
 pub struct Paths {
     base: PathBuf,
     media: Option<MediaRoot>,
+    /// How the folder is called when it is reached over a link. Earlier releases wrote paths down that way.
+    linked: Option<PathBuf>,
 }
 
 impl Paths {
     pub fn detect() -> Self {
-        return Self { base: data_dir(), media: None };
+        return Self { base: data_dir(), media: None, linked: None };
     }
 
     #[cfg(feature = "staging-support")]
     pub fn for_staging(profile: &crate::staging::VerifiedProfile) -> io::Result<Self> {
         profile.verify_paths()?;
-        Ok(Self { base: profile.data(), media: None })
+        Ok(Self { base: profile.data(), media: None, linked: None })
     }
 
     #[cfg(test)]
     pub fn at(base: PathBuf) -> Self {
-        return Self { base, media: None };
+        return Self { base, media: None, linked: None };
     }
 
     #[must_use]
     pub fn with_media_root(&self, media: Option<&MediaRoot>) -> Self {
-        return Self { base: self.base.clone(), media: media.cloned() };
+        return Self { media: media.cloned(), ..self.clone() };
     }
 
     /// Use the canonical root held by the process owner lock for its whole lifetime.
     pub(crate) fn with_control_root(&self, base: &Path) -> Self {
-        Self { base: base.to_path_buf(), media: self.media.clone() }
+        let linked = if base == self.base { self.linked.clone() } else { Some(self.base.clone()) };
+        Self { base: base.to_path_buf(), media: self.media.clone(), linked }
+    }
+
+    /// The data folder may be a link to another disk. From here on the app works in the folder itself.
+    pub fn follow_link(self) -> io::Result<Self> {
+        if let Some(target) = crate::opening::missing_target(&self.base) {
+            return Err(Refusal::FolderAway(target).into());
+        }
+        if !self.base.is_symlink() {
+            return Ok(self);
+        }
+        let folder = self.base.canonicalize()?;
+        Ok(self.with_control_root(&folder))
+    }
+
+    /// The folder of the pictures and wallpapers under the name earlier releases gave it.
+    pub fn linked_dir(&self, kind: DirKind, visibility: Visibility) -> Option<PathBuf> {
+        let linked = Self { base: self.linked.clone()?, media: None, linked: None };
+        Some(linked.dir_for(kind, visibility))
     }
 
     pub fn control_dir(&self) -> &Path {
@@ -349,35 +371,6 @@ impl Paths {
         return Ok(());
     }
 
-    /// Update holds use an existing verified layout only. No chmod, mkdir,
-    /// scratch cleanup, or fallback to another media root is allowed here.
-    pub(crate) fn verify_update_layout(&self) -> io::Result<()> {
-        if let Some(root) = &self.media {
-            crate::storage::validate_root(root)?;
-        }
-        for dir in [
-            self.base.clone(),
-            self.private_dir(),
-            self.thumbs_dir(),
-            self.stills_dir(),
-            self.dir_for(DirKind::Thumbs, Visibility::Private),
-            self.dir_for(DirKind::Stills, Visibility::Private),
-            self.incoming_dir(),
-            self.private_incoming_dir(),
-            self.media_incoming_dir(),
-            self.tools_dir(),
-            self.icons_dir(),
-        ] {
-            let file = open_real_directory(&dir)?;
-            if dir.canonicalize()? != dir || file.metadata()?.mode() & 0o777 != DIR_MODE {
-                return Err(io::Error::other("Update reservation existing storage layout is invalid."));
-            }
-        }
-        self.owned_media_dir(Visibility::Public)?;
-        self.owned_media_dir(Visibility::Private)?;
-        Ok(())
-    }
-
     pub fn ensure(&self) -> io::Result<()> {
         if let Some(root) = &self.media {
             // Never manufacture a missing configured volume or fall back to an
@@ -470,6 +463,19 @@ fn protect_private(dir: &Path) -> io::Result<()> {
 /// The updater only supports the real logged-in account's default control
 /// directory, never a `HOME`/`LIVEWALL_DATA_DIR` override or a staging profile.
 pub(crate) fn verify_production_control_root(root: &Path) -> io::Result<()> {
+    if crate::update_identity::production_overrides() {
+        return Err(io::Error::other("The production control root could not be verified."));
+    }
+    // The user may keep this very folder on another disk behind a link.
+    let expected = account_home()?.join("Library/Application Support/LiveWall").canonicalize()?;
+    if root != expected {
+        return Err(io::Error::other("The update control root is not the canonical account profile."));
+    }
+    Ok(())
+}
+
+/// The home folder of the account, whatever `HOME` says.
+pub(crate) fn account_home() -> io::Result<PathBuf> {
     use std::ffi::CStr;
     // SAFETY: all pointers refer to owned storage for the duration of the
     // call; pw_dir is consumed within that storage only on success.
@@ -479,15 +485,21 @@ pub(crate) fn verify_production_control_root(root: &Path) -> io::Result<()> {
     let status = unsafe {
         libc::getpwuid_r(libc::geteuid(), &raw mut record, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut result)
     };
-    if status != 0 || result.is_null() || record.pw_dir.is_null() || crate::update_identity::production_overrides() {
-        return Err(io::Error::other("The production control root could not be verified."));
+    if status != 0 || result.is_null() || record.pw_dir.is_null() {
+        return Err(io::Error::other("The home folder of the account is unknown."));
     }
     let home = Path::new(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(record.pw_dir) }.to_bytes()));
-    let expected = home.canonicalize()?.join("Library/Application Support/LiveWall");
-    if !home.is_absolute() || root != expected || expected.canonicalize()? != expected {
-        return Err(io::Error::other("The update control root is not the canonical account profile."));
+    if !home.is_absolute() {
+        return Err(io::Error::other("The home folder of the account is unknown."));
     }
-    Ok(())
+    home.canonicalize()
+}
+
+/// The app was opened by the user, not by a test or with a folder of its own.
+pub fn ordinary_start() -> bool {
+    // SAFETY: no parameters or side effects.
+    let (effective, real) = unsafe { (libc::geteuid(), libc::getuid()) };
+    effective != 0 && effective == real && !crate::update_identity::production_overrides()
 }
 
 fn data_dir() -> PathBuf {
@@ -508,6 +520,10 @@ fn owned_directory(metadata: &fs::Metadata) -> bool {
     return metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() };
 }
 
+fn not_ours(dir: &Path) -> io::Error {
+    io::Error::other(format!("{} is a link or belongs to somebody else", dir.display()))
+}
+
 fn verify_real_directory(file: &fs::File, dir: &Path) -> io::Result<()> {
     let named = fs::symlink_metadata(dir)?;
     let opened = file.metadata()?;
@@ -515,7 +531,7 @@ fn verify_real_directory(file: &fs::File, dir: &Path) -> io::Result<()> {
         || !owned_directory(&opened)
         || directory_identity(&named) != directory_identity(&opened)
     {
-        return Err(io::Error::other("LiveWall directory is not an owned real directory"));
+        return Err(not_ours(dir));
     }
     return Ok(());
 }
@@ -526,7 +542,7 @@ fn check_real_directory(dir: &Path) -> io::Result<bool> {
             open_real_directory(dir)?;
             Ok(true)
         }
-        Ok(_) => Err(io::Error::other("LiveWall directory is not an owned real directory")),
+        Ok(_) => Err(not_ours(dir)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
@@ -596,7 +612,7 @@ mod tests {
 
     fn paths() -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths { base: dir.path().join("data"), media: None };
+        let paths = Paths { base: dir.path().join("data"), media: None, linked: None };
         return (dir, paths);
     }
 
@@ -720,6 +736,26 @@ mod tests {
         paths.discard_unfinished();
         assert!(!place(&optimize).exists() && !place(&rotate).exists());
         assert!(place("a.optimize.mp4").exists() && place("a.mp4").exists() && place("b.web/x.rotating.png").exists());
+    }
+
+    #[test]
+    fn a_linked_data_folder_is_followed_once_and_a_missing_one_is_never_made() {
+        let (temp, _) = paths();
+        let link = temp.path().join("LiveWall");
+        let disk = temp.path().join("disk");
+        std::os::unix::fs::symlink(disk.join("LiveWall"), &link).unwrap();
+        let error = Paths::at(link.clone()).follow_link().unwrap_err();
+        assert_eq!(Refusal::storage(&link, error), Refusal::FolderAway(disk.join("LiveWall")));
+        assert!(!disk.exists());
+
+        fs::create_dir_all(disk.join("LiveWall")).unwrap();
+        let old = |paths: &Paths| paths.linked_dir(DirKind::Stills, Visibility::Public);
+        let followed = Paths::at(link.clone()).follow_link().unwrap();
+        assert_eq!(followed.control_dir(), disk.join("LiveWall").canonicalize().unwrap());
+        followed.ensure().unwrap();
+        assert_eq!(old(&followed), Some(link.join("Stills")));
+        assert_eq!(old(&followed.with_media_root(None)), Some(link.join("Stills")));
+        assert_eq!(old(&Paths::at(disk.join("new")).follow_link().unwrap()), None);
     }
 
     #[test]

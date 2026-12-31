@@ -4,10 +4,9 @@ use std::fmt::Write as _;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use base64::Engine as _;
 use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_foundation::NSBundle;
 use objc2_security::{
@@ -17,9 +16,38 @@ use objc2_security::{
 use sha2::{Digest, Sha256};
 
 const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
-const PRODUCT_PARENT: &str = "/Applications";
-const PRODUCT_APP: &str = crate::updater::APP_PATH;
-const PRODUCT_EXE: &str = "/Applications/LiveWall.app/Contents/MacOS/LiveWall";
+
+/// `LiveWall` updates itself in the Applications folder of the Mac and in the one of the user.
+pub(crate) fn product_location(app: &Path) -> bool {
+    app == Path::new(crate::updater::APP_PATH)
+        || crate::paths::account_home().is_ok_and(|home| app == home.join("Applications/LiveWall.app"))
+}
+
+/// Whether Sparkle is still busy with this app.
+pub(crate) fn helper_running() -> bool {
+    let bundle = NSBundle::mainBundle();
+    let app = PathBuf::from(bundle.bundlePath().to_string());
+    let Some(id) = bundle.bundleIdentifier().map(|id| id.to_string()) else { return false };
+    // SAFETY: without a buffer the call only counts.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Some more may have started in between.
+    let mut pids = vec![0; usize::try_from(count).unwrap_or(0) + 64];
+    let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).unwrap_or(0);
+    // SAFETY: the buffer and its size in bytes.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    pids.into_iter().any(|pid| executable(pid).is_some_and(|path| crate::update_plan::is_helper(&path, &app, &id)))
+}
+
+fn executable(pid: libc::c_int) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    const SIZE: u32 = libc::PROC_PIDPATHINFO_MAXSIZE.cast_unsigned();
+    let mut path = vec![0_u8; SIZE as usize];
+    // SAFETY: the buffer and its size.
+    let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), SIZE) };
+    path.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -150,20 +178,20 @@ pub(crate) fn same_running_image(static_hash: &str, dynamic_hash: Option<&str>) 
 }
 
 /// Exact local production image. No staging, test or user-default feed
-/// override can create this proof. The app inode may change across an install;
-/// its canonical pathname and the enclosing directory identity cannot.
+/// override can create this proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProductionImage {
     pub build: u64,
     pub short_version: String,
     pub cdhash: [u8; 20],
     pub executable: [u8; 32],
-    pub(crate) parent_dev: u64,
-    pub(crate) parent_ino: u64,
-    pub(crate) app_path_sha256: [u8; 32],
-    pub(crate) bundle_id_sha256: [u8; 32],
-    pub(crate) key_sha256: [u8; 32],
-    pub(crate) feed_sha256: [u8; 32],
+}
+
+fn writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: a NUL-terminated path.
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
 }
 
 fn canonical_build(value: &str) -> Option<u64> {
@@ -189,12 +217,13 @@ pub(crate) fn production_image() -> io::Result<ProductionImage> {
     {
         return Err(unavailable());
     }
-    let app = Path::new(PRODUCT_APP);
-    let exe = Path::new(PRODUCT_EXE);
-    let parent = Path::new(PRODUCT_PARENT);
     let bundle = NSBundle::mainBundle();
-    if Path::new(&bundle.bundlePath().to_string()) != app
-        || bundle.executablePath().as_deref().map(ToString::to_string).as_deref() != Some(PRODUCT_EXE)
+    let app = PathBuf::from(bundle.bundlePath().to_string());
+    let (app, exe) = (app.as_path(), app.join("Contents/MacOS/LiveWall"));
+    let exe = exe.as_path();
+    let parent = app.parent().ok_or_else(unavailable)?;
+    if !product_location(app)
+        || bundle.executablePath().is_none_or(|path| Path::new(&path.to_string()) != exe)
         || std::env::current_exe()? != exe
         || app.canonicalize()? != app
         || exe.canonicalize()? != exe
@@ -212,8 +241,9 @@ pub(crate) fn production_image() -> io::Result<ProductionImage> {
     if semver::Version::parse(&short_version).is_err() {
         return Err(unavailable());
     }
-    let key = string(&bundle, "SUPublicEDKey").filter(|key| valid_key(key)).ok_or_else(unavailable)?;
-    let key = base64::engine::general_purpose::STANDARD.decode(key).map_err(io::Error::other)?;
+    if !string(&bundle, "SUPublicEDKey").is_some_and(|key| valid_key(&key)) {
+        return Err(unavailable());
+    }
     let parent_fd = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -223,8 +253,8 @@ pub(crate) fn production_image() -> io::Result<ProductionImage> {
     if !parent_meta.is_dir() || parent_meta.mode() & 0o002 != 0 || !same(&parent_meta, &fs::symlink_metadata(parent)?)
         || !app_meta.is_dir() || app_meta.uid() != uid() || app_meta.mode() & 0o022 != 0
         // The narrow first supported path must be writable without an elevation handoff.
-        || unsafe { libc::access(c"/Applications".as_ptr(), libc::W_OK) } != 0
-        || unsafe { libc::access(c"/Applications/LiveWall.app".as_ptr(), libc::W_OK) } != 0
+        || !writable(parent)
+        || !writable(app)
     {
         return Err(unavailable());
     }
@@ -243,11 +273,5 @@ pub(crate) fn production_image() -> io::Result<ProductionImage> {
         short_version,
         cdhash: crate::control::decode_hex(&static_hash).ok_or_else(unavailable)?,
         executable: crate::control::decode_hex(&executable).ok_or_else(unavailable)?,
-        parent_dev: parent_meta.dev(),
-        parent_ino: parent_meta.ino(),
-        app_path_sha256: Sha256::digest(PRODUCT_APP.as_bytes()).into(),
-        bundle_id_sha256: Sha256::digest(APP_ID.as_bytes()).into(),
-        key_sha256: Sha256::digest(key).into(),
-        feed_sha256: Sha256::digest(FEED.as_bytes()).into(),
     })
 }

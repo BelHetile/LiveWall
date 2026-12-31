@@ -70,6 +70,17 @@ fn damaged_backup_at(path: &Path, stamp: i64) -> io::Result<PathBuf> {
     return Ok(backup);
 }
 
+/// The newest copy `damaged_backup` made of this file.
+pub(crate) fn last_damaged(path: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}-damaged-", path.file_stem()?.to_str()?);
+    let newest = |dir: &Path| {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)).map(|entry| entry.path()).max()
+    };
+    let copy = newest(path.parent()?)?;
+    Some(newest(&copy).unwrap_or(copy))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +188,20 @@ mod tests {
         assert!(!path.exists());
         save(&path, &Settings::default()).expect("restore");
         assert_eq!(load::<Settings>(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn the_newest_copy_of_a_damaged_file_is_found_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("library.json");
+        assert_eq!(last_damaged(&path), None);
+        fs::write(dir.path().join("settings-damaged-9"), b"another file").expect("write fixture");
+        assert_eq!(last_damaged(&path), None);
+        for stamp in [123, 124] {
+            fs::write(&path, stamp.to_string()).expect("write fixture");
+            damaged_backup_at(&path, stamp).expect("recovery");
+        }
+        assert_eq!(fs::read(last_damaged(&path).expect("copy")).unwrap(), b"124");
     }
 
     #[test]

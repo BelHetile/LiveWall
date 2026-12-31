@@ -253,9 +253,7 @@ fn what_a_crash_of_the_last_version_left_is_put_right() {
     let mut test = alone();
     let old = test.paths.stills_dir().join("old.png").to_string_lossy().into_owned();
     let config = |path: &str| ffi::encode(&ffi::still_config(path)).unwrap();
-    let original = |space: &str, path: &str| {
-        serde_json::json!({"space":space,"display_id":1,"config":config(path),"url":path,"taken_at":"2026-01-01T00:00:00Z"})
-    };
+    let original = |space: &str, path: &str| serde_json::json!({"space":space,"display_id":1,"config":config(path),"url":path,"taken_at":"2026-01-01T00:00:00Z"});
     let (first, second) = (String::new(), uuid(12));
     test.store
         .save_swap(&serde_json::json!({"v":1,"mode":"per-space","surfaces":{

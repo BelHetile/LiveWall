@@ -15,8 +15,8 @@ mod display;
 mod multi_live;
 mod node;
 mod occlusion;
+mod old_stills;
 mod report;
-pub(crate) mod restore_debt;
 pub(crate) mod scoped_live;
 pub(crate) mod source;
 mod static_baseline;
@@ -79,14 +79,11 @@ struct Surface {
     item: Option<ItemId>,
 }
 const STAGING_RENDER_WARNING: &str = "Live wallpaper rendering is unavailable in staging.";
-const UPDATE_HOLD_WARNING: &str =
-    "A previous update installation could not be verified. Changes are disabled until update recovery is verified.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effects {
     Native,
     Staging,
-    UpdateHold,
 }
 
 // Independent effect/recovery, window lifetime and privacy flags can co-exist.
@@ -160,21 +157,6 @@ impl Engine {
         Self::with_effects(mtm, paths, owner, Effects::Staging, shared)
     }
 
-    /// Reopened production reservation: do not resolve native adapters or
-    /// recover/apply any desktop state before exact target verification.
-    pub(crate) fn update_hold(
-        mtm: MainThreadMarker,
-        paths: &Paths,
-        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
-        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
-    ) -> Self {
-        Self::with_effects(mtm, paths, owner, Effects::UpdateHold, shared)
-    }
-
-    pub(super) fn update_held(&self) -> bool {
-        self.effects == Effects::UpdateHold
-    }
-
     fn with_effects(
         mtm: MainThreadMarker,
         paths: &Paths,
@@ -191,9 +173,16 @@ impl Engine {
             let topology = cgs.topology(&display.uuid);
             (cgs, display, topology)
         };
-        let private =
+        let linked = |visibility| {
+            [DirKind::Stills, DirKind::Wallpapers]
+                .into_iter()
+                .filter_map(move |kind| paths.linked_dir(kind, visibility))
+        };
+        let mut private =
             vec![paths.control_dir().join("private"), paths.dir_for(DirKind::Wallpapers, Visibility::Private)];
+        private.extend(linked(Visibility::Private));
         let mut owned_paths = private.clone();
+        owned_paths.extend(linked(Visibility::Public));
         owned_paths.extend([
             paths.dir_for(DirKind::Stills, Visibility::Public),
             paths.dir_for(DirKind::Wallpapers, Visibility::Public),
@@ -291,12 +280,6 @@ impl Engine {
             self.suspend_native();
         }
         typed
-    }
-
-    /// Takes every wallpaper off the screen. The next `sync` brings them back.
-    pub(crate) fn take_down(&mut self) {
-        self.suspend_native();
-        self.close_all();
     }
 
     fn close_all(&mut self) {
@@ -425,9 +408,6 @@ impl Engine {
     }
 
     pub fn problem(&self, item: ItemId) -> Option<&str> {
-        if self.update_held() {
-            return Some(UPDATE_HOLD_WARNING);
-        }
         if self.staging_unsupported() {
             return Some(STAGING_RENDER_WARNING);
         }
@@ -468,24 +448,22 @@ impl Engine {
         }
         // Only affirmative readback can settle a lease. A refused operation
         // never changes the desktop, or leaves an indefinite hidden hold.
+        let mut shown = None;
         if !self.staging_unsupported() {
             self.desktop.observe_leases(self.mtm);
             if let Some(displays) = self.multi_live.look(self.mtm) {
                 self.desktop.release_removed(&displays);
-                if let Some(shown) = self.desktop.pictures(&displays) {
-                    self.stills.clear_known_legacy(ids, &shown)?;
-                }
+                shown = self.desktop.pictures(&displays);
             }
         }
-        self.stills.prepare_privacy(ids)
+        if let Some(shown) = &shown {
+            self.stills.clear_known_legacy(ids, shown)?;
+        }
+        self.stills.prepare_privacy(ids, shown.as_ref())
     }
 
     pub fn storage_idle(&self) -> bool {
         !self.desktop.static_baseline_held() && self.stills.idle() && !still::scene_preview_busy()
-    }
-
-    pub(crate) fn update_restore_memory_clear(&self) -> bool {
-        self.desktop.update_restore_memory_clear()
     }
 
     /// Unlike storage relocation, an update must not suspend an issued

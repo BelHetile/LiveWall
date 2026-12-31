@@ -434,7 +434,9 @@ impl Content {
         // revalidates it again, including if an automatic check became busy.
         let available = crate::updater::available(mtm);
         self.updates.setEnabled(available && crate::updater::can_check(mtm));
-        let note = if available { "Check for Updates…" } else { "Updates are not configured for this build." };
+        let title = crate::ui::updates::check_title(mtm, "Check for Updates…");
+        self.updates.setTitle(&widgets::ns(title));
+        let note = if available { title } else { "Updates are not configured for this build." };
         self.updates.setToolTip(Some(&widgets::ns(note)));
         if self.last.borrow().as_ref() == Some(state) {
             return;

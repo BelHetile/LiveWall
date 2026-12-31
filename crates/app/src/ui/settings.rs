@@ -414,7 +414,6 @@ struct SteamRows {
 struct UpdateRows {
     check: Retained<objc2_app_kit::NSButton>,
     automatic: Retained<NSSwitch>,
-    recovery: Option<Retained<objc2_app_kit::NSButton>>,
 }
 
 impl UpdateRows {
@@ -424,20 +423,11 @@ impl UpdateRows {
         // The click handler checks current availability again.
         self.check.setEnabled(preferences.available);
         preferences.apply(&self.automatic);
-        self.sync_recovery();
+        self.sync_offer(mtm);
     }
 
-    fn sync_recovery(&self) {
-        use crate::app::RecoveryReviewAvailability;
-        if let Some(button) = &self.recovery {
-            let state = crate::app::production_recovery_review_availability();
-            button.setEnabled(state == RecoveryReviewAvailability::Review);
-            button.setTitle(&widgets::ns(if state == RecoveryReviewAvailability::Released {
-                "Quit and Reopen"
-            } else {
-                "Review Update Recovery…"
-            }));
-        }
+    fn sync_offer(&self, mtm: MainThreadMarker) {
+        self.check.setTitle(&widgets::ns(super::updates::check_title(mtm, "Check Now…")));
     }
 }
 
@@ -745,7 +735,7 @@ impl Settings {
     }
 
     pub fn sync_runtime(&self) {
-        self.updates.sync_recovery();
+        self.updates.sync_offer(self.window.mtm());
         self.persistence.sync();
         self.screen_integration.sync();
         self.lock_follow.sync();
@@ -1114,10 +1104,9 @@ fn pair(mtm: MainThreadMarker, knob: &Knob) -> Retained<NSView> {
 }
 
 fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, UpdateRows) {
-    use crate::app::RecoveryReviewAvailability;
-    let availability = crate::app::production_recovery_review_availability();
     let preferences = super::updates::Preferences::read(mtm);
-    let check = widgets::compact(mtm, "Check Now…", Some(sel!(checkForUpdates:)), Some(target));
+    let title = super::updates::check_title(mtm, "Check Now…");
+    let check = widgets::compact(mtm, title, Some(sel!(checkForUpdates:)), Some(target));
     check.setEnabled(preferences.available);
     let automatic = NSSwitch::new(mtm);
     automatic.setControlSize(NSControlSize::Small);
@@ -1127,28 +1116,17 @@ fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>,
         automatic.setAction(Some(sel!(automaticUpdateChecks:)));
     }
     preferences.apply(&automatic);
-    let note = if availability != RecoveryReviewAvailability::Hidden {
-        "LiveWall stays read-only during update recovery."
-    } else if preferences.available {
+    let note = if preferences.available {
         "Install updates only after confirmation."
     } else {
         "Updates are not configured for this build."
     };
-    let mut rows = vec![
+    let rows = [
         line(mtm, "Check for Updates", Some(note), &check),
         line(mtm, "Automatically Check for Updates", Some("Check in the background without installing."), &automatic),
     ];
-    // This row is only built for a held production relaunch. Its action merely
-    // starts a local read-only review; the actual confirmation needs fresh proof.
-    let recovery = (availability != RecoveryReviewAvailability::Hidden).then(|| {
-        let button = widgets::compact(mtm, "Review Update Recovery…", Some(sel!(reviewUpdateRecovery:)), Some(target));
-        rows.push(line(mtm, "Update Recovery", Some("LiveWall stays read-only during update recovery."), &button));
-        button
-    });
     let card = form(mtm, "Software Updates", &rows);
-    let controls = UpdateRows { check, automatic, recovery };
-    controls.sync_recovery();
-    return (card, controls);
+    return (card, UpdateRows { check, automatic });
 }
 
 fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General {

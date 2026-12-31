@@ -13,6 +13,7 @@ mod jobs;
 mod media;
 mod menu;
 mod model;
+mod opening;
 mod paths;
 mod platform;
 mod playlist;
@@ -28,16 +29,16 @@ mod tint;
 mod tools;
 pub mod ui;
 mod update_identity;
+mod update_plan;
 pub mod updater;
 
-#[cfg(feature = "staging-support")]
-pub use app::complete_staging_install;
-pub use app::{App, Event, install, post, review_production_install, with};
-pub use control::{ControlLock, LegacyRecoveryRequired, Startup};
+pub use app::{App, Event, install, post, settle_update, with};
+pub use control::{ControlLock, Startup};
 pub use i18n::{Arg, Strings, select_language};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
 pub use model::Language;
-pub use paths::Paths;
+pub use opening::{Notice, Refusal, Words};
+pub use paths::{Paths, ordinary_start};
 #[cfg(feature = "test-support")]
 pub use platform::hotkeys::synthesize_press;
 pub use platform::sound;

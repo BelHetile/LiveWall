@@ -81,11 +81,11 @@ impl Stills {
             .clear_known_legacy(ids, observed)
     }
 
-    pub(super) fn prepare_privacy(&self, ids: &[ItemId]) -> io::Result<()> {
+    pub(super) fn prepare_privacy(&self, ids: &[ItemId], shown: Option<&HashSet<String>>) -> io::Result<()> {
         self.artifacts
             .as_ref()
             .ok_or_else(|| io::Error::other("Artwork lease ledger is unavailable."))?
-            .prepare_privacy(ids)
+            .prepare_privacy(ids, shown)
     }
 
     fn record(
@@ -424,19 +424,11 @@ impl Engine {
     }
 
     pub fn desktop_report(&self, unlocked: bool) -> desktop::DesktopReport {
-        let mut report = self.desktop.report(self.mtm, &self.desktop_targets(), unlocked);
-        if self.update_held() {
-            report.error = Some(super::UPDATE_HOLD_WARNING.into());
-        }
-        return report;
+        return self.desktop.report(self.mtm, &self.desktop_targets(), unlocked);
     }
 
     pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
-        if self.update_held() {
-            Some(super::UPDATE_HOLD_WARNING)
-        } else {
-            self.desktop.identity_warning(&self.desktop_targets())
-        }
+        self.desktop.identity_warning(&self.desktop_targets())
     }
 
     pub fn restore_desktop(&mut self) {
@@ -470,7 +462,22 @@ impl Engine {
     }
 
     fn sweep_stills(&self) {
+        self.release_replaced();
         self.stills.sweep(self.desktop.stills_in_use());
+    }
+
+    /// Lets go of the replaced files of older releases once no desktop shows them.
+    fn release_replaced(&self) {
+        let waiting = self.stills.artifacts.as_ref().map(artifacts::Store::waiting).unwrap_or_default();
+        if waiting.is_empty() {
+            return;
+        }
+        let shown = self.multi_live.look(self.mtm).and_then(|displays| self.desktop.pictures(&displays));
+        if let Some(shown) = shown
+            && let Err(error) = self.stills.clear_known_legacy(&waiting, &shown)
+        {
+            tracing::warn!(%error, "cannot release a replaced wallpaper file");
+        }
     }
 
     fn desktop_stills(&mut self, library: &Library) -> (Vec<Target>, BTreeMap<String, String>) {

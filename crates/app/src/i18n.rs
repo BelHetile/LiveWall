@@ -359,6 +359,7 @@ mod tests {
         ("app/storage_control.rs", include_str!("app/storage_control.rs")),
         ("app/references.rs", include_str!("app/references.rs")),
         ("menu.rs", include_str!("menu.rs")),
+        ("opening.rs", include_str!("opening.rs")),
         ("steam.rs", include_str!("steam.rs")),
         ("ui/actions.rs", include_str!("ui/actions.rs")),
         ("ui/direct_assignment.rs", include_str!("ui/direct_assignment.rs")),

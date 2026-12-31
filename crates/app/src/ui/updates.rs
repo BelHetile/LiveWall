@@ -2,7 +2,7 @@
 
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSMenuItem, NSSwitch};
+use objc2_app_kit::{NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem, NSSwitch};
 
 use crate::ui::{dialogs, widgets};
 use crate::updater;
@@ -15,6 +15,11 @@ enum CheckAvailability {
 }
 
 impl CheckAvailability {
+    fn read(mtm: MainThreadMarker) -> Self {
+        let available = updater::available(mtm);
+        Self::new(available || updater::waiting(mtm), available && updater::can_check(mtm))
+    }
+
     fn new(available: bool, can_check: bool) -> Self {
         match (available, can_check) {
             (false, _) => Self::Unavailable,
@@ -34,10 +39,32 @@ impl CheckAvailability {
 
 // Read the updater when a menu opens, not from the wallpaper polling loop.
 pub(crate) fn menu_enabled(mtm: MainThreadMarker, item: &NSMenuItem) -> bool {
-    let available = updater::available(mtm);
-    let status = CheckAvailability::new(available, available && updater::can_check(mtm));
+    let status = CheckAvailability::read(mtm);
     item.setSubtitle(status.note().map(widgets::ns).as_deref());
     status == CheckAvailability::Ready
+}
+
+/// The usual title, or the news that an update was found.
+pub(crate) fn check_title(mtm: MainThreadMarker, usual: &'static str) -> &'static str {
+    if updater::offer_unseen(mtm) { "● Update Available…" } else { usual }
+}
+
+/// An update was found by itself, or the user has seen it now.
+pub(crate) fn offer_changed() {
+    let _ = crate::app::with(|app| app.update_offer_changed());
+    crate::ui::changed();
+    if let Some(mtm) = MainThreadMarker::new()
+        && NSApplication::sharedApplication(mtm).isActive()
+    {
+        show_offer(mtm);
+    }
+}
+
+/// Brings an update found by itself to the front, when the user is in one of the windows of `LiveWall`.
+pub(super) fn show_offer(mtm: MainThreadMarker) {
+    if updater::offer_unseen(mtm) && crate::ui::window_open() {
+        check(mtm);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

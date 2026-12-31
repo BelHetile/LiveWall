@@ -1055,7 +1055,7 @@ impl App {
     }
 
     fn source_access_open(&self) -> bool {
-        !self.update_recovery_held() && self.verify_staging_paths() && !self.storage_busy()
+        self.verify_staging_paths() && !self.storage_busy()
     }
 
     pub fn source_path_available(&self, id: ItemId) -> bool {

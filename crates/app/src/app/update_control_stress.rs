@@ -78,8 +78,7 @@ impl Oracle {
         }
     }
 
-    fn check(&self, control: &UpdateControl, mask: usize, token: UpdateReservation) {
-        assert_eq!(control.ready(token, facts(mask)), self.active == Some(token) && mask == 0);
+    fn check(&self, control: &UpdateControl, mask: usize) {
         assert_eq!(control.active(), self.active.is_some());
         assert_eq!(
             control.readiness(facts(mask)),
@@ -87,15 +86,9 @@ impl Oracle {
         );
     }
 
-    fn all_facts(&self, control: &UpdateControl, old: UpdateReservation) {
-        // Each observation is read-only. Changed persistence/job facts may
-        // invalidate final Install without dropping its generation or
-        // releasing a prepared helper/terminal action.
+    fn all_facts(&self, control: &UpdateControl) {
         for mask in 0..8 {
-            self.check(control, mask, old);
-            if let Some(active) = self.active {
-                self.check(control, mask, active);
-            }
+            self.check(control, mask);
         }
         assert_eq!(control.active, self.active);
     }
@@ -110,16 +103,16 @@ fn seeded_update_reservation_changes_precedence_and_stale_terminal_ownership() {
     // Exhaustive idle matrix and a forced exact same-state ABA prelude.
     for mask in 1..8 {
         oracle.reserve(&mut control, mask);
-        oracle.all_facts(&control, never_issued);
+        oracle.all_facts(&control);
     }
     oracle.reserve(&mut control, 0);
     let first = oracle.active.unwrap();
-    oracle.all_facts(&control, never_issued);
+    oracle.all_facts(&control);
     oracle.release(&mut control, first);
     oracle.reserve(&mut control, 0);
     let second = oracle.active.unwrap();
     oracle.release(&mut control, first);
-    oracle.all_facts(&control, first);
+    oracle.all_facts(&control);
     assert_eq!(oracle.active, Some(second));
     for step in 0..STEPS {
         let mask = rng.choose(8);
@@ -128,14 +121,13 @@ fn seeded_update_reservation_changes_precedence_and_stale_terminal_ownership() {
         match step % 8 {
             0 => oracle.reserve(&mut control, 0),
             1 => oracle.reserve(&mut control, mask),
-            2 => oracle.check(&control, mask, current_or_foreign),
+            2 => oracle.check(&control, mask),
             3 => oracle.release(&mut control, historical),
             4 => oracle.release(&mut control, never_issued),
-            5 => oracle.check(&control, mask, historical),
-            6 => oracle.release(&mut control, current_or_foreign),
-            _ => oracle.all_facts(&control, historical),
+            5 | 6 => oracle.release(&mut control, current_or_foreign),
+            _ => oracle.all_facts(&control),
         }
-        oracle.all_facts(&control, historical);
+        oracle.all_facts(&control);
         assert_eq!(control.active, oracle.active, "reservation state diverged at step {step}");
     }
     if let Some(active) = oracle.active {
@@ -143,7 +135,6 @@ fn seeded_update_reservation_changes_precedence_and_stale_terminal_ownership() {
     }
     for old in oracle.issued.iter().copied() {
         assert!(!control.release(old));
-        assert!(!control.ready(old, facts(0)));
     }
     assert!(oracle.issued.len() > 64);
     assert_eq!(control.readiness(facts(0)), UpdateReadiness::Ready);
@@ -341,204 +332,5 @@ fn static_baseline_native_routes_cannot_escape_update_or_privacy_recovery_fences
         let request: Request = serde_json::from_str(wire).unwrap();
         assert_eq!(request_allowed(&request), update_read_only);
         assert!(!request.allowed_during_privacy_recovery());
-    }
-}
-
-#[test]
-fn reopened_install_marker_never_grants_new_generation_or_terminal_release() {
-    // Actual durable marker encoding/ownership and publication faults have
-    // separate temp control-root fixtures. This independent runtime oracle
-    // exercises unresolved authority after loading valid markers. A new
-    // process/build by itself never proves the old installer terminal.
-    let owner = Uuid::from_u128(42);
-    let mut previous = UpdateReservation(Uuid::nil());
-    for build in 1..=256u64 {
-        let marker =
-            crate::control::InstallMarker::new(owner, Uuid::from_u128(u128::from(build + 100)), build, build + 1);
-        assert!(marker.valid_for(owner));
-        let current = UpdateReservation(marker.generation);
-        let mut state = UpdateControl::reopened(Some(marker));
-        for mask in 0..8 {
-            assert!(state.active());
-            assert_eq!(state.readiness(facts(mask)), UpdateReadiness::Busy);
-            assert_eq!(state.reserve(facts(mask)), Err(UpdateReadiness::Busy));
-            assert!(!state.ready(current, facts(mask)));
-            assert!(!state.ready(previous, facts(mask)));
-            assert!(!state.release(current));
-            assert!(!state.release(previous));
-            assert_eq!(state.marker, Some(marker));
-        }
-        previous = current;
-    }
-    let mut clean = UpdateControl::reopened(None);
-    let new = clean.reserve(facts(0)).unwrap();
-    assert!(clean.ready(new, facts(0)));
-    assert!(!clean.release(previous));
-    assert!(clean.release(new));
-}
-
-// Schema-2 exact-target proof is a distinct capability from the ordinary
-// runtime reservation. These fixtures never call App completion or touch
-// durable files. The actual ControlLock writer/restart fixtures cover IO.
-#[derive(Clone, Copy)]
-struct TargetObservation {
-    owner: Uuid,
-    binding: crate::control::StagingBinding,
-    build: u64,
-    cdhash: [u8; 20],
-    executable: [u8; 32],
-    documents: crate::control::UpdateDocuments,
-}
-
-impl TargetObservation {
-    fn matches(self, marker: &crate::control::InstallMarker) -> bool {
-        marker.matches_target(self.owner, self.binding, self.build, self.cdhash, self.executable, self.documents)
-    }
-
-    fn mismatch(self, field: usize, identity: crate::control::UpdateIdentity) -> Self {
-        let mut next = self;
-        match field {
-            0 => next.owner = Uuid::nil(),
-            1 => next.build = identity.from_build,
-            2 => next.cdhash = identity.from_cdhash,
-            3 => next.executable = identity.from_executable,
-            4 => next.binding.nonce[0] ^= 1,
-            5 => next.binding.root_dev ^= 1,
-            6 => next.binding.root_ino ^= 1,
-            7 => next.binding.data_dev ^= 1,
-            8 => next.binding.data_ino ^= 1,
-            9 => next.binding.sources_dev ^= 1,
-            10 => next.binding.sources_ino ^= 1,
-            11 => next.binding.key_sha256[0] ^= 1,
-            12 => next.binding.feed_sha256[0] ^= 1,
-            13 => next.documents.library[0] ^= 1,
-            14 => next.documents.settings = next.documents.settings.is_none().then_some([7; 32]),
-            _ => {
-                let mut digest = next.documents.settings.unwrap_or([5; 32]);
-                digest[0] ^= 1;
-                next.documents.settings = Some(digest);
-            }
-        }
-        next
-    }
-}
-
-fn target_fixture(
-    seed: u32,
-    at: usize,
-    rng: &mut Rng,
-) -> (crate::control::InstallMarker, TargetObservation, crate::control::UpdateIdentity) {
-    use crate::control::{InstallMarker, StagingBinding, UpdateDocuments, UpdateIdentity};
-    let owner = Uuid::from_u128(u128::from(seed) + 1);
-    let generation = Uuid::from_u128((u128::from(seed) << 64) | u128::try_from(at + 1).unwrap());
-    let from = if at.is_multiple_of(9) { u64::MAX - 1 } else { u64::try_from(at + 1).unwrap() };
-    let a = u8::try_from(1 + rng.choose(127)).unwrap();
-    let b = a + 128;
-    let identity = UpdateIdentity {
-        from_build: from,
-        target_build: from + 1,
-        from_cdhash: [a; 20],
-        target_cdhash: [b; 20],
-        from_executable: [a; 32],
-        target_executable: [b; 32],
-    };
-    let binding = StagingBinding {
-        nonce: *generation.as_bytes(),
-        root_dev: 11,
-        root_ino: u64::try_from(at * 3 + 1).unwrap(),
-        data_dev: 11,
-        data_ino: u64::try_from(at * 3 + 2).unwrap(),
-        sources_dev: 11,
-        sources_ino: u64::try_from(at * 3 + 3).unwrap(),
-        key_sha256: [a; 32],
-        feed_sha256: [b; 32],
-    };
-    let documents = UpdateDocuments { library: [a; 32], settings: at.is_multiple_of(2).then_some([b; 32]) };
-    let exact = TargetObservation {
-        owner,
-        binding,
-        build: identity.target_build,
-        cdhash: identity.target_cdhash,
-        executable: identity.target_executable,
-        documents,
-    };
-    (InstallMarker::with_staging(owner, generation, identity, binding, documents), exact, identity)
-}
-
-fn tamper_marker(mut marker: crate::control::InstallMarker, tick: usize) -> crate::control::InstallMarker {
-    match tick % 16 {
-        0 => marker.generation = Uuid::nil(),
-        1 => marker.owner = Uuid::nil(),
-        2 => marker.identity = None,
-        3 => marker.staging = None,
-        4 => marker.documents = None,
-        5 => marker.from_build = 0,
-        6 => marker.target_build = marker.from_build,
-        7 => {
-            let identity = marker.identity.as_mut().unwrap();
-            identity.target_executable = identity.from_executable;
-        }
-        8 => {
-            let identity = marker.identity.as_mut().unwrap();
-            identity.target_cdhash = identity.from_cdhash;
-        }
-        9 => marker.staging.as_mut().unwrap().root_dev = 0,
-        10 => {
-            let binding = marker.staging.as_mut().unwrap();
-            binding.data_ino = binding.root_ino;
-        }
-        11 => {
-            let binding = marker.staging.as_mut().unwrap();
-            binding.sources_ino = binding.data_ino;
-        }
-        12 => marker.staging.as_mut().unwrap().nonce = [0; 16],
-        13 => marker.staging.as_mut().unwrap().key_sha256 = [0; 32],
-        14 => marker.documents.as_mut().unwrap().library = [0; 32],
-        _ => marker.documents.as_mut().unwrap().settings = Some([0; 32]),
-    }
-    marker
-}
-
-#[test]
-fn seeded_exact_staging_target_proof_authorized_marker_and_reopen_generation() {
-    use crate::control::InstallMarker;
-    let seed = seed();
-    let mut rng = Rng(seed);
-    let mut previous = UpdateReservation(Uuid::nil());
-    for at in 0..512 {
-        let (reserved, exact, identity) = target_fixture(seed, at, &mut rng);
-        assert!(reserved.valid_for(exact.owner));
-        assert!(identity.valid());
-        assert!(!exact.matches(&reserved), "reserved metadata alone must not authorize target recovery");
-        let authorized = reserved.authorized().expect("exact schema-2 final authorization");
-        assert!(authorized.final_authorized);
-        assert!(authorized.authorized().is_none());
-        assert!(exact.matches(&authorized));
-        for field in 0..16 {
-            assert!(!exact.mismatch(field, identity).matches(&authorized), "wrong target proof field {field}");
-        }
-        // Serializing/reopening preserves the actual authority fields, not
-        // merely the higher build number.
-        let restored: InstallMarker = serde_json::from_slice(&serde_json::to_vec(&authorized).unwrap()).unwrap();
-        assert_eq!(restored, authorized);
-        assert!(exact.matches(&restored));
-        let bad = tamper_marker(reserved, at);
-        assert!(!bad.valid_for(exact.owner));
-        assert!(bad.authorized().is_none());
-        assert!(!exact.matches(&bad));
-        // A legacy v1 hold cannot be converted into a target proof. Even an
-        // otherwise exact runtime token in a reopened marker may never clear
-        // it; explicit new-product proof is a separate recovery operation.
-        let legacy = InstallMarker::new(exact.owner, authorized.generation, identity.from_build, identity.target_build);
-        assert!(legacy.authorized().is_none());
-        assert!(!exact.matches(&legacy));
-        let current = UpdateReservation(authorized.generation);
-        let mut reopened = UpdateControl::reopened(Some(authorized));
-        assert!(reopened.active());
-        assert!(!reopened.ready(current, facts(0)));
-        assert!(!reopened.release(current));
-        assert!(!reopened.release(previous));
-        assert_eq!(reopened.marker, Some(authorized));
-        previous = current;
     }
 }

@@ -92,28 +92,23 @@ pub fn managed_stamp(path: &std::path::Path) -> Option<SourceStamp> {
     Some(SourceStamp { canonical, dev, ino, bytes, modified, directory })
 }
 
-fn preview_available(reference: bool, availability: crate::model::Availability, recovery_held: bool) -> bool {
+fn preview_available(reference: bool, availability: crate::model::Availability) -> bool {
     use crate::model::Availability;
-    !recovery_held
-        && availability != Availability::Unavailable
-        && (!reference || availability == Availability::Available)
+    availability != Availability::Unavailable && (!reference || availability == Availability::Available)
 }
 
-/// A reopened unresolved production installer retains a read-only recovery
-/// projection. Neither that state nor unavailable App authority may start
-/// local preview playback or resume a retained native AV player.
 pub(super) fn local_playback_allowed() -> bool {
-    !crate::staging_active() && crate::app::with(|app| !app.update_recovery_held()).unwrap_or(false)
+    !crate::staging_active() && crate::app::with(|_| ()).is_some()
 }
 
 pub fn model_source_matches(app: &crate::app::App, item: &crate::model::Item) -> bool {
-    preview_available(item.is_external(), item.availability, app.update_recovery_held())
+    preview_available(item.is_external(), item.availability)
         && (!item.is_external() || !app.library().is_private(item))
         && app.source_path_available(item.id)
 }
 
 pub fn source_matches(item: &Item) -> bool {
-    if !preview_available(item.reference, item.availability, false) {
+    if !preview_available(item.reference, item.availability) {
         return false;
     }
     crate::app::with(|app| {
@@ -149,17 +144,11 @@ mod tests {
     #[test]
     fn unavailable_managed_and_unvalidated_external_preview_are_denied() {
         use crate::model::Availability;
-        assert!(!preview_available(false, Availability::Unavailable, false));
-        assert!(!preview_available(true, Availability::Unavailable, false));
-        assert!(!preview_available(true, Availability::Unknown, false));
-        assert!(preview_available(true, Availability::Available, false));
-        assert!(preview_available(false, Availability::Available, false));
-        // Recovery-held state wins before source authorization or any decode.
-        for reference in [false, true] {
-            for availability in [Availability::Unknown, Availability::Available, Availability::Unavailable] {
-                assert!(!preview_available(reference, availability, true));
-            }
-        }
+        assert!(!preview_available(false, Availability::Unavailable));
+        assert!(!preview_available(true, Availability::Unavailable));
+        assert!(!preview_available(true, Availability::Unknown));
+        assert!(preview_available(true, Availability::Available));
+        assert!(preview_available(false, Availability::Available));
     }
 
     #[test]

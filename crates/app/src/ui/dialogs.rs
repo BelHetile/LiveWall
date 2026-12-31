@@ -6,9 +6,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSButton,
-    NSButtonType, NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSPopUpButton, NSSavePanel, NSTextField, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSApplication, NSButton, NSButtonType,
+    NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
+    NSSavePanel, NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSRunLoop, NSString};
@@ -67,6 +67,17 @@ pub fn notice(message: &str) {
     sheet(&warning(mtm, message), |_| {});
 }
 
+pub(super) fn tell(words: &crate::Words) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = warning(mtm, &words.title);
+    alert.setInformativeText(&raw(&words.text));
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    sheet(&alert, |_| {});
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateParent {
     Settings,
@@ -95,76 +106,6 @@ pub(super) fn updater_notice(message: &str) {
     };
     let parent = active_dialog_parent();
     present(&warning(mtm, message), parent, |_| {});
-}
-
-// An owner-review sheet belongs only to the actual visible Settings window.
-// Never fall back to a different window or a standalone modal for authority.
-fn recovery_settings_window() -> Option<Retained<NSWindow>> {
-    UI.with(|slot| {
-        let ui = slot.try_borrow().ok()?;
-        let settings = ui.as_ref()?.settings.as_ref()?;
-        update_candidate(&settings.window)?;
-        Some(settings.window.clone())
-    })
-}
-
-fn recovery_settings_parent(sender: &NSButton) -> Option<Retained<NSWindow>> {
-    let source = sender.window()?;
-    let settings = recovery_settings_window()?;
-    std::ptr::eq(&raw const *source, &raw const *settings).then_some(settings)
-}
-
-fn recovery_response_confirmed(response: NSModalResponse) -> bool {
-    response == NSAlertSecondButtonReturn
-}
-
-fn recovery_result_notice(message: &str) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    if let Some(window) = recovery_settings_window() {
-        present(&warning(mtm, message), Some(window), |_| {});
-    }
-}
-
-pub(super) fn review_update_recovery(sender: &NSButton) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let Some(window) = recovery_settings_parent(sender) else { return };
-    let Ok(ticket) = app::begin_production_recovery_review() else {
-        recovery_result_notice(app::RECOVERY_REVIEW_FAILED);
-        return;
-    };
-    // Signature and document checks can take time. If the initiating local
-    // Settings window has changed, do not open a stale confirmation.
-    if recovery_settings_parent(sender).is_none_or(|current| !std::ptr::eq(&raw const *current, &raw const *window)) {
-        app::cancel_production_recovery_review(ticket);
-        return;
-    }
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&ns("Review Update Recovery?"));
-    alert.setInformativeText(&ns("The current installed app and saved library information match the update reservation. LiveWall cannot verify whether the previous installer has stopped or whether its final confirmation or cancellation was received. Continuing accepts that uncertainty and removes only the local update reservation; this process remains read-only until you quit and reopen LiveWall."));
-    // The safe first button is the default. Only the exact second response is
-    // affirmative; closing, cancellation and repeated callbacks never clear.
-    let keep = alert.addButtonWithTitle(&ns("Keep Read-Only"));
-    keep.setKeyEquivalent(&raw("\r"));
-    let verify = alert.addButtonWithTitle(&ns("Verify and Resume"));
-    verify.setKeyEquivalent(&raw(""));
-    let ticket = std::cell::RefCell::new(Some(ticket));
-    present(&alert, Some(window), move |response| {
-        let Some(ticket) = ticket.borrow_mut().take() else { return };
-        let confirmed = recovery_response_confirmed(response);
-        DispatchQueue::main().exec_async(move || {
-            if confirmed {
-                let message = if app::confirm_production_recovery_review(ticket).is_ok() {
-                    app::RECOVERY_REVIEWED
-                } else {
-                    app::RECOVERY_REVIEW_FAILED
-                };
-                recovery_result_notice(message);
-            } else {
-                app::cancel_production_recovery_review(ticket);
-            }
-        });
-    });
 }
 
 fn active_dialog_parent() -> Option<Retained<NSWindow>> {
@@ -858,14 +799,6 @@ pub fn download_sheet(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recovery_review_only_explicit_second_response_confirms() {
-        assert!(recovery_response_confirmed(NSAlertSecondButtonReturn));
-        for response in [NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSModalResponseOK, 0, -1, -1000] {
-            assert!(!recovery_response_confirmed(response));
-        }
-    }
 
     #[test]
     fn updater_warning_prefers_the_key_window_and_uses_standalone_when_neither_can_host_a_sheet() {

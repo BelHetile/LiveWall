@@ -137,7 +137,8 @@ impl Cgs {
         let shared = |display: &DisplayTopology| display.uuid == "Main";
         let displays = parse_displays(entries);
         let found = displays.iter().position(|display| display.uuid == main_uuid);
-        let Some(display) = found.or_else(|| displays.iter().position(shared)).and_then(|at| displays.into_iter().nth(at))
+        let Some(display) =
+            found.or_else(|| displays.iter().position(shared)).and_then(|at| displays.into_iter().nth(at))
         else {
             return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
         };

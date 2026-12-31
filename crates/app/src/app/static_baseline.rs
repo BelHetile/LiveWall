@@ -64,7 +64,6 @@ impl App {
         !cfg!(any(test, feature = "test-support"))
             && !crate::update_identity::production_overrides()
             && !self.is_staging()
-            && !self.update_recovery_held()
             && !self.stopped
     }
 

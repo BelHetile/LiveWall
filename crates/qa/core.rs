@@ -10,6 +10,8 @@ pub mod i18n;
 pub mod jobs;
 #[path = "../app/src/model.rs"]
 pub mod model;
+#[path = "../app/src/opening.rs"]
+pub mod opening;
 #[path = "../app/src/playlist.rs"]
 pub mod playlist;
 #[path = "../app/src/random.rs"]
@@ -18,12 +20,16 @@ pub mod random;
 pub mod rules;
 #[path = "../app/src/store.rs"]
 pub mod store;
+#[path = "../app/src/update_plan.rs"]
+pub(crate) mod update_plan;
 
 // The production artwork planner is deliberately pure: exercise the exact
 // same bounded demand code and nested stress tests without AppKit.
 #[path = "../app/src/ui/artwork.rs"]
 mod artwork;
 mod calendar_stress;
+#[path = "../app/src/engine/old_stills.rs"]
+mod old_stills;
 #[path = "../app/src/ui/playlist_rows.rs"]
 mod playlist_rows;
 mod reference_stress;

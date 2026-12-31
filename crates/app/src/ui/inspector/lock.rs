@@ -493,16 +493,6 @@ impl Panel {
             }
             return;
         }
-        let recovery =
-            app::with(|app| if app.update_recovery_held() { app.persistence_status().error } else { None }).flatten();
-        if let Some(message) = recovery {
-            self.release();
-            if active {
-                self.state.setStringValue(&widgets::ns(message));
-                self.help.setStringValue(&widgets::ns(message));
-            }
-            return;
-        }
         if !active {
             if self.active {
                 self.release();
