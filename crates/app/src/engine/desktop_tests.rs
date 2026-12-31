@@ -119,6 +119,24 @@ fn pictures_are_set_and_come_back_at_the_end() {
 }
 
 #[test]
+fn the_first_desktop_has_an_empty_name_and_is_treated_like_the_others() {
+    let mut display = screen(1, 1, true, &[11, 12]);
+    topology(&mut display).spaces[0].raw_uuid.clear();
+    let second = uuid(12);
+    let mut test = Fixture::new(&[display], &[(1, "", Some("/a.jpg")), (1, &second, Some("/b.jpg"))]);
+    let one = test.still();
+    let stills = BTreeMap::from([(String::new(), one.clone()), (second, one.clone())]);
+    test.desktop.update(test.mtm, &test.desktop.native_targets(), &stills, false);
+    test.settle();
+    assert_eq!((fake::shown(1, "").unwrap(), shown(12)), (one.clone(), one));
+    assert_eq!((test.written(), test.held()), (2, 2));
+    assert!(test.desktop.identity_warning(&test.desktop.native_targets()).is_none());
+    test.quit();
+    assert_eq!((fake::shown(1, "").unwrap(), shown(12)), ("/a.jpg".into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
 fn a_lost_change_is_repeated() {
     let mut test = alone();
     let one = test.still();

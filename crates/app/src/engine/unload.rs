@@ -126,7 +126,7 @@ impl Engine {
         let age = covered.or_else(|| self.waits_since(item)).map(|since| since.elapsed());
         match cover_progress(age, || self.is_drawn(item)) {
             CoverProgress::Inactive => {
-                cancel_timer(self.unload.cover_ticks.remove(&item).map(|tick| tick.value));
+                self.end_cover_poll(item);
                 false
             }
             CoverProgress::Pending => {
@@ -134,11 +134,18 @@ impl Engine {
                 false
             }
             CoverProgress::Settled => {
-                cancel_timer(self.unload.cover_ticks.remove(&item).map(|tick| tick.value));
+                self.end_cover_poll(item);
                 self.unload.uncover(item);
                 without_actions(|| self.begin_waiting(item));
                 true
             }
+        }
+    }
+
+    /// A window that cannot be seen yet waits for the same tick, and nothing else would open it.
+    fn end_cover_poll(&mut self, item: ItemId) {
+        if !self.surfaces.values().any(|surface| surface.hidden.is_some() && surface.item == Some(item)) {
+            cancel_timer(self.unload.cover_ticks.remove(&item).map(|tick| tick.value));
         }
     }
 

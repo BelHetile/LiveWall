@@ -56,11 +56,11 @@ fn original_identity(mode: Mode, original: &Original) -> Identity {
     identity(mode, original.display_id, &original.space)
 }
 
-// Independent policy: an empty native identity is never a setter/capture
-// target. Screen fallback * can represent its own physical display but
-// PerSpace * is not a real Space and cannot be authorized.
+// Independent policy: the empty name is the first desktop. Screen fallback *
+// can represent its own physical display but PerSpace * is not a real Space
+// and cannot be authorized.
 fn supported(mode: Mode, target: &Target) -> bool {
-    !target.space.is_empty() && (mode == Mode::Screen || target.space != "*")
+    mode == Mode::Screen || target.space != "*"
 }
 
 fn targets(mode: Mode, rng: &mut Rng, step: usize) -> Vec<Target> {

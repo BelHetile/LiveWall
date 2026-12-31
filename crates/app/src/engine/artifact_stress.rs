@@ -85,6 +85,8 @@ fn surfaces() -> Vec<Surface> {
         (false, 7, "physical-A", "space:2|雪"),
         (false, 7, "physical-C", "space:2|雪"),
         (false, u32::MAX, "physical-max", "space/3"),
+        (false, 1, "physical-A", ""),
+        (false, 2, "physical-B", ""),
         (true, u32::MAX, "physical-max", "*"),
     ]
     .into_iter()
@@ -259,11 +261,7 @@ fn invalid_begin(ledger: &mut Ledger, surface: &Surface, id: Uuid, choice: usize
             target.display_uuid.clear();
             (id, Some(owned(0)), Some(owned(0)))
         }
-        3 => {
-            target.space.clear();
-            (id, Some(owned(0)), Some(owned(0)))
-        }
-        4 => (id, Some(owned(0)), Some(foreign(0))),
+        3 => (id, Some(owned(0)), Some(foreign(0))),
         _ => {
             // Per-Space synthetic wildcard has no Space proof at all.
             // Unlike opaque Screen fallback, it cannot issue a handoff.
@@ -324,7 +322,7 @@ fn exercise(ledger: &mut Ledger, oracle: &mut Oracle, surfaces: &[Surface], rng:
                 assert!(!confirm(ledger, oracle, target, request.id, &observed));
             }
         }
-        13 => invalid_begin(ledger, surface, id, rng.choose(6)),
+        13 => invalid_begin(ledger, surface, id, rng.choose(5)),
         // Timeout/disconnect/unknown readback invokes no confirm at all.
         // Subsequent independent oracle comparison must retain every hold.
         14 if rng.choose(8) != 0 => {}

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::control::ControlLock;
 use crate::engine::{
-    desktop::{Mode, exact_space_uuid, setter_space},
+    desktop::{Mode, names_desktop, setter_space},
     source::Source,
     still,
 };
@@ -310,7 +310,7 @@ impl Ledger {
     /// display/Space and the same generation. Fallback `*` cannot establish
     /// a particular Space, so it never proves a release.
     pub(super) fn confirm(&mut self, target: &LeaseTarget, token: Uuid, observed: &str) -> bool {
-        if target.default_authority.is_some() || !exact_space_uuid(&target.space) {
+        if target.default_authority.is_some() || !names_desktop(&target.space) {
             return false;
         }
         self.confirm_observed(target, token, observed)
@@ -1216,16 +1216,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_native_space_cannot_record_a_lease_or_confirm_release() {
+    fn the_first_desktop_has_a_lease_of_its_own() {
         let mut ledger = Ledger::new(Uuid::new_v4(), &Library::default());
-        let generation = Uuid::new_v4();
-        for mode in [Mode::PerSpace, Mode::Screen] {
-            let empty = LeaseTarget { mode, space: String::new(), ..target() };
-            assert!(!ledger.begin(empty.clone(), generation, Some("/owned.png".into()), Some("/owned.png".into())));
-            assert!(!ledger.confirm(&empty, generation, "/owned.png"));
-        }
-        assert!(ledger.pending().is_empty());
-        assert!(!ledger.leased("/owned.png"));
+        let first = LeaseTarget { space: String::new(), ..target() };
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(ledger.begin(first.clone(), one, Some("/first.png".into()), Some("/first.png".into())));
+        assert!(ledger.begin(target(), two, Some("/second.png".into()), Some("/second.png".into())));
+        assert!(!ledger.confirm(&target(), one, "/first.png"), "of the other desktop");
+        assert!(ledger.confirm(&first, one, "/first.png"));
+        assert!(ledger.settle(|target| *target == first));
+        assert!(!ledger.leased("/first.png") && ledger.leased("/second.png"));
     }
 
     #[test]

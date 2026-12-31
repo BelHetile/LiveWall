@@ -114,6 +114,9 @@ For other profiles build without `--install` and keep the result separate.
   whether the wallpaper plays, is paused or unloaded and why, and whether sound is on, muted for this wallpaper or
   muted everywhere. A video paused long enough is unloaded and replaced by its exact paused frame. On battery
   the wallpaper keeps playing.
+- **Lock Screen and Mission Control:** while LiveWall runs, the macOS desktop picture follows the wallpaper as a still
+  frame, so both match it. Your own pictures come back when LiveWall quits. With several displays, or with a wallpaper
+  chosen for one display, LiveWall leaves the pictures of macOS alone.
 - **Local Lock Screen preview:** choose a sampled still frame in the inspector and save the local preview. LiveWall
   does not support independent macOS Lock Screen assignment or a combined Desktop and Lock Screen setter. Legacy
   choices are retained as data, not sent to the system. Ordinary live wallpapers and verified native desktop
@@ -243,12 +246,9 @@ use cannot be verified; LiveWall does not guess which old files are safe to remo
 the active managed library only: it does not secure or erase retained storage migration backups, exported copies,
 external originals or operating-system snapshots.
 
-Some macOS desktops report an empty native Space identifier, even when the desktop has a positive internal numeric
-ID. LiveWall does not use that ID as a substitute for an unverified native wallpaper setter target. The in-app
-wallpaper renderer and saved assignments are separate from macOS system artwork: an ordinary persistent system
-desktop still cannot be set for such a Space. `lwctl desktop` reports `unverified-space-identity` for the affected
-surface; ambiguous historical artwork or previous restoration evidence is retained. The local Lock Screen frame
-preview is useful independently of this limitation, but no system Lock Screen setter is supported.
+LiveWall writes your own desktop pictures down before it replaces them with a still of the wallpaper, and gives them back
+when it quits. After a crash the next start does that. A picture you choose yourself in the meantime stays. `lwctl desktop`
+shows the state of every desktop. There is no separate wallpaper for the Lock Screen, it shows the picture of the desktop.
 
 The separate **Default Screen Integration** preference (off by default) allows an explicitly planned one-shot
 static desktop change on a verified awake single-screen session, with a known personal static original, clean

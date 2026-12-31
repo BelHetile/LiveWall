@@ -15,8 +15,6 @@ use crate::model::{Item, ItemId};
 use crate::paths::Paths;
 use crate::platform::desktop as ffi;
 use crate::platform::multi_display::{Capture, Whereabouts};
-#[cfg(test)]
-use crate::platform::spaces;
 use crate::platform::{cancel_timer, schedule_timer};
 use uuid::Uuid;
 
@@ -40,39 +38,19 @@ const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavai
 
 const MULTI_NATIVE_WARNING: &str = "With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.";
 
-const SPACE_IDENTITY_WARNING: &str =
-    "LiveWall leaves the macOS picture of the first desktop alone. The Lock Screen may show that one.";
+const SPACE_IDENTITY_WARNING: &str = "macOS does not name every desktop now, so LiveWall leaves some of their pictures alone. The Lock Screen may show one of those.";
 
-// The API's raw empty token can be returned for the default desktop even
-// when CGS reports a positive numeric Space ID. Neither that ID nor a
-// fabricated UUID proves what the native wallpaper setter would address.
-pub(super) fn exact_space_uuid(raw: &str) -> bool {
-    !raw.is_empty() && raw != "*"
+/// macOS gives the first desktop an empty name and knows it by that. `*` names no desktop.
+pub(super) fn names_desktop(raw: &str) -> bool {
+    raw != "*"
 }
 
 pub(super) fn setter_space(mode: Mode, raw: &str) -> bool {
-    exact_space_uuid(raw) || (mode == Mode::Screen && raw == "*")
+    mode == Mode::Screen || names_desktop(raw)
 }
 
 fn identity_warning(mode: Mode, targets: &[Target]) -> Option<&'static str> {
     targets.iter().any(|target| !setter_space(mode, &target.space)).then_some(SPACE_IDENTITY_WARNING)
-}
-
-// A legacy path can only be cleared after every currently known display
-// has independently identifiable User Spaces. Empty or duplicate raw
-// identifiers, fallback topology, and incomplete lists are not evidence.
-#[cfg(test)]
-fn exact_user_spaces(topology: &spaces::Topology) -> Option<BTreeSet<&str>> {
-    if topology.fallback {
-        return None;
-    }
-    let mut exact = BTreeSet::new();
-    for space in topology.spaces.iter().filter(|space| space.kind == spaces::SpaceKind::User) {
-        if !exact_space_uuid(&space.uuid) || !exact.insert(space.uuid.as_str()) {
-            return None;
-        }
-    }
-    (!exact.is_empty()).then_some(exact)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -211,8 +189,7 @@ pub fn is_owned(original: &Original, owned: &[PathBuf]) -> bool {
 }
 
 fn captured_identity(original: &Original, target: &Target, display_uuid: &str) -> bool {
-    !target.space.is_empty()
-        && original.display_id == target.display_id
+    original.display_id == target.display_id
         && original.space == target.space
         && original.display_uuid.as_deref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(display_uuid))
 }
@@ -583,7 +560,7 @@ impl Desktop {
             Some(STAGING_WARNING)
         } else if self.native_suspended() {
             Some(MULTI_NATIVE_WARNING)
-        } else if targets.is_empty() || self.native_gate.as_ref().is_some_and(|gate| !gate.names_every_desktop()) {
+        } else if targets.is_empty() || self.native_gate.as_ref().is_some_and(|gate| !gate.reaches_every_desktop()) {
             Some(SPACE_IDENTITY_WARNING)
         } else {
             identity_warning(self.mode, targets)
@@ -1476,38 +1453,34 @@ mod tests {
     }
 
     #[test]
-    fn empty_native_space_refuses_capture_apply_restore_identity_and_reports_blocked() {
-        let empty = target("");
+    fn every_desktop_with_a_name_can_be_set_and_the_empty_name_is_one() {
+        let first = target("");
         let opaque = target("*");
         let concrete = target("S1");
-        let targets = [empty.clone(), opaque.clone(), concrete.clone()];
+        let targets = [first.clone(), opaque.clone(), concrete.clone()];
         let stills = BTreeMap::from([
-            (String::new(), "/empty.png".into()),
+            (String::new(), "/first.png".into()),
             ("*".into(), "/opaque.png".into()),
             ("S1".into(), "/concrete.png".into()),
         ]);
         for mode in [Mode::PerSpace, Mode::Screen] {
-            let mut expected = Vec::new();
-            if mode == Mode::Screen {
-                expected.push(opaque.clone());
-            }
-            expected.push(concrete.clone());
+            let mut expected = targets.to_vec();
+            expected.retain(|target| mode == Mode::Screen || *target != opaque);
             assert_eq!(capture_targets(mode, &BTreeMap::new(), &targets), expected);
 
-            // A loaded prior original is not authority for an empty token.
-            // Keep it as unresolved recovery evidence; never plan an apply.
             let recorded = BTreeMap::from([
-                (empty.key(mode), original("")),
+                (first.key(mode), original("")),
                 (opaque.key(mode), original("*")),
                 (concrete.key(mode), original("S1")),
             ]);
-            assert!(!captured_identity(&recorded[&empty.key(mode)], &empty, "display-one"));
+            assert!(captured_identity(&original(""), &first, "display-one"));
+            assert!(!captured_identity(&original(""), &concrete, "display-one"), "another desktop");
+            assert!(!captured_identity(&original(""), &first, "display-two"), "another display");
             assert!(restore_list(&recorded, &[]).values().any(|entry| entry.space.is_empty()));
             let apply = apply_targets(mode, &recorded, &BTreeMap::new(), &stills, &targets);
             assert_eq!(apply.iter().map(|(target, _)| target).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
 
-            assert_eq!(identity_warning(mode, std::slice::from_ref(&empty)), Some(SPACE_IDENTITY_WARNING));
-            assert_eq!(identity_warning(mode, std::slice::from_ref(&concrete)), None);
+            assert_eq!(identity_warning(mode, &[first.clone(), concrete.clone()]), None);
             assert_eq!(
                 identity_warning(mode, std::slice::from_ref(&opaque)),
                 (mode == Mode::PerSpace).then_some(SPACE_IDENTITY_WARNING)
@@ -1515,26 +1488,6 @@ mod tests {
         }
         let reason = serde_json::to_value(SurfaceBlockReason::UnverifiedSpaceIdentity).unwrap();
         assert_eq!(reason, "unverified-space-identity");
-    }
-
-    #[test]
-    fn the_first_desktop_gets_live_wallpaper_but_no_system_picture_of_its_own() {
-        let user = |uuid: &str, id| spaces::Space { uuid: uuid.into(), id, kind: spaces::SpaceKind::User };
-        let empty = spaces::Topology { current: String::new(), spaces: vec![user("", 42)], fallback: false };
-        assert!(empty.is_active(""));
-        assert_eq!(spaces::plan(&empty), [""]);
-        assert!(exact_user_spaces(&empty).is_none());
-        let exact = spaces::Topology { current: "S1".into(), spaces: vec![user("S1", 1)], fallback: false };
-        assert_eq!(exact_user_spaces(&exact), Some(BTreeSet::from(["S1"])));
-        for mixed in [
-            vec![user("S1", 1), user("", 42)],
-            vec![user("S1", 1), user("*", 42)],
-            vec![user("S1", 1), user("S1", 42)],
-            vec![],
-        ] {
-            assert!(exact_user_spaces(&spaces::Topology { spaces: mixed, ..exact.clone() }).is_none());
-        }
-        assert!(exact_user_spaces(&spaces::Topology { fallback: true, ..exact }).is_none());
     }
 
     #[test]

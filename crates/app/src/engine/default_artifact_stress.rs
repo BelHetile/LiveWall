@@ -69,7 +69,7 @@ fn typed_target_schema_is_disjoint_from_opaque_empty_and_legacy_uuid_routes() {
     assert_eq!(serde_json::from_value::<LeaseTarget>(typed).unwrap(), valid);
     let owner = Uuid::from_u128(77);
     let mut ledger = Ledger::new(owner, &Library::default());
-    for variant in 0..7 {
+    for variant in 0..6 {
         let mut malformed = valid.clone();
         match variant {
             0 => malformed.mode = Mode::PerSpace,
@@ -77,17 +77,20 @@ fn typed_target_schema_is_disjoint_from_opaque_empty_and_legacy_uuid_routes() {
             2 => malformed.space = "fixture-legacy".into(),
             3 => malformed.display_id = 0,
             4 => malformed.display_id = if valid.display_id == 1 { 2 } else { 1 },
-            5 => malformed.display_uuid = Uuid::nil().to_string(),
-            _ => malformed.default_authority = None,
+            _ => malformed.display_uuid = Uuid::nil().to_string(),
         }
         assert!(!malformed.valid(), "typed target variant {variant}");
         assert!(!begin_owned(&mut ledger, &malformed, token(0, 1), "/fixture/target.png"));
     }
-    let mut untyped = legacy.clone();
-    untyped.space.clear();
-    assert!(!untyped.valid());
-    assert!(!begin_owned(&mut ledger, &untyped, token(0, 2), "/fixture/target.png"));
     assert!(ledger.pending().is_empty());
+    // The first desktop by its empty name is another target with a lease of its own.
+    let mut named = legacy.clone();
+    named.space.clear();
+    assert!(named.valid() && named != valid);
+    let mut both = ledger.clone();
+    assert!(begin_owned(&mut both, &named, token(0, 2), "/fixture/target.png"));
+    assert!(!both.confirm(&valid, token(0, 2), "/fixture/target.png"));
+    assert!(both.confirm(&named, token(0, 2), "/fixture/target.png"));
     // A valid typed pending foreign original proof has no fake managed asset
     // record; schema validation and staging denial can therefore be tested.
     let foreign = "/fixture/original.png";

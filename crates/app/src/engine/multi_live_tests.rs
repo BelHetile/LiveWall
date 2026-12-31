@@ -131,7 +131,7 @@ fn nothing_is_shown_while_the_app_does_not_look_at_the_displays() {
 }
 
 #[test]
-fn the_system_picture_is_set_only_on_named_desktops_of_a_single_display() {
+fn the_system_picture_is_set_on_every_desktop_of_a_single_display() {
     let mut display = screen(1, 10, true, &[11, 12]);
     let gate = |displays: &[DisplayObservation]| live(displays).1.native_gate();
     let spaces =
@@ -139,7 +139,7 @@ fn the_system_picture_is_set_only_on_named_desktops_of_a_single_display() {
     let both = gate(std::slice::from_ref(&display)).unwrap();
     assert_eq!(spaces(&both, Mode::PerSpace), [uuid(11), uuid(12)]);
     assert_eq!(spaces(&both, Mode::Screen), [uuid(11)], "only the one in front");
-    assert!(both.names_every_desktop());
+    assert!(both.reaches_every_desktop());
     assert!(both.target(&Target { display_id: 10, space: uuid(12) }, Mode::PerSpace));
     assert!(!both.target(&Target { display_id: 11, space: uuid(12) }, Mode::PerSpace));
     assert!(!both.target(&Target { display_id: 10, space: String::new() }, Mode::PerSpace));
@@ -147,8 +147,13 @@ fn the_system_picture_is_set_only_on_named_desktops_of_a_single_display() {
     assert!(!both.physical_matches(10, &uuid(2)) && !both.physical_matches(11, &uuid(1)));
     topology(&mut display).spaces[0].raw_uuid.clear();
     let first = gate(std::slice::from_ref(&display)).unwrap();
-    assert_eq!(spaces(&first, Mode::PerSpace), [uuid(12)]);
-    assert!(!first.names_every_desktop());
+    assert_eq!(spaces(&first, Mode::PerSpace), [String::new(), uuid(12)], "the first one has an empty name");
+    assert!(first.target(&Target { display_id: 10, space: String::new() }, Mode::PerSpace));
+    assert!(first.reaches_every_desktop());
+    topology(&mut display).spaces[1].raw_uuid.clear();
+    let unclear = gate(std::slice::from_ref(&display)).unwrap();
+    assert!(unclear.targets(Mode::PerSpace).is_empty() && !unclear.reaches_every_desktop(), "which one is the first");
+    topology(&mut display).spaces[1].raw_uuid = uuid(12);
     assert!(gate(&[display.clone(), screen(2, 20, false, &[21])]).is_none());
     display.topology = Some(TopologyObservation { current: 99, spaces: vec![app(99)] });
     assert!(gate(std::slice::from_ref(&display)).is_none(), "no desktop at all");

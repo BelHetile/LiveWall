@@ -174,8 +174,10 @@ fn places_on(
         .collect()
 }
 
-fn named(space: &SpaceObservation) -> bool {
+/// Whether the system can be told which desktop is meant. The first one has an empty name, and only that one may.
+fn addressed(display: &DisplayObservation, space: &SpaceObservation) -> bool {
     VerifiedSpaceKey::parse(&space.raw_uuid).is_some()
+        || (space.raw_uuid.is_empty() && display.desktops().filter(|one| one.raw_uuid.is_empty()).count() == 1)
 }
 
 /// Permission to change the system picture. There is one display, the user sits at it, and everything about it is
@@ -205,19 +207,19 @@ impl NativeGate {
         self.identity(id).is_some_and(|physical| DisplayKey::parse(raw_uuid).as_ref() == Some(physical))
     }
 
-    /// The desktops whose picture can be set. The first one has no name to address it by and keeps its own.
+    /// The desktops whose picture can be set.
     pub fn targets(&self, mode: Mode) -> Vec<Target> {
         let Some(display) = self.display() else { return Vec::new() };
         display
             .desktops()
-            .filter(|space| named(space) && (mode == Mode::PerSpace || display.shows(space)))
+            .filter(|space| addressed(display, space) && (mode == Mode::PerSpace || display.shows(space)))
             .map(|space| Target { display_id: display.display_number, space: space.raw_uuid.clone() })
             .collect()
     }
 
     /// Whether no desktop is left out of `targets`.
-    pub fn names_every_desktop(&self) -> bool {
-        self.display().is_some_and(|display| display.desktops().all(named))
+    pub fn reaches_every_desktop(&self) -> bool {
+        self.display().is_some_and(|display| display.desktops().all(|space| addressed(display, space)))
     }
 
     pub fn fresh(&self, mtm: MainThreadMarker) -> bool {

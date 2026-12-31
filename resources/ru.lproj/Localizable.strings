@@ -2574,8 +2574,8 @@
 	<string>Изображение для локального предпросмотра экрана блокировки уже импортируется.</string>
 	<key>Local Lock Screen preview selection changed; import cancelled.</key>
 	<string>Выбор локального предпросмотра экрана блокировки изменился. Импорт отменён.</string>
-	<key>LiveWall leaves the macOS picture of the first desktop alone. The Lock Screen may show that one.</key>
-	<string>LiveWall не меняет системную картинку первого рабочего стола. На экране блокировки может быть видна она.</string>
+	<key>macOS does not name every desktop now, so LiveWall leaves some of their pictures alone. The Lock Screen may show one of those.</key>
+	<string>macOS сейчас называет не все рабочие столы, поэтому LiveWall не меняет картинки некоторых из них. На экране блокировки может быть видна одна из них.</string>
 	<key>With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.</key>
 	<string>Когда экранов несколько или обои выбраны для отдельного экрана, LiveWall не меняет системные картинки рабочих столов. На экране блокировки видны они.</string>
 	<key>Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.</key>
