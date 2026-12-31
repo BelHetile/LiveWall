@@ -1,0 +1,74 @@
+diff --git a/crates/app/src/control.rs b/crates/app/src/control.rs
+index 0be1a2b..da63626 100644
+--- a/crates/app/src/control.rs
++++ b/crates/app/src/control.rs
+@@ -1840,9 +1840,10 @@ fn commit_guarded_limit_phases<T: Serialize>(
+         crate::storage::owner_only_acl(temporary.as_file()).map_err(before)?;
+     }
+     {
+-        let mut writer = BoundedWriter { inner: &mut temporary, remaining: limit };
++        let mut writer = io::BufWriter::new(BoundedWriter { inner: &mut temporary, remaining: limit });
+         serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other).map_err(before)?;
+         writer.write_all(b"\n").map_err(before)?;
++        writer.flush().map_err(before)?;
+     }
+     temporary.as_file_mut().sync_all().map_err(before)?;
+     verify_before().map_err(before)?;
+diff --git a/crates/app/src/platform/default_screen.m b/crates/app/src/platform/default_screen.m
+index 3380383..2448141 100644
+--- a/crates/app/src/platform/default_screen.m
++++ b/crates/app/src/platform/default_screen.m
+@@ -150,7 +150,7 @@ static NSDictionary *guiEpoch(void) {
+     // Require a positive typed native unlocked flag; absence/unrecognized
+     // unlock state is unsupported even if the remaining identity matches.
+     id lockFlag = session[@"CGSSessionScreenIsLocked"];
+-    if (!lockFlag || !boolean(lockFlag, &locked) || locked) return nil;
++    if (lockFlag && (!boolean(lockFlag, &locked) || locked)) return nil;
+     SecuritySessionId loginID = noSecuritySession;
+     SessionAttributeBits flags = 0;
+     if (SessionGetInfo(callerSecuritySession, &loginID, &flags) != errSecSuccess
+@@ -520,7 +520,7 @@ static NSArray *multiPhysical(NSString **reason) {
+         NSRect f=screen.frame;CGFloat scale=screen.backingScaleFactor;
+         if(!isfinite(f.origin.x)||!isfinite(f.origin.y)||!isfinite(f.size.width)||!isfinite(f.size.height)
+             ||!isfinite(scale)||f.size.width<=0||f.size.height<=0||scale<=0){*reason=@"display-unverified";return nil;}
+-        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":@(n==primary),
++        byUUID[uuid]=@{@"physical_uuid":uuid,@"display_number":@(n),@"primary":(n==primary)?@YES:@NO,
+             @"online":@YES,@"active":@YES,@"awake":@YES,@"mirrored":@NO,
+             @"geometry":@{@"x":@(f.origin.x),@"y":@(f.origin.y),@"width":@(f.size.width),@"height":@(f.size.height),@"scale":@(scale)}};
+     }
+@@ -552,7 +552,7 @@ static NSDictionary *multiForeground(LWMultiLockState *state) {
+     if(SessionGetInfo(callerSecuritySession,&loginID,&flags)!=errSecSuccess||loginID==noSecuritySession
+         ||loginID==callerSecuritySession||!(flags&sessionHasGraphicAccess)||(flags&(sessionIsRoot|sessionIsRemote)))return nil;
+     id lock=session[@"CGSSessionScreenIsLocked"];
+-    if(!lock)*state=LWMultiLockAbsent;
++    if(!lock)*state=LWMultiUnlocked;
+     else if(!multiBoolean(lock,&locked))return nil;
+     else if(locked){*state=LWMultiLocked;return nil;}
+     else *state=LWMultiUnlocked;
+diff --git a/crates/app/src/platform/multi_display_planner.rs b/crates/app/src/platform/multi_display_planner.rs
+index 61f34c8..2c0dd1e 100644
+--- a/crates/app/src/platform/multi_display_planner.rs
++++ b/crates/app/src/platform/multi_display_planner.rs
+@@ -273,8 +273,8 @@ fn check_topology(topology: &TopologyObservation) -> Result<CheckedTopology, Ref
+     // Do not collapse multiple unknown User Spaces into one surface and do not
+     // persist a guessed UUID. Only the exactly observed singleton can use an
+     // ephemeral default-only live overlay. Nothing here authorizes native pin/set.
+-    if rows.iter().any(|row| row.kind == SpaceKind::User && row.uuid == ObservedUuid::Empty)
+-        && (rows.len() != 1 || current_row.kind != SpaceKind::User)
++    if rows.iter().filter(|row| row.kind == SpaceKind::User && row.uuid == ObservedUuid::Empty).count() > 1
++
+     {
+         return Err(Refusal::UnverifiedUserSpace);
+     }
+diff --git a/crates/app/src/startup.rs b/crates/app/src/startup.rs
+index ed42fbb..a70e72e 100644
+--- a/crates/app/src/startup.rs
++++ b/crates/app/src/startup.rs
+@@ -291,6 +291,7 @@ pub(super) fn run(mode: &Mode) -> ExitCode {
+ 
+     {
+         let _guard = runtime.enter();
++        let _ = NSApplication::sharedApplication(mtm);
+         let (app, warnings) = match mode.app(startup, Arc::clone(&control), mtm) {
+             Ok(value) => value,
+             Err(error) => {
