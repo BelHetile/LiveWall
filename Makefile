@@ -5,11 +5,15 @@ BUILD ?= $(shell git rev-list --count HEAD 2>/dev/null || echo 1)
 
 APP := build/LiveWall.app
 CONTENTS := $(APP)/Contents
+ADAPTER := vendor/mediaremote-adapter
+FRAMEWORK := build/MediaRemoteAdapter.framework
+ADAPTER_SOURCES := $(wildcard $(ADAPTER)/src/adapter/*.m $(ADAPTER)/src/private/*.m $(ADAPTER)/src/utility/*.m)
+ADAPTER_HEADERS := $(wildcard $(ADAPTER)/include/*.h $(ADAPTER)/src/*/*.h)
 INSTALLED := /Applications/LiveWall.app
 RUNNING = ps -axwwo comm= | grep -qxF '$(INSTALLED)/Contents/MacOS/LiveWall'
 
 .DEFAULT_GOAL := app
-.PHONY: help app install check fmt lint test e2e fixtures dev ctl clean
+.PHONY: help app install check fmt lint test e2e fixtures dev ctl clean $(FRAMEWORK)/MediaRemoteAdapter
 
 help:
 	@echo 'make              build build/LiveWall.app (VERSION=2.1.0 BUILD=42 override Info.plist)'
@@ -21,17 +25,29 @@ help:
 	@echo 'make ctl ARGS=…   run lwctl against the dev app'
 	@echo 'make clean        remove target and build'
 
-app:
+$(FRAMEWORK)/MediaRemoteAdapter: $(ADAPTER_SOURCES) $(ADAPTER_HEADERS) $(ADAPTER)/Info.plist
+	rm -rf $(FRAMEWORK)
+	mkdir -p $(FRAMEWORK)/Resources $(FRAMEWORK)/Headers
+	clang -dynamiclib -fobjc-arc -fvisibility=default -O2 -mmacosx-version-min=15.0 -arch arm64 -arch x86_64 -I $(ADAPTER)/include -I $(ADAPTER)/src -framework Foundation -framework AppKit -framework UniformTypeIdentifiers -install_name @rpath/MediaRemoteAdapter.framework/MediaRemoteAdapter -o $@ $(ADAPTER_SOURCES)
+	cp $(ADAPTER)/include/MediaRemoteAdapter.h $(FRAMEWORK)/Headers/
+	cp $(ADAPTER)/LICENSE $(FRAMEWORK)/Resources/LICENSE
+	cp $(ADAPTER)/Info.plist $(FRAMEWORK)/Resources/Info.plist
+	codesign --force --deep --sign - $(FRAMEWORK)
+
+app: $(FRAMEWORK)/MediaRemoteAdapter
 	cargo build --release --locked --target-dir target --bin LiveWall --bin lwctl
 	rm -rf $(APP)
 	mkdir -p $(CONTENTS)/MacOS $(CONTENTS)/Resources
 	cp target/release/LiveWall target/release/lwctl $(CONTENTS)/MacOS/
 	cp resources/Info.plist $(CONTENTS)/Info.plist
-	cp -R LICENSE resources/en.lproj resources/ru.lproj $(CONTENTS)/Resources/
+	cp -R LICENSE resources/THIRD-PARTY.txt resources/en.lproj resources/ru.lproj $(CONTENTS)/Resources/
+	cp -R $(FRAMEWORK) $(CONTENTS)/Resources/MediaRemoteAdapter.framework
+	cp $(ADAPTER)/bin/mediaremote-adapter.pl $(CONTENTS)/Resources/mediaremote-adapter.pl
 	iconutil -c icns resources/AppIcon.iconset -o $(CONTENTS)/Resources/AppIcon.icns
 	plutil -replace CFBundleShortVersionString -string '$(VERSION)' $(CONTENTS)/Info.plist
 	plutil -replace CFBundleVersion -string '$(BUILD)' $(CONTENTS)/Info.plist
 	codesign --force --sign - $(CONTENTS)/MacOS/lwctl
+	codesign --force --sign - $(CONTENTS)/Resources/MediaRemoteAdapter.framework
 	codesign --force --sign - $(APP)
 	codesign --verify --strict $(APP)
 
