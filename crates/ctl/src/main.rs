@@ -1,7 +1,10 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use proto::{ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, TransitionKind};
+use proto::{
+    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, Request, TransitionKind,
+    WorkshopQuery, WorkshopRating, WorkshopSort, WorkshopSpan, WorkshopType, WorkshopView,
+};
 use serde_json::Value;
 
 mod client;
@@ -146,6 +149,40 @@ enum Command {
         )]
         value: Option<String>,
     },
+    #[command(subcommand)]
+    Workshop(WorkshopCommand),
+}
+
+#[derive(Subcommand)]
+enum WorkshopCommand {
+    Search {
+        text: Vec<String>,
+        #[arg(long, value_enum, default_value_t)]
+        view: WorkshopView,
+        #[arg(long = "type", value_enum)]
+        types: Vec<WorkshopType>,
+        #[arg(long = "genre")]
+        genres: Vec<String>,
+        #[arg(long = "resolution")]
+        resolutions: Vec<String>,
+        #[arg(long = "rating", value_enum, default_values_t = [WorkshopRating::Everyone])]
+        ratings: Vec<WorkshopRating>,
+        #[arg(long = "feature")]
+        features: Vec<String>,
+        #[arg(long, value_enum, default_value_t)]
+        sort: WorkshopSort,
+        #[arg(long, value_enum, default_value_t)]
+        span: WorkshopSpan,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+    },
+    Download {
+        #[arg(help = "Workshop link or item number")]
+        item: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    SignOut,
 }
 
 #[derive(Subcommand)]
@@ -428,7 +465,11 @@ fn main() -> ExitCode {
         Err(code) => return ExitCode::from(code),
     };
 
-    let streams = matches!(cli.command, Command::Download { no_wait: false, .. });
+    let streams = matches!(
+        cli.command,
+        Command::Download { no_wait: false, .. }
+            | Command::Workshop(WorkshopCommand::Download { no_wait: false, .. })
+    );
     let request = match build_request(cli.command) {
         Ok(request) => request,
         Err(message) => {
@@ -641,6 +682,35 @@ fn build_request(command: Command) -> Result<Request, String> {
             name,
             value: value.map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text))),
         },
+        Command::Workshop(command) => match command {
+            WorkshopCommand::Search {
+                text,
+                view,
+                types,
+                genres,
+                resolutions,
+                ratings,
+                features,
+                sort,
+                span,
+                page,
+            } => Request::WorkshopSearch {
+                query: WorkshopQuery {
+                    view,
+                    text: text.join(" "),
+                    types,
+                    genres,
+                    resolutions,
+                    ratings,
+                    features,
+                    sort,
+                    span,
+                    page,
+                },
+            },
+            WorkshopCommand::Download { item, .. } => Request::WorkshopDownload { item },
+            WorkshopCommand::SignOut => Request::WorkshopSignOut,
+        },
     };
     return Ok(request);
 }
@@ -652,6 +722,35 @@ mod tests {
     fn request(words: &[&str]) -> Request {
         let cli = Cli::try_parse_from([&["lwctl"], words].concat()).expect("arguments");
         return build_request(cli.command).expect("request");
+    }
+
+    #[test]
+    fn workshop_commands_become_requests() {
+        let expected = Request::WorkshopSearch {
+            query: WorkshopQuery {
+                text: "night lake".into(),
+                types: vec![WorkshopType::Scene, WorkshopType::Web],
+                sort: WorkshopSort::TopRated,
+                page: 2,
+                ..WorkshopQuery::default()
+            },
+        };
+        let words = [
+            "workshop",
+            "search",
+            "night",
+            "lake",
+            "--type",
+            "scene",
+            "--type",
+            "web",
+            "--sort",
+            "top-rated",
+            "--page",
+            "2",
+        ];
+        assert_eq!(request(&words), expected);
+        assert_eq!(request(&["workshop", "sign-out"]), Request::WorkshopSignOut);
     }
 
     #[test]

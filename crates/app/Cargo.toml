@@ -325,6 +325,8 @@ dispatch2.workspace = true
 libc.workspace = true
 proto.workspace = true
 scene.workspace = true
+workshop.workspace = true
+qrcode.workspace = true
 
 [dev-dependencies]
 plist.workspace = true

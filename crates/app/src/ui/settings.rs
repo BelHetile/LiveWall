@@ -17,6 +17,7 @@ use crate::i18n;
 use crate::model::AppearanceMode;
 use crate::ui::controls::{self, dragging};
 use crate::ui::recorder::Recorder;
+use crate::ui::workshop::Command;
 use crate::ui::{submit, windows};
 
 pub(super) mod form;
@@ -24,6 +25,7 @@ mod pages;
 mod scenes;
 mod sync;
 
+pub(crate) use self::scenes::shop_changed;
 pub(super) use self::sync::{pick, sync};
 
 const INSET: CGFloat = 20.0;
@@ -139,11 +141,20 @@ define_class!(
             sync();
         }
 
+        #[unsafe(method(downloadSceneFiles:))]
+        fn download_scene_files(&self, _sender: Option<&AnyObject>) {
+            scenes::download();
+        }
+
         #[unsafe(method(chooseSceneFiles:))]
         fn choose_scene_files(&self, _sender: Option<&AnyObject>) {
             scenes::choose(self.mtm());
         }
 
+        #[unsafe(method(signOutOfSteam:))]
+        fn sign_out_of_steam(&self, _sender: Option<&AnyObject>) {
+            scenes::command(Command::SignOut);
+        }
     }
 );
 
@@ -295,4 +306,5 @@ pub(super) fn show(mtm: MainThreadMarker, tab: Option<isize>) {
         objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
     });
     sync();
+    scenes::command(Command::Account);
 }

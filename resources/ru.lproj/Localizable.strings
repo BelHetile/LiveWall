@@ -836,12 +836,20 @@
 	<string>Файлы сцен</string>
 	<key>Shared shaders and textures from Wallpaper Engine</key>
 	<string>Общие шейдеры и текстуры из Wallpaper Engine</string>
+	<key>Steam Account</key>
+	<string>Аккаунт Steam</string>
+	<key>Downloading…</key>
+	<string>Загрузка…</string>
 	<key>Ready</key>
 	<string>Готово</string>
 	<key>Missing</key>
 	<string>Отсутствуют</string>
+	<key>Not signed in</key>
+	<string>Вход не выполнен</string>
 	<key>This folder has no Wallpaper Engine files.</key>
 	<string>В этой папке нет файлов Wallpaper Engine.</string>
+	<key>invalid Workshop item or link</key>
+	<string>неверный номер или ссылка на предмет Мастерской</string>
 	<key>Alignment</key>
 	<string>Выравнивание</string>
 	<key>Background Image</key>
@@ -898,5 +906,319 @@
 	<string>Папка больше %@.</string>
 	<key>The folder is nested more than %ld levels deep.</key>
 	<string>Папка вложена глубже %ld уровней.</string>
+	<key>%@ MB</key>
+	<string>%@ МБ</string>
+	<key>%@K</key>
+	<string>%@K</string>
+	<key>%@M</key>
+	<string>%@M</string>
+	<key>Account</key>
+	<string>Аккаунт</string>
+	<key>Account name</key>
+	<string>Имя аккаунта</string>
+	<key>Adding to Library…</key>
+	<string>Добавление в библиотеку…</string>
+	<key>Age rating</key>
+	<string>Возрастной рейтинг</string>
+	<key>All Time</key>
+	<string>За всё время</string>
+	<key>All wallpapers are up to date</key>
+	<string>Все обои обновлены</string>
+	<key>Cancelled</key>
+	<string>Отменено</string>
+	<key>Check for Updates</key>
+	<string>Проверить обновления</string>
+	<key>Checking for updates…</key>
+	<string>Проверка обновлений…</string>
+	<key>Comments are unavailable.</key>
+	<string>Комментарии недоступны.</string>
+	<key>Confirm the sign in in the Steam mobile app.</key>
+	<string>Подтвердите вход в мобильном приложении Steam.</string>
+	<key>Continue</key>
+	<string>Продолжить</string>
+	<key>Copy Link</key>
+	<string>Скопировать ссылку</string>
+	<key>Could not add the wallpaper to the library.</key>
+	<string>Не удалось добавить обои в библиотеку.</string>
+	<key>Couldn’t load the Workshop</key>
+	<string>Не удалось загрузить Мастерскую</string>
+	<key>Couldn’t reach Steam. Check your connection.</key>
+	<string>Не удалось связаться со Steam. Проверьте подключение.</string>
+	<key>Creators I Follow</key>
+	<string>Отслеживаемые авторы</string>
+	<key>Done</key>
+	<string>Готово</string>
+	<key>Downloading shared files…</key>
+	<string>Загрузка общих файлов…</string>
+	<key>Downloads</key>
+	<string>Загрузки</string>
+	<key>Enter the Steam Guard code from your email or mobile authenticator.</key>
+	<string>Введите код Steam Guard из письма или мобильного аутентификатора.</string>
+	<key>Enter the Steam Guard code.</key>
+	<string>Введите код Steam Guard.</string>
+	<key>Enter your Steam account name and password.</key>
+	<string>Введите имя аккаунта Steam и пароль.</string>
+	<key>Features</key>
+	<string>Особенности</string>
+	<key>Friends’ Favorites</key>
+	<string>Избранное друзей</string>
+	<key>Genre</key>
+	<string>Жанр</string>
+	<key>In Library</key>
+	<string>В библиотеке</string>
+	<key>Last Updated</key>
+	<string>Недавно обновлённые</string>
+	<key>Load More Comments</key>
+	<string>Загрузить ещё комментарии</string>
+	<key>Loading comments…</key>
+	<string>Загрузка комментариев…</string>
+	<key>Loading details…</key>
+	<string>Загрузка подробностей…</string>
+	<key>Loading more…</key>
+	<string>Загрузка ещё…</string>
+	<key>Loading wallpapers…</key>
+	<string>Загрузка обоев…</string>
+	<key>More actions</key>
+	<string>Другие действия</string>
+	<key>Most Popular</key>
+	<string>Самые популярные</string>
+	<key>Most Recent</key>
+	<string>Самые новые</string>
+	<key>Most Subscribed</key>
+	<string>Больше всего подписок</string>
+	<key>New QR Code</key>
+	<string>Новый QR-код</string>
+	<key>No comments yet.</key>
+	<string>Комментариев пока нет.</string>
+	<key>No downloads yet.</key>
+	<string>Загрузок пока нет.</string>
+	<key>No wallpapers match these filters.</key>
+	<string>Нет обоев, подходящих под эти фильтры.</string>
+	<key>Not rated</key>
+	<string>Без оценки</string>
+	<key>Nothing here yet.</key>
+	<string>Здесь пока ничего нет.</string>
+	<key>Open Steam Profile</key>
+	<string>Открыть профиль Steam</string>
+	<key>Open in Steam</key>
+	<string>Открыть в Steam</string>
+	<key>Open the Steam mobile app and scan this code.</key>
+	<string>Откройте мобильное приложение Steam и отсканируйте этот код.</string>
+	<key>Password</key>
+	<string>Пароль</string>
+	<key>QR Code</key>
+	<string>QR-код</string>
+	<key>Rate Down</key>
+	<string>Не нравится</string>
+	<key>Rate Up</key>
+	<string>Нравится</string>
+	<key>Resolution</key>
+	<string>Разрешение</string>
+	<key>Retry</key>
+	<string>Повторить</string>
+	<key>Scan the QR code with the Steam mobile app, or enter your account name and password.</key>
+	<string>Отсканируйте QR-код в мобильном приложении Steam или введите имя аккаунта и пароль.</string>
+	<key>Scanned — confirm the sign in on your phone.</key>
+	<string>Код отсканирован — подтвердите вход на телефоне.</string>
+	<key>Search the Workshop</key>
+	<string>Поиск в Мастерской</string>
+	<key>Show more from this creator</key>
+	<string>Другие работы этого автора</string>
+	<key>Sign In</key>
+	<string>Войти</string>
+	<key>Sign Out</key>
+	<string>Выйти</string>
+	<key>Sign in to Steam</key>
+	<string>Вход в Steam</string>
+	<key>Sign in to Steam to download wallpapers.</key>
+	<string>Войдите в Steam, чтобы скачивать обои.</string>
+	<key>Sign in to Steam to rate and save wallpapers.</key>
+	<string>Войдите в Steam, чтобы оценивать и сохранять обои.</string>
+	<key>Subscribe</key>
+	<string>Подписаться</string>
+	<key>Unsubscribe</key>
+	<string>Отписаться</string>
+	<key>Starting…</key>
+	<string>Запуск…</string>
+	<key>Steam Guard code</key>
+	<string>Код Steam Guard</string>
+	<key>Steam account name</key>
+	<string>Имя аккаунта Steam</string>
+	<key>Steam sign-in is disabled while the desktop is isolated.</key>
+	<string>Вход в Steam отключён в изолированном режиме.</string>
+	<key>Subscribed</key>
+	<string>Подписки</string>
+	<key>This Month</key>
+	<string>В этом месяце</string>
+	<key>This Steam account doesn’t own Wallpaper Engine.</key>
+	<string>Этот аккаунт Steam не владеет Wallpaper Engine.</string>
+	<key>This Week</key>
+	<string>На этой неделе</string>
+	<key>This Year</key>
+	<string>В этом году</string>
+	<key>This wallpaper was not found.</key>
+	<string>Эти обои не найдены.</string>
+	<key>Today</key>
+	<string>Сегодня</string>
+	<key>Top Rated</key>
+	<string>Лучшие по рейтингу</string>
+	<key>Try Again</key>
+	<string>Повторить</string>
+	<key>Unknown creator</key>
+	<string>Неизвестный автор</string>
+	<key>Update</key>
+	<string>Обновить</string>
+	<key>Update available</key>
+	<string>Доступно обновление</string>
+	<key>Wallpaper Engine files</key>
+	<string>Файлы Wallpaper Engine</string>
+	<key>Workshop</key>
+	<string>Мастерская</string>
+	<key>Wrong code. Try again.</key>
+	<string>Неверный код. Попробуйте ещё раз.</string>
+	<key>by</key>
+	<string>от</string>
+	<key>Abstract</key>
+	<string>Абстракция</string>
+	<key>Animal</key>
+	<string>Животные</string>
+	<key>Anime</key>
+	<string>Аниме</string>
+	<key>Approved</key>
+	<string>Одобрено</string>
+	<key>Audio responsive</key>
+	<string>Реакция на звук</string>
+	<key>Cartoon</key>
+	<string>Мультфильмы</string>
+	<key>Customizable</key>
+	<string>Настраиваемые</string>
+	<key>Cyberpunk</key>
+	<string>Киберпанк</string>
+	<key>Dual 3840 x 1080</key>
+	<string>Два монитора 3840 x 1080</string>
+	<key>Dual 5120 x 1440</key>
+	<string>Два монитора 5120 x 1440</string>
+	<key>Dual 7680 x 2160</key>
+	<string>Два монитора 7680 x 2160</string>
+	<key>Dynamic resolution</key>
+	<string>Динамическое разрешение</string>
+	<key>Everyone</key>
+	<string>Для всех</string>
+	<key>Fantasy</key>
+	<string>Фэнтези</string>
+	<key>Game</key>
+	<string>Игры</string>
+	<key>Girls</key>
+	<string>Девушки</string>
+	<key>Guys</key>
+	<string>Парни</string>
+	<key>Landscape</key>
+	<string>Пейзажи</string>
+	<key>Mature</key>
+	<string>18+</string>
+	<key>Media Integration</key>
+	<string>Интеграция с медиа</string>
+	<key>Medieval</key>
+	<string>Средневековье</string>
+	<key>Memes</key>
+	<string>Мемы</string>
+	<key>Music</key>
+	<string>Музыка</string>
+	<key>Must have all of these</key>
+	<string>Должны быть все</string>
+	<key>Nature</key>
+	<string>Природа</string>
+	<key>Other resolution</key>
+	<string>Другое разрешение</string>
+	<key>Pixel art</key>
+	<string>Пиксель-арт</string>
+	<key>Portrait 1080 x 1920</key>
+	<string>Портрет 1080 x 1920</string>
+	<key>Portrait 1440 x 2560</key>
+	<string>Портрет 1440 x 2560</string>
+	<key>Portrait 2160 x 3840</key>
+	<string>Портрет 2160 x 3840</string>
+	<key>Preset</key>
+	<string>Пресет</string>
+	<key>Questionable</key>
+	<string>Спорное</string>
+	<key>Relaxing</key>
+	<string>Расслабляющие</string>
+	<key>Retro</key>
+	<string>Ретро</string>
+	<key>Sci-Fi</key>
+	<string>Фантастика</string>
+	<key>Sports</key>
+	<string>Спорт</string>
+	<key>Technology</key>
+	<string>Технологии</string>
+	<key>Television</key>
+	<string>ТВ</string>
+	<key>Three monitors</key>
+	<string>Три монитора</string>
+	<key>Triple 11520 x 2160</key>
+	<string>Три монитора 11520 x 2160</string>
+	<key>Triple 5760 x 1080</key>
+	<string>Три монитора 5760 x 1080</string>
+	<key>Triple 7680 x 1440</key>
+	<string>Три монитора 7680 x 1440</string>
+	<key>Two monitors</key>
+	<string>Два монитора</string>
+	<key>Ultrawide 2560 x 1080</key>
+	<string>Сверхширокие 2560 x 1080</string>
+	<key>Ultrawide 3440 x 1440</key>
+	<string>Сверхширокие 3440 x 1440</string>
+	<key>Unspecified</key>
+	<string>Не указано</string>
+	<key>User Shortcut</key>
+	<string>Горячие клавиши</string>
+	<key>Vehicle</key>
+	<string>Транспорт</string>
+	<key>Web</key>
+	<string>Веб</string>
+	<key>Widescreen</key>
+	<string>Широкоформатные</string>
+	<key>Ultrawide</key>
+	<string>Сверхширокие</string>
+	<key>Portrait</key>
+	<string>Портрет</string>
+	<key>Other</key>
+	<string>Другое</string>
+	<key>1920 x 1080</key>
+	<string>1920 x 1080</string>
+	<key>2560 x 1440</key>
+	<string>2560 x 1440</string>
+	<key>3840 x 2160</key>
+	<string>3840 x 2160</string>
+	<key>CGI</key>
+	<string>CGI</string>
+	<key>MMD</key>
+	<string>MMD</string>
+	<key>Browse Workshop…</key>
+	<string>Открыть мастерскую…</string>
+	<key>Comments (%ld)</key>
+	<string>Комментарии (%ld)</string>
+	<key>Couldn’t sign in to Steam. Try again.</key>
+	<string>Не удалось войти в Steam. Попробуйте ещё раз.</string>
+	<key>Approve the sign in in the Steam mobile app, or enter the Steam Guard code.</key>
+	<string>Подтвердите вход в мобильном приложении Steam или введите код Steam Guard.</string>
+	<key>Too many attempts. Wait a while, then try again.</key>
+	<string>Слишком много попыток. Подождите немного и попробуйте снова.</string>
+	<key>Wrong Steam account name or password.</key>
+	<string>Неверное имя аккаунта Steam или пароль.</string>
+	<key>The download queue stopped.</key>
+	<string>Очередь загрузки остановилась.</string>
+	<key>About</key>
+	<string>Описание</string>
+	<key>Rating</key>
+	<string>Оценка</string>
+	<key>Select a wallpaper to see its details.</key>
+	<string>Выберите обои, чтобы увидеть подробности.</string>
+	<key>Subscribers</key>
+	<string>Подписчики</string>
+	<key>Tags</key>
+	<string>Теги</string>
+	<key>Updated</key>
+	<string>Обновлено</string>
 </dict>
 </plist>

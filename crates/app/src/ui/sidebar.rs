@@ -294,6 +294,11 @@ define_class!(
             set_lock(sender.tag(), None, true);
         }
 
+        #[unsafe(method(openWorkshop:))]
+        fn open_workshop(&self, _sender: Option<&AnyObject>) {
+            crate::ui::workshop::open();
+        }
+
         #[unsafe(method(togglePrivacy:))]
         fn toggle_privacy(&self, _sender: Option<&AnyObject>) {
             crate::ui::toggle_privacy();
@@ -642,6 +647,13 @@ impl Sidebar {
 
         let target: &AnyObject = &source;
         let add = bar_button(mtm, "plus", &tr("New Folder"), target, sel!(newFolder:));
+        let shop = bar_button(
+            mtm,
+            "storefront",
+            &tr("Browse Workshop…"),
+            target,
+            sel!(openWorkshop:),
+        );
         let privacy = bar_button(
             mtm,
             "lock",
@@ -652,7 +664,7 @@ impl Sidebar {
         privacy.setHidden(true);
 
         let bar = NSStackView::stackViewWithViews(
-            &NSArray::from_slice(&[&*add as &NSView, &privacy]),
+            &NSArray::from_slice(&[&*add as &NSView, &shop, &privacy]),
             mtm,
         );
         bar.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);

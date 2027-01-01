@@ -228,6 +228,11 @@ define_class!(
             dialogs::download_sheet(self.mtm());
         }
 
+        #[unsafe(method(openWorkshop:))]
+        fn open_workshop(&self, _sender: Option<&AnyObject>) {
+            crate::ui::workshop::open();
+        }
+
         #[unsafe(method(newFolder:))]
         fn new_folder(&self, _sender: Option<&AnyObject>) {
             dialogs::new_folder(self.mtm());
@@ -443,6 +448,13 @@ impl Menus {
                     Some(sel!(downloadURL:)),
                     Some(object),
                     Some(("l", command)),
+                ),
+                item(
+                    mtm,
+                    &tr("Browse Workshop…"),
+                    Some(sel!(openWorkshop:)),
+                    Some(object),
+                    Some(("b", command)),
                 ),
                 separator(mtm),
                 item(

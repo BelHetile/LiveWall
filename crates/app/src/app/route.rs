@@ -6,6 +6,7 @@ use crate::i18n;
 use crate::model::{FolderId, ItemId};
 use crate::platform::system::{self, LoginItemStatus};
 use crate::playlist::{EntryId, PlaylistId};
+use crate::ui::workshop::Command;
 
 use super::placement::Selection;
 use super::playlists::NO_SUCH_PLAYLIST;
@@ -177,21 +178,34 @@ impl App {
             }
             Request::DownloadStatus { id } => self.download_status(id),
             Request::DownloadCancel { id } => {
-                self.downloads.cancel(id);
+                match id.parse() {
+                    Ok(id) => self.workshop_command(Command::CancelDownload { id }),
+                    Err(_) => self.downloads.cancel(id),
+                }
                 ok(&serde_json::json!({ "id": id, "state": "cancelled" }))
             }
-            Request::Downloads => ok(&self.downloads.reports()),
+            Request::Downloads => {
+                let mut jobs = self.downloads.reports();
+                jobs.extend(self.workshop_reports());
+                ok(&jobs)
+            }
             Request::Properties { item } => self.properties(item),
             Request::SetProperty { item, name, value } => {
                 self.set_property(item, name, value.as_ref())
             }
             Request::SetProperties { item, changes } => self.set_properties(item, changes),
+            Request::WorkshopDownload { item } => self.workshop_remote_download(item),
+            Request::WorkshopSignOut => {
+                self.workshop_command(Command::SignOut);
+                ok(&serde_json::json!({}))
+            }
             Request::Quit => ok(&serde_json::json!({})),
             Request::LibraryAdd { .. }
             | Request::Tools
             | Request::ToolsInstall { .. }
             | Request::Probe { .. }
-            | Request::Download { .. } => Response::err(
+            | Request::Download { .. }
+            | Request::WorkshopSearch { .. } => Response::err(
                 ErrorCode::Internal,
                 i18n::key("request is handled asynchronously"),
             ),

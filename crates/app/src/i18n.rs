@@ -314,6 +314,13 @@ mod tests {
             ru.plural(key, 21),
             "Обои (21) внутри перейдут в «Без папки»."
         );
+        let subscribers = "%ld subscribers";
+        assert_eq!(en.plural(subscribers, 1), "1 subscriber");
+        assert_eq!(en.plural(subscribers, 4), "4 subscribers");
+        assert_eq!(ru.plural(subscribers, 1), "1 подписчик");
+        assert_eq!(ru.plural(subscribers, 3), "3 подписчика");
+        assert_eq!(ru.plural(subscribers, 21), "21 подписчик");
+        assert_eq!(ru.plural(subscribers, 25), "25 подписчиков");
     }
 
     use std::collections::{BTreeMap, BTreeSet};

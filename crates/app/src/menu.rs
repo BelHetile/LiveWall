@@ -30,12 +30,14 @@ pub enum MenuAction {
     OpenLibrary = 8,
     Settings = 9,
     TogglePrivacy = 10,
+    Workshop = 11,
 }
 
 impl MenuAction {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::OpenLibrary,
         Self::Settings,
+        Self::Workshop,
         Self::TogglePrivacy,
         Self::TogglePause,
         Self::Next,
@@ -125,6 +127,7 @@ pub struct Menu {
     library: Retained<NSMenuItem>,
     settings: Retained<NSMenuItem>,
     privacy: Retained<NSMenuItem>,
+    workshop: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
     next: Retained<NSMenuItem>,
     previous: Retained<NSMenuItem>,
@@ -153,6 +156,8 @@ impl Menu {
         root.addItem(&library);
         let settings = make_item(mtm, "", Some(MenuAction::Settings), &target);
         root.addItem(&settings);
+        let workshop = make_item(mtm, "", Some(MenuAction::Workshop), &target);
+        root.addItem(&workshop);
         let privacy = make_item(mtm, "", Some(MenuAction::TogglePrivacy), &target);
         root.addItem(&privacy);
         root.addItem(&NSMenuItem::separatorItem(mtm));
@@ -188,6 +193,7 @@ impl Menu {
             library,
             settings,
             privacy,
+            workshop,
             pause,
             next,
             previous,
@@ -216,6 +222,8 @@ impl Menu {
         }));
         self.settings
             .setTitle(&NSString::from_str(&tr("Settings…")));
+        self.workshop
+            .setTitle(&NSString::from_str(&tr("Browse Workshop…")));
         let privacy = if state.unlocked {
             tr("Lock Private Folders")
         } else {

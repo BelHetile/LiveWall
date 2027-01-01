@@ -76,6 +76,23 @@ impl Thumb {
         }
     }
 
+    pub fn reveal(&self, image: &NSImage) {
+        let Some(picture) = self.picture() else {
+            return;
+        };
+        let before = unsafe { picture.contents() };
+        let same = before
+            .as_deref()
+            .is_some_and(|shown| std::ptr::eq(shown, image as &AnyObject));
+        if same {
+            return;
+        }
+        self.show(Some(image));
+        if before.is_none() && motion::live(self) {
+            motion::opacity(&picture, 0.0);
+        }
+    }
+
     pub fn ring(&self, width: CGFloat, selected: bool, animated: bool) {
         let Some(host) = self.layer() else {
             return;

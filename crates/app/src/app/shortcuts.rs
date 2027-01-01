@@ -72,6 +72,7 @@ impl App {
             }
             MenuAction::OpenLibrary => crate::ui::reopen(),
             MenuAction::Settings => crate::ui::show_settings(),
+            MenuAction::Workshop => crate::ui::workshop::open(),
             MenuAction::TogglePrivacy => crate::ui::toggle_privacy(),
             MenuAction::Quit => self.shutdown(),
         }

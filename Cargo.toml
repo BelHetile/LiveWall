@@ -94,6 +94,7 @@ base64 = "0.22"
 proto = { package = "livewall-proto", path = "crates/proto" }
 scene = { package = "livewall-scene", path = "crates/scene" }
 workshop = { package = "livewall-workshop", path = "crates/workshop" }
+qrcode = "0.14"
 
 [profile.release]
 lto = "thin"

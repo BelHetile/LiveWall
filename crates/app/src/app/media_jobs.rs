@@ -56,7 +56,7 @@ impl App {
         });
     }
 
-    fn bundle_folders(&self) -> import::Bases {
+    pub(super) fn bundle_folders(&self) -> import::Bases {
         return self
             .library
             .items
@@ -88,7 +88,7 @@ impl App {
         });
     }
 
-    fn add_items(
+    pub(super) fn add_items(
         &mut self,
         mut items: Vec<Item>,
         folder: Option<FolderId>,
@@ -361,13 +361,16 @@ impl App {
     }
 
     pub(super) fn download_status(&self, id: &str) -> Response {
+        if let Some(job) = id.parse().ok().and_then(|id| self.workshop_report(id)) {
+            return ok(&job);
+        }
         return match self.downloads.status(id) {
             Some(state) => ok(&state.report(id)),
             None => Response::err(ErrorCode::NotFound, i18n::key("no such download job")),
         };
     }
 
-    fn probe_policy(&self) -> probe::Policy {
+    pub(super) fn probe_policy(&self) -> probe::Policy {
         return probe::Policy {
             fps_limit: self.settings.optimize_fps_limit,
             max_pixels: self.max_display_px(),

@@ -71,8 +71,16 @@ impl Paths {
         return self.join("SceneShaders");
     }
 
+    pub fn steam_login_file(&self) -> PathBuf {
+        return self.join("steam-login");
+    }
+
     pub fn workshop_dir(&self) -> PathBuf {
         return self.join("Wallpaper Engine");
+    }
+
+    pub fn preview_cache_dir(&self) -> PathBuf {
+        return self.join("WorkshopPreviews");
     }
 
     pub fn wallpapers_dir(&self) -> PathBuf {

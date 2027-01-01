@@ -46,6 +46,7 @@ mod playlists;
 mod privacy;
 mod properties;
 mod route;
+mod shop;
 mod shortcuts;
 mod status;
 
@@ -136,6 +137,31 @@ pub enum Event {
         reason: String,
     },
     Reply(Request, Response),
+    Workshop(crate::ui::workshop::Command),
+    WorkshopEvent(crate::ui::workshop::Event),
+    WorkshopSignedIn(workshop::SteamSession),
+    WorkshopSessionReady {
+        session: workshop::SteamSession,
+    },
+    WorkshopSessionUnavailable(crate::ui::workshop::Failure),
+    WorkshopSessionStale {
+        number: u64,
+        command: crate::ui::workshop::Command,
+    },
+    WorkshopJobDone {
+        id: u64,
+        status: workshop::JobStatus<workshop::Installed>,
+    },
+    WorkshopImported {
+        id: u64,
+        report: import::Report,
+        base: Option<u64>,
+    },
+    WorkshopAssetsDone,
+    WorkshopPreview {
+        url: String,
+        result: Result<Vec<u8>, crate::ui::workshop::Failure>,
+    },
     AudioTick,
     MediaTick,
 }
@@ -178,6 +204,7 @@ pub struct App {
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
     displays: usize,
+    shop: shop::Runtime,
 }
 
 impl App {
@@ -253,6 +280,7 @@ impl App {
             previewing: None,
             displays: system::online_display_count(),
             paths: paths.clone(),
+            shop: shop::Runtime::default(),
         };
         if app.library.migrate_colors() {
             app.persist_library();
@@ -296,6 +324,25 @@ impl App {
             }
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
             Event::Reply(request, response) => crate::ui::reply(&request, &response),
+            Event::Workshop(command) => self.workshop_command(command),
+            Event::WorkshopEvent(event) => self.workshop_event(event),
+            Event::WorkshopSignedIn(session) => self.workshop_signed_in(session),
+            Event::WorkshopSessionReady { session } => self.workshop_session_ready(session),
+            Event::WorkshopSessionUnavailable(failure) => {
+                self.workshop_session_unavailable(&failure);
+            }
+            Event::WorkshopSessionStale { number, command } => {
+                self.workshop_session_stale(number, command);
+            }
+            Event::WorkshopJobDone { id, status } => self.workshop_job_done(id, status),
+            Event::WorkshopImported { id, report, base } => {
+                self.workshop_imported(id, report, base);
+            }
+            Event::WorkshopAssetsDone => self.workshop_assets_done(),
+            Event::WorkshopPreview { url, result } => {
+                self.workshop_preview_ready(&url);
+                crate::ui::workshop::on_preview(&url, result);
+            }
             Event::AudioTick => {
                 if self.audio.tick(&mut self.engine) {
                     crate::ui::changed();
@@ -414,6 +461,7 @@ impl App {
                 self.start_tools_install(&tool, consent, reply);
             }
             Request::Download { url, consent } => self.start_download(url, consent, reply),
+            Request::WorkshopSearch { query } => self.workshop_remote_search(query, reply),
             other => {
                 let response = self.dispatch(&other);
                 let _ = reply.send(response);
@@ -448,6 +496,7 @@ impl App {
     }
 
     fn wind_down(&mut self) {
+        self.workshop_wind_down();
         self.media.shutdown();
         crate::platform::cancel_timer(self.media_timer.take());
         self.audio.shutdown();
@@ -480,6 +529,9 @@ impl App {
             tracing::warn!(%error, "cannot save library");
         }
         self.sync_menu();
+        if crate::ui::workshop::is_open() {
+            crate::ui::workshop::sync_library(self.workshop_library());
+        }
         crate::ui::changed();
     }
 

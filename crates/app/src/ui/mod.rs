@@ -11,7 +11,7 @@ mod menus;
 mod motion;
 mod picker;
 mod recorder;
-mod settings;
+pub(crate) mod settings;
 mod sidebar;
 mod state;
 mod strip;
@@ -19,6 +19,7 @@ mod thumb;
 mod toolbar;
 mod view;
 mod windows;
+pub(crate) mod workshop;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -488,6 +489,9 @@ pub fn launched() {
             tracing::warn!(%error, %path, "cannot write window number");
         }
     });
+    if env("LW_UI_WORKSHOP_OPEN").is_some() {
+        crate::ui::workshop::open();
+    }
 }
 
 pub fn auth_began() {
@@ -680,6 +684,17 @@ pub fn select(index: Option<usize>) {
 
 pub fn reveal(index: usize) {
     update(|ui, _| ui.choose(ui.item_id(Some(index)), true));
+}
+
+pub fn reveal_id(id: ItemId) -> bool {
+    let mut found = false;
+    update(|ui, _| {
+        if let Some(index) = ui.library.position(id) {
+            ui.choose(ui.item_id(Some(index)), true);
+            found = true;
+        }
+    });
+    return found;
 }
 
 pub fn toggle_play() {

@@ -309,6 +309,11 @@ impl App {
         {
             self.optimize.cancel(item.id);
             discard_media(&self.paths, item);
+            if let Some(id) = item.workshop
+                && let Err(error) = workshop::download::forget(&self.paths.workshop_dir(), id)
+            {
+                tracing::warn!(%error, id, "cannot remove Workshop details");
+            }
         }
         self.library.items.retain(|item| !parsed.contains(&item.id));
         self.library.placement.default.item =

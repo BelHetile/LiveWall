@@ -93,6 +93,9 @@ fn main() -> ExitCode {
     if let Err(error) = paths.reset_incoming() {
         tracing::warn!(%error, "cannot reset the incoming directory");
     }
+    if let Err(error) = workshop::download::clear_originals(&paths.workshop_dir()) {
+        tracing::warn!(%error, "cannot remove Workshop originals");
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

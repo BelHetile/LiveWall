@@ -2,6 +2,26 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>%ld updates available</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>few</key>
+			<string>Доступно %ld обновления</string>
+			<key>many</key>
+			<string>Доступно %ld обновлений</string>
+			<key>one</key>
+			<string>Доступно %ld обновление</string>
+			<key>other</key>
+			<string>Доступно %ld обновления</string>
+		</dict>
+	</dict>
 	<key>%ld wallpapers inside move to Unfiled.</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
@@ -40,6 +60,26 @@
 			<string>Обои: %ld</string>
 			<key>other</key>
 			<string>Обои: %ld</string>
+		</dict>
+	</dict>
+	<key>%ld subscribers</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>few</key>
+			<string>%ld подписчика</string>
+			<key>many</key>
+			<string>%ld подписчиков</string>
+			<key>one</key>
+			<string>%ld подписчик</string>
+			<key>other</key>
+			<string>%ld подписчика</string>
 		</dict>
 	</dict>
 </dict>

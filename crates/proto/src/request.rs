@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::PROTOCOL_VERSION;
 use crate::hotkeys::{HotkeyAction, HotkeyScope};
 use crate::transition::Transition;
+use crate::workshop::WorkshopQuery;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
@@ -258,6 +259,14 @@ pub enum Request {
         item: String,
         changes: BTreeMap<String, Option<Value>>,
     },
+    WorkshopSearch {
+        #[serde(default)]
+        query: WorkshopQuery,
+    },
+    WorkshopDownload {
+        item: String,
+    },
+    WorkshopSignOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +291,7 @@ mod tests {
     use crate::frame::{decode, encode};
     use crate::hotkeys::HotkeyAction;
     use crate::transition::{Pos, Transition, TransitionKind};
+    use crate::workshop::{WorkshopRating, WorkshopSort, WorkshopSpan, WorkshopType, WorkshopView};
     use serde_json::json;
 
     fn every_request() -> Vec<Request> {
@@ -539,6 +549,24 @@ mod tests {
                     ("glow".into(), None),
                 ]),
             },
+            Request::WorkshopSearch {
+                query: WorkshopQuery {
+                    view: WorkshopView::Favorites,
+                    text: "night lake".into(),
+                    types: vec![WorkshopType::Scene, WorkshopType::Web],
+                    genres: vec!["Sci-Fi".into()],
+                    resolutions: vec!["3840 x 2160".into()],
+                    ratings: vec![WorkshopRating::Everyone, WorkshopRating::Mature],
+                    features: vec!["Audio responsive".into()],
+                    sort: WorkshopSort::TopRated,
+                    span: WorkshopSpan::Month,
+                    page: 3,
+                },
+            },
+            Request::WorkshopDownload {
+                item: "3213064684".into(),
+            },
+            Request::WorkshopSignOut,
         ];
     }
 
