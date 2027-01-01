@@ -1,3 +1,5 @@
+use objc2_core_foundation::CGRect;
+
 use crate::engine::Playback;
 use crate::model::ItemId;
 use crate::platform::{cancel_timer, detect, schedule_timer, system};
@@ -30,13 +32,16 @@ impl App {
     }
 
     fn detect(&self) -> rules::Snapshot {
-        let display = self.engine.display();
-        let frame = rules::Rect::new(
-            display.frame.origin.x,
-            display.frame.origin.y,
-            display.frame.size.width,
-            display.frame.size.height,
-        );
+        let rect = |value: CGRect| {
+            return rules::Rect::new(
+                value.origin.x,
+                value.origin.y,
+                value.size.width,
+                value.size.height,
+            );
+        };
+        let frame = rect(self.engine.display().frame);
+        let usable = rect(self.engine.usable_frame());
         let signals = detect::Signals {
             display_asleep: self.display_asleep,
             screen_locked: self.screen_locked,
@@ -45,7 +50,7 @@ impl App {
             thermal_hot: self.thermal_hot,
             low_power: self.low_power,
         };
-        return detect::snapshot(frame, signals);
+        return detect::snapshot(frame, usable, signals);
     }
 
     pub(super) fn refresh_rules(&mut self) {
