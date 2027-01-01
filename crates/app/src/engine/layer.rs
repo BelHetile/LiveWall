@@ -57,31 +57,6 @@ impl LayerSet {
         });
     }
 
-    pub fn replace_view(
-        &mut self,
-        key: &SurfaceKey,
-        view: Retained<NSView>,
-        layer: Retained<CALayer>,
-        container: Option<&NSView>,
-    ) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|existing| existing.key == *key)
-        {
-            if let Some(old) = entry.view.take() {
-                old.removeFromSuperview();
-            }
-            entry.layer = layer;
-            if let Some(container) = container {
-                container.addSubview(&view);
-            }
-            entry.view = Some(view);
-        } else if let Some(container) = container {
-            container.addSubview(&view);
-        }
-    }
-
     pub fn take(&mut self, key: &SurfaceKey) -> Option<Retained<CALayer>> {
         let index = self
             .entries

@@ -1,16 +1,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use objc2::Message;
 use objc2::rc::Retained;
-use objc2_app_kit::NSView;
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSView, NSViewLayerContentsRedrawPolicy};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSTimer;
 use objc2_quartz_core::{CALayer, kCAGravityResize};
 
 use crate::app::Event;
-use crate::engine::layer::set_image;
+use crate::engine::layer::{set_image, without_actions};
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -25,16 +25,38 @@ const DETACH_DEADLINE: f64 = 0.35;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+pub(super) struct Stage {
+    pub(super) key: SurfaceKey,
+    view: Retained<NSView>,
+    layer: Retained<CALayer>,
+}
+
+impl Stage {
+    fn new(mtm: MainThreadMarker, key: &SurfaceKey, frame: CGRect) -> Self {
+        let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        view.setWantsLayer(true);
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+        let layer = view.layer().unwrap_or_else(CALayer::layer);
+        layer.setContentsGravity(unsafe { kCAGravityResize });
+        return Self {
+            key: key.clone(),
+            view,
+            layer,
+        };
+    }
+
+    fn show(&self, image: Option<&CFRetained<CGImage>>) {
+        match image {
+            Some(image) => set_image(&self.layer, image),
+            None => unsafe { self.layer.setContents(None) },
+        }
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Instance {
-    pub(super) key: SurfaceKey,
     pub(super) view: PageView,
     pub(super) generation: u64,
-    pub(super) root: Option<Retained<CALayer>>,
-    pub(super) container: Option<Retained<NSView>>,
-    pub(super) poster_layer: Option<Retained<CALayer>>,
-    pub(super) frame: CGRect,
-    pub(super) snapshot: Option<CFRetained<CGImage>>,
     pub(super) snapshot_pending: bool,
     pub(super) loaded: bool,
     pub(super) paused: bool,
@@ -49,105 +71,10 @@ pub(super) struct Instance {
 }
 
 impl Instance {
-    pub(super) fn is_ready(&self) -> bool {
-        return self.loaded && !self.gave_up;
-    }
-
-    pub(super) fn show_poster(&mut self, fallback: Option<&CFRetained<CGImage>>) {
-        let Some(root) = &self.root else {
-            return;
-        };
-        let Some(image) = self.snapshot.as_ref().or(fallback) else {
-            return;
-        };
-        let poster = self.poster_layer.get_or_insert_with(|| {
-            let layer = CALayer::layer();
-            layer.setContentsGravity(unsafe { kCAGravityResize });
-            layer.setFrame(self.frame);
-            root.addSublayer(&layer);
-            layer
-        });
-        poster.setFrame(self.frame);
-        set_image(poster, image);
-    }
-
-    fn remove_poster(&mut self) {
-        if let Some(poster) = self.poster_layer.take() {
-            poster.removeFromSuperlayer();
-        }
-    }
-
-    fn reattach(&mut self) {
-        self.remove_poster();
-        let Some(container) = &self.container else {
-            return;
-        };
-        let frame = if self.frame.size.width > 0.0 && self.frame.size.height > 0.0 {
-            self.frame
-        } else {
-            CGRect::new(CGPoint::ZERO, container.bounds().size)
-        };
-        self.view.webview.setFrame(frame);
-        self.view.webview.setAutoresizingMask(
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        container.addSubview(&self.view.webview);
-        self.detached = false;
-    }
-
-    fn stop(&mut self) {
-        cancel_timer(self.detach_timer.take());
-        self.remove_poster();
-        self.view.webview.removeFromSuperview();
-        self.view.stop();
-    }
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl PageNode {
-    pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
-        if self.instances.iter().any(|instance| instance.key == *key) {
-            return;
-        }
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
-        let Some(view) = view::create(
-            self.mtm,
-            self.item,
-            generation,
-            &self.project.entry,
-            &self.project.root,
-        ) else {
-            return;
-        };
-        view.set_muted(self.muted);
-        let container = view::content_view(root);
-        let layer = view.webview.layer().unwrap_or_else(CALayer::layer);
-        self.layers.add_view(
-            key,
-            view.webview.clone().into_super(),
-            layer,
-            container.as_deref(),
-        );
-        let frame = container.as_ref().map_or_else(
-            || CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 0.0)),
-            |container| CGRect::new(CGPoint::ZERO, container.bounds().size),
-        );
-        view.webview.setFrame(frame);
-        self.instances.push(Instance {
-            key: key.clone(),
+    fn new(view: PageView, generation: u64) -> Self {
+        return Self {
             view,
             generation,
-            root: Some(root.retain()),
-            container,
-            poster_layer: None,
-            frame,
-            snapshot: None,
             snapshot_pending: false,
             loaded: false,
             paused: false,
@@ -159,23 +86,126 @@ impl PageNode {
             rebuilds: Vec::new(),
             random_limit: RandomLimit::default(),
             detach_timer: None,
-        });
+        };
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        return self.loaded && !self.gave_up;
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        cancel_timer(self.detach_timer.take());
+        self.view.webview.removeFromSuperview();
+        self.view.stop();
+    }
+}
+
+impl PageNode {
+    fn create_instance(&self) -> Option<Instance> {
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let view = view::create(
+            self.mtm,
+            self.item,
+            generation,
+            &self.project.entry,
+            &self.project.root,
+        )?;
+        view.set_muted(self.muted);
+        return Some(Instance::new(view, generation));
+    }
+
+    pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
+        if self.stages.iter().any(|stage| stage.key == *key) {
+            return;
+        }
+        if self.instance.is_none() {
+            self.instance = self.create_instance();
+        }
+        if self.instance.is_none() {
+            return;
+        }
+        let container = view::content_view(root);
+        let size = container
+            .as_ref()
+            .map_or(CGSize::ZERO, |container| container.bounds().size);
+        let stage = Stage::new(self.mtm, key, CGRect::new(CGPoint::ZERO, size));
+        self.layers.add_view(
+            key,
+            stage.view.clone(),
+            stage.layer.clone(),
+            container.as_deref(),
+        );
+        self.stages.push(stage);
+        if self.live.is_none() {
+            self.live = Some(key.clone());
+        }
+        self.sync_stages();
     }
 
     pub fn forget_key(&mut self, key: &SurfaceKey) {
-        if let Some(index) = self
-            .instances
-            .iter()
-            .position(|instance| instance.key == *key)
-        {
-            let mut instance = self.instances.remove(index);
-            instance.stop();
+        self.stages.retain(|stage| stage.key != *key);
+        if self.live.as_ref() == Some(key) {
+            self.live = self.stages.first().map(|stage| stage.key.clone());
+            self.sync_stages();
         }
     }
 
-    pub(super) fn pause_instance(&mut self, index: usize) {
+    pub fn set_live(&mut self, key: &SurfaceKey) {
+        if self.live.as_ref() == Some(key) || !self.stages.iter().any(|stage| stage.key == *key) {
+            return;
+        }
+        self.live = Some(key.clone());
+        self.sync_stages();
+        if self.playing
+            && self
+                .instance
+                .as_ref()
+                .is_some_and(|instance| instance.is_ready() && !instance.detached)
+        {
+            self.request_snapshot(false);
+        }
+    }
+
+    pub(super) fn sync_stages(&self) {
+        let webview = self
+            .instance
+            .as_ref()
+            .filter(|instance| !instance.detached)
+            .map(|instance| &instance.view.webview);
+        let still = self.snapshot.as_ref().or(self.cover.as_ref());
+        without_actions(|| {
+            for stage in &self.stages {
+                if let Some(webview) = webview
+                    && self.live.as_ref() == Some(&stage.key)
+                {
+                    if !webview.isDescendantOf(&stage.view) {
+                        stage.view.addSubview(webview);
+                    }
+                    stage.show(None);
+                } else {
+                    stage.show(still);
+                }
+            }
+        });
+        self.fit_view();
+    }
+
+    pub(super) fn fit_view(&self) {
+        if let Some(instance) = &self.instance
+            && let Some(stage) = self
+                .stages
+                .iter()
+                .find(|stage| self.live.as_ref() == Some(&stage.key))
+        {
+            instance.view.webview.setFrame(stage.view.bounds());
+        }
+    }
+
+    pub(super) fn pause_instance(&mut self) {
         let item = self.item;
-        let Some(instance) = self.instances.get_mut(index) else {
+        let Some(instance) = &mut self.instance else {
             return;
         };
         if instance.gave_up {
@@ -191,34 +221,28 @@ impl PageNode {
         if !instance.loaded {
             return;
         }
-        if !instance.snapshot_pending {
-            instance.snapshot_pending = true;
-            instance.view.snapshot(item, instance.generation, true);
-        }
         if instance.detach_timer.is_none() && !instance.detached {
             let generation = instance.generation;
             instance.detach_timer = Some(schedule_timer(DETACH_DEADLINE, false, move || {
                 Event::Page(PageEvent::DetachDeadline { item, generation })
             }));
         }
+        self.request_snapshot(true);
     }
 
-    pub(super) fn resume_instance(&mut self, index: usize) {
-        let Some(instance) = self.instances.get(index) else {
+    pub(super) fn resume_instance(&mut self) {
+        let Some(instance) = &mut self.instance else {
             return;
         };
         if instance.gave_up {
             return;
         }
         if instance.crashed {
-            self.try_rebuild(index);
+            self.try_rebuild();
             return;
         }
-        let instance = &mut self.instances[index];
         cancel_timer(instance.detach_timer.take());
-        if instance.detached {
-            instance.reattach();
-        }
+        let detached = std::mem::take(&mut instance.detached);
         instance.view.set_media_suspended(false);
         if instance.loaded {
             instance
@@ -226,6 +250,9 @@ impl PageNode {
                 .eval(&host_call("setPaused", &["false".to_string()]));
         }
         instance.paused = false;
+        if detached {
+            self.sync_stages();
+        }
     }
 
     pub fn on_snapshot(
@@ -234,106 +261,63 @@ impl PageNode {
         poster: bool,
         result: Result<CFRetained<CGImage>, String>,
     ) -> bool {
-        let Some(index) = self.index_of(generation) else {
+        let Some(instance) = self.current(generation) else {
             return false;
         };
-        if self.instances[index].gave_up {
+        if instance.gave_up {
             return false;
         }
-        self.instances[index].snapshot_pending = false;
+        instance.snapshot_pending = false;
         let updated = result.is_ok();
         match result {
             Ok(image) => {
-                self.instances[index].snapshot = Some(image.clone());
                 self.snapshot = Some(image);
                 self.snapshot_version += 1;
+                self.sync_stages();
             }
             Err(message) => {
                 tracing::warn!(item = %self.item, %message, "web wallpaper snapshot failed");
             }
         }
-        if poster && !self.playing && self.instances[index].loaded {
-            if self.instances[index].detached {
-                let fallback = self.snapshot.clone();
-                self.instances[index].show_poster(fallback.as_ref());
-            } else {
-                self.detach_instance(index);
-            }
+        if poster {
+            self.detach_paused();
         }
         return updated;
     }
 
     pub fn on_detach_deadline(&mut self, generation: u64) {
-        let Some(index) = self.index_of(generation) else {
+        let Some(instance) = self.current(generation) else {
             return;
         };
-        self.instances[index].detach_timer = None;
-        if !self.playing && self.instances[index].loaded {
-            self.detach_instance(index);
-        }
+        instance.detach_timer = None;
+        self.detach_paused();
     }
 
-    fn detach_instance(&mut self, index: usize) {
-        if self.instances[index].detached || self.instances[index].gave_up {
+    fn detach_paused(&mut self) {
+        if self.playing {
             return;
         }
-        cancel_timer(self.instances[index].detach_timer.take());
-        if !self
-            .layers
-            .keys()
-            .any(|key| *key == self.instances[index].key)
-        {
+        let Some(instance) = &mut self.instance else {
+            return;
+        };
+        if instance.detached || !instance.is_ready() {
             return;
         }
-        self.instances[index].view.webview.removeFromSuperview();
-        self.instances[index].detached = true;
-        let fallback = self.snapshot.clone();
-        self.instances[index].show_poster(fallback.as_ref());
+        cancel_timer(instance.detach_timer.take());
+        instance.view.webview.removeFromSuperview();
+        instance.detached = true;
+        self.sync_stages();
     }
 
-    pub(super) fn rebuild_instance(&mut self, index: usize) {
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
-        let Some(fresh) = view::create(
-            self.mtm,
-            self.item,
-            generation,
-            &self.project.entry,
-            &self.project.root,
-        ) else {
+    pub(super) fn rebuild_instance(&mut self) {
+        let Some(mut fresh) = self.create_instance() else {
             return;
         };
-        fresh.set_muted(self.muted);
-        let (key, container, frame) = {
-            let instance = &self.instances[index];
-            (
-                instance.key.clone(),
-                instance.container.clone(),
-                instance.frame,
-            )
-        };
-        let layer = fresh.webview.layer().unwrap_or_else(CALayer::layer);
-        fresh.webview.setFrame(frame);
-        {
-            let instance = &mut self.instances[index];
-            cancel_timer(instance.detach_timer.take());
-            instance.view.stop();
-            instance.remove_poster();
-            instance.view = fresh;
-            instance.generation = generation;
-            instance.loaded = false;
-            instance.paused = false;
-            instance.detached = false;
-            instance.snapshot_pending = false;
-            instance.audio_listening = false;
-            instance.media_listening = false;
-            instance.crashed = false;
+        if let Some(old) = &mut self.instance {
+            fresh.rebuilds = std::mem::take(&mut old.rebuilds);
         }
-        self.layers.replace_view(
-            &key,
-            self.instances[index].view.webview.clone().into_super(),
-            layer,
-            container.as_deref(),
-        );
+        self.instance = Some(fresh);
+        self.sync_stages();
     }
 }
 

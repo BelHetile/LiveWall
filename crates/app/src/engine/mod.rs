@@ -392,6 +392,11 @@ impl Engine {
             && let Some(surface) = self.surfaces.get(key)
         {
             node.attach(key, surface.window.root());
+            if surface.active
+                && let Some(page) = node.page_mut()
+            {
+                page.set_live(key);
+            }
         }
     }
 
@@ -590,6 +595,12 @@ impl Engine {
                     }
                 }
                 Node::Page(page) => {
+                    let active = states.iter().find(|(key, active)| {
+                        **active && page.layers.keys().any(|own| own == *key)
+                    });
+                    if let Some((key, _)) = active {
+                        page.set_live(key);
+                    }
                     let entry = library.item(*item);
                     let volume = entry.map_or(1.0_f32, |entry| entry.volume);
                     let muted = playback.muted

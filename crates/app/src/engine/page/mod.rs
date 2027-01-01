@@ -25,7 +25,7 @@ use crate::platform::cancel_timer;
 use crate::platform::pointer::PointerKind;
 use crate::platform::spaces::SurfaceKey;
 
-use self::instance::Instance;
+use self::instance::{Instance, Stage};
 use self::project::{PageProject, load_project};
 
 pub use self::instance::remove_data_store;
@@ -75,13 +75,14 @@ pub struct PageNode {
     muted: bool,
     volume: f32,
     paused_since: Option<Instant>,
-    instances: Vec<Instance>,
+    stages: Vec<Stage>,
+    live: Option<SurfaceKey>,
+    instance: Option<Instance>,
     snapshot: Option<CFRetained<CGImage>>,
     snapshot_version: u64,
     directories: BTreeMap<String, Directory>,
     media_cache: Vec<(MediaSlot, Value)>,
     cover: Option<CFRetained<CGImage>>,
-    gave_up_logged: bool,
 }
 
 impl PageNode {
@@ -112,13 +113,14 @@ impl PageNode {
             muted: false,
             volume: 1.0,
             paused_since: Some(Instant::now()),
-            instances: Vec::new(),
+            stages: Vec::new(),
+            live: None,
+            instance: None,
             snapshot: None,
             snapshot_version: 0,
             directories,
             media_cache: Vec::new(),
             cover: None,
-            gave_up_logged: false,
         });
     }
 
@@ -135,12 +137,14 @@ impl PageNode {
     }
 
     pub fn is_playing(&self) -> bool {
-        return self.playing && !self.all_gave_up();
+        return self.playing && !self.gave_up();
     }
 
-    fn all_gave_up(&self) -> bool {
-        return !self.instances.is_empty()
-            && self.instances.iter().all(|instance| instance.gave_up);
+    fn gave_up(&self) -> bool {
+        return self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.gave_up);
     }
 
     pub fn paused_seconds(&self) -> f64 {
@@ -151,15 +155,8 @@ impl PageNode {
 
     pub fn set_frame(&mut self, key: &SurfaceKey, frame: CGRect) {
         self.layers.set_frame(key, frame);
-        if let Some(instance) = self
-            .instances
-            .iter_mut()
-            .find(|instance| instance.key == *key)
-        {
-            instance.frame = frame;
-            if let Some(poster) = &instance.poster_layer {
-                poster.setFrame(frame);
-            }
+        if self.live.as_ref() == Some(key) {
+            self.fit_view();
         }
     }
 
@@ -167,9 +164,9 @@ impl PageNode {
         if !self.playing {
             return;
         }
-        if let Some(instance) = self.instances.iter().find(|instance| instance.key == *key)
-            && instance.loaded
-            && !instance.gave_up
+        if self.live.as_ref() == Some(key)
+            && let Some(instance) = &self.instance
+            && instance.is_ready()
         {
             instance.view.point(kind, point);
         }
@@ -188,7 +185,7 @@ impl PageNode {
         let audio = (volume - self.volume).abs() > 1e-4 || muted != self.muted;
         if muted != self.muted {
             self.muted = muted;
-            for instance in &self.instances {
+            if let Some(instance) = &self.instance {
                 instance.view.set_muted(muted);
             }
         }
@@ -199,107 +196,88 @@ impl PageNode {
         if playing == self.playing {
             return;
         }
-        if playing && self.all_gave_up() {
+        if playing && self.gave_up() {
             return;
         }
         self.playing = playing;
         if playing {
             self.paused_since = None;
-            for index in 0..self.instances.len() {
-                self.resume_instance(index);
-            }
+            self.resume_instance();
         } else {
             self.paused_since = Some(Instant::now());
-            for index in 0..self.instances.len() {
-                self.pause_instance(index);
-            }
+            self.pause_instance();
         }
     }
 
-    fn index_of(&self, generation: u64) -> Option<usize> {
+    fn current(&mut self, generation: u64) -> Option<&mut Instance> {
         return self
-            .instances
-            .iter()
-            .position(|instance| instance.generation == generation);
+            .instance
+            .as_mut()
+            .filter(|instance| instance.generation == generation);
     }
 
     pub fn on_loaded(&mut self, generation: u64) {
-        let Some(index) = self.index_of(generation) else {
+        let Some(instance) = self.current(generation) else {
             return;
         };
-        if self.instances[index].loaded {
+        if instance.loaded {
             return;
         }
-        self.instances[index].loaded = true;
-        self.push_directories_to(index);
-        self.push_general_to(index);
-        self.push_user_properties_to(index);
-        self.push_audio_to(index);
-        self.replay_media(index);
+        instance.loaded = true;
+        self.push_directories();
+        self.push_general();
+        self.push_user_properties();
+        self.push_audio();
+        self.replay_media();
         if self.playing {
-            self.request_snapshot(index, false);
+            self.request_snapshot(false);
         } else {
-            self.pause_instance(index);
+            self.pause_instance();
         }
     }
 
     pub fn on_failed(&mut self, generation: u64, message: &str) {
-        if self.index_of(generation).is_none() {
+        if self.current(generation).is_none() {
             return;
         }
         tracing::warn!(item = %self.item, %message, "web wallpaper failed to load");
     }
 
     pub fn on_crashed(&mut self, generation: u64) {
-        let Some(index) = self.index_of(generation) else {
+        let playing = self.playing;
+        let Some(instance) = self.current(generation) else {
             return;
         };
-        if self.instances[index].gave_up {
+        if instance.gave_up {
             return;
         }
+        instance.crashed = true;
         tracing::warn!(item = %self.item, "web wallpaper content process ended");
-        if self.playing {
-            self.try_rebuild(index);
-        } else {
-            self.instances[index].crashed = true;
+        if playing {
+            self.try_rebuild();
         }
     }
 
-    fn try_rebuild(&mut self, index: usize) {
+    fn try_rebuild(&mut self) {
+        let Some(instance) = &mut self.instance else {
+            return;
+        };
         let now = Instant::now();
-        let instance = &mut self.instances[index];
         instance
             .rebuilds
             .retain(|at| now.duration_since(*at) < REBUILD_WINDOW);
         if instance.rebuilds.len() >= REBUILD_LIMIT {
-            self.give_up(index);
+            self.give_up();
             return;
         }
         instance.rebuilds.push(now);
-        self.rebuild_instance(index);
+        self.rebuild_instance();
     }
 
-    fn give_up(&mut self, index: usize) {
-        if self
-            .instances
-            .get(index)
-            .is_none_or(|instance| instance.gave_up)
-        {
+    fn give_up(&mut self) {
+        let Some(instance) = self.instance.as_mut().filter(|instance| !instance.gave_up) else {
             return;
-        }
-        let fallback = self.instances[index]
-            .snapshot
-            .clone()
-            .or_else(|| self.snapshot.clone());
-        let fallback = fallback.or_else(|| {
-            if self.cover.is_none() {
-                self.cover =
-                    crate::media::orient::upright_image(&self.project.root.join(scene::COVER));
-            }
-            self.cover.clone()
-        });
-        let item = self.item;
-        let instance = &mut self.instances[index];
+        };
         instance.gave_up = true;
         instance.crashed = true;
         instance.loaded = false;
@@ -309,58 +287,51 @@ impl PageNode {
         cancel_timer(instance.detach_timer.take());
         instance.view.webview.removeFromSuperview();
         instance.view.stop();
-        instance.show_poster(fallback.as_ref());
-        if !self.gave_up_logged {
-            self.gave_up_logged = true;
-            tracing::warn!(item = %item, "web wallpaper crashed repeatedly; giving up");
+        if self.snapshot.is_none() {
+            self.cover = crate::media::orient::upright_image(&self.project.root.join(scene::COVER));
         }
-        if self.all_gave_up() {
-            self.playing = false;
-            self.paused_since = Some(Instant::now());
-        }
+        self.sync_stages();
+        tracing::warn!(item = %self.item, "web wallpaper crashed repeatedly; giving up");
+        self.playing = false;
+        self.paused_since = Some(Instant::now());
     }
 
     pub fn on_message(&mut self, generation: u64, text: &str) {
-        let Some(index) = self.index_of(generation) else {
+        let playing = self.playing;
+        let Some(instance) = self.current(generation) else {
             return;
         };
-        if self.instances[index].gave_up {
+        if instance.gave_up {
             return;
         }
         let Some(message) = parse_message(text) else {
             return;
         };
         match message {
-            PageMessage::AudioSubscribed => {
-                self.instances[index].audio_listening = true;
-            }
-            PageMessage::AudioUnsubscribed => {
-                self.instances[index].audio_listening = false;
-            }
+            PageMessage::AudioSubscribed => instance.audio_listening = true,
+            PageMessage::AudioUnsubscribed => instance.audio_listening = false,
             PageMessage::MediaSubscribed => {
-                if !self.instances[index].media_listening {
-                    self.instances[index].media_listening = true;
-                    self.replay_media(index);
+                if !instance.media_listening {
+                    instance.media_listening = true;
+                    self.replay_media();
                 }
             }
-            PageMessage::MediaUnsubscribed => {
-                self.instances[index].media_listening = false;
-            }
+            PageMessage::MediaUnsubscribed => instance.media_listening = false,
             PageMessage::Drawn => {
-                if self.playing && !self.instances[index].snapshot_pending {
-                    self.request_snapshot(index, false);
+                if playing {
+                    self.request_snapshot(false);
                 }
             }
             PageMessage::RandomFile {
                 request_id,
                 property,
-            } => self.answer_random_file(index, &request_id, &property),
+            } => self.answer_random_file(&request_id, &property),
         }
     }
 
-    fn request_snapshot(&mut self, index: usize, poster: bool) {
+    fn request_snapshot(&mut self, poster: bool) {
         let item = self.item;
-        let Some(instance) = self.instances.get_mut(index) else {
+        let Some(instance) = &mut self.instance else {
             return;
         };
         if instance.snapshot_pending {
@@ -373,6 +344,6 @@ impl PageNode {
 
 impl Drop for PageNode {
     fn drop(&mut self) {
-        self.instances.clear();
+        self.instance = None;
     }
 }

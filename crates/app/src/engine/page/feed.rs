@@ -32,7 +32,7 @@ impl PageNode {
 
     fn has_listener(&self, listening: impl Fn(&Instance) -> bool) -> bool {
         return self.playing
-            && self.instances.iter().any(|instance| {
+            && self.instance.as_ref().is_some_and(|instance| {
                 return listening(instance)
                     && instance.is_ready()
                     && !instance.paused
@@ -54,77 +54,58 @@ impl PageNode {
             let files = chosen_files(&self.project.root, chosen);
             self.set_directory(&name, &files);
         }
-        self.eval_all(&host_call("applyUserProperties", &[json_argument(payload)]));
+        self.eval(&host_call("applyUserProperties", &[json_argument(payload)]));
     }
 
-    fn eval_all(&self, script: &str) {
-        for instance in self.instances.iter().filter(|instance| instance.is_ready()) {
-            instance.view.eval(script);
-        }
-    }
-
-    fn eval_instance(&self, index: usize, script: &str) {
-        if let Some(instance) = self.instances.get(index)
-            && instance.is_ready()
+    fn eval(&self, script: &str) {
+        if let Some(instance) = self
+            .instance
+            .as_ref()
+            .filter(|instance| instance.is_ready())
         {
             instance.view.eval(script);
         }
     }
 
-    fn general_script(&self) -> String {
-        let payload = general_properties(self.fps, self.project.language);
-        return host_call("applyGeneralProperties", &[json_argument(&payload)]);
-    }
-
     pub(super) fn push_general(&self) {
-        self.eval_all(&self.general_script());
+        let payload = general_properties(self.fps, self.project.language);
+        self.eval(&host_call(
+            "applyGeneralProperties",
+            &[json_argument(&payload)],
+        ));
     }
 
-    pub(super) fn push_general_to(&self, index: usize) {
-        self.eval_instance(index, &self.general_script());
-    }
-
-    pub(super) fn push_user_properties_to(&self, index: usize) {
-        let script = host_call(
+    pub(super) fn push_user_properties(&self) {
+        self.eval(&host_call(
             "applyUserProperties",
             &[json_argument(&self.project.properties)],
-        );
-        self.eval_instance(index, &script);
+        ));
     }
 
-    fn audio_script(&self) -> String {
-        return host_call(
+    pub(super) fn push_audio(&self) {
+        self.eval(&host_call(
             "setAudio",
             &[
                 json_argument(&serde_json::json!(self.volume)),
                 json_argument(&serde_json::json!(self.muted)),
             ],
-        );
+        ));
     }
 
-    pub(super) fn push_audio_to(&self, index: usize) {
-        self.eval_instance(index, &self.audio_script());
-    }
-
-    pub(super) fn push_audio(&self) {
-        self.eval_all(&self.audio_script());
-    }
-
-    pub(super) fn push_directories_to(&self, index: usize) {
+    pub(super) fn push_directories(&self) {
         for (property, directory) in &self.directories {
             if !directory.files().is_empty() {
-                let script = files_script(
+                self.eval(&files_script(
                     "userDirectoryFilesAddedOrChanged",
                     property,
                     directory.files(),
-                );
-                self.eval_instance(index, &script);
+                ));
             }
         }
     }
 
-    pub(super) fn answer_random_file(&mut self, index: usize, request_id: &str, property: &str) {
-        let Some(instance) = self.instances.get_mut(index) else {
+    pub(super) fn answer_random_file(&mut self, request_id: &str, property: &str) {
+        let Some(instance) = &mut self.instance else {
             return;
         };
         if instance.gave_up || !instance.random_limit.allow(Instant::now()) {
@@ -144,7 +125,7 @@ impl PageNode {
                 script_string(&path),
             ],
         );
-        self.instances[index].view.eval(&script);
+        self.eval(&script);
     }
 
     fn set_directory(&mut self, property: &str, files: &[String]) {
@@ -158,14 +139,14 @@ impl PageNode {
         directory.remove(&removed);
         let added = directory.added(files, &mut |bound| random::below(bound));
         if !removed.is_empty() {
-            self.eval_all(&files_script(
+            self.eval(&files_script(
                 "userDirectoryFilesRemoved",
                 property,
                 &removed,
             ));
         }
         if !added.is_empty() {
-            self.eval_all(&files_script(
+            self.eval(&files_script(
                 "userDirectoryFilesAddedOrChanged",
                 property,
                 &added,
@@ -177,19 +158,17 @@ impl PageNode {
         if !self.playing {
             return false;
         }
-        let script = audio_script(frame);
-        let mut delivered = false;
-        for instance in &self.instances {
-            if instance.is_ready()
-                && !instance.paused
-                && !instance.detached
-                && instance.audio_listening
-            {
-                instance.view.eval(&script);
-                delivered = true;
-            }
+        let Some(instance) = &self.instance else {
+            return false;
+        };
+        let listening = instance.is_ready()
+            && !instance.paused
+            && !instance.detached
+            && instance.audio_listening;
+        if listening {
+            instance.view.eval(&audio_script(frame));
         }
-        return delivered;
+        return listening;
     }
 
     pub fn deliver_media(&mut self, slot: MediaSlot, payload: &Value) -> bool {
@@ -205,22 +184,22 @@ impl PageNode {
             "deliverMedia",
             &[script_string(slot.name()), json_argument(payload)],
         );
-        let mut delivered = false;
-        for instance in &self.instances {
-            if instance.is_ready() && instance.media_listening {
-                instance.view.eval(&script);
-                delivered = true;
-            }
+        let listening = self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.is_ready() && instance.media_listening);
+        if listening {
+            self.eval(&script);
         }
-        return delivered;
+        return listening;
     }
 
     fn cache_media(&mut self, slot: MediaSlot, payload: &Value) {
         cache_media_slot(&mut self.media_cache, slot, payload);
     }
 
-    pub(super) fn replay_media(&self, index: usize) {
-        let Some(instance) = self.instances.get(index) else {
+    pub(super) fn replay_media(&self) {
+        let Some(instance) = &self.instance else {
             return;
         };
         if !instance.is_ready() || !instance.media_listening {
