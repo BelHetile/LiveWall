@@ -1524,7 +1524,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "livewall"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-proto"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-scene"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "block2",
  "fontdue",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-workshop"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "lwctl"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "clap",
  "livewall-proto",

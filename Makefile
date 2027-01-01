@@ -16,7 +16,7 @@ RUNNING = ps -axwwo comm= | grep -qxF '$(INSTALLED)/Contents/MacOS/LiveWall'
 .PHONY: help app install check fmt lint test e2e fixtures dev ctl clean $(FRAMEWORK)/MediaRemoteAdapter
 
 help:
-	@echo 'make              build build/LiveWall.app (VERSION=2.1.0 BUILD=42 override Info.plist)'
+	@echo 'make              build build/LiveWall.app (VERSION=3.0.0 BUILD=42 override Info.plist)'
 	@echo 'make install      build, replace /Applications/LiveWall.app and launch it'
 	@echo 'make check        format check, clippy and unit tests, as in CI'
 	@echo 'make fmt          format the code'

@@ -4,6 +4,33 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - 2027-01-01
+
+### Added
+- Wallpaper Engine wallpapers: scenes, web pages and videos, with their own settings in the inspector. Scenes and web
+  pages react to the mouse, to the sound your Mac plays and to the playing song.
+- File → Browse Workshop… (⌘B): search, filter and sort the Steam Workshop, subscribe to, favorite and rate
+  wallpapers, and download them with a Steam account that owns Wallpaper Engine.
+- Settings → Playback has React to Sound, the frame rate limit for scenes, the folder with Wallpaper Engine's shared
+  files and the Steam account.
+- `lwctl workshop`, `lwctl properties` and `lwctl set-property`.
+- Playlists, each with its own order and timer.
+- Favorites, and sorting and filters for the library.
+
+### Changed
+- Playlists replace rotation.
+- One lock screen wallpaper is shared by all desktops and can be linked to the desktop wallpaper.
+- The license is GPL-3.0-or-later instead of MIT.
+
+### Fixed
+- Wallpapers pause when a zoomed window covers the desktop.
+- Next and Previous step the wallpaper of the current desktop.
+- Speed changes apply while a video plays, and GIFs with very short delays play at the right speed.
+- A wallpaper is moved to its locked folder before it is optimized.
+- A library file that cannot be read is kept instead of overwritten.
+- Starting a second copy of LiveWall no longer drops running downloads, and quitting no longer cancels a logout.
+- `lwctl library add` takes large lists.
+
 ## [2.1.0] - 2026-10-19
 
 ### Added
