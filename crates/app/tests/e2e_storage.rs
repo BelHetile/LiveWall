@@ -424,7 +424,9 @@ fn assert_new_owned_media(before: &Value, after: &Value, target: &Path, media: &
     media.assert_sources();
 }
 
-fn assert_fail_closed_startup(app: &Sandbox, media: &MediaFixture, parent: &Path, target: &Path, manifest: &[u8]) {
+/// Without the folder of the wallpapers the app does not start. A damaged or missing library is put aside, and no
+/// wallpaper is touched: with the old file back, everything is there again.
+fn assert_start_never_loses_media(app: &Sandbox, media: &MediaFixture, parent: &Path, target: &Path, manifest: &[u8]) {
     let data = app.data_dir();
     let scratch = data.join("private/Incoming").join("must-not-delete-on-failed-start");
     fs::write(&scratch, b"synthetic pending scratch").unwrap();
@@ -439,30 +441,34 @@ fn assert_fail_closed_startup(app: &Sandbox, media: &MediaFixture, parent: &Path
     media.assert_sources();
     fs::rename(&offline, target).unwrap();
 
-    fs::write(manifest_file(app), b"{damaged synthetic manifest").unwrap();
-    let (corrupt, _) = bounded_start_failure(
-        &data,
-        &app.path().join("corrupt-manifest.sock"),
-        &app.path().join("corrupt-manifest.log"),
-    );
-    assert!(!corrupt.success(), "corrupt manifest must not turn into empty default library");
-    assert_eq!(fs::read(manifest_file(app)).unwrap(), b"{damaged synthetic manifest");
-    assert_eq!(fs::read(&scratch).unwrap(), b"synthetic pending scratch");
-    media.assert_sources();
+    let damaged = b"{damaged synthetic manifest";
+    fs::write(manifest_file(app), damaged).unwrap();
+    assert_empty_start(app, media);
+    assert_eq!(damaged_copies(&data), [damaged.to_vec()], "the damaged library must be kept");
     fs::write(manifest_file(app), manifest).unwrap();
 
     let saved = app.path().join("temporarily-missing-manifest");
     fs::rename(manifest_file(app), &saved).unwrap();
-    let (absent, _) = bounded_start_failure(
-        &data,
-        &app.path().join("missing-manifest.sock"),
-        &app.path().join("missing-manifest.log"),
-    );
-    assert!(!absent.success(), "initialized control root without manifest must fail closed");
-    assert!(!manifest_file(app).exists());
+    assert_empty_start(app, media);
     assert_eq!(fs::read(&saved).unwrap(), manifest);
-    assert_eq!(fs::read(&scratch).unwrap(), b"synthetic pending scratch");
     fs::rename(saved, manifest_file(app)).unwrap();
+}
+
+fn assert_empty_start(app: &Sandbox, media: &MediaFixture) {
+    app.launch_unlocked();
+    assert_eq!(app.ok(Request::LibraryList)["items"], json!([]));
+    inactive(app);
+    app.quit();
+    media.assert_sources();
+}
+
+fn damaged_copies(data: &Path) -> Vec<Vec<u8>> {
+    let inside = |folder: PathBuf| fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path());
+    inside(data.to_path_buf())
+        .filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("library-damaged-"))
+        .flat_map(inside)
+        .map(|path| fs::read(path).unwrap())
+        .collect()
 }
 
 #[test]
@@ -527,7 +533,7 @@ fn storage_dry_run_and_confirm_copy_only_owned_media_keep_old_backup_and_restart
     assert_eq!(storage_get(&app)["media-root"], after["media_root"]);
     media.assert_reopened(&app);
     app.quit();
-    assert_fail_closed_startup(&app, &media, &parent, &target, &persisted);
+    assert_start_never_loses_media(&app, &media, &parent, &target, &persisted);
     app.launch_unlocked();
     assert_eq!(manifest_value(&app), after);
     media.assert_reopened(&app);
@@ -846,42 +852,45 @@ fn control_parent_alias_retarget_cannot_redirect_running_writer_to_another_manif
 }
 
 #[test]
-#[ignore = "native disposable malformed bulk UUID move rejects every member, including private target; no wallpaper apply"]
-fn malformed_bulk_move_cannot_partially_move_valid_member_or_privately_relocate_bytes() {
-    let app = Sandbox::new("bulk-move-invalid");
+#[ignore = "native disposable bulk move with an unknown member, including a private target; no wallpaper apply"]
+fn a_bulk_move_takes_the_known_wallpapers_and_names_the_others() {
+    let app = Sandbox::new("bulk-move-partial");
     app.prepare_no_playback_profile();
     app.launch();
     let source = app.write_png_named("move-fixture.png");
     let id = import(&app, &source, None);
-    let initial = row(&app, &id);
-    let owned = path_from(&initial);
+    let owned = path_from(&row(&app, &id));
     let public = app.ok(Request::FolderCreate { name: "Public fixture".into() })["id"].as_str().unwrap().to_owned();
+    let partial =
+        |target: &str| Request::LibraryMove { ids: vec![id.clone(), "not-a-uuid".into()], folder: Some(target.into()) };
     let baseline = fs::read(manifest_file(&app)).unwrap();
-    let request =
-        |target: String| Request::LibraryMove { ids: vec![id.clone(), "not-a-uuid".into()], folder: Some(target) };
-    assert_eq!(refused(&app, request(public.clone())), ErrorCode::Invalid);
+    let unknown = Request::LibraryMove { ids: vec!["not-a-uuid".into()], folder: Some(public.clone()) };
+    assert_eq!(app.ok(unknown), json!({ "moved": 0, "not-found": ["not-a-uuid"] }));
     assert_eq!(fs::read(manifest_file(&app)).unwrap(), baseline);
-    assert_eq!(row(&app, &id)["folder"], initial["folder"]);
-    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
 
-    app.ok(Request::LibraryMove { ids: vec![id.clone()], folder: Some(public.clone()) });
-    assert_eq!(row(&app, &id)["folder"], public);
+    assert_eq!(app.ok(partial(&public)), json!({ "moved": 1, "not-found": ["not-a-uuid"] }));
+    let moved = row(&app, &id);
+    assert_eq!((&moved["folder"], path_from(&moved)), (&json!(public), owned.clone()));
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
     let private = app.ok(Request::FolderCreate { name: "Private fixture".into() })["id"].as_str().unwrap().to_owned();
     app.ok(Request::FolderLock { id: private.clone(), locked: Some(true), hidden: None });
     // The global app privacy latch deliberately relocks on new folder lock.
+    let before = fs::read(manifest_file(&app)).unwrap();
+    assert_eq!(refused(&app, partial(&private)), ErrorCode::Locked);
+    assert_eq!(fs::read(manifest_file(&app)).unwrap(), before);
+    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
     // Reopen only this synthetic profile with the existing test-only unlock.
     app.quit();
     app.launch_unlocked();
 
-    let before = fs::read(manifest_file(&app)).unwrap();
-    assert_eq!(refused(&app, request(private)), ErrorCode::Invalid);
-    assert_eq!(fs::read(manifest_file(&app)).unwrap(), before);
-    let row = row(&app, &id);
-    assert_eq!(row["folder"], public);
-    assert_eq!(path_from(&row), owned);
-    assert_eq!(fs::read(&owned).unwrap(), support::PNG);
+    assert_eq!(app.ok(partial(&private)), json!({ "moved": 1, "not-found": ["not-a-uuid"] }));
+    let hidden = row(&app, &id);
+    assert_eq!(hidden["folder"], private);
+    let vault = app.data_dir().join("private/Wallpapers").canonicalize().unwrap();
+    assert!(path_from(&hidden).canonicalize().unwrap().starts_with(vault));
+    assert_eq!(fs::read(path_from(&hidden)).unwrap(), support::PNG);
+    assert!(!owned.exists(), "a private wallpaper left its file among the public ones");
     assert_eq!(fs::read(&source).unwrap(), support::PNG);
-    assert!(fs::read_dir(app.data_dir().join("private/Wallpapers")).unwrap().next().is_none());
     inactive(&app);
     app.quit();
 }

@@ -144,7 +144,7 @@ fn run(fixtures: &Fixtures) {
         "4K60 not downscaled under {max_px}: {uhd_probe}"
     );
     assert!(uhd_probe["probe"]["fps"].as_f64().unwrap_or(120.0) <= 30.5, "4K60 fps not capped: {uhd_probe}");
-    assert!(thumbnail(&sandbox, &uhd_id).exists(), "missing 4K60 thumbnail");
+    wait_for_thumbnail(&sandbox, &uhd_id);
 
     let vp9_status = wait_optimize(&sandbox, &vp9_id, &["done", "failed"]);
     assert_eq!(vp9_status["state"].as_str(), Some("done"), "VP9 optimize: {vp9_status}");
@@ -152,7 +152,7 @@ fn run(fixtures: &Fixtures) {
     let vp9_probe = probe_path(&sandbox, vp9_item["path"].as_str().expect("path"));
     assert_eq!(vp9_probe["probe"]["codec"].as_str(), Some("hvc1"), "VP9 output codec: {vp9_probe}");
     assert_eq!(vp9_probe["probe"]["decodable"].as_bool(), Some(true), "VP9 output not playable: {vp9_probe}");
-    assert!(thumbnail(&sandbox, &vp9_id).exists(), "missing VP9 thumbnail");
+    wait_for_thumbnail(&sandbox, &vp9_id);
 
     if let Some(av1_id) = &av1_id {
         let av1_status = wait_optimize(&sandbox, av1_id, &["done", "failed"]);
@@ -253,15 +253,15 @@ fn run_cancel(fixtures: &Fixtures) {
     sandbox.launch();
 
     sandbox.ok(Request::SettingsSet { patch: json!({ "optimize_on_import": false }) });
+    // Only some files go through ffmpeg, macOS converts the others itself.
     let added =
-        sandbox.ok(Request::LibraryAdd { paths: vec![fixtures.uhd60.to_string_lossy().into_owned()], folder: None });
+        sandbox.ok(Request::LibraryAdd { paths: vec![fixtures.vp9.to_string_lossy().into_owned()], folder: None });
     let results = added["results"].as_array().expect("results").clone();
     let id = id_of(&results[0]);
 
     sandbox.ok(Request::Optimize { id: id.clone() });
-    let temp = sandbox.data_dir().join("Wallpapers").join(format!("{id}.optimize.mp4"));
-    let original = sandbox.data_dir().join("Wallpapers").join(format!("{id}.mp4"));
-    wait_for_path(&temp);
+    let original = sandbox.data_dir().join("Wallpapers").join(format!("{id}.webm"));
+    let temp = wait_for_partial(&sandbox);
     assert!(original.exists(), "original disappeared before cancel");
 
     sandbox.ok(Request::OptimizeCancel { id: id.clone() });
@@ -354,15 +354,18 @@ fn wait_optimize(sandbox: &Sandbox, id: &str, terminal: &[&str]) -> Value {
     panic!("optimize job {id} did not reach {terminal:?} in time");
 }
 
-fn wait_for_path(path: &Path) {
+/// A conversion writes into a folder of its own and only moves the finished file to the wallpapers.
+fn wait_for_partial(sandbox: &Sandbox) -> PathBuf {
+    let scratch = sandbox.data_dir().join("private/Incoming");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if path.exists() {
-            return;
+        let folders = std::fs::read_dir(&scratch).into_iter().flatten().flatten();
+        if let Some(path) = folders.map(|folder| folder.path().join("output.mp4")).find(|path| path.exists()) {
+            return path;
         }
         std::thread::sleep(POLL);
     }
-    panic!("stub never created {}", path.display());
+    panic!("stub never wrote into {}", scratch.display());
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -382,8 +385,14 @@ fn probe_path(sandbox: &Sandbox, path: &str) -> Value {
     return sandbox.ok(Request::Probe { path: path.to_string() });
 }
 
-fn thumbnail(sandbox: &Sandbox, id: &str) -> PathBuf {
-    return sandbox.data_dir().join("Thumbs").join(format!("{id}.jpg"));
+/// Thumbnails are made in the background, also after a conversion.
+fn wait_for_thumbnail(sandbox: &Sandbox, id: &str) {
+    let path = sandbox.data_dir().join("Thumbs").join(format!("{id}.jpg"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "no thumbnail for {id}");
+        std::thread::sleep(POLL);
+    }
 }
 
 fn name_of(result: &Value) -> &str {

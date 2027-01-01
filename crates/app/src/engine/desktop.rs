@@ -281,8 +281,10 @@ pub struct Desktop {
     refused: BTreeSet<String>,
     /// Desktops with a nameless picture. They are left alone.
     nameless: BTreeSet<String>,
-    /// The user gives up the nameless pictures there are now.
-    replacing: bool,
+    /// Those whose nameless picture makes room for one of ours, because the user gives it up.
+    given_up: BTreeSet<String>,
+    /// What the desktops showed when it was decided which of them get a picture of ours.
+    seen: BTreeMap<String, Option<Shown>>,
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
     artifacts: Option<artifacts::Store>,
@@ -332,7 +334,8 @@ impl Desktop {
             leftover: false,
             refused: BTreeSet::new(),
             nameless: BTreeSet::new(),
-            replacing: false,
+            given_up: BTreeSet::new(),
+            seen: BTreeMap::new(),
             owned: root_paths(owned),
             private: root_paths(private),
             artifacts,
@@ -509,7 +512,6 @@ impl Desktop {
             return;
         }
         if !self.fresh_native(mtm) {
-            ffi::note("update: not fresh");
             self.set_native_gate(None);
             return;
         }
@@ -520,10 +522,7 @@ impl Desktop {
         // Do not record or later restore an unrelated desktop which has no
         // actual still to apply.
         let requested: Vec<_> = targets.iter().filter(|target| stills.contains_key(&target.space)).cloned().collect();
-        self.nameless.clear();
-        let captured = self.capture(mtm, &requested);
-        ffi::note(&format!("update: requested {}, replacing {}, captured {captured}, nameless {:?}, recorded {:?}, applied {:?}, pending {:?}", requested.len(), self.replacing, self.nameless, self.recorded.keys().collect::<Vec<_>>(), self.applied, self.pending.keys().collect::<Vec<_>>()));
-        if captured {
+        if self.capture(mtm, &requested) {
             self.apply(mtm, targets, stills);
         }
         self.schedule();
@@ -552,10 +551,38 @@ impl Desktop {
         !self.nameless.is_empty()
     }
 
-    /// With `true` the next update replaces the nameless pictures too. These desktops get the picture every Mac comes with
-    /// one day.
-    pub(super) fn replace_nameless(&mut self, replacing: bool) {
-        self.replacing = replacing;
+    /// Starts to look at the desktops anew.
+    pub(super) fn begin_pass(&mut self) {
+        self.nameless.clear();
+        self.seen.clear();
+    }
+
+    /// Whether a desktop that should show a wallpaper keeps the nameless picture it has.
+    pub(super) fn keeps_picture(&mut self, mtm: MainThreadMarker, target: &Target) -> bool {
+        let surface = target.key(self.mode);
+        let shown = self.picture(mtm, target.display_id, &target.space);
+        let nameless = shown == Some(Shown::Nameless);
+        self.seen.insert(surface.clone(), shown);
+        if !nameless || self.pending.contains_key(&surface) {
+            self.given_up.remove(&surface);
+            return false;
+        }
+        self.found_nameless(surface)
+    }
+
+    fn found_nameless(&mut self, surface: String) -> bool {
+        self.applied.remove(&surface);
+        let kept = !self.given_up.contains(&surface);
+        if kept {
+            self.nameless.insert(surface);
+        }
+        kept
+    }
+
+    /// The nameless pictures there are now make room as soon as there is one of ours. These desktops get the picture every
+    /// Mac comes with one day.
+    pub(super) fn replace_nameless(&mut self) {
+        self.given_up.append(&mut self.nameless);
     }
 
     pub(super) fn can_request(&self, target: &Target) -> bool {
@@ -744,14 +771,12 @@ impl Desktop {
         let mut refresh = Vec::new();
         for target in targets {
             let surface = target.key(self.mode);
-            let shown = self.picture(mtm, target.display_id, &target.space);
+            let seen = self.seen.remove(&surface);
+            let shown = seen.unwrap_or_else(|| self.picture(mtm, target.display_id, &target.space));
             let sent = self.pending.contains_key(&surface);
             if shown == Some(Shown::Nameless) {
                 if !sent {
-                    self.applied.remove(&surface);
-                    if !self.replacing {
-                        self.nameless.insert(surface.clone());
-                    }
+                    self.found_nameless(surface.clone());
                 }
             // Nothing of ours is there now. A picture the user has chosen since is the one to give back.
             } else if !sent
@@ -778,7 +803,6 @@ impl Desktop {
         // The pictures of the user come first, a copy of ours gets back what one of them gets.
         needed.sort_by_cached_key(|target| self.shows_ours(mtm, target));
         for target in needed {
-            ffi::note(&format!("needed '{}': fresh {}, lease {}, original {}, mac picture {}", target.space, self.fresh_target(mtm, &target), self.lease_target(&target).is_some(), self.lease_target(&target).is_some_and(|one| self.original(mtm, &target, one.display_uuid).is_some()), mac_picture(self.mode).is_some()));
             // Without something to go back to the desktop is left alone.
             if self.fresh_target(mtm, &target)
                 && let Some(identity) = self.lease_target(&target)
@@ -815,7 +839,7 @@ impl Desktop {
                 let config = self.api.copy(target.display_id, &target.space)?;
                 match ffi::is_empty(&config) {
                     false => (Some(ffi::encode(&config)?), ffi::image_path(&config)),
-                    true if self.replacing => mac_picture(self.mode)?,
+                    true if self.given_up.contains(&target.key(self.mode)) => mac_picture(self.mode)?,
                     true => return None,
                 }
             }
@@ -875,7 +899,6 @@ impl Desktop {
             return;
         }
         let surface = target.key(self.mode);
-        ffi::note(&format!("send '{surface}' {still}"));
         let Some(identity) = self.lease_target(target) else {
             return;
         };
@@ -913,6 +936,7 @@ impl Desktop {
             }
         }
         self.returning.remove(&surface);
+        self.given_up.remove(&surface);
         self.applied.insert(surface.clone(), still.clone());
         let tries = self.pending.get(&surface).filter(|last| last.still == still).map_or(1, |last| last.tries);
         self.pending.insert(
@@ -984,7 +1008,6 @@ impl Desktop {
             if !arrived && !late {
                 continue;
             }
-            ffi::note(&format!("verify '{surface}': arrived {arrived}, tries {tries}, shown {:?}, still {still}", self.picture(mtm, target.display_id, &target.space)));
             if !arrived {
                 match self.may_retry(mtm, &target) {
                     Retry::Send => {}

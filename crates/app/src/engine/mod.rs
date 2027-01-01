@@ -305,6 +305,7 @@ impl Engine {
         layer::without_actions(|| {
             self.choose(library);
             self.enlarge_pictures(library);
+            self.end_replaced_transitions();
             // A file that was missing may be back, so every pass tries once more.
             for item in self.chosen.values().copied().collect::<BTreeSet<_>>() {
                 self.ensure_node(item, library);
@@ -824,7 +825,6 @@ impl Engine {
             if current != Some(*item) {
                 surface.window.set_tint(self.tint);
                 let covered = self.take_waiting(key);
-                self.finish_transition(key);
                 if let Some(unseen) = current.filter(|_| covered.is_some()) {
                     self.detach(unseen, key);
                 }
@@ -845,6 +845,7 @@ impl Engine {
         self.prune_orphans();
     }
 
+    /// Forgets every wallpaper without a window, so never between making one and attaching it.
     fn prune_orphans(&mut self) {
         let orphans: Vec<ItemId> =
             self.nodes.iter().filter(|(_, node)| node.layers().is_empty()).map(|(item, _)| *item).collect();

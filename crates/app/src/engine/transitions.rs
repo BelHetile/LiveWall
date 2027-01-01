@@ -132,6 +132,16 @@ impl Engine {
         }
     }
 
+    /// Nobody sees the end of a transition to a wallpaper that gets replaced now.
+    pub(super) fn end_replaced_transitions(&mut self) {
+        let chosen = |key: &SurfaceKey| self.chosen.get(key).copied();
+        let shown = |key: &SurfaceKey| self.surfaces.get(key).and_then(|surface| surface.item);
+        let replaced: Vec<_> = self.transitions.keys().filter(|key| chosen(key) != shown(key)).cloned().collect();
+        for key in replaced {
+            self.finish_transition(&key);
+        }
+    }
+
     pub(super) fn finish_transition(&mut self, key: &SurfaceKey) {
         let Some(active) = self.transitions.remove(key) else { return };
         self.end_transition(key, active.value);

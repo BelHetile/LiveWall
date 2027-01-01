@@ -1890,6 +1890,7 @@ fn set_menu(mtm: MainThreadMarker) {
 /// `LiveWall` mostly runs for the wallpaper alone.
 pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     windows::application_icon(mtm);
+    windows::end_typing_on_click();
     if !sync_look(mtm) {
         return Err("LiveWall engine is not installed".to_string());
     }
@@ -1942,7 +1943,6 @@ fn build(mtm: MainThreadMarker) -> bool {
         windows::panes(mtm, &sidebar.view, &pages.view, &inspector);
 
     let window = windows::main_window(mtm, &split);
-    windows::end_typing_on_click();
     window.setDelegate(Some(ProtocolObject::from_ref(&*actions)));
     let toolbar = Toolbar::new(mtm, &actions);
     toolbar.search.setStringValue(&widgets::raw(&filter.query));

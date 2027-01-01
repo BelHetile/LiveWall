@@ -356,13 +356,13 @@ fn library_rename_uses_stable_uuid_and_never_renames_or_deletes_user_source_file
     app.ok(rename_item(&ids[1], name));
     assert_eq!(item(&app, &ids[0])["title"], name.trim());
     assert_eq!(item(&app, &ids[1])["title"], name.trim());
-    let exactly = "é".repeat(128);
-    app.ok(rename_item(&ids[0], &exactly));
-    assert_eq!(item(&app, &ids[0])["title"], exactly);
+    let exactly = "é".repeat(512);
+    for valid in ["one/two\\three", &exactly] {
+        app.ok(rename_item(&ids[0], valid));
+        assert_eq!(item(&app, &ids[0])["title"], valid);
+    }
     assert_eq!(item(&app, &ids[1])["title"], name.trim(), "same-title item must stay distinct");
-    for invalid in
-        [String::new(), "   ".into(), "one/two".into(), "one\\two".into(), "bad\nname".into(), "é".repeat(129)]
-    {
+    for invalid in [String::new(), "   ".into(), "bad\nname".into(), "é".repeat(513)] {
         assert_eq!(refused(&app, rename_item(&ids[0], &invalid)), ErrorCode::Invalid);
         assert_eq!(item(&app, &ids[0])["title"], exactly);
     }

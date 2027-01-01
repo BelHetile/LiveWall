@@ -241,9 +241,9 @@ def round_trip(out, original, other):
 
 
 def run_desktop(out, fixtures):
+    baseline = pixels(out)
     run("bash", ROOT / "scripts/build.sh", "--install", timeout=2400)
     run("codesign", "--verify", "--deep", "--strict", APP)
-    baseline = pixels(out)
     start()
     settings()
     ctl("workshop", "files", "--folder", out / "fixtures/engine")

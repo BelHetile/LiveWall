@@ -399,16 +399,12 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
     }
 }
 
-use crate::platform::desktop::note as ffi_note;
-
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
         if self.staging_unsupported() || self.desktop.native_suspended() {
-            ffi_note("refresh: suspended");
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
-        ffi_note(&format!("refresh: targets {}, stills {stills:?}", targets.len()));
         self.desktop.update(self.mtm, &targets, &stills, force);
         self.sweep_stills();
     }
@@ -456,9 +452,8 @@ impl Engine {
     }
 
     pub(crate) fn replace_nameless(&mut self, library: &Library) {
-        self.desktop.replace_nameless(true);
+        self.desktop.replace_nameless();
         self.refresh_desktop(library, false);
-        self.desktop.replace_nameless(false);
     }
 
     pub fn restore_desktop(&mut self) {
@@ -609,6 +604,7 @@ impl Engine {
 
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
         self.stills.begin_scene_pass();
+        self.desktop.begin_pass();
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
@@ -616,6 +612,10 @@ impl Engine {
                 continue;
             }
             let choices = self.desktop.scope(target).map(|scope| still_choices(library, &scope)).unwrap_or_default();
+            // Nothing is drawn for a desktop that would not take it.
+            if choices.iter().any(Option::is_some) && self.desktop.keeps_picture(self.mtm, target) {
+                continue;
+            }
             let mut still = Still::Unavailable;
             for (slot, id, time) in choices.into_iter().flatten() {
                 still = self.still_of(library, slot, id, time);

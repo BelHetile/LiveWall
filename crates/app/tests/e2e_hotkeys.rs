@@ -219,6 +219,10 @@ fn shortcut_survives_restart(
     await_item(&before);
     press(&shortcut);
     await_item(&shortcut);
+    // Pressed again while the wallpaper still changes.
+    press(&shortcut);
+    press(&shortcut);
+    await_item(&shortcut);
 }
 
 fn cross_process() {

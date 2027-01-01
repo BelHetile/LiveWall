@@ -134,7 +134,7 @@ def main():
     d.guard(args.disposable_mac)
     d.need(d.run("pgrep", "-x", "LiveWallStaging", check=False).returncode == 1, "Staging session already open.")
     root_repo = Path(__file__).resolve().parents[1]
-    d.run("cargo", "build", "--release", "--locked", "-p", "livewall", "-p", "lwctl", "--features", "livewall/staging-support",
+    d.run("cargo", "build", "--release", "--locked", "-p", "livewall", "-p", "lwctl", "--features", "staging-support",
           "--bin", "LiveWallStaging", "--bin", "lwctl", timeout=2400)
     target = Path(json.loads(d.run("cargo", "metadata", "--no-deps", "--format-version", "1").stdout)["target_directory"])
     exe = target / "release/LiveWallStaging"

@@ -2880,7 +2880,6 @@ impl App {
     }
 
     pub(crate) fn replace_macos_wallpaper(&mut self) {
-        crate::platform::desktop::note(&format!("replace pressed: staging {}, busy {}", self.is_staging(), self.storage_busy()));
         if !self.is_staging() && !self.storage_busy() {
             self.engine.replace_nameless(&self.library);
             crate::ui::changed();
@@ -3323,12 +3322,10 @@ impl App {
 
     /// Gives macOS the picture for the Lock Screen after the choice has changed.
     pub(super) fn show_lock_screen(&mut self) {
-        crate::platform::desktop::note(&format!("lock screen chosen: {:?}, kept before {}", self.library.lock_screen().map(|lock| (lock.item, lock.time)), self.keeps_macos_wallpaper()));
         if !self.storage_busy() {
             self.engine.refresh_desktop(&self.library, false);
             self.refresh_active_references();
         }
-        crate::platform::desktop::note(&format!("kept after {}", self.keeps_macos_wallpaper()));
         if self.library.lock_screen().is_some() && self.keeps_macos_wallpaper() {
             crate::ui::offer_replacement();
         }

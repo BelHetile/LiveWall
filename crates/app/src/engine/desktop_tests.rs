@@ -82,9 +82,20 @@ impl Fixture {
         self.store.sweep(&self.desktop.stills_in_use().map(str::to_owned).collect()).unwrap();
     }
 
+    /// What the app does when the desktops should show these pictures.
     fn show(&mut self, pictures: &[(u64, &str)], force: bool) {
-        let stills = pictures.iter().map(|(desktop, path)| (uuid(*desktop), (*path).to_owned())).collect();
-        self.desktop.update(self.mtm, &self.desktop.native_targets(), &stills, force);
+        self.desktop.begin_pass();
+        let targets = self.desktop.native_targets();
+        let mut stills = BTreeMap::new();
+        for target in &targets {
+            let wanted = pictures.iter().find(|(desktop, _)| uuid(*desktop) == target.space);
+            if let Some((_, path)) = wanted
+                && !self.desktop.keeps_picture(self.mtm, target)
+            {
+                stills.insert(target.space.clone(), (*path).to_owned());
+            }
+        }
+        self.desktop.update(self.mtm, &targets, &stills, force);
     }
 
     fn settle(&mut self) {
@@ -379,9 +390,8 @@ fn a_wallpaper_the_user_gives_up_makes_room_and_the_picture_of_every_mac_comes_a
     let (one, two) = (test.still(), test.still());
     test.show(&[(11, &one), (12, &one)], false);
     test.settle();
-    test.desktop.replace_nameless(true);
+    test.desktop.replace_nameless();
     test.show(&[(11, &one), (12, &one)], false);
-    test.desktop.replace_nameless(false);
     test.show(&[(11, &one), (12, &one)], false);
     assert!(!test.desktop.leaves_alone(), "the picture is on its way");
     test.settle();
@@ -392,6 +402,27 @@ fn a_wallpaper_the_user_gives_up_makes_room_and_the_picture_of_every_mac_comes_a
     test.quit();
     assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), "/b.jpg".into()));
     assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_wallpaper_is_given_up_until_the_new_picture_is_drawn() {
+    let mut test = moving();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &one)], false);
+    test.desktop.replace_nameless();
+    assert!(!test.desktop.keeps_picture(test.mtm, &target(11)), "nothing is drawn for a desktop that keeps its own");
+    test.show(&[(12, &one)], false);
+    test.settle();
+    assert_eq!((shown(11), test.desktop.leaves_alone()), (fake::NAMELESS.into(), false), "it is not there yet");
+    test.show(&[(11, &two), (12, &one)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (two.clone(), one.clone()));
+    // Only the one of that time was given up.
+    fake::choose(1, &uuid(11), Some(fake::NAMELESS));
+    test.show(&[(11, &one), (12, &two)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), two));
+    assert!(test.desktop.leaves_alone());
 }
 
 #[test]
@@ -426,9 +457,9 @@ fn a_given_up_wallpaper_makes_room_also_when_its_desktop_loses_the_new_one_at_on
     let mut test = moving();
     let one = test.still();
     fake::hold(true);
-    test.desktop.replace_nameless(true);
     test.show(&[(11, &one), (12, &one)], false);
-    test.desktop.replace_nameless(false);
+    test.desktop.replace_nameless();
+    test.show(&[(11, &one), (12, &one)], false);
     test.desktop.revert(test.mtm, &[target(11)]);
     fake::hold(false);
     test.settle();
@@ -450,15 +481,28 @@ fn a_moving_wallpaper_chosen_since_stays() {
     assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), two.clone()));
     assert!(test.desktop.leaves_alone());
     // The user gives it up after all. The picture from before is known.
-    test.desktop.replace_nameless(true);
+    test.desktop.replace_nameless();
     test.show(&[(11, &two), (12, &two)], false);
-    test.desktop.replace_nameless(false);
     test.settle();
     assert_eq!(shown(11), two);
     fake::choose(1, &uuid(11), Some(fake::NAMELESS));
     test.quit();
     assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), "/b.jpg".into()));
     assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_moving_wallpaper_chosen_while_ours_was_drawn_stays_too() {
+    let mut test = alone();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    fake::choose(1, &uuid(11), Some(fake::NAMELESS));
+    let drawn = BTreeMap::from([(uuid(11), two.clone()), (uuid(12), two.clone())]);
+    test.desktop.update(test.mtm, &test.desktop.native_targets(), &drawn, false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), two));
+    assert!(test.desktop.leaves_alone());
 }
 
 #[test]

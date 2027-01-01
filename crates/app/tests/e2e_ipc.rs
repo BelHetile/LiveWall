@@ -213,13 +213,11 @@ fn ipc_public_folder_identity_and_members_survive_restart() {
     };
     let placement = disk()["placement"].clone();
     assert_eq!(list["items"][0]["folder"], first);
-    let rejected = sandbox.request(Request::LibraryMove {
-        ids: vec![id.clone(), MISSING.into(), id.clone()],
-        folder: Some(second.clone()),
-    });
-    assert!(matches!(rejected.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
-    assert_eq!(sandbox.ok(Request::LibraryList)["items"][0]["folder"], first);
-    assert_eq!(sandbox.ok(Request::LibraryMove { ids: vec![id.clone()], folder: Some(second.clone()) })["moved"], 1);
+    let partial = sandbox
+        .ok(Request::LibraryMove { ids: vec![id.clone(), MISSING.into(), id.clone()], folder: Some(second.clone()) });
+    assert_eq!(partial, json!({ "moved": 1, "not-found": [MISSING] }));
+    assert_eq!(sandbox.ok(Request::LibraryList)["items"][0]["folder"], second);
+    assert_eq!(sandbox.ok(Request::LibraryMove { ids: vec![id.clone()], folder: Some(second.clone()) })["moved"], 0);
     let invalid = sandbox.request(Request::LibraryMove { ids: vec![id.clone()], folder: Some(MISSING.into()) });
     assert!(matches!(invalid.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
     let before_restart = sandbox.ok(Request::LibraryList);
@@ -282,14 +280,17 @@ fn wallpaper_transitions() {
         "none",
     ];
     for kind in kinds {
-        ok_json(
-            &socket,
-            &["apply", "--item", &b_id, "--target", "default", "--transition", kind, "--duration", "0.12"],
-        );
-        ok_json(
-            &socket,
-            &["apply", "--item", &a_id, "--target", "default", "--transition", kind, "--duration", "0.12"],
-        );
+        // Every change comes while the last one still goes on.
+        for id in [&b_id, &a_id] {
+            ok_json(
+                &socket,
+                &["apply", "--item", id, "--target", "default", "--transition", kind, "--duration", "0.5"],
+            );
+            let report = ok_json(&socket, &["windows"]);
+            let windows = report["data"]["windows"].as_array().expect("windows");
+            let shown = windows.iter().all(|window| window["item"] == id.as_str() && window["ready"] == true);
+            assert!(!windows.is_empty() && shown, "{kind} did not bring {id}: {report}");
+        }
     }
 
     ok_json(
