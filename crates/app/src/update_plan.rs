@@ -95,6 +95,39 @@ pub(crate) fn is_helper(executable: &Path, app: &Path, bundle_id: &str) -> bool 
     executable.starts_with(app) || parts.windows(cache.len()).any(|window| window == cache)
 }
 
+/// Validation of a signed offer and consent to install it are different events.
+/// Sparkle can resume a prepared download without presenting its offer again.
+#[derive(Debug, Default)]
+pub(crate) struct OfferConsent {
+    generation: u64,
+    offer: Option<UpdateIdentity>,
+    approved: bool,
+}
+
+impl OfferConsent {
+    pub(crate) fn replace(&mut self, offer: Option<UpdateIdentity>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.offer = offer;
+        self.approved = false;
+    }
+
+    pub(crate) fn presented(&self, identity: UpdateIdentity) -> Option<u64> {
+        (self.offer == Some(identity)).then_some(self.generation)
+    }
+
+    pub(crate) fn approve(&mut self, generation: u64) -> bool {
+        if self.offer.is_none() || self.generation != generation {
+            return false;
+        }
+        self.approved = true;
+        true
+    }
+
+    pub(crate) fn authorized(&self) -> Option<UpdateIdentity> {
+        self.offer.filter(|_| self.approved)
+    }
+}
+
 /// One check for updates at a time, and what is held back for it. An answer to an earlier check changes nothing.
 #[derive(Debug)]
 pub(crate) struct Flow<T> {
@@ -160,6 +193,28 @@ mod tests {
 
     const SOURCE: RunningApp = RunningApp { build: 400, cdhash: [1; 20], executable: [3; 32] };
     const TARGET: RunningApp = RunningApp { build: 401, cdhash: [2; 20], executable: [4; 32] };
+
+    #[test]
+    fn only_a_current_explicitly_accepted_offer_can_reserve_installation() {
+        let first = marker().identity;
+        let second = UpdateIdentity { target_build: 402, ..first };
+        let mut consent = OfferConsent::default();
+        assert_eq!(consent.authorized(), None);
+        consent.replace(Some(first));
+        assert_eq!(consent.authorized(), None, "validation is not consent");
+        let old = consent.presented(first).unwrap();
+        assert_eq!(consent.presented(second), None);
+        consent.replace(Some(second));
+        assert!(!consent.approve(old), "stale dialog");
+        let current = consent.presented(second).unwrap();
+        assert!(consent.approve(current));
+        assert_eq!(consent.authorized(), Some(second));
+        consent.replace(Some(second));
+        assert_eq!(consent.authorized(), None, "a repeated offer needs fresh consent");
+        assert!(!consent.approve(current));
+        consent.replace(None);
+        assert_eq!(consent.authorized(), None);
+    }
 
     #[test]
     fn the_new_version_starts_at_once_even_while_the_helper_finishes() {

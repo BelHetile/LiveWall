@@ -346,7 +346,7 @@ fn direct_candidate_eligibility_checks_actual_kind_availability_visibility_and_r
                     if external {
                         entry.storage = MediaStorage::ExternalReference {
                             fingerprint: SourceFingerprint {
-                                identity: SourceIdentity { device: 1, inode: 9, birth: None },
+                                identity: SourceIdentity { volume: None, device: 1, inode: 9, birth: None },
                                 size: 1,
                                 modified: FileTime { seconds: 1, nanoseconds: 1 },
                             },

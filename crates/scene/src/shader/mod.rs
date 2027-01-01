@@ -79,6 +79,28 @@ mod tests {
     }
 
     #[test]
+    fn each_nested_overload_is_selected_once() {
+        emit::OVERLOAD_CALLS.with(|count| count.set(0));
+        fragment(
+            "float pick(float x){return x;} vec2 pick(vec2 x){return x;} void main(){float v=1.0;gl_FragColor=vec4(pick(pick(pick(v++))));}",
+        );
+        emit::OVERLOAD_CALLS.with(|count| assert_eq!(count.get(), 3));
+    }
+
+    #[test]
+    fn projected_bounds_need_an_unmodified_quad_and_density_needs_uniform_pixels() {
+        let flat = "uniform mat4 g_ModelViewProjectionMatrix; attribute vec3 a_Position; varying vec2 uv; void main(){gl_Position=mul(vec4(a_Position,1),g_ModelViewProjectionMatrix);uv=a_Position.xy;}";
+        let color = "varying vec2 uv; void main(){gl_FragColor=vec4(1);}";
+        let fixed = program(flat, color, &[]).expect("constant");
+        assert!(fixed.vertex.projected_quad && fixed.fragment.uniform_pixels);
+        let moved = flat.replace("vec4(a_Position,1)", "vec4(a_Position*2,1)");
+        assert!(!program(&moved, color, &[]).expect("displaced").vertex.projected_quad);
+        assert!(
+            !program(flat, &color.replace("vec4(1)", "vec4(uv,0,1)"), &[]).expect("varying").fragment.uniform_pixels
+        );
+    }
+
+    #[test]
     fn both_stages_agree_on_what_travels_between_them() {
         let module = fragment("void main() { gl_FragColor = vec4(v_TexCoord.xy, v_Steps[1]); }");
         let places: Vec<(u32, &str)> = module.varyings.iter().map(|slot| (slot.location, slot.name.as_str())).collect();

@@ -56,6 +56,7 @@ fn ipc_empty_library_server_lifecycle() {
 #[ignore = "launches the native app; use a disposable profile with no other LiveWall running"]
 fn ipc_workshop_rejects_nonpublic_destinations_before_downloading() {
     let sandbox = Sandbox::new("workshop-preflight");
+    sandbox.prepare_no_playback_profile();
     let tools = sandbox.data_dir().join("Tools");
     std::fs::create_dir_all(&tools).expect("tools directory");
     let helper = tools.join("DepotDownloader");
@@ -69,6 +70,7 @@ fn ipc_workshop_rejects_nonpublic_destinations_before_downloading() {
         let response = sandbox.request(Request::WorkshopDownload {
             item: "3263183365".into(),
             consent: false,
+            again: false,
             folder: Some(folder),
         });
         let ResponseBody::Err(body) = response.body else { panic!("Workshop request was not rejected") };
@@ -211,13 +213,13 @@ fn ipc_public_folder_identity_and_members_survive_restart() {
     };
     let placement = disk()["placement"].clone();
     assert_eq!(list["items"][0]["folder"], first);
-    assert_eq!(
-        sandbox.ok(Request::LibraryMove {
-            ids: vec![id.clone(), MISSING.into(), id.clone()],
-            folder: Some(second.clone())
-        })["moved"],
-        1
-    );
+    let rejected = sandbox.request(Request::LibraryMove {
+        ids: vec![id.clone(), MISSING.into(), id.clone()],
+        folder: Some(second.clone()),
+    });
+    assert!(matches!(rejected.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
+    assert_eq!(sandbox.ok(Request::LibraryList)["items"][0]["folder"], first);
+    assert_eq!(sandbox.ok(Request::LibraryMove { ids: vec![id.clone()], folder: Some(second.clone()) })["moved"], 1);
     let invalid = sandbox.request(Request::LibraryMove { ids: vec![id.clone()], folder: Some(MISSING.into()) });
     assert!(matches!(invalid.body, ResponseBody::Err(body) if body.code == ErrorCode::NotFound));
     let before_restart = sandbox.ok(Request::LibraryList);
@@ -435,7 +437,11 @@ fn every_verb() {
     let png = sandbox.write_png();
     let png = png.to_string_lossy().into_owned();
 
-    let added = ok_json(&socket, &["library", "add", &png]);
+    let absent = sandbox.path().join("not-present.png").to_string_lossy().into_owned();
+    let added = ok_json(&socket, &["library", "add", &png, &absent]);
+    assert_eq!(added["data"]["skipped"], 1);
+    assert_eq!(added["data"]["results"][1]["path"], absent);
+    assert!(added["data"]["results"][1]["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
     assert_eq!(added["data"]["added"], serde_json::json!(1), "library add: {added}");
     let id = added["data"]["results"][0]["id"].as_str().expect("item id").to_string();
 
@@ -466,10 +472,10 @@ fn every_verb() {
         ok_json(&socket, args);
     }
 
-    ok_json(&socket, &["library", "rename", &id, "--title", "Renamed"]);
+    ok_json(&socket, &["library", "rename", &id, "--title", "AC/DC"]);
     ok_json(&socket, &["library", "move", &id]);
     ok_json(&socket, &["library", "remove", MISSING]);
-    ok_json(&socket, &["apply", "--item", &id, "--target", "space", "--target-id", "ghost"]);
+    err(&socket, &["apply", "--item", &id, "--target", "space", "--target-id", "ghost"]);
     ok_json(&socket, &["set-geometry", &id, "--mode", "custom", "--x", "0.1", "--y", "0.2", "--zoom", "2"]);
     ok_json(&socket, &["set-item", &id, "--volume", "0.5", "--speed", "1.5", "--muted", "false", "--still-time", "12"]);
     ok_json(&socket, &["settings", "set", "{}"]);
@@ -495,7 +501,9 @@ fn every_verb() {
     let folder = ok_json(&socket, &["folder", "create", "F"]);
     let folder_id = folder["data"]["id"].as_str().expect("folder id").to_string();
     ok_json(&socket, &["folder", "rename", &folder_id, "G"]);
-    ok_json(&socket, &["library", "move", &id, "--folder", &folder_id]);
+    let partial = ok_json(&socket, &["library", "move", MISSING, &id, "--folder", &folder_id]);
+    assert_eq!(partial["data"]["moved"], 1);
+    assert_eq!(partial["data"]["not-found"], serde_json::json!([MISSING]));
     let moved = ok_json(&socket, &["library", "list"]);
     assert_eq!(moved["data"]["items"][0]["folder"], serde_json::json!(folder_id), "move into folder: {moved}");
     ok_json(&socket, &["folder", "delete", &folder_id]);
@@ -725,11 +733,11 @@ fn parse(bytes: &[u8]) -> serde_json::Value {
 fn await_taken(socket: &Path) {
     let deadline = Instant::now() + TAKEOVER_TIMEOUT;
     loop {
-        if let Some(surfaces) = ok_json(socket, &["desktop"])["data"]["surfaces"].as_array().cloned()
-            && !surfaces.is_empty()
-            && surfaces.iter().all(|surface| {
-                surface["state"].as_str() == Some("owned")
-                    && surface["current"].as_str().is_some_and(|value| value.contains("Wallpapers"))
+        let current = ok_json(socket, &["current"]);
+        if let Some(item) = current["data"]["item"].as_str()
+            && current["data"]["ready"] == true
+            && ok_json(socket, &["windows"])["data"]["windows"].as_array().is_some_and(|windows| {
+                windows.iter().any(|w| w["item"] == item && w["active"] == true && w["ready"] == true)
             })
         {
             return;

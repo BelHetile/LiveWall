@@ -553,6 +553,7 @@ mod tests {
             lookup(key)
         }));
         assert!(!valid_policy(|key| if key == "SURequireSignedFeed" { Some(f64::NAN) } else { lookup(key) }));
+        assert!(production_install_enabled());
         assert!(!production_allowed(APP_ID, true));
         assert!(!production_allowed("unexpected", false));
         // Test binaries never start a production session, even with real configuration.

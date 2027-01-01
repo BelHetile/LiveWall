@@ -131,7 +131,7 @@ fn nothing_is_shown_while_the_app_does_not_look_at_the_displays() {
 }
 
 #[test]
-fn the_system_picture_is_set_on_every_desktop_of_a_single_display() {
+fn the_system_picture_is_set_on_every_desktop_of_the_primary_display() {
     let mut display = screen(1, 10, true, &[11, 12]);
     let gate = |displays: &[DisplayObservation]| live(displays).1.native_gate();
     let spaces =
@@ -154,7 +154,18 @@ fn the_system_picture_is_set_on_every_desktop_of_a_single_display() {
     let unclear = gate(std::slice::from_ref(&display)).unwrap();
     assert!(unclear.targets(Mode::PerSpace).is_empty() && !unclear.reaches_every_desktop(), "which one is the first");
     topology(&mut display).spaces[1].raw_uuid = uuid(12);
-    assert!(gate(&[display.clone(), screen(2, 20, false, &[21])]).is_none());
+    let mut other = screen(2, 20, false, &[21, 22]);
+    let with_other = gate(&[display.clone(), other.clone()]).unwrap();
+    assert_eq!(spaces(&with_other, Mode::PerSpace), [String::new(), uuid(12)]);
+    let others = |gate: &NativeGate, mode| gate.others(mode).map(|target| target.space).collect::<Vec<_>>();
+    assert_eq!(others(&with_other, Mode::PerSpace), [uuid(21), uuid(22)]);
+    assert_eq!(others(&with_other, Mode::Screen), [uuid(21)], "only the one in front");
+    let there = Target { display_id: 20, space: uuid(21) };
+    assert!(!with_other.target(&there, Mode::PerSpace) && with_other.scope(&there).is_none());
+    assert!(with_other.scope(&Target { display_id: 10, space: uuid(12) }).unwrap().primary);
+    (display.primary, other.primary) = (false, true);
+    assert_eq!(spaces(&gate(&[display.clone(), other]).unwrap(), Mode::PerSpace), [uuid(21), uuid(22)]);
+    display.primary = true;
     display.topology = Some(TopologyObservation { current: 99, spaces: vec![app(99)] });
     assert!(gate(std::slice::from_ref(&display)).is_none(), "no desktop at all");
     display.topology = None;

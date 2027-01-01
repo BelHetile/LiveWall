@@ -62,6 +62,7 @@ pub struct Toolbar {
     pub layout: Retained<NSToolbarItemGroup>,
     pub search: Retained<NSSearchField>,
     sort: Retained<NSMenuToolbarItem>,
+    menu_revision: super::revisions::Revision<(Sort, Option<crate::model::ItemKind>, crate::model::Language)>,
     add: Retained<NSButton>,
     add_menu: Retained<NSMenu>,
     _delegate: Retained<ToolbarDelegate>,
@@ -126,11 +127,22 @@ impl Toolbar {
         toolbar.setAllowsUserCustomization(false);
         toolbar.setAllowsDisplayModeCustomization(false);
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
-        return Self { bar: toolbar, layout, search, sort, add, add_menu: add_menu(mtm, target), _delegate: delegate };
+        return Self {
+            bar: toolbar,
+            layout,
+            search,
+            sort,
+            menu_revision: super::revisions::Revision::default(),
+            add,
+            add_menu: add_menu(mtm, target),
+            _delegate: delegate,
+        };
     }
 
     pub fn sync(&self, mtm: MainThreadMarker, filter: &Filter, look: &Look, target: &AnyObject) {
-        self.sort.setMenu(&sort_menu(mtm, filter, target));
+        self.menu_revision.changed((filter.sort, filter.kind, crate::i18n::active()), || {
+            self.sort.setMenu(&sort_menu(mtm, filter, target));
+        });
         self.layout.setSelectedIndex(isize::from(filter.list || filter.playlist.is_some()));
         widgets::prominent(&self.add, &look.colors);
     }
@@ -253,6 +265,12 @@ pub(super) fn scope_ticket_choice(item: &NSMenuItem, library: &Library) -> Optio
 pub(super) fn scope_choice(item: &NSMenuItem, library: &Library) -> Option<Scope> {
     let ticket = scope_ticket_choice(item, library)?;
     library.resolve_scope_ticket(&ticket)
+}
+
+pub(super) type ScopeKey =
+    (Scope, usize, Vec<String>, Option<super::state::PrimaryScopeTicket>, crate::model::Language);
+pub(super) fn scope_key(library: &Library, scope: Scope) -> ScopeKey {
+    (scope, library.desktops, library.spaces.clone(), library.primary_ticket.clone(), crate::i18n::active())
 }
 
 pub fn scope_menu(

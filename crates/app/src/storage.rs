@@ -416,6 +416,7 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mapping {
     original: String,
+    missing: Option<(PathBuf, Identity)>,
     relative: PathBuf,
     visibility: Visibility,
     kind: ItemKind,
@@ -431,6 +432,7 @@ pub struct MigrationReport {
     pub files: u64,
     pub bytes: u64,
     pub free_bytes: u64,
+    pub missing: Vec<String>,
 }
 
 pub struct MigrationPlan {
@@ -443,7 +445,27 @@ pub struct MigrationPlan {
     entries: Vec<Entry>,
 }
 
+fn absent_leaf(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| parent.canonicalize().is_ok_and(|actual| actual == parent))
+        && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 impl MigrationPlan {
+    fn verify_missing(&self, destination: bool) -> Result<()> {
+        for entry in self.map.values() {
+            let Some((source, expected_parent)) = &entry.missing else { continue };
+            let parent = source.parent().ok_or(StorageError::SourceChanged)?;
+            if Path::new(&entry.original).parent().and_then(|path| path.canonicalize().ok()).as_deref() != Some(parent)
+                || !fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir() && Identity::of(&m) == *expected_parent)
+                || !absent_leaf(source)
+                || (destination && !absent_leaf(&Path::new(&self.root.path).join(&entry.relative)))
+            {
+                return Err(StorageError::SourceChanged);
+            }
+        }
+        Ok(())
+    }
+
     pub fn id(&self) -> Uuid {
         self.root.generation
     }
@@ -560,28 +582,55 @@ fn plan_with_limits(
     let mut inventory = Inventory { entries: Vec::new(), files: 0, bytes: 0, limits };
     let mut map = BTreeMap::new();
     let mut targets = BTreeSet::new();
+    let mut missing_titles = Vec::new();
     for item in &library.items {
         if item.is_external() {
             continue;
         }
         let visibility = library.visibility(item);
-        let source = paths.managed_item_path(item, visibility).map_err(|_| StorageError::UnsafeSource)?;
+        let (source, missing) = match paths.managed_item_path(item, visibility) {
+            Ok(source) => (source, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let source = paths.managed_item_location(item, visibility).map_err(|_| StorageError::UnsafeSource)?;
+                if !absent_leaf(&source) {
+                    return Err(StorageError::UnsafeSource);
+                }
+                let parent = source.parent().ok_or(StorageError::UnsafeSource)?;
+                let identity = Identity::of(&owned_dir(parent)?);
+                (source.clone(), Some((source, identity)))
+            }
+            Err(_) => return Err(StorageError::UnsafeSource),
+        };
         let name = source.file_name().ok_or(StorageError::UnsafeSource)?;
         let relative = match visibility {
             Visibility::Public => PathBuf::from("Wallpapers").join(name),
             Visibility::Private => PathBuf::from("private/Wallpapers").join(name),
         };
+        let is_missing = missing.is_some();
         if !targets.insert(relative.clone())
             || map
                 .insert(
                     item.id,
-                    Mapping { original: item.path.clone(), relative: relative.clone(), visibility, kind: item.kind },
+                    Mapping {
+                        original: item.path.clone(),
+                        missing,
+                        relative: relative.clone(),
+                        visibility,
+                        kind: item.kind,
+                    },
                 )
                 .is_some()
         {
             return Err(StorageError::UnsafeSource);
         }
-        inventory.add(&source, &relative, 0)?;
+        if is_missing {
+            if missing_titles.len() >= limits.entries {
+                return Err(StorageError::TooLarge);
+            }
+            missing_titles.push(item.title.clone());
+        } else {
+            inventory.add(&source, &relative, 0)?;
+        }
     }
     let free = free_bytes(&parent)?;
     check_capacity(inventory.bytes, free)?;
@@ -595,6 +644,7 @@ fn plan_with_limits(
         files: inventory.files,
         bytes: inventory.bytes,
         free_bytes: free,
+        missing: missing_titles,
     };
     return Ok(MigrationPlan {
         report,
@@ -612,6 +662,7 @@ struct Cleanup {
     identity: Identity,
     root: MediaRoot,
     owned: BTreeMap<PathBuf, Identity>,
+    ready: Option<Marker>,
     keep: bool,
 }
 
@@ -620,6 +671,37 @@ impl Cleanup {
         self.owned.insert(relative.to_path_buf(), Identity::of(&file.metadata()?));
         return Ok(());
     }
+    fn remove_known_children(&self) -> io::Result<()> {
+        let tree = DestinationTree::open(self.path.clone(), self.identity)?;
+        // Children precede their parents in reverse path order. Never recursively
+        // remove a directory: a newly arrived unrecorded child must survive.
+        for (relative, expected) in self
+            .owned
+            .iter()
+            .rev()
+            .filter(|(path, _)| path.as_os_str() != MARKER)
+            .chain(self.owned.get_key_value(Path::new(MARKER)))
+        {
+            let path = self.path.join(relative);
+            let meta = fs::symlink_metadata(&path)?;
+            if Identity::of(&meta) != *expected || (!meta.is_dir() && (!meta.is_file() || meta.nlink() != 1)) {
+                return Err(invalid("staging entry changed before cleanup"));
+            }
+            let (parent, name) = tree.parent(relative)?;
+            let fd = if meta.is_dir() { tree.directory(relative)? } else { tree.regular(relative)? };
+            if Identity::of(&verify_fd_path(&fd, &path)?) != *expected {
+                return Err(invalid("staging path changed before cleanup"));
+            }
+            let flags = if meta.is_dir() { libc::AT_REMOVEDIR } else { 0 };
+            // SAFETY: held verified parent descriptor, single leaf name and no recursive removal.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        tree.verify_root()?;
+        fs::remove_dir(&self.path)
+    }
+
     fn tree_still_owned(&self, relative: &Path, depth: usize) -> bool {
         if depth > LIMITS.depth + 4 {
             return false;
@@ -656,15 +738,16 @@ impl Drop for Cleanup {
         if !owned {
             return;
         }
-        // Never delete a Ready root: a failed/ambiguous manifest save might
-        // already have made it authoritative. Only our incomplete child is safe.
+        // A Ready copy is removed only after the owner has ruled out a manifest replacement.
         match read_marker(&self.path) {
             Ok(marker)
                 if marker_matches(&marker, &self.root)
-                    && marker.state == MarkerState::Preparing
+                    && self.ready.as_ref().map_or(marker.state == MarkerState::Preparing, |ready| ready == &marker)
                     && self.tree_still_owned(Path::new(""), 0) =>
             {
-                let _ = fs::remove_dir_all(&self.path);
+                if let Err(error) = self.remove_known_children() {
+                    tracing::warn!(%error, "retained an unverified migration staging entry");
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_dir(&self.path);
@@ -694,7 +777,11 @@ fn finish_marker(tree: &DestinationTree, cleanup: &mut Cleanup, root: &MediaRoot
     serde_json::to_writer(&mut file, marker).map_err(io::Error::other)?;
     file.sync_all()?;
     verify_fd_path(&file, &tree.root.join(&relative))?;
-    return tree.replace_marker(&relative);
+    tree.replace_marker(&relative)?;
+    cleanup.owned.remove(&relative);
+    cleanup.record(Path::new(MARKER), &file)?;
+    cleanup.ready = Some(marker.clone());
+    Ok(())
 }
 
 fn initialize_destination(tree: &DestinationTree, cleanup: &mut Cleanup) -> io::Result<()> {
@@ -724,6 +811,39 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
     return Ok(());
 }
 
+// Keep only a handful of open descriptors. Each wave lets the filesystem coalesce
+// outstanding writes while still propagating every individual durability error.
+#[derive(Default)]
+struct SyncBatch(Vec<File>);
+
+impl SyncBatch {
+    const WIDTH: usize = 16;
+
+    fn add(&mut self, file: File) -> io::Result<()> {
+        self.0.push(file);
+        if self.0.len() == Self::WIDTH {
+            self.finish()?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let files = std::mem::take(&mut self.0);
+        let (first, second) = files.split_at(files.len() / 2);
+        if first.is_empty() {
+            return second.iter().try_for_each(File::sync_all);
+        }
+        // Two lanes per wave rather than one new thread per file.
+        std::thread::scope(|scope| {
+            let helper =
+                std::thread::Builder::new().spawn_scoped(scope, || first.iter().try_for_each(File::sync_all))?;
+            let result = second.iter().try_for_each(File::sync_all);
+            helper.join().map_err(|_| invalid("file synchronization interrupted"))??;
+            result
+        })
+    }
+}
+
 struct Progress<F> {
     update: F,
     files: u64,
@@ -739,12 +859,26 @@ impl<F: Fn(u64, u64)> Progress<F> {
     }
 }
 
+fn copied_file_stamp(source: &Stamp, identity: Identity, target: &fs::Metadata) -> Result<Stamp> {
+    let stamp = Stamp::of(target)?;
+    if stamp.identity != identity {
+        return Err(StorageError::SourceChanged);
+    }
+    // A copy may have a coarser clock. Hash and length establish the copied bytes;
+    // subsequent edit checks use the destination's actual timestamp.
+    if stamp.directory || stamp.length != source.length || stamp.mode & 0o777 != MODE_FILE {
+        return Err(StorageError::Io);
+    }
+    Ok(stamp)
+}
+
 fn copy_file<F: Fn(u64, u64)>(
     entry: &Entry,
     tree: &DestinationTree,
     cleanup: &mut Cleanup,
     cancel: &AtomicBool,
     progress: &mut Progress<F>,
+    sync: &mut SyncBatch,
 ) -> Result<([u8; 32], Stamp)> {
     entry.stamp.verify(&entry.source)?;
     let mut input = open_regular(&entry.source)?;
@@ -775,19 +909,12 @@ fn copy_file<F: Fn(u64, u64)>(
         return Err(StorageError::SourceChanged);
     }
     output.set_times(FileTimes::new().set_modified(entry.stamp.modified))?;
-    output.sync_all()?;
     let copied_identity = Identity::of(&verify_fd_path(&output, &tree.root.join(&entry.relative))?);
-    drop(output);
+    sync.add(output)?;
     let expected: [u8; 32] = digest.finalize().into();
     let mut verify = tree.regular(&entry.relative)?;
     let target = verify.metadata()?;
-    let target_stamp = Stamp::of(&target)?;
-    if Identity::of(&target) != copied_identity {
-        return Err(StorageError::SourceChanged);
-    }
-    if target.len() != copied || target.modified()? != entry.stamp.modified || target.mode() & 0o777 != MODE_FILE {
-        return Err(StorageError::Io);
-    }
+    let target_stamp = copied_file_stamp(&entry.stamp, copied_identity, &target)?;
     let mut digest = Sha256::new();
     let mut read = 0_u64;
     loop {
@@ -820,8 +947,50 @@ fn copy_file<F: Fn(u64, u64)>(
 pub struct StagedMigration {
     plan: MigrationPlan,
     destinations: Vec<Stamp>,
+    cleanup: Cleanup,
+    control: Option<std::sync::Arc<crate::control::ControlLock>>,
 }
+
+impl Drop for StagedMigration {
+    fn drop(&mut self) {
+        if let Some(lock) = self.control.take()
+            && lock.transaction_manifest().is_ok_and(|manifest| manifest.media_root == self.plan.previous)
+            && lock.verify().is_ok()
+        {
+            self.allow_discard();
+        }
+    }
+}
+
 impl StagedMigration {
+    pub(crate) fn held_by(mut self, lock: std::sync::Arc<crate::control::ControlLock>) -> Self {
+        self.control = Some(lock);
+        self
+    }
+
+    pub(crate) fn retain_after_replacement(&mut self) {
+        self.control = None;
+    }
+
+    #[cfg(test)]
+    fn discard_before_commit(mut self) {
+        self.allow_discard();
+    }
+
+    fn allow_discard(&mut self) {
+        let no_index = self.cleanup.path.join("private/.metadata_never_index");
+        if fs::symlink_metadata(no_index).is_ok_and(|meta| meta.is_file() && meta.nlink() == 1 && meta.len() == 0)
+            && self
+                .plan
+                .entries
+                .iter()
+                .zip(&self.destinations)
+                .all(|(entry, stamp)| stamp.verify(&self.cleanup.path.join(&entry.relative)).is_ok())
+        {
+            self.cleanup.keep = false;
+        }
+    }
+
     pub fn root(&self) -> &MediaRoot {
         &self.plan.root
     }
@@ -833,6 +1002,7 @@ impl StagedMigration {
             return Err(StorageError::SourceChanged);
         }
         validate_root(&self.plan.root)?;
+        self.plan.verify_missing(true)?;
         // The Ready copy and frozen source must still match the exact worker
         // snapshots immediately before the authoritative manifest is changed.
         for (entry, destination) in self.plan.entries.iter().zip(&self.destinations) {
@@ -861,6 +1031,9 @@ impl StagedMigration {
             if let Some(mapping) = self.plan.map.get(&item.id) {
                 let path = Path::new(&self.plan.root.path).join(&mapping.relative);
                 item.path = path.to_str().ok_or(StorageError::UnsafeSource)?.into();
+                if mapping.missing.is_some() {
+                    item.availability = crate::model::Availability::Unavailable;
+                }
             }
         }
         next.media_root = Some(self.plan.root.clone());
@@ -885,6 +1058,7 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
         cancelled(cancel)?;
         entry.stamp.verify(&entry.source)?;
     }
+    plan.verify_missing(false)?;
     let path = PathBuf::from(&plan.root.path);
     fs::DirBuilder::new().mode(MODE_DIR).create(&path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists { StorageError::InvalidTarget } else { StorageError::Io }
@@ -894,6 +1068,7 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
         identity: Identity::of(&fs::symlink_metadata(&path)?),
         root: plan.root.clone(),
         owned: BTreeMap::new(),
+        ready: None,
         keep: false,
     };
     let tree = DestinationTree::open(path.clone(), cleanup.identity)?;
@@ -911,6 +1086,7 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
     initialize_destination(&tree, &mut cleanup)?;
     let mut aggregate = Sha256::new();
     let mut proofs = BTreeMap::new();
+    let mut sync = SyncBatch::default();
     let mut progress = Progress { update, files: 0, bytes: 0, last: Instant::now() };
     progress.emit(true);
     for entry in &plan.entries {
@@ -920,13 +1096,14 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
             let directory = tree.create_directory(&entry.relative)?;
             cleanup.record(&entry.relative, &directory)?;
         } else {
-            let (digest, stamp) = copy_file(entry, &tree, &mut cleanup, cancel, &mut progress)?;
+            let (digest, stamp) = copy_file(entry, &tree, &mut cleanup, cancel, &mut progress, &mut sync)?;
             proofs.insert(entry.relative.clone(), stamp);
             aggregate.update(entry.relative.as_os_str().as_bytes());
             aggregate.update([0]);
             aggregate.update(digest);
         }
     }
+    sync.finish()?;
     // Detect source edits during copying, including added/removed package files.
     for entry in plan.entries.iter().rev() {
         cancelled(cancel)?;
@@ -946,9 +1123,11 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
         tree.directory(Path::new(dir))?.sync_all()?;
     }
     cancelled(cancel)?;
+    plan.verify_missing(true)?;
     marker.state = MarkerState::Ready;
     marker.digest = Some(format!("{:x}", aggregate.finalize()));
     finish_marker(&tree, &mut cleanup, &plan.root, &marker)?;
+    // From here on only an exact verified, definitely uncommitted Ready tree may be removed.
     cleanup.keep = true;
     open_dir(&plan.parent)?.sync_all()?;
     validate_root(&plan.root)?;
@@ -962,7 +1141,7 @@ pub fn stage<F: Fn(u64, u64) + Send + 'static>(
         })
         .collect::<Result<Vec<_>>>()?;
     progress.emit(true);
-    return Ok(StagedMigration { plan, destinations });
+    return Ok(StagedMigration { plan, destinations, cleanup, control: None });
 }
 
 #[cfg(test)]
@@ -1075,7 +1254,7 @@ mod tests {
         external.path = reference.to_string_lossy().into_owned();
         external.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: 1, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: 1, birth: None },
                 size: 8,
                 modified: FileTime { seconds: 0, nanoseconds: 0 },
             },
@@ -1162,6 +1341,91 @@ mod tests {
         library.items[0].path.push_str(".changed");
         assert!(matches!(staged.apply_to(&library), Err(StorageError::SourceChanged)));
         assert!(root.exists());
+        assert!(source.exists());
+    }
+
+    #[test]
+    fn copy_verification_uses_the_destinations_actual_timestamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rounded");
+        let file = OpenOptions::new().write(true).create_new(true).mode(MODE_FILE).open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let actual = Stamp::of(&meta).unwrap();
+        let mut source = actual.clone();
+        source.modified += Duration::from_nanos(123_456_789);
+        assert_eq!(copied_file_stamp(&source, actual.identity, &meta).unwrap(), actual);
+        source.length += 1;
+        assert!(copied_file_stamp(&source, actual.identity, &meta).is_err());
+    }
+
+    #[test]
+    fn queued_files_flush_in_bounded_groups_and_flush_the_last_partial_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut batch = SyncBatch::default();
+        for n in 0..=SyncBatch::WIDTH {
+            let mut file = File::create(tmp.path().join(n.to_string())).unwrap();
+            file.write_all(b"payload").unwrap();
+            batch.add(file).unwrap();
+            assert_eq!(batch.0.len(), (n + 1) % SyncBatch::WIDTH);
+        }
+        batch.finish().unwrap();
+        assert!(batch.0.is_empty());
+    }
+
+    #[test]
+    fn a_missing_owned_leaf_is_named_and_does_not_discard_its_library_record() {
+        let (_temp, paths, parent, mut library, owner) = fixture();
+        let original = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"gone");
+        add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"still here");
+        fs::remove_file(&original).unwrap();
+        let planned = plan(&paths, &library, &parent, owner).unwrap();
+        assert_eq!(planned.report().missing, vec![library.items[0].title.clone()]);
+        assert_eq!(planned.report().files, 1);
+        let staged = run(planned).unwrap();
+        let next = staged.apply_to(&library).unwrap();
+        assert_eq!(next.items[0].id, library.items[0].id);
+        assert!(!Path::new(&next.items[0].path).exists());
+        assert_eq!(fs::read(&next.items[1].path).unwrap(), b"still here");
+        fs::write(original, b"returned").unwrap();
+        assert!(matches!(staged.apply_to(&library), Err(StorageError::SourceChanged)));
+        staged.discard_before_commit();
+    }
+
+    #[test]
+    fn discarded_ready_copy_is_removed_only_while_unaltered() {
+        let (_temp, paths, parent, mut library, owner) = fixture();
+        let source = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"original");
+        let staged = run(plan(&paths, &library, &parent, owner).unwrap()).unwrap();
+        let root = PathBuf::from(&staged.root().path);
+        staged.discard_before_commit();
+        assert!(!root.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+
+        let staged = run(plan(&paths, &library, &parent, owner).unwrap()).unwrap();
+        let next = staged.apply_to(&library).unwrap();
+        fs::write(&next.items[0].path, b"changed outside LiveWall").unwrap();
+        staged.discard_before_commit();
+        assert_eq!(fs::read(&next.items[0].path).unwrap(), b"changed outside LiveWall");
+    }
+
+    #[test]
+    fn lost_completion_cleans_only_a_verified_unpublished_generation() {
+        let (_temp, paths, parent, mut library, _) = fixture();
+        let lock = Arc::new(crate::control::ControlLock::acquire(paths.control_dir()).unwrap());
+        let startup = lock.bootstrap(&paths).unwrap();
+        let source = add(&startup.paths, &mut library, Visibility::Public, ItemKind::Image, b"source");
+        lock.commit(&startup.paths.library_file(), &library).unwrap();
+        let staged =
+            run(plan(&startup.paths, &library, &parent, startup.owner).unwrap()).unwrap().held_by(lock.clone());
+        let abandoned = PathBuf::from(&staged.root().path);
+        drop(staged);
+        assert!(!abandoned.exists() && source.exists());
+        let staged =
+            run(plan(&startup.paths, &library, &parent, startup.owner).unwrap()).unwrap().held_by(lock.clone());
+        let next = staged.apply_to(&library).unwrap();
+        lock.commit(&startup.paths.library_file(), &next).unwrap();
+        drop(staged);
+        assert_eq!(fs::read(&next.items[0].path).unwrap(), b"source");
         assert!(source.exists());
     }
 

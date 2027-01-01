@@ -176,7 +176,7 @@ mod tests {
         let mut linked = item(1);
         linked.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: 42, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: 42, birth: None },
                 size: 1,
                 modified: FileTime { seconds: 1, nanoseconds: 1 },
             },

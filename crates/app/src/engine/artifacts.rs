@@ -411,9 +411,6 @@ struct Marker {
 
 fn save(control: &ControlLock, ledger: &Ledger) -> io::Result<()> {
     ledger.validate(ledger.owner)?;
-    if serde_json::to_vec(ledger).map_err(io::Error::other)?.len() > MAX_LEDGER_BYTES {
-        return Err(invalid("Artwork ledger capacity reached."));
-    }
     control.commit_artifact_ledger(ledger).map_err(|error| error.cause)
 }
 
@@ -452,8 +449,14 @@ fn load(control: &ControlLock, owner: Uuid) -> io::Result<Ledger> {
     Ok(ledger)
 }
 
+struct CachedLedger {
+    stamps: [crate::control::DocumentStamp; 2],
+    ledger: Arc<Ledger>,
+}
+
 #[derive(Clone)]
 pub(super) struct Store {
+    cache: Arc<std::sync::Mutex<Option<CachedLedger>>>,
     control: Arc<ControlLock>,
     paths: Paths,
     owner: Uuid,
@@ -461,7 +464,23 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn new(control: Arc<ControlLock>, paths: &Paths, owner: Uuid) -> Self {
-        Self { control, paths: paths.clone(), owner }
+        Self { control, paths: paths.clone(), owner, cache: Arc::default() }
+    }
+
+    fn snapshot(&self) -> io::Result<Arc<Ledger>> {
+        let stamps = self.control.artifact_stamps()?;
+        let mut cache = self.cache.lock().map_err(|_| invalid("Artwork cache is unavailable."))?;
+        if let Some(prior) = cache.as_ref()
+            && prior.stamps == stamps
+        {
+            return Ok(Arc::clone(&prior.ledger));
+        }
+        let ledger = Arc::new(load(&self.control, self.owner)?);
+        if self.control.artifact_stamps()? != stamps {
+            return Err(invalid("Artwork files changed while being read."));
+        }
+        *cache = Some(CachedLedger { stamps, ledger: Arc::clone(&ledger) });
+        Ok(ledger)
     }
 
     pub(super) fn load_swap<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
@@ -567,7 +586,26 @@ impl Store {
         direct: bool,
     ) -> io::Result<()> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let current = self.snapshot()?;
+        if let Some((path, value)) = self.new_record(&current, item, source, visibility, path, (stage, direct))? {
+            let mut next = current.as_ref().clone();
+            next.artifacts.insert(path, value);
+            save(&self.control, &next)?;
+        }
+        Ok(())
+    }
+
+    fn new_record(
+        &self,
+        ledger: &Ledger,
+        item: &Item,
+        source: &Source,
+        visibility: Visibility,
+        path: &Path,
+        placement: (Option<&Path>, bool),
+    ) -> io::Result<Option<(String, Artifact)>> {
+        require_native_artifact(crate::staging_active())?;
+        let (stage, direct) = placement;
         let path_text = path.to_str().ok_or_else(|| invalid("Artwork path is not representable."))?.to_owned();
         let existing = ledger.artifacts.get(&path_text);
         let actual = stage.unwrap_or(path);
@@ -604,7 +642,7 @@ impl Store {
         }
         if let Some(previous) = existing {
             if previous == &record {
-                return Ok(());
+                return Ok(None);
             }
             // An unleased unpublished staging intent can be replaced only
             // when the destination never existed; never overwrite another inode.
@@ -616,8 +654,7 @@ impl Store {
                 return Err(invalid("Artwork identity changed; retaining its previous lease."));
             }
         }
-        ledger.artifacts.insert(path_text, record);
-        save(&self.control, &ledger)
+        Ok(Some((path_text, record)))
     }
 
     pub(super) fn begin(
@@ -628,7 +665,36 @@ impl Store {
         expected: Option<String>,
     ) -> io::Result<()> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
+        self.begin_in(&mut ledger, target, token, artifact, expected)
+    }
+
+    pub(super) fn begin_public_static(
+        &self,
+        item: &Item,
+        source: &Source,
+        target: LeaseTarget,
+        token: Uuid,
+    ) -> io::Result<()> {
+        require_native_artifact(crate::staging_active())?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
+        if let Some((path, value)) =
+            self.new_record(&ledger, item, source, Visibility::Public, &source.path, (None, true))?
+        {
+            ledger.artifacts.insert(path, value);
+        }
+        let path = source.path_str().ok_or_else(|| invalid("Invalid static artwork path."))?.to_owned();
+        self.begin_in(&mut ledger, target, token, Some(path.clone()), Some(path))
+    }
+
+    fn begin_in(
+        &self,
+        ledger: &mut Ledger,
+        target: LeaseTarget,
+        token: Uuid,
+        artifact: Option<String>,
+        expected: Option<String>,
+    ) -> io::Result<()> {
         if let Some(path) = &artifact {
             let record =
                 ledger.artifacts.get(path).ok_or_else(|| invalid("Desktop artwork has no durable identity."))?;
@@ -645,12 +711,12 @@ impl Store {
         if !ledger.begin(target, token, artifact, expected) {
             return Err(invalid("Cannot record desktop lease."));
         }
-        save(&self.control, &ledger)
+        save(&self.control, ledger)
     }
 
     pub(super) fn confirm(&self, target: &LeaseTarget, token: Uuid, observed: &str) -> io::Result<bool> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         if !ledger.confirm(target, token, observed) {
             return Ok(false);
         }
@@ -669,7 +735,7 @@ impl Store {
         if !observed.valid() || &observed.source != expected || !expected.stamp.current() {
             return Ok(false);
         }
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         let Some(pending) = ledger
             .pending()
             .into_iter()
@@ -704,7 +770,7 @@ impl Store {
     ) -> io::Result<bool> {
         Ok(target.valid()
             && target.default_authority.is_some()
-            && load(&self.control, self.owner)?.pending().iter().any(|(identity, pending)| {
+            && self.snapshot()?.pending().iter().any(|(identity, pending)| {
                 identity == target
                     && pending.token == token
                     && pending.expected.as_deref() == Some(expected)
@@ -714,7 +780,7 @@ impl Store {
 
     pub(super) fn abort_default_not_called(&self, target: &LeaseTarget, token: Uuid) -> io::Result<bool> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         if !ledger.abort_default_not_called(target, token) {
             return Ok(false);
         }
@@ -723,18 +789,18 @@ impl Store {
     }
 
     pub(super) fn has_default_debt(&self) -> io::Result<bool> {
-        Ok(load(&self.control, self.owner)?.leases.iter().any(|lease| {
+        Ok(self.snapshot()?.leases.iter().any(|lease| {
             lease.target.default_authority.is_some()
                 && (lease.confirmed.is_some() || lease.pending.is_some() || !lease.uncertain.is_empty())
         }))
     }
 
     pub(super) fn static_admission(&self) -> io::Result<bool> {
-        Ok(load(&self.control, self.owner)?.restore_debt_clear())
+        Ok(self.snapshot()?.restore_debt_clear())
     }
 
     pub(super) fn static_target_public(&self, path: &str) -> io::Result<bool> {
-        let ledger = load(&self.control, self.owner)?;
+        let ledger = self.snapshot()?;
         let Some(record) = ledger.artifacts.get(path) else { return Ok(false) };
         if record.private || record.retired || record.kind != Kind::Media {
             return Ok(false);
@@ -749,7 +815,7 @@ impl Store {
     }
 
     pub(super) fn confirmed(&self, target: &LeaseTarget, path: &str) -> bool {
-        load(&self.control, self.owner).is_ok_and(|ledger| {
+        self.snapshot().is_ok_and(|ledger| {
             ledger.leases.iter().any(|lease| {
                 &lease.target == target && lease.confirmed.as_deref() == Some(path) && lease.pending.is_none()
             })
@@ -757,22 +823,22 @@ impl Store {
     }
 
     pub(super) fn held(&self) -> io::Result<Vec<(LeaseTarget, Option<PendingLease>)>> {
-        Ok(load(&self.control, self.owner)?.held())
+        Ok(self.snapshot()?.held())
     }
 
     pub(super) fn settle(&self, over: impl Fn(&LeaseTarget) -> bool) -> io::Result<()> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         if ledger.settle(over) { save(&self.control, &ledger) } else { Ok(()) }
     }
 
     /// Whether the file belongs to the library, also in a folder it was moved out of.
     pub(super) fn knows(&self, path: &str) -> bool {
-        load(&self.control, self.owner).is_ok_and(|ledger| ledger.artifacts.contains_key(path))
+        self.snapshot().is_ok_and(|ledger| ledger.artifacts.contains_key(path))
     }
 
     pub(super) fn private_targets(&self) -> io::Result<Vec<LeaseTarget>> {
-        let ledger = load(&self.control, self.owner)?;
+        let ledger = self.snapshot()?;
         let private = |path: &String| ledger.artifacts.get(path).is_some_and(|record| record.private);
         Ok(ledger
             .leases
@@ -790,7 +856,7 @@ impl Store {
     }
 
     pub(super) fn safe_target_already_requested(&self, target: &LeaseTarget) -> bool {
-        load(&self.control, self.owner).is_ok_and(|ledger| {
+        self.snapshot().is_ok_and(|ledger| {
             ledger.leases.iter().any(|lease| {
                 if lease.target.mode != target.mode
                     || lease.target.display_id != target.display_id
@@ -812,7 +878,7 @@ impl Store {
 
     pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {
         require_native_artifact(crate::staging_active())?;
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         let visible = |path: &str| {
             observed.contains(path)
                 || Path::new(path)
@@ -852,7 +918,7 @@ impl Store {
 
     /// Wallpapers whose replaced file stays only because a release without a ledger may have put it on a desktop.
     pub(super) fn waiting(&self) -> Vec<ItemId> {
-        load(&self.control, self.owner).map_or_else(
+        self.snapshot().map_or_else(
             |_| Vec::new(),
             |ledger| {
                 let waits = |record: &&Artifact| record.retired && record.legacy_uncertain;
@@ -864,7 +930,7 @@ impl Store {
     /// A replaced file that a desktop shows is about to be exchanged. One that merely was not cleaned up yet keeps
     /// nobody from moving the library: its record names the folder it is in.
     pub(super) fn storage_idle(&self) -> bool {
-        load(&self.control, self.owner).is_ok_and(|ledger| {
+        self.snapshot().is_ok_and(|ledger| {
             ledger
                 .artifacts
                 .iter()
@@ -880,7 +946,7 @@ impl Store {
     }
 
     pub(super) fn sweep(&self, keep: &HashSet<String>) -> io::Result<()> {
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         let candidates: Vec<_> = ledger
             .artifacts
             .iter()
@@ -910,7 +976,7 @@ impl Store {
 
     /// `shown` are the files the desktops have now, if that is known for all of them.
     pub(super) fn prepare_privacy(&self, ids: &[ItemId], shown: Option<&HashSet<String>>) -> io::Result<()> {
-        let mut ledger = load(&self.control, self.owner)?;
+        let mut ledger = self.snapshot()?.as_ref().clone();
         if ids.iter().any(|id| ledger.legacy_direct.contains_key(id))
             || ledger
                 .artifacts
@@ -1304,6 +1370,22 @@ mod tests {
     }
 
     #[test]
+    fn registering_a_static_source_and_its_lease_is_all_or_nothing() {
+        let (_temp, control, paths, owner) = fixture();
+        let item = media(&paths);
+        let source = Source::capture(&paths, &item, Visibility::Public).unwrap();
+        let store = Store::new(control, &paths, owner);
+        let first = store.snapshot().unwrap();
+        assert!(store.begin_public_static(&item, &source, target(), Uuid::nil()).is_err());
+        assert!(Arc::ptr_eq(&first, &store.snapshot().unwrap()));
+        assert!(!store.knows(&item.path));
+        let token = Uuid::new_v4();
+        store.begin_public_static(&item, &source, target(), token).unwrap();
+        let next = store.snapshot().unwrap();
+        assert!(next.artifacts.contains_key(&item.path) && next.leased(&item.path));
+    }
+
+    #[test]
     fn durable_retired_media_waits_for_exact_latest_handoff_across_reopen() {
         let (_temp, control, paths, owner) = fixture();
         let item = media(&paths);
@@ -1470,6 +1552,18 @@ mod tests {
             Some("/fixture/owned.png".into())
         ));
         assert!(!ledger.restore_debt_clear());
+    }
+
+    #[test]
+    fn verified_ledger_snapshot_is_shared_until_either_durable_file_changes() {
+        let (_temp, control, paths, owner) = fixture();
+        let store = Store::new(Arc::clone(&control), &paths, owner);
+        let first = store.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&first, &store.clone().snapshot().unwrap()));
+        save(&control, &first).unwrap();
+        assert!(!Arc::ptr_eq(&first, &store.snapshot().unwrap()));
+        fs::remove_file(control.root().join("artifacts.initialized")).unwrap();
+        assert!(store.snapshot().is_err());
     }
 
     #[test]

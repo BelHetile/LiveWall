@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenu, NSMenuItem,
     NSMenuItemValidation, NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow,
@@ -833,6 +833,13 @@ define_class!(
             });
         }
 
+        #[unsafe(method(replaceSystemWallpaper:))]
+        fn replace_system_wallpaper(&self, _sender: &NSButton) {
+            if !super::staging_denied() {
+                app::with(app::App::replace_macos_wallpaper);
+            }
+        }
+
         #[unsafe(method(lockFollowSelected:))]
         fn lock_follow_selected(&self, sender: &NSButton) {
             update(|ui, _| {
@@ -1024,12 +1031,16 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResignKey:))]
-        fn window_did_resign_key(&self, _notification: &NSNotification) {
-            later(|ui, _| {
-                if let Some(settings) = &ui.settings {
-                    settings.window.makeFirstResponder(None);
-                }
-            });
+        fn window_did_resign_key(&self, notification: &NSNotification) {
+            let window = notification.object().and_then(|object| object.downcast::<NSWindow>().ok());
+            // A shortcut being recorded and a typed number do not wait for the window to come back.
+            if let Some(window) = window
+                && let Some(focus) = window.firstResponder()
+                && (focus.isKindOfClass(settings::RecorderView::class())
+                    || !busy() && NumberField::is_edited_by(&focus))
+            {
+                window.makeFirstResponder(None);
+            }
         }
     }
 );
@@ -1238,7 +1249,7 @@ fn adjust(sender: &NSControl, value: f64, live: bool) {
     });
     let Some(captured) = captured else { return };
     let tag = sender.tag();
-    later(move |ui, _| {
+    update(move |ui, _| {
         if !same_inspector_target(inspector_target(ui), captured) {
             return;
         }
@@ -1323,7 +1334,7 @@ fn lock(frame: bool) {
             None
         };
         if let Some(response) =
-            app::with(|app| app.set_local_lock_preview_checked(Some(id), time, item.path.to_str(), item.modified))
+            app::with(|app| app.set_local_lock_preview_checked(Some(id), time, item.path.to_str(), item.changed_at()))
         {
             report(&response);
         }

@@ -1,5 +1,6 @@
 //! Ordinary user-selected imports are staged away from the library until their
 //! source identity and immutable destination have both been revalidated.
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -21,6 +22,19 @@ pub enum ImportError {
 }
 
 impl ImportError {
+    pub(super) fn refusal(self, input: &str) -> super::PathResult {
+        let proto::ResponseBody::Err(error) = self.response().body else { unreachable!() };
+        super::PathResult {
+            path: input.into(),
+            status: super::PathStatus::Rejected,
+            id: None,
+            title: None,
+            thumbnail: None,
+            verdict: None,
+            reason: Some(error.message),
+        }
+    }
+
     pub fn response(self) -> Response {
         return match self {
             Self::Protected => Response::err(
@@ -157,7 +171,7 @@ impl Guard {
         return Ok(Self { roots, sources, media_root: paths.media_root().cloned() });
     }
 
-    pub(super) fn validate(&self) -> Result<(), ImportError> {
+    fn validate_roots(&self) -> Result<(), ImportError> {
         if let Some(root) = &self.media_root {
             crate::storage::validate_root(root).map_err(|_| ImportError::Changed)?;
         }
@@ -166,12 +180,88 @@ impl Guard {
                 return Err(ImportError::Changed);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<(), ImportError> {
+        self.validate_roots()?;
         for source in &self.sources {
-            if Source::capture(&source.original, &self.roots)? != *source {
-                return Err(ImportError::Changed);
+            source.verify(&self.roots)?;
+        }
+        Ok(())
+    }
+}
+
+impl Source {
+    fn verify(&self, roots: &[Root]) -> Result<(), ImportError> {
+        if Self::capture(&self.original, roots)? == *self { Ok(()) } else { Err(ImportError::Changed) }
+    }
+}
+
+/// Root changes invalidate the whole transaction. A refused or changed selected source invalidates only its own rows.
+pub(super) struct BatchGuard {
+    root: Guard,
+    entries: Vec<(String, Result<Source, ImportError>)>,
+}
+
+impl BatchGuard {
+    pub(super) fn capture(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
+        let root = Guard::capture(paths, &[])?;
+        root.validate_roots()?;
+        let mut entries = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let source = Source::capture(Path::new(input), &root.roots).and_then(|source| {
+                source.verify(&root.roots)?;
+                Ok(source)
+            });
+            if inputs.len() == 1
+                && let Err(error) = source
+            {
+                return Err(error);
+            }
+            entries.push((input.clone(), source));
+        }
+        Ok(Self { root, entries })
+    }
+
+    pub(super) fn single(&self) -> bool {
+        self.entries.len() == 1
+    }
+
+    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, Result<(), ImportError>)> {
+        self.entries.iter().map(|(name, source)| (name.as_str(), source.as_ref().map(|_| ()).map_err(|error| *error)))
+    }
+
+    pub(super) fn verify_report(&self, report: &mut Report) -> Result<(), ImportError> {
+        self.root.validate_roots()?;
+        let mut rejected = BTreeMap::new();
+        for (name, source) in &self.entries {
+            if let Ok(source) = source
+                && let Err(error) = source.verify(&self.root.roots)
+            {
+                if self.entries.len() == 1 {
+                    return Err(error);
+                }
+                rejected.insert(name.clone(), error);
             }
         }
-        return Ok(());
+        reject_results(report, &rejected);
+        Ok(())
+    }
+}
+
+pub(super) fn reject_results(report: &mut Report, rejected: &BTreeMap<String, ImportError>) {
+    if rejected.is_empty() {
+        return;
+    }
+    report.imported.retain(|entry| !rejected.contains_key(&entry.result.path));
+    for entry in &mut report.results {
+        if let Some(error) = rejected.get(&entry.path) {
+            if entry.status == super::PathStatus::Imported {
+                report.skipped += 1;
+            }
+            *entry = error.refusal(&entry.path);
+        }
     }
 }
 
@@ -181,14 +271,13 @@ type StagingInputs = (Vec<String>, Vec<(String, String)>);
 pub struct StagedUserImport {
     media_directory: tempfile::TempDir,
     thumb_directory: tempfile::TempDir,
-    guard: Guard,
+    guard: BatchGuard,
     report: Report,
 }
 
 impl StagedUserImport {
     fn begin(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
-        let guard = Guard::capture(paths, inputs)?;
-        guard.validate()?;
+        let guard = BatchGuard::capture(paths, inputs)?;
         let media_directory = tempfile::Builder::new()
             .prefix("user-import-media-")
             .tempdir_in(paths.media_incoming_dir())
@@ -205,6 +294,10 @@ impl StagedUserImport {
         // protected roots before any importer can open or copy the input.
         let (mut staged, inputs, originals) = tokio::task::spawn_blocking(move || {
             let staged = Self::begin(&paths, &inputs)?;
+            #[cfg(feature = "staging-support")]
+            let mut staged = staged;
+            let inputs: Vec<String> =
+                staged.guard.inputs().filter(|(_, access)| access.is_ok()).map(|(input, _)| input.to_owned()).collect();
             #[cfg(feature = "staging-support")]
             let (inputs, originals) =
                 if crate::staging_active() { staged.snapshot_staging_inputs(inputs)? } else { (inputs, Vec::new()) };
@@ -223,23 +316,56 @@ impl StagedUserImport {
                 result.path.clone_from(original);
             }
         }
+        if staged.guard.inputs().any(|(_, access)| access.is_err()) {
+            let mut rows = std::mem::take(&mut staged.report.results).into_iter();
+            for (input, access) in staged.guard.inputs() {
+                let row = match access {
+                    Ok(()) => rows.next().ok_or(ImportError::Staging)?,
+                    Err(error) => {
+                        staged.report.skipped += 1;
+                        error.refusal(input)
+                    }
+                };
+                staged.report.results.push(row);
+            }
+            if rows.next().is_some() {
+                return Err(ImportError::Staging);
+            }
+        }
         return Ok(staged);
     }
 
     #[cfg(feature = "staging-support")]
-    fn snapshot_staging_inputs(&self, inputs: Vec<String>) -> Result<StagingInputs, ImportError> {
+    fn snapshot_staging_inputs(&mut self, inputs: Vec<String>) -> Result<StagingInputs, ImportError> {
         use std::os::unix::fs::DirBuilderExt;
         let root = self.media().join("staging-inputs");
         std::fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_| ImportError::Staging)?;
         let mut snapshots = Vec::with_capacity(inputs.len());
         let mut originals = Vec::with_capacity(inputs.len());
-        for (index, original) in inputs.into_iter().enumerate() {
+        let indices: Vec<_> = self
+            .guard
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, access))| access.is_ok())
+            .map(|(index, _)| index)
+            .collect();
+        for (index, original) in indices.into_iter().zip(inputs) {
             let dir = root.join(index.to_string());
             std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|_| ImportError::Staging)?;
             let source = Path::new(&original);
-            let target = dir.join(source.file_name().ok_or(ImportError::Changed)?);
-            crate::app::staging_guard::copy_source(source, &target).map_err(|_| ImportError::Changed)?;
-            let name = target.to_str().ok_or(ImportError::Changed)?.to_owned();
+            let snapshot = source.file_name().and_then(|leaf| {
+                let target = dir.join(leaf);
+                crate::app::staging_guard::copy_source(source, &target).ok()?;
+                target.to_str().map(str::to_owned)
+            });
+            let Some(name) = snapshot else {
+                if self.guard.single() {
+                    return Err(ImportError::Changed);
+                }
+                self.guard.entries[index].1 = Err(ImportError::Changed);
+                continue;
+            };
             originals.push((name.clone(), original));
             snapshots.push(name);
         }
@@ -301,8 +427,8 @@ impl StagedUserImport {
     /// Called only on the app's main thread, after checking the destination.
     /// A rejected source or a stale destination drops the job's scratch tree;
     /// neither media nor a preview becomes publicly visible in the library.
-    pub fn publish(self, wallpapers: &Path, thumbs: &Path) -> Result<Report, ImportError> {
-        self.guard.validate()?;
+    pub fn publish(mut self, wallpapers: &Path, thumbs: &Path) -> Result<Report, ImportError> {
+        self.guard.verify_report(&mut self.report)?;
         let media = self.media();
         let previews = self.thumbs();
         return publish_report(self.report, &media, &previews, wallpapers, thumbs);
@@ -536,6 +662,38 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"existing target");
         assert_eq!(fs::read(&untouched).unwrap(), b"unrelated");
         assert_eq!(fs::read(&original).unwrap(), b"changed length");
+    }
+
+    #[test]
+    fn protected_and_changed_inputs_are_rejected_individually() {
+        let (temp, paths) = fixture();
+        let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("private.png");
+        let good = temp.path().join("good.png");
+        let changed = temp.path().join("changed.png");
+        for path in [&good, &changed, &private] {
+            fs::write(path, b"before").unwrap();
+        }
+        let names = [&private, &good, &changed].map(|p| p.to_string_lossy().into_owned());
+        let mut staged = StagedUserImport::begin(&paths, &names).unwrap();
+        assert_eq!(
+            staged.guard.inputs().map(|(_, access)| access).collect::<Vec<_>>(),
+            [Err(ImportError::Protected), Ok(()), Ok(())]
+        );
+        let mut expected = Vec::new();
+        for name in &names[1..] {
+            let (_, id) = staged_item(&mut staged);
+            expected.push(id);
+            staged.report.results.last_mut().unwrap().path.clone_from(name);
+            staged.report.imported.last_mut().unwrap().result.path.clone_from(name);
+        }
+        fs::write(changed, b"after: different length").unwrap();
+        let report = staged.publish(&paths.wallpapers_dir(), &paths.thumbs_dir()).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].item.id, expected[0]);
+        assert_eq!(report.results[1].reason.as_deref(), Some("Import source changed; try again."));
+        assert!(!paths.wallpapers_dir().join(format!("{}.png", expected[1])).exists());
+        assert_eq!(fs::read(private).unwrap(), b"before");
     }
 
     #[test]

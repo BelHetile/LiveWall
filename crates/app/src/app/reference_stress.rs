@@ -46,6 +46,7 @@ fn item_id(index: usize) -> ItemId {
 fn fingerprint(index: usize, generation: usize) -> SourceFingerprint {
     SourceFingerprint {
         identity: SourceIdentity {
+            volume: None,
             device: 19,
             inode: u64::try_from(index + generation * 10_000 + 1).unwrap(),
             birth: None,

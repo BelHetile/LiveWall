@@ -40,28 +40,16 @@ The canonical `BelHetile/LiveWall` workflow refuses official publication
 without the configured public key or its matching private seed, including
 before the first signed release. There is no unsigned fallback. A configured
 key, an appcast signature or a successful package build alone is **not** proof
-that the production updater is ready. `crates/app/src/updater/activation.rs`
-contains the single runtime activation gate, currently disabled until native
-negative cancellation/final-authorization and isolated old-version migration
-checks are completed, the owner-visible production recovery workflow is
-implemented and verified, and the maintainer explicitly approves activation.
-Production schema 4 records initial consent, late attempt, and observed
-eligibility or refusal under the existing owner and document fence. These are
-audit checkpoints, not proof of native reply delivery or helper settlement.
-On every reopened production reservation (including an exact installed target),
-changes remain disabled; no startup path automatically clears it. Only a
-local Settings review of an exact schema-4 observed-eligibility reservation
-can lead to an explicit owner-confirmed removal after fresh current signed
-target, owner, profile, document, journal and restoration-debt checks. It is
-a practical recovery decision under the trusted release publisher, pinned
-Sparkle and cooperative owner-lock/data-fence assumptions, not proof of
-historical reply delivery, helper settlement or absence of a lost refusal.
-Legacy, initial, attempted, durably refused or currently unverifiable markers
-remain held. Only the exact update marker may be removed, never user data or
-debt. The current process remains inert even after confirmed removal; the
-owner must quit and reopen normally. An uncertain removal does not mint a
-new marker or silently resume. The separately isolated schema-2 staging
-protocol does not authorize production recovery.
+that the production updater is ready. The one switch for it is
+`crates/app/src/updater/activation.rs`, on since 2.4.0. A build without the exact
+signed feed, the public key and a verified identity of its own cannot update itself.
+
+An update that is offered or downloaded holds nothing back. Only when Sparkle is
+ready to install and the user has agreed does LiveWall write down which version
+it is and which one comes, and postpone changes for that moment. Every start
+settles such a note: the version it names is running, or the update was given up;
+if an installer is still at work, LiveWall waits for it, but not for long.
+
 `scripts/assert-production-updater.sh` compiles an assertion of that same pure
 function without launching the app. A canonical official release must pass
 this assertion in both the read-only build job and in the protected signer on
@@ -103,7 +91,9 @@ as a prior-feed migration policy; partial, duplicated, misplaced or malformed
 identity fields fail publication. A short signed description links to the full
 release notes; JavaScript and package installers are disabled.
 
-* Before tagging, verify the production activation evidence, the explicit
+* Before tagging, try on macOS: a new installation, an upgrade from 2.3.0, an
+  installation that fails, a signed update from start to end, a cancelled one, and
+  the reminder with LiveWall in front and in the background. Check the explicit
   runtime gate decision, `bash scripts/assert-production-updater.sh`, exact
   package and isolated upgrade checks. Do not run that assertion as a product
   launch or bypass it with a build variable. Fork-only legacy releases and
@@ -143,11 +133,8 @@ release notes; JavaScript and package installers are disabled.
   ZIP, DMG, SHA-256 manifest and signed appcast. GitHub's automatic source-code
   archives are separate repository source downloads, not the application bundle;
   they may include source tests and development tooling, never signing secrets.
-* The earlier 2.3.0 build predates Sparkle. The fresh-only installer does not
-  upgrade existing installations. A separately verified recovery and migration
-  procedure is required before replacement. Only a correctly configured and
-  activated signed release can then check for later in-app updates. Legacy
-  unsigned fork releases do not enable the official updater.
+* 2.3.0 and earlier have no updater. They are upgraded once with the installation
+  command or from the DMG.
 
 The app requires a signed feed bound to its bundle identifier and verifies each
 archive signature **before extraction**. Signed-feed verification failures never

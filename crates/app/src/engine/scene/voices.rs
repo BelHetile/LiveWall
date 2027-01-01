@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::AnyThread;
@@ -9,6 +9,8 @@ use scene::document::Playlist;
 use scene::render::{Renderer, Sound};
 
 const ENDLESS: isize = -1;
+// The Mac may have nothing to play on for a while, as when it wakes up or the speakers change.
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Voice {
@@ -17,6 +19,8 @@ struct Voice {
     finished: bool,
     turn: usize,
     resting: Option<Instant>,
+    unavailable: BTreeSet<usize>,
+    present: bool,
 }
 
 #[derive(Default)]
@@ -38,7 +42,25 @@ fn pick(playlist: Playlist, turn: usize, count: usize, chance: f32) -> usize {
     return turn % count;
 }
 
+impl Drop for Voice {
+    fn drop(&mut self) {
+        if let Some(player) = &self.player {
+            unsafe { player.stop() };
+        }
+    }
+}
+
 impl Voice {
+    fn next_file(&mut self, playlist: Playlist, count: usize, chance: f32) -> Option<usize> {
+        if count == 0 || self.unavailable.len() == count {
+            return None;
+        }
+        let start = pick(playlist, self.turn, count, chance);
+        let file = (start..count).chain(0..start).find(|index| !self.unavailable.contains(index))?;
+        self.turn = file + 1;
+        return Some(file);
+    }
+
     fn pause(&mut self) {
         if let Some(player) = self.player.as_ref().filter(|_| !self.paused) {
             unsafe { player.pause() };
@@ -51,13 +73,16 @@ impl Voice {
             return;
         }
         let count = sound.files.len();
-        let file = &sound.files[pick(sound.playlist, self.turn, count, chance())];
-        self.turn += 1;
-        let Some(bytes) = renderer.file(file) else { return };
+        let Some(index) = self.next_file(sound.playlist, count, chance()) else { return };
+        let file = &sound.files[index];
+        let Some(bytes) = renderer.file(file) else {
+            self.unavailable.insert(index);
+            return;
+        };
         let data = NSData::with_bytes(&bytes);
         let Ok(player) = (unsafe { AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &data) }) else {
             tracing::info!(%file, "a sound of the scene cannot be played");
-            self.finished = true;
+            self.unavailable.insert(index);
             return;
         };
         unsafe {
@@ -65,7 +90,11 @@ impl Voice {
             if count == 1 && sound.playlist == Playlist::Loop {
                 player.setNumberOfLoops(ENDLESS);
             }
-            player.play();
+            if !player.play() {
+                self.turn = index;
+                self.resting = Instant::now().checked_add(RETRY);
+                return;
+            }
         }
         self.paused = false;
         self.player = Some(player);
@@ -92,7 +121,7 @@ impl Voice {
             let (shortest, longest) = sound.pause;
             let rest = shortest + (longest - shortest).max(0.0) * chance();
             let rest = Duration::try_from_secs_f32(rest).unwrap_or_default();
-            self.resting = (sound.playlist == Playlist::Random).then(|| Instant::now() + rest);
+            self.resting = (sound.playlist == Playlist::Random).then(|| Instant::now().checked_add(rest)).flatten();
         }
         if !self.finished && self.resting.is_none_or(|until| Instant::now() >= until) {
             self.begin(sound, level, renderer);
@@ -106,8 +135,11 @@ impl Voices {
             return;
         }
         for sound in renderer.sounds() {
-            self.list.entry(sound.object).or_default().update(&sound, volume, renderer);
+            let voice = self.list.entry(sound.object).or_default();
+            voice.present = true;
+            voice.update(&sound, volume, renderer);
         }
+        self.list.retain(|_, voice| std::mem::take(&mut voice.present));
     }
 
     pub fn pause(&mut self) {
@@ -118,6 +150,22 @@ impl Voices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_tracks_do_not_end_the_playlist_or_retry_forever() {
+        let mut voice = Voice::default();
+        for mode in [Playlist::Loop, Playlist::Random, Playlist::Single] {
+            voice.unavailable.clear();
+            voice.turn = 0;
+            assert_eq!(voice.next_file(mode, 3, 0.0), Some(0));
+            voice.unavailable.insert(0);
+            assert_eq!(voice.next_file(mode, 3, 0.0), Some(1));
+            voice.unavailable.insert(1);
+            assert_eq!(voice.next_file(mode, 3, 0.0), Some(2));
+            voice.unavailable.insert(2);
+            assert_eq!(voice.next_file(mode, 3, 0.0), None);
+        }
+    }
 
     #[test]
     fn playlists_choose_their_next_sound() {

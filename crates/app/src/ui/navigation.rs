@@ -225,7 +225,7 @@ impl Ui {
             }
             let expected = item
                 .and_then(|id| self.library.position(id))
-                .map(|index| (self.library.items[index].path.clone(), self.library.items[index].modified));
+                .map(|index| (self.library.items[index].path.clone(), self.library.items[index].changed_at()));
             if item.is_some() && expected.is_none() {
                 return;
             }
@@ -294,7 +294,7 @@ impl Ui {
                 let message = if crate::app::with(|app| app.primary_scope_available()) == Some(true) {
                     "Choose a wallpaper first."
                 } else {
-                    "Current desktop unavailable"
+                    "Waiting for a connected display"
                 };
                 dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::updater_notice(message));
                 return;

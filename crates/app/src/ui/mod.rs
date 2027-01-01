@@ -18,6 +18,8 @@ mod player;
 mod playlist_editor;
 mod playlists;
 mod preview_geometry;
+mod raster;
+mod revisions;
 mod screen_integration;
 mod settings;
 mod sidebar;
@@ -32,6 +34,7 @@ pub(crate) mod updates;
 mod view;
 mod wall;
 mod wall_layout;
+mod weights;
 mod widgets;
 mod windows;
 mod workshop;
@@ -126,6 +129,8 @@ struct Ui {
     recovery_required: bool,
     ticker: Option<Retained<NSTimer>>,
     countdown_ticker: Option<Retained<NSTimer>>,
+    cover_timer: Option<Retained<NSTimer>>,
+    cover_serial: u64,
     window: Retained<NSWindow>,
     split: Retained<NSSplitViewController>,
 }
@@ -272,6 +277,10 @@ impl Ui {
     }
 
     fn reload(&mut self, mtm: MainThreadMarker) {
+        // A model mutation while covered can change privacy, ownership or media. No grace for stale snapshots.
+        if !self.seen && self.cover_timer.is_some() {
+            self.release_artwork();
+        }
         let artwork = self.seen;
         let thumbs = &mut self.thumbs;
         let Some((mut library, values, hotkeys, appearance, recovery)) = app::with(|app| {
@@ -467,12 +476,39 @@ impl Ui {
         }
     }
 
+    fn progress(&mut self, mtm: MainThreadMarker) {
+        let updated = app::with(|app| {
+            if app.persistence_status().recovery_required != self.recovery_required
+                || app.is_unlocked() != self.library.unlocked
+            {
+                return false;
+            }
+            self.library.poll_progress(app);
+            true
+        });
+        if updated != Some(true) {
+            changed();
+            return;
+        }
+        if self.seen && !self.recovery_required {
+            self.wall.sync_progress(&self.library);
+            self.sidebar.sync_workshop_progress(&self.library.steam);
+            self.pages.player.sync_status(&self.library);
+            self.wall.calendar_clock();
+        }
+        if let Some(settings) = self.settings.as_ref().filter(|s| s.window.isVisible()) {
+            settings.sync_steam(&self.library.steam);
+        }
+        self.sync_steam(mtm);
+        self.tick();
+    }
+
     fn tick(&mut self) {
         let busy = self.library.items.iter().any(|item| item.progress.is_some()) || !self.library.downloads.is_empty();
         let signing_in = self.window.isVisible() && self.sign_in.as_ref().is_some_and(signin::SignIn::is_open);
         let poll = progress_poll_needed(busy, [self.seen, self.settings_seen(), signing_in]);
         match (poll, self.ticker.is_some()) {
-            (true, false) => self.ticker = Some(schedule_block(PROGRESS_TICK, true, changed)),
+            (true, false) => self.ticker = Some(schedule_block(PROGRESS_TICK, true, || update(Ui::progress))),
             (false, true) => cancel_timer(self.ticker.take()),
             _ => {}
         }
@@ -748,7 +784,11 @@ impl Ui {
         }
     }
 
-    fn schedule_artwork(&self) {
+    fn schedule_artwork(&mut self) {
+        // No result comes for a picture that nobody wants any more, but its place is free for those that wait.
+        if self.thumbs.take_freed() {
+            self.artwork.refill();
+        }
         if !self.seen || !self.artwork.ready() || ARTWORK_PENDING.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -930,6 +970,8 @@ impl Ui {
     }
 
     fn release_artwork(&mut self) {
+        cancel_timer(self.cover_timer.take());
+        self.cover_serial = self.cover_serial.wrapping_add(1);
         self.inspector.release_preview();
         self.clear_artwork_demand();
     }
@@ -937,6 +979,7 @@ impl Ui {
     fn closed(&mut self, mtm: MainThreadMarker) {
         self.set_seen(mtm, false);
         self.release_artwork();
+        self.thumbs.weights.recheck();
         show_in_dock(mtm, false);
         self.tick();
     }
@@ -984,6 +1027,10 @@ impl Ui {
 
     fn set_seen(&mut self, mtm: MainThreadMarker, seen: bool) {
         let changed = std::mem::replace(&mut self.seen, seen) != seen;
+        if seen {
+            cancel_timer(self.cover_timer.take());
+            self.cover_serial = self.cover_serial.wrapping_add(1);
+        }
         self.sync_workshop_activity();
         if seen && (changed || self.stale) {
             // Fetch fresh art and state before any visible drawing. The hidden
@@ -996,11 +1043,32 @@ impl Ui {
             }
         }
         self.inspector.set_seen(seen && self.pages.page == Page::Library);
-        self.pages.stage.set_seen(seen && self.pages.page == Page::Stage);
-        if !seen && changed {
-            // Cover/minimize releases thumbnail layers and pending lazy work.
-            // The inspector keeps explicitly requested Listen playback.
-            self.clear_artwork_demand();
+        if seen {
+            self.pages.stage.set_seen(self.pages.page == Page::Stage);
+        } else if changed {
+            // Never retain private projections, Workshop caches or over-budget imagery behind another window.
+            if self.window.isVisible()
+                && !self.recovery_required
+                && !self.library.has_locked
+                && matches!(self.pages.page, Page::Library | Page::Stage)
+                && self.thumbs.allow_cover_cache()
+            {
+                self.artwork.clear();
+                self.publish_artwork_demand();
+                self.pages.stage.cover();
+                let serial = self.cover_serial;
+                self.cover_timer = Some(schedule_block(2.0, false, move || {
+                    deliver(move |ui| {
+                        if !ui.seen && ui.cover_serial == serial {
+                            cancel_timer(ui.cover_timer.take());
+                            ui.inspector.expire_cover();
+                            ui.clear_artwork_demand();
+                        }
+                    });
+                }));
+            } else {
+                self.release_artwork();
+            }
         }
         if seen {
             sync_inspector(self);
@@ -1026,7 +1094,8 @@ impl Drop for Ui {
     fn drop(&mut self) {
         cancel_timer(self.ticker.take());
         cancel_timer(self.countdown_ticker.take());
-        self.pages.stage.set_seen(false);
+        cancel_timer(self.cover_timer.take());
+        self.pages.stage.clear();
     }
 }
 
@@ -1091,6 +1160,27 @@ fn coalesced_ui_tick(pending: &'static AtomicBool, change: fn(&mut Ui, MainThrea
         }
         PendingUiTick::Run => update(change),
     }
+}
+
+// Keep one completion until no nested AppKit action holds the UI. Never present an alert while it is borrowed.
+fn after_ui_available(work: impl FnOnce() + Send + 'static) {
+    fn ready(work: impl FnOnce() + 'static) {
+        if busy() {
+            let work = RefCell::new(Some(work));
+            let _ = schedule_block(0.08, false, move || {
+                if let Some(work) = work.take() {
+                    ready(work);
+                }
+            });
+        } else {
+            work();
+        }
+    }
+    DispatchQueue::main().exec_async(move || ready(work));
+}
+
+fn deliver(change: impl FnOnce(&mut Ui) + Send + 'static) {
+    after_ui_available(move || update(|ui, _| change(ui)));
 }
 
 fn later(change: impl FnOnce(&mut Ui, MainThreadMarker) + Send + 'static) {
@@ -1165,7 +1255,7 @@ pub fn workshop_failed(reason: &str) {
 pub fn file_failed(reason: &str) {
     tracing::warn!(%reason, "cannot copy a file for a wallpaper");
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
-        queue_notice(trf("Couldn’t copy the file: %@", &[text(reason)]));
+        queue_notice(trf("Couldn’t copy the file: %@", &[text(tr(reason))]));
     }
 }
 
@@ -1295,18 +1385,9 @@ pub(crate) fn artwork_metrics() -> ArtworkMetrics {
 }
 
 pub fn changed() {
-    if PENDING.swap(true, Ordering::SeqCst) {
-        return;
+    if !PENDING.swap(true, Ordering::SeqCst) {
+        DispatchQueue::main().exec_async(|| coalesced_ui_tick(&PENDING, Ui::reload));
     }
-    DispatchQueue::main().exec_async(|| {
-        if busy() {
-            PENDING.store(false, Ordering::SeqCst);
-            changed();
-            return;
-        }
-        PENDING.store(false, Ordering::SeqCst);
-        update(Ui::reload);
-    });
 }
 
 fn selected_id() -> Option<ItemId> {
@@ -1376,12 +1457,45 @@ fn staging_denied() -> bool {
     true
 }
 
-fn queue_notice(message: String) {
-    DispatchQueue::main().exec_async(move || {
+pub(crate) fn queue_notice(message: String) {
+    after_ui_available(move || {
         if current_notice_state().allows(&message) {
-            dialogs::notice(&message);
+            dialogs::present_notice(&message);
         } else {
             changed();
+        }
+    });
+}
+
+/// A few names for a message, however many there are.
+fn few(names: &[impl AsRef<str>]) -> String {
+    let more = if names.len() > 5 { ", …" } else { "" };
+    names.iter().take(5).map(AsRef::as_ref).collect::<Vec<_>>().join(", ") + more
+}
+
+pub(crate) fn missing_files_after_move(ids: Vec<crate::model::ItemId>) {
+    DispatchQueue::main().exec_async(move || {
+        if !matches!(current_notice_state(), NoticeState::Normal)
+            || !UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()))
+        {
+            return;
+        }
+        let ids: HashSet<_> = ids.into_iter().collect();
+        // Recompute visibility now, not when the operation began. Never carry private titles across a lock.
+        let titles = app::with(|app| {
+            app.library()
+                .items
+                .iter()
+                .filter(|item| ids.contains(&item.id) && (!app.library().is_private(item) || app.is_unlocked()))
+                .map(|item| item.title.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if !titles.is_empty() {
+            dialogs::notice(&trf(
+                "Files not found. Library entries were moved without their files: %@",
+                &[text(few(&titles))],
+            ));
         }
     });
 }
@@ -1390,6 +1504,11 @@ fn report(response: &Response) {
     match &response.body {
         ResponseBody::Err(body) => {
             queue_notice(body.message.clone());
+        }
+        ResponseBody::Ok { data }
+            if data.get("not-found").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) =>
+        {
+            queue_notice("Some of these wallpapers are no longer in the library.".into());
         }
         ResponseBody::Ok { data }
             if ["retained-media", "retained-cache"]
@@ -1403,9 +1522,11 @@ fn report(response: &Response) {
 }
 
 pub fn focus() {
-    update(|ui, _| {
-        ui.window.makeFirstResponder(Some(&ui.wall));
-    });
+    // Resigning the field editor synchronously commits its value through another AppKit callback.
+    let target = UI.with(|slot| slot.try_borrow().ok()?.as_ref().map(|ui| (ui.window.clone(), ui.wall.clone())));
+    if let Some((window, wall)) = target {
+        window.makeFirstResponder(Some(&wall));
+    }
 }
 
 pub fn select(index: Option<usize>) {
@@ -1480,15 +1601,32 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
 }
 
 pub fn recording(on: bool) {
+    // Older retries may not reverse a newer focus transition.
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn apply(on: bool, serial: u64) {
+        if EPOCH.load(Ordering::SeqCst) != serial {
+            return;
+        }
+        if app::with(|app| app.record_hotkey(on)).is_none() {
+            if UI.with(|ui| ui.try_borrow().is_ok_and(|slot| slot.is_some())) {
+                let _ = schedule_block(0.08, false, move || apply(on, serial));
+            }
+            return;
+        }
+        if !on {
+            deliver(|ui| {
+                if let Some(settings) = &ui.settings {
+                    settings.sync_shortcuts(&ui.hotkeys);
+                }
+                sync_inspector(ui);
+            });
+        }
+    }
     if crate::staging_active() {
         return;
     }
-    later(move |ui, _| {
-        app::with(|app| app.record_hotkey(on));
-        if !on && let Some(settings) = &ui.settings {
-            settings.sync_shortcuts(&ui.hotkeys);
-        }
-    });
+    let serial = EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    after_ui_available(move || apply(on, serial));
 }
 
 pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
@@ -1544,6 +1682,9 @@ pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
                     dialogs::notice(&message);
                 }
             }
+            ResponseBody::Ok { data } if data.get("existing") == Some(&Value::Bool(true)) => {
+                dialogs::notice("This wallpaper is already in the library.");
+            }
             ResponseBody::Ok { .. } => {}
         }
     });
@@ -1559,16 +1700,21 @@ fn refused(report: &Value) -> Vec<(&str, &str)> {
 }
 
 fn refusal(report: &Value) -> Option<String> {
+    const SHOWN: usize = 5;
     let refused = refused(report);
-    let (path, reason) = refused.first()?;
-    let name = std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
-    let first = trf("Couldn’t add “%@”: %@.", &[text(name), text(tr(reason))]);
-    let others = i64::try_from(refused.len()).unwrap_or(0) - 1;
-    return Some(if others > 0 {
-        format!("{first} {}", trf("Other files skipped: %ld.", &[Arg::Int(others)]))
-    } else {
-        first
-    });
+    let mut lines: Vec<_> = refused
+        .iter()
+        .take(SHOWN)
+        .map(|(path, reason)| {
+            let name =
+                std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
+            trf("Couldn’t add “%@”: %@.", &[text(name), text(tr(reason))])
+        })
+        .collect();
+    if let Some(others) = refused.len().checked_sub(SHOWN).filter(|others| *others > 0) {
+        lines.push(trf("Other files skipped: %ld.", &[Arg::Int(i64::try_from(others).unwrap_or(i64::MAX))]));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 pub fn open_urls(urls: &[Retained<NSURL>]) {
@@ -1705,6 +1851,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
         recovery_required,
         ticker: None,
         countdown_ticker: None,
+        cover_timer: None,
+        cover_serial: 0,
         window,
         split,
     };
@@ -1935,7 +2083,13 @@ mod tests {
         ] });
         let reason = "unsupported format";
         assert_eq!(refused(&report), [("/a/notes.txt", reason), ("/a/song.mp3", reason)]);
-        assert!(refusal(&report).is_some_and(|message| message.contains("notes.txt") && message.contains('1')));
+        assert!(refusal(&report).is_some_and(|message| message.contains("notes.txt")
+            && message.contains("song.mp3")
+            && !message.contains("/a/")));
+        let many: Vec<_> = (0..40).map(|n| json!({ "path": format!("/a/{n}.txt"), "reason": reason })).collect();
+        let message = refusal(&json!({ "results": many })).unwrap();
+        assert_eq!(message.lines().count(), 6);
+        assert!(message.ends_with("35."), "{message}");
         assert_eq!(refusal(&json!({ "results": [{ "path": "/a.mp4", "reason": null }] })), None);
     }
 

@@ -263,7 +263,11 @@ impl RecorderView {
         label.leadingAnchor().constraintEqualToAnchor_constant(&this.leadingAnchor(), 6.0).setActive(true);
         label.trailingAnchor().constraintEqualToAnchor_constant(&this.trailingAnchor(), -6.0).setActive(true);
         label.centerYAnchor().constraintEqualToAnchor(&this.centerYAnchor()).setActive(true);
-        this.widthAnchor().constraintEqualToConstant(128.0).setActive(true);
+        this.widthAnchor().constraintGreaterThanOrEqualToConstant(128.0).setActive(true);
+        label.setContentCompressionResistancePriority_forOrientation(
+            750.0,
+            objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+        );
         this.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
         this.setToolTip(Some(&widgets::ns("Click, then press a shortcut. ⌫ clears it, ⎋ cancels.")));
         return this;
@@ -521,7 +525,7 @@ impl LockFollowRows {
         self.action.setToolTip(Some(&widgets::ns(if busy {
             "Storage migration is in progress."
         } else if follow && !primary {
-            "Current desktop unavailable"
+            "Waiting for a connected display"
         } else if follow && !pin {
             "Choose a wallpaper first."
         } else if follow {

@@ -171,7 +171,7 @@ mod tests {
         assert!(!assignable_or_checking(&[], &raw, [&item]));
         item.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: 1, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: 1, birth: None },
                 size: 1,
                 modified: FileTime { seconds: 1, nanoseconds: 0 },
             },

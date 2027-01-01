@@ -21,7 +21,12 @@ fn fixture_item() -> Item {
 fn external_storage() -> MediaStorage {
     MediaStorage::ExternalReference {
         fingerprint: SourceFingerprint {
-            identity: SourceIdentity { device: 1, inode: 2, birth: Some(FileTime { seconds: 3, nanoseconds: 4 }) },
+            identity: SourceIdentity {
+                volume: None,
+                device: 1,
+                inode: 2,
+                birth: Some(FileTime { seconds: 3, nanoseconds: 4 }),
+            },
             size: 5,
             modified: FileTime { seconds: 6, nanoseconds: 7 },
         },

@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBox, NSBoxType, NSButton,
@@ -11,8 +12,8 @@ use objc2_app_kit::{
     NSControlTextEditingDelegate, NSEventModifierFlags, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
     NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem,
-    NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSTintProminence, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView,
+    NSResponder, NSStackView, NSStackViewDistribution, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSTextView, NSTintProminence, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::CGColor;
@@ -74,10 +75,20 @@ pub struct Units {
     pub parse: fn(&str) -> Option<f64>,
 }
 
+pub struct NumberIvars {
+    units: Units,
+    // Shown or taken over last. Any other text in a field that is being edited is not finished yet.
+    settled: RefCell<String>,
+}
+
+fn unfinished(editing: bool, current: &str, settled: &str) -> bool {
+    editing && current != settled
+}
+
 define_class!(
     #[unsafe(super(NSTextField))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Units]
+    #[ivars = NumberIvars]
     pub struct NumberField;
 
     unsafe impl NSObjectProtocol for NumberField {}
@@ -101,9 +112,9 @@ impl NumberField {
         } else {
             return false;
         };
-        let ivars = self.ivars();
-        if let Some(value) = (ivars.parse)(&view.string().to_string()) {
-            view.setString(&ns(&(ivars.format)(value + direction * ivars.step)));
+        let units = &self.ivars().units;
+        if let Some(value) = (units.parse)(&view.string().to_string()) {
+            view.setString(&ns(&(units.format)(value + direction * units.step)));
             unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
         }
         return true;
@@ -117,7 +128,7 @@ impl NumberField {
         action: Sel,
         target: &AnyObject,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(units);
+        let this = Self::alloc(mtm).set_ivars(NumberIvars { units, settled: RefCell::default() });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         unsafe { this.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this.setFont(Some(&digits()));
@@ -147,16 +158,35 @@ impl NumberField {
         return this;
     }
 
+    /// The number the user has entered; from now on the text may be replaced by what became of it.
     pub fn value(&self) -> Option<f64> {
-        return (self.ivars().parse)(&self.stringValue().to_string());
+        let ivars = self.ivars();
+        let text = self.stringValue().to_string();
+        let value = (ivars.units.parse)(&text);
+        *ivars.settled.borrow_mut() = text;
+        return value;
     }
 
     pub fn show(&self, value: f64) {
-        self.setStringValue(&ns(&(self.ivars().format)(value)));
+        let ivars = self.ivars();
+        let text = (ivars.units.format)(value);
+        let current = self.stringValue().to_string();
+        // A refresh must not replace unfinished input or move the cursor.
+        if current == text || unfinished(self.editing(), &current, &ivars.settled.borrow()) {
+            return;
+        }
+        self.setStringValue(&ns(&text));
+        *ivars.settled.borrow_mut() = text;
     }
 
     pub fn editing(&self) -> bool {
         return self.currentEditor().is_some();
+    }
+
+    /// Whether this is the text editor of a number field.
+    pub fn is_edited_by(focus: &NSResponder) -> bool {
+        let Some(editor) = focus.downcast_ref::<NSText>().filter(|text| text.isFieldEditor()) else { return false };
+        unsafe { editor.delegate() }.is_some_and(|field| field.isKindOfClass(Self::class()))
     }
 }
 
@@ -622,4 +652,16 @@ pub fn menu_item(
     unsafe { item.setTarget(target) };
     item.setTag(tag);
     return item;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_leaves_unfinished_input_alone_but_a_taken_over_number_is_replaced() {
+        assert!(unfinished(true, "12", "50%"));
+        assert!(!unfinished(true, "500", "500"), "the number was taken over, its limit may be shown now");
+        assert!(!unfinished(false, "12", "50%"), "nobody types any more");
+    }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSView, NSViewLayerContentsRedrawPolicy};
+use objc2_app_kit::{NSApplication, NSEvent, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOcclusionState};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSTimer;
@@ -36,6 +36,8 @@ use crate::platform::{cancel_timer, schedule_timer};
 const SETTLE_SECONDS: f64 = 0.4;
 const SLOWEST: u32 = 10;
 const FASTEST: u32 = 60;
+const IDLE_POINTER_HZ: u32 = 8;
+const POINTER_ACTIVE: Duration = Duration::from_millis(450);
 // The original tells pages about sound about thirty times a second.
 const HEAR: Duration = Duration::from_millis(30);
 const HEALTHY: Duration = Duration::from_mins(1);
@@ -76,9 +78,18 @@ pub struct PageNode {
     ear: Option<Ear>,
     heard: Instant,
     pointer: Option<CGPoint>,
+    appkit_pointer: Option<CGPoint>,
+    occlusion: Option<NSWindowOcclusionState>,
+    moved_at: Option<Instant>,
     grip: Option<[f32; 4]>,
     born: Instant,
     deaths: u32,
+}
+
+fn tick_rate(playing: bool, fps: u32, listens: bool, moving: bool) -> Option<u32> {
+    let ceiling = fps.clamp(SLOWEST, FASTEST);
+    let idle = if listens { 30 } else { IDLE_POINTER_HZ };
+    return playing.then_some(if moving { ceiling } else { ceiling.min(idle) });
 }
 
 fn paint(layer: &CALayer, image: &CFRetained<CGImage>, gravity: &CALayerContentsGravity) {
@@ -119,6 +130,9 @@ impl PageNode {
             ear: None,
             heard: Instant::now(),
             pointer: None,
+            appkit_pointer: None,
+            occlusion: None,
+            moved_at: None,
             grip: None,
             born: Instant::now(),
             deaths: 0,
@@ -179,6 +193,8 @@ impl PageNode {
         self.view = Some(view);
         self.born = Instant::now();
         self.snapshot_failures = None;
+        self.appkit_pointer = None;
+        self.moved_at = None;
         (self.shown, self.asked, self.listens, self.grip, self.pointer) = (false, None, false, None, None);
     }
 
@@ -211,6 +227,7 @@ impl PageNode {
             && let (Some(view), Some(host)) =
                 (&self.view, self.place.as_ref().and_then(|place| self.layers.view(place)))
         {
+            self.appkit_pointer = None;
             view.show_in(host);
             self.shoot();
         }
@@ -224,7 +241,7 @@ impl PageNode {
         if self.shown && pace.playing != old.playing {
             self.rest(!pace.playing);
         }
-        self.wind();
+        self.coverage_changed();
     }
 
     // A resting page is hidden behind its latest picture.
@@ -251,9 +268,27 @@ impl PageNode {
         }
     }
 
+    pub(super) fn coverage_changed(&mut self) {
+        self.occlusion = self
+            .place
+            .as_ref()
+            .and_then(|place| self.layers.view(place))
+            .and_then(NSView::window)
+            .map(|window| window.occlusionState());
+        if !self.pointer_visible() {
+            self.appkit_pointer = None;
+        }
+        self.wind();
+    }
+
+    fn pointer_visible(&self) -> bool {
+        self.occlusion.is_none_or(|state| state.contains(NSWindowOcclusionState::Visible))
+    }
+
     fn wind(&mut self) {
-        let playing = self.shown && self.is_playing();
-        let beat = playing.then_some(self.pace.manner.fps.clamp(SLOWEST, FASTEST));
+        let playing = self.shown && self.is_playing() && self.pointer_visible();
+        let moving = self.moved_at.is_some_and(|last| last.elapsed() < POINTER_ACTIVE);
+        let beat = tick_rate(playing, self.pace.manner.fps, self.listens, moving);
         if !playing || !self.pace.manner.listen {
             self.ear = None;
         }
@@ -313,13 +348,20 @@ impl PageNode {
             };
             script.push_str(&levels);
         }
-        if let Some(point) = pointer::location().filter(|point| self.pointer != Some(*point)) {
+        // AppKit's location does not allocate a CGEvent. Translate to the page's coordinate system only after motion.
+        let mouse = NSEvent::mouseLocation();
+        if self.appkit_pointer != Some(mouse)
+            && let Some(point) = pointer::location()
+        {
+            self.appkit_pointer = Some(mouse);
+            self.moved_at = Some(Instant::now());
             self.pointer = Some(point);
             let _ = write!(script, ";{}", page::point(Touch::Move, point.x, point.y));
         }
         if !script.is_empty() {
             view.run(&script);
         }
+        self.wind();
     }
 
     pub fn press(&self, down: bool) {
@@ -362,7 +404,10 @@ impl PageNode {
                 }
                 News::Drawn => self.settle(),
                 News::Shot(picture) => change = self.receive(picture),
-                News::Listens(on) => self.listens = on,
+                News::Listens(on) => {
+                    self.listens = on;
+                    self.wind();
+                }
                 News::Grip(grip) => self.grip = grip,
                 News::Died => {
                     self.deaths = if self.born.elapsed() > HEALTHY { 1 } else { self.deaths + 1 };
@@ -481,6 +526,8 @@ impl PageNode {
         self.listens = false;
         self.grip = None;
         self.pointer = None;
+        self.appkit_pointer = None;
+        self.moved_at = None;
         self.heard = Instant::now();
         self.cancel_settle();
         // Keep the most recent valid picture and associated version for the paused surface.
@@ -499,6 +546,15 @@ impl Drop for PageNode {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resting_pages_do_not_poll_and_stationary_pages_need_fewer_ticks() {
+        assert_eq!(tick_rate(false, 60, true, true), None);
+        assert_eq!(tick_rate(true, 60, false, false), Some(IDLE_POINTER_HZ));
+        assert_eq!(tick_rate(true, 60, true, false), Some(30));
+        assert_eq!(tick_rate(true, 60, false, true), Some(60));
+        assert_eq!(tick_rate(true, 20, true, false), Some(20));
+    }
 
     fn fixture() -> (tempfile::TempDir, PageNode) {
         let dir = tempfile::tempdir().expect("tempdir");

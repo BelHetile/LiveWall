@@ -414,16 +414,28 @@ mod tests {
                 let Some(end) = after.find('"') else { break };
                 let literal = &after[..end];
                 rest = &after[end + 1..];
-                let interface = literal.chars().next().is_some_and(|first| first.is_ascii_uppercase() || first == '%')
+                let duration = literal.split_once(' ').is_some_and(|(count, unit)| {
+                    count.parse::<u32>().is_ok() && unit.chars().next().is_some_and(|first| first.is_ascii_uppercase())
+                });
+                let interface = (duration
+                    || literal.chars().next().is_some_and(|first| first.is_ascii_uppercase() || first == '%'))
                     && literal.chars().any(|character| character.is_ascii_lowercase())
-                    && !literal.contains('\\')
+                    && !literal.replace("\\n", "").contains('\\')
                     && !["NS", "CG", "CA", "AV", "LW_", "LIVEWALL", "SMOKE"].iter().any(|p| literal.starts_with(p));
                 if interface && !UNTRANSLATED.contains(&literal) {
-                    found.push(literal.to_string());
+                    found.push(literal.replace("\\n", "\n"));
                 }
             }
         }
         return found;
+    }
+
+    #[test]
+    fn catalog_scan_includes_numeric_choices_and_multiline_labels() {
+        assert_eq!(
+            literals(r#"("5 Minutes", "Select an item\nto preview it.")"#),
+            ["5 Minutes", "Select an item\nto preview it."]
+        );
     }
 
     #[test]

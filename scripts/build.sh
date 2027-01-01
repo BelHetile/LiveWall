@@ -6,7 +6,7 @@ usage() {
 Builds LiveWall.app from source.
 
   scripts/build.sh             build for this Mac          -> build/LiveWall.app
-  scripts/build.sh --install   build, fresh-only exclusive install (no launch)
+  scripts/build.sh --install   build, install or upgrade, and open LiveWall
 
 LIVEWALL_VERSION=2.1.0 scripts/build.sh   sets the version shown in About.
 LIVEWALL_BUILD=42 scripts/build.sh        sets the build number (default: commit count).
@@ -27,6 +27,12 @@ for arg in "$@"; do
 done
 
 [[ "$(uname -m)" == "arm64" ]] || { echo "LiveWall builds for Apple Silicon (arm64) only." >&2; exit 1; }
+if [[ "$INSTALL" == 1 ]]; then
+  source scripts/install.sh
+  require_clean_installer_environment build
+  INSTALL_PARENT="$(choose_parent)" || fail "Cannot select a writable Applications folder."
+  preflight_install "$INSTALL_PARENT"
+fi
 command -v cargo >/dev/null 2>&1 || { echo "cargo not found. Install Rust first: https://rustup.rs" >&2; exit 1; }
 command -v iconutil >/dev/null 2>&1 || { echo "iconutil not found. Install the Command Line Tools: xcode-select --install" >&2; exit 1; }
 
@@ -42,13 +48,13 @@ else
 fi
 
 echo "==> Building LiveWall $VERSION ($BUILD)"
-cargo build --release --locked --bin LiveWall --bin lwctl --bin lwinstall-publish
+cargo build --release --locked --bin LiveWall --bin lwctl
 TARGET="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')/release"
 
 APP="build/LiveWall.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$TARGET/LiveWall" "$TARGET/lwctl" "$TARGET/lwinstall-publish" "$APP/Contents/MacOS/"
+cp "$TARGET/LiveWall" "$TARGET/lwctl" "$APP/Contents/MacOS/"
 cp resources/Info.plist "$APP/Contents/Info.plist"
 cp -R resources/en.lproj resources/ru.lproj "$APP/Contents/Resources/"
 cp LICENSE COPYRIGHT.md "$APP/Contents/Resources/"
@@ -68,14 +74,11 @@ trap - EXIT
 plutil -lint -s "$APP/Contents/Info.plist"
 
 codesign --force --sign - "$APP/Contents/MacOS/lwctl"
-codesign --force --sign - "$APP/Contents/MacOS/lwinstall-publish"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 
 [[ "$INSTALL" == 1 ]] || exit 0
 
-# Use the same fresh-only nonprivileged exclusive publisher as the release installer.
-source scripts/install.sh
-install_bundle "$APP" /Applications/LiveWall.app
-echo "==> Fresh installation published. Open LiveWall yourself through normal macOS approval."
+install_bundle "$APP" "$INSTALL_PARENT"
+echo "==> LiveWall is open from $INSTALL_PARENT."

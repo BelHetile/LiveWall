@@ -256,13 +256,11 @@ impl Paths {
         self.owned_media_leaf("Incoming", Visibility::Private)
     }
 
-    pub fn managed_item_path(&self, item: &Item, visibility: Visibility) -> io::Result<PathBuf> {
+    pub(crate) fn managed_item_location(&self, item: &Item, visibility: Visibility) -> io::Result<PathBuf> {
         if item.is_external() {
             return Err(io::Error::other("external reference is not managed media"));
         }
         let root = self.owned_media_dir(visibility)?;
-        // SAFETY: no parameters or side effects.
-        let owner = unsafe { libc::geteuid() };
         let path = Path::new(&item.path);
         let name = path.file_name().ok_or_else(|| io::Error::other("managed wallpaper has no name"))?;
         let id = Self::managed_stem(item)?;
@@ -272,11 +270,18 @@ impl Paths {
         {
             return Err(io::Error::other("wallpaper is outside its owned UUID path"));
         }
+        Ok(root.join(name))
+    }
+
+    pub fn managed_item_path(&self, item: &Item, visibility: Visibility) -> io::Result<PathBuf> {
+        let expected = self.managed_item_location(item, visibility)?;
+        let path = Path::new(&item.path);
+        let owner = unsafe { libc::geteuid() };
         let metadata = fs::symlink_metadata(path)?;
         let valid_kind =
             if item.kind == ItemKind::Web { metadata.is_dir() } else { metadata.is_file() && metadata.nlink() == 1 };
         let canonical = path.canonicalize()?;
-        if !valid_kind || metadata.uid() != owner || canonical != root.join(name) {
+        if !valid_kind || metadata.uid() != owner || canonical != expected {
             return Err(io::Error::other("invalid managed wallpaper file identity"));
         }
         return Ok(canonical);

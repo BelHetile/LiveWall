@@ -21,7 +21,12 @@ pub use guarded::{ImportError, StagedDownload, StagedUserImport};
 pub use reference::capture_reference;
 pub use reference::{StagedReferences, reference_matches, stage_managed_copy, validate_reference};
 
+// Project preparation and preview extraction can each open an entire Wallpaper Engine package.
+static PROJECT_IMPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
+/// How many files of a batch are worked on together.
+const TOGETHER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -110,27 +115,22 @@ pub async fn run(
     policy: probe::Policy,
     transfer: Transfer,
 ) -> Report {
-    let mut set = tokio::task::JoinSet::new();
-    for (index, input) in inputs.iter().enumerate() {
-        let input = input.clone();
-        let dest_dir = dest_dir.to_path_buf();
-        let thumbs_dir = thumbs_dir.to_path_buf();
-        set.spawn(async move {
-            let outcome = import_one(input, dest_dir, thumbs_dir, policy, transfer).await;
-            return (index, outcome);
-        });
-    }
-    let mut ordered: Vec<(usize, Result<ImportedItem, Box<PathResult>>)> = Vec::with_capacity(inputs.len());
-    while let Some(joined) = set.join_next().await {
-        if let Ok(entry) = joined {
-            ordered.push(entry);
+    let mut waiting = inputs.iter().cloned().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    let mut outcomes = BTreeMap::new();
+    loop {
+        while running.len() < TOGETHER
+            && let Some((index, input)) = waiting.next()
+        {
+            let (dest_dir, thumbs_dir) = (dest_dir.to_owned(), thumbs_dir.to_owned());
+            running.spawn(async move { (index, import_one(input, dest_dir, thumbs_dir, policy, transfer).await) });
         }
+        let Some(done) = running.join_next().await else { break };
+        outcomes.extend(done);
     }
-    ordered.sort_by_key(|(index, _)| *index);
-
     let mut report = Report::default();
-    for (_, outcome) in ordered {
-        match outcome {
+    for (index, input) in inputs.iter().enumerate() {
+        match outcomes.remove(&index).unwrap_or_else(|| Err(skipped(input, "import task failed"))) {
             Ok(imported) => {
                 report.results.push(imported.result.clone());
                 report.imported.push(imported);
@@ -152,18 +152,32 @@ async fn import_one(
     transfer: Transfer,
 ) -> Result<ImportedItem, Box<PathResult>> {
     let task_input = PathBuf::from(&input);
-    // Scenes are packed in memory, and a whole Workshop folder may be dropped at once.
+    let (task_input, project) = tokio::task::spawn_blocking(move || {
+        let project = bundle::accepts(&task_input);
+        (task_input, project)
+    })
+    .await
+    .map_err(|_| skipped(&input, "import task failed"))?;
+    let project_permit = if project {
+        Some(PROJECT_IMPORT.acquire().await.map_err(|_| skipped(&input, "import task failed"))?)
+    } else {
+        None
+    };
     let permit = limiter().acquire().await.map_err(|_| skipped(&input, "import task failed"))?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if bundle::accepts(&task_input) {
-            return prepare_project(&task_input, &dest_dir, policy, transfer);
-        }
-        return prepare(&task_input, &dest_dir, policy, transfer);
+        let result = objc2::rc::autoreleasepool(|_| {
+            if project {
+                prepare_project(&task_input, &dest_dir, policy, transfer)
+            } else {
+                prepare(&task_input, &dest_dir, policy, transfer)
+            }
+        });
+        (result, project_permit)
     });
-    let prepared = match task.await {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(rejected)) => return Err(rejected),
+    let (prepared, _project_permit) = match task.await {
+        Ok((Ok(prepared), permit)) => (prepared, permit),
+        Ok((Err(rejected), _)) => return Err(rejected),
         Err(_) => return Err(skipped(&input, "import task failed")),
     };
     let thumbnail =
@@ -456,6 +470,13 @@ mod tests {
 
     fn policy() -> probe::Policy {
         return probe::Policy { fps_limit: 30, max_pixels: 2560 };
+    }
+
+    #[tokio::test]
+    async fn independent_batches_cannot_open_two_packages_at_once() {
+        let permit = PROJECT_IMPORT.acquire().await.unwrap();
+        assert!(PROJECT_IMPORT.try_acquire().is_err());
+        drop(permit);
     }
 
     #[test]

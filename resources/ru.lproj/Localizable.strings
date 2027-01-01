@@ -1890,8 +1890,14 @@
 	<string>Введите допустимое сочетание клавиш, например ctrl+opt+p.</string>
 	<key>Enter a valid start time between the adjacent segments.</key>
 	<string>Введите допустимое время начала между соседними сегментами.</string>
-	<key>Enter a wallpaper name of 1 to 128 characters without control characters or path separators.</key>
-	<string>Введите название обоев длиной от 1 до 128 символов без управляющих символов и разделителей пути.</string>
+	<key>Wallpaper shortcuts saved for the Lock Screen now work on the desktop only. You can change them in the library.</key>
+	<string>Сочетания клавиш для экрана блокировки теперь меняют обои только рабочего стола. Их можно настроить в библиотеке.</string>
+	<key>Some of these wallpapers are no longer in the library.</key>
+	<string>Некоторых из этих обоев уже нет в библиотеке.</string>
+	<key>This wallpaper is already in the library.</key>
+	<string>Эти обои уже есть в библиотеке.</string>
+	<key>Enter a wallpaper name of 1 to 512 printable characters.</key>
+	<string>Введите название обоев длиной от 1 до 512 печатных символов.</string>
 	<key>Finish recording the shortcut before saving.</key>
 	<string>Завершите запись сочетания клавиш перед сохранением.</string>
 	<key>Fri</key>
@@ -2214,8 +2220,6 @@
 	<string>Не удалось сохранить текущую библиотеку. Перенос не начат.</string>
 	<key>Cannot save the imported image.</key>
 	<string>Не удалось сохранить импортированное изображение.</string>
-	<key>Cannot save the new library. Original and copied media are retained.</key>
-	<string>Не удалось сохранить новую библиотеку. Оригинальные и скопированные медиафайлы сохранены.</string>
 	<key>Cannot save the updated library.</key>
 	<string>Не удалось сохранить обновлённую библиотеку.</string>
 	<key>Cannot verify the library manifest.</key>
@@ -2574,8 +2578,10 @@
 	<string>Выбор локального предпросмотра экрана блокировки изменился. Импорт отменён.</string>
 	<key>macOS does not name every desktop now, so LiveWall leaves some of their pictures alone. The Lock Screen may show one of those.</key>
 	<string>macOS сейчас называет не все рабочие столы, поэтому LiveWall не меняет картинки некоторых из них. На экране блокировки может быть видна одна из них.</string>
-	<key>With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.</key>
-	<string>Когда экранов несколько или обои выбраны для отдельного экрана, LiveWall не меняет системные картинки рабочих столов. На экране блокировки видны они.</string>
+	<key>The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.</key>
+	<string>На экране блокировки остаются обои macOS: система не сообщает, какие они, и LiveWall не смог бы их вернуть. Если заменить их, после выхода из LiveWall на рабочем столе будет стандартная картинка macOS.</string>
+	<key>Replace macOS Wallpaper</key>
+	<string>Заменить обои macOS</string>
 	<key>Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.</key>
 	<string>Выкл.: личные обои могут оставаться видимыми на рабочем столе. LiveWall скрывает их в медиатеке, локальных предпросмотрах и строке меню.</string>
 	<key>Default for unassigned primary desktops keeps individual desktop assignments.</key>
@@ -2722,5 +2728,31 @@
 	<string>Файл настроек повреждён</string>
 	<key>LiveWall started with the default settings. The damaged file was kept as “%@”.</key>
 	<string>LiveWall запущен с настройками по умолчанию. Повреждённый файл сохранён как «%@».</string>
+	<key>Missing files will not be copied. Their library entries will be kept: %@</key>
+	<string>Эти файлы не найдены и не будут скопированы. Записи в библиотеке сохранятся: %@</string>
+	<key>Cannot save the new library. The original library remains intact.</key>
+	<string>Не удалось сохранить новую библиотеку. Исходная библиотека осталась без изменений.</string>
+	<key>Files not found. Library entries were moved without their files: %@</key>
+	<string>Файлы не найдены. Записи в библиотеке перемещены без файлов: %@</string>
+	<key>Waiting for a connected display</key>
+	<string>Ожидание подключения дисплея</string>
+	<key>Select a wallpaper to preview it and change how it plays.</key>
+	<string>Выберите обои для просмотра и настройки воспроизведения.</string>
+	<key>1 Minute</key>
+	<string>1 минута</string>
+	<key>5 Minutes</key>
+	<string>5 минут</string>
+	<key>30 Minutes</key>
+	<string>30 минут</string>
+	<key>1 Hour</key>
+	<string>1 час</string>
+	<key>Choose a public playlist or import into a folder first.</key>
+	<string>Выберите открытый плейлист или сначала добавьте файлы в папку.</string>
+	<key>Download the wallpaper to the library first, then add it to the playlist.</key>
+	<string>Сначала скачайте обои в библиотеку, затем добавьте их в плейлист.</string>
+	<key>Files were added to the library. The playlist changed.</key>
+	<string>Файлы добавлены в библиотеку. Плейлист изменился.</string>
+	<key>Drop files here to add them to the library and this playlist.</key>
+	<string>Перетащите файлы сюда, чтобы добавить их в библиотеку и в этот плейлист.</string>
 </dict>
 </plist>

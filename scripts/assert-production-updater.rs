@@ -4,7 +4,7 @@ mod activation;
 
 const _: () = assert!(
     activation::production_install_enabled(),
-    "Official signed publication requires independently verified production updater activation. No release may be published."
+    "Official signed publication requires the production updater policy to be enabled."
 );
 
 fn main() {}

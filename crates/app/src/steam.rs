@@ -91,6 +91,7 @@ pub struct JobReport {
 
 pub struct Spec {
     pub work: Work,
+    pub again: bool,
     pub title: String,
     pub tools: PathBuf,
     pub incoming: PathBuf,
@@ -125,6 +126,7 @@ pub struct Queue {
 /// Job-owned import scratch space. Dropping this value (including a cancelled or
 /// discarded completion event) removes the unpublished media and previews.
 pub struct StagedImport {
+    again: bool,
     media_directory: tempfile::TempDir,
     thumb_directory: tempfile::TempDir,
     folder: Option<FolderId>,
@@ -135,7 +137,7 @@ impl StagedImport {
     fn new(media_incoming: &Path, thumb_incoming: &Path, folder: Option<FolderId>) -> io::Result<Self> {
         let media_directory = tempfile::Builder::new().prefix("workshop-media-").tempdir_in(media_incoming)?;
         let thumb_directory = tempfile::Builder::new().prefix("workshop-thumbs-").tempdir_in(thumb_incoming)?;
-        return Ok(Self { media_directory, thumb_directory, folder, items: Vec::new() });
+        return Ok(Self { again: false, media_directory, thumb_directory, folder, items: Vec::new() });
     }
 
     fn media(&self) -> PathBuf {
@@ -144,6 +146,13 @@ impl StagedImport {
 
     fn thumbs(&self) -> PathBuf {
         return self.thumb_directory.path().to_path_buf();
+    }
+
+    pub fn existing_item(&self, library: &crate::model::Library, unlocked: bool) -> Option<crate::model::ItemId> {
+        if self.again {
+            return None;
+        }
+        library.visible_workshop_item(self.items.first()?.workshop?, unlocked)
     }
 
     pub fn folder(&self) -> Option<FolderId> {
@@ -545,6 +554,7 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     let inputs = [own.to_string_lossy().into_owned()];
     let mut staged =
         StagedImport::new(&spec.media_incoming, &spec.incoming, spec.folder).map_err(|error| error.to_string())?;
+    staged.again = spec.again;
     let report = import::run(&inputs, &staged.media(), &staged.thumbs(), spec.policy, Transfer::Move).await;
     staged.items = report.imported.into_iter().map(|imported| imported.item).collect();
     if staged.items.is_empty() {
@@ -755,6 +765,21 @@ mod tests {
         .expect("item");
         staged.items.push(item.clone());
         return item;
+    }
+
+    #[test]
+    fn an_item_added_during_download_is_reused_unless_another_copy_was_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = StagedImport::new(dir.path(), dir.path(), None).unwrap();
+        let mut prior = staged_item(&mut staged);
+        prior.id = uuid::Uuid::new_v4();
+        let id = prior.id;
+        let mut library = crate::model::Library::default();
+        assert_eq!(staged.existing_item(&library, false), None);
+        library.items.push(prior);
+        assert_eq!(staged.existing_item(&library, false), Some(id));
+        staged.again = true;
+        assert_eq!(staged.existing_item(&library, false), None);
     }
 
     #[test]

@@ -86,7 +86,10 @@ fn sites(board: &Board) -> Vec<Site> {
             Field::Particle(_) => (PARTICLE_EFFECT, -1),
             _ => (-1, -1),
         };
-        let name = driver.object.map_or("scene", |object| board.document.objects[object].name.as_str());
+        let name = match driver.object {
+            Some(object) => board.document.objects.get(object)?.name.as_str(),
+            None => "scene",
+        };
         return Some(Site {
             driver: index,
             label: format!("{name}: {}", driver.field.name()),

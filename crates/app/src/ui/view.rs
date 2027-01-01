@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::NSImage;
-use objc2_core_foundation::{CFDictionary, CGSize};
-use objc2_core_graphics::CGImage;
-use objc2_image_io::CGImageSource;
+use objc2_core_foundation::CGSize;
 use proto::{FillMode, Geometry};
 use serde_json::Value;
 use uuid::Uuid;
@@ -69,6 +70,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// When the file changed last, asked right now; `modified` is as old as the last look at the size.
+    pub fn changed_at(&self) -> Option<SystemTime> {
+        fs::metadata(&self.path).and_then(|meta| meta.modified()).ok()
+    }
+
     pub(super) fn artwork_source(&self) -> thumb::ArtworkSource<'_> {
         thumb::ArtworkSource {
             id: self.id,
@@ -159,6 +165,29 @@ impl Download {
             _ => Stage::Connecting,
         };
         return Self { stage, percent: job.progress, speed: None, eta: None };
+    }
+}
+
+fn download_rows(app: &App, jobs: &[JobReport]) -> Vec<Download> {
+    app.download_progress()
+        .iter()
+        .map(Download::from_report)
+        .chain(std::iter::repeat_with(Download::preparing).take(app.preparing_downloads()))
+        .chain(jobs.iter().map(Download::from_job))
+        .collect()
+}
+
+impl Library {
+    pub fn poll_progress(&mut self, app: &App) {
+        self.steam.jobs = app.workshop_jobs().into_iter().filter(|job| job.state.is_active()).collect();
+        self.downloads = download_rows(app, &self.steam.jobs);
+        for item in self.items.iter_mut().filter(|item| item.optimizable) {
+            item.progress = app.optimize_progress(item.id);
+        }
+        if self.transport_available() {
+            self.next_change = app.next_change();
+            self.waiting_playlist_video = app.playlist_waiting_video();
+        }
     }
 }
 
@@ -464,8 +493,11 @@ pub(super) enum ThumbRead {
 #[derive(Default)]
 pub struct Thumbs {
     images: HashMap<ItemId, ThumbImage>,
+    decoding: HashMap<ItemId, (ThumbStamp, Arc<()>)>,
+    decoded: HashMap<ItemId, (ThumbStamp, Option<super::raster::Pixels>)>,
+    freed: bool,
     lock: Option<(PathBuf, Retained<NSImage>)>,
-    weights: HashMap<ItemId, (Option<SystemTime>, u64)>,
+    pub(super) weights: super::weights::Weights,
     peak: usize,
     peak_bytes: usize,
     evicted: usize,
@@ -475,10 +507,35 @@ impl Thumbs {
     pub fn release_artwork(&mut self) {
         self.evicted = self.evicted.saturating_add(self.images.len());
         self.images.clear();
+        self.decoding.clear();
+        self.decoded.clear();
         self.lock = None;
     }
 
+    pub(super) fn allow_cover_cache(&mut self) -> bool {
+        self.decoding.clear();
+        self.decoded.clear();
+        self.lock = None;
+        self.images.values().map(|image| image.bytes).sum::<usize>() <= 12 * 1024 * 1024
+    }
+
+    pub(super) fn take_freed(&mut self) -> bool {
+        std::mem::take(&mut self.freed)
+    }
+
+    fn retain_work(&mut self, wanted: impl Fn(ItemId) -> bool) {
+        let before = self.decoding.len();
+        self.decoding.retain(|id, _| wanted(*id));
+        self.decoded.retain(|id, _| wanted(*id));
+        self.freed |= self.decoding.len() < before;
+    }
+
     pub(super) fn remove(&mut self, id: ItemId) {
+        self.retain_work(|other| other != id);
+        self.evict_image(id);
+    }
+
+    fn evict_image(&mut self, id: ItemId) {
         if self.images.remove(&id).is_some() {
             self.evicted = self.evicted.saturating_add(1);
         }
@@ -487,6 +544,7 @@ impl Thumbs {
     pub fn retain_demand(&mut self, wanted: &super::artwork::Demand) {
         let before = self.images.len();
         self.images.retain(|id, _| wanted.wants(*id));
+        self.retain_work(|id| wanted.wants(id));
         self.evicted = self.evicted.saturating_add(before - self.images.len());
     }
 
@@ -551,11 +609,17 @@ impl Thumbs {
         {
             return ThumbRead::Image(cached.image.clone());
         }
-        self.remove(item.id);
+        self.evict_image(item.id);
         if self.images.len() >= super::artwork::MAX_ARTWORK {
             return ThumbRead::Unavailable;
         }
-        let Some((image, bytes)) = load_thumbnail(&stamp.file) else { return ThumbRead::Unavailable };
+        let pixels = match self.decoded.remove(&item.id) {
+            Some((done, pixel)) if done == stamp => pixel,
+            _ => return self.schedule_decode(item.id, stamp),
+        };
+        let Some(pixels) = pixels else { return ThumbRead::Unavailable };
+        let bytes = pixels.1;
+        let image = NSImage::initWithCGImage_size(NSImage::alloc(), &pixels.0, CGSize::ZERO);
         // A replaced cache directory/leaf or source must not become visible
         // merely because its previous file was valid at the start of decode.
         if Self::directory(app, item, Some(live_position)).as_ref() != Some(&directory)
@@ -569,29 +633,40 @@ impl Thumbs {
         ThumbRead::Image(image)
     }
 
-    // Counting the files of a folder takes a while, so it is done once per change.
-    fn weight(&mut self, app: &App, item: &model::Item) -> (Option<SystemTime>, u64) {
-        // Never follow a serialized external/forged directory. Verify the
-        // current managed UUID path and owner before even reading its size.
-        if item.is_external() || !source_available(false, item.availability) {
-            self.weights.remove(&item.id);
-            return (None, 0);
+    fn schedule_decode(&mut self, id: ItemId, stamp: ThumbStamp) -> ThumbRead {
+        if self.decoding.get(&id).is_some_and(|(active, _)| *active == stamp) {
+            return ThumbRead::Pending;
         }
-        let Ok(path) = app.paths().managed_item_path(item, app.library().visibility(item)) else {
-            self.weights.remove(&item.id);
-            return (None, 0);
-        };
-        let Ok(note) = fs::symlink_metadata(&path) else { return (None, 0) };
-        let modified = note.modified().ok();
-        if !note.is_dir() {
-            return (modified, note.len());
+        self.decoding.remove(&id);
+        if self.decoding.len() >= 4 {
+            return ThumbRead::Deferred;
         }
-        let known = self.weights.get(&item.id).copied().filter(|(seen, _)| *seen == modified);
-        return known.unwrap_or_else(|| {
-            let counted = (modified, scene::bundle::weight(&path));
-            self.weights.insert(item.id, counted);
-            return counted;
-        });
+        let owner = Arc::new(());
+        let token = Arc::downgrade(&owner);
+        let result_token = token.clone();
+        let ticket = stamp.clone();
+        if !super::raster::submit(&token, move || {
+            let pixels = read_pixels(&ticket.file, &ticket.identity);
+            super::deliver(move |ui| {
+                let same = ui
+                    .thumbs
+                    .decoding
+                    .get(&id)
+                    .is_some_and(|(_, owner)| std::sync::Weak::ptr_eq(&result_token, &Arc::downgrade(owner)));
+                if same {
+                    ui.thumbs.decoding.remove(&id);
+                    if ui.seen && !ui.recovery_required && ui.artwork.wants(id) {
+                        ui.thumbs.decoded.insert(id, (ticket, pixels));
+                        ui.artwork.completed(id, true);
+                        ui.schedule_artwork();
+                    }
+                }
+            });
+        }) {
+            return ThumbRead::Deferred;
+        }
+        self.decoding.insert(id, (stamp, owner));
+        ThumbRead::Pending
     }
 
     fn still(&mut self, app: &App, item: &model::Item, time: f32) -> Option<Retained<NSImage>> {
@@ -622,8 +697,9 @@ impl Thumbs {
         let known: HashSet<ItemId> = shown.iter().map(|item| item.id).collect();
         let before = self.images.len();
         self.images.retain(|id, _| known.contains(id));
+        self.retain_work(|id| known.contains(&id));
         self.evicted = self.evicted.saturating_add(before - self.images.len());
-        self.weights.retain(|id, _| known.contains(id));
+        self.weights.retain(&known);
     }
 }
 
@@ -647,20 +723,31 @@ pub(super) fn cache_identity(file: &Path) -> std::io::Result<CacheIdentity> {
     Ok(CacheIdentity { modified: meta.modified()?, length: meta.len(), device: meta.dev(), inode: meta.ino() })
 }
 
-pub(super) fn load_thumbnail(file: &Path) -> Option<(Retained<NSImage>, usize)> {
-    let url = crate::cf::cf_file_url(file)?;
-    let source = unsafe { CGImageSource::with_url(&url, None) }?;
-    let max = usize::from(thumb::MAX_PX);
-    let options = crate::media::av::thumbnail_options(max);
-    let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
-    let pixels = unsafe { source.thumbnail_at_index(0, Some(options)) }?;
-    let (width, height) = (CGImage::width(Some(&pixels)), CGImage::height(Some(&pixels)));
-    let bytes =
-        CGImage::bytes_per_row(Some(&pixels)).checked_mul(height)?.max(width.checked_mul(height)?.checked_mul(4)?);
-    if width == 0 || height == 0 || width > max || height > max || bytes > max * max * 4 {
+fn read_pixels(file: &Path, expected: &CacheIdentity) -> Option<super::raster::Pixels> {
+    let input = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file).ok()?;
+    let stat = input.metadata().ok()?;
+    if !stat.is_file()
+        || stat.nlink() != 1
+        || stat.uid() != unsafe { libc::geteuid() }
+        || stat.dev() != expected.device
+        || stat.ino() != expected.inode
+        || stat.len() != expected.length
+        || stat.modified().ok() != Some(expected.modified)
+    {
         return None;
     }
-    Some((NSImage::initWithCGImage_size(NSImage::alloc(), &pixels, CGSize::ZERO), bytes))
+    let mut bytes = Vec::new();
+    input.take(expected.length + 1).read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).ok()? != expected.length || cache_identity(file).ok().as_ref() != Some(expected) {
+        return None;
+    }
+    let (image, cost) = super::workshop::preview::decode(&bytes, u32::from(thumb::MAX_PX))?;
+    Some(super::raster::Pixels(image, cost))
+}
+
+pub(super) fn load_thumbnail(file: &Path) -> Option<(Retained<NSImage>, usize)> {
+    let pixels = read_pixels(file, &cache_identity(file).ok()?)?;
+    Some((NSImage::initWithCGImage_size(NSImage::alloc(), &pixels.0, CGSize::ZERO), pixels.1))
 }
 
 fn source_available(external: bool, availability: model::Availability) -> bool {
@@ -736,11 +823,12 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
             // Linked sources are validated by the reference worker, not by
             // synchronously stat'ing the entire library on every UI refresh.
             let (modified, bytes) = if !available {
+                thumbs.weights.remove(item.id);
                 (None, 0)
             } else if let Some(fingerprint) = fingerprint {
                 (fingerprint_time(fingerprint.modified), fingerprint.size)
             } else if artwork {
-                thumbs.weight(app, item)
+                thumbs.weights.get(app.paths(), item, app.library().visibility(item))
             } else {
                 (None, 0)
             };
@@ -796,6 +884,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         })
         .collect();
 
+    thumbs.weights.start();
     let (spaces, current) = app.desktops();
     let primary_scope_available = app.primary_scope_available();
     let primary_playback_protected = app.primary_playback_protected();
@@ -865,13 +954,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
     if lock.is_none() || !artwork {
         thumbs.lock = None;
     }
-    let downloads = app
-        .download_progress()
-        .iter()
-        .map(Download::from_report)
-        .chain(std::iter::repeat_with(Download::preparing).take(app.preparing_downloads()))
-        .chain(steam.jobs.iter().map(Download::from_job))
-        .collect();
+    let downloads = download_rows(app, &steam.jobs);
     let status = app.wallpaper_status().filter(|_| primary_scope_available).map(|status| Status {
         state: status.state,
         reason: status.reason.map(|reason| (reason.brief(), reason.localized())),
@@ -1054,11 +1137,15 @@ mod tests {
             },
         );
         thumbs.lock = Some((PathBuf::from("still"), image));
-        thumbs.weights.insert(id, (Some(SystemTime::UNIX_EPOCH), 42));
+        let paths = crate::paths::Paths::at(PathBuf::from("fixture"));
+        let item = super::super::weights::test_item(id);
+        thumbs.weights.get(&paths, &item, crate::paths::Visibility::Public);
         thumbs.release_artwork();
         assert!(thumbs.images.is_empty());
         assert!(thumbs.lock.is_none());
-        assert_eq!(thumbs.weights[&id].1, 42);
+        assert_eq!(thumbs.weights.queued(), 1);
+        thumbs.weights.get(&paths, &item, crate::paths::Visibility::Public);
+        assert_eq!(thumbs.weights.queued(), 1);
         assert_eq!(thumbs.evicted, 1);
     }
 }

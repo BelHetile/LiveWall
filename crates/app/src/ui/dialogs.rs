@@ -61,6 +61,10 @@ fn warning(mtm: MainThreadMarker, message: &str) -> Retained<NSAlert> {
 }
 
 pub fn notice(message: &str) {
+    super::queue_notice(message.to_owned());
+}
+
+pub(super) fn present_notice(message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -161,8 +165,8 @@ pub(super) fn confirm_lock_follow(
 
 fn agreed_request(request: &Request) -> Option<Request> {
     return match request.clone() {
-        Request::WorkshopDownload { item, folder, .. } => {
-            Some(Request::WorkshopDownload { item, consent: true, folder })
+        Request::WorkshopDownload { item, folder, again, .. } => {
+            Some(Request::WorkshopDownload { item, consent: true, again, folder })
         }
         Request::WorkshopFiles { folder, .. } => Some(Request::WorkshopFiles { folder, consent: true }),
         Request::Download { url, .. } => Some(Request::Download { url, consent: true }),
@@ -682,10 +686,6 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
     if super::staging_denied() {
         return;
     }
-    if super::playlists::active() {
-        notice(super::playlists::IMPORT_FIRST);
-        return;
-    }
     let Some((window, target)) = UI.with_borrow(|slot| {
         let ui = slot.as_ref()?;
         Some((ui.window.clone(), ui.import_target()?))
@@ -836,8 +836,10 @@ mod tests {
     #[test]
     fn workshop_consent_preserves_the_original_download_destination() {
         let folder = Some(Uuid::nil().to_string());
-        let request = Request::WorkshopDownload { item: "42".into(), consent: false, folder: folder.clone() };
-        let Some(Request::WorkshopDownload { item, consent, folder: actual }) = agreed_request(&request) else {
+        let request =
+            Request::WorkshopDownload { item: "42".into(), consent: false, again: true, folder: folder.clone() };
+        let Some(Request::WorkshopDownload { item, consent, again: true, folder: actual }) = agreed_request(&request)
+        else {
             panic!("Workshop retry");
         };
         assert_eq!(item, "42");

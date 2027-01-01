@@ -19,6 +19,8 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SOCKET_MODE: u32 = 0o600;
 const MAX_CONNECTIONS: usize = 64;
 const EXPENSIVE_REQUESTS: usize = 2;
+const WAITING_IMPORTS: usize = 8;
+const IMPORT_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_DEADLINE: Duration = Duration::from_mins(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,18 +101,23 @@ pub fn cleanup(path: &Path) {
 
 // Keep large projections and expensive preparation from multiplying with the
 // full connection count. Status, cancellation, and quit never need these
-// permits; reject excess work promptly instead of queueing it behind imports.
+// permits. Only imports wait, in a bounded FIFO queue.
 struct Admission {
     large: Arc<Semaphore>,
     work: Arc<Semaphore>,
+    waiting_imports: Semaphore,
 }
 
 impl Admission {
     fn new(limit: usize) -> Self {
-        return Self { large: Arc::new(Semaphore::new(limit)), work: Arc::new(Semaphore::new(limit)) };
+        Self {
+            large: Arc::new(Semaphore::new(limit)),
+            work: Arc::new(Semaphore::new(limit)),
+            waiting_imports: Semaphore::new(WAITING_IMPORTS),
+        }
     }
 
-    fn take(&self, request: &Request) -> Result<Option<OwnedSemaphorePermit>, Response> {
+    async fn take(&self, request: &Request) -> Result<Option<OwnedSemaphorePermit>, Response> {
         let pool = match request {
             Request::LibraryList
             | Request::PlaylistList
@@ -132,9 +139,20 @@ impl Admission {
             | Request::WorkshopFiles { .. } => &self.work,
             _ => return Ok(None),
         };
-        return Arc::clone(pool).try_acquire_owned().map(Some).map_err(|_| {
+        if let Ok(permit) = Arc::clone(pool).try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        let busy = || {
             Response::err(ErrorCode::Busy, "Too many concurrent IPC operations of this kind; retry after they finish.")
-        });
+        };
+        if !matches!(request, Request::LibraryAdd { .. }) {
+            return Err(busy());
+        }
+        let _waiting = self.waiting_imports.try_acquire().map_err(|_| busy())?;
+        match timeout(IMPORT_QUEUE_TIMEOUT, Arc::clone(pool).acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            _ => Err(busy()),
+        }
     }
 }
 
@@ -261,7 +279,7 @@ where
     if let Err(message) = request.validate_ipc() {
         return (Response::err(ErrorCode::Invalid, message), false, None);
     }
-    let permit = match admission.take(&request) {
+    let permit = match admission.take(&request).await {
         Ok(permit) => permit,
         Err(response) => return (response, false, None),
     };
@@ -559,9 +577,10 @@ mod tests {
         let add = encode(&RequestEnvelope::new(Request::LibraryAdd { paths: vec!["a.png".into()], folder: None }));
         let (_, _, work) = handle_frame(&add, &admission, &accept).await;
         assert!(work.is_some());
-        assert!(
-            matches!(handle_frame(&add, &admission, &deny_dispatch).await.0.body, ResponseBody::Err(body) if body.code == ErrorCode::Busy)
-        );
+        assert!(matches!(
+            handle_frame(&encode(&RequestEnvelope::new(Request::Probe { path: "a.png".into() })), &admission, &deny_dispatch).await.0.body,
+            ResponseBody::Err(body) if body.code == ErrorCode::Busy
+        ));
         for request in [Request::Status, Request::DownloadCancel { id: "job".into() }, Request::Quit] {
             let (response, _, permit) =
                 handle_frame(&encode(&RequestEnvelope::new(request)), &admission, &accept).await;
@@ -571,6 +590,29 @@ mod tests {
         drop((large, work));
         assert!(handle_frame(&frame, &admission, &accept).await.2.is_some());
         assert!(handle_frame(&add, &admission, &accept).await.2.is_some());
+    }
+
+    #[tokio::test]
+    async fn excess_imports_wait_in_order_without_reserving_every_connection() {
+        let admission = Admission::new(1);
+        let add = Request::LibraryAdd { paths: vec!["a.png".into()], folder: None };
+        let first = admission.take(&add).await.unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..WAITING_IMPORTS {
+            let mut future = Box::pin(admission.take(&add));
+            tokio::select! {
+                biased;
+                result = &mut future => panic!("unexpected admission: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            queued.push(future);
+        }
+        assert!(admission.take(&add).await.is_err());
+        assert!(admission.take(&Request::Status).await.unwrap().is_none());
+        drop(first);
+        for pending in queued {
+            assert!(timeout(Duration::from_secs(1), pending).await.unwrap().unwrap().is_some());
+        }
     }
 
     #[tokio::test]

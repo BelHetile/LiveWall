@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 use crate::engine::artifacts;
 use crate::engine::desktop::{self, Target};
 use crate::engine::node::Node;
+use crate::engine::scoped_live::LiveScope;
 use crate::engine::source::Source;
 use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
@@ -383,7 +384,6 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
-        self.suspend_native_if_typed(library);
         if self.staging_unsupported() || self.desktop.native_suspended() || self.desktop.static_baseline_held() {
             return;
         }
@@ -393,7 +393,6 @@ impl Engine {
     }
 
     pub fn on_unlock(&mut self, library: &Library) {
-        self.suspend_native_if_typed(library);
         if self.staging_unsupported() {
             return;
         }
@@ -429,6 +428,16 @@ impl Engine {
 
     pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
         self.desktop.identity_warning(&self.desktop_targets())
+    }
+
+    pub(crate) fn leaves_desktop_alone(&self) -> bool {
+        self.desktop.leaves_alone()
+    }
+
+    pub(crate) fn replace_nameless(&mut self, library: &Library) {
+        self.desktop.replace_nameless(true);
+        self.refresh_desktop(library, false);
+        self.desktop.replace_nameless(false);
     }
 
     pub fn restore_desktop(&mut self) {
@@ -490,7 +499,7 @@ impl Engine {
             // the app's intentional live private overlay reveal preference.
             let mut protected: Vec<String> = targets
                 .iter()
-                .filter(|target| protected_space(library, &target.space))
+                .filter(|target| self.desktop.scope(target).is_some_and(|scope| protected(library, &scope)))
                 .map(|target| self.desktop.surface_key(target))
                 .collect();
             // The assignment may already have changed while an older private takeover was in flight,
@@ -517,12 +526,8 @@ impl Engine {
                 });
             }
         }
-        let blanked_keys: Vec<_> = targets
-            .iter()
-            .filter(|target| blanked.contains(&target.space))
-            .map(|target| self.desktop.surface_key(target))
-            .collect();
-        self.desktop.revert(self.mtm, &blanked_keys);
+        let bare: Vec<_> = targets.iter().filter(|target| blanked.contains(&target.space)).cloned().collect();
+        self.desktop.revert(self.mtm, &bare);
         return (targets, stills);
     }
 
@@ -548,8 +553,8 @@ impl Engine {
             if !self.desktop.can_request(target) {
                 continue;
             }
-            let desktop = desktop_still_choice(library, &target.space);
-            let chosen = desktop.and_then(|(id, time)| {
+            let choice = self.desktop.scope(target).and_then(|scope| still_choice(library, &scope));
+            let chosen = choice.and_then(|(id, time)| {
                 let item = library.items.iter().find(|entry| entry.id == id)?;
                 let source = self.stills.source(item, library.visibility(item))?;
                 Some((item, time, source))
@@ -590,33 +595,30 @@ impl Engine {
     }
 }
 
-fn protected_space(library: &Library, space: &str) -> bool {
-    // Native system stills never expose a private source, irrespective of
-    // intentional app-owned live display. Resolve exactly the same verified
-    // legacy origin as the public still choice. Historical native debt is a
-    // separate exact physical lease, never inferred from this logical row.
-    let (assignment, _) = library.raw_assignment_for_verified_legacy(Some(space));
-    assignment.item.is_some_and(|id| library.is_private_id(id))
+/// Whether a private wallpaper is chosen for the desktop. The picture of macOS never shows one, also when the live
+/// wallpaper is allowed to.
+fn protected(library: &Library, scope: &LiveScope) -> bool {
+    scope.binding(library).assignment.item.is_some_and(|id| library.is_private_id(id))
 }
 
-fn desktop_still_choice(library: &Library, space: &str) -> Option<(ItemId, f32)> {
-    let item = library.effective_wallpaper_for_verified_legacy(Some(space), false, false)?;
-    if library.is_private_id(item) {
-        return None;
-    }
-    let time = library.items.iter().find(|entry| entry.id == item)?.still_time;
-    Some((item, time))
+fn still_choice(library: &Library, scope: &LiveScope) -> Option<(ItemId, f32)> {
+    let id = scope.select(library, false, false).item()?;
+    let item = library.items.iter().find(|entry| entry.id == id)?;
+    (!library.is_private(item)).then_some((id, item.still_time))
 }
 
+/// A desktop of one display for the tests.
 #[cfg(test)]
-fn still_choice(library: &Library, space: &str, _reveal: bool) -> Option<(ItemId, f32)> {
-    desktop_still_choice(library, space)
+fn scope(space: &str) -> LiveScope {
+    let display = crate::model::scoped_assignment::DisplayKey::parse("12345678-abcd-4abc-8abc-0000000000ff").unwrap();
+    LiveScope::desktop(&display, space, true).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Availability, LockAssignment};
+    use crate::model::scoped_assignment::ScopedTarget;
+    use crate::model::{Assignment, Availability, LockAssignment};
 
     fn still(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -673,10 +675,26 @@ mod tests {
     }
 
     #[test]
-    fn the_native_desktop_picture_uses_only_the_public_stand_in() {
+    fn the_system_picture_never_shows_a_private_wallpaper() {
         let (library, open, _) = private_desktop();
-        assert_eq!(still_choice(&library, "S", true), Some((open, 1.0)));
-        assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)), "hidden from the desktop: public stand-in");
+        assert!(protected(&library, &scope("")));
+        assert_eq!(still_choice(&library, &scope("")), Some((open, 1.0)));
+    }
+
+    #[test]
+    fn the_system_picture_follows_a_wallpaper_chosen_for_the_display() {
+        let (mut library, open, hidden) = private_desktop();
+        library.items.push(entry("/other.mp4", 3.0));
+        let other = library.items[2].id;
+        let display = ScopedTarget::Display(scope("").display_key().clone());
+        for (chosen, expected) in [(other, Some((other, 3.0))), (hidden, Some((open, 1.0)))] {
+            let chosen = Assignment { item: Some(chosen), ..Assignment::default() };
+            library.placement.display_targets.set_assignment(&display, chosen).unwrap();
+            assert_eq!(still_choice(&library, &scope("")), expected);
+        }
+        library.placement.spaces.insert(String::new(), Assignment { item: Some(other), ..Assignment::default() });
+        assert_eq!(still_choice(&library, &scope("")), Some((other, 3.0)), "the desktop has one of its own");
+        assert!(!protected(&library, &scope("")));
     }
 
     #[test]
@@ -686,13 +704,11 @@ mod tests {
             [Some(LockAssignment { item: hidden, time: 7.0 }), Some(LockAssignment { item: open, time: 2.0 }), None]
         {
             library.placement.lock = lock;
-            assert_eq!(still_choice(&library, "S", true), Some((open, 1.0)));
-            assert_eq!(still_choice(&library, "S", false), Some((open, 1.0)));
+            assert_eq!(still_choice(&library, &scope("")), Some((open, 1.0)));
         }
         library.placement.default.item = None;
         library.placement.lock = Some(LockAssignment { item: open, time: 2.0 });
-        assert_eq!(still_choice(&library, "S", true), None);
-        assert_eq!(still_choice(&library, "S", false), None);
+        assert_eq!(still_choice(&library, &scope("")), None);
     }
 
     #[test]
@@ -719,17 +735,17 @@ mod tests {
         library.items.push(Item { folder: Some(folder), ..hidden });
         library.items.push(public);
         library.placement.default.item = Some(public_id);
-        assert!(!protected_space(&library, "S"));
+        assert!(!protected(&library, &scope("")));
         library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
-        assert!(!protected_space(&library, "S"), "local-only private frame is not a desktop takeover");
+        assert!(!protected(&library, &scope("")), "local-only private frame is not a desktop takeover");
         library.items[0].availability = Availability::Unavailable;
-        assert!(!protected_space(&library, "S"), "local-only missing frame does not drive desktop protection");
+        assert!(!protected(&library, &scope("")), "local-only missing frame does not drive desktop protection");
         library.items[0].availability = Availability::Available;
-        assert!(!protected_space(&library, "S"), "local-only private frame remains independent");
-        assert_eq!(still_choice(&library, "S", false), Some((public_id, 2.0)));
+        assert!(!protected(&library, &scope("")), "local-only private frame remains independent");
+        assert_eq!(still_choice(&library, &scope("")), Some((public_id, 2.0)));
         library.placement.lock = None;
         library.placement.default.item = Some(hidden_id);
-        assert!(protected_space(&library, "S"));
+        assert!(protected(&library, &scope("")));
     }
 
     #[test]

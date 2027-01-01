@@ -52,6 +52,8 @@ struct Plan {
     files: u64,
     bytes: u64,
     free_bytes: u64,
+    #[serde(default)]
+    missing: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -107,13 +109,19 @@ fn bytes(value: u64) -> String {
 }
 
 fn plan_summary(plan: &Plan) -> String {
-    [
+    let mut lines = vec![
         trf("New storage: %@", &[text(&plan.target)]),
         trf("Managed data: %@", &[text(bytes(plan.bytes))]),
         trf("Available space: %@", &[text(bytes(plan.free_bytes))]),
         trf("Old storage retained as a backup: %@", &[text(&plan.old_root)]),
-    ]
-    .join("\n")
+    ];
+    if !plan.missing.is_empty() {
+        lines.push(trf(
+            "Missing files will not be copied. Their library entries will be kept: %@",
+            &[text(super::few(&plan.missing))],
+        ));
+    }
+    lines.join("\n")
 }
 
 fn status_text(state: &Status, allowed: bool) -> String {

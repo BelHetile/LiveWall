@@ -911,6 +911,8 @@ pub enum Request {
     WorkshopDownload {
         item: String,
         consent: bool,
+        #[serde(default)]
+        again: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
     },
@@ -1308,6 +1310,29 @@ mod tests {
         ];
     }
 
+    fn workshop_requests() -> Vec<Request> {
+        vec![
+            Request::WorkshopSearch {
+                text: "lake".into(),
+                kind: WorkshopKind::Scene,
+                category: "Nature".into(),
+                sort: WorkshopSort::Updated,
+                mature: false,
+                page: 2,
+            },
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, again: false, folder: None },
+            Request::WorkshopDownload {
+                item: "3263183365".into(),
+                consent: true,
+                again: true,
+                folder: Some("folder".into()),
+            },
+            Request::WorkshopFiles { folder: Some("/we".into()), consent: false },
+            Request::WorkshopFiles { folder: None, consent: true },
+            Request::WorkshopSignOut,
+        ]
+    }
+
     fn every_request() -> Vec<Request> {
         let mut requests = vec![
             Request::Pause,
@@ -1392,21 +1417,10 @@ mod tests {
             Request::Properties { item: "a".into() },
             Request::SetProperty { item: "a".into(), name: "speed".into(), value: Some(json!(2)) },
             Request::SetProperty { item: "a".into(), name: "speed".into(), value: None },
-            Request::WorkshopSearch {
-                text: "lake".into(),
-                kind: WorkshopKind::Scene,
-                category: "Nature".into(),
-                sort: WorkshopSort::Updated,
-                mature: false,
-                page: 2,
-            },
-            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None },
-            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: Some("folder".into()) },
-            Request::WorkshopFiles { folder: Some("/we".into()), consent: false },
-            Request::WorkshopFiles { folder: None, consent: true },
-            Request::WorkshopSignOut,
         ];
-        requests.extend([playlist_requests(), storage_requests(), phase4_requests()].into_iter().flatten());
+        requests.extend(
+            [playlist_requests(), storage_requests(), phase4_requests(), workshop_requests()].into_iter().flatten(),
+        );
         return requests;
     }
 
@@ -1636,7 +1650,7 @@ mod tests {
         let envelope = decode::<RequestEnvelope>(old).expect("old client");
         assert_eq!(
             envelope.request,
-            Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None }
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, again: false, folder: None }
         );
     }
 

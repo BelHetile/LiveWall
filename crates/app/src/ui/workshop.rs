@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dispatch2::DispatchQueue;
@@ -36,7 +37,7 @@ use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{later, submit};
 
-mod preview;
+pub(super) mod preview;
 use preview::{Cache, Key};
 
 const PADDING: CGFloat = 18.0;
@@ -1083,7 +1084,7 @@ impl Workshop {
         self.failed_images.insert(key);
     }
 
-    fn picture(&mut self, serial: u64, key: Key, bytes: Option<&[u8]>) {
+    fn picture(&mut self, serial: u64, key: Key, pixels: Option<super::raster::Pixels>) {
         // A cancelled or superseded request cannot resurrect hidden or changed content.
         if !self.active || !pending_matches(self.pending_images.get(&key).map(|pending| pending.serial), serial) {
             return;
@@ -1091,9 +1092,7 @@ impl Workshop {
         self.pending_images.remove(&key);
         if self.desired.contains(&key) {
             let visible: HashSet<_> = self.desired.iter().cloned().collect();
-            let saved = bytes
-                .and_then(|bytes| preview::decode(bytes, key.pixels))
-                .is_some_and(|(image, cost)| self.images.insert(key.clone(), image, cost, &visible));
+            let saved = pixels.is_some_and(|image| self.images.insert(key.clone(), image.0, image.1, &visible));
             if saved {
                 if let Some(image) = self.images.get(&key) {
                     if let Some(card) = self.browser.card(key.id) {
@@ -1175,7 +1174,7 @@ impl Workshop {
         }
     }
 
-    fn detail_picture(&mut self, serial: u64, key: &Key, bytes: Option<&[u8]>) {
+    fn detail_picture(&mut self, serial: u64, key: &Key, pixels: Option<super::raster::Pixels>) {
         let Some(detail) = &mut self.detail else { return };
         if !self.active
             || detail.key.as_ref() != Some(key)
@@ -1185,8 +1184,8 @@ impl Workshop {
         }
         detail.pending = None;
         detail.finished = true;
-        match bytes.and_then(|bytes| preview::decode(bytes, key.pixels)) {
-            Some((image, cost)) if cost <= 8 * 1_048_576 => detail.show_image(&image),
+        match pixels {
+            Some(image) if image.1 <= 8 * 1_048_576 => detail.show_image(&image.0),
             _ => detail.failed(),
         }
     }
@@ -1230,7 +1229,7 @@ impl Workshop {
             }
             let folder = self.selected_folder().map(|folder| folder.to_string());
             // Destination belongs to this request/job, never the next item with the same Workshop ID.
-            Request::WorkshopDownload { item: id.to_string(), consent: false, folder }
+            Request::WorkshopDownload { item: id.to_string(), consent: false, again: false, folder }
         };
         self.sync(steam);
         if app::with(|app| app.submit(request)).is_none() {
@@ -1248,6 +1247,7 @@ impl Workshop {
 }
 
 struct Pending {
+    _owner: Arc<()>,
     serial: u64,
     abort: AbortHandle,
 }
@@ -1273,20 +1273,34 @@ fn fetch_preview(key: &Key, detail: bool) -> Option<Pending> {
     let serial = next_preview_serial();
     let key = key.clone();
     let url = sized_preview(&key.url, key.pixels);
+    let owner = Arc::new(());
+    let ticket = Arc::downgrade(&owner);
+    let finish = move |key: Key, pixels| {
+        super::deliver(move |ui| {
+            if let Some(workshop) = &mut ui.workshop {
+                if detail {
+                    workshop.detail_picture(serial, &key, pixels);
+                } else {
+                    workshop.picture(serial, key, pixels);
+                }
+            }
+        });
+    };
     let task = app::with(|app| {
         app.fetch(url, move |bytes| {
-            later(move |ui, _| {
-                if let Some(workshop) = &mut ui.workshop {
-                    if detail {
-                        workshop.detail_picture(serial, &key, bytes.as_deref());
-                    } else {
-                        workshop.picture(serial, key, bytes.as_deref());
-                    }
-                }
-            });
+            let copy = key.clone();
+            if !super::raster::submit(&ticket, move || {
+                let pixels = bytes
+                    .as_deref()
+                    .and_then(|data| preview::decode(data, copy.pixels))
+                    .map(|(image, bytes)| super::raster::Pixels(image, bytes));
+                finish(copy, pixels);
+            }) {
+                finish(key, None);
+            }
         })
     })?;
-    return Some(Pending { serial, abort: task.abort_handle() });
+    return Some(Pending { _owner: owner, serial, abort: task.abort_handle() });
 }
 
 struct DetailPreview {

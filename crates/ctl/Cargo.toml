@@ -9,10 +9,6 @@ description = "Command-line control client for LiveWall"
 name = "lwctl"
 path = "src/main.rs"
 
-[[bin]]
-name = "lwinstall-publish"
-path = "src/install_publish.rs"
-
 [lints]
 workspace = true
 

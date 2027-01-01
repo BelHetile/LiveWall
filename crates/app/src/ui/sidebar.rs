@@ -4,7 +4,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSCellImagePosition, NSColor, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSImage,
+    NSButton, NSCellImagePosition, NSColor, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo,
     NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSScrollView, NSTableCellView,
     NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewDropOperation, NSTableViewStyle, NSView,
@@ -18,7 +18,7 @@ use crate::ui::state::{
     Filter, Page, TAG_DELETE_FOLDER, TAG_HIDE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER, TAG_RENAME_FOLDER,
     TAG_UNLOCK_FOLDER, folder_glyph, folder_position,
 };
-use crate::ui::view::Library;
+use crate::ui::view::{Library, Steam};
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{UI, drop, later};
 
@@ -43,13 +43,13 @@ pub struct Entry {
     pub place: Place,
     pub title: String,
     pub note: String,
-    pub image: Option<Retained<NSImage>>,
+    custom_image: Option<(std::path::PathBuf, String)>,
     image_key: String,
 }
 
 impl Entry {
     pub fn new(place: Place, title: String, note: String, icon: &str) -> Self {
-        return Self { place, title, note, image: widgets::symbol(icon, 14.0), image_key: icon.to_owned() };
+        return Self { place, title, note, custom_image: None, image_key: icon.to_owned() };
     }
 
     fn heading(&self) -> bool {
@@ -60,7 +60,8 @@ impl Entry {
         return self.place == other.place
             && self.title == other.title
             && self.note == other.note
-            && self.image_key == other.image_key;
+            && self.image_key == other.image_key
+            && self.custom_image == other.custom_image;
     }
 }
 
@@ -232,7 +233,12 @@ impl ListSource {
         let mut views: Vec<&NSView> = Vec::new();
         let icon = NSImageView::new(mtm);
         if !heading {
-            icon.setImage(entry.image.as_deref());
+            let image = entry
+                .custom_image
+                .as_ref()
+                .and_then(|(dir, name)| super::view::icon_image(name, dir, 18.0))
+                .or_else(|| widgets::symbol(&entry.image_key, 14.0));
+            icon.setImage(image.as_deref());
             icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
             icon.setContentTintColor(Some(&self.ivars().tint.borrow()));
             icon.widthAnchor().constraintEqualToConstant(ICON).setActive(true);
@@ -317,8 +323,9 @@ impl List {
             let old = ivars.entries.borrow();
             old.len() == entries.len() && old.iter().zip(&entries).all(|(old, new)| old.same(new))
         };
-        // Pictures may have changed all the same, so they are taken over even when nothing is drawn again.
-        *ivars.entries.borrow_mut() = entries;
+        if !known {
+            *ivars.entries.borrow_mut() = entries;
+        }
         self.quietly(|ivars| {
             if !known {
                 ivars.table.reloadData();
@@ -375,6 +382,30 @@ impl Sidebar {
         self.list.paint(theme);
     }
 
+    pub fn sync_workshop_progress(&self, steam: &Steam) {
+        let ivars = self.list.source.ivars();
+        let note = workshop_note(steam);
+        let changed = {
+            let mut rows = ivars.entries.borrow_mut();
+            rows.iter_mut().enumerate().find(|(_, row)| row.place == Place::Page(Page::Workshop)).and_then(
+                |(at, row)| {
+                    if row.note == note {
+                        None
+                    } else {
+                        row.note = note;
+                        Some(at)
+                    }
+                },
+            )
+        };
+        if let Some(at) = changed {
+            ivars.table.reloadDataForRowIndexes_columnIndexes(
+                &NSIndexSet::indexSetWithIndex(at),
+                &NSIndexSet::indexSetWithIndex(0),
+            );
+        }
+    }
+
     pub fn sync(&self, library: &Library, filter: &Filter, page: Page) {
         let selected = if matches!(page, Page::Library | Page::Stage) && filter.playlist.is_some() {
             filter.playlist.map_or(Place::Page(Page::Library), Place::Playlist)
@@ -395,14 +426,18 @@ fn free_width(button: &NSButton) {
     }
 }
 
+fn workshop_note(steam: &Steam) -> String {
+    let busy = steam.jobs.iter().filter(|job| job.workshop.is_some()).map(|job| job.progress);
+    let (jobs, done) = busy.fold((0.0, 0.0), |(jobs, done), progress| (jobs + 1.0, done + progress));
+    if jobs > 0.0 { format!("{:.0}%", done / jobs * 100.0) } else { String::new() }
+}
+
 fn entries(library: &Library) -> Vec<Entry> {
     let count = |number: usize| if number == 0 { String::new() } else { number.to_string() };
     let page = |page: Page, title: &str, note: String, icon: &str| {
         return Entry::new(Place::Page(page), crate::i18n::tr(title), note, icon);
     };
-    let busy = library.steam.jobs.iter().filter(|job| job.workshop.is_some()).map(|job| job.progress);
-    let (jobs, done) = busy.fold((0.0, 0.0), |(jobs, done), progress| (jobs + 1.0, done + progress));
-    let loading = if jobs > 0.0 { format!("{:.0}%", done / jobs * 100.0) } else { String::new() };
+    let loading = workshop_note(&library.steam);
     let mut entries = vec![
         page(Page::Library, "All Wallpapers", count(library.items.len()), "photo.on.rectangle"),
         page(Page::Desks, "On Screen Now", String::new(), "display"),
@@ -421,12 +456,9 @@ fn entries(library: &Library) -> Vec<Entry> {
         let Some(id) = library.folder_ids.get(index).copied() else { continue };
         let mut entry = Entry::new(Place::Folder(id), name.clone(), count(inside), glyph);
         if !library.sealed(index)
-            && let Some(image) = library.folder_image(index)
+            && let Some(Some(icon)) = library.icons.get(index)
         {
-            entry.image = Some(image);
-            if let Some(Some(icon)) = library.icons.get(index) {
-                entry.image_key.clone_from(icon);
-            }
+            entry.custom_image = Some((library.icons_dir.clone(), icon.clone()));
         }
         entries.push(entry);
     }

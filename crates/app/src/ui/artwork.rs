@@ -275,7 +275,7 @@ impl Demand {
         self.refill();
     }
 
-    fn refill(&mut self) {
+    pub fn refill(&mut self) {
         for id in &self.ids {
             if self.deferred.remove(id) && !self.todo.contains(id) && !self.failed.contains(id) {
                 self.todo.push_back(*id);

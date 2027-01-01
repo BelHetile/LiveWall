@@ -28,6 +28,7 @@ pub(crate) mod update_plan;
 #[path = "../app/src/ui/artwork.rs"]
 mod artwork;
 mod calendar_stress;
+mod input_budget;
 #[path = "../app/src/engine/old_stills.rs"]
 mod old_stills;
 #[path = "../app/src/ui/playlist_rows.rs"]

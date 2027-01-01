@@ -284,11 +284,13 @@ mod tests {
         return process;
     }
 
+    // A dropped child is only collected when another one ends, so there is one in every turn.
     async fn wait_gone(pid: u32) {
-        for _ in 0..100 {
+        for _ in 0..200 {
             if !group_alive(pid) {
                 return;
             }
+            let _ = Command::new("/usr/bin/true").status().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

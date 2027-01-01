@@ -543,6 +543,7 @@ pub fn size_text(bytes: u64) -> String {
     };
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Marker {
     pub icon: &'static str,
     pub text: String,

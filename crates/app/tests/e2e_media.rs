@@ -19,14 +19,15 @@ fn main() -> ExitCode {
     }
     let fixtures = Fixtures::load();
     if fixtures.is_none() {
-        println!("e2e_media: skipped (run scripts/fixtures.sh first)");
-        return ExitCode::SUCCESS;
+        eprintln!("e2e_media: missing required media; run scripts/fixtures.sh");
+        return ExitCode::FAILURE;
     }
     let fixtures = fixtures.expect("fixtures");
     let guard = Guard::capture();
     let result = std::panic::catch_unwind(|| {
         run(&fixtures);
         run_unplayable(&fixtures);
+        gif_boundaries();
         run_cancel(&fixtures);
         run_private(&fixtures);
         run_speed(&fixtures);
@@ -166,7 +167,10 @@ fn run(fixtures: &Fixtures) {
         let corrupt_status = wait_optimize(&sandbox, corrupt_id, &["done", "failed"]);
         assert_eq!(corrupt_status["state"].as_str(), Some("failed"), "corrupt optimize: {corrupt_status}");
         assert!(corrupt_status["reason"].as_str().is_some(), "corrupt failure has no reason: {corrupt_status}");
-        assert!(library_item(&sandbox, corrupt_id).is_none(), "corrupt item was not removed");
+        let retained = library_item(&sandbox, corrupt_id).expect("failed conversion must keep the original item");
+        assert_eq!(retained["playable"], json!(false), "failed conversion must not mark media playable");
+        let retained_path = retained["path"].as_str().expect("retained source");
+        assert_eq!(std::fs::read(retained_path).unwrap(), std::fs::read(&fixtures.corrupt).unwrap());
     }
 
     let probe = sandbox.ok(Request::Probe { path: fixtures.uhd60.to_string_lossy().into_owned() });
@@ -177,10 +181,9 @@ fn run(fixtures: &Fixtures) {
     let tools = sandbox.ok(Request::Tools);
     let entries = tools["tools"].as_array().expect("tools").clone();
     assert_eq!(entries.len(), 4, "every tool reported: {tools}");
-    // DepotDownloader comes with the first download from the Workshop.
-    for entry in entries.iter().filter(|entry| entry["tool"] != "depot-downloader") {
-        assert!(!entry["missing"].as_bool().unwrap_or(true), "tool missing: {entry}");
-        assert!(entry["version"].as_str().is_some(), "tool version: {entry}");
+    for entry in &entries {
+        let missing = entry["missing"].as_bool().expect("availability");
+        assert_eq!(missing, entry["path"].is_null(), "inconsistent optional tool status: {entry}");
     }
 
     let denied = sandbox.request(Request::ToolsInstall { tool: "ffmpeg".into(), consent: false });
@@ -189,6 +192,29 @@ fn run(fixtures: &Fixtures) {
         ResponseBody::Ok { .. } => panic!("tools-install without consent must fail"),
     }
 
+    sandbox.quit();
+}
+
+fn gif_boundaries() {
+    let source = [
+        71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68,
+        1, 0, 59,
+    ];
+    let sandbox = Sandbox::new("gif-boundaries");
+    sandbox.prepare_no_playback_profile();
+    sandbox.launch();
+    let mut paths = Vec::new();
+    for end in [0, 3, 6, 12, 19, 28, source.len() - 1, source.len()] {
+        let path = sandbox.path().join(format!("cut-{end}.gif"));
+        std::fs::write(&path, &source[..end]).expect("new local fixture");
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let report = sandbox.ok(Request::LibraryAdd { paths, folder: None });
+    let results = report["results"].as_array().expect("bounded per-input results");
+    assert_eq!(results.len(), 8);
+    let whole = result_for(results, &format!("cut-{}.gif", source.len()));
+    assert_eq!(whole["status"], "imported", "complete tiny GIF must still import: {report}");
+    assert!(library_item(&sandbox, &id_of(whole)).is_some());
     sandbox.quit();
 }
 
@@ -220,6 +246,7 @@ fn run_unplayable(fixtures: &Fixtures) {
 
 fn run_cancel(fixtures: &Fixtures) {
     let sandbox = Sandbox::new("cancel");
+    sandbox.prepare_no_playback_profile();
     let tools_dir = sandbox.data_dir().join("Tools");
     std::fs::create_dir_all(&tools_dir).expect("tools dir");
     write_stub(&tools_dir.join("ffmpeg"), STUB_FFMPEG);

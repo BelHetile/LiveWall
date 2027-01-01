@@ -31,39 +31,25 @@
 curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/BelHetile/LiveWall/main/scripts/install.sh | bash
 ```
 
-The script is for a genuinely **fresh installation only**. It downloads the latest release, checks the ZIP against
-its `SHA256SUMS.txt`, verifies the bundle identity and strict code seal, and checks for recognized existing local
-LiveWall application or profile evidence. It refuses existing evidence or unknown state, including a stopped older app.
-The installer never quits, replaces, or launches LiveWall; it refuses a residual installer lock and publishes a new app only to an absent `/Applications/LiveWall.app`
-using exclusive filesystem rename. Run as your own account, not with `sudo`. If macOS refuses the helper, the volume
-does not support exclusive publication or you lack write permission, stop; do not strip security attributes or use an old installer.
-If publication fails or is uncertain, preserve the indicated private stage and `.LiveWall.install.lock` in `/Applications`; do not clear them to retry.
-A checksum and ad-hoc code seal do not prove publisher identity, and no recognized local evidence is not proof of no past use.
+The command installs the latest release or upgrades the copy you have. It checks the download, asks a running
+LiveWall to quit, puts the new version in place and opens it. Your library and settings stay where they are. The
+old copy goes to the Trash once the new one has started; if that fails, the old copy comes back. Run the command as
+your own user, without `sudo`. If you cannot write to `/Applications`, LiveWall goes to `~/Applications`.
 
-In an updater-enabled release, use **LiveWall → Check for Updates…** in the application or menu bar menu.
-**Settings → General → Software Updates** also offers a manual check and optional automatic background checks,
-which are off by default. Installation requires your confirmation. If the HTTPS update feed, public key for
-verifying signed update archives or bundled Sparkle framework is not configured, the controls are unavailable. Existing users need a separately verified manual migration before replacing an older release;
-the fresh-only installer does not perform upgrades.
+If the installation was interrupted, run the command again. If it cannot sort out what is left, it names a folder:
+keep that folder, your previous copy may be in it.
 
-**Before a first manual upgrade from 2.3.0 (including the DMG):** do not quit or replace a running older
-LiveWall if the original desktop picture has not been restored or recovery is uncertain. The old release can
-discard its recovery journal even when restoration fails. Preserve a verified backup of the complete library,
-settings, managed media and original-wallpaper recovery evidence before any shutdown or replacement. Do not
-delete or edit the journal, guess a Space identity, or regard a missing journal after Quit as proof of restoration.
-If restoration or the backup cannot be verified, stop; use a supervised recovery procedure before upgrading.
-The fresh-only installer cannot certify legacy restoration, identify every historical storage location or make
-a concurrent launch impossible. Existing or uncertain users must not use a DMG or other installer as a workaround;
-any manual replacement needs an independently verified, supported recovery and migration procedure first.
-
-Or from the DMG (genuinely fresh install only). A Finder copy does not run the fresh-only installer preflight;
-do not use it to bypass refusal or install over existing or uncertain LiveWall data.
+Or from the DMG:
 
 1. Download `LiveWall.dmg` from the [latest release](https://github.com/BelHetile/LiveWall/releases/latest).
-2. Open it and drag **LiveWall** to **Applications** only if you know this is a fresh installation and the destination is absent.
-   If Finder offers **Replace** or **Keep Both**, cancel. Do not remove any earlier application, profile or recovery evidence.
-3. LiveWall is not notarized. If macOS blocks the launch, use the normal **System Settings → Privacy & Security**
-   approval provided by macOS, if you trust the release; otherwise stop.
+2. Quit LiveWall if you have it, open the DMG, drag **LiveWall** to **Applications** and choose **Replace** if
+   Finder asks.
+3. Open LiveWall. It is not notarized, so macOS can block the first launch: allow it in **System Settings →
+   Privacy & Security**.
+
+**Updates.** LiveWall 2.3.0 and older cannot update themselves: update once with the command or the DMG. From 2.4.0
+on use **Check for Updates…** in the LiveWall menu or in **Settings → General**. The automatic check is off by
+default, and LiveWall always asks before it installs anything. A build of your own has no updates.
 
 ## Build from source
 
@@ -76,9 +62,7 @@ cd LiveWall
 ./scripts/build.sh --install
 ```
 
-`--install` uses the same fresh-only, nonprivileged installer; it does not upgrade or automatically launch.
-For other profiles build without `--install` and keep the result separate.
-
+`--install` replaces the copy you have in the same way as the command above.
 `./scripts/build.sh` alone builds `build/LiveWall.app` without installing it. See
 [CONTRIBUTING](.github/CONTRIBUTING.md) for tests.
 
@@ -115,8 +99,10 @@ For other profiles build without `--install` and keep the result separate.
   muted everywhere. A video paused long enough is unloaded and replaced by its exact paused frame. On battery
   the wallpaper keeps playing.
 - **Lock Screen and Mission Control:** while LiveWall runs, the macOS desktop picture follows the wallpaper as a still
-  frame, so both match it. Your own pictures come back when LiveWall quits. With several displays, or with a wallpaper
-  chosen for one display, LiveWall leaves the pictures of macOS alone.
+  frame, so both match it. Your own pictures come back when LiveWall quits. With several displays this is so on the
+  primary one, and the others keep your own pictures. A moving macOS wallpaper, or the one a new Mac comes with, stays
+  on the Lock Screen: macOS does not say which one it is, so LiveWall could not bring it back. You can replace it in
+  the inspector, under **Lock Preview**.
 - **Local Lock Screen preview:** choose a sampled still frame in the inspector and save the local preview. LiveWall
   does not support independent macOS Lock Screen assignment or a combined Desktop and Lock Screen setter. Legacy
   choices are retained as data, not sent to the system. Ordinary live wallpapers and verified native desktop
@@ -150,6 +136,7 @@ Search by words or item link, then narrow the results by wallpaper type, categor
 match, weekly trend, total subscribers, newest publication or last update. A preview shows the metadata Steam
 provides, including author, dates, tags and description. Type, category and age filters also apply to pasted links.
 
+`lwctl workshop download ID` returns the existing visible library item. Pass `--again` for another copy; the original is kept.
 **Download** imports a copy into the LiveWall library; it does not subscribe your Steam account. Choose an unfiled
 or public destination before downloading. If that folder is deleted or becomes private before the download finishes,
 the import is rejected instead of placing the wallpaper somewhere else.
@@ -232,8 +219,9 @@ The local IPC request limit is 1 MiB per newline-terminated frame, and the separ
 so large libraries can still be listed. Oversized results return an error rather than a partial list. Split
 CLI imports of over 2,048 paths (maximum 4,096 UTF-8 bytes per path) or bulk library moves/removals of over
 10,000 IDs into smaller requests. Workshop search text/category limits are 2,048/256 UTF-8 bytes. At most
-two costly IPC requests per admission group (large projections or preparation work) run concurrently; extra
-requests return `BUSY`, so ordinary status/cancel/quit requests are not queued behind that work. The CLI has
+two costly IPC requests per group (large projections or preparation work) run concurrently. Up to eight more
+`library add` requests can wait in order for 30 seconds; other excess requests return `BUSY` immediately.
+Status, cancel and quit do not wait behind imports. The CLI has
 a five-second connection deadline and a one-minute complete request-write/reply-read deadline each; a timeout
 does not cancel an already accepted operation. These transport limits do not change native file-picker batching
 or claim to bound all background download jobs.
@@ -283,7 +271,7 @@ set-item ID [--volume N --speed N --muted BOOL --still-time N]
 properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)
 workshop search [TEXT] [--kind any|scene|video|web] [--category "Pixel art"]
                [--sort relevance|trending|popular|newest|updated] [--mature] [--page N]
-workshop download ID|LINK [--folder PUBLIC_FOLDER_ID] [--consent] [--no-wait]
+workshop download ID|LINK [--again] [--folder PUBLIC_FOLDER_ID] [--consent] [--no-wait]
 workshop files [--folder DIR] [--consent] [--no-wait]  workshop sign-out
 settings {get,set JSON}
 hotkeys {get,set ACTION [COMBO]}

@@ -15,16 +15,6 @@ fn run_without_profile(binary: &str, args: &[&str]) -> Output {
 }
 
 #[test]
-fn unsupported_publication_refuses_without_installing() {
-    for args in [&[][..], &["--force"][..]] {
-        let result = run_without_profile(env!("CARGO_BIN_EXE_lwinstall-publish"), args);
-        assert_eq!(result.status.code(), Some(1));
-        assert!(result.stdout.is_empty());
-        assert_eq!(result.stderr, b"Fresh installation is supported only on macOS.\n");
-    }
-}
-
-#[test]
 fn unsupported_manual_install_state_refuses_without_ipc() {
     let result = run_without_profile(env!("CARGO_BIN_EXE_lwctl"), &["manual-install-state"]);
     assert_eq!(result.status.code(), Some(1));

@@ -78,6 +78,14 @@ fn create_control(path: &Path) -> io::Result<()> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentStamp {
+    identity: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
 /// Held until all workers are shut down, not just until the socket is removed.
 pub struct ControlLock {
     root: PathBuf,
@@ -390,6 +398,33 @@ impl ControlLock {
         }
         self.dir.sync_all()?;
         self.verify()
+    }
+
+    pub(crate) fn artifact_stamps(&self) -> io::Result<[DocumentStamp; 2]> {
+        self.verify()?;
+        let verified = |name, limit| {
+            let path = self.root.join(name);
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&path)?;
+            let m = file.metadata()?;
+            if !regular(&m)
+                || m.mode() & 0o777 != MODE
+                || m.len() > limit
+                || identity(&m) != identity(&fs::symlink_metadata(path)?)
+            {
+                return Err(invalid("Invalid artwork control file."));
+            }
+            crate::storage::owner_only_acl(&file)?;
+            Ok(DocumentStamp {
+                identity: identity(&m),
+                size: m.len(),
+                modified: (m.mtime(), m.mtime_nsec()),
+                changed: (m.ctime(), m.ctime_nsec()),
+            })
+        };
+        Ok([verified(ARTIFACT_MARKER, OWNER_LIMIT)?, verified(ARTIFACT_LEDGER, ARTIFACT_LEDGER_LIMIT)?])
     }
 
     pub(crate) fn artifact_ledger<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {

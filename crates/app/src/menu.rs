@@ -90,7 +90,7 @@ impl MenuTarget {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuState {
     pub title: Option<String>,
     pub paused: bool,
@@ -103,6 +103,7 @@ pub struct Menu {
     status_item: Retained<NSStatusItem>,
     root: Retained<NSMenu>,
     popover: Option<Popover>,
+    labels: std::cell::RefCell<Option<(MenuState, crate::model::Language, &'static str)>>,
     _target: Retained<MenuTarget>,
     title: Retained<NSMenuItem>,
     library: Retained<NSMenuItem>,
@@ -169,6 +170,7 @@ impl Menu {
             status_item,
             root,
             popover,
+            labels: std::cell::RefCell::default(),
             _target: target,
             title,
             library,
@@ -187,6 +189,17 @@ impl Menu {
     }
 
     pub fn update(&self, state: &MenuState, strings: &Strings) {
+        let updates = crate::ui::updates::check_title(self.root.mtm(), "Check for Updates…");
+        let language = crate::i18n::active();
+        if self
+            .labels
+            .borrow()
+            .as_ref()
+            .is_some_and(|(previous, lang, offer)| previous == state && *lang == language && *offer == updates)
+        {
+            return;
+        }
+        self.labels.replace(Some((state.clone(), language, updates)));
         let title = state.title.clone().unwrap_or_else(|| strings.get("No wallpaper"));
         self.title.setTitle(&NSString::from_str(&title));
         self.title.setSubtitle(state.status.as_deref().map(NSString::from_str).as_deref());
@@ -203,19 +216,12 @@ impl Menu {
         self.mute.setTitle(&NSString::from_str(&if state.muted { strings.get("Unmute") } else { strings.get("Mute") }));
         self.login.setTitle(&NSString::from_str(&strings.get("Launch at login")));
         self.login.setState(if state.launch_at_login { NSControlStateValueOn } else { NSControlStateValueOff });
-        let updates = crate::ui::updates::check_title(self.root.mtm(), "Check for Updates…");
         self.updates.setTitle(&NSString::from_str(&strings.get(updates)));
         self.quit.setTitle(&NSString::from_str(&strings.get("Quit LiveWall")));
     }
 
-    pub(crate) fn popover_visible(&self) -> bool {
-        self.popover.as_ref().is_some_and(Popover::is_visible)
-    }
-
-    pub(crate) fn update_popover(&self, state: &PopoverState) {
-        if let Some(popover) = &self.popover {
-            popover.update(state);
-        }
+    pub(crate) fn update_popover(&self, build: impl FnOnce() -> PopoverState) {
+        with_visible(self.popover.as_ref(), Popover::is_visible, |popover| popover.update(&build()));
     }
 
     pub fn report(&self) -> MenuReport {
@@ -305,9 +311,26 @@ fn set_status_icon(status_item: &NSStatusItem, mtm: MainThreadMarker) {
     }
 }
 
+fn with_visible<T>(surface: Option<&T>, visible: impl FnOnce(&T) -> bool, update: impl FnOnce(&T)) {
+    if let Some(surface) = surface
+        && visible(surface)
+    {
+        update(surface);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_and_unmounted_popovers_never_build_the_library_projection() {
+        let mut builds = 0;
+        for surface in [None, Some(&false), Some(&true), Some(&false)] {
+            with_visible(surface, |open| *open, |_| builds += 1);
+        }
+        assert_eq!(builds, 1);
+    }
 
     #[test]
     fn updater_menu_tag_cannot_dispatch_a_wallpaper_action() {

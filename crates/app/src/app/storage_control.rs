@@ -411,6 +411,7 @@ impl App {
             crate::ui::changed();
             return Response::err(ErrorCode::Internal, "LiveWall storage owner lock was replaced.");
         }
+        let worker_control = Arc::clone(control);
         // Flush the old authoritative manifest with explicit error handling.
         if !self.persist_library_checked() {
             return Response::err(ErrorCode::Internal, "Cannot save the current library; no migration started.");
@@ -454,6 +455,7 @@ impl App {
                         post(Event::StorageProgress { id });
                     }
                 })
+                .map(|staged| staged.held_by(worker_control))
             })
             .await;
             post(Event::StorageMigrationDone { id, outcome: result.ok() });
@@ -512,7 +514,7 @@ impl App {
             self.resume_storage();
             return;
         }
-        let staged = match outcome {
+        let mut staged = match outcome {
             Some(Ok(staged)) => staged,
             Some(Err(error)) => {
                 self.storage.fail(Phase::Failed, response_error(&error.response()));
@@ -566,6 +568,7 @@ impl App {
         }
         match self.commit_candidate(&next) {
             Ok(()) => {
+                staged.retain_after_replacement();
                 self.storage.committed_root.clone_from(&next.media_root);
                 self.storage.phase = Phase::RestartRequired;
                 self.storage.error = None;
@@ -573,13 +576,13 @@ impl App {
                 // exit. Never combine them with the new manifest or save them.
             }
             Err(error) if error.replaced => {
+                staged.retain_after_replacement();
                 tracing::warn!(%error.cause,"storage manifest rename could not be durably synchronized");
                 self.storage.fail(Phase::RecoveryRequired, RECOVERY);
             }
             Err(error) => {
                 tracing::warn!(%error.cause,"storage manifest commit failed before replacement");
-                self.storage
-                    .fail(Phase::Failed, "Cannot save the new library. Original and copied media are retained.");
+                self.storage.fail(Phase::Failed, "Cannot save the new library. The original library remains intact.");
                 self.resume_storage();
                 return;
             }

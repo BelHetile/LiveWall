@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -44,10 +43,8 @@ struct PreviewRevision {
     id: ItemId,
     kind: ItemKind,
     path: PathBuf,
-    modified: Option<SystemTime>,
     source: Option<crate::model::SourceFingerprint>,
     managed: Option<super::preview_geometry::SourceStamp>,
-    bytes: u64,
     playable: bool,
     thumbnail: Option<Retained<NSImage>>,
 }
@@ -58,10 +55,8 @@ impl PreviewRevision {
             id: item.id,
             kind: item.kind,
             path: item.path.clone(),
-            modified: item.modified,
             source: item.source_fingerprint,
             managed: (!item.reference).then(|| super::preview_geometry::managed_stamp(&item.path)).flatten(),
-            bytes: item.bytes,
             playable: item.playable,
             thumbnail: if item.kind == ItemKind::Video { None } else { item.image.clone() },
         };
@@ -71,10 +66,8 @@ impl PreviewRevision {
         return self.id == item.id
             && self.kind == item.kind
             && self.path == item.path
-            && self.modified == item.modified
             && self.source == item.source_fingerprint
             && self.managed == (!item.reference).then(|| super::preview_geometry::managed_stamp(&item.path)).flatten()
-            && self.bytes == item.bytes
             && self.playable == item.playable
             && (item.kind == ItemKind::Video || same_image(self.thumbnail.as_ref(), item.image.as_ref()));
     }
@@ -426,6 +419,14 @@ impl Stage {
         self.document.setFrameSize(CGSize::ZERO);
     }
 
+    // Temporary, public-only occlusion: keep the current position, never decode or play while covered.
+    pub fn cover(&mut self) {
+        self.seen.set(false);
+        if let Some((player, _)) = &self.player {
+            unsafe { player.pause() };
+        }
+    }
+
     // The window is covered or closed: nobody sees the video, so it rests.
     pub fn set_seen(&mut self, seen: bool) {
         if self.seen.replace(seen) == seen {
@@ -667,7 +668,7 @@ mod tests {
             codec: None,
             duration: 0.0,
             bytes: 42,
-            modified: Some(SystemTime::UNIX_EPOCH),
+            modified: Some(std::time::SystemTime::UNIX_EPOCH),
             hotkey: None,
             hotkey_scope: proto::HotkeyScope::default(),
             hotkey_problem: None,
@@ -699,8 +700,14 @@ mod tests {
         assert!(original.matches(&video));
         video.path = PathBuf::from("optimized");
         assert!(!original.matches(&video));
+        let temp = tempfile::tempdir().unwrap();
+        video.path = temp.path().join("optimized.mp4");
+        std::fs::write(&video.path, [1]).unwrap();
         let optimized = PreviewRevision::capture(&video);
-        video.modified = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        // The size becomes known only after the first look at the library.
+        (video.modified, video.bytes) = (Some(std::time::SystemTime::now()), 1);
+        assert!(optimized.matches(&video));
+        std::fs::write(&video.path, [1, 2]).unwrap();
         assert!(!optimized.matches(&video));
     }
 

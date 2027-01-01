@@ -171,6 +171,7 @@ pub struct Layer {
     active: Vec<usize>,
     calm: u32,
     limit: u32,
+    footprint: Footprint,
     unit: wgpu::Buffer,
     quad: wgpu::Buffer,
     base_quad: wgpu::Buffer,
@@ -178,6 +179,87 @@ pub struct Layer {
     fullscreen: bool,
     blended: bool,
     blending: Blending,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Footprint {
+    bounded: bool,
+    uniform: bool,
+}
+
+impl Footprint {
+    fn inspect(base: &Painter, chains: &[Chain], finish: Option<&Painter>) -> Self {
+        // A final untargeted pass is drawn on the screen. Only preceding intermediate passes need uniform pixels.
+        let final_draw = chains
+            .last()
+            .and_then(|c| c.moves.iter().rfind(|s| matches!(s, Move::Draw { target: None, .. })))
+            .and_then(|s| match s {
+                Move::Draw { painter, .. } => Some(&**painter),
+                Move::Copy { .. } => None,
+            });
+        let density_independent = |painter: &Painter| {
+            let program = &painter.compiled.shader.program;
+            [&program.vertex, &program.fragment].into_iter().all(|module| {
+                !module.code.contains("textureDimensions(")
+                    && !module.uniforms.iter().any(|u| {
+                        u.name.starts_with("g_Texture") && (u.name.ends_with("Resolution") || u.name.ends_with("Texel"))
+                    })
+            })
+        };
+        let steps = chains.iter().flat_map(|chain| &chain.moves).filter_map(|step| match step {
+            Move::Draw { painter, .. } => Some(&**painter),
+            Move::Copy { .. } => None,
+        });
+        let mut bounded = true;
+        let mut uniform = true;
+        for painter in std::iter::once(base).chain(steps) {
+            let program = &painter.compiled.shader.program;
+            bounded &= program.vertex.projected_quad;
+            uniform &= (program.fragment.uniform_pixels || final_draw.is_some_and(|p| std::ptr::eq(p, painter)))
+                && density_independent(painter);
+        }
+        if let Some(finish) = finish {
+            let program = &finish.compiled.shader.program;
+            bounded &= program.vertex.projected_quad;
+            uniform &= density_independent(finish);
+        }
+        return Self { bounded, uniform };
+    }
+
+    // Return zero only when all four corners lie outside the same edge. Unknown projections always keep native detail.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn limit(self, mvp: Mat4, size: Vec2, screen: Vec2, full: u32) -> u32 {
+        if !self.bounded
+            || !screen.is_finite()
+            || screen.min_element() <= 0.0
+            || !size.is_finite()
+            || size.min_element() <= 0.0
+        {
+            return full;
+        }
+        let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(-1.0, 1.0), Vec2::ONE];
+        let corners = corners.map(|uv| mvp * (uv * size * 0.5).extend(0.0).extend(1.0));
+        if !corners.iter().all(|p| p.is_finite() && (p.w - 1.0).abs() <= f32::EPSILON) {
+            return full;
+        }
+        let corners = corners.map(|p| p.truncate().truncate());
+        let low = corners.into_iter().fold(Vec2::INFINITY, Vec2::min);
+        let high = corners.into_iter().fold(Vec2::NEG_INFINITY, Vec2::max);
+        let margin = Vec2::ONE + Vec2::splat(2.0) / screen;
+        if low.cmpgt(margin).any() || high.cmplt(-margin).any() {
+            return 0;
+        }
+        if !self.uniform {
+            return full;
+        }
+        let dx = ((corners[1] - corners[0]) * screen * 0.5).length() / size.x;
+        let dy = ((corners[2] - corners[0]) * screen * 0.5).length() / size.y;
+        let wanted = size.max_element() * dx.max(dy) * 1.125;
+        if !wanted.is_finite() {
+            return full;
+        }
+        return (wanted.ceil() as u32).max(1).min(full).next_multiple_of(64).min(full);
+    }
 }
 
 pub fn input(library: &Library, name: &str) -> Input {
@@ -190,6 +272,7 @@ pub fn input(library: &Library, name: &str) -> Input {
     if let Some(rest) = name.strip_prefix(COMPOSITE)
         && let Some(id) = rest.split('_').next().and_then(|id| id.parse().ok())
     {
+        library.composite_inputs.set(true);
         return Input::Layer(id);
     }
     if name.starts_with("_rt_") {
@@ -281,6 +364,16 @@ impl Painter {
         }
     }
 
+    pub fn sample_films(&self, library: &Library, seconds: f64) {
+        for input in &self.inputs {
+            if let Input::Sheet(sheet) = input
+                && sheet.moving
+            {
+                library.sample(sheet, seconds);
+            }
+        }
+    }
+
     pub fn first_sheet(&self) -> Option<&Rc<Sheet>> {
         let index = self.compiled.slots().iter().position(|slot| *slot == Some(0))?;
         return match &self.inputs[index] {
@@ -309,7 +402,7 @@ impl Painter {
     pub fn repeats(&mut self, stage: &Stage<'_>, draw: &Draw, find: Find<'_, '_>) -> bool {
         let blank = stage.library.blank();
         let mut draw = draw.clone();
-        let (mut keys, mut steady, mut alone) = (Vec::with_capacity(self.inputs.len()), true, true);
+        let (mut keys, mut alone) = (Vec::with_capacity(self.inputs.len()), true);
         for (input, slot) in self.inputs.iter().zip(self.compiled.slots()) {
             let picture = input.picture(draw.seconds, find, &blank);
             if let Some(slot) = slot {
@@ -317,10 +410,17 @@ impl Painter {
             }
             match input {
                 Input::Sheet(sheet) => {
-                    keys.push(picture.key);
-                    steady &= !sheet.moving;
+                    keys.push(if sheet.moving {
+                        stage.film.set(true);
+                        stage.library.present(picture)
+                    } else {
+                        picture.key
+                    });
                 }
-                Input::FrameBuffer | Input::Layer(_) => alone = false,
+                Input::FrameBuffer | Input::Layer(_) => {
+                    stage.feedback.set(true);
+                    alone = false;
+                }
                 Input::Previous | Input::Buffer(_) => {}
             }
         }
@@ -334,7 +434,7 @@ impl Painter {
         }
         let same = self.uniforms.fill(stage.frame, &draw);
         let known = self.seen.replace(keys);
-        self.same = same && steady && known == self.seen;
+        self.same = same && known == self.seen;
         return self.same && alone;
     }
 
@@ -528,7 +628,7 @@ impl Layer {
         let letters: Vec<(usize, Input)> =
             sheet.iter().filter(|_| writing.is_some()).map(|sheet| (0, Input::Sheet(Rc::clone(sheet)))).collect();
         let base = Painter::new(library, &pass, &letters, &defines)?;
-        let chains = object.effects.iter().map(|effect| Chain::new(library, effect, object.id)).collect();
+        let chains: Vec<_> = object.effects.iter().map(|effect| Chain::new(library, effect, object.id)).collect();
         let blending = pass.blending;
         let finish = if direct {
             None
@@ -537,8 +637,10 @@ impl Layer {
             pass.blending = blending;
             Some(Painter::new(library, &pass, &[(0, Input::Previous)], &last)?)
         };
+        let footprint = Footprint::inspect(&base, &chains, finish.as_ref());
         return Ok(Self {
             id: object.id,
+            footprint,
             inner: plan.inner,
             referenced,
             size,
@@ -564,6 +666,14 @@ impl Layer {
         });
     }
 
+    pub fn hidden_needs_sync(&self, object: &Object) -> bool {
+        self.skin.is_some()
+            || self
+                .writing
+                .as_ref()
+                .is_some_and(|writing| matches!(&object.content, Content::Text(t) if writing.text != **t))
+    }
+
     pub fn sync(&mut self, library: &Library, object: &mut Object, world: Mat4, seconds: f32) {
         let world = world * self.place(object);
         for (chain, effect) in self.chains.iter_mut().zip(&object.effects) {
@@ -581,6 +691,20 @@ impl Layer {
             }
             Content::Text(text) => self.rewrite(library, text),
             _ => {}
+        }
+    }
+
+    pub fn sample_films(&self, library: &Library, seconds: f64) {
+        self.base.sample_films(library, seconds);
+        for chain in self.chains.iter().filter(|chain| chain.visible) {
+            for step in &chain.moves {
+                if let Move::Draw { painter, .. } = step {
+                    painter.sample_films(library, seconds);
+                }
+            }
+        }
+        if let Some(painter) = &self.finish {
+            painter.sample_films(library, seconds);
         }
     }
 
@@ -660,7 +784,25 @@ impl Layer {
         visible: bool,
         others: &dyn Fn(i64) -> Option<&'o Picture>,
     ) {
+        if !visible && !self.referenced {
+            return;
+        }
         let mvp = stage.frame.view_projection * world;
+        let independent = !self.referenced
+            && !self.passthrough
+            && !self.reads_frame()
+            && !self.blended
+            && self.skin.is_none()
+            && !stage.library.composite_inputs.get()
+            && !self.chains.iter().any(|chain| chain.visible && chain.remembers);
+        let limit = if independent {
+            self.footprint.limit(mvp, self.size, stage.frame.screen, stage.limit)
+        } else {
+            stage.limit
+        };
+        if limit == 0 {
+            return;
+        }
         let effect_texture = mvp * Mat4::from_scale((self.size / 2.0).extend(1.0));
         let mut draw = Draw {
             model: world,
@@ -699,20 +841,17 @@ impl Layer {
             }
             return;
         }
-        if !visible && !self.referenced {
-            return;
-        }
         let gpu = stage.library.gpu();
         let (width, height) = pixels(self.size, 1.0);
-        let canvas = || gpu.canvas(width, height, stage.limit, stage.format);
-        if self.limit != stage.limit {
-            self.limit = stage.limit;
+        let canvas = || gpu.canvas(width, height, limit, stage.format);
+        if self.limit != limit {
+            self.limit = limit;
             self.slots = vec![canvas()];
             self.kept = None;
             self.chains.iter_mut().for_each(|chain| chain.buffers.clear());
         }
         for chain in self.chains.iter_mut().filter(|chain| chain.visible) {
-            chain.prepare(stage, self.size);
+            chain.prepare(stage, self.size, limit);
         }
         let projection = if self.passthrough { draw.effect_texture } else { flat(self.size) };
         let inner = Draw { projection, ..draw.clone() };
@@ -754,6 +893,7 @@ impl Layer {
             let chain = &mut self.chains[number];
             let count = chain.moves.len();
             stage.moves.set(stage.moves.get() || chain.remembers);
+            stage.feedback.set(stage.feedback.get() || chain.remembers);
             let skipped = if steady.is_some_and(|steady| place <= steady) { chain.still } else { 0 };
             for (position, step) in chain.moves.iter_mut().enumerate().skip(skipped) {
                 let (painter, target) = match step {
@@ -908,7 +1048,7 @@ impl Chain {
         }
     }
 
-    fn prepare(&mut self, stage: &Stage<'_>, size: Vec2) {
+    fn prepare(&mut self, stage: &Stage<'_>, size: Vec2, layer_limit: u32) {
         if self.plans.iter().all(|buffer| self.buffers.contains_key(&buffer.name)) {
             return;
         }
@@ -920,7 +1060,7 @@ impl Chain {
                 None => pixels(size, buffer.scale),
             };
             let format = buffer_format(&buffer.format, stage.format);
-            let limit = shrunk(stage.limit, buffer, size);
+            let limit = shrunk(layer_limit, buffer, size);
             self.buffers.insert(buffer.name.clone(), stage.library.gpu().canvas(width, height, limit, format));
         }
     }
@@ -959,6 +1099,20 @@ impl Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proven_quad_can_be_culled_or_reduced() {
+        let simple = Footprint { bounded: true, uniform: true };
+        let size = Vec2::new(3840.0, 2160.0);
+        let screen = Vec2::new(1280.0, 720.0);
+        let mvp = flat(size);
+        assert_eq!(simple.limit(mvp, size, screen, 3840), 1472);
+        let off = Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)) * mvp;
+        assert_eq!(simple.limit(off, size, screen, 3840), 0);
+        assert_eq!(Footprint::default().limit(off, size, screen, 3840), 3840);
+        assert_eq!(Footprint { uniform: false, ..simple }.limit(mvp, size, screen, 3840), 3840);
+        assert!(simple.limit(Mat4::from_translation(Vec3::X) * mvp, size, screen, 3840) > 0);
+    }
 
     #[test]
     fn layers_are_aligned_by_the_side_they_name() {

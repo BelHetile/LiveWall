@@ -108,7 +108,7 @@ enum ObservationChange {
 
 pub enum Observed {
     Unchanged,
-    Reprobed(StagedReferences),
+    Reprobed(Box<Item>),
     Unavailable,
 }
 
@@ -366,6 +366,14 @@ fn reference_scan_batch(
     result
 }
 
+fn passive_demand(library: &crate::model::Library, build: impl FnOnce() -> ReferenceDemand) -> Option<ReferenceDemand> {
+    if !library.items.iter().any(Item::is_external) {
+        return None;
+    }
+    let demand = build();
+    (!demand.is_empty()).then_some(demand)
+}
+
 fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
     item.kind.supports_reference()
         && item.source_fingerprint().is_some_and(|expected| {
@@ -506,8 +514,17 @@ impl App {
                         .await;
                 let result = match found {
                     Ok(Ok(snapshot)) if snapshot.fingerprint == key.fingerprint => Observed::Unchanged,
-                    Ok(Ok(snapshot)) => match StagedReferences::stage(paths, vec![snapshot.path], policy).await {
-                        Ok(staged) => Observed::Reprobed(staged),
+                    Ok(Ok(snapshot)) => match StagedReferences::stage(paths.clone(), vec![snapshot.path], policy).await
+                    {
+                        Ok(staged) => {
+                            let media = tokio::task::spawn_blocking(move || {
+                                staged.publish(&paths).ok().and_then(|report| single(report, item.kind).ok())
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            media.map_or(Observed::Unavailable, |item| Observed::Reprobed(Box::new(item)))
+                        }
                         Err(_) => Observed::Unavailable,
                     },
                     _ => Observed::Unavailable,
@@ -532,8 +549,10 @@ impl App {
         if self.is_staging() || self.mutation_busy() || self.stopped {
             return;
         }
-        let demand = self.active_reference_demand();
-        let any = !demand.is_empty();
+        let Some(demand) = passive_demand(&self.library, || self.active_reference_demand()) else {
+            self.stop_reference_checks();
+            return;
+        };
         // Do not advance the scan frontier while every worker permit is
         // occupied. Reserve remaining capacity for actual active probes
         // before rotating candidate origins; viewport refill is independent.
@@ -563,13 +582,8 @@ impl App {
             active.extend(batch);
             self.request_reference_checks(&active);
         }
-        match (any, self.references.timer.is_some()) {
-            (true, false) => {
-                self.references.timer =
-                    Some(schedule_timer(CHECK_INTERVAL.as_secs_f64(), true, || Event::ReferenceTick));
-            }
-            (false, true) => self.stop_reference_checks(),
-            _ => {}
+        if self.references.timer.is_none() {
+            self.references.timer = Some(schedule_timer(CHECK_INTERVAL.as_secs_f64(), true, || Event::ReferenceTick));
         }
     }
 
@@ -669,32 +683,22 @@ impl App {
         crate::ui::reference_slot_available();
         let Some(old) = old else { return false };
         let desired = match result {
-            Observed::Unchanged if import::reference_matches(Path::new(&key.path), &key.fingerprint) => {
-                Availability::Available
-            }
-            Observed::Reprobed(staged) => {
-                let replacement = staged.publish(&self.paths).ok().and_then(|report| single(report, old.kind).ok());
-                if let Some(media) = replacement.filter(|item| {
-                    item.path == old.path
-                        && item.source_fingerprint().is_some_and(|new| new.identity == key.fingerprint.identity)
-                }) {
-                    let updated = preserve(media, &old);
+            // The worker verified this exact key. Actual decoders independently revalidate at open.
+            Observed::Unchanged => Availability::Available,
+            Observed::Reprobed(media) => {
+                if media.path == old.path
+                    && media
+                        .source_fingerprint()
+                        .is_some_and(|new| key.fingerprint.identity.accepts_observation(&new.identity))
+                {
+                    let updated = preserve(*media, &old);
                     if self.commit_reference(&old, updated, true).is_ok() {
                         return true;
                     }
                 }
                 Availability::Unavailable
             }
-            _ => {
-                // A failed observation can precede the same source returning.
-                // Only a previously validated currently matching source may be
-                // accepted cheaply; Unknown/Unavailable need the full guard.
-                if reference_source_valid(&self.paths, &old) {
-                    Availability::Available
-                } else {
-                    Availability::Unavailable
-                }
-            }
+            Observed::Unavailable => Availability::Unavailable,
         };
         let change = self.references.observe_availability(key.id, old.availability, desired);
         if change != ObservationChange::Unchanged {
@@ -1194,12 +1198,25 @@ mod tests {
             id,
             path: format!("/synthetic/{id}.png"),
             fingerprint: SourceFingerprint {
-                identity: crate::model::SourceIdentity { device: 1, inode: 2, birth: None },
+                identity: crate::model::SourceIdentity { volume: None, device: 1, inode: 2, birth: None },
                 size: 12,
                 modified: crate::model::FileTime { seconds: 100, nanoseconds: 0 },
             },
             attempt: Uuid::new_v4(),
         }
+    }
+
+    #[test]
+    fn no_references_means_no_desktop_query_or_periodic_timer() {
+        let mut library = crate::model::Library::default();
+        assert!(passive_demand(&library, || panic!("idle desktops were queried")).is_none());
+        let managed: Item = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "kind":"image", "path":"/unused/file.png", "title":"managed",
+            "added_at":"1970-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        library.items.push(managed);
+        assert!(passive_demand(&library, || panic!("managed media scheduled a reference check")).is_none());
     }
 
     #[test]

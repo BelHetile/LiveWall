@@ -104,6 +104,7 @@ impl ArtView {
 }
 
 pub struct Player {
+    menu_revision: super::revisions::Revision<super::toolbar::ScopeKey>,
     pub view: Retained<NSView>,
     art: Retained<ArtView>,
     title: Retained<NSTextField>,
@@ -148,6 +149,7 @@ impl Player {
             field.setToolTip(None);
         }
         self.next_group.setHidden(true);
+        self.menu_revision.clear();
         self.scope.setMenu(None);
         self.link.setToolTip(None);
     }
@@ -224,6 +226,7 @@ impl Player {
         let view = widgets::surface(mtm, &row, HEIGHT / 2.0, &theme.chrome, None);
         view.heightAnchor().constraintEqualToConstant(HEIGHT).setActive(true);
         return Self {
+            menu_revision: super::revisions::Revision::default(),
             view,
             art,
             title,
@@ -256,7 +259,7 @@ impl Player {
             return;
         }
         if !library.primary_scope_available {
-            let unavailable = widgets::ns("Current desktop unavailable");
+            let unavailable = widgets::ns("Waiting for a connected display");
             self.light.setContentTintColor(Some(&Light::Off.color()));
             self.status.setStringValue(&unavailable);
             self.status.setToolTip(Some(&unavailable));
@@ -336,7 +339,7 @@ impl Player {
         let name = if library.primary_scope_available {
             item.map_or_else(|| tr("No visible current wallpaper"), |item| item.title.clone())
         } else {
-            tr("Current desktop unavailable")
+            tr("Waiting for a connected display")
         };
         self.title.setStringValue(&widgets::raw(&name));
         self.title.setToolTip(Some(&widgets::raw(&name)));
@@ -352,7 +355,9 @@ impl Player {
         }
 
         let title = filter.scope.title();
-        self.scope.setMenu(Some(&scope_menu(mtm, library, filter.scope, &title, sel!(scope:), target)));
+        self.menu_revision.changed(super::toolbar::scope_key(library, filter.scope), || {
+            self.scope.setMenu(Some(&scope_menu(mtm, library, filter.scope, &title, sel!(scope:), target)));
+        });
 
         self.desktop.show(index, library.current_picture());
         self.desktop.setToolTip(Some(&widgets::raw(&name)));

@@ -1,6 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::Error;
 use crate::files::{MAX_PREVIEW_BYTES, open_regular, read_limited, read_regular};
@@ -12,8 +15,7 @@ const MAX_ENTRIES: usize = 65_536;
 const MAX_NAME: usize = 4096;
 const MAX_HEADER: usize = 16 * 1024 * 1024;
 const HEAD: usize = 64 * 1024;
-// The scene renderer keeps a package resident. Refuse unreasonable inputs
-// rather than allocating gigabytes or duplicating overlapping ranges on repack.
+// Bound both the on-disk scene reader and the fully resident editor/importer.
 pub(crate) const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -69,19 +71,7 @@ pub(crate) fn read_document(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
 fn read_one_bounded(path: &Path, name: &str, header_limit: usize, entry_limit: usize) -> Result<Vec<u8>, Error> {
     let mut file = open_regular(path)?;
     let total = file.metadata()?.len();
-    let mut head = Vec::new();
-    let entries = loop {
-        // Exponential reads are bounded independently of a large, damaged package.
-        let room = header_limit.saturating_sub(head.len());
-        if room == 0 {
-            return Err(Error::Format("the scene package header exceeds its size limit"));
-        }
-        let more = file.by_ref().take(HEAD.max(head.len()).min(room) as u64).read_to_end(&mut head)?;
-        match entries(&head) {
-            Err(Error::Truncated) if more > 0 => {}
-            found => break found?,
-        }
-    };
+    let entries = read_index(&mut file, header_limit)?;
     let wanted = key(name);
     let entry = entries.iter().rfind(|entry| key(&entry.name) == wanted);
     let entry = entry.ok_or_else(|| Error::Missing(name.to_string()))?;
@@ -95,6 +85,104 @@ fn read_one_bounded(path: &Path, name: &str, header_limit: usize, entry_limit: u
     file.seek(SeekFrom::Start(entry.start as u64))?;
     let bytes = read_limited(file.take(length as u64), length)?;
     return if bytes.len() == length { Ok(bytes) } else { Err(Error::Truncated) };
+}
+
+fn read_index(file: &mut File, header_limit: usize) -> Result<Vec<Entry>, Error> {
+    let mut head = Vec::new();
+    loop {
+        // Exponential reads are bounded independently of a large, damaged package.
+        let room = header_limit.saturating_sub(head.len());
+        if room == 0 {
+            return Err(Error::Format("the scene package header exceeds its size limit"));
+        }
+        let more = file.by_ref().take(HEAD.max(head.len()).min(room) as u64).read_to_end(&mut head)?;
+        match entries(&head) {
+            Err(Error::Truncated) if more > 0 => {}
+            found => return found,
+        }
+    }
+}
+
+// Keep the original open file for the lifetime of the scene. A rename must not switch it to an unrelated package.
+pub(crate) struct OnDisk {
+    file: RefCell<File>,
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+fn changed(metadata: &std::fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.ctime(), metadata.ctime_nsec())
+}
+
+impl OnDisk {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let mut file = open_regular(path)?;
+        let metadata = file.metadata()?;
+        let (length, modified) = (metadata.len(), metadata.modified()?);
+        if length > MAX_PACKAGE_BYTES as u64 {
+            return Err(Error::Format("the scene package exceeds the 512 MiB limit"));
+        }
+        let entries = read_index(&mut file, MAX_HEADER)?;
+        if entries.iter().any(|entry| entry.end as u64 > length) {
+            return Err(Error::Truncated);
+        }
+        let index = entries.iter().enumerate().map(|(index, entry)| (key(&entry.name), index)).collect();
+        let package = Self {
+            file: RefCell::new(file),
+            entries,
+            index,
+            length,
+            modified,
+            #[cfg(unix)]
+            changed: changed(&metadata),
+        };
+        package.verify(&package.file.borrow())?;
+        return Ok(package);
+    }
+
+    fn verify(&self, file: &File) -> Result<(), Error> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        if changed(&metadata) != self.changed {
+            return Err(Error::Format("the open scene package changed"));
+        }
+        if metadata.len() != self.length || metadata.modified()? != self.modified {
+            return Err(Error::Format("the open scene package changed"));
+        }
+        return Ok(());
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        return self.entries.iter().map(|entry| entry.name.as_str());
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        return self.index.contains_key(&key(name));
+    }
+
+    pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>, Error> {
+        let Some(index) = self.index.get(&key(name)) else { return Ok(None) };
+        let entry = &self.entries[*index];
+        let length = entry.end - entry.start;
+        if length > limit {
+            return Err(Error::Format("the scene member exceeds its size limit"));
+        }
+        let mut file = self.file.borrow_mut();
+        self.verify(&file)?;
+        file.seek(SeekFrom::Start(entry.start as u64))?;
+        let bytes = read_limited((&mut *file).take(length as u64), length)?;
+        self.verify(&file)?;
+        if bytes.len() != length {
+            return Err(Error::Truncated);
+        }
+        return Ok(Some(bytes));
+    }
 }
 
 impl Package {

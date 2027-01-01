@@ -17,7 +17,7 @@ use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKe
 use super::{Mode, UNAVAILABLE};
 use crate::app::{self, UpdateReadiness, UpdateReservation};
 use crate::i18n::{text, tr, trf};
-use crate::update_plan::{Flow, UpdateIdentity};
+use crate::update_plan::{Flow, OfferConsent, UpdateIdentity};
 
 #[path = "fresh_offer.rs"]
 mod fresh_offer;
@@ -400,7 +400,7 @@ enum Token {
 pub(super) struct Gate {
     mode: Mode,
     flow: RefCell<Flow<Token>>,
-    offer: Cell<Option<UpdateIdentity>>,
+    offer: RefCell<OfferConsent>,
     #[cfg(feature = "test-support")]
     test_ready: Cell<bool>,
 }
@@ -410,21 +410,21 @@ impl Gate {
         Rc::new(Self {
             mode,
             flow: RefCell::default(),
-            offer: Cell::new(None),
+            offer: RefCell::default(),
             #[cfg(feature = "test-support")]
             test_ready: Cell::new(true),
         })
     }
 
     pub fn begin(&self) {
-        self.offer.set(None);
+        self.offer.borrow_mut().replace(None);
         let left = self.flow.borrow_mut().begin();
         release(left);
     }
 
     /// The check is over. Whatever it held back goes on, also after an error or a cancelled download.
     pub fn finish(&self) {
-        self.offer.set(None);
+        self.offer.borrow_mut().replace(None);
         let held = self.flow.borrow_mut().finish();
         release(held);
     }
@@ -448,9 +448,10 @@ impl Gate {
 
     /// Sparkle asks this for every offer it is going to show.
     pub fn validate_offer(&self, item: &AnyObject) -> Result<(), &'static str> {
-        self.offer.set(None);
+        self.offer.borrow_mut().replace(None);
         if self.product_install() {
-            self.offer.set(Some(self.identity(item)?));
+            let identity = self.identity(item)?;
+            self.offer.borrow_mut().replace(Some(identity));
         }
         Ok(())
     }
@@ -509,8 +510,14 @@ impl Gate {
                 Token::Disposable
             }
             _ => {
-                let identity = self.offer.get().ok_or(INVALID_BUILD)?;
-                Token::App(app::reserve_update(identity).map_err(UpdateReadiness::message)?)
+                let identity = self.offer.borrow().authorized().ok_or(RESUMED)?;
+                let token = app::reserve_update(identity).map_err(UpdateReadiness::message)?;
+                if self.offer.borrow().authorized() != Some(identity) {
+                    app::release_update(token);
+                    return Err(RESUMED);
+                }
+                self.offer.borrow_mut().replace(None);
+                Token::App(token)
             }
         };
         self.flow.borrow_mut().hold(token);
@@ -749,6 +756,17 @@ impl UserDriver {
             reply.call((DISMISS,));
             return;
         };
+        let ticket = if gate.product_install() {
+            let ticket = gate.identity(item).ok().and_then(|identity| gate.offer.borrow().presented(identity));
+            if ticket.is_none() {
+                reply.call((SKIP,));
+                warning(INVALID_BUILD);
+                return;
+            }
+            ticket
+        } else {
+            None
+        };
         let information_only: bool = unsafe { msg_send![item, isInformationOnlyUpdate] };
         let offered = item.retain();
         let reply = reply.copy();
@@ -771,7 +789,8 @@ impl UserDriver {
             };
             // The question runs the event loop, the check can have ended meanwhile.
             if gate.flow.borrow().current(generation) {
-                reply.call((choice,));
+                let accepted = choice != INSTALL || ticket.is_none_or(|ticket| gate.offer.borrow_mut().approve(ticket));
+                reply.call((if accepted { choice } else { SKIP },));
             }
         });
         unsafe {
@@ -789,6 +808,11 @@ impl UserDriver {
         };
         let mut note = READY_NOTE;
         if gate.product_install() {
+            if gate.offer.borrow().authorized().is_none() {
+                reply.call((SKIP,));
+                warning(RESUMED);
+                return;
+            }
             match gate.reserve() {
                 Ok(()) => return reply.call((INSTALL,)),
                 Err(reason) => note = reason,

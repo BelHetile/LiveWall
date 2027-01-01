@@ -226,8 +226,16 @@ struct Move {
     kind: ItemKind,
     leaf: String,
     from_private: bool,
-    stamp: Stamp,
+    #[serde(deserialize_with = "present_stamp_field")]
+    stamp: Option<Stamp>,
 }
+
+// An explicit null records verified absence. A truncated older journal without
+// this field must never turn lost evidence into permission to skip a file.
+fn present_stamp_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stamp>, D::Error> {
+    Option::<Stamp>::deserialize(d)
+}
+
 impl Move {
     fn name(&self) -> io::Result<CString> {
         let leaf = Path::new(&self.leaf);
@@ -324,17 +332,17 @@ impl Plan {
         let mut moves = Vec::with_capacity(changes.len());
         for &(index, from_private) in &changes {
             let item = &next.items[index];
-            let source = paths.managed_item_path(item, Visibility::from(from_private))?;
+            let source = paths.managed_item_location(item, Visibility::from(from_private))?;
             let leaf = source
                 .file_name()
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or_else(|| invalid("privacy relocation filename missing"))?
                 .to_owned();
             let name = CString::new(leaf.as_str()).map_err(io::Error::other)?;
-            let stamp = dirs
-                .side(from_private)
-                .child(&name, item.kind)?
-                .ok_or_else(|| invalid("privacy relocation source missing"))?;
+            let stamp = dirs.side(from_private).child(&name, item.kind)?;
+            if stamp.is_some() && paths.managed_item_path(item, Visibility::from(from_private))? != source {
+                return Err(invalid("privacy relocation source changed"));
+            }
             if !dirs.side(!from_private).absent(&name, item.kind)? {
                 return Err(invalid("privacy relocation destination occupied"));
             }
@@ -347,6 +355,9 @@ impl Plan {
                 .to_str()
                 .ok_or_else(|| invalid("invalid privacy relocation destination"))?
                 .clone_into(&mut next.items[index].path);
+            if entry.stamp.is_none() {
+                next.items[index].availability = crate::model::Availability::Unavailable;
+            }
         }
         let plan = Self {
             version: VERSION,
@@ -362,6 +373,9 @@ impl Plan {
         plan.validate_manifest(before, false, &dirs)?;
         plan.validate_manifest(next, true, &dirs)?;
         Ok(Some(plan))
+    }
+    pub(crate) fn missing(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.moves.iter().filter(|entry| entry.stamp.is_none()).map(|entry| entry.id)
     }
     pub(crate) fn ids(&self) -> Vec<ItemId> {
         self.moves.iter().map(|entry| entry.id).collect()
@@ -385,7 +399,7 @@ impl Plan {
             entry.name()?;
             if !ids.insert(entry.id)
                 || !leaves.insert(&entry.leaf)
-                || entry.stamp.identity.device != dirs.public.id.device
+                || entry.stamp.is_some_and(|stamp| stamp.identity.device != dirs.public.id.device)
             {
                 return Err(invalid("ambiguous privacy relocation journal entries"));
             }
@@ -451,7 +465,7 @@ impl Plan {
             self.validate_manifest(after, true, &dirs)?;
             for entry in &self.moves {
                 let name = entry.name()?;
-                if dirs.side(entry.from_private).child(&name, entry.kind)? != Some(entry.stamp)
+                if dirs.side(entry.from_private).child(&name, entry.kind)? != entry.stamp
                     || !dirs.side(!entry.from_private).absent(&name, entry.kind)?
                 {
                     return Err(invalid("privacy relocation proof changed before staging"));
@@ -534,8 +548,12 @@ fn move_exact(from: &Directory, to: &Directory, entry: &Move) -> io::Result<()> 
     from.verify()?;
     to.verify()?;
     let name = entry.name()?;
-    if from.id == to.id || from.child(&name, entry.kind)? != Some(entry.stamp) || !to.absent(&name, entry.kind)? {
+    if from.id == to.id || from.child(&name, entry.kind)? != entry.stamp || !to.absent(&name, entry.kind)? {
         return Err(invalid("privacy relocation source or destination changed"));
+    }
+    if entry.stamp.is_none() {
+        // Metadata-only relocation: both exact owned leaves were verified absent.
+        return Ok(());
     }
     if unsafe {
         libc::renameatx_np(from.file.as_raw_fd(), name.as_ptr(), to.file.as_raw_fd(), name.as_ptr(), libc::RENAME_EXCL)
@@ -545,7 +563,7 @@ fn move_exact(from: &Directory, to: &Directory, entry: &Move) -> io::Result<()> 
     }
     from.verify()?;
     to.verify()?;
-    if !from.absent(&name, entry.kind)? || to.child(&name, entry.kind)? != Some(entry.stamp) {
+    if !from.absent(&name, entry.kind)? || to.child(&name, entry.kind)? != entry.stamp {
         return Err(invalid("privacy relocation inode changed during rename"));
     }
     Ok(())
@@ -568,7 +586,7 @@ fn verify_staged(journal: &Journal, dirs: &Directories, stage: &Directory) -> io
     verify_stage_contents(&journal.plan, stage)?;
     for entry in &journal.plan.moves {
         let name = entry.name()?;
-        if stage.child(&name, entry.kind)? != Some(entry.stamp)
+        if stage.child(&name, entry.kind)? != entry.stamp
             || !dirs.public.absent(&name, entry.kind)?
             || !dirs.private.absent(&name, entry.kind)?
         {
@@ -604,10 +622,13 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
         let mut found = None;
         for dir in [Some(wanted), Some(other), stage.as_ref()].into_iter().flatten() {
             if let Some(stamp) = dir.child(&name, entry.kind)?
-                && (stamp != entry.stamp || found.replace(dir).is_some())
+                && (Some(stamp) != entry.stamp || found.replace(dir).is_some())
             {
                 return Err(invalid("ambiguous privacy relocation media retained"));
             }
+        }
+        if entry.stamp.is_none() {
+            continue;
         }
         let found = found.ok_or_else(|| invalid("privacy relocation authoritative media missing"))?;
         if found.id != wanted.id {
@@ -624,7 +645,7 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
     dirs.sync(stage.as_ref())?;
     for entry in &plan.moves {
         let name = entry.name()?;
-        if dirs.side(entry.private(committed)).child(&name, entry.kind)? != Some(entry.stamp)
+        if dirs.side(entry.private(committed)).child(&name, entry.kind)? != entry.stamp
             || !dirs.side(!entry.private(committed)).absent(&name, entry.kind)?
             || stage.as_ref().is_some_and(|stage| !stage.absent(&name, entry.kind).unwrap_or(false))
         {
@@ -671,6 +692,48 @@ mod tests {
         library.placement.default.item = Some(id);
         control.commit(&paths.library_file(), &library).unwrap();
         Fixture { _temp: temp, control, paths, owner, library, id, source }
+    }
+
+    #[test]
+    fn initially_missing_private_media_can_finish_without_creating_a_public_file() {
+        let f = fixture(true);
+        fs::remove_file(&f.source).unwrap();
+        let mut next = f.library.clone();
+        assert_eq!(next.move_items(&[f.id], None), 1);
+        let plan = Plan::prepare(&f.paths, &f.library, &mut next, f.owner).unwrap().unwrap();
+        let prepared = plan.begin(&f.control, &f.paths, &f.library, &next, f.owner).unwrap();
+        f.control
+            .commit_checked(&f.paths.library_file(), &next, || {
+                prepared.verify(&f.control, &f.paths, &f.library, &next, f.owner)
+            })
+            .unwrap();
+        recover(&f.control, &f.paths, &next, f.owner).unwrap();
+        assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+        assert_eq!(f.control.transaction_manifest().unwrap().items[0].id, f.id);
+        assert!(f.library.is_private_id(f.id) && !next.is_private_id(f.id));
+        assert!(!f.source.exists() && !Path::new(&next.items[0].path).exists());
+    }
+
+    #[test]
+    fn missing_media_can_move_as_a_record_but_reappearing_bytes_are_never_claimed() {
+        let f = fixture(false);
+        fs::remove_file(&f.source).unwrap();
+        let mut next = f.library.clone();
+        let folder = next.create_folder("Vault".into());
+        next.set_folder_flags(folder, Some(true), Some(true));
+        next.move_items(&[f.id], Some(folder));
+        let plan = Plan::prepare(&f.paths, &f.library, &mut next, f.owner).unwrap().unwrap();
+        assert_eq!(plan.missing().collect::<Vec<_>>(), vec![f.id]);
+        let mut incomplete = serde_json::to_value(&plan.moves[0]).unwrap();
+        incomplete.as_object_mut().unwrap().remove("stamp");
+        assert!(serde_json::from_value::<Move>(incomplete).is_err());
+        let prepared = plan.begin(&f.control, &f.paths, &f.library, &next, f.owner).unwrap();
+        prepared.verify(&f.control, &f.paths, &f.library, &next, f.owner).unwrap();
+        fs::write(&f.source, b"returned").unwrap();
+        assert!(prepared.verify(&f.control, &f.paths, &f.library, &next, f.owner).is_err());
+        assert!(recover(&f.control, &f.paths, &f.library, f.owner).is_err());
+        assert_eq!(fs::read(&f.source).unwrap(), b"returned");
+        assert!(!Path::new(&next.items[0].path).exists());
     }
 
     #[test]

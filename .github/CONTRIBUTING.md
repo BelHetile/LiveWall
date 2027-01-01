@@ -22,10 +22,8 @@ You need an Apple Silicon Mac with macOS 15 or newer, the Command Line Tools (`x
 ./scripts/build.sh --install   # also copy to /Applications and launch
 ```
 
-Both install paths stage and validate the app before replacing the old version. If LiveWall cannot quit cleanly,
-installation stops. In a failed replacement, the old copy is restored; interruption by a power loss or SIGKILL
-during the move may leave a recovery copy in a hidden `.LiveWall.install.*` directory under Applications.
-If that occurs, inspect and recover `Previous.app` before removing the stale installer lock or retrying.
+Both ways of installing check the app before they replace the old version. If an installation was interrupted, run it
+again. If it names a folder it cannot sort out, keep that folder: the previous copy may be in it.
 
 The workspace has six crates:
 
@@ -40,55 +38,86 @@ The workspace has six crates:
 
 ## Tests
 
-Safe, native CI checks on macOS (do not launch LiveWall or change the desktop):
+Portable checks do not launch the app. Use `--locked` everywhere; CI records `LIVEWALL_QA_SEED` so generated cases can
+be replayed. A compiled or skipped native test is not a runtime pass.
 
 ```bash
 cargo fmt --all --check
+cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl -- --test-threads=1
+python3 -B scripts/e2e-contract-test.py -v
+```
+
+The full portable command requires Unix sockets (including the CLI integration test); a Windows cross-target Clippy
+pass only typechecks the macOS code. On an Apple Silicon Mac, also run:
+
+```bash
 cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
-cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
-cargo test --locked -p livewall --features test-support --tests --no-run
-bash scripts/test-install.sh                       # fake bundles and mocks; no Applications writes
+cargo test --workspace --locked --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli
+cargo test --locked -p livewall-scene --test format_variants
+bash scripts/test-install.sh
+bash scripts/test-sparkle.sh
 ```
 
-On Linux, use the portable protocol, parser, CLI and core suite:
+**Desktop gate.** Build runs the actual installed release in a fresh logged-in macOS 15 and 26 runner. The app has its
+ordinary bundle, data directory and socket. For each fixture the test requires the expected current ID, a ready active
+window and the expected pixels in the OS capture, including after relaunch. A second Space has to be created and
+observed; a gray-ramp video distinguishes continuing from restarting. Refused capture, a missing session or a missing
+fixture fails the gate. This is not a test of a physical second monitor, independent Lock Screen or battery life.
+
+Reproduce on a fresh disposable logged-in Mac **only** (the script refuses existing LiveWall installs, preferences or
+profiles). It uses the real desktop, creates a Space, installs into Applications, captures the screen and leaves the
+disposable evidence in place. Never use your personal login. It needs FFmpeg and macOS Screen Recording and
+Accessibility permissions for the runner. Do not weaken the assertions to accommodate an unprovisioned runner.
 
 ```bash
-cargo test --locked -p livewall-core-tests -p livewall-proto -p livewall-workshop -p lwctl
+python3 scripts/e2e-desktop.py --disposable-mac desktop
 ```
 
-The opt-in end-to-end suites launch the real app and may change your desktop, hotkeys or other system state.
-Run one test process at a time in a **disposable, logged-in macOS user account**, not regular CI or your
-personal session. Quit any other LiveWall first. Generate local fixtures with `bash scripts/fixtures.sh` (FFmpeg);
-the media suite also expects `yt-dlp` and `deno`. See [the native user QA matrix](QA_USER.md) for safety limits.
+The four native Rust suites run separately and sequentially on fresh runners. They exercise IPC, real window state,
+media and hotkeys. A temporary app profile does not isolate global shortcuts, playback, login items or desktop
+pictures. In a separate disposable logged-in session with no other LiveWall:
 
 ```bash
-LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_desktop -- --test-threads=1
-LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_hotkeys -- --test-threads=1
-LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_media -- --test-threads=1
-LW_E2E=1 cargo test --locked -p livewall --features test-support --test e2e_ipc -- --test-threads=1
-cargo test --locked -p livewall --features test-support --test e2e_ipc -- --ignored --test-threads=1
-cargo test --locked -p livewall --features test-support --test e2e_wallpaper_tint -- --ignored --test-threads=1
-cargo test --locked -p livewall --features test-support --test e2e_adaptive_fps -- --ignored --test-threads=1
+bash scripts/fixtures.sh
+for suite in e2e_desktop e2e_hotkeys e2e_ipc e2e_media; do
+  LW_E2E=1 cargo test --locked -p livewall --features test-support --test "$suite" -- --include-ignored --test-threads=1
+done
 ```
 
-Separate test data and socket paths do not isolate macOS desktop, login items, privacy settings, system audio
-or global shortcuts. Do not use personal media or a real Steam account in automated runs. A compiled or skipped
-E2E test is not a native runtime pass.
-
-The scene crate can check itself against the wallpapers you have subscribed to. The test unpacks and draws every one
-of them; it does nothing without these paths:
+**Scheduled upgrade matrix.** Each case gets a separate fresh Mac. The published v2.3.0/107 archive is checked
+against its tagged checksum and installed executable identity. Exercise normal quit, killed process, active video,
+empty, damaged and linked profiles. Valid item IDs and the active wallpaper survive; corrupt manifests are retained
+for recovery, not silently counted as recovered records. The test only interrupts its identified disposable process.
+For local reproduction, supply an already verified unpacked release and one case:
 
 ```bash
-LW_WE_WORKSHOP=…/steamapps/workshop/content/431960 \
-LW_WE_ASSETS=…/steamapps/common/wallpaper_engine/assets \
-cargo test --release -p livewall-scene --test workshop
+python3 scripts/e2e-desktop.py --disposable-mac upgrade --old-app /absolute/path/LiveWall.app --case video
 ```
 
-To run a development build without touching your own library:
+**In-app updates.** The scheduled matrix builds full-product staging with disposable signatures and an exact loopback
+feed, and operates the normal Sparkle controls (success, Command-Q, process interruption, damaged body, dropped
+download). It verifies the installed executable, retained library/media, real restart where required, and a subsequent
+mutation. No production key, system trust changes or update-gate override. The staging renderer is inert: visual
+playback **across a production update** is a separate release check; passing the ordinary desktop suite cannot prove it.
+The private staging directories are not uploaded. Ordinary and scheduled workflows have bounded time; release jobs
+do not restore build caches or include test fixtures in the app.
+
+**Bounds and comparisons.** The portable artwork suite checks per-refresh work and retention against the production
+batch/demand caps, independent of CPU speed. It measures projected row lookups, not file-system probes or CPU time.
+The seeded format tests exercise bounded inputs; they do not prove all parsers or allocations are safe for arbitrary
+input. For comparisons use the existing native benchmark guards, the same Mac, OS, power source, display settings,
+synthetic media and cold/warm conditions. Run once from each revision with its own signed build, then compare:
 
 ```bash
-LIVEWALL_DATA_DIR=/tmp/lw LIVEWALL_SOCKET=/tmp/lw.sock cargo run -p livewall --bin LiveWall
+python3 scripts/e2e-performance.py --measure /absolute/new-before.tsv
+# In the second checkout with its own build and the same benchmark protocol:
+python3 scripts/e2e-performance.py --measure /absolute/new-after.tsv
+python3 scripts/e2e-performance.py --compare /absolute/new-before.tsv /absolute/new-after.tsv
 ```
+
+The comparison reports median process CPU and RSS plus whole-machine battery discharge watts if exposed, never watts
+attributed solely to LiveWall. No change of power settings or privilege elevation. Charging/AC, incomplete and mixed
+states are not used to invent energy deltas. For manual, privacy and system-state coverage see [native QA](QA_USER.md).
 
 ## Authorized pull requests
 

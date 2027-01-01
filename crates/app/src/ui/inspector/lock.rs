@@ -53,7 +53,7 @@ impl Revision {
         Self {
             id: item.id,
             path: item.path.clone(),
-            modified: item.modified,
+            modified: item.changed_at(),
             source: item.source_fingerprint,
             properties: item.properties.clone(),
             managed: (!item.reference).then(|| super::super::preview_geometry::managed_stamp(&item.path)).flatten(),
@@ -236,6 +236,7 @@ pub struct Panel {
     image: Retained<NSImageView>,
     state: Retained<NSTextField>,
     identity_warning: Retained<NSTextField>,
+    kept: Retained<NSStackView>,
     help: Retained<NSTextField>,
     progress: Retained<NSTextField>,
     follow: Retained<NSButton>,
@@ -309,22 +310,33 @@ fn sample_strip(mtm: MainThreadMarker, target: &AnyObject) -> ([Thumb; COUNT], R
     (thumbs, samples_row)
 }
 
-fn identity_warning_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let label = widgets::label(mtm, "", 11.0, &Weight::Medium, &NSColor::systemOrangeColor());
+fn wrapped(mtm: MainThreadMarker, text: &str, weight: &Weight, color: &NSColor) -> Retained<NSTextField> {
+    let label = widgets::label(mtm, text, 11.0, weight, color);
     label.setMaximumNumberOfLines(0);
     label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-    label.setHidden(true);
     label
+}
+
+/// Shown while the Lock Screen keeps a wallpaper of macOS.
+fn kept_wallpaper(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSStackView> {
+    let note = "The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.";
+    let note = wrapped(mtm, note, &Weight::Regular, &NSColor::secondaryLabelColor());
+    let replace = widgets::button(mtm, "Replace macOS Wallpaper", Some("photo"), sel!(replaceSystemWallpaper:), target);
+    let kept = widgets::stack(mtm, &[&note, &replace], true, 6.0);
+    kept.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
+    note.widthAnchor().constraintEqualToAnchor(&kept.widthAnchor()).setActive(true);
+    kept.setHidden(true);
+    kept
 }
 
 impl Panel {
     pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Self {
         let state = widgets::label(mtm, "", 13.0, &Weight::Semibold, &NSColor::labelColor());
-        let identity_warning = identity_warning_label(mtm);
+        let identity_warning = wrapped(mtm, "", &Weight::Medium, &NSColor::systemOrangeColor());
+        identity_warning.setHidden(true);
+        let kept = kept_wallpaper(mtm, target);
         let (image, clock) = preview_controls(mtm);
-        let help = widgets::label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
-        help.setMaximumNumberOfLines(0);
-        help.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        let help = wrapped(mtm, "", &Weight::Regular, &NSColor::secondaryLabelColor());
         let progress = widgets::label(mtm, "", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
         progress.setMaximumNumberOfLines(2);
         let follow = widgets::button(mtm, "Follow Desktop Preview", Some("link"), sel!(lockFollowSelected:), target);
@@ -363,6 +375,7 @@ impl Panel {
             &[
                 &state,
                 &identity_warning,
+                &kept,
                 &image,
                 &clock,
                 &help,
@@ -378,7 +391,7 @@ impl Panel {
             7.0,
         );
         view.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
-        for child in [&*image as &NSView, &identity_warning, &help, &row, &progress] {
+        for child in [&*image as &NSView, &identity_warning, &kept, &help, &row, &progress] {
             child.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()).setActive(true);
             child.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()).setActive(true);
         }
@@ -388,6 +401,7 @@ impl Panel {
             image,
             state,
             identity_warning,
+            kept,
             help,
             progress,
             follow,
@@ -451,6 +465,7 @@ impl Panel {
         self.identity_warning.setStringValue(&widgets::raw(""));
         self.identity_warning.setToolTip(None);
         self.identity_warning.setHidden(true);
+        self.kept.setHidden(true);
         self.help.setStringValue(&widgets::raw(""));
         self.time.setStringValue(&widgets::raw(""));
         for thumb in &mut self.thumbs {
@@ -481,6 +496,7 @@ impl Panel {
         self.identity_warning.setStringValue(&text);
         self.identity_warning.setToolTip(Some(&text));
         self.identity_warning.setHidden(false);
+        self.kept.setHidden(!app::with(|app| app.keeps_macos_wallpaper()).unwrap_or(false));
     }
 
     pub fn sync(&mut self, library: &Library, item: &Item, active: bool, current_time: Option<f64>) {

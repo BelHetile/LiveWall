@@ -213,6 +213,8 @@ enum WorkshopCommand {
     Download {
         #[arg(help = "Workshop link or item number")]
         item: String,
+        #[arg(long, help = "Download another copy without replacing the existing wallpaper")]
+        again: bool,
         #[arg(long)]
         consent: bool,
         #[arg(long, help = "Destination public folder ID; omit to keep unfiled")]
@@ -947,8 +949,8 @@ fn build_request(command: Command) -> Result<Request, String> {
             WorkshopCommand::Search { text, kind, category, sort, mature, page } => {
                 Request::WorkshopSearch { text: text.join(" "), kind, category, sort, mature, page }
             }
-            WorkshopCommand::Download { item, consent, folder, .. } => {
-                Request::WorkshopDownload { item, consent, folder }
+            WorkshopCommand::Download { item, consent, again, folder, .. } => {
+                Request::WorkshopDownload { item, consent, again, folder }
             }
             WorkshopCommand::Files { folder, consent, .. } => {
                 let folder = folder.map(|folder| std::path::absolute(&folder).unwrap_or(folder));
@@ -1559,12 +1561,22 @@ mod tests {
         assert!(
             matches!(tagged, Request::WorkshopSearch { category, sort: WorkshopSort::Updated, .. } if category == "Pixel art")
         );
-        let download = Request::WorkshopDownload { item: "3263183365".into(), consent: true, folder: None };
+        let download =
+            Request::WorkshopDownload { item: "3263183365".into(), consent: true, again: false, folder: None };
         assert_eq!(
             request(&["workshop", "download", "3263183365", "--folder", "folder"]),
-            Request::WorkshopDownload { item: "3263183365".into(), consent: false, folder: Some("folder".into()) }
+            Request::WorkshopDownload {
+                item: "3263183365".into(),
+                consent: false,
+                again: false,
+                folder: Some("folder".into())
+            }
         );
         assert_eq!(request(&["workshop", "download", "3263183365", "--consent"]), download);
+        assert!(matches!(
+            request(&["workshop", "download", "3263183365", "--again"]),
+            Request::WorkshopDownload { again: true, .. }
+        ));
         assert_eq!(request(&["workshop", "sign-out"]), Request::WorkshopSignOut);
     }
 

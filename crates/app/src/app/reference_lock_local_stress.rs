@@ -25,7 +25,7 @@ fn source(value: u64, availability: Availability, external: bool) -> Item {
     if external {
         entry.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: value, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: value, birth: None },
                 size: 1,
                 modified: FileTime { seconds: 1, nanoseconds: 1 },
             },

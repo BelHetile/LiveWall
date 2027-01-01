@@ -4,7 +4,7 @@ use crate::Error;
 use crate::shader::token::{Kind, Place, Token};
 use crate::shader::types::Type;
 
-const MAX_DEPTH: usize = 200;
+const MAX_DEPTH: usize = 40;
 const QUALIFIERS: &[&str] = &[
     "const",
     "static",
@@ -50,6 +50,29 @@ pub enum Expr {
 pub struct Node {
     pub expr: Expr,
     pub place: Place,
+    height: usize,
+}
+
+impl Node {
+    fn new(expr: Expr, place: Place) -> Result<Self, Error> {
+        let tallest = |nodes: &[Node]| nodes.iter().map(|node| node.height).max().unwrap_or(0);
+        let height = 1 + match &expr {
+            Expr::Unary(_, node) | Expr::Step { target: node, .. } | Expr::Member(node, _) => node.height,
+            Expr::Binary(_, left, right) | Expr::Assign(_, left, right) | Expr::Index(left, right) => {
+                left.height.max(right.height)
+            }
+            Expr::Choose(test, left, right) => test.height.max(left.height).max(right.height),
+            Expr::Construct(kind, nodes) => {
+                tallest(nodes).max(kind.sizes.iter().flatten().map(|node| node.height).max().unwrap_or(0))
+            }
+            Expr::Call(_, nodes) | Expr::List(nodes) | Expr::Comma(nodes) => tallest(nodes),
+            _ => 0,
+        };
+        if height > MAX_DEPTH {
+            return Err(place.error("the expression is too deeply nested"));
+        }
+        return Ok(Self { expr, place, height });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +239,9 @@ impl Parser {
     fn sizes(&mut self) -> Result<Vec<Option<Node>>, Error> {
         let mut sizes = Vec::new();
         while self.accept("[") {
+            if sizes.len() >= MAX_DEPTH {
+                return Err(self.place().error("the array has too many dimensions"));
+            }
             sizes.push(if self.sees("]") { None } else { Some(self.expression()?) });
             self.expect("]")?;
         }
@@ -345,6 +371,10 @@ impl Parser {
     }
 
     fn initializer(&mut self) -> Result<Node, Error> {
+        return self.deeper(Self::initializer_inner);
+    }
+
+    fn initializer_inner(&mut self) -> Result<Node, Error> {
         let place = self.place();
         if !self.accept("{") {
             return self.assignment();
@@ -356,7 +386,7 @@ impl Parser {
                 self.expect(",")?;
             }
         }
-        return Ok(Node { expr: Expr::List(items), place });
+        return Node::new(Expr::List(items), place);
     }
 
     fn block(&mut self) -> Result<Vec<Statement>, Error> {
@@ -378,7 +408,7 @@ impl Parser {
     }
 
     fn deeper<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        if self.depth > MAX_DEPTH {
+        if self.depth >= MAX_DEPTH {
             return Err(self.place().error("the code is nested too deeply"));
         }
         self.depth += 1;
@@ -525,7 +555,7 @@ impl Parser {
         while self.accept(",") {
             items.push(self.assignment()?);
         }
-        return Ok(Node { expr: Expr::Comma(items), place });
+        return Node::new(Expr::Comma(items), place);
     }
 
     fn assignment(&mut self) -> Result<Node, Error> {
@@ -551,7 +581,7 @@ impl Parser {
             };
             parser.at += 1;
             let value = parser.assignment()?;
-            return Ok(Node { expr: Expr::Assign(operator, Box::new(target), Box::new(value)), place });
+            return Node::new(Expr::Assign(operator, Box::new(target), Box::new(value)), place);
         });
     }
 
@@ -564,7 +594,7 @@ impl Parser {
         let then = self.assignment()?;
         self.expect(":")?;
         let other = self.assignment()?;
-        return Ok(Node { expr: Expr::Choose(Box::new(condition), Box::new(then), Box::new(other)), place });
+        return Node::new(Expr::Choose(Box::new(condition), Box::new(then), Box::new(other)), place);
     }
 
     fn operator(&self) -> Option<(&'static str, u8)> {
@@ -594,7 +624,7 @@ impl Parser {
             let place = self.place();
             self.at += 1;
             let right = self.binary(strength)?;
-            left = Node { expr: Expr::Binary(symbol, Box::new(left), Box::new(right)), place };
+            left = Node::new(Expr::Binary(symbol, Box::new(left), Box::new(right)), place)?;
         }
         return Ok(left);
     }
@@ -605,13 +635,13 @@ impl Parser {
             for symbol in ["-", "+", "!", "~"] {
                 if parser.accept(symbol) {
                     let value = parser.unary()?;
-                    return Ok(Node { expr: Expr::Unary(symbol, Box::new(value)), place });
+                    return Node::new(Expr::Unary(symbol, Box::new(value)), place);
                 }
             }
             for (symbol, up) in [("++", true), ("--", false)] {
                 if parser.accept(symbol) {
                     let target = Box::new(parser.unary()?);
-                    return Ok(Node { expr: Expr::Step { up, prefix: true, target }, place });
+                    return Node::new(Expr::Step { up, prefix: true, target }, place);
                 }
             }
             let cast = parser.sees("(") && parser.is_type(1) && parser.peek(2).is_some_and(|next| next.is(")"));
@@ -620,7 +650,7 @@ impl Parser {
                 let kind = parser.type_name()?;
                 parser.expect(")")?;
                 let value = parser.unary()?;
-                return Ok(Node { expr: Expr::Construct(kind, vec![value]), place });
+                return Node::new(Expr::Construct(kind, vec![value]), place);
             }
             return parser.postfix();
         });
@@ -652,7 +682,7 @@ impl Parser {
         if self.is_type(0) {
             let kind = self.type_name()?;
             let arguments = self.arguments()?;
-            return Ok(Node { expr: Expr::Construct(kind, arguments), place });
+            return Node::new(Expr::Construct(kind, arguments), place);
         }
         let Some(token) = self.peek(0).cloned() else {
             return Err(place.error("the expression is not finished"));
@@ -666,7 +696,7 @@ impl Parser {
             Kind::Word(word) => Expr::Name(word),
             Kind::Symbol(symbol) => return Err(place.error(&format!("unexpected “{symbol}”"))),
         };
-        return Ok(Node { expr, place });
+        return Node::new(expr, place);
     }
 
     fn postfix(&mut self) -> Result<Node, Error> {
@@ -686,7 +716,7 @@ impl Parser {
             } else {
                 return Ok(value);
             };
-            value = Node { expr, place };
+            value = Node::new(expr, place)?;
         }
     }
 }
@@ -737,6 +767,17 @@ mod tests {
         assert_eq!(flags, [(true, false), (true, true), (false, true)]);
         assert_eq!(unit.functions[0].parameters[2].kind.sizes.len(), 1);
         assert!(unit.functions[1].parameters.is_empty());
+    }
+
+    #[test]
+    fn a_flat_chain_has_a_bounded_expression_height() {
+        let place = Place { file: "arithmetic".into(), line: 1 };
+        let number = || Node::new(Expr::Integer(1), place.clone()).unwrap();
+        let mut sum = number();
+        for _ in 1..MAX_DEPTH {
+            sum = Node::new(Expr::Binary("+", Box::new(sum), Box::new(number())), place.clone()).unwrap();
+        }
+        assert!(Node::new(Expr::Member(Box::new(sum), "x".into()), place).is_err());
     }
 
     #[test]

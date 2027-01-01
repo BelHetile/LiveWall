@@ -203,7 +203,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
                 let source = ui.library.position(id).and_then(|index| ui.library.items.get(index))?;
-                Some((source.path.clone(), source.modified))
+                Some((source.path.clone(), source.changed_at()))
             });
             let Some((path, modified)) = expected else {
                 return;
@@ -297,14 +297,9 @@ fn rename(mtm: MainThreadMarker, id: ItemId) {
         if response != NSAlertFirstButtonReturn {
             return;
         }
-        let name = name.stringValue().to_string().trim().to_owned();
-        if name.is_empty()
-            || name.chars().count() > 128
-            || name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-        {
-            dialogs::notice(
-                "Enter a wallpaper name of 1 to 128 characters without control characters or path separators.",
-            );
+        let name = name.stringValue().to_string();
+        if !crate::model::valid_wallpaper_title(&name) {
+            dialogs::notice(crate::model::WALLPAPER_TITLE_HINT);
             return;
         }
         let original = title.clone();

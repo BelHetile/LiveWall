@@ -254,32 +254,14 @@ impl Engine {
         self.display = Display::main(self.mtm);
         self.topology = self.cgs.topology(&self.display.uuid);
         self.multi_live.refresh(self.cgs.can_pin());
-        if !self.suspend_native_if_typed(library) {
-            self.desktop.set_native_gate(self.multi_live.native_gate());
-        }
-        self.reconcile(library, playback, None, &HashMap::new());
-        self.give_pictures_back();
-    }
-
-    /// While the app does not set the picture of macOS, the user has the one he had before.
-    fn give_pictures_back(&mut self) {
-        if self.multi_live.attended() && self.desktop.owes_originals(!self.desktop.native_suspended()) {
-            self.restore_desktop();
-        }
+        self.desktop.set_native_gate(self.multi_live.native_gate());
+        self.reapply(library, playback, None);
+        self.desktop.restore_others(self.mtm, || self.multi_live.look(self.mtm));
     }
 
     /// The picture of macOS stays as it is until the next `sync`.
     pub(crate) fn suspend_native(&mut self) {
         self.desktop.set_native_gate(None);
-    }
-
-    /// The picture of macOS follows the wallpapers of desktops. While one is chosen for a display it is left alone.
-    fn suspend_native_if_typed(&mut self, library: &Library) -> bool {
-        let typed = self.multi_live.places().any(|place| place.scope.uses_typed_binding(library));
-        if typed {
-            self.suspend_native();
-        }
-        typed
     }
 
     fn close_all(&mut self) {
@@ -307,29 +289,6 @@ impl Engine {
     }
 
     pub(crate) fn reapply_scoped(
-        &mut self,
-        library: &Library,
-        playback: &Playback,
-        transition: Option<&transition::ResolvedTransition>,
-        scoped: &HashMap<String, transition::ResolvedTransition>,
-    ) {
-        self.suspend_native_if_typed(library);
-        self.reconcile(library, playback, transition, scoped);
-    }
-
-    /// After a wallpaper was chosen for a display or taken back. The system picture is left alone.
-    pub(crate) fn reapply_typed(
-        &mut self,
-        library: &Library,
-        playback: &Playback,
-        transition: &transition::ResolvedTransition,
-    ) {
-        self.suspend_native();
-        self.reconcile(library, playback, Some(transition), &HashMap::new());
-        self.give_pictures_back();
-    }
-
-    fn reconcile(
         &mut self,
         library: &Library,
         playback: &Playback,

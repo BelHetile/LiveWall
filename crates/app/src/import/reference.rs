@@ -43,13 +43,14 @@ fn file_time(time: SystemTime) -> Option<FileTime> {
     };
 }
 
-fn fingerprint(meta: &fs::Metadata) -> Result<SourceFingerprint, ImportError> {
+fn fingerprint(path: &Path, meta: &fs::Metadata) -> Result<SourceFingerprint, ImportError> {
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(ImportError::Changed);
     }
     let modified = file_time(meta.modified().map_err(|_| ImportError::Changed)?).ok_or(ImportError::Changed)?;
     return Ok(SourceFingerprint {
         identity: SourceIdentity {
+            volume: local_volume_id(path, meta.dev())?,
             device: meta.dev(),
             inode: meta.ino(),
             birth: meta.created().ok().and_then(file_time),
@@ -59,7 +60,13 @@ fn fingerprint(meta: &fs::Metadata) -> Result<SourceFingerprint, ImportError> {
     });
 }
 
-fn local_volume(path: &Path) -> Result<bool, ImportError> {
+#[repr(C)]
+struct Volume {
+    length: u32,
+    uuid: [u8; 16],
+}
+
+fn local_volume_id(path: &Path, device: u64) -> Result<Option<Uuid>, ImportError> {
     let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| ImportError::Changed)?;
     let mut stat = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: NUL-terminated path, initialized output only on success.
@@ -67,7 +74,33 @@ fn local_volume(path: &Path) -> Result<bool, ImportError> {
         return Err(ImportError::Changed);
     }
     let stat = unsafe { stat.assume_init() };
-    return Ok(stat.f_flags & u32::try_from(libc::MNT_LOCAL).unwrap_or_default() != 0);
+    if stat.f_flags & u32::try_from(libc::MNT_LOCAL).unwrap_or_default() == 0 {
+        return Err(ImportError::Changed);
+    }
+    // statfs supplies a NUL-terminated mountpoint. Ask that mounted filesystem,
+    // not the synthesized path of the selected file, for its persistent UUID.
+    let mount = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+    let root = Path::new(std::ffi::OsStr::from_bytes(mount.to_bytes()));
+    if fs::metadata(root).map_err(|_| ImportError::Changed)?.dev() != device {
+        return Err(ImportError::Changed);
+    }
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut volume = Volume { length: 0, uuid: [0; 16] };
+    let size = std::mem::size_of::<Volume>();
+    // SAFETY: mount is terminated; only the declared attribute and exact output size are requested.
+    let rc = unsafe {
+        libc::getattrlist(mount.as_ptr(), (&raw mut attrs).cast(), (&raw mut volume).cast(), size, libc::FSOPT_NOFOLLOW)
+    };
+    let uuid = Uuid::from_bytes(volume.uuid);
+    Ok((rc == 0 && volume.length as usize == size && !uuid.is_nil()).then_some(uuid))
 }
 
 /// Fast check before opening/decoding a previously authorized canonical path.
@@ -75,17 +108,21 @@ fn local_volume(path: &Path) -> Result<bool, ImportError> {
 pub fn reference_matches(path: &Path, expected: &SourceFingerprint) -> bool {
     return path.is_absolute()
         && path.canonicalize().is_ok_and(|canonical| canonical == path)
-        && fs::symlink_metadata(path).ok().and_then(|meta| fingerprint(&meta).ok()).as_ref() == Some(expected);
+        && fs::symlink_metadata(path).ok().and_then(|meta| fingerprint(path, &meta).ok()).is_some_and(|seen| {
+            expected.identity.accepts_observation(&seen.identity)
+                && seen.size == expected.size
+                && seen.modified == expected.modified
+        });
 }
 
 pub fn capture_reference(paths: &Paths, input: &Path) -> Result<ReferenceSnapshot, ImportError> {
     let text = input.to_str().ok_or(ImportError::Changed)?.to_string();
     Guard::capture(paths, &[text])?.validate()?;
     let meta = fs::symlink_metadata(input).map_err(|_| ImportError::Changed)?;
-    let fingerprint = fingerprint(&meta)?;
+    let fingerprint = fingerprint(input, &meta)?;
     let canonical = input.canonicalize().map_err(|_| ImportError::Changed)?;
     let kind = extension_of(&canonical).and_then(|extension| kind_for(&extension)).ok_or(ImportError::Changed)?;
-    if !kind.supports_reference() || !local_volume(&canonical)? || !reference_matches(&canonical, &fingerprint) {
+    if !kind.supports_reference() || !reference_matches(&canonical, &fingerprint) {
         return Err(ImportError::Changed);
     }
     return Ok(ReferenceSnapshot { path: canonical.to_str().ok_or(ImportError::Changed)?.into(), fingerprint });
@@ -95,7 +132,10 @@ pub fn validate_reference(paths: &Paths, item: &Item) -> Result<ReferenceSnapsho
     let expected = item.source_fingerprint().ok_or(ImportError::Changed)?;
     let observed = capture_reference(paths, Path::new(&item.path))?;
     let kind = extension_of(Path::new(&observed.path)).and_then(|extension| kind_for(&extension));
-    if observed.path != item.path || observed.fingerprint.identity != expected.identity || kind != Some(item.kind) {
+    if observed.path != item.path
+        || !expected.identity.accepts_observation(&observed.fingerprint.identity)
+        || kind != Some(item.kind)
+    {
         return Err(ImportError::Changed);
     }
     return Ok(observed);
@@ -180,43 +220,54 @@ fn inspect_reference(
 }
 
 pub struct StagedReferences {
-    guard: Guard,
+    guard: super::guarded::BatchGuard,
     report: Report,
 }
 impl StagedReferences {
     pub async fn stage(paths: Paths, inputs: Vec<String>, policy: probe::Policy) -> Result<Self, ImportError> {
         let permit = limiter().acquire().await.map_err(|_| ImportError::Staging)?;
-        return tokio::task::spawn_blocking(move||{
-            let _permit=permit;
-            let guard=Guard::capture(&paths,&inputs)?;guard.validate()?;
-            let mut report=Report::default();
-            for input in inputs{
-                let result=match capture_reference(&paths,Path::new(&input)){
-                    Ok(source)=>inspect_reference(source,&input,policy),
-                    Err(ImportError::Protected)=>return Err(ImportError::Protected),
-                    Err(_)=>Err(Box::new(rejected(&input,"References require a regular local image, GIF or video. Enable Copy Added Files into Library for other types."))),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let guard = super::guarded::BatchGuard::capture(&paths, &inputs)?;
+            let mut report = Report::default();
+            for (input, access) in guard.inputs() {
+                let result = match access.and_then(|()| capture_reference(&paths, Path::new(input))) {
+                    Ok(source) => objc2::rc::autoreleasepool(|_| inspect_reference(source, input, policy)),
+                    Err(ImportError::Protected) if guard.single() => return Err(ImportError::Protected),
+                    Err(ImportError::Protected) => Err(Box::new(ImportError::Protected.refusal(input))),
+                    Err(_) => Err(Box::new(rejected(input, "References require a regular local image, GIF or video. Enable Copy Added Files into Library for other types."))),
                 };
-                match result{
-                    Ok(imported)=>{report.results.push(imported.result.clone());report.imported.push(imported);}
-                    Err(result)=>{report.skipped+=1;report.results.push(*result);}
+                match result {
+                    Ok(imported) => { report.results.push(imported.result.clone()); report.imported.push(imported); }
+                    Err(result) => { report.skipped += 1; report.results.push(*result); }
                 }
             }
-            return Ok(Self{guard,report});
-        }).await.map_err(|_|ImportError::Staging)?;
+            Ok(Self { guard, report })
+        }).await.map_err(|_| ImportError::Staging)?
     }
     pub fn item_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         return self.report.imported.iter().map(|entry| entry.item.id);
     }
-    pub fn publish(self, paths: &Paths) -> Result<Report, ImportError> {
-        self.guard.validate()?;
+    pub fn publish(mut self, paths: &Paths) -> Result<Report, ImportError> {
+        self.guard.verify_report(&mut self.report)?;
+        let mut rejected = BTreeMap::new();
         for entry in &self.report.imported {
-            if validate_reference(paths, &entry.item)?.fingerprint
-                != *entry.item.source_fingerprint().ok_or(ImportError::Changed)?
-            {
-                return Err(ImportError::Changed);
+            let checked = validate_reference(paths, &entry.item).and_then(|source| {
+                if Some(&source.fingerprint) == entry.item.source_fingerprint() {
+                    Ok(())
+                } else {
+                    Err(ImportError::Changed)
+                }
+            });
+            if let Err(error) = checked {
+                if self.guard.single() {
+                    return Err(error);
+                }
+                rejected.insert(entry.result.path.clone(), error);
             }
         }
-        return Ok(self.report);
+        super::guarded::reject_results(&mut self.report, &rejected);
+        Ok(self.report)
     }
 }
 

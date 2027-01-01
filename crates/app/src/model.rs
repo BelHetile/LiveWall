@@ -19,6 +19,12 @@ pub type ItemId = Uuid;
 pub type FolderId = Uuid;
 pub type PlaylistId = Uuid;
 
+pub const WALLPAPER_TITLE_HINT: &str = "Enter a wallpaper name of 1 to 512 printable characters.";
+
+pub fn valid_wallpaper_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.chars().count() <= 512 && !title.chars().any(char::is_control)
+}
+
 fn default_true() -> bool {
     return true;
 }
@@ -61,12 +67,37 @@ pub struct FileTime {
     pub nanoseconds: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Uuid>,
     pub device: u64,
     pub inode: u64,
     /// Birth time distinguishes inode reuse where the filesystem supports it.
     pub birth: Option<FileTime>,
+}
+
+impl PartialEq for SourceIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.inode == other.inode
+            && self.birth == other.birth
+            && match (self.volume, other.volume) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => self.device == other.device,
+                _ => false,
+            }
+    }
+}
+
+impl SourceIdentity {
+    /// An older record may acquire a volume UUID on its originally observed device only.
+    pub fn accepts_observation(&self, current: &Self) -> bool {
+        self == current
+            || (self.volume.is_none()
+                && self.device == current.device
+                && self.inode == current.inode
+                && self.birth == current.birth)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -898,6 +929,17 @@ impl Library {
         changed | self.reconcile_playlist_assignments()
     }
 
+    pub fn migrate_shortcut_scopes(&mut self) -> bool {
+        let mut changed = false;
+        for binding in self.items.iter_mut().filter_map(|item| item.hotkey.as_mut()) {
+            if binding.scope != HotkeyScope::Desktop {
+                binding.scope = HotkeyScope::Desktop;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Repair only playlist-specific data loaded from disk. Legacy assignments
     /// are unchanged, and private members/cursors are preserved through a lock.
     pub fn normalize_playlists(&mut self) -> bool {
@@ -983,8 +1025,11 @@ impl Library {
         return id;
     }
 
-    pub fn has_workshop(&self, id: u64) -> bool {
-        return self.items.iter().any(|item| item.workshop == Some(id));
+    pub fn visible_workshop_item(&self, id: u64, unlocked: bool) -> Option<ItemId> {
+        self.items
+            .iter()
+            .find(|item| item.workshop == Some(id) && (unlocked || !self.is_private(item)))
+            .map(|item| item.id)
     }
 
     pub fn rename_item(&mut self, id: ItemId, title: String) -> bool {
@@ -1476,10 +1521,28 @@ mod tests {
 
     fn fingerprint() -> SourceFingerprint {
         SourceFingerprint {
-            identity: SourceIdentity { device: 42, inode: 9, birth: Some(FileTime { seconds: 100, nanoseconds: 2 }) },
+            identity: SourceIdentity {
+                volume: None,
+                device: 42,
+                inode: 9,
+                birth: Some(FileTime { seconds: 100, nanoseconds: 2 }),
+            },
             size: 128,
             modified: FileTime { seconds: 100, nanoseconds: 500 },
         }
+    }
+
+    #[test]
+    fn external_volume_identity_survives_remount_but_never_accepts_another_volume() {
+        let legacy = fingerprint().identity;
+        let known = SourceIdentity { volume: Some(Uuid::from_u128(1)), ..legacy };
+        let reconnected = SourceIdentity { device: legacy.device + 1, ..known };
+        let other_volume = SourceIdentity { volume: Some(Uuid::from_u128(2)), ..reconnected };
+        assert_eq!(known, reconnected);
+        assert!(legacy.accepts_observation(&known));
+        assert!(!legacy.accepts_observation(&reconnected));
+        assert!(!known.accepts_observation(&other_volume));
+        assert!(!known.accepts_observation(&legacy));
     }
 
     #[test]
@@ -2312,8 +2375,15 @@ mod tests {
         let text = serde_json::to_string(&item).expect("serialize");
         assert!(text.contains(r#""kind":"scene""#), "{text}");
         assert_eq!(serde_json::from_str::<Item>(&text).expect("deserialize"), item);
+        let id = item.id;
         library.items.push(item);
-        assert!(library.has_workshop(3_263_183_365) && !library.has_workshop(1));
+        assert_eq!(library.visible_workshop_item(3_263_183_365, false), Some(id));
+        assert_eq!(library.visible_workshop_item(1, true), None);
+        let folder = library.create_folder("Private".into());
+        library.set_folder_flags(folder, Some(true), None);
+        library.items[0].folder = Some(folder);
+        assert_eq!(library.visible_workshop_item(3_263_183_365, false), None);
+        assert_eq!(library.visible_workshop_item(3_263_183_365, true), Some(id));
     }
 
     #[test]
@@ -2325,6 +2395,15 @@ mod tests {
         assert_eq!((settings.scenes.fps_limit, settings.scenes.engine_folder.as_deref()), (15, Some("/we")));
         apply_patch(&mut settings, &serde_json::json!({ "scenes": { "engine_folder": null } })).expect("patch");
         assert_eq!(settings.scenes.engine_folder, None);
+    }
+
+    #[test]
+    fn wallpaper_titles_are_labels_not_paths() {
+        assert!(valid_wallpaper_title("AC/DC \\ favourites"));
+        assert!(valid_wallpaper_title(&"🎞".repeat(512)));
+        assert!(!valid_wallpaper_title(&"x".repeat(513)));
+        assert!(!valid_wallpaper_title("a\nb"));
+        assert!(!valid_wallpaper_title("   "));
     }
 
     #[test]
@@ -2446,6 +2525,21 @@ mod tests {
         let before = settings.clone();
         assert!(apply_patch(&mut settings, &serde_json::json!({ "appearance": { "wallpaper_tint": "bad" } })).is_err());
         assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn legacy_shortcut_scopes_are_migrated_only_once() {
+        let combo = KeyCombo::new("x", vec![proto::Modifier::Command]);
+        let mut library = Library::default();
+        for scope in [HotkeyScope::Lock, HotkeyScope::Both, HotkeyScope::Desktop] {
+            let item = Item { hotkey: Some(ItemHotkey { combo: combo.clone(), scope }), ..sample_item() };
+            library.items.push(item);
+        }
+        assert!(library.migrate_shortcut_scopes());
+        assert!(!library.migrate_shortcut_scopes());
+        assert!(library.items.iter().all(|item| {
+            item.hotkey.as_ref().is_some_and(|key| key.scope == HotkeyScope::Desktop && key.combo == combo)
+        }));
     }
 
     #[test]

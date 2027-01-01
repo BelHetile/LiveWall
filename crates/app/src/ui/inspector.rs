@@ -38,12 +38,30 @@ use crate::ui::view::{Item, Library, Problem, Steam};
 use crate::ui::wall::{TILE_ASPECT, duration, kind_name, resolution};
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
+fn retint_controls(view: &NSView, theme: &Theme) {
+    for subview in view.subviews() {
+        if let Some(slider) = subview.downcast_ref::<NSSlider>() {
+            slider.setTrackFillColor(Some(&theme.accent));
+        } else if let Some(modes) = subview.downcast_ref::<NSSegmentedControl>() {
+            modes.setSelectedSegmentBezelColor(Some(&theme.accent));
+        } else if let Some(button) = subview.downcast_ref::<NSButton>() {
+            if button.bezelColor().is_some() {
+                widgets::prominent(button, theme);
+            }
+        } else if let Some(line) = subview.downcast_ref::<objc2_app_kit::NSBox>()
+            && line.frame().size.height <= 1.0
+        {
+            line.setFillColor(&theme.hairline);
+        }
+        retint_controls(&subview, theme);
+    }
+}
+
 const WIDTH: CGFloat = 340.0;
 const INSET: CGFloat = 20.0;
 const PANEL_MARGIN: CGFloat = 8.0;
 const PANEL_RADIUS: CGFloat = 18.0;
 const PANEL_TINT: CGFloat = 0.35;
-const LOCK_WIDTH: CGFloat = 136.0;
 const VOLUME_WIDTH: CGFloat = 108.0;
 const SLIDER_WIDTH: CGFloat = 138.0;
 const VALUE_WIDTH: CGFloat = 50.0;
@@ -64,7 +82,6 @@ pub const FILLS: [FillMode; 5] = [FillMode::Fill, FillMode::Fit, FillMode::Stret
 struct Shown {
     id: ItemId,
     path: PathBuf,
-    modified: Option<std::time::SystemTime>,
     source: Option<crate::model::SourceFingerprint>,
     managed: Option<super::preview_geometry::SourceStamp>,
     source_available: bool,
@@ -84,7 +101,6 @@ fn shown_key(library: &Library, selected: Option<usize>) -> Option<Shown> {
     Some(Shown {
         id: item.id,
         path: item.path.clone(),
-        modified: item.modified,
         source: item.source_fingerprint,
         managed: (source_available && !item.reference)
             .then(|| super::preview_geometry::managed_stamp(&item.path))
@@ -194,11 +210,26 @@ struct ProjectRevision {
 impl ProjectRevision {
     fn capture(item: &Item) -> Self {
         let document = item.path.join(scene::bundle::PROJECT).metadata().and_then(|meta| meta.modified()).ok();
-        Self { id: item.id, path: item.path.clone(), modified: item.modified, document, language: crate::i18n::code() }
+        Self {
+            id: item.id,
+            path: item.path.clone(),
+            modified: item.changed_at(),
+            document,
+            language: crate::i18n::code(),
+        }
     }
 }
 
+type FolderRows = (
+    Option<usize>,
+    PathBuf,
+    crate::model::Language,
+    Vec<(crate::model::FolderId, String, Option<String>, Option<&'static str>, bool)>,
+);
 struct Controls {
+    marker_revision: super::revisions::Revision<Vec<super::state::Marker>>,
+    destination_revision: super::revisions::Revision<(super::toolbar::ScopeKey, bool)>,
+    folder_revision: super::revisions::Revision<FolderRows>,
     title: Retained<objc2_app_kit::NSTextField>,
     meta: Retained<objc2_app_kit::NSTextField>,
     more: Retained<objc2_app_kit::NSTextField>,
@@ -311,8 +342,10 @@ impl Inspector {
     pub fn restyle(&mut self, theme: &Theme) {
         self.canvas.setFillColor(&theme.canvas);
         widgets::retint(&self.panel, &theme.chrome, Some(&panel_tint(theme)));
-        self.shown = None;
-        self.controls = None;
+        if let Some(controls) = &self.controls {
+            controls.marker_revision.clear();
+        }
+        retint_controls(&self.content, theme);
     }
 
     pub fn refresh(
@@ -338,25 +371,54 @@ impl Inspector {
         let (Some(index), Some(controls)) = (selected, &self.controls) else {
             return;
         };
-        let views: Vec<Retained<NSView>> =
-            markers(library, index, filter.scope).iter().map(|marker| widgets::chip(mtm, marker, theme)).collect();
-        let refs: Vec<&NSView> = views.iter().map(|view| &**view).collect();
-        controls.markers.setViews_inGravity(&NSArray::from_slice(&refs), NSStackViewGravity::Leading);
-        if rebuilt {
-            controls.markers.setHidden(refs.is_empty());
-        } else {
-            widgets::reveal(&controls.markers, !refs.is_empty());
-        }
+        let marks = markers(library, index, filter.scope);
+        controls.marker_revision.changed(marks.clone(), || {
+            let views: Vec<_> = marks.iter().map(|marker| widgets::chip(mtm, marker, theme)).collect();
+            let refs: Vec<&NSView> = views.iter().map(|view| &**view).collect();
+            controls.markers.setViews_inGravity(&NSArray::from_slice(&refs), NSStackViewGravity::Leading);
+            if rebuilt {
+                controls.markers.setHidden(refs.is_empty());
+            } else {
+                widgets::reveal(&controls.markers, !refs.is_empty());
+            }
+        });
         let scope = self.target.unwrap_or(filter.scope);
-        let title = trf("On %@", &[text(scope.title())]);
-        let menu = scope_menu(mtm, library, scope, &title, sel!(target:), target);
-        if self.target.is_some() {
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
-            menu.addItem(&widgets::menu_item(mtm, "Match Toolbar", sel!(target:), Some(target), TAG_RESET, None));
-        }
-        controls.destination.setMenu(Some(&menu));
+        controls.destination_revision.changed(
+            (super::toolbar::scope_key(library, scope), self.target.is_some()),
+            || {
+                let title = trf("On %@", &[text(scope.title())]);
+                let menu = scope_menu(mtm, library, scope, &title, sel!(target:), target);
+                if self.target.is_some() {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    menu.addItem(&widgets::menu_item(
+                        mtm,
+                        "Match Toolbar",
+                        sel!(target:),
+                        Some(target),
+                        TAG_RESET,
+                        None,
+                    ));
+                }
+                controls.destination.setMenu(Some(&menu));
+            },
+        );
         widgets::alpha(&controls.destination, if self.target.is_some() { 1.0 } else { 0.85 });
-        fill_folders(&controls.folder, library, &library.items[index]);
+        let folders = library
+            .folder_ids
+            .iter()
+            .copied()
+            .zip(&library.folders)
+            .enumerate()
+            .map(|(i, (id, name))| {
+                (id, name.clone(), library.icons.get(i).cloned().flatten(), folder_glyph(library, i), library.sealed(i))
+            })
+            .collect();
+        controls.folder_revision.changed(
+            (library.items[index].folder, library.icons_dir.clone(), crate::i18n::active(), folders),
+            || {
+                fill_folders(&controls.folder, library, &library.items[index]);
+            },
+        );
         self.sync(&library.items[index]);
         self.sync_lock(library, &library.items[index]);
     }
@@ -463,6 +525,12 @@ impl Inspector {
         self.clear();
         self.shown = None;
         self.project = None;
+    }
+
+    pub fn expire_cover(&mut self) {
+        if self.listening.is_none() {
+            self.release_preview();
+        }
     }
 
     pub fn release_thumbnail_artwork(&self) {
@@ -679,6 +747,9 @@ impl Inspector {
         self.apply_tab();
         time.show(0.0);
         self.controls = Some(Controls {
+            marker_revision: super::revisions::Revision::default(),
+            destination_revision: super::revisions::Revision::default(),
+            folder_revision: super::revisions::Revision::default(),
             title,
             meta,
             more,
@@ -1064,7 +1135,7 @@ impl Inspector {
         let title = widgets::label(mtm, "No Selection", 15.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
         let hint = widgets::label(
             mtm,
-            "Select a wallpaper to preview it and\nchange how it plays.",
+            "Select a wallpaper to preview it and change how it plays.",
             12.0,
             &Weight::Regular,
             &NSColor::tertiaryLabelColor(),
@@ -1213,9 +1284,14 @@ fn actions(
         &NSColor::secondaryLabelColor(),
     ));
     lock.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-    lock.widthAnchor().constraintEqualToConstant(LOCK_WIDTH).setActive(true);
+    lock.setContentCompressionResistancePriority_forOrientation(
+        750.0,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
     wallpaper.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
-    let buttons = widgets::stack(mtm, &[&wallpaper, &lock], false, 8.0);
+    let vertical =
+        wallpaper.fittingSize().width + lock.fittingSize().width + 8.0 > WIDTH - 2.0 * (INSET + PANEL_MARGIN);
+    let buttons = widgets::stack(mtm, &[&wallpaper, &lock], vertical, 8.0);
     buttons.setDistribution(objc2_app_kit::NSStackViewDistribution::Fill);
     lock.heightAnchor().constraintEqualToAnchor(&wallpaper.heightAnchor()).setActive(true);
     let destination = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, true);
@@ -1244,10 +1320,14 @@ fn actions(
         frame.setImage(widgets::symbol("film", 11.0).as_deref());
         frame.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
         frame.setTranslatesAutoresizingMaskIntoConstraints(false);
-        stack.addSubview(&frame);
-        frame.leadingAnchor().constraintEqualToAnchor(&lock.leadingAnchor()).setActive(true);
-        frame.trailingAnchor().constraintEqualToAnchor(&lock.trailingAnchor()).setActive(true);
-        frame.centerYAnchor().constraintEqualToAnchor(&destination.centerYAnchor()).setActive(true);
+        if vertical {
+            stack.addArrangedSubview(&frame);
+        } else {
+            stack.addSubview(&frame);
+            frame.leadingAnchor().constraintEqualToAnchor(&lock.leadingAnchor()).setActive(true);
+            frame.trailingAnchor().constraintEqualToAnchor(&lock.trailingAnchor()).setActive(true);
+            frame.centerYAnchor().constraintEqualToAnchor(&destination.centerYAnchor()).setActive(true);
+        }
     }
     return (stack, destination, both);
 }
@@ -1459,8 +1539,9 @@ fn facts(item: &Item) -> (String, String) {
     if item.fps > 0.0 {
         secondary.push(format!("{:.0} fps", item.fps));
     }
-    #[allow(clippy::cast_precision_loss)]
-    secondary.push(format!("{:.1} MB", item.bytes as f64 / 1_048_576.0));
+    if item.bytes > 0 {
+        secondary.push(super::state::size_text(item.bytes));
+    }
     let added = item.added.to_zoned(jiff::tz::TimeZone::system());
     secondary.push(trf("Added %@", &[text(added.strftime("%-d.%m.%Y").to_string())]));
     return (primary.join(" · "), secondary.join(" · "));
@@ -1530,8 +1611,9 @@ fn fill_folders(popup: &NSPopUpButton, library: &Library, source: &Item) {
             FolderChoice { item: source.id, destination: FolderDestination::Folder(folder) },
         );
         item.setEnabled(!library.sealed(index));
-        let image = library
-            .folder_image(index)
+        let image = (!library.sealed(index))
+            .then(|| library.folder_image(index))
+            .flatten()
             .or_else(|| folder_glyph(library, index).and_then(|icon| widgets::symbol(icon, 12.0)));
         if let Some(image) = image {
             item.setImage(Some(&image));

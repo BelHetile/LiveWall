@@ -218,10 +218,7 @@ impl App {
         if ticket.assignment_revision != self.direct_assignment.revision() {
             return failure(DirectError::Changed);
         }
-        // Historic system state is retained; no native setter is enabled by
-        // applying or clearing a typed binding, including Replace All.
         self.engine.clear_static_baseline_plan();
-        self.engine.suspend_native();
         let inventory = &self.display_inventory;
         match self.commit_candidate_checked(&next, || {
             if capture.as_ref().is_some_and(|expected| !inventory.matches_current(expected))
@@ -245,7 +242,8 @@ impl App {
         }
         let playback = self.playback();
         let transition = crate::engine::transition::resolve(&self.settings.transition, None);
-        self.engine.reapply_typed(&self.library, &playback, &transition);
+        self.engine.reapply(&self.library, &playback, Some(&transition));
+        self.engine.refresh_desktop(&self.library, false);
         self.restart_rotation_after_direct_assignment(&ticket.target);
         self.refresh_active_references();
         self.refresh_power();

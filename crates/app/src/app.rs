@@ -442,7 +442,7 @@ fn removal_source_proof(paths: &Paths, item: &Item, visibility: Visibility) -> O
 // Delete only the prior manifest's exact verified managed source. References
 // always retain their external bytes; unavailable/forged rows are removed as
 // metadata only. Never infer ownership from a filename in the other visibility.
-fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> (bool, bool) {
+fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> bool {
     let mut retained_media = false;
     if !item.is_external() {
         match paths.managed_item_path(item, visibility) {
@@ -470,14 +470,7 @@ fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> 
             }
         }
     }
-    let mut retained_cache = false;
-    for visibility in [Visibility::Public, Visibility::Private] {
-        if let Err(error) = thumb::discard_owned(paths, visibility, item.id) {
-            tracing::warn!(%error,"removed wallpaper artwork retained after manifest commit");
-            retained_cache = true;
-        }
-    }
-    (retained_media, retained_cache)
+    retained_media
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -534,19 +527,23 @@ fn primary_target_admission(
     }
 }
 
+fn playback_origin(library: &Library, scope: &crate::engine::LiveScope) -> Option<ApplyTarget> {
+    use crate::model::scoped_assignment::BindingOrigin;
+    match scope.binding(library).origin {
+        BindingOrigin::Global => Some(ApplyTarget::Default),
+        BindingOrigin::LegacySpace(space) => Some(ApplyTarget::Space { space: space.to_owned() }),
+        BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => None,
+    }
+}
+
 /// Where the wallpapers of these desktops are set, each place once. One chosen for a display has no controls here.
 fn active_legacy_targets<'a>(
     library: &Library,
     scopes: impl IntoIterator<Item = &'a crate::engine::LiveScope>,
 ) -> Vec<ApplyTarget> {
-    use crate::model::scoped_assignment::BindingOrigin;
     let mut targets = Vec::new();
     for scope in scopes {
-        let target = match scope.binding(library).origin {
-            BindingOrigin::Global => ApplyTarget::Default,
-            BindingOrigin::LegacySpace(space) => ApplyTarget::Space { space: space.to_owned() },
-            BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => continue,
-        };
+        let Some(target) = playback_origin(library, scope) else { continue };
         if !targets.contains(&target) {
             targets.push(target);
         }
@@ -849,8 +846,13 @@ impl App {
             app.enter_persistence_recovery();
             app.freeze_persistence();
         }
-        if !app.mutation_busy() && (app.repair_playlist_assignments() || normalized_playlists) {
-            app.persist_library();
+        if !app.mutation_busy() {
+            let shortcuts_changed = !staging && app.library.migrate_shortcut_scopes();
+            let save_needed = app.repair_playlist_assignments() || normalized_playlists || shortcuts_changed;
+            let saved = save_needed && app.persist_library_checked();
+            if saved && shortcuts_changed {
+                crate::ui::queue_notice("Wallpaper shortcuts saved for the Lock Screen now work on the desktop only. You can change them in the library.".into());
+            }
         }
         app.refresh_wallpaper_tint();
         app.register_item_hotkeys();
@@ -1320,8 +1322,8 @@ impl App {
                     };
                 });
             }
-            Request::WorkshopDownload { item, consent, folder } => {
-                self.start_workshop_download(&item, consent, folder.as_deref(), reply);
+            Request::WorkshopDownload { item, consent, again, folder } => {
+                self.start_workshop_download(&item, consent, again, folder.as_deref(), reply);
             }
             other => {
                 let response = self.dispatch(&other);
@@ -1346,12 +1348,16 @@ impl App {
 
     // The local UI attempt is an echo token, not part of the public IPC protocol.
     fn submit_ui(&mut self, request: Request, serial: Option<u64>) {
-        let (reply, receiver) = oneshot::channel();
         let echo = request.clone();
+        self.submit_with_reply(request, move |response| post(Event::Reply(echo, response, serial)));
+    }
+
+    pub(crate) fn submit_with_reply(&mut self, request: Request, done: impl FnOnce(Response) + Send + 'static) {
+        let (reply, receiver) = oneshot::channel();
         self.request(request, reply, false);
         self.handle.spawn(async move {
             if let Ok(response) = receiver.await {
-                post(Event::Reply(echo, response, serial));
+                done(response);
             }
         });
     }
@@ -1452,6 +1458,9 @@ impl App {
     }
 
     fn add_items(&mut self, mut items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
@@ -1549,6 +1558,7 @@ impl App {
     fn workshop_spec(&self, work: Work, title: String) -> steam::Spec {
         return steam::Spec {
             work,
+            again: false,
             title,
             tools: self.paths.tools_dir(),
             incoming: self.paths.incoming_dir(),
@@ -1563,6 +1573,7 @@ impl App {
         &mut self,
         item: &str,
         consent: bool,
+        again: bool,
         folder: Option<&str>,
         reply: oneshot::Sender<Response>,
     ) {
@@ -1585,10 +1596,15 @@ impl App {
             let _ = reply.send(Response::err(code, message));
             return;
         }
+        if !again && let Some(existing) = self.library.visible_workshop_item(id, self.unlocked) {
+            let _ = reply.send(ok(&serde_json::json!({ "state": "done", "existing": true, "item": existing })));
+            return;
+        }
         let consent = consent || self.settings.tools.install_consent;
         let files = self.scene_files().is_none().then(|| self.workshop_spec(Work::Files, SCENE_FILES.to_string()));
         let mut spec = self.workshop_spec(Work::Item(id), String::new());
         spec.folder = folder;
+        spec.again = again;
         let queue = Arc::clone(&self.workshop);
         self.reply_with(reply, async move {
             let entry = match steam::details(&[id]).await {
@@ -1631,13 +1647,18 @@ impl App {
         // Revalidate the exact originally selected folder. It may have been
         // deleted or made private while Steam was downloading. Never fall back
         // to an unfiled copy or expose media in a public directory on rejection.
-        let items = workshop_destination(&self.library, staged.folder())
-            .map_err(|(_, message)| message.to_string())
-            .and_then(|()| {
-                staged
-                    .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
-                    .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"))
-            });
+        if let Err((_, reason)) = workshop_destination(&self.library, staged.folder()) {
+            self.workshop.fail(job, reason.into());
+            crate::ui::workshop_failed(reason);
+            return;
+        }
+        if let Some(item) = staged.existing_item(&self.library, self.unlocked) {
+            self.workshop.complete(job, Some(item.to_string()));
+            return;
+        }
+        let items = staged
+            .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
+            .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"));
         match items {
             Ok(items) => {
                 let first = items.first().map(|item| item.id.to_string());
@@ -2252,9 +2273,7 @@ impl App {
             },
             &self.strings,
         );
-        if self.menu.popover_visible() {
-            self.menu.update_popover(&self.status_popover_state(false));
-        }
+        self.menu.update_popover(|| self.status_popover_state(false));
     }
 
     fn popover_binding(&self, target: &ApplyTarget) -> Option<crate::ui::status_popover::Binding> {
@@ -2901,6 +2920,18 @@ impl App {
         self.engine.desktop_identity_warning()
     }
 
+    /// Whether the Lock Screen keeps a macOS wallpaper because it could not be brought back.
+    pub(crate) fn keeps_macos_wallpaper(&self) -> bool {
+        self.engine.leaves_desktop_alone()
+    }
+
+    pub(crate) fn replace_macos_wallpaper(&mut self) {
+        if !self.is_staging() && !self.storage_busy() {
+            self.engine.replace_nameless(&self.library);
+            crate::ui::changed();
+        }
+    }
+
     fn validate_primary_target(&self, target: &ApplyTarget, everywhere: bool) -> Result<(), Response> {
         primary_target_admission(target, everywhere, &self.desktops().0)
             .map_err(|(code, message)| Response::err(code, message))?;
@@ -3015,9 +3046,7 @@ impl App {
         }
         let retry = match rendered.publish(&self.paths, &self.library) {
             thumb::Publication::Ready => {
-                if self.menu.popover_visible() {
-                    self.menu.update_popover(&self.status_popover_state(false));
-                }
+                self.menu.update_popover(|| self.status_popover_state(false));
                 true
             }
             thumb::Publication::Retry => {
@@ -3072,6 +3101,9 @@ impl App {
     }
 
     fn set_paused(&mut self, paused: bool) -> Response {
+        if self.paused == paused {
+            return ok(&self.state());
+        }
         self.paused = paused;
         self.restart_rotation();
         self.reapply();
@@ -3079,6 +3111,9 @@ impl App {
     }
 
     fn set_muted(&mut self, muted: bool) -> Response {
+        if self.settings.muted == muted && !self.persistence_status().settings_dirty {
+            return ok(&self.state());
+        }
         self.settings.muted = muted;
         self.persist_settings();
         self.reapply();
@@ -3591,6 +3626,10 @@ impl App {
             return Ok(ok(&serde_json::json!({"item":id.to_string(),"copying":true})));
         }
         self.pending_property_assets.remove(&(id, name.to_string()));
+        let selection = (property.data(&value) != property.data(&property.value)).then_some(&value);
+        if entry.properties.get(name) == selection && !self.persistence_status().library_dirty {
+            return Ok(ok(&serde_json::json!({"item":id,"name":name,"value":value})));
+        }
         if given {
             // File/folder author settings own copied bytes. Do not remove the
             // previous copy until the proposed relative property is durable.
@@ -3690,32 +3729,30 @@ impl App {
         let response = self.persistence_reply_since(epoch, response);
         // Direct Settings UI/CLI requests can change volume, title or playlist
         // without changing wallpaper playback status.
-        if self.menu.popover_visible()
-            && matches!(
-                request,
-                Request::SettingsSet { .. }
-                    | Request::LibraryRename { .. }
-                    | Request::LibraryMove { .. }
-                    | Request::LibraryRemove { .. }
-                    | Request::FolderLock { .. }
-                    | Request::FolderDelete { .. }
-                    | Request::PlaylistCreate { .. }
-                    | Request::PlaylistUpdate { .. }
-                    | Request::PlaylistDelete { .. }
-                    | Request::PlaylistAssign { .. }
-                    | Request::Apply { .. }
-                    | Request::Next { .. }
-                    | Request::Previous { .. }
-                    | Request::Random { .. }
-                    | Request::Pause
-                    | Request::Resume
-                    | Request::TogglePause
-                    | Request::Mute
-                    | Request::Unmute
-                    | Request::SetItem { .. }
-            )
-        {
-            self.menu.update_popover(&self.status_popover_state(false));
+        if matches!(
+            request,
+            Request::SettingsSet { .. }
+                | Request::LibraryRename { .. }
+                | Request::LibraryMove { .. }
+                | Request::LibraryRemove { .. }
+                | Request::FolderLock { .. }
+                | Request::FolderDelete { .. }
+                | Request::PlaylistCreate { .. }
+                | Request::PlaylistUpdate { .. }
+                | Request::PlaylistDelete { .. }
+                | Request::PlaylistAssign { .. }
+                | Request::Apply { .. }
+                | Request::Next { .. }
+                | Request::Previous { .. }
+                | Request::Random { .. }
+                | Request::Pause
+                | Request::Resume
+                | Request::TogglePause
+                | Request::Mute
+                | Request::Unmute
+                | Request::SetItem { .. }
+        ) {
+            self.menu.update_popover(|| self.status_popover_state(false));
         }
         response
     }
@@ -3762,15 +3799,17 @@ impl App {
             Request::LibraryRemove { ids } => ok(&self.remove_items(ids)?),
             Request::LibraryRename { id, title } => {
                 let id = parse_item(id)?;
-                let title = title.trim();
-                if title.is_empty()
-                    || title.chars().count() > 128
-                    || title.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-                {
+                if !crate::model::valid_wallpaper_title(title) {
                     return Err(Response::err(
                         ErrorCode::Invalid,
-                        "Enter a wallpaper name of 1 to 128 characters without control characters or path separators.",
+                        self.strings.get(crate::model::WALLPAPER_TITLE_HINT),
                     ));
+                }
+                let title = title.trim();
+                if !self.persistence_status().library_dirty
+                    && self.library.items.iter().any(|item| item.id == id && item.title == title)
+                {
+                    return Ok(ok(&serde_json::json!({ "renamed": false })));
                 }
                 if !self.library.rename_item(id, title.to_string()) {
                     return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
@@ -3789,8 +3828,7 @@ impl App {
                     }
                     None => None,
                 };
-                let ids: Vec<Uuid> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
-                self.move_to_folder(&ids, folder)
+                self.move_to_folder(ids, folder)
             }
             Request::FolderCreate { name } => {
                 let id = self.create_folder(name.clone(), None, None)?;
@@ -4055,6 +4093,7 @@ impl App {
             Ok(time) => time,
             Err(message) => return Response::err(ErrorCode::Invalid, message),
         };
+        let previous = (entry.volume.to_bits(), entry.speed.to_bits(), entry.muted, entry.still_time.to_bits());
         if let Some(volume) = volume {
             entry.volume = volume.clamp(0.0, 1.0);
         }
@@ -4066,6 +4105,10 @@ impl App {
         }
         if let Some(still_time) = still_time {
             entry.still_time = still_time;
+        }
+        let current = (entry.volume.to_bits(), entry.speed.to_bits(), entry.muted, entry.still_time.to_bits());
+        if current == previous && !self.persistence_status().library_dirty {
+            return ok(&serde_json::json!({ "item": id.to_string() }));
         }
         self.persist_library();
         self.reapply();
@@ -4184,6 +4227,7 @@ impl App {
         if !desktop_shortcut_supported(scope) {
             return native_lock_unavailable();
         }
+        let scope = proto::HotkeyScope::Desktop;
         let combo = match hotkey::parse(text) {
             Ok(combo) => combo,
             Err(error) => return Response::err(ErrorCode::Invalid, error.to_string()),
@@ -4263,9 +4307,11 @@ impl App {
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return;
         };
-        let scope = entry.hotkey.as_ref().map_or(proto::HotkeyScope::Desktop, |bound| bound.scope);
-        // No stale callback for a saved Lock/Both or ambiguous old Space
-        // binding may begin source access or change a different scope.
+        if !self.unlocked && self.library.is_private(entry) {
+            return;
+        }
+        let Some(scope) = entry.hotkey.as_ref().map(|binding| binding.scope) else { return };
+        // A stale callback or an ambiguous old Space is not an assignment.
         let Some(target) = self.current_target() else { return };
         if !desktop_shortcut_supported(scope)
             || self.validate_primary_target(&target, false).is_err()
@@ -4281,6 +4327,9 @@ impl App {
             self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
         }
         let next = desktop.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
+        if next.is_some_and(|id| !self.unlocked && self.library.is_private_id(id)) {
+            return;
+        }
         if !back || next.is_some() {
             self.apply_target(next, &target);
             self.persist_library();
@@ -4297,13 +4346,7 @@ impl App {
     // Exact qualified actual primary logical origin, never an old raw
     // empty/wildcard binding, and never Default as a guess on authority loss.
     fn current_target(&self) -> Option<ApplyTarget> {
-        use crate::model::scoped_assignment::BindingOrigin;
-        let scope = self.engine.primary_live_scope()?;
-        match scope.binding(&self.library).origin {
-            BindingOrigin::Global => Some(ApplyTarget::Default),
-            BindingOrigin::LegacySpace(space) => Some(ApplyTarget::Space { space: space.to_owned() }),
-            BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => None,
-        }
+        playback_origin(&self.library, self.engine.primary_live_scope()?)
     }
 
     fn bind_hotkey(&mut self, action: HotkeyAction, combo: Option<KeyCombo>) -> Response {
@@ -4568,6 +4611,7 @@ impl App {
         self.pending_property_assets.retain(|(item, _), _| !chosen.contains(item));
         self.prune_reference_bookkeeping();
         let mut report = RemoveReport { removed: removed.len(), ..RemoveReport::default() };
+        let mut cache_ids = Vec::with_capacity(removed.len());
         for (item, visibility) in removed {
             self.hotkeys.unregister_item(item.id);
             self.item_hotkey_failures.remove(&item.id);
@@ -4587,9 +4631,25 @@ impl App {
                 report.retained_cache += 1;
                 continue;
             }
-            let (media, caches) = cleanup_removed_media(&self.paths, &item, visibility);
-            report.retained_media += usize::from(media);
-            report.retained_cache += usize::from(caches);
+            report.retained_media += usize::from(cleanup_removed_media(&self.paths, &item, visibility));
+            cache_ids.push(item.id);
+        }
+        if !cache_ids.is_empty() {
+            let mut retained = std::collections::HashSet::new();
+            for visibility in [Visibility::Public, Visibility::Private] {
+                if !self.verify_persistence_owner() {
+                    retained.extend(cache_ids.iter().copied());
+                    break;
+                }
+                match thumb::discard_removal_batch(&self.paths, visibility, &cache_ids) {
+                    Ok(ids) => retained.extend(ids),
+                    Err(error) => {
+                        tracing::warn!(%error,"removed wallpaper artwork cleanup incomplete");
+                        retained.extend(cache_ids.iter().copied());
+                    }
+                }
+            }
+            report.retained_cache += retained.len();
         }
         self.reapply();
         self.restart_rotation();
@@ -4646,7 +4706,7 @@ impl DesktopMove {
 }
 
 fn desktop_shortcut_supported(scope: proto::HotkeyScope) -> bool {
-    matches!(scope, proto::HotkeyScope::Desktop)
+    matches!(scope, proto::HotkeyScope::Desktop | proto::HotkeyScope::Both)
 }
 
 fn desktop_hotkey_move(
@@ -5158,7 +5218,9 @@ mod tests {
             [place(&first), ApplyTarget::Default, place(&second)],
             "a playlist of the second display runs too"
         );
+        assert_eq!(playback_origin(&library, &scopes[1]), Some(ApplyTarget::Default));
         library.placement.spaces.insert(String::new(), playlist());
+        assert_eq!(playback_origin(&library, &scopes[1]), Some(place("")));
         assert_eq!(
             active_legacy_targets(&library, &scopes),
             [place(&first), place(""), place(&second), ApplyTarget::Default],
@@ -5243,14 +5305,15 @@ mod tests {
     }
 
     #[test]
-    fn independent_lock_and_both_shortcuts_never_apply_even_desktop_half() {
-        let previous = Uuid::new_v4();
-        for scope in [HotkeyScope::Lock, HotkeyScope::Both] {
-            assert!(!desktop_shortcut_supported(scope));
-            for on_desktop in [false, true] {
-                for back in [None, Some(previous)] {
-                    assert_eq!(desktop_hotkey_move(scope, on_desktop, back), None);
-                }
+    fn both_shortcuts_retain_the_desktop_half_without_a_lock_screen_setter() {
+        assert!(!desktop_shortcut_supported(HotkeyScope::Lock));
+        for on_desktop in [false, true] {
+            for back in [None, Some(Uuid::new_v4())] {
+                assert_eq!(desktop_hotkey_move(HotkeyScope::Lock, on_desktop, back), None);
+                assert_eq!(
+                    desktop_hotkey_move(HotkeyScope::Both, on_desktop, back),
+                    desktop_hotkey_move(HotkeyScope::Desktop, on_desktop, back)
+                );
             }
         }
     }
@@ -5380,7 +5443,7 @@ mod tests {
         library.placement.shortcut_lock_back = Some(earlier_lock);
         let restarted: Library = serde_json::from_str(&serde_json::to_string(&library).expect("save")).expect("load");
         assert_eq!(restarted, library);
-        assert_eq!(desktop_hotkey_move(HotkeyScope::Both, true, restarted.placement.shortcut_back), None);
+        assert_eq!(desktop_hotkey_move(HotkeyScope::Lock, true, restarted.placement.shortcut_back), None);
         assert_eq!(
             desktop_hotkey_move(HotkeyScope::Desktop, true, restarted.placement.shortcut_back)
                 .map(|step| step.resolve(shortcut)),

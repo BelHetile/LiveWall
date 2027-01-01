@@ -1,6 +1,4 @@
-//! Pure legacy assignment and privacy helpers, moved from C1 app/privacy.
-//! Keep old raw scope behavior and native selection independent of the
-//! dormant typed model until a fresh verified renderer route is introduced.
+//! Wallpapers of desktops under the name the system gives them, and what is shown in the place of a private one.
 use crate::model::{FolderId, Item, ItemId, Library};
 
 impl Library {
@@ -82,22 +80,6 @@ impl Library {
         self.playlist_eligible(id, unlocked && reveal).first().copied()
     }
 
-    /// The wallpaper saved for a desktop the system tells now, under its exact spelling. The first desktop has an empty
-    /// name. Rows under a wildcard, a malformed name or two spellings of one desktop stay saved but show nothing.
-    pub(crate) fn raw_assignment_for_verified_legacy(
-        &self,
-        raw: Option<&str>,
-    ) -> (&crate::model::Assignment, Option<&str>) {
-        let scoped = raw.and_then(|raw| {
-            let (exact, assignment) = self.placement.spaces.get_key_value(raw)?;
-            if self.legacy_scope_ambiguous(exact) {
-                return None;
-            }
-            (assignment.item.is_some() || assignment.playlist.is_some()).then_some((assignment, Some(exact.as_str())))
-        });
-        scoped.unwrap_or((&self.placement.default, None))
-    }
-
     /// Do not activate or overwrite an alias of a historical raw Space
     /// key whose spelling does not match the currently verified observation.
     pub(crate) fn legacy_scope_ambiguous(&self, raw: &str) -> bool {
@@ -108,26 +90,6 @@ impl Library {
                 && (assignment.item.is_some() || assignment.playlist.is_some())
                 && VerifiedSpaceKey::parse(other).as_ref() == Some(&key)
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verified_legacy_protected(&self, raw: Option<&str>, unlocked: bool) -> bool {
-        if unlocked {
-            return false;
-        }
-        let (assignment, _) = self.raw_assignment_for_verified_legacy(raw);
-        assignment.item.is_some_and(|id| self.is_private_id(id))
-            || assignment.playlist.is_some_and(|id| self.playlist_private(id))
-    }
-
-    pub(crate) fn effective_wallpaper_for_verified_legacy(
-        &self,
-        raw: Option<&str>,
-        reveal: bool,
-        unlocked: bool,
-    ) -> Option<ItemId> {
-        let (_, origin) = self.raw_assignment_for_verified_legacy(raw);
-        self.effective_wallpaper(origin, reveal, unlocked)
     }
 
     pub fn playable_item(&self, item: Option<ItemId>) -> Option<ItemId> {
@@ -168,62 +130,21 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use uuid::Uuid;
-
-    use super::*;
-    use crate::model::Assignment;
-    use crate::model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey, VerifiedTarget};
-
-    fn item(n: u128) -> Item {
-        serde_json::from_value(json!({
-            "id":Uuid::from_u128(n),"kind":"image","path":format!("fixture-{n}.png"),
-            "title":"fixture","added_at":"2024-01-01T00:00:00Z"
-        }))
-        .unwrap()
-    }
+    use crate::model::{Assignment, Library};
 
     #[test]
-    fn c1_exact_legacy_projection_ignores_dormant_typed_rows_and_only_bound_alias_conflicts() {
-        let open = Uuid::from_u128(1);
-        let hidden = Uuid::from_u128(2);
-        let typed = Uuid::from_u128(3);
-        let mut library = Library { items: vec![item(1), item(2), item(3)], ..Default::default() };
-        let folder = library.create_folder("fixture vault".into());
-        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
-        assert_eq!(library.move_items(&[hidden], Some(folder)), 1);
-        library.placement.default.item = Some(open);
+    fn a_desktop_saved_under_two_spellings_is_ambiguous() {
         let lower = "abcdef01-2345-4321-9876-abcdef012345";
         let upper = lower.to_ascii_uppercase();
-        library.placement.spaces.insert(upper.clone(), Assignment { item: Some(hidden), ..Default::default() });
+        let chosen = Assignment { item: Some(uuid::Uuid::from_u128(1)), ..Assignment::default() };
+        let mut library = Library::default();
+        library.placement.spaces.insert(upper.clone(), chosen.clone());
         library.placement.spaces.insert(lower.into(), Assignment::default());
-        library.remember(Some(&upper), Some(open));
-        let display = DisplayKey::parse("00000000-0000-4000-8000-000000000001").unwrap();
-        let space = VerifiedSpaceKey::parse(lower).unwrap();
-        let target = ScopedTarget::Space { display: display.clone(), space: space.clone() };
-        library
-            .placement
-            .display_targets
-            .set_assignment(&target, Assignment { item: Some(typed), ..Default::default() })
-            .unwrap();
-        let observed = VerifiedTarget { display: &display, space: Some(&space), raw_space: Some(&upper) };
-        let before = library.placement.clone();
-        assert!(!library.legacy_scope_ambiguous(&upper));
-        assert_eq!(library.raw_assignment_for_verified_legacy(Some(&upper)).1, Some(upper.as_str()));
-        assert!(library.verified_legacy_protected(Some(&upper), false));
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(&upper), false, false), Some(open));
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(&upper), true, true), Some(hidden));
-        assert_eq!(library.effective_wallpaper_for_scope(Some(observed), true, true), Some(typed));
-        assert_eq!(library.placement, before);
-        library.placement.spaces.get_mut(lower).unwrap().playlist = Some(Uuid::from_u128(9));
-        let conflict = library.placement.clone();
-        assert!(library.legacy_scope_ambiguous(&upper));
+        assert!(!library.legacy_scope_ambiguous(&upper), "the other one has no wallpaper");
         assert!(library.legacy_scope_ambiguous(lower));
-        assert_eq!(library.raw_assignment_for_verified_legacy(Some(&upper)).1, None);
-        assert!(!library.verified_legacy_protected(Some(&upper), false));
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(&upper), true, true), Some(open));
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(None, true, true), Some(open));
-        assert_eq!(library.effective_wallpaper_for_scope(Some(observed), true, true), Some(typed));
-        assert_eq!(library.placement, conflict);
+        library.placement.spaces.insert(lower.into(), chosen);
+        assert!(library.legacy_scope_ambiguous(&upper) && library.legacy_scope_ambiguous(lower));
+        assert!(!library.legacy_scope_ambiguous(""), "the first desktop has an empty name");
+        assert!(library.legacy_scope_ambiguous("*") && library.legacy_scope_ambiguous("Main"));
     }
 }

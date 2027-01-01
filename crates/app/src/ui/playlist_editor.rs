@@ -851,29 +851,31 @@ impl Editor {
         }
     }
 
-    pub fn values(&self) -> Result<Values, &'static str> {
-        self.controller.capture()?;
+    pub fn values(&self) -> Result<Values, (Retained<NSView>, &'static str)> {
         let ivars = self.controller.ivars();
+        self.controller.capture().map_err(|error| (widgets::view(&ivars.start), error))?;
         let interval = {
             let draft = ivars.draft.borrow();
             draft
                 .interval(&ivars.interval.stringValue().to_string())
-                .ok_or("Choose an interval from 1 to 1440 minutes.")?
+                .ok_or_else(|| (widgets::view(&ivars.interval), "Choose an interval from 1 to 1440 minutes."))?
         };
         let selected = usize::try_from(self.transition.indexOfSelectedItem()).unwrap_or(0);
         let duration_text = self.duration.stringValue().to_string().trim().to_owned();
         let transition = if selected == self.original_transition_index && duration_text == self.original_duration {
             self.original_transition.clone()
         } else if selected > 0 {
-            let kind = TRANSITIONS.get(selected).ok_or("Choose a playlist transition.")?.0;
+            let kind = TRANSITIONS
+                .get(selected)
+                .ok_or_else(|| (widgets::view(&self.transition), "Choose a playlist transition."))?
+                .0;
             let mut transition = self.original_transition.clone().unwrap_or_default();
             transition.kind = kind;
             if duration_enabled(selected) {
-                let duration = duration_text
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|value| *value <= 3_600_000)
-                    .ok_or("Enter a transition duration from 0 to 3600000 milliseconds.")?;
+                let duration =
+                    duration_text.parse::<u32>().ok().filter(|value| *value <= 3_600_000).ok_or_else(|| {
+                        (widgets::view(&self.duration), "Enter a transition duration from 0 to 3600000 milliseconds.")
+                    })?;
                 transition.duration = Some(f64::from(duration) / 1000.0);
             }
             Some(transition)
@@ -884,7 +886,10 @@ impl Editor {
         let hotkey = if text.trim().is_empty() {
             None
         } else {
-            Some(crate::hotkey::parse(&text).map_err(|_| "Enter a valid shortcut, for example ctrl+opt+p.")?)
+            Some(
+                crate::hotkey::parse(&text)
+                    .map_err(|_| (widgets::view(&self.hotkey), "Enter a valid shortcut, for example ctrl+opt+p."))?,
+            )
         };
         Ok(Values {
             interval,

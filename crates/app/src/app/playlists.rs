@@ -1,7 +1,7 @@
 //! Playlist assignment and independent rotation deadlines. One main-thread timer serves all targets.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
@@ -20,6 +20,33 @@ use crate::platform::spaces;
 use crate::platform::{cancel_timer, schedule_timer};
 use crate::playlist::{self, Direction, ShuffleCycle};
 use crate::{hotkey, random, rules};
+
+// Darwin's uptime clock stops during sleep. Rotation intervals use elapsed time since boot, including sleep,
+// without treating a change of the civil clock as time spent playing.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Instant(Duration);
+
+impl Instant {
+    fn now() -> Self {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        }
+        // SAFETY: this macOS scalar clock query takes no pointers.
+        Self(Duration::from_nanos(unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) }))
+    }
+
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+impl std::ops::Add<Duration> for Instant {
+    type Output = Self;
+
+    fn add(self, interval: Duration) -> Self {
+        Self(self.0 + interval)
+    }
+}
 
 const NO_PLAYABLE: &str = "No playable wallpapers are available.";
 const NO_SUCH_PLAYLIST: &str = "No such playlist.";
@@ -146,13 +173,7 @@ impl CivilNow {
         Some((Occurrence { date: self.zoned.date(), key: slot.key }, slot.item))
     }
 
-    fn next_minute(&self) -> Duration {
-        let second = f64::from(self.zoned.second()) + f64::from(self.zoned.subsec_nanosecond()) / 1e9;
-        Duration::from_secs_f64((60.0 - second).max(0.001))
-    }
-
-    // Countdown to a real local boundary (or an offset change first). The
-    // scheduler itself also checks each next minute to survive clock changes.
+    // A real local boundary or time-zone offset transition, whichever comes first.
     fn next_boundary_timestamp(&self, schedule: &PlaylistSchedule) -> Option<jiff::Timestamp> {
         let next = match schedule {
             PlaylistSchedule::Daily { slots } if !slots.is_empty() => {
@@ -271,6 +292,13 @@ pub(super) struct Rotation {
     armed: Option<Armed>,
 }
 
+fn direct_timer_reset(target: &DirectAssignmentTarget) -> &'static [Target] {
+    match target {
+        DirectAssignmentTarget::GlobalDefault | DirectAssignmentTarget::ReplaceAll => &[Target::Default],
+        DirectAssignmentTarget::Display { .. } | DirectAssignmentTarget::DisplaySpace { .. } => &[],
+    }
+}
+
 impl Rotation {
     fn reconcile(&mut self, plans: BTreeMap<Target, Plan>, reset: &[Target], now: Instant) {
         self.slots.retain(|target, _| plans.contains_key(target));
@@ -281,23 +309,22 @@ impl Rotation {
         }
     }
 
-    fn reconcile_after_direct_assignment(
+    fn reconcile_active(
         &mut self,
-        plans: BTreeMap<Target, Plan>,
-        target: &DirectAssignmentTarget,
+        active: &BTreeMap<Target, Plan>,
+        retained: BTreeMap<Target, Plan>,
+        reset: &[Target],
         now: Instant,
     ) {
-        // Explicit direct Global Default / Replace All chose a new global
-        // cursor, just like v1 Apply. Even if its timer Plan is unchanged,
-        // its old deadline and shuffle cycle do not survive that choice.
-        // A separate physical/Space override must not reset other origins.
-        match target {
-            DirectAssignmentTarget::GlobalDefault | DirectAssignmentTarget::ReplaceAll => {
-                self.reconcile(plans, &[Target::Default], now);
+        let mut plans = active.clone();
+        for (key, plan) in retained {
+            if self.slots.get(&key).is_some_and(|slot| slot.plan == plan) {
+                plans.entry(key).or_insert(plan);
             }
-            DirectAssignmentTarget::Display { .. } | DirectAssignmentTarget::DisplaySpace { .. } => {
-                self.reconcile(plans, &[], now);
-            }
+        }
+        self.reconcile(plans, reset, now);
+        for (key, slot) in &mut self.slots {
+            slot.suspended = !active.contains_key(key);
         }
     }
 
@@ -569,14 +596,31 @@ impl App {
         plans
     }
 
+    fn reconcile_rotation(&mut self, active: &BTreeMap<Target, Plan>, reset: &[Target], now: Instant) {
+        let absent: Vec<_> = self
+            .rotation
+            .slots
+            .keys()
+            .filter(|key| !active.contains_key(*key))
+            .filter_map(|key| key.space().map(str::to_owned))
+            .collect();
+        // Keep only unchanged, previously admitted assignments. A temporary omission is not an edit.
+        let retained = if self.rotation.slots.keys().any(|key| !active.contains_key(key)) {
+            rotation_plans(&self.library, true, &self.settings, &absent)
+        } else {
+            BTreeMap::new()
+        };
+        self.rotation.reconcile_active(active, retained, reset, now);
+        self.sync_wait_policy(active, now);
+    }
+
     fn sync_rotations(&mut self, reset: &[Target]) -> bool {
         if self.is_staging() || self.stopped || self.mutation_busy() {
             return false;
         }
         let plans = self.rotation_plans();
         let now = Instant::now();
-        self.rotation.reconcile(plans, reset, now);
-        self.sync_wait_policy(now);
+        self.reconcile_rotation(&plans, reset, now);
         let changed = self.refresh_calendars(now);
         self.publish_rotation_changes(&changed);
         self.rotation.arm(Instant::now());
@@ -596,8 +640,7 @@ impl App {
         }
         let plans = self.rotation_plans();
         let now = Instant::now();
-        self.rotation.reconcile_after_direct_assignment(plans, target, now);
-        self.sync_wait_policy(now);
+        self.reconcile_rotation(&plans, direct_timer_reset(target), now);
         self.rotation.arm(now);
     }
 
@@ -611,22 +654,24 @@ impl App {
     }
 
     pub(super) fn calendar_clock_changed(&mut self) {
-        // Force recomputation and replace the old wall-minute arm, but leave
-        // independent monotonic intervals and their shuffle bags untouched.
+        self.rotation.cancel();
         self.restart_rotation();
     }
 
-    fn sync_wait_policy(&mut self, now: Instant) {
+    /// A desktop behind another one goes on, so that its new wallpaper is there before somebody comes back to it.
+    fn sync_wait_policy(&mut self, active: &BTreeMap<Target, Plan>, now: Instant) {
         let visible = self.current_target().as_ref().map(Target::from_apply);
+        let away = self.screen_locked || self.display_asleep || self.screensaver;
+        let protected: BTreeSet<_> =
+            self.rotation.slots.keys().filter(|key| self.holds_private_target(key)).cloned().collect();
         for (target, slot) in &mut self.rotation.slots {
-            if slot.wait.is_some()
-                && (visible.as_ref() != Some(target)
-                    || self.paused
-                    || !can_advance(slot.plan, self.paused, &self.verdict))
-            {
+            slot.suspended = away
+                || !active.contains_key(target)
+                || protected.contains(target)
+                || !can_advance(slot.plan, self.paused, &self.verdict);
+            if slot.wait.is_some() && (slot.suspended || visible.as_ref() != Some(target) || self.paused) {
                 slot.wait.take();
-                slot.deadline =
-                    if can_advance(slot.plan, self.paused, &self.verdict) { now } else { now + slot.plan.interval };
+                slot.deadline = now;
             }
         }
     }
@@ -647,12 +692,15 @@ impl App {
         for target in keys {
             let Some(slot) = self.rotation.slots.get_mut(&target) else { continue };
             let Source::Playlist(id) = slot.plan.source else { continue };
-            slot.suspended = !can_advance(slot.plan, self.paused, &self.verdict);
             if slot.suspended {
                 continue;
             }
-            slot.deadline = now + civil.next_minute();
             let Some(list) = self.library.playlist(id) else { continue };
+            let Some(seconds) = civil.next_boundary(&list.schedule) else {
+                slot.suspended = true;
+                continue;
+            };
+            slot.deadline = now + Duration::from_secs_f64(seconds);
             let occurrence = civil.occurrence(&list.schedule);
             if slot.manual_override.is_some() && occurrence.is_some_and(|(key, _)| slot.manual_override == Some(key)) {
                 continue;
@@ -793,22 +841,25 @@ impl App {
 
     pub(super) fn rotate_tick(&mut self, generation: Uuid) {
         let now = Instant::now();
-        let Some(due) = self.rotation.due(generation, now) else { return };
         if self.stopped || self.mutation_busy() {
+            self.rotation.cancel();
             return;
         }
+        let active = self.rotation_plans();
+        self.reconcile_rotation(&active, &[], now);
+        let Some(due) = self.rotation.due(generation, now) else { return };
         self.advance_rotations(due, now, None);
     }
 
     pub(super) fn playlist_video_ended(&mut self, token: ItemId) {
-        if self.mutation_busy() {
+        if self.mutation_busy() || self.screen_locked || self.display_asleep || self.screensaver {
             return;
         }
         let target = self
             .rotation
             .slots
             .iter()
-            .find(|(_, slot)| slot.wait.as_ref().is_some_and(|wait| wait.watch.token == token))
+            .find(|(_, slot)| !slot.suspended && slot.wait.as_ref().is_some_and(|wait| wait.watch.token == token))
             .map(|(target, _)| target.clone());
         let Some(target) = target else { return };
         let valid = self.current_target().as_ref().map(Target::from_apply).as_ref() == Some(&target)
@@ -921,7 +972,7 @@ impl App {
                 changed.push(target);
             }
         }
-        self.rotation.reconcile(plans, &[], now);
+        self.reconcile_rotation(&plans, &[], now);
         changed.extend(self.refresh_calendars(now));
         self.publish_rotation_changes(&changed);
         self.rotation.arm(Instant::now());
@@ -1358,7 +1409,7 @@ mod tests {
             for key in [&global, &other] {
                 assert_eq!(rotation.slots.get_mut(key).unwrap().cycle.choose(&ids, Some(ids[0]), |_| 0), Some(ids[1]));
             }
-            rotation.reconcile_after_direct_assignment(plans.clone(), &target, near_deadline);
+            rotation.reconcile(plans.clone(), direct_timer_reset(&target), near_deadline);
             let expected_global = if resets_global { near_deadline } else { now } + Duration::from_mins(1);
             assert_eq!(rotation.slots[&global].deadline, expected_global);
             assert_eq!(rotation.slots[&other].deadline, now + Duration::from_mins(2));
@@ -1374,9 +1425,29 @@ mod tests {
         let mut rotation = Rotation::default();
         rotation.reconcile(plans.clone(), &[], now);
         let global_only = BTreeMap::from([(global.clone(), plans[&global])]);
-        rotation.reconcile_after_direct_assignment(global_only, &DirectAssignmentTarget::ReplaceAll, near_deadline);
+        rotation.reconcile(global_only, direct_timer_reset(&DirectAssignmentTarget::ReplaceAll), near_deadline);
         assert_eq!(rotation.slots.len(), 1);
         assert_eq!(rotation.earliest(), Some(near_deadline + Duration::from_mins(1)));
+    }
+
+    #[test]
+    fn an_inactive_timer_keeps_its_deadline_and_fires_once_on_return() {
+        let now = Instant::now();
+        let mut rotation = Rotation::default();
+        let target = Target::Default;
+        let plans = BTreeMap::from([(target.clone(), plan(1))]);
+        rotation.reconcile(plans.clone(), &[], now);
+        let deadline = now + Duration::from_mins(1);
+        rotation.reconcile_active(&BTreeMap::new(), plans.clone(), &[], now + Duration::from_secs(40));
+        assert_eq!(rotation.earliest(), None);
+        let late = now + Duration::from_mins(4);
+        rotation.reconcile_active(&plans, BTreeMap::new(), &[], late);
+        assert_eq!(rotation.earliest(), Some(deadline));
+        let token = Uuid::new_v4();
+        rotation.armed = Some(Armed { token, deadline, timer: None });
+        assert_eq!(rotation.due(token, late), Some(vec![target]));
+        assert!(rotation.due(token, late).is_none());
+        assert_eq!(rotation.earliest(), Some(late + Duration::from_mins(1)));
     }
 
     #[test]

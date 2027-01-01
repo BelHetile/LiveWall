@@ -67,4 +67,7 @@ press 'set value of attribute "AXFullScreen" of window 1 of process "TextEdit" t
 apply "$clock"; sleep 15; echo "the clock: $(look)"; "$run/post" com.apple.screenIsLocked; sleep 3; echo "locked: $(look); $(windows)"
 "$run/post" com.apple.screenIsUnlocked; sleep 2; echo "unlocked: $(look); $(windows)"
 stop; sleep 1; state "the end"
+echo; echo "=== an old picture nobody wrote down"
+start; sleep 4; conceal; apply "$red"; sleep 3; state "red"; pkill -9 -x LiveWall; sleep 1; rm -f "$support/swap-state.json"; state "crashed, the notes are gone"
+start; sleep 5; conceal; state "started"; stop; sleep 1; state "quit, wanted DefaultDesktop.heic"
 echo "=== log"; logs 25m 60 | grep -E -i 'warn|error|fault|crash|ips' | cut -c1-260 | tail -40

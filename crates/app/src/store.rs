@@ -48,8 +48,30 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut file, value).map_err(io::Error::other)?;
     file.as_file_mut().write_all(b"\n")?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    return Ok(());
+    persist(file, path)
+}
+
+#[cfg(not(windows))]
+fn persist(file: NamedTempFile, path: &Path) -> io::Result<()> {
+    file.persist(path).map(|_| ()).map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+fn persist(mut file: NamedTempFile, path: &Path) -> io::Result<()> {
+    // Windows can briefly refuse an atomic replacement while another reader closes its handle.
+    // Retry the same complete, synchronized temp file; never remove or truncate the old snapshot.
+    let mut attempt = 0;
+    loop {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if attempt < 8 && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                file = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(2 << attempt.min(4)));
+                attempt += 1;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
 }
 
 pub(crate) fn damaged_backup(path: &Path) -> io::Result<PathBuf> {
@@ -226,6 +248,27 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(load::<Settings>(&path), (settings, None));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "failed temporary file was left behind");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_save_waits_out_a_reader_that_temporarily_denies_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.json");
+        save(&path, &1_u8).unwrap();
+        let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        std::thread::scope(|scope| {
+            let release = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(35));
+                drop(reader);
+            });
+            save(&path, &2_u8).unwrap();
+            release.join().unwrap();
+        });
+        assert_eq!(fs::read_to_string(path).unwrap().trim(), "2");
     }
 
     #[test]

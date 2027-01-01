@@ -1,149 +1,189 @@
 #!/bin/bash
-# Synthetic call-order/refusal fixtures only. The real candidate helper and /Applications
-# are never opened, inspected, executed or written by this test.
+# Real state machine, synthetic bundles. No real app, IPC, network or /Applications.
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source ./install.sh
 root="$(mktemp -d)"
 root="$(cd -P -- "$root" && pwd -P)"
 trap 'rm -rf -- "$root"' EXIT
-source_app="$root/LiveWall.app"
-target=/Applications/LiveWall.app
-mkdir -p "$source_app/Contents/MacOS"
-touch "$source_app/Contents/Info.plist"
-for name in LiveWall lwctl lwinstall-publish; do printf '#!/bin/bash\nexit 99\n' > "$source_app/Contents/MacOS/$name"; done
-chmod +x "$source_app/Contents/MacOS/"{LiveWall,lwctl,lwinstall-publish}
-MODE=good
-
 unexpected() { touch "$root/unexpected-system-action"; return 99; }
-sudo() { unexpected; }
-open() { unexpected; }
-pkill() { unexpected; }
-killall() { unexpected; }
-osascript() { unexpected; }
-xattr() { unexpected; }
-# The production shell stage path must not use these tools at all.
-ditto() { unexpected; }
-mv() { unexpected; }
+mkdir "$root/apps" "$root/source" "$root/home"
+HOME="$root/home"
+dest="$root/apps/LiveWall.app"
+source_app="$root/source/LiveWall.app"
+work="$root/apps/.LiveWall.install.lock"
+process="$root/process"
+printf 'stopped\n' > "$process"
+make_app() {
+    mkdir -p "$1/Contents/MacOS"
+    echo "$2" > "$1/Contents/Info.plist"
+    for name in LiveWall lwctl; do printf '#!/bin/sh\nexit 99\n' > "$1/Contents/MacOS/$name"; chmod +x "$1/Contents/MacOS/$name"; done
+}
+make_app "$source_app" 2.4.0
+MODE=good
+FORGETS="" # the record a quitting app removes
 
+# Exercise macOS primitives independently of the mocked transaction. They must
+# really exclude a separate process, release the lock on exit and exchange both
+# objects without a path gap. Run only on a temporary fixture volume.
+if [[ "$(uname -s)" == Darwin ]]; then
+    mkdir "$root/native" "$root/native/a" "$root/native/b"
+    echo a > "$root/native/a/id"; echo b > "$root/native/b/id"
+    (
+        exec 9<"$root/native"; lock_parent
+        if (exec 9<&-; exec 9<"$root/native"; lock_parent); then exit 1; fi
+    )
+    (exec 9<"$root/native"; lock_parent)
+    move_bundle swap "$root/native/a" "$root/native/b"
+    [[ "$(cat "$root/native/a/id")" == b && "$(cat "$root/native/b/id")" == a ]]
+    if move_bundle exclusive "$root/native/a" "$root/native/b" 2>/dev/null; then exit 1; fi
+    move_bundle exclusive "$root/native/a" "$root/native/c"
+    [[ ! -e "$root/native/a" && "$(cat "$root/native/c/id")" == b ]]
+    echo 'PASS: native lock, exclusion, release and atomic exchange'
+fi
+
+file_id() { [[ -e "$1" && ! -L "$1" ]] && ls -id -- "$1" | awk '{print "1:"$1}'; }
+account_home() { printf '%s\n' "$HOME"; }
+lock_parent() { [[ "$MODE" != lockbusy ]]; }
+running_image() { [[ "$MODE" != queryfail ]] && cat "$process"; }
+trash_previous() { [[ "$1" == "$work/LiveWall.app" ]] && mv -- "$1" "$root/trashed.$RANDOM.$RANDOM"; }
+stage_copy() { [[ "$MODE" != copyfail ]] && cp -R "$1" "$2"; }
+owned_stage() { [[ "$1" == "$work" ]] && ordinary_directory "$1"; }
+ctl() {
+    [[ "$1" == "$dest" ]] || { unexpected; return 1; }
+    case "$2" in
+        quit) touch "$root/quit"; [[ "$MODE" != quitfail ]] && printf 'stopped\n' > "$process" && { [[ -z "$FORGETS" ]] || rm -f "$FORGETS"; } ;;
+        status) [[ "$(cat "$process")" == "$dest/Contents/MacOS/LiveWall" ]] ;;
+        *) unexpected ;;
+    esac
+}
+start_app() {
+    [[ "$1" == "$dest" ]] || { unexpected; return 1; }
+    if [[ "$MODE" == launchfail && "$(cat "$1/Contents/Info.plist")" == 2.4.0 ]]; then return 1; fi
+    printf '%s/Contents/MacOS/LiveWall\n' "$1" > "$process"
+}
+move_bundle() {
+    [[ "$2" == "$dest" && "$3" == "$work/LiveWall.app" || "$2" == "$work/LiveWall.app" && "$3" == "$dest" ]] \
+        || { unexpected; return 1; }
+    case "$1" in
+        exclusive) ! exists "$3" && mv -- "$2" "$3" ;;
+        swap) mv -- "$2" "$root/exchange" && mv -- "$3" "$2" && mv -- "$root/exchange" "$3" ;;
+        *) unexpected ;;
+    esac
+}
 checked_tool() {
-    local name="$1"; shift
-    case "$name" in
-        pgrep)
-            [[ "$#" == 2 && "$1" == -x && "$2" == LiveWall ]] || { unexpected; return 2; }
-            case "$MODE" in
-                running) return 0 ;;
-                queryfail) return 2 ;;
-                late_running) [[ -e "$root/preflight" ]] ;;
-                *) return 1 ;;
-            esac ;;
-        stat)
-            [[ "$#" == 3 && "$1" == -f && "$3" == "$source_app"* ]] || { unexpected; return 2; }
-            [[ -e "$3" && ! -L "$3" ]] || return 1
-            if [[ "$MODE" == identity_drift && -e "$root/validated" || "$MODE" == late_identity_drift && -e "$root/preflight" ]]; then
-                printf 'changed\n'
-            else
-                printf 'synthetic-stamp\n'
-            fi ;;
+    local tool="$1"; shift
+    case "$tool" in
         plutil)
-            if [[ "$1" == -lint ]]; then return 0; fi
+            [[ "$1" != -lint ]] || return 0
             case "$2" in
-                CFBundleIdentifier) if [[ "$MODE" == wrong_identity ]]; then echo wrong; else echo io.github.belhetile.livewall; fi ;;
+                CFBundleIdentifier) echo io.github.belhetile.livewall ;;
                 CFBundleExecutable) echo LiveWall ;;
+                CFBundleShortVersionString) cat "$6" ;;
                 *) unexpected ;;
             esac ;;
-        lipo)
-            if [[ "$MODE" == wrong_arch && "$2" == */lwinstall-publish ]]; then echo x86_64; else echo arm64; fi ;;
+        lipo) if [[ "$MODE" == archfail ]]; then echo x86_64; else echo arm64; fi ;;
         codesign)
-            touch "$root/validated"
-            [[ "$MODE" != invalid_signature ]]
-            if [[ "$MODE" == late_signature && -e "$root/preflight" ]]; then return 1; fi
-            [[ "$MODE" != invalid_signature ]] ;;
+            [[ "$MODE" != badsig ]] || return 1
+            [[ "$MODE" != brokenold || "${!#}" != "$dest" || -x "$dest/Contents/MacOS/lwctl" ]] || return 1
+            if [[ "$1" == -d ]]; then
+                if [[ "$MODE" == changed && "$3" == "$work/LiveWall.app" ]]; then printf 'CDHash=%040d\n' 2
+                else printf 'CDHash=%040d\n' 1; fi
+            fi ;;
         *) unexpected ;;
     esac
 }
 
-invoke_candidate() {
-    [[ -e "$root/validated" ]] || { unexpected; return 99; }
-    case "$1" in
-        "$source_app/Contents/MacOS/lwctl")
-            [[ "$#" == 2 && "$2" == manual-install-state ]] || { unexpected; return 99; }
-            touch "$root/preflight"
-            case "$MODE" in
-                prior) printf 'PRIOR_EVIDENCE_REQUIRES_REVIEW\n'; return 1 ;;
-                unknown) printf 'UNKNOWN_REQUIRES_REVIEW\n'; return 1 ;;
-                unknown_zero) printf 'UNKNOWN_REQUIRES_REVIEW\n'; return 0 ;;
-                os_refuses) return 126 ;;
-                positive_bad_status) printf 'NO_RECOGNIZED_LOCAL_EVIDENCE\n'; return 1 ;;
-                extra_line) printf 'NO_RECOGNIZED_LOCAL_EVIDENCE\n\n'; return 0 ;;
-                *) printf 'NO_RECOGNIZED_LOCAL_EVIDENCE\n' ;;
-            esac ;;
-        "$source_app/Contents/MacOS/lwinstall-publish")
-            [[ "$#" == 1 && -e "$root/preflight" ]] || { unexpected; return 99; }
-            touch "$root/publisher"
-            case "$MODE" in
-                refused_publication) return 1 ;;
-                uncertain_success) printf 'FRESH_INSTALL_PUBLISHED\n'; return 1 ;;
-                unexpected_publication) printf 'unexpected\n' ;;
-                extra_published_line) printf 'FRESH_INSTALL_PUBLISHED\n\n' ;;
-                *) printf 'FRESH_INSTALL_PUBLISHED\n' ;;
-            esac ;;
-        *) unexpected ;;
-    esac
+test_install() { install_bundle "$source_app" "$root/apps"; }
+reset_case() {
+    /bin/rm -rf -- "$work" "$dest"
+    rm -f "$root/quit"
+    printf 'stopped\n' > "$process"; MODE=good
 }
-
-clear_markers() { rm -f -- "$root/validated" "$root/preflight" "$root/publisher"; }
-expect_refusal() {
-    clear_markers
-    if install_bundle "$source_app" "$target"; then echo "Expected refusal ($MODE)" >&2; exit 1; fi
+expect_failure() {
+    if test_install; then echo "unexpected install: $MODE" >&2; exit 1; fi
     [[ ! -e "$root/unexpected-system-action" ]]
 }
 
-for MODE in running queryfail wrong_identity wrong_arch invalid_signature identity_drift; do
-    expect_refusal
-    [[ ! -e "$root/preflight" && ! -e "$root/publisher" ]]
-    printf 'PASS: %s refuses before candidate execution\n' "$MODE"
+[[ "$(preferred_parent yes no)" == /Applications ]]
+for pair in "no no" "no yes" "yes yes"; do [[ "$(preferred_parent ${pair% *} ${pair#* })" == "$HOME/Applications" ]]; done
+echo 'PASS: choose writable Applications or keep an existing per-user install'
+test_install
+[[ "$(cat "$dest/Contents/Info.plist")" == 2.4.0 && ! -e "$work" && ! -e "$root/quit" ]]
+echo 'PASS: install starts and verifies a signed bundle without an installer helper'
+for version in 2.0.0 2.1.0 2.2.0 2.3.0; do
+    reset_case; make_app "$dest" "$version"; start_app "$dest"
+    test_install
+    [[ -e "$root/quit" && ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 ]]
+    echo "PASS: ordinary upgrade from $version"
 done
-for MODE in prior unknown unknown_zero os_refuses positive_bad_status extra_line late_running late_signature late_identity_drift; do
-    expect_refusal
-    [[ -e "$root/preflight" && ! -e "$root/publisher" ]]
-    printf 'PASS: %s refuses before publication helper\n' "$MODE"
+for MODE in archfail badsig lockbusy copyfail changed queryfail; do
+    make_old="$MODE"; reset_case; MODE="$make_old"; make_app "$dest" 2.3.0; old="$(file_id "$dest")"
+    expect_failure
+    [[ "$(file_id "$dest")" == "$old" && ! -e "$work" && ! -e "$root/quit" ]]
+    echo "PASS: $MODE preserves the old bundle"
 done
-for MODE in refused_publication uncertain_success unexpected_publication extra_published_line; do
-    expect_refusal
-    [[ -e "$root/preflight" && -e "$root/publisher" ]]
-    printf 'PASS: %s no success or fallback\n' "$MODE"
+for MODE in quitfail launchfail; do
+    make_old="$MODE"; reset_case; MODE="$make_old"; make_app "$dest" 2.3.0; start_app "$dest"; old="$(file_id "$dest")"
+    expect_failure
+    [[ "$(file_id "$dest")" == "$old" && ! -e "$work" && -e "$root/quit" && "$(cat "$process")" != stopped ]]
+    echo "PASS: $MODE preserves or restores the previous running installation"
 done
-MODE=good
-clear_markers
-install_bundle "$source_app" "$target"
-[[ -e "$root/preflight" && -e "$root/publisher" ]]
-echo 'PASS: fixed exact successful helper receipt (mock only)'
-
-# Missing old-release helper cannot fall back to the former shell installer.
-clear_markers
-rm "$source_app/Contents/MacOS/lwinstall-publish"
-expect_refusal
-[[ ! -e "$root/preflight" ]]
-printf '#!/bin/bash\nexit 99\n' > "$source_app/Contents/MacOS/lwinstall-publish"
-chmod +x "$source_app/Contents/MacOS/lwinstall-publish"
-echo 'PASS: missing exclusive helper refuses'
-
-clear_markers
-if install_bundle "$source_app" "$root/other.app"; then exit 1; fi
-[[ ! -e "$root/preflight" ]]
-echo 'PASS: nonfixed destination refuses without touching it'
-
-clear_markers
-export LIVEWALL_TEST_OVERRIDE=synthetic
-if install_bundle "$source_app" "$target"; then exit 1; fi
-unset LIVEWALL_TEST_OVERRIDE
-[[ ! -e "$root/validated" && ! -e "$root/preflight" ]]
-echo 'PASS: inherited profile override refuses before validation or execution'
-
-[[ ! -e "$root/unexpected-system-action" ]]
-echo '23 fresh-only installer fixture cases passed (native publisher not executed)'
-
+record="$HOME/Library/Application Support/LiveWall/swap-state.json"
+mkdir -p "${record%/*}"
+for version in 2.3.0 2.4.0; do
+    reset_case; make_app "$dest" "$version"; start_app "$dest"; printf original > "$record"; FORGETS="$record"
+    preflight_install "$root/apps"; test_install
+    [[ -e "$root/quit" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 ]]
+    if [[ "$version" == 2.3.0 ]]; then [[ "$(cat "$record")" == original ]]; else [[ ! -e "$record" ]]; fi
+done
+reset_case; make_app "$dest" 2.3.0; start_app "$dest"; printf before > "$record"; FORGETS=""; test_install
+[[ "$(cat "$record")" == before ]]; rm "$record"
+echo 'PASS: the original pictures 2.3 forgets while quitting reach the new version'
+reset_case; make_app "$dest" 2.3.0; rm "$dest/Contents/MacOS/lwctl"; MODE=brokenold
+test_install
+[[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 && -x "$dest/Contents/MacOS/lwctl" ]]
+echo 'PASS: a damaged copy is replaced'
+reset_case; make_app "$dest" 2.3.0; mkdir "$work"
+preflight_install "$root/apps"; [[ ! -e "$work" ]]; mkdir "$work"; test_install
+[[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 ]]
+echo 'PASS: the empty lock of an older installer is no obstacle'
+reset_case; make_app "$dest" 2.3.0
+old="$(file_id "$dest")"; mkdir "$work"; stage_copy "$source_app" "$work/LiveWall.app"; new="$(file_id "$work/LiveWall.app")"
+record_state "$work" "$old" "$new"; move_bundle swap "$work/LiveWall.app" "$dest"
+recover_stage "$work" "$dest"
+[[ "$(file_id "$dest")" == "$old" && ! -e "$work" ]]
+echo 'PASS: interrupted replacement restores exact old bundle on next attempt'
+mkdir "$work"; stage_copy "$source_app" "$work/LiveWall.app"; new="$(file_id "$work/LiveWall.app")"
+record_state "$work" "$old" "$new"; move_bundle swap "$work/LiveWall.app" "$dest"; start_app "$dest"
+recover_stage "$work" "$dest"
+[[ "$(file_id "$dest")" == "$new" && ! -e "$work" ]]
+echo 'PASS: interrupted cleanup keeps the verified running installation'
+mkdir "$work"; record_state "$work" "$old" "$new" complete
+recover_stage "$work" "$dest"
+[[ ! -e "$work" && "$(file_id "$dest")" == "$new" ]]
+echo 'PASS: retry after previous app cleanup preserves the committed new bundle'
+reset_case; mkdir "$work"; echo keep > "$work/unknown"
+expect_failure
+[[ "$(cat "$work/unknown")" == keep && ! -e "$dest" ]]
+echo 'PASS: unrecognized old lock stays intact'
+reset_case; MODE=launchfail
+expect_failure
+[[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 ]]
+echo 'PASS: first launch refusal keeps the verified app for normal macOS approval'
+reset_case; make_app "$dest" 2.3.0; printf '/other/LiveWall\n' > "$process"
+expect_failure
+[[ ! -e "$root/quit" && ! -e "$work" ]]
+echo 'PASS: other running copy is not quit'
+reset_case
+(
+    export LIVEWALL_BUILD=42 LIVEWALL_VERSION=2.4.0 LIVEWALL_SPARKLE_ARCHIVE=/fixture LIVEWALL_SPARKLE_PUBLIC_KEY=fixture
+    require_clean_installer_environment build
+    if (require_clean_installer_environment); then exit 1; fi
+    export LIVEWALL_DATA_DIR=/fixture
+    if (require_clean_installer_environment build); then exit 1; fi
+)
+echo 'PASS: documented build settings allowed only while building; profile override refused'
 
 # Download boundary fixture: typed parser/curl/stat/ditto are fully mocked.
 # No network, actual platform temp lookup, archive extraction, or helper run.
@@ -273,8 +313,4 @@ if extract_private_zip "$download_parent" "$parent_stamp" "$download_root" "$roo
 [[ -e "$root/mock-extract" && -d "$download_root/LiveWall.app" ]]
 echo 'PASS: extraction private umask scope; prehash refuses, posthash retains (mock only)'
 [[ ! -e "$root/unexpected-system-action" ]]
-# Static generated notes policy, not CI/release execution.
-grep -F 'The installer is fresh-only.' ../.github/workflows/release.yml >/dev/null
-grep -F '**Replace** or **Keep Both**' ../.github/workflows/release.yml >/dev/null
-echo 'PASS: generated fresh-only release notes'
-echo 'All download boundary fixtures passed (system tools mocked, no network)'
+echo "All installer and download boundary fixtures passed."

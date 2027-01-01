@@ -49,7 +49,8 @@ fn in_process(mtm: MainThreadMarker) {
         std::env::set_var("LIVEWALL_SOCKET", &socket);
     }
     let paths = Paths::detect();
-    paths.ensure().expect("data dir");
+    let control = std::sync::Arc::new(livewall::ControlLock::acquire(paths.control_dir()).expect("profile lock"));
+    let startup = control.bootstrap(&paths).expect("ordinary startup");
     let listener = match prepare(&socket).expect("prepare") {
         BindOutcome::Bound(listener) => listener,
         BindOutcome::AlreadyRunning => panic!("socket already in use"),
@@ -61,7 +62,7 @@ fn in_process(mtm: MainThreadMarker) {
     };
     {
         let _guard = runtime.enter();
-        let (app, _warnings) = App::new(&paths, mtm);
+        let (app, _warnings) = App::from_startup(startup, std::sync::Arc::clone(&control), mtm);
         install(app);
         runtime.spawn(serve(listener));
     }
@@ -143,12 +144,13 @@ fn in_process(mtm: MainThreadMarker) {
         assert_eq!(entry_for(&report, action)["registered"].as_bool(), Some(false), "{action:?} still registered");
     }
 
-    shortcut_survives_restart(mtm, &paths, &socket, dir.path(), &runtime);
+    shortcut_survives_restart(mtm, &paths, &control, &socket, dir.path(), &runtime);
 }
 
 fn shortcut_survives_restart(
     mtm: MainThreadMarker,
     paths: &Paths,
+    control: &std::sync::Arc<livewall::ControlLock>,
     socket: &Path,
     dir: &Path,
     runtime: &tokio::runtime::Runtime,
@@ -185,19 +187,38 @@ fn shortcut_survives_restart(
         pump(0.3);
     };
 
+    let await_item = |expected: &str| {
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        loop {
+            let item = current(socket);
+            let report = ok(socket, Request::Windows);
+            if item.as_deref() == Some(expected)
+                && report["windows"].as_array().is_some_and(|windows| {
+                    windows.iter().any(|w| w["item"] == expected && w["ready"] == true && w["active"] == true)
+                })
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "shortcut did not show {expected}: item={item:?}, windows={report}");
+            pump(PUMP.as_secs_f64());
+        }
+    };
+    await_item(&before);
     press(&shortcut);
-    assert_eq!(current(socket), Some(shortcut.clone()), "first press shows the wallpaper");
+    await_item(&shortcut);
 
     {
         let _guard = runtime.enter();
-        let (app, _warnings) = App::new(paths, mtm);
+        livewall::with(App::wind_down).expect("finish the buffered save");
+        let startup = control.bootstrap(paths).expect("reopen the existing profile");
+        let (app, _warnings) = App::from_startup(startup, std::sync::Arc::clone(control), mtm);
         install(app);
     }
-    assert_eq!(current(socket), Some(shortcut.clone()), "the wallpaper is still shown after the restart");
+    await_item(&shortcut);
     press(&shortcut);
-    assert_eq!(current(socket), Some(before.clone()), "second press after a restart brings back the old wallpaper");
+    await_item(&before);
     press(&shortcut);
-    assert_eq!(current(socket), Some(shortcut), "and the next press shows it again");
+    await_item(&shortcut);
 }
 
 fn cross_process() {

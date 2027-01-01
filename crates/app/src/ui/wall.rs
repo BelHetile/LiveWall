@@ -316,6 +316,14 @@ struct LogicalProjection {
     playlist: Rc<PlaylistRows>,
 }
 
+thread_local! {
+    static FIRST_CLICK: Cell<Option<(ItemId, f64)>> = const { Cell::new(None) };
+}
+
+fn double_click_target(first: Option<(ItemId, f64)>, now: f64, interval: f64) -> Option<ItemId> {
+    first.filter(|(_, when)| (0.0..=interval).contains(&(now - when))).map(|(id, _)| id)
+}
+
 pub struct TileIvars {
     index: Cell<usize>,
     ident: ItemId,
@@ -360,13 +368,23 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let Some(index) = super::library_actions::visible_index(self.ivars().ident) else { return };
+            let id = self.ivars().ident;
+            if event.clickCount() == 2 {
+                // Opening the inspector on the first click can move a different tile under the pointer.
+                let first = FIRST_CLICK.with(Cell::take);
+                if let Some(id) = double_click_target(first, event.timestamp(), NSEvent::doubleClickInterval())
+                    && super::selected_id() == Some(id)
+                    && let Some(index) = super::library_actions::visible_index(id)
+                {
+                    actions::apply(index);
+                }
+                return;
+            }
+            FIRST_CLICK.with(|first| first.set((event.clickCount() == 1).then_some((id, event.timestamp()))));
+            let Some(index) = super::library_actions::visible_index(id) else { return };
             self.ivars().pressed.set(Some(event.locationInWindow()));
             crate::ui::focus();
             crate::ui::select(Some(index));
-            if event.clickCount() >= 2 {
-                actions::apply(index);
-            }
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -1786,6 +1804,18 @@ impl WallView {
         document.setSubviews(&NSArray::from_retained_slice(&ordered));
     }
 
+    pub(super) fn sync_progress(&self, library: &Library) {
+        self.show_downloads(&library.downloads);
+        for tile in self.ivars().tiles.borrow().iter() {
+            let ivars = tile.ivars();
+            if let Some(item) = library.items.get(ivars.index.get()).filter(|item| item.id == ivars.ident)
+                && ivars.progress.replace(item.progress) != item.progress
+            {
+                tile.paint_progress();
+            }
+        }
+    }
+
     fn show_downloads(&self, downloads: &[Download]) {
         let ivars = self.ivars();
         let text = match downloads {
@@ -1985,6 +2015,15 @@ impl WallView {
 #[cfg(test)]
 mod list_tests {
     use super::*;
+
+    #[test]
+    fn double_click_preserves_first_identity_and_expires() {
+        let first = ItemId::new_v4();
+        assert_eq!(double_click_target(Some((first, 1.0)), 1.2, 0.5), Some(first));
+        assert_eq!(double_click_target(Some((first, 1.0)), 2.0, 0.5), None);
+        assert_eq!(double_click_target(None, 1.2, 0.5), None);
+    }
+
     #[test]
     fn hidden_rows_never_enter_a_new_logical_mount() {
         let public = ItemId::new_v4();

@@ -24,7 +24,7 @@ fn fixture(value: u128, reference: bool, availability: Availability) -> Item {
         availability,
         media_revision: None,
         source_fingerprint: reference.then_some(SourceFingerprint {
-            identity: SourceIdentity { device: 1, inode: 2, birth: None },
+            identity: SourceIdentity { volume: None, device: 1, inode: 2, birth: None },
             size: 16,
             modified: FileTime { seconds: 1, nanoseconds: 0 },
         }),

@@ -57,14 +57,12 @@ fn old_lock_scopes_and_history_round_trip_but_only_preview_field_changes_on_loca
 }
 
 #[test]
-fn disabled_legacy_lock_and_both_have_no_desktop_half_or_successful_native_response() {
+fn a_legacy_lock_shortcut_has_no_desktop_half_or_successful_native_response() {
     let old = legacy();
     let preserved = serde_json::to_value(&old).unwrap();
-    for scope in [HotkeyScope::Lock, HotkeyScope::Both] {
-        for active in [true, false] {
-            for back in [Some(id(1)), None] {
-                assert!(desktop_hotkey_move(scope, active, back).is_none());
-            }
+    for active in [true, false] {
+        for back in [Some(id(1)), None] {
+            assert!(desktop_hotkey_move(HotkeyScope::Lock, active, back).is_none());
         }
     }
     let unavailable = native_lock_unavailable();

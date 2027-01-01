@@ -347,12 +347,6 @@ impl StaticLane {
         {
             return Err(refused());
         }
-        // The item is an exact public owned managed static media file. Its
-        // durable artifact identity is registered before the target lease.
-        store.record(item, &source, Visibility::Public, &source.path, None, true)?;
-        if !store.static_target_public(plan.target.path())? {
-            return Err(refused());
-        }
         let record = Record {
             v: VERSION,
             item: item.id,
@@ -362,12 +356,8 @@ impl StaticLane {
             stage: Stage::Requested,
         };
         self.save(store, record.clone())?;
-        if let Err(error) = store.begin(
-            record.lease(),
-            record.revision,
-            Some(record.target.path().to_owned()),
-            Some(record.target.path().to_owned()),
-        ) {
+        // Persist the verified public source and its pending lease in one ledger replacement.
+        if let Err(error) = store.begin_public_static(item, &source, record.lease(), record.revision) {
             self.no_initial_call(store, &record, false);
             return Err(error);
         }

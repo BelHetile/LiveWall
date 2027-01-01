@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 # Keep hosted-runner disk usage and runtime bounded; no shipping artifacts,
-# signing credentials, update checks, installer actions, or active desktop tests.
+# production signing credentials or releases. GUI jobs use only disposable hosted runners.
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -101,3 +101,91 @@ jobs:
 
       - name: Installer rollback fixtures (temporary fake bundles only)
         run: bash scripts/test-install.sh
+
+  upgrades:
+    name: Published 2.3.0 upgrade (${{ matrix.os }}, ${{ matrix.state }})
+    if: github.event.schedule == '17 4 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.run_macos)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        os: [macos-15, macos-26]
+        state: [quit, kill, video, empty, damaged, linked]
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Cache downloaded Cargo packages (never binaries or credentials)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-source-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Obtain and verify the published release archive
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          base=https://github.com/BelHetile/LiveWall/releases/download/v2.3.0
+          for file in SHA256SUMS.txt LiveWall-macOS.zip; do
+            curl --fail --location --retry 2 --proto '=https' --proto-redir '=https' "$base/$file" -o "$file"
+          done
+          grep -E '^[0-9a-f]{64}  LiveWall-macOS\.zip$' SHA256SUMS.txt > old.sha
+          test "$(wc -l < old.sha | tr -d ' ')" = 1
+          shasum -a 256 -c old.sha
+          mkdir published-v230
+          ditto -x -k LiveWall-macOS.zip published-v230
+      - name: Old release profile to candidate
+        env:
+          FIXTURE: ${{ matrix.state }}
+        run: |
+          set -o pipefail
+          old=$(cd "$RUNNER_TEMP/published-v230/LiveWall.app" && pwd -P)
+          python3 scripts/e2e-desktop.py upgrade --old-app "$old" --case "$FIXTURE" 2>&1 | tee "$RUNNER_TEMP/upgrade.log"
+      - name: Keep synthetic failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: upgrade-evidence-${{ matrix.os }}-${{ matrix.state }}
+          path: ${{ runner.temp }}/upgrade.log
+          retention-days: 7
+
+  update:
+    name: In-app update (${{ matrix.os }}, ${{ matrix.state }})
+    if: github.event.schedule == '17 4 * * 0' || (github.event_name == 'workflow_dispatch' && inputs.run_macos)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        os: [macos-15, macos-26]
+        state: [valid, quit, kill, damaged, lost]
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Cache downloaded Cargo packages (never binaries or credentials)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-source-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Prepare the checksum-pinned public Sparkle distribution
+        run: bash scripts/build.sh
+      - name: Real staging updater with local test signatures
+        env:
+          FIXTURE: ${{ matrix.state }}
+        run: |
+          set -o pipefail
+          python3 scripts/e2e-update.py "$FIXTURE" 2>&1 | tee "$RUNNER_TEMP/update.log"
+      - name: Keep synthetic update diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: update-evidence-${{ matrix.os }}-${{ matrix.state }}
+          path: ${{ runner.temp }}/update.log
+          retention-days: 7

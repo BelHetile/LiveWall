@@ -27,6 +27,7 @@ fn judge(list: &Value) -> Option<Vec<(bool, String)>> {
     let runtime = Runtime::new().ok()?;
     let end = Instant::now() + TIME_LIMIT;
     runtime.set_memory_limit(MEMORY_LIMIT);
+    runtime.set_max_stack_size(256 << 10);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > end)));
     let context = Context::full(&runtime).ok()?;
     let answer: String = context.with(|ctx| {

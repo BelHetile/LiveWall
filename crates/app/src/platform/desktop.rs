@@ -192,6 +192,8 @@ pub(crate) mod fake {
     use super::{CFDictionary, CFRetained, CFString, CFType, DesktopApi, SpaceFns, c_void, image_path, ptr};
 
     const LANDING: Duration = Duration::from_millis(30);
+    /// A moving wallpaper of macOS, of which it only tells that there is one.
+    pub const NAMELESS: &str = "nameless";
 
     type Place = (u32, String);
 
@@ -199,6 +201,7 @@ pub(crate) mod fake {
     struct System {
         shown: BTreeMap<Place, Option<String>>,
         coming: VecDeque<(Instant, Place, Option<String>)>,
+        held: bool,
         lose: usize,
         sent: usize,
     }
@@ -209,7 +212,7 @@ pub(crate) mod fake {
 
     fn system<R>(run: impl FnOnce(&mut System) -> R) -> R {
         SYSTEM.with_borrow_mut(|system| {
-            while system.coming.front().is_some_and(|(due, _, _)| *due <= Instant::now()) {
+            while !system.held && system.coming.front().is_some_and(|(due, _, _)| *due <= Instant::now()) {
                 let Some((_, place, path)) = system.coming.pop_front() else { break };
                 system.shown.insert(place, path);
             }
@@ -234,6 +237,11 @@ pub(crate) mod fake {
         system(|system| system.shown.get(&(display, space.to_owned())).cloned().flatten())
     }
 
+    /// With `true` no change arrives before the next call.
+    pub fn hold(held: bool) {
+        system(|system| system.held = held);
+    }
+
     /// Loses the next changes and returns how many there have been so far.
     pub fn lose(next: usize) -> usize {
         system(|system| {
@@ -246,6 +254,9 @@ pub(crate) mod fake {
         let space = unsafe { &*space.cast::<CFString>() }.to_string();
         match system(|system| system.shown.get(&(display, space)).cloned()) {
             None => ptr::null_mut(),
+            Some(Some(path)) if path == NAMELESS => {
+                CFRetained::into_raw(CFDictionary::<CFString, CFType>::from_slices(&[], &[])).as_ptr().cast()
+            }
             Some(path) => {
                 let config = path.map_or_else(
                     || {

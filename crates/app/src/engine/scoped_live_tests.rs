@@ -180,7 +180,7 @@ fn only_a_public_file_outside_the_library_is_watched() {
         entry.availability = availability;
         entry.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: 1, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: 1, birth: None },
                 size: 1,
                 modified: FileTime { seconds: 1, nanoseconds: 1 },
             },

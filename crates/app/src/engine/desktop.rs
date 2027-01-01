@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::Event;
 use crate::engine::artifacts;
 use crate::engine::multi_live::NativeGate;
+use crate::engine::scoped_live::LiveScope;
 use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
 use crate::model::scoped_assignment::DisplayKey;
 use crate::model::{Item, ItemId};
@@ -28,6 +29,8 @@ const RESTORE_RESEND: Duration = milliseconds(600);
 const RESTORE_POLL: Duration = milliseconds(50);
 /// How long a picture that was sent a moment before may take to show up.
 const LANDING: Duration = milliseconds(1000);
+/// The picture every Mac comes with.
+const MAC_PICTURE: &str = "/System/Library/CoreServices/DefaultDesktop.heic";
 
 /// The system of the tests is five times as fast.
 const fn milliseconds(real: u64) -> Duration {
@@ -35,8 +38,6 @@ const fn milliseconds(real: u64) -> Duration {
 }
 
 const STAGING_WARNING: &str = "System desktop and Lock Screen artwork are unavailable in staging.";
-
-const MULTI_NATIVE_WARNING: &str = "With several displays, or with a wallpaper chosen for one display, LiveWall leaves the desktop pictures of macOS alone. The Lock Screen shows those.";
 
 const SPACE_IDENTITY_WARNING: &str = "macOS does not name every desktop now, so LiveWall leaves some of their pictures alone. The Lock Screen may show one of those.";
 
@@ -209,13 +210,16 @@ enum Shown {
     File(String),
     /// A colour or something else macOS does not name a file for.
     Other,
+    /// macOS only tells that there is something, as for its moving wallpapers and the one of a new Mac. It could not be
+    /// given back.
+    Nameless,
 }
 
 impl Shown {
     fn path(&self) -> Option<&str> {
         match self {
             Self::File(path) => Some(path),
-            Self::Other => None,
+            Self::Other | Self::Nameless => None,
         }
     }
 }
@@ -225,6 +229,13 @@ enum Step {
     Done,
     Send,
     Wait,
+}
+
+/// The picture every Mac comes with, for a desktop whose own one nobody knows.
+fn mac_picture(mode: Mode) -> Option<(Option<String>, Option<String>)> {
+    let config = || ffi::encode(&ffi::still_config(MAC_PICTURE));
+    let url = Path::new(MAC_PICTURE).is_file().then(|| MAC_PICTURE.to_owned())?;
+    Some(((mode == Mode::PerSpace).then(config).flatten(), Some(url)))
 }
 
 /// The next step on the way back to an original. `ours` tells whose picture the desktop shows, if that is known.
@@ -258,6 +269,12 @@ pub struct Desktop {
     swap_blocked: bool,
     /// The records are from a previous run that did not give the pictures back.
     leftover: bool,
+    /// Desktops that did not take their own picture back. They are asked again when the app quits.
+    refused: BTreeSet<String>,
+    /// Desktops with a nameless picture. They are left alone.
+    nameless: BTreeSet<String>,
+    /// The user gives up the nameless pictures there are now.
+    replacing: bool,
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
     artifacts: Option<artifacts::Store>,
@@ -306,6 +323,9 @@ impl Desktop {
             native_gate: None,
             swap_blocked: false,
             leftover: false,
+            refused: BTreeSet::new(),
+            nameless: BTreeSet::new(),
+            replacing: false,
             owned: root_paths(owned),
             private: root_paths(private),
             artifacts,
@@ -364,7 +384,10 @@ impl Desktop {
     fn picture(&self, mtm: MainThreadMarker, display: u32, space: &str) -> Option<Shown> {
         match self.mode {
             Mode::PerSpace => {
-                let config = self.api.copy(display, space).filter(|config| !ffi::is_empty(config))?;
+                let config = self.api.copy(display, space)?;
+                if ffi::is_empty(&config) {
+                    return Some(Shown::Nameless);
+                }
                 Some(ffi::image_path(&config).map_or(Shown::Other, Shown::File))
             }
             Mode::Screen => ffi::screen_path(mtm, display).map(Shown::File),
@@ -372,12 +395,19 @@ impl Desktop {
     }
 
     fn ours(&self, shown: &Shown) -> bool {
-        shown.path().is_some_and(|path| {
-            under_roots(path, &self.owned)
-                || self.applied.values().any(|still| still == path)
-                || self.artifacts.as_ref().is_some_and(|store| store.knows(path))
-        })
+        shown.path().is_some_and(|path| self.belongs(path))
     }
+
+    fn belongs(&self, path: &str) -> bool {
+        under_roots(path, &self.owned)
+            || self.applied.values().any(|still| still == path)
+            || self.artifacts.as_ref().is_some_and(|store| store.knows(path))
+    }
+
+    fn shows_ours(&self, mtm: MainThreadMarker, target: &Target) -> bool {
+        self.picture(mtm, target.display_id, &target.space).is_some_and(|shown| self.ours(&shown))
+    }
+
     /// Reads what a previous run wrote down. The pictures come back with the next `restore`.
     pub fn recover(&mut self) {
         if self.unavailable() || self.static_lane.held() {
@@ -408,16 +438,64 @@ impl Desktop {
             return;
         };
         tracing::info!(desktops = recorded.len(), "a previous run did not give the desktop pictures back");
+        let mut recorded = recorded;
+        // LiveWall 2.3.0 also wrote down that it knew nothing about a picture.
+        let known =
+            |one: &Original| one.config.as_deref().and_then(ffi::decode).is_some_and(|one| !ffi::is_empty(&one));
+        for original in recorded.values_mut().filter(|one| mode == Mode::PerSpace && !known(one)) {
+            if let Some((config, url)) = mac_picture(mode) {
+                (original.config, original.url) = (config, url);
+            }
+        }
         self.mode = mode;
         self.leftover = !recorded.is_empty();
         self.recorded = recorded;
     }
 
-    /// Whether pictures have to be given back now: those a previous run left behind, and all of them once the app does
-    /// not set any more.
-    pub(super) fn owes_originals(&self, following: bool) -> bool {
-        self.leftover || (!following && !self.applied.is_empty())
+    /// Where the library keeps the wallpaper of a desktop whose picture can be set.
+    pub(super) fn scope(&self, target: &Target) -> Option<LiveScope> {
+        self.native_gate.as_ref()?.scope(target)
     }
+
+    /// Whether the original written down for a desktop is from the display the desktop is on.
+    fn at_home(&self, gate: &NativeGate, target: &Target) -> bool {
+        let written = self.recorded.get(&target.key(self.mode)).and_then(|original| original.display_uuid.as_deref());
+        written.is_none_or(|display| gate.physical_matches(target.display_id, display))
+    }
+
+    /// The desktops whose picture follows their wallpaper.
+    fn followed(&self) -> BTreeSet<String> {
+        let Some(gate) = &self.native_gate else { return BTreeSet::new() };
+        let targets = gate.targets(Mode::PerSpace).into_iter().filter(|target| self.at_home(gate, target));
+        targets.map(|target| target.key(self.mode)).collect()
+    }
+
+    /// The desktops that have to get their own picture back. One has come from another display, or macOS has given a
+    /// display a copy of what the primary one shows.
+    fn strays(&self, mtm: MainThreadMarker) -> BTreeSet<String> {
+        let Some(gate) = &self.native_gate else { return BTreeSet::new() };
+        let moved = gate.targets(self.mode).into_iter().filter(|target| !self.at_home(gate, target));
+        let copies = gate.others(self.mode).filter(|target| self.shows_ours(mtm, target));
+        moved.chain(copies).map(|target| target.key(self.mode)).collect()
+    }
+
+    /// Gives every desktop its own picture back whose picture does not follow a wallpaper, after a crash all of them.
+    pub(super) fn restore_others(&mut self, mtm: MainThreadMarker, look: impl Fn() -> Option<Capture>) {
+        if self.unavailable() || self.native_suspended() || self.static_lane.held() {
+            return;
+        }
+        let (followed, strays) = (self.followed(), self.strays(mtm));
+        self.refused.retain(|surface| strays.contains(surface));
+        if self.leftover {
+            self.restore(mtm, look);
+        } else if strays.len() > self.refused.len() || self.applied.keys().any(|surface| !followed.contains(surface)) {
+            self.restore_except(&followed, mtm, look);
+        } else {
+            return;
+        }
+        self.refused = self.strays(mtm);
+    }
+
     pub fn update(
         &mut self,
         mtm: MainThreadMarker,
@@ -444,6 +522,7 @@ impl Desktop {
         // Do not record or later restore an unrelated desktop which has no
         // actual still to apply.
         let requested: Vec<_> = targets.iter().filter(|target| stills.contains_key(&target.space)).cloned().collect();
+        self.nameless.clear();
         self.capture(mtm, &requested);
         self.apply(mtm, targets, stills);
         self.schedule();
@@ -459,19 +538,25 @@ impl Desktop {
             }
             return;
         }
-        self.applied.retain(|space, _| targets.iter().any(|target| target.space == *space));
         for target in targets {
             let Some(shown) = self.picture(mtm, target.display_id, &target.space) else { continue };
-            if shown.path().is_some_and(|path| self.applied.get(&target.space).is_some_and(|still| still == path)) {
-                continue;
+            if shown.path().is_none_or(|path| self.applied.get(&target.space).is_none_or(|still| still != path)) {
+                self.applied.remove(&target.space);
             }
-            // The user has chosen another picture since. That is the one to give back.
-            if !self.pending.contains_key(&target.space) && !self.ours(&shown) {
-                self.recorded.remove(&target.space);
-            }
-            self.applied.remove(&target.space);
         }
     }
+
+    /// Whether a desktop keeps a macOS wallpaper because it could not be given back.
+    pub(super) fn leaves_alone(&self) -> bool {
+        !self.nameless.is_empty()
+    }
+
+    /// With `true` the next update replaces the nameless pictures too. These desktops get the picture every Mac comes with
+    /// one day.
+    pub(super) fn replace_nameless(&mut self, replacing: bool) {
+        self.replacing = replacing;
+    }
+
     pub(super) fn can_request(&self, target: &Target) -> bool {
         !self.unavailable()
             && !self.native_suspended()
@@ -560,9 +645,7 @@ impl Desktop {
     pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
         if self.unavailable() {
             Some(STAGING_WARNING)
-        } else if self.native_suspended() {
-            Some(MULTI_NATIVE_WARNING)
-        } else if targets.is_empty() || self.native_gate.as_ref().is_some_and(|gate| !gate.reaches_every_desktop()) {
+        } else if self.native_gate.as_ref().is_none_or(|gate| !gate.reaches_every_desktop()) {
             Some(SPACE_IDENTITY_WARNING)
         } else {
             identity_warning(self.mode, targets)
@@ -629,7 +712,9 @@ impl Desktop {
                 }
                 // Somebody else's picture, and none of ours is on its way.
                 (last, Some(shown))
-                    if last.as_ref().is_none_or(|last| last.artifact.is_none()) && !self.ours(&shown) =>
+                    if last.as_ref().is_none_or(|last| last.artifact.is_none())
+                        && shown != Shown::Nameless
+                        && !self.ours(&shown) =>
                 {
                     store.settle(|one| one == target)
                 }
@@ -720,73 +805,88 @@ impl Desktop {
     }
 
     fn capture(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
+        let before = self.recorded.clone();
         for target in targets {
+            let surface = target.key(self.mode);
+            let shown = self.picture(mtm, target.display_id, &target.space);
+            let sent = self.pending.contains_key(&surface);
+            if shown == Some(Shown::Nameless) {
+                if !sent {
+                    self.applied.remove(&surface);
+                    if !self.replacing {
+                        self.nameless.insert(surface.clone());
+                    }
+                }
+            // Nothing of ours is there now. A picture the user has chosen since is the one to give back.
+            } else if self.recorded.contains_key(&surface)
+                && !self.applied.contains_key(&surface)
+                && !sent
+                && shown.is_some_and(|shown| !self.ours(&shown))
+            {
+                self.recorded.remove(&surface);
+            }
             // The number of a display can be another one after a restart.
-            if let Some(original) = self.recorded.get_mut(&target.key(self.mode))
+            if let Some(original) = self.recorded.get_mut(&surface)
                 && let Some(gate) = &self.native_gate
                 && original.display_uuid.as_deref().is_some_and(|uuid| gate.physical_matches(target.display_id, uuid))
             {
                 original.display_id = target.display_id;
             }
         }
-        let needed = capture_targets(self.mode, &self.recorded, targets);
-        if needed.is_empty() {
-            return;
-        }
-        let before = self.recorded.clone();
+        let mut needed = capture_targets(self.mode, &self.recorded, targets);
+        // The pictures of the user come first, a copy of ours gets back what one of them gets.
+        needed.sort_by_cached_key(|target| self.shows_ours(mtm, target));
         for target in needed {
-            if !self.fresh_target(mtm, &target) {
-                continue;
+            // Without something to go back to the desktop is left alone.
+            if self.fresh_target(mtm, &target)
+                && let Some(identity) = self.lease_target(&target)
+                && let Some(original) = self.original(mtm, &target, identity.display_uuid)
+                && self.fresh_target(mtm, &target)
+            {
+                self.recorded.insert(target.key(self.mode), original);
             }
-            let surface = target.key(self.mode);
-            let Some(display_uuid) = self.lease_target(&target).map(|lease| lease.display_uuid) else {
-                continue;
-            };
-            let original = match self.mode {
-                Mode::PerSpace => {
-                    // Without something to go back to the desktop is left alone.
-                    let config =
-                        self.api.copy(target.display_id, &target.space).filter(|config| !ffi::is_empty(config));
-                    let Some((url, encoded)) =
-                        config.and_then(|config| Some((ffi::image_path(&config), ffi::encode(&config)?)))
-                    else {
-                        continue;
-                    };
-                    Original {
-                        space: target.space.clone(),
-                        display_id: target.display_id,
-                        display_uuid: Some(display_uuid.clone()),
-                        url,
-                        config: Some(encoded),
-                        taken_at: jiff::Timestamp::now(),
-                    }
-                }
-                Mode::Screen => {
-                    let Some(url) = ffi::screen_path(mtm, target.display_id) else { continue };
-                    Original {
-                        space: target.space.clone(),
-                        display_id: target.display_id,
-                        display_uuid: Some(display_uuid.clone()),
-                        url: Some(url),
-                        config: None,
-                        taken_at: jiff::Timestamp::now(),
-                    }
-                }
-            };
-            if is_owned(&original, &self.owned) {
-                // An owned leftover is not a verified foreign original for
-                // this display/Space. Never borrow another surface's wallpaper.
-                continue;
-            }
-            if !self.fresh_target(mtm, &target) {
-                continue;
-            }
-            self.recorded.insert(surface, original);
         }
         if self.recorded != before && !self.persist() {
             // No new desktop writes until the matching original is durable.
             self.recorded = before;
         }
+    }
+
+    /// What the desktop gets back one day. macOS gives a new desktop the picture of another one, and that can be ours.
+    fn original(&self, mtm: MainThreadMarker, target: &Target, display_uuid: String) -> Option<Original> {
+        let (config, url) = match self.mode {
+            Mode::PerSpace => {
+                let config = self.api.copy(target.display_id, &target.space)?;
+                match ffi::is_empty(&config) {
+                    false => (Some(ffi::encode(&config)?), ffi::image_path(&config)),
+                    true if self.replacing => mac_picture(self.mode)?,
+                    true => return None,
+                }
+            }
+            Mode::Screen => (None, Some(ffi::screen_path(mtm, target.display_id)?)),
+        };
+        let (config, url) = match url {
+            Some(path) if self.belongs(&path) => self.stand_in(&path, &display_uuid)?,
+            url => (config, url),
+        };
+        Some(Original {
+            space: target.space.clone(),
+            display_id: target.display_id,
+            display_uuid: Some(display_uuid),
+            config,
+            url,
+            taken_at: jiff::Timestamp::now(),
+        })
+    }
+
+    /// For a desktop with a copy of ours: what the one it was copied from gets back, or the picture every Mac comes with.
+    fn stand_in(&self, copied: &str, display_uuid: &str) -> Option<(Option<String>, Option<String>)> {
+        let known = self.recorded.iter().filter(|(_, one)| !is_owned(one, &self.owned));
+        let nearest = known.min_by_key(|(surface, one)| {
+            let source = self.applied.get(*surface).is_some_and(|still| still == copied);
+            (!source, one.display_uuid.as_deref() != Some(display_uuid))
+        });
+        nearest.map_or_else(|| mac_picture(self.mode), |(_, one)| Some((one.config.clone(), one.url.clone())))
     }
 
     fn apply(&mut self, mtm: MainThreadMarker, targets: &[Target], stills: &BTreeMap<String, String>) {
@@ -799,6 +899,9 @@ impl Desktop {
         });
         for (target, still) in apply_targets(mode, &self.recorded, &self.applied, stills, targets) {
             let surface = target.key(mode);
+            if self.nameless.contains(&surface) {
+                continue;
+            }
             if let Some(pending) = self.pending.get(&surface) {
                 if pending.still == still {
                     self.deferred.remove(&surface);
@@ -922,9 +1025,13 @@ impl Desktop {
         self.deferred.clear();
     }
 
-    /// Gives the desktops the pictures back they had before. `look` reads the displays. What is not back within a moment
+    /// Gives all desktops the pictures back they had before. `look` reads the displays. What is not back within a moment
     /// stays written down for the next time.
     pub fn restore(&mut self, mtm: MainThreadMarker, look: impl Fn() -> Option<Capture>) {
+        self.restore_except(&BTreeSet::new(), mtm, look);
+    }
+
+    fn restore_except(&mut self, keep: &BTreeSet<String>, mtm: MainThreadMarker, look: impl Fn() -> Option<Capture>) {
         if self.unavailable() {
             return;
         }
@@ -940,11 +1047,20 @@ impl Desktop {
             return;
         }
         let mut open = restore_list(&self.recorded, &self.owned);
-        let over = self.give_back(mtm, &mut open, look);
-        self.stop_verify();
-        self.applied.clear();
+        open.retain(|surface, _| !keep.contains(surface));
+        let over = self.give_back(mtm, &mut open, keep, look);
+        self.pending.retain(|surface, _| keep.contains(surface));
+        self.deferred.retain(|surface, _| keep.contains(surface));
+        if self.pending.is_empty() {
+            self.stop_verify();
+        }
+        self.applied.retain(|surface, _| keep.contains(surface));
         self.leftover = false;
-        self.recorded = open;
+        if !open.is_empty() {
+            tracing::warn!(left = open.len(), "not all desktop pictures are back");
+        }
+        self.recorded.retain(|surface, _| keep.contains(surface));
+        self.recorded.extend(open);
         let Some(store) = &self.artifacts else { return };
         let released = store.settle(|target| {
             over.iter().any(|original| {
@@ -956,7 +1072,6 @@ impl Desktop {
             tracing::warn!(%error, "cannot release the desktop pictures");
         }
         if !self.recorded.is_empty() {
-            tracing::warn!(left = self.recorded.len(), "not all desktop pictures are back");
             self.persist();
         } else if let Err(error) = store.clear_swap() {
             tracing::warn!(%error, "cannot remove the record of the desktop pictures");
@@ -968,22 +1083,30 @@ impl Desktop {
         &self,
         mtm: MainThreadMarker,
         open: &mut BTreeMap<String, Original>,
+        keep: &BTreeSet<String>,
         look: impl Fn() -> Option<Capture>,
     ) -> Vec<Original> {
         let start = Instant::now();
         let mut sent = BTreeMap::<String, Instant>::new();
         let mut over = Vec::new();
-        while !open.is_empty() {
+        let mut searched = false;
+        loop {
             let displays = look();
-            let mut waiting = displays.is_none() && start.elapsed() < LANDING;
+            if let Some(displays) = displays.as_ref().filter(|_| !searched) {
+                self.add_copies(mtm, displays, open, keep);
+                searched = true;
+            }
+            let mut waiting = displays.is_none() && !open.is_empty() && start.elapsed() < LANDING;
             for (key, original) in open.clone() {
                 let Some(displays) = &displays else { break };
                 let step = match self.find(displays, &original) {
                     Whereabouts::Unknown => continue,
                     Whereabouts::Removed => Step::Done,
                     Whereabouts::Here(display) => {
-                        let landing = self.pending.contains_key(&key) && start.elapsed() < LANDING;
-                        let ours = self.picture(mtm, display, &original.space).map(|shown| self.ours(&shown));
+                        let shown = self.picture(mtm, display, &original.space);
+                        let unsure = self.pending.contains_key(&key) || shown == Some(Shown::Nameless);
+                        let landing = unsure && start.elapsed() < LANDING;
+                        let ours = shown.map(|shown| self.ours(&shown));
                         let step = restore_step(ours, landing, sent.get(&key).map(Instant::elapsed));
                         if step == Step::Send {
                             if !self.put_back(mtm, display, &original) {
@@ -1006,6 +1129,30 @@ impl Desktop {
             std::thread::sleep(RESTORE_POLL);
         }
         over
+    }
+
+    /// Desktops that show a picture of ours although none was ever set there.
+    fn add_copies(
+        &self,
+        mtm: MainThreadMarker,
+        displays: &Capture,
+        open: &mut BTreeMap<String, Original>,
+        keep: &BTreeSet<String>,
+    ) {
+        for display in &displays.displays {
+            for desktop in display.desktops().filter(|one| self.mode == Mode::PerSpace || display.shows(one)) {
+                let target = Target { space: desktop.raw_uuid.clone(), display_id: display.display_number };
+                let surface = target.key(self.mode);
+                if setter_space(self.mode, &target.space)
+                    && !keep.contains(&surface)
+                    && !open.contains_key(&surface)
+                    && self.shows_ours(mtm, &target)
+                    && let Some(original) = self.original(mtm, &target, display.physical_uuid.as_str().to_owned())
+                {
+                    open.insert(surface, original);
+                }
+            }
+        }
     }
 
     fn find(&self, displays: &Capture, original: &Original) -> Whereabouts {
@@ -1159,26 +1306,27 @@ impl Desktop {
         self.applied.get(&key).is_some_and(|actual| actual == path)
     }
 
-    pub fn revert(&mut self, mtm: MainThreadMarker, spaces: &[String]) {
+    /// Desktops without a wallpaper get their own picture back.
+    pub fn revert(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
         if self.unavailable() || self.native_suspended() || self.static_lane.held() || !self.fresh_native(mtm) {
             return;
         }
-        for space in spaces {
-            let applied = self.applied.remove(space).is_some();
-            let pending = self.pending.remove(space).is_some();
-            self.deferred.remove(space);
-            if !(applied || pending) {
-                continue;
+        for target in targets {
+            let surface = target.key(self.mode);
+            let shown = self.picture(mtm, target.display_id, &target.space);
+            let theirs = !self.pending.contains_key(&surface) && shown.is_some_and(|shown| !self.ours(&shown));
+            let applied = self.applied.remove(&surface).is_some();
+            let pending = self.pending.remove(&surface).is_some();
+            self.deferred.remove(&surface);
+            let copy = !self.recorded.contains_key(&surface) && self.shows_ours(mtm, target);
+            if copy {
+                self.capture(mtm, std::slice::from_ref(target));
             }
-            if let Some(original) = self.recorded.get(space) {
-                if is_owned(original, &self.owned) {
-                    tracing::warn!(
-                        space,
-                        "cannot restore a foreign desktop original; avoiding a leftover LiveWall still"
-                    );
-                } else {
-                    self.send_original(mtm, original);
-                }
+            if (applied || pending || copy)
+                && !theirs
+                && let Some(original) = self.recorded.get(&surface).filter(|one| !is_owned(one, &self.owned))
+            {
+                self.send_original(mtm, original);
             }
         }
         if self.pending.is_empty() {
@@ -1258,7 +1406,10 @@ impl Desktop {
                 original_url: diagnostic_path(original.and_then(|value| value.url.clone()), unlocked),
                 taken_at: original.map(|value| value.taken_at),
                 current: diagnostic_path(current, unlocked),
-                blocked_reason: blocked.then_some(SurfaceBlockReason::UnverifiedSpaceIdentity),
+                blocked_reason: match (blocked, self.nameless.contains(&surface)) {
+                    (true, _) => Some(SurfaceBlockReason::UnverifiedSpaceIdentity),
+                    (false, nameless) => nameless.then_some(SurfaceBlockReason::NamelessPicture),
+                },
                 state: if owned {
                     SurfaceState::Owned
                 } else if requested.is_some() {
@@ -1284,7 +1435,7 @@ impl Desktop {
             per_space_available: self.api.per_space(),
             locked: self.locked,
             error: if self.native_suspended() || !final_fresh {
-                Some(MULTI_NATIVE_WARNING.into())
+                Some(SPACE_IDENTITY_WARNING.into())
             } else {
                 self.last_error.clone().or_else(|| self.identity_warning(targets).map(str::to_owned))
             },
@@ -1305,6 +1456,7 @@ pub enum SurfaceState {
 #[serde(rename_all = "kebab-case")]
 pub enum SurfaceBlockReason {
     UnverifiedSpaceIdentity,
+    NamelessPicture,
 }
 
 #[derive(Debug, Serialize)]

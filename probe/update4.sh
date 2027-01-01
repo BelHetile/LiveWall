@@ -6,8 +6,7 @@ prepare
 swiftc -O probe/pics.swift -o "$run/pics" 2>&1 | grep error
 site="$run/site"; web="$run/http.txt"; mkdir -p "$site"; : > "$web"
 git checkout -q -- crates
-perl -pi -e 's/PRODUCTION_INSTALL_VERIFIED: bool = false/PRODUCTION_INSTALL_VERIFIED: bool = true/' crates/app/src/updater/activation.rs
-grep -n 'VERIFIED: bool' crates/app/src/updater/activation.rs
+grep -n 'ENABLED: bool' crates/app/src/updater/activation.rs
 
 echo "=== builds and signed feeds"
 seed=$(openssl rand -base64 32); other=$(openssl rand -base64 32)

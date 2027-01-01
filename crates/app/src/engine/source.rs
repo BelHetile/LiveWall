@@ -28,7 +28,7 @@ fn managed_fingerprint(path: &Path, kind: ItemKind) -> Option<SourceFingerprint>
     });
     let modified = FileTime { seconds: metadata.mtime(), nanoseconds: u32::try_from(metadata.mtime_nsec()).ok()? };
     Some(SourceFingerprint {
-        identity: SourceIdentity { device: metadata.dev(), inode: metadata.ino(), birth },
+        identity: SourceIdentity { volume: None, device: metadata.dev(), inode: metadata.ino(), birth },
         size: metadata.len(),
         modified,
     })

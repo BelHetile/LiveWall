@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use proto::{ErrorCode, Request, Response};
 use serde::Serialize;
 
-use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, NO_SUCH_ITEM, ok, persistence};
+use super::{App, BEING_CONVERTED, LOCKED, NO_SUCH_FOLDER, ok, persistence};
 use crate::media::{privacy_transaction::Plan, thumb};
 use crate::model::{Folder, FolderId, Item, ItemId, Library, PlaylistId, Privacy};
 use crate::paths::Visibility;
@@ -103,6 +103,23 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderIcon { id, .. } => folder(id),
         _ => false,
     };
+}
+
+fn selected_members(library: &Library, ids: &[String]) -> (HashSet<ItemId>, Vec<String>) {
+    let present: HashSet<_> = library.items.iter().map(|item| item.id).collect();
+    let mut members = HashSet::new();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in ids {
+        if let Ok(id) = raw.parse::<ItemId>()
+            && present.contains(&id)
+        {
+            members.insert(id);
+        } else if seen.insert(raw) {
+            missing.push(raw.clone());
+        }
+    }
+    (members, missing)
 }
 
 impl App {
@@ -303,42 +320,44 @@ impl App {
             return Err(self.quarantine_privacy(&next, &ids));
         }
         self.library = next;
+        let missing: Vec<_> = plan.missing().collect();
+        if !missing.is_empty() {
+            crate::ui::missing_files_after_move(missing);
+        }
         for id in ids {
             self.engine.forget(id);
         }
         Ok(())
     }
 
-    pub fn move_to_folder(&mut self, ids: &[ItemId], folder: Option<FolderId>) -> Response {
+    pub fn move_to_folder(&mut self, ids: &[String], folder: Option<FolderId>) -> Response {
         if let Some(error) = self.storage_guard() {
             return error;
         }
         if folder.is_some_and(|id| !self.library.has_folder(id)) {
             return Response::err(ErrorCode::NotFound, NO_SUCH_FOLDER);
         }
-        let ids: HashSet<_> = ids.iter().copied().collect();
+        let (ids, missing) = selected_members(&self.library, ids);
         let members: Vec<_> = self.library.items.iter().filter(|item| ids.contains(&item.id)).collect();
-        if members.len() != ids.len() {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        }
         if !self.unlocked
             && (self.library.is_locked_folder(folder) || members.iter().any(|item| self.library.is_private(item)))
         {
             return Response::err(ErrorCode::Locked, LOCKED);
         }
-        let mut next = self.library.clone();
-        let mut moved = 0;
-        for item in &mut next.items {
-            if ids.contains(&item.id) {
-                item.folder = folder;
-                moved += 1;
+        let moved = members.iter().filter(|item| item.folder != folder).count();
+        if moved != 0 {
+            let mut next = self.library.clone();
+            for item in &mut next.items {
+                if ids.contains(&item.id) {
+                    item.folder = folder;
+                }
             }
+            if let Err(error) = self.commit_privacy_candidate(next) {
+                return error;
+            }
+            self.refresh_visibility();
         }
-        if let Err(error) = self.commit_privacy_candidate(next) {
-            return error;
-        }
-        self.refresh_visibility();
-        ok(&serde_json::json!({"moved": moved}))
+        ok(&serde_json::json!({"moved": moved, "not-found": missing}))
     }
 
     pub fn delete_folder(&mut self, id: FolderId) -> Response {
@@ -396,6 +415,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::model::scoped_assignment::{DisplayKey, VerifiedSpaceKey, VerifiedTarget};
     use crate::model::{Assignment, ItemKind, LockAssignment};
 
     fn item(path: &str) -> Item {
@@ -576,7 +596,7 @@ mod tests {
         let mut linked = item("/linked.png");
         linked.storage = MediaStorage::ExternalReference {
             fingerprint: SourceFingerprint {
-                identity: SourceIdentity { device: 1, inode: 42, birth: None },
+                identity: SourceIdentity { volume: None, device: 1, inode: 42, birth: None },
                 size: 1,
                 modified: FileTime { seconds: 1, nanoseconds: 1 },
             },
@@ -646,53 +666,26 @@ mod tests {
         }
         library.placement.spaces.insert(upper.clone(), assignment);
         let before = library.placement.clone();
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(&upper), true, true), Some(scoped_id));
+        let display = DisplayKey::parse("00000000-0000-4000-8000-000000000001").unwrap();
+        let shown = |library: &Library, raw: Option<&str>| {
+            let space = raw.and_then(VerifiedSpaceKey::parse);
+            let desktop = VerifiedTarget { display: &display, space: space.as_ref(), raw_space: raw };
+            library.effective_wallpaper_for_scope(Some(desktop), true, true)
+        };
+        assert_eq!(shown(&library, Some(&upper)), Some(scoped_id));
         for raw in [None, Some(lower), Some(""), Some("*"), Some("Main")] {
-            assert_eq!(library.effective_wallpaper_for_verified_legacy(raw, true, true), Some(global_id));
+            assert_eq!(shown(&library, raw), Some(global_id));
         }
         assert_eq!(library.placement, before);
         // The first desktop has an empty name.
         library.placement.spaces.insert(String::new(), Assignment { item: Some(scoped_id), ..Assignment::default() });
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(""), true, true), Some(scoped_id));
+        assert_eq!(shown(&library, Some("")), Some(scoped_id));
         library.placement.spaces.insert(lower.into(), Assignment { item: Some(global_id), ..Assignment::default() });
         let ambiguous = library.placement.clone();
         for raw in [Some(lower), Some(upper.as_str())] {
-            assert_eq!(library.raw_assignment_for_verified_legacy(raw).1, None);
-            assert_eq!(library.effective_wallpaper_for_verified_legacy(raw, true, true), Some(global_id));
+            assert_eq!(shown(&library, raw), Some(global_id));
         }
         assert_eq!(library.placement, ambiguous);
-    }
-
-    #[test]
-    fn protected_active_raw_origin_masks_even_public_cursor_or_unsupported_empty_playlist() {
-        use crate::model::PlaylistEdit;
-        let (mut library, public, private) = vault();
-        let raw = "abcdef01-2345-4321-9876-abcdef012345";
-        library.placement.default.item = Some(public.id);
-        assert!(!library.verified_legacy_protected(None, false));
-        library.placement.spaces.insert(raw.into(), Assignment { item: Some(private.id), ..Assignment::default() });
-        assert!(library.verified_legacy_protected(Some(raw), false));
-        assert!(!library.verified_legacy_protected(Some(raw), true));
-        assert!(!library.verified_legacy_protected(None, false));
-        let mixed = library
-            .create_playlist(PlaylistEdit {
-                name: Some("fixture".into()),
-                items: Some(vec![public.id, private.id]),
-                ..Default::default()
-            })
-            .unwrap();
-        for cursor in [Some(public.id), None] {
-            library
-                .placement
-                .spaces
-                .insert(raw.into(), Assignment { item: cursor, playlist: Some(mixed), ..Default::default() });
-            assert!(library.verified_legacy_protected(Some(raw), false));
-            assert!(!library.verified_legacy_protected(Some(raw), true));
-        }
-        let legacy = library.placement.clone();
-        assert_eq!(library.raw_assignment_for_verified_legacy(Some(raw)).0.item, None);
-        assert_eq!(library.effective_wallpaper_for_verified_legacy(Some(raw), true, true), None);
-        assert_eq!(library.placement, legacy);
     }
 
     #[test]
@@ -784,6 +777,18 @@ mod tests {
             .expect("patch");
         assert!(settings.privacy.hide_desktop);
         assert!(settings.privacy.lock_on_idle);
+    }
+
+    #[test]
+    fn a_stale_row_does_not_cancel_other_selected_rows() {
+        let (library, open, _) = vault();
+        let absent = ItemId::new_v4().to_string();
+        let (members, missing) = selected_members(
+            &library,
+            &[absent.clone(), open.id.to_string(), "bad".into(), absent.clone(), open.id.to_string()],
+        );
+        assert_eq!(members, HashSet::from([open.id]));
+        assert_eq!(missing, [absent, "bad".into()]);
     }
 
     #[test]

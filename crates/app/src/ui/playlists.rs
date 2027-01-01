@@ -2,17 +2,18 @@
 //! binds the original playlist UUID, member UUID, and revision, never a row index.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSButton, NSColor, NSImageScaling, NSImageView,
     NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseCancel, NSPopUpButton,
     NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use proto::{ApplyTarget, ErrorCode, Request, Response, ResponseBody};
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +203,35 @@ fn member_edit(items: &[ItemId], item: ItemId, edit: MemberEdit) -> Option<Vec<I
         }
     }
     Some(next)
+}
+
+fn imported_ids(data: &serde_json::Value) -> Vec<ItemId> {
+    data.get("results")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("status").and_then(serde_json::Value::as_str) == Some("imported"))
+        .filter_map(|row| row.get("id")?.as_str()?.parse().ok())
+        .collect()
+}
+
+pub(super) fn append_imported(id: PlaylistId, revision: u64, data: &serde_json::Value) {
+    let imported = imported_ids(data);
+    if imported.is_empty() {
+        return;
+    }
+    submit(move |app| {
+        let model = app.library();
+        let Some(list) = model.playlist(id).filter(|list| list.revision == revision && !model.playlist_private(id))
+        else {
+            return Some(Response::err(ErrorCode::Invalid, "Files were added to the library. The playlist changed."));
+        };
+        let mut items = list.items.clone();
+        let mut seen: std::collections::HashSet<_> = items.iter().copied().collect();
+        items.extend(imported.into_iter().filter(|item| seen.insert(*item)));
+        let request = update_request(list, Some(items));
+        Some(app.dispatch(&request))
+    });
 }
 
 fn update_request(list: &Playlist, items: Option<Vec<ItemId>>) -> Request {
@@ -570,6 +600,29 @@ pub fn create(mtm: MainThreadMarker, wallpaper: Option<ItemId>) {
     settings_sheet(mtm, None, wallpaper);
 }
 
+type ValidateSave = Box<dyn Fn(&NSButton)>;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ValidateSave]
+    struct SaveTarget;
+
+    unsafe impl NSObjectProtocol for SaveTarget {}
+
+    impl SaveTarget {
+        #[unsafe(method(validateSave:))]
+        fn validate_save(&self, sender: &NSButton) { (self.ivars())(sender); }
+    }
+);
+
+fn editor_members(ids: &[ItemId]) -> Vec<(ItemId, String)> {
+    UI.with_borrow(|slot| {
+        let Some(ui) = slot.as_ref() else { return Vec::new() };
+        ids.iter().filter_map(|id| ui.library.position(*id).map(|i| (*id, ui.library.items[i].title.clone()))).collect()
+    })
+}
+
 fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Option<ItemId>) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns(if list.is_some() { "Edit Playlist" } else { "New Playlist" }));
@@ -578,36 +631,54 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
         name.setStringValue(&widgets::raw(&list.name));
     }
     let ids = list.as_ref().map_or_else(|| wallpaper.into_iter().collect(), |list| list.items.clone());
-    let members = UI.with_borrow(|slot| {
-        let Some(ui) = slot.as_ref() else { return Vec::new() };
-        ids.iter()
-            .filter_map(|id| ui.library.position(*id).map(|index| (*id, ui.library.items[index].title.clone())))
-            .collect()
-    });
+    let members = editor_members(&ids);
     let editor = super::playlist_editor::Editor::new(mtm, list.as_ref(), members);
-    let box_view = widgets::stack(mtm, &[&name, &editor.view], true, 10.0);
+    let error = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::systemRedColor());
+    let box_view = widgets::stack(mtm, &[&name, &editor.view, &error], true, 10.0);
     box_view.setAlignment(NSLayoutAttribute::Leading);
     box_view.setFrameSize(box_view.fittingSize());
     alert.setAccessoryView(Some(&box_view));
-    alert.addButtonWithTitle(&widgets::ns(if list.is_some() { "Save" } else { "Create" }));
+    let save = alert.addButtonWithTitle(&widgets::ns(if list.is_some() { "Save" } else { "Create" }));
     alert.addButtonWithTitle(&widgets::ns("Cancel"));
     alert.window().setInitialFirstResponder(Some(&name));
+    let draft = Rc::new(RefCell::new(None));
+    let validated = draft.clone();
+    let validator: ValidateSave = Box::new(move |button| {
+        let Some(window) = button.window() else { return };
+        let Some(parent) = window.sheetParent() else { return };
+        if !window.makeFirstResponder(None) {
+            return;
+        }
+        let title = name.stringValue().to_string().trim().to_owned();
+        let result = if title.is_empty() || title.chars().count() > 128 {
+            Err((widgets::view(&name), "Enter a playlist name of 1 to 128 characters."))
+        } else {
+            editor.values()
+        };
+        match result {
+            Ok(values) => {
+                *validated.borrow_mut() = Some((title, values));
+                parent.endSheet_returnCode(&window, NSAlertFirstButtonReturn);
+            }
+            Err((field, message)) => {
+                error.setStringValue(&widgets::ns(message));
+                field.scrollRectToVisible(field.bounds());
+                window.makeFirstResponder(Some(&field));
+            }
+        }
+    });
+    let validator = SaveTarget::alloc(mtm).set_ivars(validator);
+    let validator: Retained<SaveTarget> = unsafe { msg_send![super(validator), init] };
+    unsafe {
+        save.setTarget(Some(&validator));
+        save.setAction(Some(sel!(validateSave:)));
+    }
     sheet(&alert, move |response| {
+        let _keep_target = &validator;
         if response != NSAlertFirstButtonReturn {
             return;
         }
-        let name = name.stringValue().to_string().trim().to_string();
-        if name.is_empty() || name.chars().count() > 128 {
-            dialogs::notice("Enter a playlist name of 1 to 128 characters.");
-            return;
-        }
-        let values = match editor.values() {
-            Ok(values) => values,
-            Err(error) => {
-                dialogs::notice(error);
-                return;
-            }
-        };
+        let Some((name, values)) = draft.borrow_mut().take() else { return };
         let request = if let Some(list) = &list {
             Request::PlaylistUpdate {
                 id: list.id.to_string(),
@@ -734,7 +805,7 @@ impl Header {
         row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
         let view = widgets::glass(mtm, &row, 16.0, None);
         view.setHidden(true);
-        view.setToolTip(Some(&widgets::ns(IMPORT_FIRST)));
+        view.setToolTip(Some(&widgets::ns("Drop files here to add them to the library and this playlist.")));
         Self { view, title, subtitle, art, stop, key: RefCell::new(None) }
     }
 
@@ -801,6 +872,18 @@ impl Header {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn import_reply_uses_only_valid_successful_rows_from_this_request() {
+        let first = ItemId::new_v4();
+        let skipped = ItemId::new_v4();
+        let data = serde_json::json!({"results": [
+            {"id": first.to_string(), "status": "imported"},
+            {"id": skipped.to_string(), "status": "skipped"},
+            {"id": "invalid", "status": "imported"},
+            {"status": "imported"}]});
+        assert_eq!(imported_ids(&data), [first]);
+    }
 
     #[test]
     fn anchor_reorder_moves_only_source_and_preserves_every_other_uuid() {

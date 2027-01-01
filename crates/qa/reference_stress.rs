@@ -58,6 +58,7 @@ impl Oracle {
 fn fingerprint(index: usize) -> SourceFingerprint {
     SourceFingerprint {
         identity: SourceIdentity {
+            volume: None,
             device: 42,
             inode: u64::try_from(index + 1).unwrap(),
             birth: Some(FileTime { seconds: 100, nanoseconds: 1 }),

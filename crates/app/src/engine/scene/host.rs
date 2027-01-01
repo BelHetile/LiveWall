@@ -100,12 +100,18 @@ fn settings() -> Retained<NSDictionary<NSString, AnyObject>> {
 
 fn deliver(sample: &CMSampleBuffer, size: (u32, u32), show: &mut dyn FnMut(&[u8], u32)) {
     let Some(buffer) = (unsafe { sample.image_buffer() }) else { return };
-    unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) };
+    if unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return;
+    }
     let (width, height) = (CVPixelBufferGetWidth(&buffer), CVPixelBufferGetHeight(&buffer));
     let (row, base) = (CVPixelBufferGetBytesPerRow(&buffer), CVPixelBufferGetBaseAddress(&buffer).cast::<u8>());
     let expected = u32::try_from(width).ok().zip(u32::try_from(height).ok()) == Some(size);
-    if let (true, false, Ok(line)) = (expected, base.is_null(), u32::try_from(row)) {
-        show(unsafe { std::slice::from_raw_parts(base, row * height) }, line);
+    if let (true, false, Ok(line), Some(length)) =
+        (expected, base.is_null(), u32::try_from(row), row.checked_mul(height))
+        && width.checked_mul(4).is_some_and(|min| row >= min)
+        && length <= 128 << 20
+    {
+        show(unsafe { std::slice::from_raw_parts(base, length) }, line);
     }
     unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) };
 }

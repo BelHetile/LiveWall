@@ -1,6 +1,6 @@
 //! Pure desktop-choice invariance under arbitrary local Lock preview intent.
 //! No native window, setter, file or media decoder is used.
-use super::{desktop_still_choice, protected_space};
+use super::{protected, scope, still_choice};
 use crate::model::{Assignment, Availability, Item, Library, LockAssignment};
 use serde_json::json;
 use uuid::Uuid;
@@ -64,17 +64,17 @@ fn explicit_local_frame_of_same_or_different_item_never_changes_actual_desktop_t
     for local in [id(1), id(2), id(3), id(4), id(999)] {
         lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
         lib.placement.shortcut_lock_back = Some(LockAssignment { item: local, time: 12.0 });
-        assert_eq!(desktop_still_choice(&lib, A), Some((id(1), 1.25)));
-        assert_eq!(desktop_still_choice(&lib, B), Some((id(1), 1.25)));
-        assert!(!protected_space(&lib, A));
+        assert_eq!(still_choice(&lib, &scope(A)), Some((id(1), 1.25)));
+        assert_eq!(still_choice(&lib, &scope(B)), Some((id(1), 1.25)));
+        assert!(!protected(&lib, &scope(A)));
         assert!(!lib.blanked(A));
     }
 
     lib.placement.default.item = None;
     for local in [id(1), id(2), id(3), id(4), id(999)] {
         lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
-        assert_eq!(desktop_still_choice(&lib, A), None);
-        assert!(!protected_space(&lib, A));
+        assert_eq!(still_choice(&lib, &scope(A)), None);
+        assert!(!protected(&lib, &scope(A)));
         assert!(!lib.blanked(A));
     }
 }
@@ -104,13 +104,13 @@ fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_
                 for space in [A, B, INHERITED] {
                     assert_eq!(edited.blanked(space), original.blanked(space), "seed {seed:x} tick {tick}");
                     assert_eq!(
-                        desktop_still_choice(&edited, space),
-                        desktop_still_choice(&original, space),
+                        still_choice(&edited, &scope(space)),
+                        still_choice(&original, &scope(space)),
                         "seed {seed:x} tick {tick} space {space}",
                     );
                     assert_eq!(
-                        protected_space(&edited, space),
-                        protected_space(&original, space),
+                        protected(&edited, &scope(space)),
+                        protected(&original, &scope(space)),
                         "seed {seed:x} tick {tick} protection {space}",
                     );
                 }
@@ -127,8 +127,8 @@ fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
     lib.placement.spaces.insert(raw.clone(), Assignment { item: Some(id(2)), ..Default::default() });
     lib.placement.safe.insert(raw.clone(), id(1));
     lib.placement.lock = Some(LockAssignment { item: id(2), time: 57.0 });
-    assert!(protected_space(&lib, &raw));
-    assert_eq!(desktop_still_choice(&lib, &raw), Some((id(1), 1.25)));
+    assert!(protected(&lib, &scope(&raw)));
+    assert_eq!(still_choice(&lib, &scope(&raw)), Some((id(1), 1.25)));
     // A native still may not reveal the private source even if the local
     // preview saved that very frame and no public candidate is available.
     for entry in &mut lib.items {
@@ -136,8 +136,8 @@ fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
             entry.availability = Availability::Unavailable;
         }
     }
-    assert!(protected_space(&lib, &raw));
-    assert_eq!(desktop_still_choice(&lib, &raw), None);
+    assert!(protected(&lib, &scope(&raw)));
+    assert_eq!(still_choice(&lib, &scope(&raw)), None);
     for entry in &mut lib.items {
         if entry.id == id(1) || entry.id == id(4) {
             entry.availability = Availability::Available;
@@ -147,13 +147,13 @@ fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
     // spelling. Keep both historical rows, resolving only the global origin.
     lib.placement.spaces.insert(A.to_string(), Assignment { item: Some(id(4)), ..Default::default() });
     for space in [raw.as_str(), A] {
-        assert!(!protected_space(&lib, space));
-        assert_eq!(desktop_still_choice(&lib, space), Some((id(1), 1.25)));
+        assert!(!protected(&lib, &scope(space)));
+        assert_eq!(still_choice(&lib, &scope(space)), Some((id(1), 1.25)));
     }
     lib.placement.default.item = None;
     for space in [raw.as_str(), A] {
-        assert!(!protected_space(&lib, space));
-        assert_eq!(desktop_still_choice(&lib, space), None);
+        assert!(!protected(&lib, &scope(space)));
+        assert_eq!(still_choice(&lib, &scope(space)), None);
     }
     assert_eq!(lib.placement.spaces.len(), 2);
 }

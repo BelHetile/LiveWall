@@ -107,11 +107,6 @@ impl MultiLive {
         gate.display().is_some().then_some(gate)
     }
 
-    /// Whether the user sits at an unlocked screen, as far as the last reading tells.
-    pub fn attended(&self) -> bool {
-        self.latest.as_ref().is_some_and(|capture| capture.epoch.is_some())
-    }
-
     /// The displays as they are at this moment.
     pub fn look(&self, mtm: MainThreadMarker) -> Option<Capture> {
         self.shared.capture_current(mtm).filter(|capture| capture.epoch.is_some())
@@ -180,8 +175,9 @@ fn addressed(display: &DisplayObservation, space: &SpaceObservation) -> bool {
         || (space.raw_uuid.is_empty() && display.desktops().filter(|one| one.raw_uuid.is_empty()).count() == 1)
 }
 
-/// Permission to change the system picture. There is one display, the user sits at it, and everything about it is
-/// known. Before every change the system is asked once more whether that still holds.
+/// Permission to change the system picture on the desktops of the primary display. The user sits at it, and everything
+/// about it is known. Before every change the system is asked once more whether that still holds. The other displays
+/// keep the pictures of the user: one that is disconnected could not get them back.
 #[derive(Clone)]
 pub(super) struct NativeGate {
     shared: Rc<SharedDisplayInventory>,
@@ -191,8 +187,12 @@ pub(super) struct NativeGate {
 impl NativeGate {
     fn display(&self) -> Option<&DisplayObservation> {
         self.expected.epoch?;
-        let [display] = self.expected.displays.as_slice() else { return None };
-        display.desktops().next().map(|_| display)
+        self.expected.primary().filter(|display| display.desktops().next().is_some())
+    }
+
+    /// Where the library keeps the wallpaper of a desktop.
+    pub fn scope(&self, target: &Target) -> Option<LiveScope> {
+        LiveScope::desktop(self.identity(target.display_id)?, &target.space, true)
     }
 
     pub fn target(&self, target: &Target, mode: Mode) -> bool {
@@ -215,6 +215,15 @@ impl NativeGate {
             .filter(|space| addressed(display, space) && (mode == Mode::PerSpace || display.shows(space)))
             .map(|space| Target { display_id: display.display_number, space: space.raw_uuid.clone() })
             .collect()
+    }
+
+    /// The desktops of the other displays.
+    pub fn others(&self, mode: Mode) -> impl Iterator<Item = Target> {
+        let others = self.expected.displays.iter().filter(|display| !display.primary);
+        others.flat_map(move |display| {
+            let desktops = display.desktops().filter(move |space| mode == Mode::PerSpace || display.shows(space));
+            desktops.map(|space| Target { display_id: display.display_number, space: space.raw_uuid.clone() })
+        })
     }
 
     /// Whether no desktop is left out of `targets`.

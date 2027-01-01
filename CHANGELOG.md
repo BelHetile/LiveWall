@@ -6,20 +6,28 @@ All notable changes to LiveWall are listed here. The format is based on
 
 ## [2.4.0] - Unreleased
 
-Draft entry. The final feature list, validation and release date will be recorded
-for the approved release candidate. Production in-app update installation is
-not enabled in this draft.
+### Added
+- Signed in-app updates with optional background checks. LiveWall shows an available update in its own interface
+  rather than bringing a background window in front of another app. Installation needs your confirmation.
+- The installation command now installs or upgrades verified releases from 2.0.0 onward and uses your own
+  Applications folder when the system Applications folder is not writable.
+
+### Fixed
+- Wallpaper playback continues during an update download. An interrupted or damaged download no longer leaves a
+  permanent read-only installation. The app settles an old update marker on restart.
+- Multiple Spaces with saved original pictures no longer prevent a signed update. Storage and unsaved-work checks
+  still apply before installation.
+
+### Library and storage
+- Moving a library keeps entries for missing media and names the missing wallpapers. Canceling a move removes
+  the unmodified copy when ownership can be verified; the original stays in place.
+- External references can recognize a previously verified local volume after it reconnects with a new device number.
 
 ### Upgrade notes
-- LiveWall 2.3.0 does not support in-app updates. The fresh-only installer does
-  not upgrade existing installations; replacement requires a separately verified
-  recovery and migration procedure. Preserve a verified backup of library, settings, media
-  and original-wallpaper recovery evidence first. If restoration is unresolved
-  or uncertain, do not quit or replace the running legacy app; seek recovery
-  guidance before proceeding.
-- Independent or combined system Lock Screen assignment is unsupported; the local
-  still preview does not change it. Exact system restoration after a crash or topology
-  change is not guaranteed. Physical multi-display operation remains unverified.
+- 2.3.0 and older cannot update themselves. Use the command in the README, or quit LiveWall and replace it from the
+  DMG. The library and the settings stay where they are.
+- Independent or combined system Lock Screen assignment is unsupported; the local still preview does not change it.
+  Exact system restoration after a crash or topology change and physical multi-display operation are not guaranteed.
 
 ## [2.3.0] - 2026-12-28
 

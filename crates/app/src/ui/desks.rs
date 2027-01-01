@@ -25,8 +25,7 @@ const PADDING: CGFloat = 20.0;
 const GAP: CGFloat = 20.0;
 const MIN_CARD: CGFloat = 340.0;
 const MAX_CARD: CGFloat = 620.0;
-const CAPTION: CGFloat = 58.0;
-const BUTTON: CGSize = CGSize::new(118.0, 26.0);
+const CAPTION: CGFloat = 90.0;
 const SMALL: CGSize = CGSize::new(104.0, 92.0);
 const SHELF_RADIUS: CGFloat = 24.0;
 
@@ -294,17 +293,14 @@ impl DeskView {
             return;
         }
         let buttons = [&ivars.change, &ivars.reset];
-        let shown = buttons.iter().filter(|button| !button.isHidden()).count();
-        #[allow(clippy::cast_precision_loss)]
-        let taken = shown as CGFloat * (BUTTON.width + 8.0);
-        let mut right = bounds.width - inset;
+        let mut left = inset;
         for button in buttons.into_iter().filter(|button| !button.isHidden()) {
-            right -= BUTTON.width;
-            place(button, right, below + 15.0, BUTTON.width, BUTTON.height);
-            right -= 8.0;
+            let size = button.fittingSize();
+            place(button, left, below + 50.0, size.width, size.height.max(26.0));
+            left += size.width + 8.0;
         }
-        place(&ivars.name, inset + 2.0, below + 10.0, (width - taken).max(80.0), 19.0);
-        place(&ivars.note, inset + 2.0, below + 30.0, (width - taken).max(80.0), 16.0);
+        place(&ivars.name, inset + 2.0, below + 8.0, width - 2.0, 19.0);
+        place(&ivars.note, inset + 2.0, below + 29.0, width - 2.0, 16.0);
         place(&ivars.time, inset, inset + 26.0, width, 54.0);
     }
 

@@ -170,11 +170,19 @@ pub fn discard_owned(paths: &Paths, visibility: Visibility, id: Uuid) -> io::Res
 /// One bounded directory pass for a privacy batch, including any previous
 /// fingerprinted reference thumbnails. No unrelated basename is removed.
 pub(crate) fn discard_owned_many(paths: &Paths, visibility: Visibility, ids: &[Uuid]) -> io::Result<()> {
+    if !discard_removal_batch(paths, visibility, ids)?.is_empty() {
+        return Err(io::Error::other("unverified thumbnail cache entries retained"));
+    }
+    Ok(())
+}
+
+pub(crate) fn discard_removal_batch(paths: &Paths, visibility: Visibility, ids: &[Uuid]) -> io::Result<HashSet<Uuid>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
+    let mut retained = HashSet::new();
     if ids.is_empty() {
-        return Ok(());
+        return Ok(retained);
     }
     let selected: HashSet<_> = ids.iter().copied().collect();
     let thumbs_dir = paths.owned_cache_dir(DirKind::Thumbs, visibility)?;
@@ -220,20 +228,27 @@ pub(crate) fn discard_owned_many(paths: &Paths, visibility: Visibility, ids: &[U
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(_) => {
+                retained.insert(id);
+                continue;
+            }
         };
         if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1 {
-            return Err(io::Error::other("unverified thumbnail cache entry retained"));
+            retained.insert(id);
+            continue;
         }
         let name = std::ffi::CString::new(name.as_os_str().as_bytes()).map_err(io::Error::other)?;
         // Descriptor-relative unlink cannot follow a swapped cache ancestor.
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0
+            && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
+        {
+            retained.insert(id);
         }
     }
     verify()?;
     directory.sync_all()?;
-    verify()
+    verify()?;
+    Ok(retained)
 }
 
 fn cache_hit(path: &Path) -> bool {
@@ -256,7 +271,7 @@ pub async fn ensure(id: Uuid, kind: ItemKind, path: PathBuf, duration: f64, thum
     let permit = limiter().acquire().await.ok()?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        return generate_sync(id, kind, &path, duration, &thumbs_dir);
+        return objc2::rc::autoreleasepool(|_| generate_sync(id, kind, &path, duration, &thumbs_dir));
     });
     return task.await.ok().flatten();
 }
@@ -581,6 +596,29 @@ mod tests {
         let id = Uuid::nil();
         let path = file(Path::new("/Thumbs"), id);
         assert_eq!(path, Path::new("/Thumbs/00000000-0000-0000-0000-000000000000.jpg"));
+    }
+
+    #[test]
+    fn batch_cleanup_removes_only_selected_uuid_and_versioned_thumbnails() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(temp.path().join("control"));
+        paths.ensure().unwrap();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for visibility in [Visibility::Public, Visibility::Private] {
+            let dir = paths.owned_cache_dir(DirKind::Thumbs, visibility).unwrap();
+            for id in ids {
+                std::fs::write(file(&dir, id), b"cache").unwrap();
+                std::fs::write(dir.join(format!("{id}-{}.jpg", "a".repeat(64))), b"version").unwrap();
+            }
+            let other = dir.join(format!("{}-other.jpg", ids[0]));
+            std::fs::write(&other, b"keep").unwrap();
+            discard_owned_many(&paths, visibility, &ids[..2]).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+            assert!(other.exists() && file(&dir, ids[2]).exists());
+            std::fs::hard_link(&other, file(&dir, ids[0])).unwrap();
+            assert_eq!(discard_removal_batch(&paths, visibility, &ids).unwrap(), HashSet::from([ids[0]]));
+            assert!(other.exists() && !file(&dir, ids[2]).exists());
+        }
     }
 
     fn test_library(paths: &Paths) -> (Library, Vec<u8>) {

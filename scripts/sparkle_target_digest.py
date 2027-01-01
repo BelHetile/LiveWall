@@ -421,7 +421,6 @@ PRODUCTION_DIRS = {
 }
 PRODUCTION_FILES = {
     "Contents/Info.plist", "Contents/MacOS/LiveWall", "Contents/MacOS/lwctl",
-    "Contents/MacOS/lwinstall-publish",
     "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources",
     "Contents/Resources/LICENSE", "Contents/Resources/COPYRIGHT.md",
     "Contents/Resources/en.lproj/Localizable.stringsdict",
@@ -517,7 +516,7 @@ def verify_production_package_layout(app, official_framework, source_root):
         require(all(outer[path] == ("dir",) for path in PRODUCTION_DIRS)
                 and all(outer[path][0] == "file" and outer[path][2] > 0 for path in PRODUCTION_FILES),
                 "production package contains an unexpected file type or empty asset")
-        require(all(outer[f"Contents/MacOS/{name}"][1] & stat.S_IXUSR for name in ("LiveWall", "lwctl", "lwinstall-publish")),
+        require(all(outer[f"Contents/MacOS/{name}"][1] & stat.S_IXUSR for name in ("LiveWall", "lwctl")),
                 "production package executable is not executable")
         packaged_framework = {path[len(FRAMEWORK_PREFIX):]: value for path, value in manifest.items()
                               if path.startswith(FRAMEWORK_PREFIX)}
@@ -528,7 +527,7 @@ def verify_production_package_layout(app, official_framework, source_root):
             require(outer[bundled][2:] == (len(raw), hashlib.sha256(raw).hexdigest()),
                     "production package resource differs from the intended source")
         _check_production_plist(app.resolve(strict=True), source)
-        for name in ("LiveWall", "lwctl", "lwinstall-publish"):
+        for name in ("LiveWall", "lwctl"):
             _exclude_staging_marker(app.resolve(strict=True) / "Contents" / "MacOS" / name)
     except TargetDigestError:
         raise
@@ -542,7 +541,7 @@ def compare_manual_install_bundles(expected, mounted):
     # framework file/symlink, rather than only the app's display version.
     expected, mounted = pathlib.Path(expected), pathlib.Path(mounted)
     for app in (expected, mounted):
-        for name in ("lwctl", "lwinstall-publish"):
+        for name in ("LiveWall", "lwctl"):
             canonical, _, binary = _canonical_bundle_files(app, name)
             require(binary.is_file() and not binary.is_symlink(), "manual-install executable missing")
             require(_tool(["/usr/bin/lipo", "-archs", str(binary)], "manual-install executable architecture unavailable",

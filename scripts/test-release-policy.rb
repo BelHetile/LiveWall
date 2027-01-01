@@ -719,7 +719,9 @@ class ReleasePolicyTest < Minitest::Test
     shell = File.read(File.join(ROOT, 'scripts/assert-production-updater.sh'))
     assert_includes runtime, 'mod activation;'
     assert_includes runtime, 'pub(crate) use activation::production_install_enabled;'
-    refute_includes runtime, 'const PRODUCTION_INSTALL_VERIFIED'
+    refute_match(/const PRODUCTION_INSTALL_/, runtime)
+    activation = File.read(File.join(ROOT, 'crates/app/src/updater/activation.rs'))
+    refute_match(/(?:option_)?env!|std::env/, activation)
     refute_includes runtime, 'fn production_install_enabled('
     assert_includes helper, '#[path = "../crates/app/src/updater/activation.rs"]'
     assert_includes helper, 'activation::production_install_enabled(),'

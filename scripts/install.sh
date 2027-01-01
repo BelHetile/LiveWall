@@ -17,93 +17,353 @@ checked_tool() {
     esac
 }
 
-# Never send Quit or force termination. Process-query failure is unknown.
-require_stopped() {
-    local result
-    if checked_tool pgrep -x LiveWall >/dev/null 2>&1; then
-        fail "LiveWall is running. This fresh-only installer will not quit or replace it. Preserve all library and recovery evidence and seek supervised migration guidance."
-    else
-        result=$?
-        [[ "$result" == 1 ]] || fail "Could not verify that LiveWall is stopped; no automatic installation is safe."
-    fi
-}
-
+# System and home installs share the same transaction, including older releases
+# which have no installer in the bundle. No step writes the LiveWall profile.
 require_clean_installer_environment() {
-    local name
-    [[ "$UID" != 0 && "$EUID" == "$UID" && -n "${HOME:-}" ]] || fail "Run the installer as your own non-root account, without sudo."
+    local mode="${1:-release}" name
+    [[ "$UID" != 0 && "$EUID" == "$UID" && -n "${HOME:-}" ]] || fail "Run as your own account, without sudo."
+    [[ "$HOME" == "$(account_home)" ]] || fail "Cannot verify your home folder."
     while IFS= read -r name; do
         case "$name" in
-            LIVEWALL_*|LW_*|DYLD_*|LD_*|SUDO_*|DOAS_*) fail "An account, profile or loader override is present; installation refused." ;;
+            LIVEWALL_VERSION|LIVEWALL_BUILD|LIVEWALL_SPARKLE_ARCHIVE|LIVEWALL_SPARKLE_PUBLIC_KEY)
+                [[ "$mode" == build ]] || fail "Remove $name from the installer environment." ;;
+            LIVEWALL_*|LW_*|DYLD_*|LD_*|SUDO_*|DOAS_*) fail "Remove $name from the installer environment." ;;
         esac
     done < <(compgen -e)
 }
 
-candidate_stamp() {
-    local path="$1"
-    [[ ! -L "$path" ]] && checked_tool stat -f '%d:%i:%u:%p:%l:%z:%m:%c' "$path"
+account_home() { /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/perl -e 'print((getpwuid($<))[7])'; }
+exists() { [[ -e "$1" || -L "$1" ]]; }
+file_id() { [[ ! -L "$1" ]] && checked_tool stat -f '%d:%i' "$1"; }
+ordinary_directory() { [[ -d "$1" && ! -L "$1" && "$(cd -P -- "$1" && pwd -P)" == "$1" ]]; }
+
+# Keep an existing user installation in the same place. Without write access
+# to /Applications use the user's Applications folder; never request elevation.
+preferred_parent() {
+    if [[ "$1" == yes && "$2" == no ]]; then printf '%s\n' /Applications; else printf '%s\n' "$HOME/Applications"; fi
+}
+
+choose_parent() {
+    local system=/Applications personal="$HOME/Applications" writable=no existing=no
+    ordinary_directory "$system" && ordinary_directory "$HOME" || return 1
+    if exists "$personal"; then ordinary_directory "$personal" || return 1; fi
+    [[ ! -w "$system" || ! -x "$system" ]] || writable=yes
+    if exists "$personal/LiveWall.app"; then existing=yes; fi
+    if [[ "$(preferred_parent "$writable" "$existing")" == "$personal" ]]; then
+        if ! exists "$personal"; then (umask 022; /bin/mkdir "$personal") || return 1; fi
+        ordinary_directory "$personal" && [[ -w "$personal" && -x "$personal" && "$(checked_tool stat -f %u "$personal")" == "$UID" ]] || return 1
+        printf '%s\n' "$personal"
+    else
+        printf '%s\n' "$system"
+    fi
+}
+
+# The copy that is there may be damaged, that is what people install again for.
+is_livewall() {
+    local info="$1/Contents/Info.plist"
+    ordinary_directory "$1" && ordinary_directory "$1/Contents" && ordinary_directory "$1/Contents/MacOS" \
+        && [[ -f "$info" && ! -L "$info" ]] || return 1
+    checked_tool plutil -lint -s "$info" || return 1
+    [[ "$(checked_tool plutil -extract CFBundleIdentifier raw -o - "$info")" == io.github.belhetile.livewall \
+        && "$(checked_tool plutil -extract CFBundleExecutable raw -o - "$info")" == LiveWall ]]
 }
 
 validate_candidate() {
-    local app="$1" info="$1/Contents/Info.plist" name binary
-    [[ -d "$app" && ! -L "$app" && -d "$app/Contents" && ! -L "$app/Contents" \
-        && -d "$app/Contents/MacOS" && ! -L "$app/Contents/MacOS" && -f "$info" && ! -L "$info" ]] || return 1
-    checked_tool plutil -lint -s "$info" || return 1
-    [[ "$(checked_tool plutil -extract CFBundleIdentifier raw -o - "$info")" == io.github.belhetile.livewall \
-        && "$(checked_tool plutil -extract CFBundleExecutable raw -o - "$info")" == LiveWall ]] || return 1
-    for name in LiveWall lwctl lwinstall-publish; do
+    local app="$1" name binary
+    is_livewall "$app" || return 1
+    for name in LiveWall lwctl; do
         binary="$app/Contents/MacOS/$name"
         [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || return 1
         [[ "$(checked_tool lipo -archs "$binary")" == arm64 ]] || return 1
     done
     checked_tool codesign --verify --deep --strict "$app" &&
-        checked_tool codesign --verify --strict "$app/Contents/MacOS/lwinstall-publish"
+        checked_tool codesign --verify --strict "$app/Contents/MacOS/lwctl"
 }
 
-invoke_candidate() {
-    # The exact validated original helper only; never sudo or remove quarantine.
-    /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LC_ALL=C "$@" </dev/null
+# The kernel lock is on the held Applications directory descriptor. It survives
+# this short child and is released on process exit, even after a crash. Never
+# unlink/recreate a lock inode that a concurrent installer could still hold.
+# Perl has no handles for folders, so this is flock(9, LOCK_EX | LOCK_NB) itself.
+lock_parent() { /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/perl -e 'exit(syscall(131, 9, 6) ? 1 : 0)'; }
+
+# Darwin's atomic no-replace and exchange operations. No shell mv and no
+# intermediate state where a working old app has disappeared. JXA calls libc
+# directly, without Apple events, an Xcode toolchain or an installed helper.
+move_bundle() {
+    /usr/bin/osascript -l JavaScript - "$1" "$2" "$3" <<'JXA'
+ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']])
+function run(args) {
+    var flag = {swap: 2, exclusive: 4}[args[0]]
+    if (!flag || $.renamex_np(args[1], args[2], flag) !== 0)
+        throw Error('Could not exchange application bundles on this volume.')
+}
+JXA
 }
 
-# Shared with build.sh --install. No shell move, lock, staging, sudo or launch.
-# The separate native helper owns a fresh private stage and one exclusive
-# rename. A refusal is retained; no old installer or alternate path is tried.
+# One LiveWall, from this exact installed copy and account. Refuse to quit or
+# replace a bundle when a different copy, another user, or an unknown process
+# is running. Distinguish an empty query from an error.
+running_image() {
+    local pid owner path listed
+    if pid="$(checked_tool pgrep -x LiveWall)"; then
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 2
+        owner="$(/bin/ps -p "$pid" -o uid=)" || return 2
+        [[ "$owner" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ && "${BASH_REMATCH[1]}" == "$UID" ]] || return 2
+        for path in /Applications/LiveWall.app/Contents/MacOS/LiveWall "$HOME/Applications/LiveWall.app/Contents/MacOS/LiveWall"; do
+            [[ -f "$path" && ! -L "$path" ]] || continue
+            listed="$(/usr/sbin/lsof -nP -a -p "$pid" -d txt -Fpn -- "$path" 2>/dev/null)" || continue
+            if [[ "$listed" == *$'\n'"n$path" && "$(checked_tool pgrep -x LiveWall)" == "$pid" ]]; then
+                printf '%s\n' "$path"
+                return 0
+            fi
+        done
+        return 2
+    else
+        [[ "$?" == 1 ]] || return 2
+        printf 'stopped\n'
+    fi
+}
+
+ctl() {
+    # Old clients may wait a minute for IPC. Bound this client, never signal the app.
+    /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LC_ALL=C /usr/bin/perl -e \
+        'alarm($ARGV[1] eq "quit" ? 6 : 2); exec {$ARGV[0]} @ARGV or exit 1' "$1/Contents/MacOS/lwctl" "$2" </dev/null 9<&-
+}
+start_app() { /usr/bin/open "$1" 9<&-; }
+
+bundle_seal() {
+    local output line seal=""
+    output="$(checked_tool codesign -d --verbose=4 "$1" 2>&1)" || return 1
+    while IFS= read -r line; do
+        if [[ "$line" == CDHash=* ]]; then
+            [[ -z "$seal" && "$line" =~ ^CDHash=([[:xdigit:]]{40})$ ]] || return 1
+            seal="${BASH_REMATCH[1]}"
+        fi
+    done <<< "$output"
+    [[ -n "$seal" ]] && printf '%s\n' "$seal"
+}
+
+ready_at() {
+    [[ "$(running_image)" == "$1/Contents/MacOS/LiveWall" ]] && ctl "$1" status >/dev/null 2>&1
+}
+
+check_running_target() {
+    local app="$1" running
+    running="$(running_image)" || return 1
+    [[ "$running" == stopped ]] || { [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] && is_livewall "$app"; }
+}
+
+# 2.3 and older throw their record of the original desktop pictures away when they quit, also for the displays that
+# are not connected then. The new version gives those back once it finds the record.
+old_pictures() {
+    [[ "$(checked_tool plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist")" == 2.[0-3].* \
+        && -f "$2" && ! -L "$2" ]] || return 0
+    /bin/cat -- "$2"
+}
+
+quit_for_install() {
+    local app="$1" running pictures record="$HOME/Library/Application Support/LiveWall/swap-state.json" i
+    check_running_target "$app" || return 1
+    running="$(running_image)" || return 1
+    [[ "$running" != stopped ]] || return 0
+    [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] && pictures="$(old_pictures "$app" "$record")" || return 1
+    ctl "$app" quit >/dev/null || return 1
+    for ((i=0;i<40;i++)); do
+        running="$(running_image)" || return 1
+        if [[ "$running" == stopped ]]; then
+            [[ -z "$pictures" ]] || exists "$record" || (umask 077; printf '%s\n' "$pictures" > "$record") || return 1
+            return 0
+        fi
+        [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] || return 1
+        /bin/sleep .25
+    done
+    return 1
+}
+
+target_to_quit() {
+    local parent="$1" running="$2" dest="$1/LiveWall.app"
+    if [[ "$running" == stopped || "$running" == "$dest/Contents/MacOS/LiveWall" ]]; then printf '%s\n' "$dest"
+    elif [[ "$parent" == "$HOME/Applications" && "$running" == /Applications/LiveWall.app/Contents/MacOS/LiveWall ]]; then printf '%s\n' /Applications/LiveWall.app
+    else return 1; fi
+}
+
+preflight_install() (
+    local parent="$1" app="$1/LiveWall.app" work="$1/.LiveWall.install.lock" live old_id new_id phase
+    exec 9<"$parent" && lock_parent || fail "Another installer is working in $parent."
+    drop_empty_stage "$work"
+    if exists "$work"; then owned_stage "$work" && read_state "$work" || fail "Check the unrecognized installer stage at $work."; fi
+    if exists "$app"; then is_livewall "$app" || fail "$app is not LiveWall. Move it away and try again."; fi
+    live="$(target_to_quit "$parent" "$(running_image)")" && check_running_target "$live" \
+        || fail "LiveWall is open from another folder or for another user. Quit it there and try again."
+)
+
+stage_copy() { (umask 022; checked_tool ditto "$1" "$2"); }
+# The installer of 2.3 used an empty folder as its lock and could leave it behind.
+drop_empty_stage() { [[ -L "$1" ]] || /bin/rmdir -- "$1" 2>/dev/null || :; }
+owned_stage() {
+    ordinary_directory "$1" && [[ "$(checked_tool stat -f '%u:%p' "$1")" == "$UID:40700" ]]
+}
+record_state() {
+    # Never source journal contents as code. Both identifiers come from stat.
+    if exists "$1/state.new"; then
+        [[ -f "$1/state.new" && ! -L "$1/state.new" ]] && /bin/rm -f -- "$1/state.new" || return 1
+    fi
+    (set -C; umask 077; printf 'LiveWall install 1\n%s\n%s\n%s\n' "$2" "$3" "${4:-pending}" > "$1/state.new") &&
+        /bin/mv -f -- "$1/state.new" "$1/state"
+}
+
+read_state() {
+    local work="$1" magic trailing
+    [[ -f "$work/state" && ! -L "$work/state" ]] || return 1
+    {
+        IFS= read -r magic && [[ "$magic" == 'LiveWall install 1' ]] &&
+        IFS= read -r old_id && [[ "$old_id" == absent || "$old_id" =~ ^[0-9]+:[0-9]+$ ]] &&
+        IFS= read -r new_id && [[ "$new_id" == staging || "$new_id" =~ ^[0-9]+:[0-9]+$ ]] &&
+        IFS= read -r phase && [[ "$phase" == pending || "$phase" == complete ]] &&
+        ! IFS= read -r trailing && [[ -z "$trailing" ]]
+    } < "$work/state"
+}
+
+app_id_or_absent() {
+    if exists "$1"; then ordinary_directory "$1" && file_id "$1"; else printf 'absent\n'; fi
+}
+
+# Only remove a private, identified transaction created by this installer.
+# Never guess what a previous installer left in an unrecognized lock.
+discard_stage() {
+    local work="$1" stamp="$2" leaf
+    [[ "${work##*/}" == .LiveWall.install.lock && "$(file_id "$work")" == "$stamp" ]] && owned_stage "$work" || return 1
+    (
+        shopt -s dotglob nullglob
+        for leaf in "$work"/*; do
+            case "${leaf##*/}" in
+                LiveWall.app) ordinary_directory "$leaf" || exit 1 ;;
+                state|state.new) [[ -f "$leaf" && ! -L "$leaf" ]] || exit 1 ;;
+                *) exit 1 ;;
+            esac
+        done
+        [[ "$(file_id "$work")" == "$stamp" ]] || exit 1
+        /bin/rm -rf -- "$work/LiveWall.app" || exit 1
+        /bin/rm -f -- "$work/state" "$work/state.new" && /bin/rmdir -- "$work"
+    )
+}
+
+# The previous installation can contain user-added files. Put it in Trash as
+# one object after a confirmed launch, rather than recursively deleting it.
+trash_previous() {
+    /usr/bin/osascript -l JavaScript - "$1" <<'JXA'
+ObjC.import('Foundation')
+function run(args) {
+    var url = $.NSURL.fileURLWithPath(args[0])
+    if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null))
+        throw Error('Could not move the previous app to Trash.')
+}
+JXA
+}
+
+finish_stage() {
+    local work="$1" stamp="$2" old="$3"
+    if exists "$work/LiveWall.app"; then
+        [[ "$old" != absent && "$(file_id "$work")" == "$stamp" && "$(file_id "$work/LiveWall.app")" == "$old" ]] \
+            && owned_stage "$work" && trash_previous "$work/LiveWall.app" || return 1
+        ! exists "$work/LiveWall.app" || return 1
+    fi
+    discard_stage "$work" "$stamp"
+}
+
+recover_stage() {
+    local work="$1" dest="$2" old_id new_id phase stamp current saved running
+    owned_stage "$work" && stamp="$(file_id "$work")" && read_state "$work" || return 1
+    current="$(app_id_or_absent "$dest")" && saved="$(app_id_or_absent "$work/LiveWall.app")" || return 1
+    if [[ "$phase" == complete ]]; then
+        [[ "$current" == "$new_id" && ( "$saved" == "$old_id" || "$saved" == absent ) ]] && validate_candidate "$dest" || return 1
+        finish_stage "$work" "$stamp" "$old_id"
+    elif [[ "$current" == "$old_id" && ( "$new_id" == staging || "$saved" == "$new_id" ) ]]; then
+        # The previous app is still in place; only staging was interrupted.
+        discard_stage "$work" "$stamp"
+    elif [[ "$current" == "$new_id" && "$saved" == "$old_id" ]]; then
+        if [[ "$old_id" == absent ]] && validate_candidate "$dest"; then
+            # First launch may need normal macOS approval. There is no older app to roll back.
+            printf 'The verified app is installed at %s. Open it after macOS approval.\n' "$dest" >&2
+            record_state "$work" "$old_id" "$new_id" complete && finish_stage "$work" "$stamp" "$old_id"
+            return
+        fi
+        if ready_at "$dest" && validate_candidate "$dest"; then
+            record_state "$work" "$old_id" "$new_id" complete || return 1
+            finish_stage "$work" "$stamp" "$old_id"
+            return
+        fi
+        running="$(running_image)" || return 1
+        if [[ "$running" != stopped ]]; then quit_for_install "$dest" || return 1; fi
+        [[ "$(running_image)" == stopped ]] || return 1
+        [[ "$old_id" != absent ]] && validate_candidate "$work/LiveWall.app" && move_bundle swap "$work/LiveWall.app" "$dest" || return 1
+        [[ "$(app_id_or_absent "$dest")" == "$old_id" && "$(file_id "$work/LiveWall.app")" == "$new_id" ]] || return 1
+        discard_stage "$work" "$stamp"
+    else
+        return 1
+    fi
+}
+
 install_bundle() (
-    require_clean_installer_environment
-    require_stopped
-    local source="$1" destination="$2" prefix app_stamp ctl_stamp publisher_stamp state published
-    [[ "$destination" == /Applications/LiveWall.app && "${source##*/}" == LiveWall.app \
-        && -d "$source" && ! -L "$source" ]] || fail "Unexpected source or destination."
-    [[ $# == 2 || $# == 5 ]] || fail "Unexpected installer arguments."
-    prefix="$(cd -P -- "${source%/*}" && pwd -P)" || fail "Cannot verify the source parent."
-    source="$prefix/LiveWall.app"
-    local download_parent="${3:-}" download_parent_stamp="${4:-}" download_stamp="${5:-}"
-    check_original_download() {
-        [[ -z "$download_parent" ]] || verify_download_root "$download_parent" "$download_parent_stamp" "$prefix" "$download_stamp"
+    local source="$1" parent="$2" dest="$2/LiveWall.app" work="$2/.LiveWall.install.lock" source_id stamp old_id new_id
+    local deadline published=0 was_running live_app seal test_root="${3:-}" test_parent_stamp="${4:-}" test_stamp="${5:-}"
+    source="$(cd -P -- "${source%/*}" && pwd -P)/${source##*/}" || fail "Cannot resolve the source."
+    [[ "${source##*/}" == LiveWall.app && "$source" != "$dest" ]] && ordinary_directory "$parent" \
+        && validate_candidate "$source" && source_id="$(file_id "$source")" && seal="$(bundle_seal "$source")" || fail "The source or destination is invalid."
+    check_download() {
+        [[ -z "$test_root" ]] || verify_download_root "$test_root" "$test_parent_stamp" "${source%/*}" "$test_stamp"
     }
-    check_original_download || fail "Download root changed."
-    app_stamp="$(candidate_stamp "$source")" || fail "Cannot identify the source bundle."
-    ctl_stamp="$(candidate_stamp "$source/Contents/MacOS/lwctl")" || fail "The release has no verified fresh-install preflight."
-    publisher_stamp="$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" || fail "The release has no exclusive fresh installer."
-    [[ -n "$app_stamp" && -n "$ctl_stamp" && -n "$publisher_stamp" ]] || fail "Unproved source identity."
-    validate_candidate "$source" || fail "The original bundle failed identity, architecture or strict signature validation."
-    [[ "$(candidate_stamp "$source")" == "$app_stamp" \
-        && "$(candidate_stamp "$source/Contents/MacOS/lwctl")" == "$ctl_stamp" \
-        && "$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" == "$publisher_stamp" ]] || fail "Source identity changed."
-    check_original_download || fail "Download root changed."
-    # The sentinel preserves the final newline of the fixed positive line.
-    state="$(invoke_candidate "$source/Contents/MacOS/lwctl" manual-install-state && printf '\037')" ||
-        fail "Fresh-install evidence is present or unknown. Do not quit, delete, move or replace earlier LiveWall data; supervised recovery is required."
-    [[ "$state" == $'NO_RECOGNIZED_LOCAL_EVIDENCE\n\037' ]] || fail "Unexpected fresh-install observation; installation refused."
-    require_clean_installer_environment
-    require_stopped
-    validate_candidate "$source" || fail "The original bundle changed before the exclusive installer."
-    [[ "$(candidate_stamp "$source")" == "$app_stamp" \
-        && "$(candidate_stamp "$source/Contents/MacOS/lwctl")" == "$ctl_stamp" \
-        && "$(candidate_stamp "$source/Contents/MacOS/lwinstall-publish")" == "$publisher_stamp" ]] || fail "Source identity changed."
-    check_original_download || fail "Download root changed."
-    published="$(invoke_candidate "$source/Contents/MacOS/lwinstall-publish" && printf '\037')" ||
-        fail "Fresh installation refused or publication uncertain. Preserve any indicated stage; no replacement or bypass was attempted."
-    [[ "$published" == $'FRESH_INSTALL_PUBLISHED\n\037' ]] || fail "Unexpected publication result; stop and preserve all evidence."
+    check_download || fail "The download folder changed."
+    exec 9<"$parent" || fail "Cannot open $parent."
+    lock_parent || fail "Another installer is working in $parent. Wait and try again."
+    drop_empty_stage "$work"
+    if exists "$work"; then
+        recover_stage "$work" "$dest" || fail "Cannot safely recover $work. Keep it and check the previous installation."
+    fi
+    old_id="$(app_id_or_absent "$dest")" || fail "The destination is not an ordinary application folder."
+    if [[ "$old_id" != absent ]]; then is_livewall "$dest" || fail "$dest is not LiveWall. Move it away and try again."; fi
+    (umask 077; /bin/mkdir "$work") && owned_stage "$work" && stamp="$(file_id "$work")" \
+        && record_state "$work" "$old_id" staging || fail "Cannot create a private installation stage at $work."
+    cleanup() {
+        local code=$?
+        trap - EXIT INT TERM
+        if [[ "$code" != 0 ]] && exists "$work"; then
+            if ! recover_stage "$work" "$dest"; then
+                printf 'Previous installation retained; check %s before retrying.\n' "$work" >&2
+            elif [[ -n "$was_running" && "$was_running" != stopped && "${live_app:-}" != "" \
+                && "$(app_id_or_absent "$dest")" == "$old_id" && "$(running_image)" == stopped ]] && validate_candidate "$live_app"; then
+                start_app "$live_app" || printf 'Open the restored LiveWall yourself.\n' >&2
+            fi
+        fi
+        exit "$code"
+    }
+    was_running=""
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    stage_copy "$source" "$work/LiveWall.app" && validate_candidate "$work/LiveWall.app" \
+        && [[ "$(bundle_seal "$work/LiveWall.app")" == "$seal" ]] && new_id="$(file_id "$work/LiveWall.app")" || fail "The new app could not be staged or verified."
+    check_download && [[ "$(file_id "$source")" == "$source_id" && "$(app_id_or_absent "$dest")" == "$old_id" ]] \
+        && record_state "$work" "$old_id" "$new_id" || fail "The installation changed while staging."
+    was_running="$(running_image)" && live_app="$(target_to_quit "$parent" "$was_running")" || fail "Quit the other copy of LiveWall and try again."
+    quit_for_install "$live_app" || fail "Quit could not be verified; the previous app was not replaced."
+    [[ "$(running_image)" == stopped && "$(app_id_or_absent "$dest")" == "$old_id" && "$(file_id "$work/LiveWall.app")" == "$new_id" ]] \
+        && validate_candidate "$work/LiveWall.app" || fail "The installation changed before publication."
+    if [[ "$old_id" == absent ]]; then
+        move_bundle exclusive "$work/LiveWall.app" "$dest"
+    else
+        move_bundle swap "$work/LiveWall.app" "$dest"
+    fi || fail "macOS could not publish the new app. No non-atomic replacement was attempted."
+    [[ "$(file_id "$dest")" == "$new_id" && "$(app_id_or_absent "$work/LiveWall.app")" == "$old_id" ]] \
+        && validate_candidate "$dest" && [[ "$(bundle_seal "$dest")" == "$seal" ]] || fail "Cannot verify the published app."
+    start_app "$dest" || fail "macOS could not start the new app."
+    deadline=$((SECONDS+15))
+    while ((SECONDS < deadline)); do
+        if ready_at "$dest"; then published=1; break; fi
+        /bin/sleep .25
+    done
+    [[ "$published" == 1 ]] || fail "LiveWall did not finish starting. The previous app is retained until recovery is safe."
+    record_state "$work" "$old_id" "$new_id" complete && finish_stage "$work" "$stamp" "$old_id" || fail "LiveWall started, but $work could not be removed."
 )
 
 # Only a system-reported canonical per-account temporary directory, not TMPDIR.
@@ -248,15 +508,13 @@ main() (
     local major
     major="$(checked_tool sw_vers -productVersion | checked_tool cut -d. -f1)" || fail "Could not verify the macOS version."
     [[ "$major" =~ ^[1-9][0-9]?$ ]] && ((major >= 15)) || fail "LiveWall needs macOS 15 Sequoia or newer."
-    require_stopped
-
-    local parent parent_stamp tmp tmp_stamp tag expected
+    local parent parent_stamp tmp tmp_stamp tag expected apps
+    apps="$(choose_parent)" || fail "Cannot select a writable Applications folder."
+    preflight_install "$apps"
     umask 077
     parent="$(private_download_parent)" || fail "Cannot verify the account's private temporary directory."
     parent_stamp="$(private_dir_stamp "$parent")" || fail "Cannot identify private temporary directory."
     tmp="$(checked_tool mktemp -d "$parent/livewall-download.XXXXXXXXXXXX")" || fail "Cannot create a fresh private download root."
-    # Keep the private original ZIP/receipt and source on every outcome. The
-    # download cleanup is not allowed to recurse into a mutable/unknown path.
     trap 'printf "Private download retained: %s\n" "$tmp" >&2' EXIT
     tmp_stamp="$(private_dir_stamp "$tmp")" || fail "Cannot identify private download root."
     verify_download_root "$parent" "$parent_stamp" "$tmp" "$tmp_stamp" || fail "Download root changed."
@@ -276,11 +534,14 @@ main() (
     expected="$(zip_checksum "$tmp/SHA256SUMS.txt")" || fail "Unexpected or duplicate ZIP/DMG checksum."
     say "Verifying the download:"
     extract_private_zip "$parent" "$parent_stamp" "$tmp" "$tmp_stamp" "$expected" || fail "Verified private ZIP extraction refused or changed."
-    say "Fresh-only installation to /Applications:"
+    [[ "$(checked_tool plutil -extract CFBundleShortVersionString raw -o - "$tmp/LiveWall.app/Contents/Info.plist")" == "${tag#v}" ]] || fail "The bundle version does not match the release."
+    say "Installing LiveWall in $apps:"
     verify_download_root "$parent" "$parent_stamp" "$tmp" "$tmp_stamp" || fail "Download root changed."
-    install_bundle "$tmp/LiveWall.app" /Applications/LiveWall.app "$parent" "$parent_stamp" "$tmp_stamp"
-    say "Fresh installation published. Open LiveWall from Applications yourself using normal macOS approval."
-    say "Command line: /Applications/LiveWall.app/Contents/MacOS/lwctl --help"
+    install_bundle "$tmp/LiveWall.app" "$apps" "$parent" "$parent_stamp" "$tmp_stamp"
+    verify_download_root "$parent" "$parent_stamp" "$tmp" "$tmp_stamp" || fail "Download root changed; left in place."
+    /bin/rm -rf -- "$tmp" || fail "Cannot remove the verified download folder."
+    trap - EXIT
+    say "LiveWall is open. Command line: $apps/LiveWall.app/Contents/MacOS/lwctl --help"
 )
 # `curl | bash` has no BASH_SOURCE; sourcing from build.sh only defines helpers.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then

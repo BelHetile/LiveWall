@@ -1,4 +1,5 @@
 //! The desktop pictures from the first change to the end, on a macOS made for the tests.
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,6 +49,8 @@ impl Fixture {
         self.shared.show(displays);
         self.live.refresh(true);
         self.desktop.set_native_gate(self.live.native_gate());
+        let (live, mtm) = (&self.live, self.mtm);
+        self.desktop.restore_others(mtm, || live.look(mtm));
     }
 
     /// A picture of the library that can be set as it is.
@@ -90,6 +93,10 @@ impl Fixture {
     fn held(&self) -> usize {
         self.store.held().unwrap().len()
     }
+}
+
+fn target(desktop: u64) -> Target {
+    Target { space: uuid(desktop), display_id: u32::try_from(desktop / 10).unwrap() }
 }
 
 fn shown(desktop: u64) -> String {
@@ -168,9 +175,15 @@ fn a_picture_macos_never_takes_is_given_up_and_tried_again_later() {
 fn quitting_waits_for_a_picture_that_is_on_its_way() {
     let mut test = alone();
     let one = test.still();
+    fake::hold(true);
     test.show(&[(11, &one), (12, &one)], false);
     assert_eq!(shown(11), "/a.jpg", "not there yet");
-    test.quit();
+    let (live, mtm, looks) = (&test.live, test.mtm, Cell::new(0));
+    test.desktop.restore(mtm, || {
+        looks.set(looks.get() + 1);
+        fake::hold(looks.get() < 2);
+        live.look(mtm)
+    });
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!((shown(11), shown(12)), ("/a.jpg".into(), "/b.jpg".into()));
 }
@@ -198,6 +211,84 @@ fn a_picture_the_user_has_chosen_since_stays() {
 }
 
 #[test]
+fn a_picture_chosen_while_a_desktop_had_no_wallpaper_is_the_one_to_give_back() {
+    let mut test = alone();
+    let one = test.still();
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    test.desktop.revert(test.mtm, &[target(12)]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((shown(11), shown(12)), (one.clone(), "/b.jpg".into()));
+    fake::choose(1, &uuid(12), Some("/new.jpg"));
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    assert_eq!(shown(12), one);
+    test.quit();
+    assert_eq!((shown(11), shown(12)), ("/a.jpg".into(), "/new.jpg".into()));
+}
+
+#[test]
+fn a_new_desktop_with_a_copy_of_ours_gets_the_picture_the_other_one_had() {
+    let mut test = alone();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &two)], false);
+    test.settle();
+    // LiveWall has not heard of these two yet.
+    fake::choose(1, &uuid(13), Some(&two));
+    fake::choose(1, &uuid(14), Some("/own.jpg"));
+    test.shared.show(&[screen(1, 1, true, &[11, 12, 13, 14])]);
+    test.quit();
+    assert_eq!((shown(11), shown(12)), ("/a.jpg".into(), "/b.jpg".into()));
+    assert_eq!((shown(13), shown(14)), ("/b.jpg".into(), "/own.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_new_desktop_with_a_copy_of_ours_is_like_any_other() {
+    let mut test = alone();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &two)], false);
+    test.settle();
+    fake::choose(1, &uuid(13), Some(&one));
+    fake::choose(1, &uuid(14), Some(&two));
+    test.connect(&[screen(1, 1, true, &[11, 12, 13, 14])]);
+    // One gets a wallpaper, the other one does not.
+    test.show(&[(11, &one), (12, &two), (13, &two)], false);
+    test.desktop.revert(test.mtm, &[target(14)]);
+    test.settle();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((shown(13), shown(14)), (two, "/b.jpg".into()));
+    let sent = fake::lose(0);
+    test.desktop.revert(test.mtm, &[target(14)]);
+    assert_eq!(fake::lose(0), sent, "once is enough");
+    test.quit();
+    assert_eq!((shown(13), shown(14)), ("/a.jpg".into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn an_old_picture_of_ours_nobody_wrote_down_is_replaced() {
+    let mut test = alone();
+    let old = test.paths.stills_dir().join("old.png").to_string_lossy().into_owned();
+    let one = test.still();
+    fake::choose(1, &uuid(11), Some(&old));
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (one.clone(), one.clone()));
+    test.quit();
+    assert_eq!((shown(11), shown(12)), ("/b.jpg".into(), "/b.jpg".into()));
+    // Not one picture of the user is known.
+    fake::choose(1, &uuid(11), Some(&old));
+    fake::choose(1, &uuid(12), Some(&old));
+    test.show(&[(11, &one)], false);
+    test.settle();
+    assert_eq!(shown(11), one);
+    test.quit();
+    assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), MAC_PICTURE.into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
 fn a_picture_without_a_file_comes_back_too() {
     let (first, second) = (uuid(11), uuid(12));
     let mut test = Fixture::new(&[screen(1, 1, true, &[11, 12])], &[(1, &first, None), (1, &second, Some("/b.jpg"))]);
@@ -209,22 +300,184 @@ fn a_picture_without_a_file_comes_back_too() {
     assert_eq!((test.written(), test.held()), (0, 0));
 }
 
+/// The first of two desktops has a moving wallpaper of macOS.
+fn moving() -> Fixture {
+    let (first, second) = (uuid(11), uuid(12));
+    let pictures = [(1, first.as_str(), Some(fake::NAMELESS)), (1, second.as_str(), Some("/b.jpg"))];
+    Fixture::new(&[screen(1, 1, true, &[11, 12])], &pictures)
+}
+
 #[test]
-fn other_displays_and_removed_desktops_do_not_keep_a_picture_from_coming_back() {
+fn a_wallpaper_that_could_not_come_back_is_left_alone() {
+    let mut test = moving();
+    let (one, two) = (test.still(), test.still());
+    for (still, force) in [(&one, false), (&two, false), (&two, true)] {
+        test.show(&[(11, still), (12, still)], force);
+        test.settle();
+        assert_eq!((shown(11), &shown(12)), (fake::NAMELESS.into(), still));
+        assert!(test.desktop.leaves_alone());
+    }
+    let report = test.desktop.report(test.mtm, &test.desktop.native_targets(), true);
+    let reasons: Vec<_> = report.surfaces.iter().map(|surface| surface.blocked_reason).collect();
+    assert_eq!(reasons, [Some(SurfaceBlockReason::NamelessPicture), None]);
+    test.show(&[(12, &two)], false);
+    assert!(!test.desktop.leaves_alone(), "the first desktop has no wallpaper any more");
+    test.quit();
+    assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_wallpaper_the_user_gives_up_makes_room_and_the_picture_of_every_mac_comes_at_the_end() {
+    let mut test = moving();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    test.desktop.replace_nameless(true);
+    test.show(&[(11, &one), (12, &one)], false);
+    test.desktop.replace_nameless(false);
+    test.show(&[(11, &one), (12, &one)], false);
+    assert!(!test.desktop.leaves_alone(), "the picture is on its way");
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (one.clone(), one));
+    test.show(&[(11, &two), (12, &two)], true);
+    test.settle();
+    assert_eq!((shown(11), test.written(), test.desktop.leaves_alone()), (two, 2, false));
+    test.quit();
+    assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_moving_wallpaper_chosen_since_stays() {
+    let mut test = alone();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    fake::choose(1, &uuid(11), Some(fake::NAMELESS));
+    test.show(&[(11, &two), (12, &two)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), two.clone()));
+    assert!(test.desktop.leaves_alone());
+    // The user gives it up after all. The picture from before is known.
+    test.desktop.replace_nameless(true);
+    test.show(&[(11, &two), (12, &two)], false);
+    test.desktop.replace_nameless(false);
+    test.settle();
+    assert_eq!(shown(11), two);
+    fake::choose(1, &uuid(11), Some(fake::NAMELESS));
+    test.quit();
+    assert_eq!((shown(11), shown(12)), (fake::NAMELESS.into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_picture_chosen_since_also_stays_when_the_desktop_loses_its_wallpaper() {
     let mut test = alone();
     let one = test.still();
     test.show(&[(11, &one), (12, &one)], false);
     test.settle();
-    assert!(!test.desktop.owes_originals(true));
-    // The system picture is not set with a second display, and the user has his own back at once.
-    let mut both = [screen(1, 1, true, &[11, 12]), screen(2, 2, false, &[21])];
-    topology(&mut both[0]).spaces.pop();
-    test.connect(&both);
-    assert!(test.desktop.native_suspended() && test.desktop.owes_originals(false));
+    fake::choose(1, &uuid(11), Some("/new.jpg"));
+    fake::choose(1, &uuid(12), Some(fake::NAMELESS));
+    let sent = fake::lose(0);
+    test.desktop.revert(test.mtm, &[target(11), target(12)]);
+    assert_eq!((shown(11), shown(12)), ("/new.jpg".into(), fake::NAMELESS.into()));
     test.quit();
-    assert_eq!((shown(11), shown(12)), ("/a.jpg".into(), one), "nobody sees a desktop that is gone");
+    assert_eq!((shown(11), shown(12)), ("/new.jpg".into(), fake::NAMELESS.into()));
+    assert_eq!((fake::lose(0), test.written(), test.held()), (sent, 0, 0));
+}
+
+/// Next to the two desktops of display 1 there is one on display 2.
+fn both(primary: u64) -> [DisplayObservation; 2] {
+    [screen(1, 1, primary == 1, &[11, 12]), screen(2, 2, primary == 2, &[21])]
+}
+
+#[test]
+fn with_another_display_the_pictures_of_the_primary_one_stay() {
+    let mut test = alone();
+    let one = test.still();
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    // macOS gives the new display a copy of what the primary one shows.
+    fake::choose(2, &uuid(21), Some(&one));
+    let sent = fake::lose(0);
+    test.connect(&both(1));
+    assert_eq!((shown(11), shown(12), shown(21)), (one.clone(), one.clone(), "/a.jpg".into()));
+    test.connect(&both(1));
+    test.show(&[(11, &one), (12, &one)], true);
+    assert_eq!(fake::lose(0), sent + 1, "only the copy was replaced");
+    assert_eq!((test.written(), test.held()), (2, 2));
+    fake::choose(2, &uuid(21), Some("/c.jpg"));
+    test.quit();
+    assert_eq!((shown(11), shown(12), shown(21)), ("/a.jpg".into(), "/b.jpg".into(), "/c.jpg".into()));
     assert_eq!((test.written(), test.held()), (0, 0));
-    assert!(!test.desktop.owes_originals(false), "one attempt is enough");
+}
+
+#[test]
+fn when_another_display_becomes_the_primary_one_the_old_one_gets_its_pictures_back() {
+    let mut test = alone();
+    let one = test.still();
+    fake::choose(2, &uuid(21), Some("/c.jpg"));
+    test.connect(&both(1));
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    test.connect(&both(2));
+    assert_eq!((shown(11), shown(12), shown(21)), ("/a.jpg".into(), "/b.jpg".into(), "/c.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+    test.show(&[(21, &one)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(21)), ("/a.jpg".into(), one));
+    test.quit();
+    assert_eq!((shown(21), test.written(), test.held()), ("/c.jpg".into(), 0, 0));
+}
+
+#[test]
+fn a_desktop_that_comes_from_a_display_that_is_gone_starts_anew() {
+    let mut test = alone();
+    let one = test.still();
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    fake::choose(2, &uuid(12), Some(&one));
+    fake::choose(2, &uuid(21), Some("/c.jpg"));
+    test.connect(&[screen(2, 2, true, &[21, 12])]);
+    let moved = || fake::shown(2, &uuid(12)).unwrap();
+    assert_eq!((moved(), shown(21)), ("/b.jpg".into(), "/c.jpg".into()));
+    test.show(&[(21, &one), (12, &one)], false);
+    test.settle();
+    assert_eq!((moved(), shown(21)), (one.clone(), one));
+    test.quit();
+    assert_eq!((moved(), shown(21)), ("/b.jpg".into(), "/c.jpg".into()));
+    assert_eq!((test.written(), test.held()), (1, 1), "the first desktop is on the display that is away");
+}
+
+#[test]
+fn a_display_that_does_not_take_its_picture_back_is_not_asked_again_and_again() {
+    let mut test = alone();
+    let one = test.still();
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    fake::choose(2, &uuid(21), Some(&one));
+    let before = fake::lose(usize::MAX);
+    test.connect(&both(1));
+    let sent = fake::lose(usize::MAX);
+    assert!(sent > before);
+    test.connect(&both(1));
+    assert_eq!(fake::lose(0), sent, "every change of the desktop would wait for it");
+    test.quit();
+    assert_eq!((shown(11), shown(12), shown(21)), ("/a.jpg".into(), "/b.jpg".into(), "/a.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn nobody_waits_for_a_desktop_that_was_removed() {
+    let mut test = alone();
+    let one = test.still();
+    test.show(&[(11, &one), (12, &one)], false);
+    test.settle();
+    let sent = fake::lose(0);
+    test.connect(&[screen(1, 1, true, &[11])]);
+    assert_eq!((shown(11), shown(12)), (one.clone(), one), "nobody sees a desktop that is gone");
+    assert_eq!((fake::lose(0), test.written(), test.held()), (sent, 1, 1));
 }
 
 #[test]
@@ -238,11 +491,9 @@ fn a_display_that_is_away_gets_its_picture_when_it_is_back() {
     assert_eq!((shown(11), test.written(), test.held()), (one, 2, 2));
     // The next run, the display has another number now.
     test.desktop.recover();
-    assert!(test.desktop.owes_originals(true));
     fake::choose(3, &uuid(11), fake::shown(1, &uuid(11)).as_deref());
     fake::choose(3, &uuid(12), Some("/own.jpg"));
     test.connect(&[screen(1, 3, true, &[11, 12])]);
-    test.quit();
     assert_eq!(fake::shown(3, &uuid(11)).as_deref(), Some("/a.jpg"));
     assert_eq!(fake::shown(3, &uuid(12)).as_deref(), Some("/own.jpg"));
     assert_eq!((test.written(), test.held()), (0, 0));
@@ -260,16 +511,33 @@ fn what_a_crash_of_the_last_version_left_is_put_right() {
             first.as_str(): original(&first, "/a.jpg"), second.as_str(): original(&second, "/b.jpg")
         }}))
         .unwrap();
-    fake::choose(1, "", Some(&old));
-    fake::choose(1, &second, Some(&old));
-    let mut display = screen(1, 1, true, &[11, 12]);
+    for space in [first.as_str(), second.as_str(), uuid(13).as_str()] {
+        fake::choose(1, space, Some(&old));
+    }
+    let mut display = screen(1, 1, true, &[11, 12, 13]);
     topology(&mut display).spaces[0].raw_uuid.clear();
-    test.connect(&[display]);
     test.desktop.recover();
-    assert!(test.desktop.owes_originals(true));
-    test.quit();
+    test.connect(&[display]);
     assert_eq!(fake::shown(1, "").as_deref(), Some("/a.jpg"), "the first desktop has no name");
-    assert_eq!(shown(12), "/b.jpg");
+    assert_eq!((shown(12), shown(13)), ("/b.jpg".into(), "/a.jpg".into()), "the third one was never written down");
+    assert_eq!(test.written(), 0);
+}
+
+#[test]
+fn a_wallpaper_the_last_version_knew_nothing_about_gives_way_to_the_picture_of_every_mac() {
+    let mut test = alone();
+    let old = test.paths.stills_dir().join("old.png").to_string_lossy().into_owned();
+    let nothing = ffi::encode(&objc2_core_foundation::CFDictionary::from_slices(&[], &[])).unwrap();
+    let space = uuid(11);
+    test.store
+        .save_swap(&serde_json::json!({"v":1,"mode":"per-space","surfaces":{
+            space.as_str(): {"space":space,"display_id":1,"config":nothing,"url":null,"taken_at":"2026-01-01T00:00:00Z"}
+        }}))
+        .unwrap();
+    fake::choose(1, &space, Some(&old));
+    test.desktop.recover();
+    test.connect(&[screen(1, 1, true, &[11, 12])]);
+    assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), "/b.jpg".into()));
     assert_eq!(test.written(), 0);
 }
 
@@ -300,9 +568,7 @@ fn a_removed_desktop_does_not_hold_a_wallpaper() {
     let one = test.still();
     test.show(&[(11, &one), (12, &one)], false);
     test.settle();
-    let mut display = screen(1, 1, true, &[11, 12]);
-    topology(&mut display).spaces.pop();
-    test.connect(&[display]);
+    test.shared.show(&[screen(1, 1, true, &[11])]);
     test.desktop.release_removed(&test.live.look(test.mtm).unwrap());
     assert_eq!(test.held(), 1);
 }
