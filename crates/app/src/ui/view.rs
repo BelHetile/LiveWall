@@ -93,6 +93,7 @@ impl Item {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Problem {
     NoFiles,
+    NotOptimized(String),
     Failed(String),
 }
 
@@ -211,7 +212,7 @@ pub enum PlaylistBinding {
 pub struct Library {
     pub items: Vec<Item>,
     pub lock: Option<Lock>,
-    // Generic existence only; a sealed custom lock never exposes its item ID.
+    // Whether the Lock Screen has a wallpaper of its own.
     pub lock_explicit: bool,
     pub folders: Vec<String>,
     pub folder_ids: Vec<Uuid>,
@@ -421,8 +422,8 @@ impl Library {
         )
     }
 
-    // Saved desired desktop assignments and the separate local Lock
-    // preview. The current live primary item is projected independently.
+    // Saved desired desktop assignments and the one of the Lock Screen.
+    // The current live primary item is projected independently.
     pub fn shown(&self, target: Target) -> Option<usize> {
         return match target {
             Target::Desktop(space) => self.effective(space),
@@ -432,10 +433,9 @@ impl Library {
         };
     }
 
-    // Only the explicit, currently visible desired local frame needs a
-    // separate reference check on the Desks page. Follow mode already uses
-    // the desktop source; a sealed identity is never projected here.
-    pub(super) fn local_lock_reference_id(&self) -> Option<ItemId> {
+    // Only a wallpaper chosen for the Lock Screen needs a separate reference
+    // check on the Desks page. Without one it uses the desktop source.
+    pub(super) fn lock_reference_id(&self) -> Option<ItemId> {
         if !self.lock_explicit {
             return None;
         }
@@ -839,6 +839,10 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 Some(Problem::Failed("The wallpaper file is missing or is no longer safe to access.".into()))
             } else if scene && !files {
                 Some(Problem::NoFiles)
+            } else if item.needs_optimize
+                && let Some(reason) = app.optimize_failure(item.id)
+            {
+                Some(Problem::NotOptimized(reason))
             } else {
                 app.problem(item.id).map(Problem::Failed)
             };
@@ -944,7 +948,8 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
             assignments.push((Target::Desktop(space), index));
         }
     }
-    let lock = placement.lock.and_then(|lock| {
+    let chosen = model.lock_screen();
+    let lock = chosen.and_then(|lock| {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
@@ -977,7 +982,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
     return Library {
         items,
         lock,
-        lock_explicit: placement.lock.is_some(),
+        lock_explicit: chosen.is_some(),
         folders: folders.iter().map(|folder| folder.name.clone()).collect(),
         folder_ids,
         playlists,
@@ -1025,7 +1030,7 @@ mod tests {
         assert!(library.items.is_empty() && library.folder_ids.is_empty() && library.folders.is_empty());
         assert!(library.playlists.is_empty() && library.playlist_bindings.is_empty());
         assert!(library.assignments.is_empty() && library.lock.is_none() && !library.lock_explicit);
-        assert!(library.local_lock_reference_id().is_none());
+        assert!(library.lock_reference_id().is_none());
         assert!(library.shown(Target::Desktop(0)).is_none() && library.next_playlist_item.is_none());
         assert!(library.status.is_none() && library.downloads.is_empty());
         assert!(library.steam.jobs.is_empty() && library.steam.owned.is_empty() && library.steam.account.is_none());

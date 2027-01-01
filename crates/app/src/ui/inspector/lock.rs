@@ -26,10 +26,11 @@ use crate::i18n::{text, trf};
 use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
+use crate::ui::inspector::input;
 use crate::ui::palette::Theme;
 use crate::ui::view::{Item, Library, Target};
 use crate::ui::wall::duration;
-use crate::ui::widgets::{self, Weight};
+use crate::ui::widgets::{self, TextField, Weight};
 
 const COUNT: usize = 5;
 const MAX_CANDIDATE_PIXELS: f64 = 768.0;
@@ -147,11 +148,9 @@ pub(super) struct SceneDelivery {
     result: Option<crate::engine::still::Frame>,
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn scene_time(text: &str) -> Option<f32> {
-    text.trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|time| time.is_finite() && *time >= 0.0 && *time <= crate::engine::scene::MAX_SNAPSHOT_TIME)
+    input::seconds(text).map(|time| time as f32).filter(|time| *time <= crate::engine::scene::MAX_SNAPSHOT_TIME)
 }
 
 pub(super) struct GifDelivery {
@@ -246,9 +245,10 @@ pub struct Panel {
     chooser: Option<OtherChooser>,
     row: Retained<NSStackView>,
     scene_row: Retained<NSStackView>,
-    scene_time: Retained<NSTextField>,
+    scene_time: Retained<TextField>,
     scene_generate: Retained<NSButton>,
     scene_assets: Option<PathBuf>,
+    scene_pending: Option<f32>,
     slider: Retained<NSSlider>,
     time: Retained<NSTextField>,
     samples_row: Retained<NSStackView>,
@@ -274,7 +274,7 @@ impl Drop for Panel {
     }
 }
 
-fn preview_controls(mtm: MainThreadMarker) -> (Retained<NSImageView>, Retained<NSStackView>) {
+fn preview(mtm: MainThreadMarker) -> Retained<NSImageView> {
     let image = NSImageView::new(mtm);
     image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     image.setWantsLayer(true);
@@ -284,12 +284,7 @@ fn preview_controls(mtm: MainThreadMarker) -> (Retained<NSImageView>, Retained<N
         layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::blackColor())));
     }
     image.heightAnchor().constraintEqualToAnchor_multiplier(&image.widthAnchor(), 0.625).setActive(true);
-    let illustration = widgets::label(mtm, "9:41", 27.0, &Weight::Semibold, &NSColor::secondaryLabelColor());
-    let clock_note =
-        widgets::label(mtm, "Clock illustration only", 10.0, &Weight::Regular, &NSColor::tertiaryLabelColor());
-    let clock = widgets::stack(mtm, &[&illustration, &clock_note], true, 0.0);
-    clock.setAlignment(objc2_app_kit::NSLayoutAttribute::CenterX);
-    (image, clock)
+    image
 }
 
 fn sample_strip(mtm: MainThreadMarker, target: &AnyObject) -> ([Thumb; COUNT], Retained<NSStackView>) {
@@ -319,8 +314,7 @@ fn wrapped(mtm: MainThreadMarker, text: &str, weight: &Weight, color: &NSColor) 
 
 /// Shown while the Lock Screen keeps a wallpaper of macOS.
 fn kept_wallpaper(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSStackView> {
-    let note = "The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.";
-    let note = wrapped(mtm, note, &Weight::Regular, &NSColor::secondaryLabelColor());
+    let note = wrapped(mtm, super::super::dialogs::KEPT_WALLPAPER, &Weight::Regular, &NSColor::secondaryLabelColor());
     let replace = widgets::button(mtm, "Replace macOS Wallpaper", Some("photo"), sel!(replaceSystemWallpaper:), target);
     let kept = widgets::stack(mtm, &[&note, &replace], true, 6.0);
     kept.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
@@ -329,18 +323,28 @@ fn kept_wallpaper(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSStack
     kept
 }
 
+fn scene_time_field(mtm: MainThreadMarker, target: &AnyObject) -> Retained<TextField> {
+    let scene_time = TextField::new(mtm, 75.0);
+    scene_time.setPlaceholderString(Some(&widgets::ns("Seconds")));
+    unsafe {
+        scene_time.setTarget(Some(target));
+        scene_time.setAction(Some(sel!(lockSceneTime:)));
+    }
+    scene_time
+}
+
 impl Panel {
     pub fn new(mtm: MainThreadMarker, theme: &Theme, target: &AnyObject) -> Self {
         let state = widgets::label(mtm, "", 13.0, &Weight::Semibold, &NSColor::labelColor());
         let identity_warning = wrapped(mtm, "", &Weight::Medium, &NSColor::systemOrangeColor());
         identity_warning.setHidden(true);
         let kept = kept_wallpaper(mtm, target);
-        let (image, clock) = preview_controls(mtm);
+        let image = preview(mtm);
         let help = wrapped(mtm, "", &Weight::Regular, &NSColor::secondaryLabelColor());
         let progress = widgets::label(mtm, "", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
         progress.setMaximumNumberOfLines(2);
-        let follow = widgets::button(mtm, "Follow Desktop Preview", Some("link"), sel!(lockFollowSelected:), target);
-        let apply = widgets::button(mtm, "Save Preview Frame", Some("lock"), sel!(lockApply:), target);
+        let follow = widgets::button(mtm, "Follow Desktop", Some("link"), sel!(lockFollowSelected:), target);
+        let apply = widgets::button(mtm, "Set as Lock Screen", Some("lock"), sel!(lockApply:), target);
         widgets::prominent(&apply, theme);
         let other = widgets::button(mtm, "Choose Other Image…", Some("photo.badge.plus"), sel!(lockOther:), target);
         let import_state = widgets::label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
@@ -360,11 +364,7 @@ impl Panel {
         let time = widgets::raw_label(mtm, "", 11.0, &Weight::Medium, &NSColor::secondaryLabelColor());
         time.setFont(Some(&widgets::digits()));
         let row = widgets::stack(mtm, &[&slider, &time], false, 6.0);
-        let scene_time = widgets::input(mtm, "Seconds", 75.0);
-        unsafe {
-            scene_time.setTarget(Some(target));
-            scene_time.setAction(Some(sel!(lockSceneTime:)));
-        }
+        let scene_time = scene_time_field(mtm, target);
         let scene_generate =
             widgets::button(mtm, "Generate Still", Some("photo.badge.plus"), sel!(lockSceneGenerate:), target);
         let scene_row = widgets::stack(mtm, &[&scene_time, &scene_generate], false, 5.0);
@@ -377,7 +377,6 @@ impl Panel {
                 &identity_warning,
                 &kept,
                 &image,
-                &clock,
                 &help,
                 &row,
                 &samples_row,
@@ -414,6 +413,7 @@ impl Panel {
             scene_time,
             scene_generate,
             scene_assets: None,
+            scene_pending: None,
             slider,
             time,
             samples_row,
@@ -438,6 +438,7 @@ impl Panel {
         cancel_gif(self.generation);
         crate::engine::still::cancel_scene_preview(self.generation);
         self.generation = ItemId::new_v4();
+        self.scene_pending = None;
         self.pending = None;
         if let Some(generator) = self.generator.take() {
             unsafe { generator.cancelAllCGImageGeneration() };
@@ -482,20 +483,10 @@ impl Panel {
 
     fn sync_identity_warning(&self) {
         let warning = app::with(|app| app.desktop_identity_warning()).flatten();
-        let message = warning.map_or_else(
-            || crate::i18n::tr(super::super::state::NATIVE_LOCK_UNAVAILABLE),
-            |warning| {
-                format!(
-                    "{}\n{}",
-                    crate::i18n::tr(super::super::state::NATIVE_LOCK_UNAVAILABLE),
-                    crate::i18n::tr(warning)
-                )
-            },
-        );
-        let text = widgets::raw(&message);
+        let text = widgets::ns(warning.unwrap_or_default());
         self.identity_warning.setStringValue(&text);
         self.identity_warning.setToolTip(Some(&text));
-        self.identity_warning.setHidden(false);
+        self.identity_warning.setHidden(warning.is_none());
         self.kept.setHidden(!app::with(|app| app.keeps_macos_wallpaper()).unwrap_or(false));
     }
 
@@ -540,13 +531,11 @@ impl Panel {
             || self.scene_assets != assets;
         self.follow.setEnabled(library.lock_explicit);
         let state = if !library.lock_explicit {
-            "Local Lock preview follows the desktop"
-        } else if library.lock.is_none() {
-            "Saved private Lock preview"
+            "Lock Screen follows the desktop"
         } else if library.shown(Target::Lock).is_some_and(|index| library.items[index].id == item.id) {
-            "This wallpaper is saved as the local Lock preview"
+            "This wallpaper is on the Lock Screen"
         } else {
-            "Saved local Lock preview"
+            "The Lock Screen has its own wallpaper"
         };
         if !changed && self.active {
             self.sync_other(library, item);
@@ -576,15 +565,17 @@ impl Panel {
         self.scene_generate.setEnabled(item.playable && self.scene_assets.is_some());
         self.image.setImage(item.image.as_deref());
         self.help.setStringValue(&widgets::ns(match item.kind {
-            ItemKind::Video if real_timed => "Choose a video frame for the local Lock preview.",
-            ItemKind::Video => "Video frame selection is unavailable for this wallpaper.",
-            ItemKind::Image => "Use this image for the local Lock preview.",
-            ItemKind::Gif => "Choose a sampled GIF frame for the local Lock preview.",
-            ItemKind::Scene if self.scene_assets.is_some() => {
-                "Author preview until generated. Enter 0–116 seconds and generate an actual scene still."
+            ItemKind::Video if real_timed => {
+                "Choose a moment of the video. The Lock Screen shows it as a still picture."
             }
-            ItemKind::Scene => "Scene assets are unavailable. A local preview frame cannot be generated.",
-            ItemKind::Web => "Author image preview only. This does not assign a macOS Lock Screen.",
+            ItemKind::Video => "Video frame selection is unavailable for this wallpaper.",
+            ItemKind::Image => "The Lock Screen will show this image.",
+            ItemKind::Gif => "Choose a frame of the GIF. The Lock Screen shows it as a still picture.",
+            ItemKind::Scene if self.scene_assets.is_some() => {
+                "This is the preview of the author. Enter a time from 0 to 116 seconds and generate a picture of the scene itself."
+            }
+            ItemKind::Scene => "The Wallpaper Engine files for scenes are missing, so no picture can be generated.",
+            ItemKind::Web => "The Lock Screen shows a still of the page.",
         }));
         self.apply.setEnabled(item.playable && !matches!(item.kind, ItemKind::Video | ItemKind::Gif | ItemKind::Scene));
         self.initial_samples(library, item, current_time, real_timed, gif);
@@ -617,7 +608,7 @@ impl Panel {
                 .as_ref()
                 .filter(|_| library.shown(Target::Lock).is_some_and(|index| library.items[index].id == item.id))
                 .map_or(0.0, |lock| lock.time);
-            self.scene_time.setStringValue(&widgets::raw(&format!("{time:.2}")));
+            self.scene_time.setStringValue(&widgets::raw(&crate::i18n::decimal(time, 2)));
         } else if gif {
             self.gif_desired = library
                 .lock
@@ -652,9 +643,9 @@ impl Panel {
         }
         self.other.setEnabled(!private && !pending && state.is_some());
         self.other.setToolTip(Some(&widgets::ns(if private {
-            "Choose Other Image from a public wallpaper to add a public managed copy."
+            "To add an image, open this tab for a wallpaper that is not in a private folder."
         } else {
-            "A managed copy is added to the public library and saved as the local Lock preview. macOS is not changed."
+            "A copy is added to the library and shown on the Lock Screen."
         })));
         self.import_state.setHidden(!pending);
         if pending {
@@ -691,9 +682,7 @@ impl Panel {
         panel.setAllowsMultipleSelection(false);
         panel.setCanCreateDirectories(false);
         panel.setResolvesAliases(false);
-        panel.setMessage(Some(&widgets::ns(
-            "A managed copy is added to the public library and saved as the local Lock preview. macOS is not changed.",
-        )));
+        panel.setMessage(Some(&widgets::ns("A copy is added to the library and shown on the Lock Screen.")));
         panel.setPrompt(Some(&widgets::ns("Choose")));
         let token = ItemId::new_v4();
         self.chooser = Some(OtherChooser { token, panel: panel.clone(), expected: expected.clone() });
@@ -730,7 +719,7 @@ impl Panel {
                             "Lock screen selection changed; import cancelled.",
                         );
                     }
-                    app.import_local_lock_preview_image(path)
+                    app.import_lock_image(path)
                 }) {
                     crate::ui::report(&response);
                     if matches!(response.body, proto::ResponseBody::Ok { .. }) {
@@ -826,35 +815,24 @@ impl Panel {
     }
 
     pub fn scene_time_changed(&mut self, sender: &NSTextField) {
-        if self.active && self.kind == Some(ItemKind::Scene) && std::ptr::eq(sender, &raw const *self.scene_time) {
-            let matches = scene_time(&sender.stringValue().to_string())
-                .map(f64::from)
-                .zip(self.candidate)
-                .is_some_and(|(requested, known)| requested.to_bits() == known.to_bits());
-            if !matches {
-                self.cancel();
-                self.candidate = None;
-                self.image.setImage(None);
-                self.apply.setEnabled(false);
-                self.scene_generate.setEnabled(self.playable && self.scene_assets.is_some());
-                self.progress
-                    .setStringValue(&widgets::ns("Generate a still at the requested time before saving the preview."));
-            }
+        if !std::ptr::eq(sender, &raw const **self.scene_time) {
+            return;
+        }
+        if !input::scene_time_known(scene_time(&sender.stringValue().to_string()), self.candidate, self.scene_pending) {
+            self.generate();
         }
     }
 
     pub fn generate_scene(&mut self, sender: &NSButton) {
-        if crate::ui::staging_denied() {
+        if std::ptr::eq(sender, &raw const *self.scene_generate) {
+            self.generate();
+        }
+    }
+
+    fn generate(&mut self) {
+        if !self.active || self.kind != Some(ItemKind::Scene) || !self.playable || crate::ui::staging_denied() {
             return;
         }
-        if !self.active || self.kind != Some(ItemKind::Scene) || !std::ptr::eq(sender, &raw const *self.scene_generate)
-        {
-            return;
-        }
-        let Some(time) = scene_time(&self.scene_time.stringValue().to_string()) else {
-            self.progress.setStringValue(&widgets::ns("Enter a scene time from 0 to 116 seconds."));
-            return;
-        };
         let Some(revision) = self.revision.as_ref() else { return };
         let Some((setup, source)) = app::with(|app| {
             if !revision.still_visible(app) {
@@ -875,14 +853,21 @@ impl Panel {
         self.cancel();
         self.candidate = None;
         self.apply.setEnabled(false);
-        self.scene_generate.setEnabled(false);
+        let time = scene_time(&self.scene_time.stringValue().to_string());
+        self.scene_generate.setEnabled(time.is_none());
+        let Some(time) = time else {
+            self.progress.setStringValue(&widgets::ns("Enter a scene time from 0 to 116 seconds."));
+            return;
+        };
         self.progress.setStringValue(&widgets::ns("Generating scene still…"));
         let generation = self.generation;
+        self.scene_pending = Some(time);
         if !crate::engine::still::request_scene_preview(generation, setup, source, time, 768, move |result| {
             let delivery = SceneDelivery { generation, time, result };
             DispatchQueue::main()
                 .exec_async(move || crate::ui::update(|ui, _| ui.inspector.scene_frame_ready(delivery)));
         }) {
+            self.scene_pending = None;
             self.scene_generate.setEnabled(true);
             self.progress.setStringValue(&widgets::ns("Could not generate the scene still. Try again."));
         }
@@ -899,12 +884,12 @@ impl Panel {
             self.release();
             return;
         }
+        self.scene_pending = None;
         self.scene_generate.setEnabled(true);
         if scene_time(&self.scene_time.stringValue().to_string())
             .is_none_or(|time| time.to_bits() != delivery.time.to_bits())
         {
-            self.progress
-                .setStringValue(&widgets::ns("Generate a still at the requested time before saving the preview."));
+            self.progress.setStringValue(&widgets::ns("Generate a still for this time first."));
             return;
         }
         if let Some(frame) = delivery.result {
@@ -913,6 +898,7 @@ impl Panel {
             self.candidate = Some(f64::from(delivery.time));
             self.progress
                 .setStringValue(&widgets::raw(&trf("Still at %@", &[text(duration(f64::from(delivery.time)))])));
+            self.help.setStringValue(&widgets::ns("Enter another time from 0 to 116 seconds for a different picture."));
             self.apply.setEnabled(true);
         } else {
             self.image.setImage(None);
@@ -1097,6 +1083,9 @@ mod tests {
         assert_eq!(scene_time("116"), Some(116.0));
         assert_eq!(scene_time("117"), None);
         assert_eq!(scene_time("NaN"), None);
+        assert_eq!(scene_time("-1"), None);
+        assert_eq!(scene_time("7,5"), Some(7.5), "the separator of Russian keyboards");
+        assert_eq!(scene_time("1:30"), Some(90.0));
         assert!(samples(40.0).windows(2).all(|pair| pair[0] < pair[1]));
     }
 

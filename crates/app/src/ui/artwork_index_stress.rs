@@ -7,6 +7,21 @@ use super::{BATCH, Demand, MAX_ARTWORK, Projection, RowState};
 use crate::model::{Availability, ItemId};
 
 #[test]
+fn a_hidden_window_does_not_index_five_thousand_rows_before_reopening() {
+    let count = Cell::new(0);
+    for visible in [false, false, true] {
+        let rows = (0..5_000).map(|i| {
+            count.set(count.get() + 1);
+            (id(i), false)
+        });
+        let (projection, rejected) = Projection::for_window(visible, rows);
+        assert!(rejected.is_empty());
+        assert_eq!(count.get(), if visible { 5_000 } else { 0 });
+        assert_eq!(projection.position(id(4_999), |i| Some(id(i))), visible.then_some(4_999));
+    }
+}
+
+#[test]
 fn scrolling_five_thousand_rows_only_requests_arrivals_or_an_invalidated_image() {
     let count = 5000;
     let width = 32;

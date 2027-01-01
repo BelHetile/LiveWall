@@ -5,10 +5,11 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_foundation::NSTimer;
 
-use crate::platform::multi_display::{Capture, Observer};
+use crate::platform::multi_display::{self, Capture, Observer};
 use crate::platform::{cancel_timer, schedule_timer};
 
-/// A display that has just been connected or woken up does not always tell its desktops at once.
+/// A display that has just been connected or woken up does not always tell its desktops at once, and right after a login
+/// or an unlock macOS may still call the session locked.
 const RETRY_SECONDS: [f64; 10] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0];
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,11 +75,17 @@ pub(crate) struct SharedDisplayInventory {
     current: RefCell<Option<Capture>>,
     action: Cell<InventoryAction>,
     wanting: Cell<bool>,
+    /// Without it no reading ever proves the session, and there is nothing to ask again for.
+    provable: bool,
     #[cfg(test)]
     shown: RefCell<Vec<crate::platform::multi_display::DisplayObservation>>,
 }
 
 impl SharedDisplayInventory {
+    pub(crate) fn new() -> Self {
+        Self { provable: multi_display::proves_sessions(), ..Self::default() }
+    }
+
     /// Reads the displays if the app may look at them now. Returns whether something is different.
     pub(crate) fn refresh(&self, action: InventoryAction, session_lost: bool, mtm: MainThreadMarker) -> bool {
         self.refresh_with(action, session_lost, |observer| observer.capture(mtm))
@@ -110,7 +117,8 @@ impl SharedDisplayInventory {
 
     /// A reading that failed leaves the last one in place, the app tries again a moment later.
     fn take(&self, reading: Option<Capture>) -> bool {
-        self.wanting.set(reading.as_ref().is_none_or(|capture| !capture.complete()));
+        let unproven = |capture: &Capture| self.provable && capture.epoch.is_none();
+        self.wanting.set(reading.as_ref().is_none_or(|capture| !capture.complete() || unproven(capture)));
         let Some(reading) = reading else { return false };
         self.current.replace(Some(reading)) != *self.current.borrow()
     }
@@ -119,7 +127,7 @@ impl SharedDisplayInventory {
         self.refresh_with(InventoryAction::Hidden, true, |_| None)
     }
 
-    /// Whether the last reading failed or left out the desktops of a display.
+    /// Whether the last reading failed, left out the desktops of a display or did not prove the session.
     pub(crate) fn wanting(&self) -> bool {
         self.wanting.get()
     }
@@ -164,7 +172,7 @@ impl SharedDisplayInventory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::multi_display::tests::{capture, screen};
+    use crate::platform::multi_display::tests::{capture, screen, unproven};
 
     #[test]
     fn the_displays_are_read_only_while_somebody_can_look_at_them() {
@@ -223,6 +231,19 @@ mod tests {
         assert!(!shared.matches_current(before.as_ref().unwrap()));
         shared.refresh_with(InventoryAction::Keep, false, |_| None);
         assert!(!shared.wanting(), "the user comes back with an event");
+    }
+
+    #[test]
+    fn a_session_that_is_not_proven_yet_is_asked_again() {
+        let displays = [screen(100, 1, true, &[11])];
+        for provable in [true, false] {
+            let shared = SharedDisplayInventory { provable, ..SharedDisplayInventory::default() };
+            shared.refresh_with(InventoryAction::Observe, false, |observer| unproven(observer, &displays));
+            assert!(shared.current().unwrap().epoch.is_none());
+            assert_eq!(shared.wanting(), provable, "a test copy of the app never gets a proof");
+            assert!(shared.refresh_with(InventoryAction::Observe, false, |observer| capture(observer, &displays)));
+            assert!(shared.current().unwrap().epoch.is_some() && !shared.wanting());
+        }
     }
 
     #[test]

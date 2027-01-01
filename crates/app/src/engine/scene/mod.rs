@@ -27,7 +27,7 @@ use crate::platform::spaces::SurfaceKey;
 
 const WARM_UP: f32 = 4.0;
 pub const MAX_SNAPSHOT_TIME: f32 = scene::render::MAX_STILL_SECONDS - WARM_UP;
-const SOURCE_CHANGED: &str = "the owned scene source changed or is unavailable";
+const SOURCE_CHANGED: &str = "the files of this wallpaper have changed or cannot be read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {

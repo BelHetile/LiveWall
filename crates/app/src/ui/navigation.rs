@@ -218,7 +218,7 @@ impl Ui {
         if item.is_some_and(|id| self.library.position(id).is_none()) {
             return;
         }
-        if target == super::desks::DeskIntent::LockPreview {
+        if target == super::desks::DeskIntent::LockScreen {
             if item.is_none() {
                 request_follow_desktop();
                 return;
@@ -232,7 +232,7 @@ impl Ui {
             submit(move |app| {
                 let (path, modified) =
                     expected.as_ref().map_or((None, None), |(path, modified)| (path.to_str(), *modified));
-                Some(app.set_local_lock_preview_checked(item, None, path, modified))
+                Some(app.set_lock_screen(item, None, path, modified))
             });
             return;
         }
@@ -307,7 +307,7 @@ impl Ui {
                         "Lock screen selection changed; try again.",
                     ));
                 }
-                Some(app.set_local_lock_preview_checked(Some(id), None, Some(&path), modified))
+                Some(app.set_lock_screen(Some(id), None, Some(&path), modified))
             });
         }
     }

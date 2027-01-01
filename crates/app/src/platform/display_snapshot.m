@@ -65,6 +65,28 @@ static NSDictionary *windowServerProcess(pid_t pid) {
     return windowServerIdentity(pid, &info, size);
 }
 
+// macOS runs one WindowServer for all sessions. None of them or two are no answer.
+int32_t lw_window_server_pid(void) {
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        size_t size = 0;
+        if (sysctl(query, 3, NULL, &size, NULL, 0) != 0) return 0;
+        // Other processes may start between the two calls.
+        size += 64 * sizeof(struct kinfo_proc);
+        struct kinfo_proc *rows = malloc(size);
+        if (!rows) return 0;
+        BOOL read = sysctl(query, 3, rows, &size, NULL, 0) == 0;
+        pid_t found = 0;
+        for (size_t i = 0; read && i < size / sizeof(*rows); i++) {
+            if (strncmp(rows[i].kp_proc.p_comm, "WindowServer", sizeof(rows[i].kp_proc.p_comm)) != 0) continue;
+            found = found ? -1 : rows[i].kp_proc.p_pid;
+        }
+        free(rows);
+        if (read) return found > 0 ? found : 0;
+    }
+    return 0;
+}
+
 static NSDictionary *windowServerEpoch(pid_t pid) {
     NSDictionary *before = windowServerProcess(pid);
     if (!before) return nil;

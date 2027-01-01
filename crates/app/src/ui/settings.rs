@@ -1,7 +1,7 @@
 mod recorder_input;
 mod rule_editor;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -9,20 +9,21 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSColor, NSColorWell, NSColorWellStyle, NSControlSize, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSSwitch,
-    NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView,
-    NSViewController, NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowStyleMask,
-    NSWindowToolbarStyle,
+    NSPopUpButton, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
+    NSSwitch, NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView,
+    NSViewController, NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
-use objc2_foundation::{NSArray, NSString};
-use proto::HotkeyAction;
+use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSString};
+use proto::{HotkeyAction, KeyCombo};
 use serde_json::{Value, json};
 
 use crate::hotkey;
-use crate::i18n::{Arg, trf};
-use crate::model::SCENE_FPS;
+use crate::i18n::{Arg, tr, trf};
+use crate::model::{ItemId, PlaylistId, SCENE_FPS};
 use crate::ui::palette::{Look, Rgb, Theme};
+use crate::ui::state::frame_rate;
 use crate::ui::view::Steam;
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
@@ -190,13 +191,16 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bind {
     Action(HotkeyAction),
-    Item(crate::model::ItemId),
+    Item(ItemId),
+    /// Of a playlist whose dialog is open. It is kept here until everything in the dialog is saved.
+    Playlist(Option<PlaylistId>),
 }
 
 pub struct RecorderIvars {
     bind: Cell<Bind>,
     label: Retained<NSTextField>,
     recording: Cell<bool>,
+    chosen: RefCell<Option<KeyCombo>>,
 }
 
 define_class!(
@@ -268,6 +272,12 @@ define_class!(
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             self.equivalent(event)
         }
+
+        // The shortcut does not wait for the window to come back.
+        #[unsafe(method(windowLeft:))]
+        fn window_left(&self, _notification: &NSNotification) {
+            self.finish();
+        }
     }
 );
 
@@ -275,8 +285,12 @@ impl RecorderView {
     pub fn new(mtm: MainThreadMarker, bind: Bind) -> Retained<Self> {
         let label = widgets::label(mtm, "", 12.0, &Weight::Medium, &NSColor::labelColor());
         label.setAlignment(NSTextAlignment::Center);
-        let this =
-            Self::alloc(mtm).set_ivars(RecorderIvars { bind: Cell::new(bind), label, recording: Cell::new(false) });
+        let this = Self::alloc(mtm).set_ivars(RecorderIvars {
+            bind: Cell::new(bind),
+            label,
+            recording: Cell::new(false),
+            chosen: RefCell::default(),
+        });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
@@ -303,7 +317,16 @@ impl RecorderView {
         self.ivars().bind.set(bind);
     }
 
-    pub fn show(&self, combo: Option<&proto::KeyCombo>) {
+    pub fn choose(&self, combo: Option<KeyCombo>) {
+        self.show(combo.as_ref());
+        *self.ivars().chosen.borrow_mut() = combo;
+    }
+
+    pub fn chosen(&self) -> Option<KeyCombo> {
+        return self.ivars().chosen.borrow().clone();
+    }
+
+    pub fn show(&self, combo: Option<&KeyCombo>) {
         if self.ivars().recording.get() {
             return;
         }
@@ -318,6 +341,7 @@ impl RecorderView {
         let label = &self.ivars().label;
         label.setStringValue(&widgets::ns(text));
         label.setTextColor(Some(color));
+        self.setToolTip(Some(&widgets::ns(RECORDER_HINT)));
         if let Some(layer) = self.layer() {
             layer.setBorderWidth(if border.is_some() { 1.5 } else { 0.0 });
             if let Some(border) = border {
@@ -326,17 +350,53 @@ impl RecorderView {
         }
     }
 
+    /// The reason is often longer than the field.
+    fn refuse(&self, reason: &str) {
+        let red = NSColor::systemRedColor();
+        self.paint(reason, &red, Some(&red));
+        self.setToolTip(Some(&widgets::ns(reason)));
+    }
+
+    fn take(&self, combo: Option<String>) -> Result<(), String> {
+        let bind = self.ivars().bind.get();
+        let Bind::Playlist(list) = bind else { return crate::ui::rebind(bind, combo) };
+        let combo = combo.map(|combo| crate::ui::playlist_shortcut(list, &combo)).transpose()?;
+        *self.ivars().chosen.borrow_mut() = combo;
+        return Ok(());
+    }
+
     fn begin(&self) {
-        self.ivars().recording.set(true);
+        if !self.ivars().recording.replace(true) {
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                    self,
+                    sel!(windowLeft:),
+                    Some(NSWindowDidResignKeyNotification),
+                    self.window().as_deref().map(AsRef::as_ref),
+                );
+            }
+        }
         self.noteFocusRingMaskChanged();
         let accent = NSColor::controlAccentColor();
         self.paint("Type Shortcut…", &NSColor::secondaryLabelColor(), Some(&accent));
         crate::ui::recording(true);
     }
 
-    fn end(&self) {
-        if self.ivars().recording.replace(false) {
-            crate::ui::recording(false);
+    /// A dialog that closes does not take the keys away from the field by itself.
+    pub fn end(&self) {
+        if !self.ivars().recording.replace(false) {
+            return;
+        }
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                self,
+                Some(NSWindowDidResignKeyNotification),
+                None,
+            );
+        }
+        crate::ui::recording(false);
+        if matches!(self.ivars().bind.get(), Bind::Playlist(_)) {
+            self.show(self.chosen().as_ref());
         }
     }
 
@@ -359,18 +419,17 @@ impl RecorderView {
         if event.isARepeat() {
             return;
         }
-        let bind = self.ivars().bind.get();
         let code = u32::from(event.keyCode());
         match code {
             ESCAPE => return self.finish(),
             DELETE | FORWARD_DELETE => {
-                let _ = crate::ui::rebind(bind, None);
+                let _ = self.take(None);
                 return self.finish();
             }
             _ => {}
         }
         let Some(name) = hotkey::key_name(code) else {
-            return self.paint("Unsupported Key", &NSColor::systemRedColor(), Some(&NSColor::systemRedColor()));
+            return self.refuse("Unsupported Key");
         };
         let flags = event.modifierFlags();
         let mut parts: Vec<&str> = [
@@ -384,9 +443,9 @@ impl RecorderView {
         .map(|(_, part)| part)
         .collect();
         parts.push(name);
-        match crate::ui::rebind(bind, Some(parts.join("+"))) {
+        match self.take(Some(parts.join("+"))) {
             Ok(()) => self.finish(),
-            Err(message) => self.paint(&message, &NSColor::systemRedColor(), Some(&NSColor::systemRedColor())),
+            Err(message) => self.refuse(&message),
         }
     }
 }
@@ -508,7 +567,7 @@ impl LockFollowRows {
     fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
         let label = widgets::label(
             mtm,
-            "Local Lock preview follows the desktop",
+            "Lock Screen follows the desktop",
             12.0,
             &Weight::Regular,
             &NSColor::secondaryLabelColor(),
@@ -526,7 +585,7 @@ impl LockFollowRows {
     }
     fn sync(&self) {
         let info = crate::app::with(|app| {
-            let follow = app.library().placement.lock.is_none();
+            let follow = app.library().lock_screen().is_none();
             let primary = app.primary_scope_available();
             let source = app.primary_visible_item().filter(|_| primary);
             let pin = source.is_some_and(|id| {
@@ -541,16 +600,10 @@ impl LockFollowRows {
             self.action.setEnabled(false);
             return;
         };
-        let label = if follow && !primary {
-            "Local Lock preview follows the saved default"
-        } else if follow {
-            "Local Lock preview follows the desktop"
-        } else {
-            "Saved local Lock preview"
-        };
+        let label = if follow { "Lock Screen follows the desktop" } else { "The Lock Screen has its own wallpaper" };
         self.label.setStringValue(&widgets::ns(label));
         self.label.setToolTip(Some(&widgets::ns(label)));
-        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop Preview" }));
+        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop" }));
         self.action.setTag(isize::from(follow));
         self.action.setEnabled(!busy && (!follow || pin));
         self.action.setToolTip(Some(&widgets::ns(if busy {
@@ -560,9 +613,9 @@ impl LockFollowRows {
         } else if follow && !pin {
             "Choose a wallpaper first."
         } else if follow {
-            "Save a still from the current wallpaper as a local preview; macOS is not changed."
+            "Keep this wallpaper on the Lock Screen even when the desktop changes."
         } else {
-            "Clear the saved local preview selection and follow the desktop preview."
+            "Show the wallpaper of the desktop on the Lock Screen again."
         })));
     }
 }
@@ -642,6 +695,7 @@ impl Settings {
         window.setToolbarStyle(NSWindowToolbarStyle::Preference);
         unsafe { window.setReleasedWhenClosed(false) };
         window.setPreventsApplicationTerminationWhenModal(false);
+        window.setAutorecalculatesKeyViewLoop(true);
         window.setContentSize(size);
         close_on_escape(&window);
         return Self {
@@ -848,7 +902,7 @@ impl Settings {
                     popup,
                     FRAME_RATES.len(),
                     FRAME_RATES.iter().position(|value| *value == rate),
-                    &format!("{rate} fps"),
+                    &frame_rate(rate),
                 ),
                 SCENE_RATE => {
                     popup.setEnabled(!flag("adaptive_fps"));
@@ -856,7 +910,7 @@ impl Settings {
                         popup,
                         SCENE_FPS.len(),
                         SCENE_FPS.iter().position(|value| *value == scene_rate),
-                        &format!("{scene_rate} fps"),
+                        &frame_rate(scene_rate),
                     );
                 }
                 RELEASE => show_choice(
@@ -992,7 +1046,7 @@ fn page(mtm: MainThreadMarker, sections: &[&NSView]) -> Retained<NSView> {
 
 define_class!(
     // macOS 26 fades what scrolls away under a toolbar. A page starts below it, and still the fade covered its top.
-    #[unsafe(super(NSScrollView))]
+    #[unsafe(super(widgets::OverlayScroll, NSScrollView, NSView))]
     #[thread_kind = MainThreadOnly]
     struct PageScroll;
 
@@ -1013,8 +1067,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
-    // A classic scroll bar would take its width from the fixed-width page.
-    scroll.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
+    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
     page.setTranslatesAutoresizingMaskIntoConstraints(false);
     scroll.setDocumentView(Some(page));
     let clip = scroll.contentView();
@@ -1026,7 +1079,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
     fill.setPriority(1.0);
     fill.setActive(true);
-    return Retained::into_super(Retained::into_super(scroll));
+    return Retained::into_super(Retained::into_super(Retained::into_super(scroll)));
 }
 
 fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retained<NSView> {
@@ -1115,6 +1168,10 @@ fn choice(mtm: MainThreadMarker, items: &[&str], tag: isize, target: &AnyObject)
     return popup;
 }
 
+fn milliseconds(value: f64) -> String {
+    format!("{value:.0} {}", tr("ms"))
+}
+
 fn knob(mtm: MainThreadMarker, value: f64, min: f64, max: f64, tag: isize, target: &AnyObject) -> Knob {
     let action: Sel = sel!(settingSlide:);
     let slider = unsafe {
@@ -1124,9 +1181,9 @@ fn knob(mtm: MainThreadMarker, value: f64, min: f64, max: f64, tag: isize, targe
     slider.setTag(tag);
     slider.widthAnchor().constraintEqualToConstant(150.0).setActive(true);
     let (step, format): (f64, fn(f64) -> String) =
-        if tag == DURATION { (50.0, |value| format!("{value:.0} ms")) } else { (5.0, |value| format!("{value:.0}%")) };
+        if tag == DURATION { (50.0, milliseconds) } else { (5.0, |value| format!("{value:.0}%")) };
     let parse: fn(&str) -> Option<f64> = if tag == DURATION {
-        |s| super::inspector::input::number(s, "ms")
+        |s| super::inspector::input::number(s, "ms").or_else(|| super::inspector::input::number(s, &tr("ms")))
     } else {
         |s| super::inspector::input::number(s, "%")
     };
@@ -1193,11 +1250,10 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
         copy_added.setAction(Some(sel!(copyAddedFiles:)));
     }
     copy_added.setToolTip(Some(&widgets::ns(
-        "Off: reference future regular local public images, GIFs and videos. Turn copying on before adding other local types or importing into private folders. Downloads remain managed.",
+        "Off: new images, GIFs and videos stay where they are, and LiveWall only links to them. Turn copying on to add scenes and web pages or to use private folders. Downloads are always kept by LiveWall.",
     )));
     let optimize = switch(mtm, OPTIMIZE, target);
-    let frame_rate =
-        choice(mtm, &FRAME_RATES.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), FRAME_RATE, target);
+    let frame_rate = choice(mtm, &FRAME_RATES.map(frame_rate).each_ref().map(String::as_str), FRAME_RATE, target);
     let library = form(
         mtm,
         "Library",
@@ -1208,7 +1264,7 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(
                 mtm,
                 "Copy Added Files into Library",
-                Some("Off: reference local public media. Other local imports require copying."),
+                Some("Off: LiveWall links to images, GIFs and videos instead of copying them."),
                 &copy_added,
             ),
             line(mtm, "Optimize on Import", Some("Convert videos that need it for smooth playback"), &optimize),
@@ -1242,12 +1298,7 @@ fn pause_rules(mtm: MainThreadMarker, target: &AnyObject) -> PausePage {
         mtm,
         "Pause Playback",
         &[
-            line(
-                mtm,
-                "Pause Automatically",
-                Some("Recommended built-in conditions; app-specific rules are separate."),
-                &master,
-            ),
+            line(mtm, "Pause Automatically", Some("For all apps. Rules for single apps are below."), &master),
             line(mtm, "When an App Is Full Screen", None, &fullscreen),
             line(mtm, "When the Desktop Is Covered", Some("Uses more battery to keep track of windows"), &covered),
             line(mtm, "When Another App Is Focused", Some("Except Finder and LiveWall."), &focused),
@@ -1293,8 +1344,7 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
         label.widthAnchor().constraintLessThanOrEqualToConstant(160.0).setActive(true);
         return label;
     };
-    let rate =
-        choice(mtm, &SCENE_FPS.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), SCENE_RATE, target);
+    let rate = choice(mtm, &SCENE_FPS.map(frame_rate).each_ref().map(String::as_str), SCENE_RATE, target);
     let listen = switch(mtm, LISTEN, target);
     let adaptive = switch(mtm, ADAPTIVE_FPS, target);
     let mature = switch(mtm, MATURE_RESULTS, target);
@@ -1400,7 +1450,7 @@ fn shortcuts(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Ve
         "In the Library",
         &[
             line(mtm, "Set on Desktop", None, &keys("1 – 9")),
-            line(mtm, "Set on All Primary Desktops", None, &keys("`")),
+            line(mtm, "Set on All Desktops of the Primary Display", None, &keys("`")),
         ],
     );
     return (page(mtm, &[&global, &footer, &library]), recorders);
@@ -1408,7 +1458,7 @@ fn shortcuts(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Ve
 
 fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
     let follow = LockFollowRows::new(mtm, target);
-    let lock_screen = form(mtm, "Lock Preview (Local)", &[follow.row(mtm)]);
+    let lock_screen = form(mtm, "Lock Screen", &[follow.row(mtm)]);
     let screen = switch(mtm, LOCK_SCREEN, target);
     let display = switch(mtm, LOCK_DISPLAY, target);
     let idle = switch(mtm, LOCK_IDLE, target);
@@ -1431,7 +1481,7 @@ fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
             mtm,
             "Take Private Wallpapers off the Desktop",
             Some(
-                "Off: private wallpapers may remain visible on the desktop. LiveWall hides them from the library, local previews and menu bar.",
+                "Off: private wallpapers can stay on the desktop. LiveWall hides them only in its library and in the menu bar.",
             ),
             &hide,
         )],
@@ -1497,7 +1547,7 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
     if style_rows.is_empty() {
         let empty = widgets::label(
             mtm,
-            "Save the Custom colours as a style, or import a .livewall-style file.",
+            "Save the Custom colors as a style, or import a .livewall-style file.",
             11.0,
             &Weight::Regular,
             &NSColor::secondaryLabelColor(),
@@ -1544,7 +1594,7 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
                 Some("Uses colors of the active wallpaper behind the library."),
                 &window_tint,
             ),
-            line(mtm, "Live Wallpaper Tint", Some("Applies to the desktop and stage preview only"), &tint),
+            line(mtm, "Live Wallpaper Tint", Some("On the desktop and in the large preview"), &tint),
         ],
     );
     let theme = form(
@@ -1553,7 +1603,7 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
         &[
             row,
             line(mtm, "Accent", Some("Selection, buttons and sliders"), &accent),
-            line(mtm, "Canvas", Some("Tint behind the wallpaper wall"), &canvas),
+            line(mtm, "Canvas", Some("Background of the library"), &canvas),
         ],
     );
     let mine = form(mtm, "My Styles", &style_rows);

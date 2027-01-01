@@ -11,11 +11,11 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSArray;
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
-use crate::i18n::{Arg, text, tr, trf};
+use crate::i18n::{text, tr, trf};
 use crate::ui::monitor_inventory::{Inventory, Panel};
 use crate::ui::palette::Theme;
 use crate::ui::player;
-use crate::ui::state::{NATIVE_LOCK_UNAVAILABLE, Scope, ScopeTicket};
+use crate::ui::state::{Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, Target};
 use crate::ui::wall::{TILE_ASPECT, duration};
 use crate::ui::widgets::{self, Weight};
@@ -32,13 +32,13 @@ const SHELF_RADIUS: CGFloat = 24.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DeskIntent {
     Desktop(ScopeTicket),
-    LockPreview,
+    LockScreen,
 }
 
 impl DeskIntent {
     fn capture(target: Target, library: &Library) -> Option<Self> {
         match target {
-            Target::Lock => Some(Self::LockPreview),
+            Target::Lock => Some(Self::LockScreen),
             Target::All => library.scope_ticket(Scope::All).map(Self::Desktop),
             Target::Desktop(index) => library.scope_ticket(Scope::Space(index)).map(Self::Desktop),
         }
@@ -46,7 +46,7 @@ impl DeskIntent {
 
     fn visual_target(&self, library: &Library) -> Option<Target> {
         match self {
-            Self::LockPreview => Some(Target::Lock),
+            Self::LockScreen => Some(Target::Lock),
             Self::Desktop(ticket) => match library.resolve_scope_ticket(ticket)? {
                 Scope::All => Some(Target::All),
                 Scope::Space(index) => Some(Target::Desktop(index)),
@@ -138,18 +138,12 @@ define_class!(
 fn title(target: Target) -> String {
     return match target {
         Target::All => tr("Default Wallpaper"),
-        Target::Desktop(space) => {
-            trf("Saved Legacy Desktop %ld", &[Arg::Int(i64::try_from(space + 1).unwrap_or_default())])
-        }
-        Target::Lock => tr("Lock Preview"),
+        Target::Desktop(space) => desktop_name(space),
+        Target::Lock => tr("Lock Screen"),
     };
 }
 
-fn local_preview_media(
-    availability: crate::model::Availability,
-    reference: bool,
-    playable: bool,
-) -> Option<&'static str> {
+fn lock_media(availability: crate::model::Availability, reference: bool, playable: bool) -> Option<&'static str> {
     use crate::model::Availability::{Unavailable, Unknown};
     if reference && availability == Unknown {
         return Some("Checking original…");
@@ -162,16 +156,13 @@ fn local_preview_media(
 
 fn note(library: &Library, target: Target) -> String {
     let own = if target == Target::Lock { library.lock_explicit } else { library.find(target).is_some() };
-    if target == Target::Lock && own && library.lock.is_none() {
-        return tr("Saved private Lock preview");
-    }
     let item = library.shown(target).and_then(|index| library.items.get(index));
     if target == Target::Lock
         && own
         && let Some(item) = item
-        && let Some(reason) = local_preview_media(item.availability, item.reference, item.playable)
+        && let Some(reason) = lock_media(item.availability, item.reference, item.playable)
     {
-        return trf("%@ · %@", &[text(item.title.clone()), text(tr(reason))]);
+        return trf("%@ · %@", &[text(item.title.clone()), text(crate::i18n::tr_error(reason))]);
     }
     let name = item.map(|item| item.title.clone());
     match library.effective_binding(target) {
@@ -186,18 +177,12 @@ fn note(library: &Library, target: Target) -> String {
     }
     let Some(name) = name else { return tr("No wallpaper") };
     return match target {
-        Target::Lock if !own && !library.primary_scope_available => tr("Local Lock preview follows the saved default"),
-        Target::Lock if !own => tr("Local preview follows the desktop"),
-        Target::Lock => match library.lock.as_ref() {
-            Some(lock) if lock.image.is_none() => {
-                trf("%@ · saved preview frame %@ (open Inspector)", &[text(name), text(duration(lock.time))])
-            }
-            Some(lock) if lock.time > 0.0 => {
-                trf("%@ · local preview frame at %@", &[text(name), text(duration(lock.time))])
-            }
-            _ => trf("%@ · local preview only", &[text(name)]),
+        Target::Lock if !own => tr("Same as the desktop"),
+        Target::Lock => match library.lock.as_ref().filter(|lock| lock.time > 0.0) {
+            Some(lock) => trf("%@ · frame at %@", &[text(name), text(duration(lock.time))]),
+            None => name,
         },
-        Target::Desktop(_) if !own => trf("%@ · inherited from default", &[text(name)]),
+        Target::Desktop(_) if !own => trf("%@ · default wallpaper", &[text(name)]),
         _ => name,
     };
 }
@@ -248,10 +233,7 @@ impl DeskView {
             note,
             time,
             change: button("Change…", sel!(deskChange:)),
-            reset: button(
-                if target == Target::Lock { "Follow Desktop Preview" } else { "As the Others" },
-                sel!(deskReset:),
-            ),
+            reset: button(if target == Target::Lock { "Follow Desktop" } else { "As the Others" }, sel!(deskReset:)),
             shown: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -337,14 +319,9 @@ impl DeskView {
         let line = if ivars.intent.is_some() {
             note(library, ivars.target)
         } else {
-            tr("Space identity unavailable; local preview only.")
+            tr("macOS does not name this desktop now. Try again later.")
         };
-        let tip = if ivars.target == Target::Lock {
-            format!("{}\n{}", line, tr(NATIVE_LOCK_UNAVAILABLE))
-        } else {
-            line.clone()
-        };
-        self.setToolTip(Some(&widgets::raw(&tip)));
+        self.setToolTip(Some(&widgets::raw(&line)));
         if ivars.large {
             ivars.note.setStringValue(&widgets::raw(&line));
             ivars.change.setHidden(false);
@@ -578,17 +555,17 @@ impl Shelf {
 }
 
 #[cfg(test)]
-mod local_preview_tests {
+mod tests {
     use super::*;
     use crate::model::Availability::{Available, Unavailable, Unknown};
 
     #[test]
-    fn local_preview_media_distinguishes_missing_source_from_unsampled_frame() {
-        assert_eq!(local_preview_media(Unknown, true, false), Some("Checking original…"));
-        assert_eq!(local_preview_media(Unavailable, true, false), Some("Wallpaper media is unavailable."));
-        assert_eq!(local_preview_media(Unavailable, false, false), Some("Wallpaper media is unavailable."));
-        assert_eq!(local_preview_media(Available, false, false), Some("Wallpaper media is unavailable."));
-        assert_eq!(local_preview_media(Available, true, true), None);
-        assert_eq!(local_preview_media(Unknown, false, true), None);
+    fn a_missing_source_of_the_lock_screen_is_told_apart_from_one_being_checked() {
+        assert_eq!(lock_media(Unknown, true, false), Some("Checking original…"));
+        assert_eq!(lock_media(Unavailable, true, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Unavailable, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Available, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Available, true, true), None);
+        assert_eq!(lock_media(Unknown, false, true), None);
     }
 }

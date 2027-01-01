@@ -1058,6 +1058,12 @@ impl App {
         Ok(ok(&self.library.playlist(id)))
     }
 
+    pub fn playlist_shortcut(&self, list: Option<PlaylistId>, combo: &str) -> Result<KeyCombo, Response> {
+        let combo = hotkey::parse(combo).map_err(|error| Response::err(ErrorCode::Invalid, error.to_string()))?;
+        self.validate_playlist_binding(list.unwrap_or_default(), &combo)?;
+        return Ok(combo);
+    }
+
     fn validate_playlist_binding(&self, id: PlaylistId, combo: &KeyCombo) -> Result<(), Response> {
         if let Err(err) = hotkey::validate_item(combo, &self.settings.hotkeys) {
             return Err(Response::err(ErrorCode::Invalid, super::validation_message(&self.strings, &err, combo)));
@@ -1227,6 +1233,7 @@ impl App {
             let item = item.filter(|id| self.source_ready(*id));
             key.assignment_mut(&mut self.library).playlist = Some(id);
             self.set_rotation_cursor(item, target, false);
+            self.replace_own_wallpaper(target, everywhere);
             if everywhere {
                 for assignment in self.library.placement.spaces.values_mut() {
                     assignment.playlist = None;

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, Playlist, PlaylistId};
+use crate::ui::playlist_editor::Values;
 use crate::ui::state::{Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, PlaylistBinding, Target};
 use crate::ui::widgets::Weight;
@@ -341,22 +342,14 @@ fn assignment_menu(mtm: MainThreadMarker, library: &Library, list: &Playlist, ac
     let members: std::collections::HashSet<_> = list.items.iter().copied().collect();
     let assignable = library.items.iter().any(|entry| entry.playable && members.contains(&entry.id));
     let Some(ticket) = library.scope_ticket(Scope::All) else { return menu };
-    let all = assign_item(
-        mtm,
-        list,
-        &tr("Global Default Playlist (replace legacy desktop overrides)"),
-        ticket.clone(),
-        true,
-        true,
-        actions,
-    );
+    let all = assign_item(mtm, list, &tr("All Desktops"), ticket.clone(), true, true, actions);
     all.setEnabled(assignable);
     all.setToolTip(Some(&widgets::ns(
-        "Sets the default playlist and clears legacy desktop assignments; direct display overrides remain unchanged.",
+        "Separate wallpapers and playlists of the desktops are removed. Displays with a wallpaper of their own keep it.",
     )));
     menu.addItem(&all);
     let current = library.playlist_for(Target::All) == PlaylistBinding::Visible(list.id);
-    let title = if current { "Unassign from Default" } else { "Default for Unassigned Displays and Desktops" };
+    let title = if current { "Unassign from Default" } else { "Default Wallpaper" };
     let default = assign_item(mtm, list, &tr(title), ticket, false, !current, actions);
     default.setEnabled(current || assignable);
     menu.addItem(&default);
@@ -475,7 +468,7 @@ pub fn add_wallpaper(mtm: MainThreadMarker) {
     popup.setFrameSize(objc2_core_foundation::CGSize::new(340.0, 30.0));
     alert.setAccessoryView(Some(&popup));
     alert.addButtonWithTitle(&widgets::ns("Add"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn
             && let Some(id) = popup.selectedItem().and_then(|item| widgets::menu_id(&item))
@@ -623,6 +616,41 @@ fn editor_members(ids: &[ItemId]) -> Vec<(ItemId, String)> {
     })
 }
 
+fn saved(list: Option<&Playlist>, wallpaper: Option<ItemId>, name: String, values: Values) -> Request {
+    if let Some(list) = list {
+        return Request::PlaylistUpdate {
+            id: list.id.to_string(),
+            name: Some(name),
+            items: None,
+            interval_minutes: Some(values.interval),
+            shuffle: Some(values.shuffle),
+            auto_rotate: Some(values.auto_rotate),
+            schedule: Some(values.schedule),
+            wait_video_end: Some(values.wait_video_end),
+            change_while_paused: Some(values.change_while_paused),
+            start_first: Some(values.start_first),
+            clear_transition: values.transition.is_none(),
+            transition: values.transition,
+            clear_hotkey: values.hotkey.is_none(),
+            hotkey: values.hotkey,
+            expected_revision: Some(list.revision),
+        };
+    }
+    return Request::PlaylistCreate {
+        name,
+        items: wallpaper.map(|id| id.to_string()).into_iter().collect(),
+        interval_minutes: values.interval,
+        shuffle: values.shuffle,
+        auto_rotate: values.auto_rotate,
+        schedule: values.schedule,
+        wait_video_end: values.wait_video_end,
+        change_while_paused: values.change_while_paused,
+        start_first: values.start_first,
+        transition: values.transition,
+        hotkey: values.hotkey,
+    };
+}
+
 fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Option<ItemId>) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns(if list.is_some() { "Edit Playlist" } else { "New Playlist" }));
@@ -633,13 +661,14 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
     let ids = list.as_ref().map_or_else(|| wallpaper.into_iter().collect(), |list| list.items.clone());
     let members = editor_members(&ids);
     let editor = super::playlist_editor::Editor::new(mtm, list.as_ref(), members);
+    let shortcut = editor.shortcut();
     let error = widgets::label(mtm, "", 12.0, &Weight::Regular, &NSColor::systemRedColor());
     let box_view = widgets::stack(mtm, &[&name, &editor.view, &error], true, 10.0);
     box_view.setAlignment(NSLayoutAttribute::Leading);
     box_view.setFrameSize(box_view.fittingSize());
     alert.setAccessoryView(Some(&box_view));
     let save = alert.addButtonWithTitle(&widgets::ns(if list.is_some() { "Save" } else { "Create" }));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&name));
     let draft = Rc::new(RefCell::new(None));
     let validated = draft.clone();
@@ -675,43 +704,12 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
     }
     sheet(&alert, move |response| {
         let _keep_target = &validator;
+        shortcut.end();
         if response != NSAlertFirstButtonReturn {
             return;
         }
         let Some((name, values)) = draft.borrow_mut().take() else { return };
-        let request = if let Some(list) = &list {
-            Request::PlaylistUpdate {
-                id: list.id.to_string(),
-                name: Some(name),
-                items: None,
-                interval_minutes: Some(values.interval),
-                shuffle: Some(values.shuffle),
-                auto_rotate: Some(values.auto_rotate),
-                schedule: Some(values.schedule),
-                wait_video_end: Some(values.wait_video_end),
-                change_while_paused: Some(values.change_while_paused),
-                start_first: Some(values.start_first),
-                clear_transition: values.transition.is_none(),
-                transition: values.transition,
-                clear_hotkey: values.hotkey.is_none(),
-                hotkey: values.hotkey,
-                expected_revision: Some(list.revision),
-            }
-        } else {
-            Request::PlaylistCreate {
-                name,
-                items: wallpaper.map(|id| id.to_string()).into_iter().collect(),
-                interval_minutes: values.interval,
-                shuffle: values.shuffle,
-                auto_rotate: values.auto_rotate,
-                schedule: values.schedule,
-                wait_video_end: values.wait_video_end,
-                change_while_paused: values.change_while_paused,
-                start_first: values.start_first,
-                transition: values.transition,
-                hotkey: values.hotkey,
-            }
-        };
+        let request = saved(list.as_ref(), wallpaper, name, values);
         let creating = list.is_none();
         submit(move |app| {
             let response = app.dispatch(&request);
@@ -732,8 +730,8 @@ fn delete_sheet(mtm: MainThreadMarker, list: &Playlist) {
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&widgets::raw(&trf("Delete the playlist “%@”?", &[text(list.name.clone())])));
     alert.setInformativeText(&widgets::ns("The wallpapers stay in your library."));
-    alert.addButtonWithTitle(&widgets::ns("Delete"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_removal(&alert, "Delete");
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response != NSAlertFirstButtonReturn {
             return;
@@ -752,26 +750,25 @@ pub struct Header {
     key: RefCell<Option<(PlaylistId, u64, bool)>>,
 }
 
-fn summary(list: &Playlist) -> String {
+fn summary(list: &Playlist, assigned: bool) -> String {
     use crate::model::PlaylistSchedule;
-    match &list.schedule {
-        PlaylistSchedule::Timer if list.auto_rotate => {
-            if list.interval_minutes == 1 {
-                tr("Every Minute")
-            } else {
-                trf("Every %ld Minutes", &[Arg::Int(i64::from(list.interval_minutes))])
-            }
-        }
-        PlaylistSchedule::Timer => tr("Automatic Rotation Paused"),
+    let count = Arg::Int(i64::try_from(list.items.len()).unwrap_or(i64::MAX));
+    let mut facts = vec![trf("Wallpapers: %ld", &[count])];
+    facts.push(match &list.schedule {
+        PlaylistSchedule::Timer if list.interval_minutes == 1 => tr("Every Minute"),
+        PlaylistSchedule::Timer => trf("Every %ld Minutes", &[Arg::Int(i64::from(list.interval_minutes))]),
+        PlaylistSchedule::Daily { .. } => tr("Time of Day"),
+        PlaylistSchedule::Weekly { .. } => tr("Days of Week"),
         PlaylistSchedule::Manual => tr("Manual"),
-        PlaylistSchedule::Daily { slots } => {
-            trf("Time of Day · %ld segments", &[Arg::Int(i64::try_from(slots.len()).unwrap_or_default())])
-        }
-        PlaylistSchedule::Weekly { days } => trf(
-            "Days of Week · %ld assigned",
-            &[Arg::Int(i64::try_from(days.iter().flatten().count()).unwrap_or_default())],
-        ),
+    });
+    if matches!(list.schedule, PlaylistSchedule::Timer) && list.shuffle {
+        facts.push(tr("Shuffled"));
     }
+    if !matches!(list.schedule, PlaylistSchedule::Manual) && !list.auto_rotate {
+        facts.push(tr("Automatic Rotation Paused"));
+    }
+    facts.push(tr(if assigned { "In Use" } else { "Not in Use" }));
+    return facts.join(" · ");
 }
 
 impl Header {
@@ -832,25 +829,8 @@ impl Header {
         if *self.key.borrow() != key {
             *self.key.borrow_mut() = key;
             self.view.setHidden(false);
-            let mode = summary(list);
-            let order = if matches!(list.schedule, crate::model::PlaylistSchedule::Timer) && list.shuffle {
-                tr("Shuffle")
-            } else if list.auto_rotate {
-                tr("Automatic")
-            } else {
-                tr("Manual")
-            };
-            let label = trf(
-                "%ld wallpapers · %@ · %@ · %@",
-                &[
-                    Arg::Int(i64::try_from(list.items.len()).unwrap_or(i64::MAX)),
-                    text(mode),
-                    text(order),
-                    text(if assigned { tr("Assigned") } else { tr("Not Assigned") }),
-                ],
-            );
             self.title.setStringValue(&widgets::raw(&list.name));
-            self.subtitle.setStringValue(&widgets::raw(&label));
+            self.subtitle.setStringValue(&widgets::raw(&summary(list, assigned)));
             self.stop.setEnabled(assigned);
         }
         for (index, view) in self.art.iter().enumerate() {

@@ -44,7 +44,7 @@ const HEALTHY: Duration = Duration::from_mins(1);
 const MAX_DEATHS: u32 = 3;
 const CRASHING: &str = "the page keeps crashing";
 const NO_FILE: &str = "its page is missing";
-const SOURCE_CHANGED: &str = "the owned page source changed or is unavailable";
+const SOURCE_CHANGED: &str = "the files of this wallpaper have changed or cannot be read";
 const MAX_SNAPSHOT_FAILURES: u8 = 2;
 static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
 

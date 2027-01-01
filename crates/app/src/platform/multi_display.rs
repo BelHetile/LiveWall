@@ -200,6 +200,11 @@ struct Reading {
     displays: Vec<DisplayObservation>,
 }
 
+/// Whether this copy of the app can prove at all whose session it is.
+pub(crate) fn proves_sessions() -> bool {
+    display_snapshot::allowed()
+}
+
 /// Every display has a frame and an identity of its own, and exactly one of them is the primary one.
 fn make_sense(displays: &[DisplayObservation]) -> bool {
     let mut numbers = BTreeSet::new();
@@ -299,6 +304,11 @@ pub(crate) mod tests {
     pub(crate) fn capture(observer: &mut Observer, displays: &[DisplayObservation]) -> Option<Capture> {
         observer
             .accept(Reading { authority: serde_json::from_value(authority(100)).unwrap(), displays: displays.into() })
+    }
+
+    /// The same while macOS does not say that the user sits at an unlocked screen.
+    pub(crate) fn unproven(observer: &mut Observer, displays: &[DisplayObservation]) -> Option<Capture> {
+        observer.accept(Reading { authority: None, displays: displays.into() })
     }
 
     fn authority(server_start: u64) -> Value {

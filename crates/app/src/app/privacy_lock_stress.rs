@@ -1,4 +1,4 @@
-//! An unsupported legacy command must not reveal hidden item existence.
+//! A locked wallpaper goes neither to the desktop nor to the Lock Screen.
 use super::denies;
 use crate::model::{Item, Library};
 use proto::{ApplyTarget, Request};
@@ -6,7 +6,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[test]
-fn unsupported_legacy_apply_both_has_no_private_item_lookup_result() {
+fn a_locked_wallpaper_cannot_be_set_on_both_screens() {
     let public = Uuid::from_u128(1);
     let sealed = Uuid::from_u128(2);
     let missing = Uuid::from_u128(3);
@@ -21,19 +21,18 @@ fn unsupported_legacy_apply_both_has_no_private_item_lookup_result() {
         .unwrap();
         library.items.push(item);
     }
-    assert!(library.is_private_id(sealed));
-    for item in [public, sealed, missing] {
-        let request = Request::ApplyBoth {
-            item: item.to_string(),
+    for (item, denied) in [(public, false), (sealed, true), (missing, false)] {
+        let item = item.to_string();
+        let both = Request::ApplyBoth {
+            item: item.clone(),
             target: ApplyTarget::Default,
             everywhere: false,
             time: None,
             transition: None,
         };
-        assert!(
-            !denies(&library, &request),
-            "disabled route must return same generic unsupported result after global gates"
-        );
+        let one = Request::Apply { item: Some(item), target: ApplyTarget::Default, transition: None };
+        assert_eq!(denies(&library, &both), denied);
+        assert_eq!(denies(&library, &one), denied);
     }
     assert!(!denies(&library, &Request::LockFollowDesktop));
 }

@@ -1,8 +1,9 @@
 use super::{
-    DirectError, LogicalTarget, ScopedDestination, admit_ticket, candidate, destinations, eligible_item, logical_target,
+    DirectError, LogicalTarget, ScopedDestination, admit_ticket, candidate, destinations, eligible_item,
+    logical_target, replace_own,
 };
 use crate::model::scoped_assignment::{
-    DisplayKey, MAX_SAVED_DISPLAYS, MAX_SAVED_SPACES_PER_DISPLAY, ScopedTarget, VerifiedSpaceKey,
+    DisplayKey, MAX_SAVED_DISPLAYS, MAX_SAVED_SPACES_PER_DISPLAY, ScopedTarget, VerifiedSpaceKey, VerifiedTarget,
 };
 use crate::model::{
     Assignment, Availability, FileTime, Folder, Item, ItemId, ItemKind, Library, LockAssignment, MediaStorage,
@@ -10,7 +11,7 @@ use crate::model::{
 };
 use crate::platform::multi_display::{DisplayObservation, Geometry, SpaceObservation, TopologyObservation};
 use crate::platform::spaces::SpaceKind;
-use proto::{DirectAssignmentTarget, DirectAssignmentTicket};
+use proto::{ApplyTarget, DirectAssignmentTarget, DirectAssignmentTicket};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -354,12 +355,16 @@ fn direct_candidate_eligibility_checks_actual_kind_availability_visibility_and_r
                     }
                     lib.items.retain(|entry| entry.id != id(9));
                     lib.items.push(entry);
-                    let expected = matches!(kind, ItemKind::Image | ItemKind::Gif)
-                        && !hidden
-                        && availability != Availability::Unavailable
-                        && (!external || availability == Availability::Available);
+                    let linked = kind.supports_reference() && availability == Availability::Available;
+                    let eligible = !hidden && availability != Availability::Unavailable && (!external || linked);
+                    let expected = eligible && matches!(kind, ItemKind::Image | ItemKind::Gif);
                     let before = lib.clone();
-                    assert_eq!(eligible_item(&lib, id(9)), expected);
+                    assert_eq!(eligible_item(&lib, id(9)), eligible);
+                    let everywhere = candidate(&lib, &LogicalTarget::ReplaceAll, Some(id(9)), true, true);
+                    assert_eq!(
+                        everywhere.map(|next| next.placement.default.item).ok(),
+                        eligible.then_some(Some(id(9)))
+                    );
                     for unlocked in [false, true] {
                         let outcome = candidate(&lib, &target, Some(id(9)), unlocked, false);
                         if expected {
@@ -378,6 +383,40 @@ fn direct_candidate_eligibility_checks_actual_kind_availability_visibility_and_r
     }
     assert!(!eligible_item(&lib, id(999)));
     assert_eq!(candidate(&lib, &target, Some(id(999)), true, false), Err(DirectError::Unavailable));
+}
+
+#[test]
+fn a_choice_for_the_primary_display_replaces_what_it_was_given_as_another_one() {
+    let primary = DisplayKey::parse(A).unwrap();
+    let desktop = VerifiedSpaceKey::parse(S).unwrap();
+    let shown = |lib: &Library| {
+        let here = VerifiedTarget { display: &primary, space: Some(&desktop), raw_space: Some(desktop.as_str()) };
+        lib.raw_scoped_binding(Some(here)).assignment.item
+    };
+    for (target, everywhere, kept, now) in [
+        (ApplyTarget::Default, false, [false, true], 2),
+        (ApplyTarget::Space { space: S.to_owned() }, false, [true, false], 3),
+        (ApplyTarget::Default, true, [false, false], 3),
+        // The first desktop has no name, but what is chosen for it counts more than the wallpaper of its display anyway.
+        (ApplyTarget::Space { space: String::new() }, false, [true, true], 2),
+    ] {
+        let mut lib = fixture();
+        for own in [display(A), space(A, S), display(B), space(B, T)] {
+            typed(&mut lib, &own, wallpaper(2));
+        }
+        match &target {
+            ApplyTarget::Default => lib.placement.default = wallpaper(3),
+            ApplyTarget::Space { space } => _ = lib.placement.spaces.insert(space.clone(), wallpaper(3)),
+        }
+        assert_eq!(shown(&lib), Some(id(2)));
+        replace_own(&mut lib, &primary, &target, everywhere);
+        assert_eq!(shown(&lib), Some(id(now)), "{target:?} {everywhere}");
+        let bound = |own: ScopedTarget| {
+            lib.placement.display_targets.assignment(&own).is_some_and(|assignment| assignment.item.is_some())
+        };
+        assert_eq!([bound(display(A)), bound(space(A, S))], kept, "{target:?} {everywhere}");
+        assert!(bound(display(B)) && bound(space(B, T)), "the others keep theirs");
+    }
 }
 
 #[test]

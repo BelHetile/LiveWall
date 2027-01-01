@@ -48,13 +48,13 @@ impl StorageError {
                 Response::err(ErrorCode::Invalid, "Choose an existing folder outside LiveWall storage.")
             }
             Self::UnsafeSource => {
-                Response::err(ErrorCode::Invalid, "A managed wallpaper is missing or unsafe to move.")
+                Response::err(ErrorCode::Invalid, "A wallpaper file is missing or cannot be moved safely.")
             }
             Self::SourceChanged => Response::err(ErrorCode::Invalid, "Library storage changed; plan the move again."),
-            Self::TooLarge => Response::err(ErrorCode::Invalid, "The storage migration exceeds its safety limits."),
+            Self::TooLarge => Response::err(ErrorCode::Invalid, "The library is too large to be moved."),
             Self::UnsafeAccess => Response::err(
                 ErrorCode::Invalid,
-                "Destination does not provide verified owner-only access. Choose a folder without inherited access permissions.",
+                "Other users could open this folder. Choose one that only you can use.",
             ),
             Self::NoSpace => {
                 Response::err(ErrorCode::Invalid, "Not enough free space to copy the library and retain the original.")

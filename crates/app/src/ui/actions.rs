@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenu, NSMenuItem,
     NSMenuItemValidation, NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow,
@@ -409,6 +409,14 @@ define_class!(
             });
         }
 
+        #[unsafe(method(stopDownloads:))]
+        fn stop_downloads(&self, _sender: Option<&AnyObject>) {
+            submit(|app| {
+                app.stop_downloads();
+                return None;
+            });
+        }
+
         #[unsafe(method(sceneFiles:))]
         fn scene_files(&self, _sender: Option<&AnyObject>) {
             submit(|app| {
@@ -436,11 +444,10 @@ define_class!(
                 same_inspector_target(inspector_target(ui), item).then_some((item, name, value))
             });
             if let Some((item, name, value)) = captured {
-                later(move |ui, _| {
-                    if same_inspector_target(inspector_target(ui), item) {
-                        let answer = app::with(|app| app.set_property(item, &name, Some(value)));
-                        if let Some(Err(response)) = answer { report(&response); }
-                    }
+                // The click that ends the typing may have chosen another wallpaper by then.
+                later(move |_, _| {
+                    let answer = app::with(|app| app.set_property(item, &name, Some(value)));
+                    if let Some(Err(response)) = answer { report(&response); }
                 });
             }
         }
@@ -608,10 +615,14 @@ define_class!(
         #[unsafe(method(settingTyped:))]
         fn setting_typed(&self, sender: &NumberField) {
             let tag = sender.tag();
-            if let Some(value) = sender.value().filter(|_| !busy()) {
-                later(move |ui, mtm| {
-                    let value = ui.settings(mtm).typed(tag, value);
-                    configure(tag, &Input::Number(value));
+            let value = sender.value();
+            if !busy() {
+                later(move |ui, mtm| match value {
+                    Some(value) => {
+                        let value = ui.settings(mtm).typed(tag, value);
+                        configure(tag, &Input::Number(value));
+                    }
+                    None => ui.sync_settings(),
                 });
             }
         }
@@ -643,11 +654,6 @@ define_class!(
         fn hotkey_scope(&self, sender: &NSPopUpButton) {
     if super::staging_denied() { return; }
             let scope = inspector::scope_at(sender.indexOfSelectedItem());
-            if scope != proto::HotkeyScope::Desktop && !super::state::native_lock_supported() {
-                dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
-                later(|ui, _| sync_inspector(ui));
-                return;
-            }
             let Some((id, combo)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
                 let item = ui.selected.and_then(|index| ui.library.items.get(index))?;
@@ -737,10 +743,6 @@ define_class!(
 
         #[unsafe(method(setBoth:))]
         fn set_both(&self, sender: &NSButton) {
-            if !super::state::native_lock_supported() {
-                dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
-                return;
-            }
     if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(id) = ui.inspector.both_item(sender) else { return };
@@ -754,7 +756,7 @@ define_class!(
                     }
                 };
                 if let Some(response) = app::with(|app| app.apply_both_checked(id, &target, everywhere, None,
-                    item.path.to_str(), item.modified, None)) { report(&response); }
+                    item.path.to_str(), item.changed_at(), None)) { report(&response); }
             });
         }
 
@@ -802,7 +804,7 @@ define_class!(
     if super::staging_denied() { return; }
             update(|ui, _| {
                 let Some(choice) = ui.inspector.lock_choice(sender) else {
-                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still at the requested time before saving the preview."); }
+                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still for this time first."); }
                     return
                 };
                 if inspector_target(ui) != Some(choice.revision.id) { return }
@@ -810,7 +812,7 @@ define_class!(
                     if !choice.revision.still_visible(app) {
                         return proto::Response::err(proto::ErrorCode::Invalid, "The wallpaper changed or is no longer available. Try again.");
                     }
-                    app.set_local_lock_preview_checked(Some(choice.revision.id), choice.time,
+                    app.set_lock_screen(Some(choice.revision.id), choice.time,
                         choice.revision.path.to_str(), choice.revision.modified)
                 }) { report(&response); }
             });
@@ -987,6 +989,13 @@ define_class!(
         }
     }
 
+    impl Actions {
+        #[unsafe(method(panesMoved:))]
+        fn panes_moved(&self, _notification: &NSNotification) {
+            later(Ui::inspector_moved);
+        }
+    }
+
     unsafe impl NSWindowDelegate for Actions {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
@@ -998,8 +1007,9 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            widgets::close_color_panel(self.mtm());
             later(|ui, mtm| {
-                if ui.window.isVisible() {
+                if ui.window.isVisible() || ui.window.isMiniaturized() {
                     ui.watch(mtm);
                 } else {
                     ui.closed(mtm);
@@ -1025,11 +1035,10 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, notification: &NSNotification) {
             let window = notification.object().and_then(|object| object.downcast::<NSWindow>().ok());
-            // A shortcut being recorded and a typed number do not wait for the window to come back.
+            // A typed value does not wait for the window to come back.
             if let Some(window) = window
-                && let Some(focus) = window.firstResponder()
-                && (focus.isKindOfClass(settings::RecorderView::class())
-                    || !busy() && NumberField::is_edited_by(&focus))
+                && !busy()
+                && widgets::typing_in(&window).is_some()
             {
                 window.makeFirstResponder(None);
             }
@@ -1086,15 +1095,28 @@ fn table_filter_menu(mtm: MainThreadMarker, ui: &Ui, column: isize) -> Retained<
 
 /// Commands of the menu bar that do not need the library window. Their keys work while it has never been opened too.
 fn works_alone(action: Sel) -> bool {
+    [sel!(showSettings:), sel!(showWorkshop:), sel!(togglePrivacy:), sel!(download:), sel!(run:), sel!(quit:)]
+        .contains(&action)
+}
+
+/// Commands for the library itself, which may be closed while the settings are still open.
+fn needs_library(action: Sel) -> bool {
     [
-        sel!(showSettings:),
-        sel!(showWorkshop:),
-        sel!(togglePrivacy:),
-        sel!(download:),
+        sel!(addFiles:),
+        sel!(folder:),
+        sel!(folderLock:),
+        sel!(newPlaylist:),
+        sel!(find:),
+        sel!(deselect:),
         sel!(showGrid:),
         sel!(showList:),
-        sel!(run:),
-        sel!(quit:),
+        sel!(previewWallpaper:),
+        sel!(setWallpaper:),
+        sel!(setLock:),
+        sel!(lockFrame:),
+        sel!(resetSettings:),
+        sel!(rotate:),
+        sel!(delete:),
     ]
     .contains(&action)
 }
@@ -1102,6 +1124,9 @@ fn works_alone(action: Sel) -> bool {
 fn validate(item: &NSMenuItem) -> bool {
     let action = item.action();
     if !super::built() && !action.is_some_and(works_alone) {
+        return false;
+    }
+    if action.is_some_and(needs_library) && !super::library_open() {
         return false;
     }
     if action == Some(sel!(folderLock:)) && item.tag() == TAG_ICON_FOLDER {
@@ -1356,7 +1381,7 @@ fn lock(frame: bool) {
             None
         };
         if let Some(response) =
-            app::with(|app| app.set_local_lock_preview_checked(Some(id), time, item.path.to_str(), item.changed_at()))
+            app::with(|app| app.set_lock_screen(Some(id), time, item.path.to_str(), item.changed_at()))
         {
             report(&response);
         }
@@ -1442,6 +1467,19 @@ pub fn apply(index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_layout_shortcuts_do_not_change_settings_behind_a_closed_window() {
+        for layout in [sel!(showGrid:), sel!(showList:)] {
+            assert!(needs_library(layout));
+            assert!(!works_alone(layout));
+        }
+        // Opening Settings or the Workshop is different from changing an unseen library view.
+        for open in [sel!(showSettings:), sel!(showWorkshop:)] {
+            assert!(!needs_library(open));
+            assert!(works_alone(open));
+        }
+    }
 
     #[test]
     fn queued_control_cannot_mutate_a_replacement_or_hidden_selection() {

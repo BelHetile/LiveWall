@@ -42,7 +42,7 @@ fn fixture() -> Library {
     lib.items = vec![
         source(1, Availability::Unavailable, true), // actual raw cursor, no attached layer
         source(2, Availability::Available, true),   // attached public fallback
-        source(3, Availability::Unknown, true),     // local preview only
+        source(3, Availability::Unknown, true),     // on the Lock Screen only
         source(4, Availability::Unknown, true),     // dormant Space/history
         source(5, Availability::Unavailable, true), // invalid legacy private reference
         source(6, Availability::Available, false),  // attached managed media, no probe
@@ -54,7 +54,7 @@ fn fixture() -> Library {
 }
 
 #[test]
-fn local_only_preview_and_dormant_legacy_history_never_start_runtime_reconciliation() {
+fn the_lock_screen_alone_and_dormant_history_never_start_runtime_reconciliation() {
     let baseline = fixture();
     let choices = [None, Some(LockAssignment { item: id(3), time: 8.0 })];
     for lock in choices {
@@ -80,7 +80,6 @@ fn local_only_preview_and_dormant_legacy_history_never_start_runtime_reconciliat
 #[test]
 fn actual_origins_recover_unavailable_raw_and_attached_only_without_hidden_scans() {
     let mut lib = fixture();
-    lib.placement.lock = Some(LockAssignment { item: id(3), time: 0.0 });
     lib.placement.shortcut_lock_back = Some(LockAssignment { item: id(4), time: 0.0 });
     let never_calendar = |_| panic!("no calendar was admitted");
     let global = [ApplyTarget::Default];
@@ -91,6 +90,16 @@ fn actual_origins_recover_unavailable_raw_and_attached_only_without_hidden_scans
     assert!(actual.relevant(&HashSet::from([id(1)])));
     assert!(actual.relevant(&HashSet::from([id(6)])), "attached managed updates also reconcile");
     assert!(!actual.relevant(&HashSet::from([id(3), id(4), id(5)])));
+
+    // macOS shows the one of the Lock Screen too, unless it is private.
+    lib.placement.lock = Some(LockAssignment { item: id(3), time: 0.0 });
+    let locked = reference_demand(&lib, &global, false, false, [id(2), id(6)], never_calendar);
+    assert_eq!(locked.active, vec![id(2), id(3), id(1)]);
+    assert!(locked.relevant(&HashSet::from([id(3)])));
+    lib.placement.lock = Some(LockAssignment { item: id(5), time: 0.0 });
+    let sealed = reference_demand(&lib, &global, true, false, [id(2), id(6)], never_calendar);
+    assert!(!sealed.relevant(&HashSet::from([id(5)])));
+    lib.placement.lock = None;
 
     // A formerly dormant Space is legitimate once explicitly admitted.
     // Its activation does not imply a hidden, separate Global timer.

@@ -39,41 +39,49 @@ mod widgets;
 mod windows;
 mod workshop;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSModalResponseCancel, NSSplitViewController, NSSplitViewItem,
-    NSWindow, NSWindowOcclusionState,
+    NSAnimatablePropertyContainer, NSApplication, NSApplicationActivationPolicy, NSModalResponseCancel,
+    NSSplitViewDidResizeSubviewsNotification, NSSplitViewItem, NSWindow, NSWindowOcclusionState,
 };
-use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSTimer, NSURL};
-use proto::{Request, Response, ResponseBody};
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotificationCenter, NSTimer, NSURL};
+use proto::{KeyCombo, Request, Response, ResponseBody};
 use serde_json::{Value, json};
 
 use crate::app::{self, App};
-use crate::i18n::{Arg, text, tr, trf};
+use crate::i18n::{Arg, text, tr, tr_error, trf};
 use crate::model::{ItemId, PlaylistId};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::actions::Actions;
 use crate::ui::inspector::Inspector;
 use crate::ui::palette::Look;
-use crate::ui::state::{Filter, Page, Scope, Sort};
+use crate::ui::state::{Filter, InspectorPane, Page, Scope, Sort};
 use crate::ui::toolbar::Toolbar;
 use crate::ui::view::{Library, Thumbs};
 use crate::ui::wall::WallView;
 use crate::ui::widgets::ns;
+#[cfg(feature = "test-support")]
+pub use playlist_editor::room as playlist_editor_room;
+#[cfg(feature = "test-support")]
+pub use widgets::{add_cancel, add_removal};
 
 const PROGRESS_TICK: f64 = 0.5;
 
-fn progress_poll_needed(busy: bool, visible: [bool; 3]) -> bool {
-    return busy && visible.contains(&true);
+fn inspector_slide_duration(reduce_motion: bool) -> f64 {
+    if reduce_motion { 0.0 } else { 0.34 }
+}
+
+fn progress_poll_needed(visible: [bool; 3], busy: impl FnOnce() -> bool) -> bool {
+    return visible.contains(&true) && busy();
 }
 
 fn visible_monitor_inventory(page: Page) -> monitor_inventory::Inventory {
@@ -114,6 +122,7 @@ struct Ui {
     desk_choices: Option<(desks::DeskIntent, Vec<ItemId>)>,
     inspector: Inspector,
     inspector_item: Retained<NSSplitViewItem>,
+    inspector_pane: Cell<InspectorPane>,
     toolbar: Toolbar,
     settings: Option<settings::Settings>,
     workshop: Option<workshop::Workshop>,
@@ -132,7 +141,6 @@ struct Ui {
     cover_timer: Option<Retained<NSTimer>>,
     cover_serial: u64,
     window: Retained<NSWindow>,
-    split: Retained<NSSplitViewController>,
 }
 
 // Visible IDs can disappear without transitioning from unlocked to locked:
@@ -151,9 +159,9 @@ fn playlist_projection_lost(
 
 /// Build only when the redacted model projection is replaced. Ambiguous
 /// duplicate/over-cap artwork is released before any of its rows can mount.
-fn build_artwork_projection(library: &mut Library, thumbs: &mut Thumbs) -> artwork::Projection {
+fn build_artwork_projection(visible: bool, library: &mut Library, thumbs: &mut Thumbs) -> artwork::Projection {
     let (projection, rejected) =
-        artwork::Projection::from_rows(library.items.iter().map(|item| (item.id, item.image.is_some())));
+        artwork::Projection::for_window(visible, library.items.iter().map(|item| (item.id, item.image.is_some())));
     for index in rejected {
         if let Some(item) = library.items.get_mut(index) {
             item.image = None;
@@ -308,7 +316,7 @@ impl Ui {
         }) else {
             return;
         };
-        let artwork_projection = build_artwork_projection(&mut library, &mut self.thumbs);
+        let artwork_projection = build_artwork_projection(artwork && !recovery, &mut library, &mut self.thumbs);
         self.prepare_recovery_projection(recovery);
         let selected = self.selected.and_then(|index| self.library.items.get(index)).map(|item| item.id);
         let folder = self.filter.folder.and_then(|index| self.library.folder_ids.get(index)).copied();
@@ -374,7 +382,7 @@ impl Ui {
             self.sidebar.sync(&self.library, &self.filter, self.pages.page);
             if playlist_lost {
                 self.inspector.refresh(&self.library, &self.filter, &self.look.colors, None, &self.actions);
-                self.inspector_item.setCollapsed(true);
+                self.close_inspector();
             }
         } else if !self.seen && selection_lost {
             self.inspector.release_preview();
@@ -458,8 +466,14 @@ impl Ui {
         }
     }
 
+    /// The windows on the screen, the library first.
+    fn open_windows(&self) -> impl Iterator<Item = &Retained<NSWindow>> {
+        let settings = self.settings.as_ref().map(|settings| &settings.window);
+        return [Some(&self.window), settings].into_iter().flatten().filter(|window| window.isVisible());
+    }
+
     fn front(&self) -> Option<Retained<NSWindow>> {
-        self.window.isVisible().then(|| self.window.clone())
+        return self.open_windows().next().cloned();
     }
 
     fn show_workshop(&mut self, mtm: MainThreadMarker) {
@@ -472,18 +486,15 @@ impl Ui {
 
     fn sync_dock(&self, mtm: MainThreadMarker) {
         let allowed = self.values.get("dock_icon").and_then(Value::as_bool).unwrap_or(true);
-        if DOCK_ICON.swap(allowed, Ordering::SeqCst) == allowed || !self.window.isVisible() {
+        if DOCK_ICON.swap(allowed, Ordering::SeqCst) == allowed || self.front().is_none() {
             return;
         }
         show_in_dock(mtm, true);
         if !allowed {
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-            self.window.makeKeyAndOrderFront(None);
-            if let Some(settings) = &self.settings
-                && settings.window.isVisible()
-            {
-                settings.window.makeKeyAndOrderFront(None);
+            for window in self.open_windows() {
+                window.makeKeyAndOrderFront(None);
             }
         }
     }
@@ -516,9 +527,10 @@ impl Ui {
     }
 
     fn tick(&mut self) {
-        let busy = self.library.items.iter().any(|item| item.progress.is_some()) || !self.library.downloads.is_empty();
-        let signing_in = self.window.isVisible() && self.sign_in.as_ref().is_some_and(signin::SignIn::is_open);
-        let poll = progress_poll_needed(busy, [self.seen, self.settings_seen(), signing_in]);
+        let signing_in = self.front().is_some() && self.sign_in.as_ref().is_some_and(signin::SignIn::is_open);
+        let poll = progress_poll_needed([self.seen, self.settings_seen(), signing_in], || {
+            !self.library.downloads.is_empty() || self.library.items.iter().any(|item| item.progress.is_some())
+        });
         match (poll, self.ticker.is_some()) {
             (true, false) => self.ticker = Some(schedule_block(PROGRESS_TICK, true, || update(Ui::progress))),
             (false, true) => cancel_timer(self.ticker.take()),
@@ -576,7 +588,7 @@ impl Ui {
             self.toolbar.enable(false, false);
             self.toolbar.set_add_enabled(false);
             self.window.setSubtitle(&widgets::raw(""));
-            self.inspector_item.setCollapsed(true);
+            self.close_inspector();
             return;
         }
         let visible = if matches!(self.pages.page, Page::Library | Page::Stage) {
@@ -635,9 +647,7 @@ impl Ui {
             }
             Page::Workshop => {}
         }
-        let inspected = self.selected.filter(|_| page == Page::Library);
-        self.inspector.set_seen(self.seen && page == Page::Library);
-        self.inspector.refresh(&self.library, &self.filter, theme, inspected, &self.actions);
+        self.sync_inspector();
         self.fit_inspector();
         self.check_visible_references();
         if let Some(id) = self.pending_reveal.take()
@@ -657,7 +667,7 @@ impl Ui {
         }
         self.selected = index;
         self.wall.set_selected(index);
-        if index.is_some() || self.inspector_item.isCollapsed() {
+        if index.is_some() || self.inspector_item.isCollapsed() || self.inspector_pane.get().opened_by_hand() {
             self.inspector.refresh(&self.library, &self.filter, &self.look.colors, index, &self.actions);
         } else {
             self.inspector.pause();
@@ -689,7 +699,7 @@ impl Ui {
                 self.wall.visible_reference_ids(&self.library)
             }
             Page::Stage => self.pages.stage.visible_reference_ids(&self.library),
-            Page::Desks => self.library.local_lock_reference_id().into_iter().collect(),
+            Page::Desks => self.library.lock_reference_id().into_iter().collect(),
             _ => return,
         };
         let selected = if matches!(self.pages.page, Page::Library | Page::Stage) {
@@ -939,22 +949,55 @@ impl Ui {
         self.stale = true;
     }
 
+    fn inspector_seen(&self) -> bool {
+        return self.seen && self.pages.page == Page::Library && !self.inspector_pane.get().closed_by_hand();
+    }
+
+    fn sync_inspector(&mut self) {
+        let inspected = self.selected.filter(|_| self.pages.page == Page::Library);
+        self.inspector.set_seen(self.inspector_seen());
+        self.inspector.refresh(&self.library, &self.filter, &self.look.colors, inspected, &self.actions);
+    }
+
+    /// Somebody may have opened or closed it by hand. What nobody sees does not play.
+    fn inspector_moved(&mut self, _mtm: MainThreadMarker) {
+        if self.recovery_required {
+            return;
+        }
+        let closed = self.inspector_pane.get().closed_by_hand();
+        self.fit_inspector();
+        if self.inspector_pane.get().closed_by_hand() != closed {
+            self.sync_inspector();
+        }
+    }
+
+    fn close_inspector(&self) {
+        let mut pane = self.inspector_pane.get();
+        pane.close();
+        self.inspector_pane.set(pane);
+        self.inspector_item.setCollapsed(true);
+    }
+
     fn fit_inspector(&self) {
-        let collapsed = self.pages.page != Page::Library || self.selected.is_none();
-        if self.inspector_item.isCollapsed() == collapsed {
+        let now = self.inspector_item.isCollapsed();
+        let mut pane = self.inspector_pane.get();
+        let collapsed = pane.fit(now, self.pages.page == Page::Library, self.selected.is_none());
+        self.inspector_pane.set(pane);
+        if now == collapsed {
             return;
         }
         let item = self.inspector_item.clone();
-        let view = self.split.view();
+        let duration = inspector_slide_duration(
+            objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+        );
         let changes = RcBlock::new(move |context: NonNull<objc2_app_kit::NSAnimationContext>| {
             let context = unsafe { context.as_ref() };
-            context.setDuration(0.34);
+            context.setDuration(duration);
             context.setTimingFunction(Some(&objc2_quartz_core::CAMediaTimingFunction::functionWithName(unsafe {
                 objc2_quartz_core::kCAMediaTimingFunctionEaseInEaseOut
             })));
-            context.setAllowsImplicitAnimation(true);
-            item.setCollapsed(collapsed);
-            view.layoutSubtreeIfNeeded();
+            // Changed without the animator, the pane makes the window wider every time, until it ends far off the screen.
+            item.animator().setCollapsed(collapsed);
         });
         let done = RcBlock::new(|| {
             later(|ui, _| {
@@ -992,7 +1035,8 @@ impl Ui {
         self.set_seen(mtm, false);
         self.release_artwork();
         self.thumbs.weights.recheck();
-        show_in_dock(mtm, false);
+        // The settings may still be open.
+        show_in_dock(mtm, self.front().is_some());
         self.tick();
     }
 
@@ -1054,7 +1098,7 @@ impl Ui {
                 workshop.open_once();
             }
         }
-        self.inspector.set_seen(seen && self.pages.page == Page::Library);
+        self.inspector.set_seen(self.inspector_seen());
         if seen {
             self.pages.stage.set_seen(self.pages.page == Page::Stage);
         } else if changed {
@@ -1264,7 +1308,7 @@ pub fn av1_notice(titles: &[String], converting: bool) {
     let next = if converting {
         "LiveWall converts it to HEVC; it plays once the conversion finishes."
     } else {
-        "Use Optimize for This Mac to convert it to HEVC."
+        "Click Optimize to convert it to HEVC."
     };
     let message = format!("{} {}", trf("This Mac’s chip can’t decode AV1 video: %@.", &[text(names)]), tr(next));
     queue_notice(message);
@@ -1274,21 +1318,26 @@ pub fn download_failed(reason: &str) {
     changed();
     let visible = UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.window.isVisible()));
     if visible {
-        queue_notice(trf("Couldn’t download the video: %@", &[text(reason)]));
+        queue_notice(trf("Couldn’t download the video: %@", &[text(tr_error(reason))]));
     }
 }
 
 pub fn workshop_failed(reason: &str) {
     changed();
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
-        queue_notice(trf("Couldn’t download the wallpaper: %@", &[text(tr(reason))]));
+        queue_notice(trf("Couldn’t download the wallpaper: %@", &[text(tr_error(reason))]));
     }
+}
+
+/// A wallpaper was chosen for the Lock Screen, but that keeps one of macOS.
+pub fn offer_replacement() {
+    DispatchQueue::main().exec_async(dialogs::offer_replacement);
 }
 
 pub fn file_failed(reason: &str) {
     tracing::warn!(%reason, "cannot copy a file for a wallpaper");
     if UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)).is_some() {
-        queue_notice(trf("Couldn’t copy the file: %@", &[text(tr(reason))]));
+        queue_notice(trf("Couldn’t copy the file: %@", &[text(tr_error(reason))]));
     }
 }
 
@@ -1477,12 +1526,13 @@ fn current_notice_state() -> NoticeState {
         let status = app.persistence_status();
         if status.recovery_required {
             NoticeState::Recovery(status.error.unwrap_or(
-                "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.",
+                "It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.",
             ))
         } else {
             NoticeState::Normal
         }
-    }).unwrap_or(NoticeState::Unavailable)
+    })
+    .unwrap_or(NoticeState::Unavailable)
 }
 
 const STAGING_DENIED: &str = "This action is unavailable in the isolated update test.";
@@ -1553,7 +1603,7 @@ fn report(response: &Response) {
                 .iter()
                 .any(|key| data.get(*key).and_then(Value::as_u64).is_some_and(|count| count > 0)) =>
         {
-            queue_notice("Removed from the library; some files or artwork were retained because safe cleanup could not be verified.".into());
+            queue_notice("Removed from the library, but some of the files could not be deleted.".into());
         }
         ResponseBody::Ok { .. } => {}
     }
@@ -1609,6 +1659,7 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
         return Err(STAGING_DENIED.to_owned());
     }
     let response = match bind {
+        settings::Bind::Playlist(_) => return Err(tr("The playlist changed. Try again.")),
         settings::Bind::Action(action) => app::with(|app| app.set_hotkey(action, combo)),
         settings::Bind::Item(item) => {
             let scope = UI
@@ -1619,9 +1670,6 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
                     })
                 })
                 .ok_or_else(|| tr("The wallpaper changed or is no longer available. Try again."))?;
-            if combo.is_some() && scope != proto::HotkeyScope::Desktop && !state::native_lock_supported() {
-                return Err(tr(state::NATIVE_LOCK_UNAVAILABLE));
-            }
             app::with(|app| app.set_item_hotkey(item, combo.as_deref(), scope))
         }
     }
@@ -1636,6 +1684,15 @@ pub fn rebind(bind: settings::Bind, combo: Option<String>) -> Result<(), String>
         }
         ResponseBody::Err(body) => Err(body.message),
     };
+}
+
+/// Whether a playlist may have this shortcut. It is saved later, with the rest of the dialog.
+pub fn playlist_shortcut(list: Option<PlaylistId>, combo: &str) -> Result<KeyCombo, String> {
+    let checked = app::with(|app| app.playlist_shortcut(list, combo)).ok_or_else(|| "LiveWall is busy".to_string())?;
+    return checked.map_err(|response| match response.body {
+        ResponseBody::Err(body) => body.message,
+        ResponseBody::Ok { .. } => String::new(),
+    });
 }
 
 pub fn recording(on: bool) {
@@ -1712,7 +1769,7 @@ pub fn reply(request: &Request, response: &Response, serial: Option<u64>) {
         }
         match &response.body {
             ResponseBody::Err(body) if body.code == proto::ErrorCode::ConsentRequired => {
-                dialogs::consent_sheet(&request, &body.message);
+                dialogs::consent_sheet(&request);
             }
             ResponseBody::Err(body) => dialogs::notice(&body.message),
             ResponseBody::Ok { data } if matches!(request, Request::LibraryAdd { .. }) => {
@@ -1746,7 +1803,7 @@ fn refusal(report: &Value) -> Option<String> {
         .map(|(path, reason)| {
             let name =
                 std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
-            trf("Couldn’t add “%@”: %@.", &[text(name), text(tr(reason))])
+            trf("Couldn’t add “%@”: %@.", &[text(name), text(tr_error(reason))])
         })
         .collect();
     if let Some(others) = refused.len().checked_sub(SHOWN).filter(|others| *others > 0) {
@@ -1805,6 +1862,10 @@ fn launched_as_login_item() -> bool {
 /// Whether the library window is there, open or closed.
 fn built() -> bool {
     UI.with(|slot| slot.try_borrow().map_or(true, |slot| slot.is_some()))
+}
+
+fn library_open() -> bool {
+    UI.with(|slot| slot.try_borrow().map_or(true, |slot| slot.as_ref().is_some_and(|ui| ui.window.isVisible())))
 }
 
 fn actions(mtm: MainThreadMarker) -> Retained<Actions> {
@@ -1881,6 +1942,7 @@ fn build(mtm: MainThreadMarker) -> bool {
         windows::panes(mtm, &sidebar.view, &pages.view, &inspector);
 
     let window = windows::main_window(mtm, &split);
+    windows::end_typing_on_click();
     window.setDelegate(Some(ProtocolObject::from_ref(&*actions)));
     let toolbar = Toolbar::new(mtm, &actions);
     toolbar.search.setStringValue(&widgets::raw(&filter.query));
@@ -1891,8 +1953,16 @@ fn build(mtm: MainThreadMarker) -> bool {
     let selected = env("LW_UI_SELECT").and_then(|title| library.items.iter().position(|item| item.title == title));
     let selected = filter.visible_selection(&library.items, selected).filter(|_| !recovery_required);
     inspector_item.setCollapsed(selected.is_none());
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &actions,
+            sel!(panesMoved:),
+            Some(NSSplitViewDidResizeSubviewsNotification),
+            Some(&split.splitView()),
+        );
+    }
 
-    let artwork_projection = build_artwork_projection(&mut library, &mut thumbs);
+    let artwork_projection = build_artwork_projection(false, &mut library, &mut thumbs);
     let mut ui = Ui {
         library,
         thumbs,
@@ -1910,6 +1980,7 @@ fn build(mtm: MainThreadMarker) -> bool {
         desk_choices: None,
         inspector,
         inspector_item,
+        inspector_pane: Cell::new(InspectorPane::new(selected.is_none())),
         toolbar,
         settings: None,
         workshop: None,
@@ -1927,7 +1998,6 @@ fn build(mtm: MainThreadMarker) -> bool {
         cover_timer: None,
         cover_serial: 0,
         window,
-        split,
     };
     ui.tick();
     UI.with_borrow_mut(|slot| *slot = Some(ui));
@@ -1985,6 +2055,7 @@ pub fn relocalize() {
         let workshop = old.workshop.as_ref().map(workshop::Workshop::snapshot);
         old.end_sheets();
         let page = old.pages.page;
+        let inspector_pane = old.inspector_pane.get();
         old.close_workshop();
         if let Some(settings) = &old.settings {
             settings.window.orderOut(None);
@@ -2003,7 +2074,8 @@ pub fn relocalize() {
             ui.filter.folder = folder.and_then(|id| ui.library.folder_ids.iter().position(|other| *other == id));
             ui.filter.playlist = playlist.filter(|id| ui.library.playlist(*id).is_some());
             ui.selected = selected.and_then(|id| ui.library.position(id));
-            ui.inspector_item.setCollapsed(ui.selected.is_none());
+            ui.inspector_pane.set(inspector_pane);
+            ui.inspector_item.setCollapsed(inspector_pane.collapsed());
             if let Some(snapshot) = workshop {
                 ui.restore_workshop(mtm, snapshot);
             }
@@ -2042,12 +2114,7 @@ pub fn became_active() {
 }
 
 fn window_open() -> bool {
-    UI.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else { return false };
-        slot.as_ref().is_some_and(|ui| {
-            ui.window.isVisible() || ui.settings.as_ref().is_some_and(|settings| settings.window.isVisible())
-        })
-    })
+    UI.with(|slot| slot.try_borrow().is_ok_and(|slot| slot.as_ref().is_some_and(|ui| ui.front().is_some())))
 }
 
 pub(crate) fn open_settings() {
@@ -2057,6 +2124,12 @@ pub(crate) fn open_settings() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_slide_respects_reduce_motion() {
+        assert_eq!(inspector_slide_duration(true).to_bits(), 0.0_f64.to_bits());
+        assert!(inspector_slide_duration(false) > 0.0);
+    }
 
     #[test]
     fn a_playlist_can_become_hidden_while_global_privacy_is_already_locked() {
@@ -2127,14 +2200,14 @@ mod tests {
                 for settings in [false, true] {
                     for sign_in in [false, true] {
                         assert_eq!(
-                            progress_poll_needed(busy, [library, settings, sign_in]),
+                            progress_poll_needed([library, settings, sign_in], || busy),
                             busy && (library || settings || sign_in)
                         );
                     }
                 }
             }
         }
-        assert!(!progress_poll_needed(true, [false; 3]), "menu-bar jobs continue without refreshing hidden UI");
+        assert!(!progress_poll_needed([false; 3], || panic!("hidden UI must not scan the items")));
     }
 
     #[test]

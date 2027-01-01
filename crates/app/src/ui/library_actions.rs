@@ -31,7 +31,7 @@ pub enum Action {
     Direct { choice: direct_assignment::ApplyChoice },
     ApplyBoth { ticket: ScopeTicket },
     Preview,
-    LockPreview,
+    LockScreen,
     Rotate { turns: u8 },
     Optimize,
     Rename,
@@ -95,29 +95,21 @@ fn destination_menu(mtm: MainThreadMarker, ui: &Ui, id: ItemId, both: bool) -> R
         ui.library.position(id).map(|index| direct_assignment::Choices::capture(id, ui.library.items[index].kind))
     };
     if let Some(ticket) = ui.library.scope_ticket(Scope::All) {
-        let default = choices
-            .as_ref()
-            .and_then(direct_assignment::Choices::default_choice)
-            .map_or_else(|| action(ticket), |choice| Action::Direct { choice });
-        let label = if both { "All Primary Desktops" } else { "Set Default Wallpaper (preserve individual overrides)" };
-        let all = menu_item(mtm, &tr(label), id, default, actions);
-        all.setEnabled(!both || super::state::native_lock_supported());
+        let label = if both { "All Desktops of the Primary Display" } else { "Default Wallpaper" };
+        let all = menu_item(mtm, &tr(label), id, action(ticket), actions);
+        if !both {
+            all.setToolTip(Some(&widgets::ns("Displays and desktops with a wallpaper of their own keep it.")));
+        }
         menu.addItem(&all);
     }
-    for (index, space) in ui.library.spaces.iter().enumerate() {
-        if choices.as_ref().is_some_and(|choices| choices.covers_primary_space(space)) {
-            continue;
-        }
+    for index in 0..ui.library.spaces.len() {
         let Some(ticket) = ui.library.scope_ticket(Scope::Space(index)) else { continue };
         let entry = menu_item(mtm, &super::state::desktop_name(index), id, action(ticket), actions);
-        entry.setToolTip(Some(&widgets::ns(
-            "Saves the legacy primary desktop assignment; a direct display override takes precedence.",
-        )));
-        entry.setEnabled(!both || super::state::native_lock_supported());
+        entry.setToolTip(Some(&widgets::ns("Only for this desktop of the primary display.")));
         menu.addItem(&entry);
     }
     if let Some(choices) = choices {
-        choices.append(mtm, &menu, id, actions);
+        choices.append(mtm, &menu, id, ui.library.spaces.len(), actions);
     }
     menu
 }
@@ -141,15 +133,11 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         Action::Apply { .. }
             | Action::Direct { .. }
             | Action::ApplyBoth { .. }
-            | Action::LockPreview
+            | Action::LockScreen
             | Action::Finder
             | Action::Relink
     ) && super::staging_denied()
     {
-        return;
-    }
-    if matches!(action, Action::ApplyBoth { .. }) && !super::state::native_lock_supported() {
-        dialogs::notice(super::state::NATIVE_LOCK_UNAVAILABLE);
         return;
     }
     if visible_index(id).is_none() {
@@ -181,7 +169,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
                 let source = ui.library.position(id).and_then(|index| ui.library.items.get(index))?;
-                Some((source.path.clone(), source.modified))
+                Some((source.path.clone(), source.changed_at()))
             });
             let Some((path, modified)) = expected else { return };
             let Some(expected_lock) = app::with(|app| app.lock_image_revision()) else { return };
@@ -195,7 +183,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 Some(app.apply_both_checked(id, &target, everywhere, None, path.to_str(), modified, None))
             });
         }
-        Action::LockPreview => {
+        Action::LockScreen => {
             let expected = UI.with(|slot| {
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
@@ -205,7 +193,7 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
             let Some((path, modified)) = expected else {
                 return;
             };
-            submit(move |app| Some(app.set_local_lock_preview_checked(Some(id), None, path.to_str(), modified)));
+            submit(move |app| Some(app.set_lock_screen(Some(id), None, path.to_str(), modified)));
         }
         action => submit(move |app| {
             if visible(app, id).is_none() {
@@ -234,10 +222,10 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
 fn confirm_replace_all(mtm: MainThreadMarker, id: ItemId, choice: direct_assignment::ApplyChoice) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&widgets::ns("Replace All Saved Wallpaper Assignments?"));
-    alert.setInformativeText(&widgets::ns("Set this wallpaper as the saved default and remove individual display and desktop overrides, including disconnected displays. Lock Preview is unchanged."));
-    alert.addButtonWithTitle(&widgets::ns("Replace All"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    alert.setMessageText(&widgets::ns("Use This Wallpaper Everywhere?"));
+    alert.setInformativeText(&widgets::ns("It becomes the default wallpaper, and the wallpapers set separately for displays and desktops are removed, also for displays that are not connected now. A wallpaper chosen for the Lock Screen stays."));
+    alert.addButtonWithTitle(&widgets::ns("Use Everywhere"));
+    widgets::add_cancel(&alert);
     sheet(&alert, id, move |response| {
         if response == NSAlertFirstButtonReturn {
             direct_assignment::apply(id, choice.clone(), true);
@@ -288,7 +276,7 @@ fn rename(mtm: MainThreadMarker, id: ItemId) {
     name.setStringValue(&widgets::raw(&title));
     alert.setAccessoryView(Some(&name));
     alert.addButtonWithTitle(&widgets::ns("Rename"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&name));
     sheet(&alert, id, move |response| {
         if response != NSAlertFirstButtonReturn {
@@ -320,12 +308,12 @@ pub(super) fn confirm_remove(mtm: MainThreadMarker, id: ItemId) {
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&widgets::raw(&trf("Remove “%@” from the library?", &[text(title.clone())])));
     alert.setInformativeText(&widgets::ns(if reference {
-        "Only the reference is removed. Your original file is not deleted."
+        "The wallpaper leaves the library. Your file is not deleted."
     } else {
         "LiveWall deletes its copy. Your original file isn’t affected."
     }));
-    alert.addButtonWithTitle(&widgets::ns("Remove")).setHasDestructiveAction(true);
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_removal(&alert, "Remove");
+    widgets::add_cancel(&alert);
     sheet(&alert, id, move |response| {
         if response != NSAlertFirstButtonReturn {
             return;

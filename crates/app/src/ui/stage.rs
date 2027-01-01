@@ -317,9 +317,9 @@ impl Stage {
         let meta = over(mtm, 13.0, &Weight::Medium);
         let apply = widgets::button(mtm, "Set as Wallpaper", Some("photo.on.rectangle"), sel!(setWallpaper:), target);
         widgets::prominent(&apply, theme);
-        let lock = widgets::button(mtm, "Lock Preview", Some("lock"), sel!(setLock:), target);
+        let lock = widgets::button(mtm, "Lock Screen", Some("lock"), sel!(setLock:), target);
         lock.setEnabled(!crate::staging_active());
-        lock.setToolTip(Some(&widgets::ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
+        lock.setToolTip(Some(&widgets::ns("Set as Lock Screen")));
         let close = widgets::button(mtm, "Close", Some("xmark"), sel!(leaveStage:), target);
         let buttons = widgets::stack(mtm, &[&apply, &lock, &close], false, 10.0);
         let words = widgets::stack(mtm, &[&meta, &title, &buttons], true, 6.0);

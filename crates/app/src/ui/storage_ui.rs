@@ -24,7 +24,7 @@ use crate::model::{Availability, ItemId, MediaStorage};
 const CHANGED: &str = "Storage state changed. Review the current plan again.";
 const REFERENCE_CHANGED: &str = "The wallpaper changed or is no longer available. Try again.";
 const PRIVATE_LOCKED: &str = "Unlock private folders before moving storage.";
-const DOWNGRADE: &str = "Older LiveWall versions do not understand external references or a relocated library. Do not open this upgraded library with an older version; it could modify original files. Keep a backup of the current library and media. Before downgrading, use this version to make managed copies and restore a verified compatible library.";
+const DOWNGRADE: &str = "LiveWall 2.3.0 and older do not know linked files or a moved library, and could change your original files. Before you go back to such a version, copy all linked files into LiveWall.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -111,7 +111,7 @@ fn bytes(value: u64) -> String {
 fn plan_summary(plan: &Plan) -> String {
     let mut lines = vec![
         trf("New storage: %@", &[text(&plan.target)]),
-        trf("Managed data: %@", &[text(bytes(plan.bytes))]),
+        trf("Files to move: %@", &[text(bytes(plan.bytes))]),
         trf("Available space: %@", &[text(bytes(plan.free_bytes))]),
         trf("Old storage retained as a backup: %@", &[text(&plan.old_root)]),
     ];
@@ -136,15 +136,13 @@ fn status_text(state: &Status, allowed: bool) -> String {
             ready(state, allowed).map_or_else(|| tr(if allowed { CHANGED } else { PRIVATE_LOCKED }), plan_summary)
         }
         Phase::Copying => state.progress.as_ref().filter(|_| allowed).map_or_else(
-            || tr("Moving managed files…"),
-            |progress| {
-                trf("Moving managed files: %@ of %@", &[text(bytes(progress.bytes)), text(bytes(progress.bytes_total))])
-            },
+            || tr("Moving files…"),
+            |progress| trf("Moving files: %@ of %@", &[text(bytes(progress.bytes)), text(bytes(progress.bytes_total))]),
         ),
         Phase::Cancelled => tr("Storage move cancelled. Original storage is unchanged."),
         Phase::Failed => state.error.as_deref().filter(|_| allowed).map_or_else(
             || tr("Storage move failed. Original storage is retained."),
-            |error| trf("Storage move failed: %@", &[text(tr(error))]),
+            |error| trf("Storage move failed: %@", &[text(crate::i18n::tr_error(error))]),
         ),
         Phase::RestartRequired => {
             tr("Storage move completed. Quit and reopen LiveWall to finish. Old storage is retained as a backup.")
@@ -458,10 +456,10 @@ pub fn copy_mode(mtm: MainThreadMarker, sender: &NSSwitch) {
     }
     let Some(parent) = settings_window() else { return };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&widgets::ns("Reference files without copying?"));
+    alert.setMessageText(&widgets::ns("Link to Files Instead of Copying Them?"));
     alert.setInformativeText(&widgets::ns(DOWNGRADE));
-    alert.addButtonWithTitle(&widgets::ns("Enable External References"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    alert.addButtonWithTitle(&widgets::ns("Link to Files"));
+    widgets::add_cancel(&alert);
     let original = parent.clone();
     ask(&alert, &parent, SheetScope::NonSensitive, move |response| {
         if response == NSAlertFirstButtonReturn
@@ -483,7 +481,7 @@ fn persistence_notice_state(state: crate::app::PersistenceStatus, busy: bool) ->
     let text = if let Some(error) = state.error {
         Some(error)
     } else if state.recovery_required {
-        Some("Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.")
+        Some("It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.")
     } else if dirty {
         Some("Changes waiting to be saved.")
     } else {
@@ -540,7 +538,7 @@ pub fn review_storage(mtm: MainThreadMarker) {
     );
     alert.setInformativeText(&widgets::raw(&explanation));
     alert.addButtonWithTitle(&widgets::ns("Move Library"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_cancel(&alert);
     let original = parent.clone();
     ask(&alert, &parent, SheetScope::Plan, move |response| {
         if response != NSAlertFirstButtonReturn || !same_visible_settings(&original) {
@@ -580,7 +578,7 @@ pub fn finish_storage(mtm: MainThreadMarker) {
         "Open LiveWall again to finish moving storage. Keep the old storage as a backup."
     }));
     alert.addButtonWithTitle(&widgets::ns("Quit LiveWall"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    widgets::add_cancel(&alert);
     ask(&alert, &parent, SheetScope::NonSensitive, move |response| {
         if response == NSAlertFirstButtonReturn && same_visible_settings(&original) && status().0.phase == phase {
             app::post(app::Event::Quit);
@@ -612,7 +610,7 @@ pub fn storage_badge(item: &view::Item) -> Option<&'static str> {
         return None;
     }
     Some(match item.availability {
-        Availability::Available => "External reference",
+        Availability::Available => "Linked file",
         Availability::Unknown => "Checking original…",
         Availability::Unavailable => "Original unavailable",
     })
@@ -628,7 +626,7 @@ pub fn storage_buttons(mtm: MainThreadMarker, item: &view::Item, target: &AnyObj
         button
     };
     let relink = make("Relink…", 0);
-    let copy = make("Make Managed Copy…", 1);
+    let copy = make("Copy into LiveWall…", 1);
     copy.setEnabled(item.availability == Availability::Available);
     let actions = widgets::stack(mtm, &[&relink, &copy], false, 6.0);
     let stack = widgets::stack(mtm, &[&label, &actions], true, 4.0);
@@ -697,15 +695,15 @@ pub fn managed_copy(mtm: MainThreadMarker, id: ItemId, private_move: bool) {
     };
     let Some(parent) = library_window() else { return };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&widgets::ns("Make a managed copy?"));
+    alert.setMessageText(&widgets::ns("Copy the File into LiveWall?"));
     let message = if private_move {
-        "Make a managed copy before moving a reference into a private folder. The original remains outside LiveWall. Move the copy after it is created."
+        "Only a copy can be kept in a private folder. Copy the file into LiveWall first, then move the wallpaper. The original file stays where it is."
     } else {
-        "Creates a managed copy in LiveWall. The original file stays where it is. This is required before editing the file or moving it into a private folder."
+        "LiveWall gets a copy of its own, and the original file stays where it is. A copy is needed to rotate or optimize the wallpaper and to keep it in a private folder."
     };
     alert.setInformativeText(&widgets::ns(message));
-    alert.addButtonWithTitle(&widgets::ns("Make Managed Copy"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    alert.addButtonWithTitle(&widgets::ns("Copy into LiveWall"));
+    widgets::add_cancel(&alert);
     ask(&alert, &parent, SheetScope::Reference(id), move |response| {
         if response != NSAlertFirstButtonReturn {
             return;

@@ -185,6 +185,12 @@ impl ScopedAssignment {
     fn is_empty(&self) -> bool {
         self.assignment == Assignment::default() && self.safe.is_none() && self.shortcut_back.is_none()
     }
+
+    fn unbind(&mut self) {
+        self.assignment.item = None;
+        self.assignment.playlist = None;
+        self.shortcut_back = None;
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -196,8 +202,14 @@ struct DisplayPlacement {
     spaces: BTreeMap<VerifiedSpaceKey, ScopedAssignment>,
 }
 
+impl DisplayPlacement {
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut ScopedAssignment> {
+        self.default.iter_mut().chain(self.spaces.values_mut())
+    }
+}
+
 /// Proposed additive `Placement.display_targets` field. Existing `Placement.default`,
-/// `spaces`, `safe_default`/`safe` and local Lock preview remain separate/unmigrated.
+/// `spaces`, `safe_default`/`safe` and the Lock Screen remain separate/unmigrated.
 /// Omit this field when empty so a legacy manifest retains its existing schema
 /// and semantic signature.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -404,9 +416,15 @@ impl ScopedAssignments {
     /// and is only unbound by an explicit action.
     pub fn inherit(&mut self, target: &ScopedTarget) {
         if let Some(entry) = self.entry_mut(target) {
-            entry.assignment.item = None;
-            entry.assignment.playlist = None;
-            entry.shortcut_back = None;
+            entry.unbind();
+        }
+        self.prune_empty();
+    }
+
+    /// The same for a display and all its desktops.
+    pub fn inherit_all(&mut self, display: &DisplayKey) {
+        for entry in self.0.get_mut(display).into_iter().flat_map(DisplayPlacement::entries_mut) {
+            entry.unbind();
         }
         self.prune_empty();
     }
@@ -415,15 +433,13 @@ impl ScopedAssignments {
     /// alongside the v1 raw Space map. Plain global Default updates must NOT.
     pub fn clear_bindings(&mut self) {
         for entry in self.entries_mut() {
-            entry.assignment.item = None;
-            entry.assignment.playlist = None;
-            entry.shortcut_back = None;
+            entry.unbind();
         }
         self.prune_empty();
     }
 
     fn entries_mut(&mut self) -> impl Iterator<Item = &mut ScopedAssignment> {
-        self.0.values_mut().flat_map(|display| display.default.iter_mut().chain(display.spaces.values_mut()))
+        self.0.values_mut().flat_map(DisplayPlacement::entries_mut)
     }
 
     /// All durable rows, including detached monitors/Spaces, participate in

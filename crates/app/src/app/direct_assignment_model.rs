@@ -1,5 +1,5 @@
 //! Where a wallpaper can be put and what the library looks like afterwards. Changes nothing itself.
-use proto::{DirectAssignmentTarget, DirectAssignmentTicket};
+use proto::{ApplyTarget, DirectAssignmentTarget, DirectAssignmentTicket};
 use serde::Serialize;
 
 use crate::model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey};
@@ -142,9 +142,29 @@ pub(super) fn admit_ticket(
 }
 
 pub(super) fn eligible_item(library: &Library, id: ItemId) -> bool {
-    library.items.iter().find(|item| item.id == id).is_some_and(|item| {
-        matches!(item.kind, ItemKind::Image | ItemKind::Gif) && item.is_playable() && !library.is_private(item)
-    })
+    library.items.iter().any(|item| item.id == id && item.is_playable() && !library.is_private(item))
+}
+
+/// A single display that is not the primary one shows only images and GIFs.
+fn fits(library: &Library, target: &LogicalTarget, id: ItemId) -> bool {
+    !matches!(target, LogicalTarget::Typed(_))
+        || library.items.iter().any(|item| item.id == id && matches!(item.kind, ItemKind::Image | ItemKind::Gif))
+}
+
+/// What the primary display was given for itself while another display was the primary one counts more than a wallpaper
+/// chosen for the same place now, so it has to go then.
+pub(super) fn replace_own(library: &mut Library, primary: &DisplayKey, target: &ApplyTarget, everywhere: bool) {
+    let own = &mut library.placement.display_targets;
+    let display = primary.clone();
+    match target {
+        _ if everywhere => own.inherit_all(primary),
+        ApplyTarget::Default => own.inherit(&ScopedTarget::Display(display)),
+        ApplyTarget::Space { space } => {
+            if let Some(space) = VerifiedSpaceKey::parse(space) {
+                own.inherit(&ScopedTarget::Space { display, space });
+            }
+        }
+    }
 }
 
 /// The caller checks exact source revision separately. No partial candidate
@@ -159,7 +179,7 @@ pub(super) fn candidate(
     if replace_all_confirmed != matches!(target, LogicalTarget::ReplaceAll) {
         return Err(DirectError::Confirmation);
     }
-    if item.is_some_and(|id| !eligible_item(library, id)) {
+    if item.is_some_and(|id| !eligible_item(library, id) || !fits(library, target, id)) {
         return Err(DirectError::Unavailable);
     }
     let affected_protected = match target {

@@ -17,7 +17,7 @@ use scene::project::{Control, Property};
 use uuid::Uuid;
 
 use crate::app;
-use crate::i18n::{Arg, text, tr, trf};
+use crate::i18n::{Arg, text, tr, tr_error, trf};
 use crate::model::ItemId;
 use crate::ui::widgets::{self, ns, raw};
 use crate::ui::{UI, Ui, later, submit};
@@ -55,8 +55,11 @@ fn sentence(text: &str) -> String {
 fn warning(mtm: MainThreadMarker, message: &str) -> Retained<NSAlert> {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&raw(&sentence(&tr(message))));
-    alert.addButtonWithTitle(&ns("OK"));
+    alert.setMessageText(&raw(&sentence(&tr_error(message))));
+    let ok = alert.addButtonWithTitle(&ns("OK"));
+    if let Some(view) = alert.window().contentView() {
+        view.addSubview(&widgets::escape_for(&ok));
+    }
     return alert;
 }
 
@@ -140,12 +143,10 @@ pub(super) fn confirm_lock_follow(
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&ns("Use Desktop Wallpaper in the Local Lock Preview?"));
-    alert.setInformativeText(&ns(
-        "Clear the saved local Lock preview selection. The wallpaper remains in your library and macOS is not changed.",
-    ));
-    alert.addButtonWithTitle(&ns("Follow Desktop Preview"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    alert.setMessageText(&ns("Show the Desktop Wallpaper on the Lock Screen?"));
+    alert.setInformativeText(&ns("The wallpaper chosen for the Lock Screen stays in your library."));
+    alert.addButtonWithTitle(&ns("Follow Desktop"));
+    widgets::add_cancel(&alert);
     present(&alert, active_dialog_parent(), move |response| {
         if response != NSAlertFirstButtonReturn {
             return;
@@ -158,8 +159,25 @@ pub(super) fn confirm_lock_follow(
                     "Lock screen selection changed; try again.",
                 ));
             }
-            Some(app.set_local_lock_preview_checked(None, None, None, None))
+            Some(app.set_lock_screen(None, None, None, None))
         });
+    });
+}
+
+pub(super) const KEPT_WALLPAPER: &str = "The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.";
+
+/// Asked when a wallpaper is chosen for the Lock Screen while that keeps one of macOS.
+pub(super) fn offer_replacement() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns("Replace macOS Wallpaper?"));
+    alert.setInformativeText(&ns(KEPT_WALLPAPER));
+    alert.addButtonWithTitle(&ns("Replace macOS Wallpaper"));
+    widgets::add_cancel(&alert);
+    contextual_sheet(&alert, |response| {
+        if response == NSAlertFirstButtonReturn {
+            crate::app::with(crate::app::App::replace_macos_wallpaper);
+        }
     });
 }
 
@@ -174,22 +192,21 @@ fn agreed_request(request: &Request) -> Option<Request> {
     };
 }
 
-pub fn consent_sheet(request: &Request, message: &str) {
+pub fn consent_sheet(request: &Request) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let Some(agreed) = agreed_request(request) else { return };
     let alert = NSAlert::new(mtm);
     if matches!(agreed, Request::Download { .. }) {
         alert.setMessageText(&ns("Install download tools?"));
-        alert.setInformativeText(&raw(&trf(
-            "%@. LiveWall can download yt-dlp, ffmpeg and deno into its own folder.",
-            &[text(message)],
-        )));
+        alert.setInformativeText(&ns(
+            "Video links need yt-dlp, ffmpeg and deno. LiveWall installs the missing ones with Homebrew.",
+        ));
     } else {
         alert.setMessageText(&ns("Install DepotDownloader?"));
         alert.setInformativeText(&ns(STEAM_CONSENT));
     }
     alert.addButtonWithTitle(&ns("Install and Download"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = agreed.clone();
@@ -232,7 +249,7 @@ pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {
     field.setStringValue(&raw(&name));
     alert.setAccessoryView(Some(&field));
     alert.addButtonWithTitle(&ns("Rename"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
         let name = field.stringValue().to_string().trim().to_string();
@@ -273,9 +290,8 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     };
     let info = if locked && count > 0 { format!("{moved} {}", tr("They become public.")) } else { moved };
     alert.setInformativeText(&raw(&info));
-    let delete = alert.addButtonWithTitle(&ns("Delete"));
-    delete.setHasDestructiveAction(true);
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_removal(&alert, "Delete");
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = Request::FolderDelete { id: id.to_string() };
@@ -340,7 +356,7 @@ pub fn new_folder(mtm: MainThreadMarker, item: Option<ItemId>) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Create"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
         let name = field.stringValue().to_string().trim().to_string();
@@ -539,7 +555,7 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Choose Image…"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     if current.is_some() {
         alert.addButtonWithTitle(&ns("Reset"));
     }
@@ -587,7 +603,7 @@ pub fn save_style(mtm: MainThreadMarker) {
     field.setStringValue(&ns("My Style"));
     alert.setAccessoryView(Some(&field));
     alert.addButtonWithTitle(&ns("Save"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     let response = alert.runModal();
     let name = field.stringValue().to_string();
@@ -756,6 +772,13 @@ pub fn choose_scene_files(mtm: MainThreadMarker) {
     submit(move |app| Some(app.choose_scene_files(&folder)));
 }
 
+/// Browsers show an address without its beginning, and that is also how people type it.
+fn link(text: &str) -> String {
+    let text = text.trim();
+    let whole = text.contains("://") || !text.contains('.') || text.contains(char::is_whitespace);
+    return if whole { text.to_string() } else { format!("https://{text}") };
+}
+
 pub fn download_sheet(mtm: MainThreadMarker) {
     if super::staging_denied() {
         return;
@@ -782,10 +805,10 @@ pub fn download_sheet(mtm: MainThreadMarker) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Download"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
-        let url = field.stringValue().to_string().trim().to_string();
+        let url = link(&field.stringValue().to_string());
         if response != NSAlertFirstButtonReturn || url.is_empty() {
             return;
         }
@@ -831,6 +854,14 @@ mod tests {
         assert_ne!(folder_deletion(&library, folder), Some(public));
         library.folders.clear();
         assert!(folder_deletion(&library, folder).is_none());
+    }
+
+    #[test]
+    fn a_link_may_be_typed_without_its_beginning() {
+        assert_eq!(link(" youtu.be/abc \n"), "https://youtu.be/abc");
+        assert_eq!(link("http://example.com/a.mp4"), "http://example.com/a.mp4");
+        assert_eq!(link("not a link."), "not a link.");
+        assert_eq!(link(""), "");
     }
 
     #[test]

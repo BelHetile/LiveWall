@@ -29,7 +29,11 @@ struct Entry {
 impl Entry {
     fn remove(&self) {
         match &self.view {
-            Some(view) => view.removeFromSuperview(),
+            Some(view) => {
+                // AppKit keeps a view made before the app runs for good, and its picture would stay with it.
+                unsafe { self.layer.setContents(None) };
+                view.removeFromSuperview();
+            }
             None => self.layer.removeFromSuperlayer(),
         }
     }
@@ -109,5 +113,37 @@ impl LayerSet {
 
     pub fn is_empty(&self) -> bool {
         return self.entries.is_empty();
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn check_detached_view(mtm: objc2::MainThreadMarker) {
+    use objc2::MainThreadOnly;
+    use objc2_core_foundation::{CGPoint, CGSize};
+
+    use crate::media::orient::image_from_pixels;
+    use crate::model::scoped_assignment::DisplayKey;
+    let frame = CGRect::new(CGPoint::ZERO, CGSize::new(8.0, 8.0));
+    let make = || NSView::initWithFrame(NSView::alloc(mtm), frame);
+    let (parent, view) = (make(), make());
+    view.setWantsLayer(true);
+    let layer = view.layer().expect("a layer");
+    let display = DisplayKey::parse("12345678-abcd-4abc-8abc-000000000001").expect("a display");
+    let key = SurfaceKey::new(display, "one");
+    let image = image_from_pixels(1, 1, &[10, 20, 30, 255]).expect("a picture");
+    let holds = || unsafe { layer.contents() }.is_some();
+
+    for clear in [false, true] {
+        let mut layers = LayerSet::default();
+        layers.add_view(&key, view.clone(), &parent);
+        layers.show(&image);
+        assert!(holds() && unsafe { view.superview() }.is_some());
+        if clear {
+            layers.clear();
+        } else {
+            layers.detach(&key);
+        }
+        assert!(!holds() && unsafe { view.superview() }.is_none() && layers.is_empty());
     }
 }

@@ -105,7 +105,7 @@ fn download_line(download: &Download) -> String {
         Stage::Downloading => {
             let mut parts = vec![trf("Downloading %@", &[text(format!("{:.0}%", download.percent * 100.0))])];
             if let Some(speed) = download.speed.filter(|speed| *speed > 0.0) {
-                parts.push(format!("{:.1} MB/s", speed / 1_048_576.0));
+                parts.push(trf("%@ MB/s", &[text(crate::i18n::decimal(speed / 1_048_576.0, 1))]));
             }
             if let Some(eta) = download.eta.filter(|eta| eta.is_finite() && *eta >= 0.0) {
                 parts.push(trf("%@ left", &[text(clock(eta))]));
@@ -1122,7 +1122,11 @@ mod keys {
     pub const DIGITS: [u16; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25];
 }
 
-fn download_pill(mtm: MainThreadMarker, theme: &Theme) -> (Retained<NSView>, Retained<NSTextField>, Retained<CALayer>) {
+fn download_pill(
+    mtm: MainThreadMarker,
+    theme: &Theme,
+    target: &AnyObject,
+) -> (Retained<NSView>, Retained<NSTextField>, Retained<CALayer>) {
     let status_icon = widgets::symbol_view(mtm, "arrow.down.circle", 13.0, &NSColor::secondaryLabelColor());
     let status_text = widgets::label(mtm, "", 12.0, &Weight::Medium, &NSColor::labelColor());
     let status_row = widgets::stack(mtm, &[&status_icon, &status_text], false, 6.0);
@@ -1141,8 +1145,11 @@ fn download_pill(mtm: MainThreadMarker, theme: &Theme) -> (Retained<NSView>, Ret
     }
     let status_body = widgets::stack(mtm, &[&status_row, &status_track], true, 7.0);
     status_body.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
-    status_body.setEdgeInsets(widgets::insets(8.0, 14.0, 10.0, 14.0));
-    let status = widgets::glass(mtm, &status_body, 16.0, None);
+    let stop = widgets::icon_button(mtm, "xmark.circle.fill", sel!(stopDownloads:), target);
+    widgets::set_icon(&stop, ("xmark.circle.fill", "Stop Downloading"));
+    let content = widgets::stack(mtm, &[&status_body, &stop], false, 10.0);
+    content.setEdgeInsets(widgets::insets(8.0, 14.0, 10.0, 10.0));
+    let status = widgets::glass(mtm, &content, 16.0, None);
     status.setHidden(true);
     return (status, status_text, status_fill);
 }
@@ -1271,7 +1278,7 @@ impl WallView {
         let empty = widgets::stack(mtm, &[&icon, &title, &hint], true, 8.0);
         empty.setHidden(true);
         empty.setAlphaValue(0.0);
-        let (status, status_text, status_fill) = download_pill(mtm, theme);
+        let (status, status_text, status_fill) = download_pill(mtm, theme, target);
         let shade = Passive::new(mtm);
         let fade = CAGradientLayer::new();
         fade.setStartPoint(CGPoint::new(0.5, 1.0));

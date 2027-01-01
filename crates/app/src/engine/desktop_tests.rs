@@ -422,6 +422,23 @@ fn the_picture_of_a_new_mac_with_macos_15_is_like_any_other() {
 }
 
 #[test]
+fn a_given_up_wallpaper_makes_room_also_when_its_desktop_loses_the_new_one_at_once() {
+    let mut test = moving();
+    let one = test.still();
+    fake::hold(true);
+    test.desktop.replace_nameless(true);
+    test.show(&[(11, &one), (12, &one)], false);
+    test.desktop.replace_nameless(false);
+    test.desktop.revert(test.mtm, &[target(11)]);
+    fake::hold(false);
+    test.settle();
+    assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), one));
+    test.quit();
+    assert_eq!((shown(11), shown(12)), (MAC_PICTURE.into(), "/b.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
 fn a_moving_wallpaper_chosen_since_stays() {
     let mut test = alone();
     let (one, two) = (test.still(), test.still());
@@ -845,6 +862,28 @@ fn generated_desktop_changes_preserve_the_users_last_picture_through_quit_and_re
     test.quit();
     assert_eq!([shown(11), shown(12)], originals, "seed={seed}");
     assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn removing_a_pending_wallpaper_keeps_the_picture_just_chosen_in_system_settings() {
+    for late_delivery in [false, true] {
+        let mut test = alone();
+        fake::immediate();
+        fake::hold(true);
+        if !late_delivery {
+            fake::lose(1);
+        }
+        let picture = test.still();
+        test.show(&[(11, &picture)], false);
+        fake::choose(1, &uuid(11), Some("/new-choice.jpg"));
+        test.desktop.revert(test.mtm, &[target(11)]);
+        fake::deliver_now();
+        fake::hold(false);
+        test.settle();
+        test.quit();
+        assert_eq!(shown(11), "/new-choice.jpg");
+        assert_eq!((test.written(), test.held()), (0, 0));
+    }
 }
 
 #[test]

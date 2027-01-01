@@ -123,7 +123,8 @@ states are not used to invent energy deltas. For manual, privacy and system-stat
 
 - Keep changes focused: one feature or fix per pull request.
 - The safe native CI checks above must pass; GitHub Actions runs them on every pull request and release.
-- Rust 2024 edition, `objc2` bindings for Apple frameworks; no Swift or Objective-C sources.
+- Rust 2024 edition, `objc2` bindings for Apple frameworks. Objective-C only where there are no bindings
+  (`platform/display_snapshot.m`); no Swift in the app.
 - No files from Wallpaper Engine or from Workshop wallpapers: shaders, textures, fonts and scripts are read from the
   user's own copy while the app runs.
 - Interface text shown by the menu bar item and in messages goes through `resources/*.lproj`; add the Russian

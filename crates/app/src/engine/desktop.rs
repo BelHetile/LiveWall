@@ -1357,12 +1357,19 @@ impl Desktop {
             if self.returning.contains_key(&surface) {
                 continue;
             }
-            let ours = self.picture(mtm, target.display_id, &target.space).map(|shown| self.ours(&shown));
+            let shown = self.picture(mtm, target.display_id, &target.space);
+            let ours = shown.as_ref().map(|shown| self.ours(shown));
             let applied = self.applied.remove(&surface).is_some();
             let pending = self.pending.remove(&surface).is_some();
             self.deferred.remove(&surface);
             // Somebody else's picture stays, unless one of ours is on its way.
             if !pending && !ours.unwrap_or(applied) {
+                continue;
+            }
+            // Ours may still land over a picture the user has chosen meanwhile. That one is sent after it, not the one
+            // recorded before. A nameless picture cannot be told apart from the one that was there.
+            let chosen = ours == Some(false) && shown != Some(Shown::Nameless);
+            if pending && chosen && matches!(self.may_retry(mtm, target), Retry::Wait) {
                 continue;
             }
             if !self.recorded.contains_key(&surface) && !self.capture(mtm, std::slice::from_ref(target)) {

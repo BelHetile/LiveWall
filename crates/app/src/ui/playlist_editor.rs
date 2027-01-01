@@ -8,14 +8,15 @@ use std::cell::{Cell, RefCell};
 use schedule_input::{MemberIndex, parse_minute, time, valid_boundary};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSLayoutAttribute, NSMenu,
-    NSMenuItem, NSPopUpButton, NSScrollView, NSSegmentedControl, NSStackView, NSSwitch, NSTextField, NSView,
+    NSButton, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSSegmentedControl, NSStackView, NSSwitch,
+    NSTextField, NSTextFieldDelegate, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 use objc2_quartz_core::{CALayer, CATransaction};
 use proto::{KeyCombo, Transition, TransitionKind};
 use uuid::Uuid;
@@ -23,10 +24,11 @@ use uuid::Uuid;
 use crate::i18n::tr;
 use crate::model::{DailySlot, ItemId, Playlist, PlaylistSchedule, equal_daily_slots, repeat_weekly_days};
 use crate::playlist::IntervalDraft;
+use crate::ui::settings::{Bind, RecorderView};
 use crate::ui::widgets::{self, Weight};
 
 const MAX_SLOTS: usize = 1440;
-const INVALID_BOUNDARY: &str = "Enter a valid start time between the adjacent segments.";
+const INVALID_BOUNDARY: &str = "Enter a time between the starts of the parts before and after, for example 07:30.";
 const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +263,7 @@ impl Timeline {
         this.setWantsLayer(true);
         this.widthAnchor().constraintEqualToConstant(TIMELINE_WIDTH).setActive(true);
         this.heightAnchor().constraintEqualToConstant(TIMELINE_HEIGHT).setActive(true);
-        this.setToolTip(Some(&widgets::ns("Select a segment on the daily timeline")));
+        this.setToolTip(Some(&widgets::ns("Click a part of the day to change it")));
         if let Some(layer) = this.layer() {
             layer.setMasksToBounds(true);
             layer.setCornerRadius(7.0);
@@ -400,6 +402,12 @@ define_class!(
             self.render();
         }
 
+        // The name of the part and the timeline follow at once.
+        #[unsafe(method(memberChosen:))]
+        fn member_chosen(&self, _sender: &NSPopUpButton) {
+            self.follow();
+        }
+
         #[unsafe(method(weekDay:))]
         fn week_day(&self, sender: &NSButton) {
             let ivars = self.ivars();
@@ -459,7 +467,7 @@ define_class!(
                 if let Ok(slots) = equal_daily_slots(&members) {
                     draft.daily = slots;
                 } else {
-                    self.ivars().error.setStringValue(&widgets::ns("A day supports at most 1440 segments."));
+                    self.ivars().error.setStringValue(&widgets::ns("A day can have at most 1440 parts."));
                     return;
                 }
             } else {
@@ -469,9 +477,24 @@ define_class!(
             self.render();
         }
     }
+
+    unsafe impl NSControlTextEditingDelegate for ScheduleControl {
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn ended(&self, _notification: &NSNotification) {
+            self.follow();
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for ScheduleControl {}
 );
 
 impl ScheduleControl {
+    fn follow(&self) {
+        if !self.ivars().rendering.get() && self.capture().is_ok() {
+            self.render();
+        }
+    }
+
     fn capture(&self) -> Result<(), &'static str> {
         let ivars = self.ivars();
         let mut draft = ivars.draft.borrow_mut();
@@ -555,7 +578,7 @@ impl ScheduleControl {
             }
             ivars.timeline.render(&draft.daily, draft.selected);
             ivars.hint.setStringValue(&widgets::ns(if has_slot {
-                "Edit a segment start; its end is the next start or midnight."
+                "Each part lasts until the next one starts, the last one until midnight."
             } else {
                 "Add library wallpapers to schedule the day."
             }));
@@ -571,14 +594,14 @@ impl ScheduleControl {
                 button.setTitle(&widgets::raw(&name));
                 button.setToolTip(Some(&widgets::raw(&format!("{} · {name}", tr(WEEKDAYS[at])))));
             }
-            ivars.hint.setStringValue(&widgets::ns(
-                "An unscheduled weekday keeps the current playlist wallpaper, or the system background.",
-            ));
+            ivars
+                .hint
+                .setStringValue(&widgets::ns("On a day without a wallpaper the current one of the playlist stays."));
         } else {
             ivars.hint.setStringValue(&widgets::ns(if draft.mode == Mode::Manual {
                 "Use Previous and Next to change wallpapers manually."
             } else {
-                "Rotate through the ordered playlist at the chosen interval."
+                "The wallpaper changes after this time, in the order of the playlist or shuffled."
             }));
         }
         ivars.choices.setMenu(Some(&choices));
@@ -623,10 +646,17 @@ pub struct Editor {
     controller: Retained<ScheduleControl>,
     transition: Retained<NSPopUpButton>,
     duration: Retained<NSTextField>,
-    hotkey: Retained<NSTextField>,
+    shortcut: Retained<RecorderView>,
     original_transition: Option<Transition>,
     original_transition_index: usize,
     original_duration: String,
+}
+
+/// The room a dialog gives to the settings of a new playlist.
+#[cfg(feature = "test-support")]
+pub fn room(mtm: MainThreadMarker) -> CGSize {
+    let editor = Editor::new(mtm, None, Vec::new());
+    return widgets::stack(mtm, &[&editor.view], true, 10.0).fittingSize();
 }
 
 // Independent user preferences mirror the playlist model and wire fields.
@@ -666,10 +696,10 @@ impl Editor {
         let start = widgets::input(mtm, "HH:MM", 90.0);
         let hint = widgets::raw_label(mtm, "", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         let error = widgets::raw_label(mtm, "", 11.0, &Weight::Regular, &NSColor::systemRedColor());
-        let add = widgets::compact(mtm, "Add Segment", None, None);
-        let remove = widgets::compact(mtm, "Remove Segment", None, None);
+        let add = widgets::compact(mtm, "Add Part", None, None);
+        let remove = widgets::compact(mtm, "Remove Part", None, None);
         let equal = widgets::compact(mtm, "Divide Day Equally", None, None);
-        let choices_row = row(mtm, "Segment", &choices);
+        let choices_row = row(mtm, "Part of the Day", &choices);
         let timeline = Timeline::new(mtm);
         let hour_labels = ["00:00", "06:00", "12:00", "18:00", "24:00"]
             .map(|hour| widgets::raw_label(mtm, hour, 10.0, &Weight::Regular, &NSColor::secondaryLabelColor()));
@@ -717,10 +747,8 @@ impl Editor {
         let original_duration = format!("{ms:.0}");
         duration.setStringValue(&widgets::raw(&original_duration));
         duration.setEnabled(duration_enabled(override_index));
-        let hotkey = widgets::input(mtm, "ctrl+opt+p", 180.0);
-        if let Some(key) = list.and_then(|list| list.hotkey.as_ref()) {
-            hotkey.setStringValue(&widgets::raw(&crate::hotkey::format(key)));
-        }
+        let shortcut = RecorderView::new(mtm, Bind::Playlist(list.map(|list| list.id)));
+        shortcut.choose(list.and_then(|list| list.hotkey.clone()));
         let interval_row = row(mtm, "Rotation Interval (minutes)", &interval);
         let auto_row = row(mtm, "Rotate Automatically", &automatic);
         let shuffle_row = row(mtm, "Shuffle", &shuffle);
@@ -729,7 +757,7 @@ impl Editor {
         let first_row = row(mtm, "Start from First Wallpaper", &start_first);
         let transition_row = row(mtm, "Playlist Transition", &transition);
         let duration_row = row(mtm, "Duration (milliseconds)", &duration);
-        let hotkey_row = row(mtm, "Playlist Shortcut", &hotkey);
+        let hotkey_row = row(mtm, "Playlist Shortcut", &shortcut);
         let stack = widgets::stack(
             mtm,
             &[
@@ -765,7 +793,9 @@ impl Editor {
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
-        scroll.setFrameSize(CGSize::new(520.0, 360.0));
+        // The dialog is a stack, and for that a frame alone is nothing: the settings would have no height at all.
+        scroll.widthAnchor().constraintEqualToConstant(520.0).setActive(true);
+        scroll.heightAnchor().constraintEqualToConstant(360.0).setActive(true);
         scroll.setDocumentView(Some(&document));
         let controller = ScheduleControl::alloc(mtm).set_ivars(ScheduleIvars {
             draft: RefCell::new(draft),
@@ -773,8 +803,8 @@ impl Editor {
             members,
             mode: mode.clone(),
             choices: choices.clone(),
-            member,
-            start,
+            member: member.clone(),
+            start: start.clone(),
             hint,
             error,
             add: add.clone(),
@@ -806,6 +836,8 @@ impl Editor {
         let target: &AnyObject = &controller;
         assign_control(&mode, target, sel!(modeChanged:));
         assign_control(&choices, target, sel!(slotChanged:));
+        assign_control(&member, target, sel!(memberChosen:));
+        unsafe { start.setDelegate(Some(ProtocolObject::from_ref(&*controller))) };
         assign_control(&timeline, target, sel!(timelineClicked:));
         for day in &weekdays {
             assign_control(day, target, sel!(weekDay:));
@@ -820,7 +852,7 @@ impl Editor {
             controller,
             transition,
             duration,
-            hotkey,
+            shortcut,
             original_transition,
             original_transition_index: override_index,
             original_duration,
@@ -858,15 +890,6 @@ impl Editor {
         } else {
             None
         };
-        let text = self.hotkey.stringValue().to_string();
-        let hotkey = if text.trim().is_empty() {
-            None
-        } else {
-            Some(
-                crate::hotkey::parse(&text)
-                    .map_err(|_| (widgets::view(&self.hotkey), "Enter a valid shortcut, for example ctrl+opt+p."))?,
-            )
-        };
         Ok(Values {
             interval,
             auto_rotate: is_on(&ivars.automatic),
@@ -876,14 +899,19 @@ impl Editor {
             change_while_paused: is_on(&ivars.change_paused),
             start_first: is_on(&ivars.start_first),
             transition,
-            hotkey,
+            hotkey: self.shortcut.chosen(),
         })
+    }
+
+    pub fn shortcut(&self) -> Retained<RecorderView> {
+        return self.shortcut.clone();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn explicit_no_transition_and_inherited_duration_are_not_editable() {
         assert!(!duration_enabled(0));

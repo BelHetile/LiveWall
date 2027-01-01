@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::engine::video::preview_asset;
 use crate::geometry::{self, Size};
-use crate::i18n::{text, tr, trf};
+use crate::i18n::{text, tr, tr_error, trf};
 use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
@@ -34,7 +34,7 @@ use crate::ui::knobs::Knobs;
 use crate::ui::palette::Theme;
 use crate::ui::preview_geometry::{Crop, local_playback_allowed, screen_size, source_matches};
 use crate::ui::settings::{Bind, RecorderView};
-use crate::ui::state::{Filter, FolderChoice, FolderDestination, Scope, TAG_RESET, folder_glyph, markers};
+use crate::ui::state::{Filter, FolderChoice, FolderDestination, Scope, TAG_RESET, folder_glyph, frame_rate, markers};
 use crate::ui::toolbar::scope_menu;
 use crate::ui::view::{Item, Library, Problem, Steam};
 use crate::ui::wall::{TILE_ASPECT, duration, kind_name, resolution};
@@ -75,7 +75,7 @@ pub const ZOOM: isize = 5;
 pub const SCRUB: isize = 6;
 pub const ROTATE_LEFT: isize = 7;
 const ROTATE_RIGHT: isize = 8;
-pub const FRAME_TO_LOCK: &str = "Save This Frame as Lock Preview";
+pub const FRAME_TO_LOCK: &str = "Set This Frame as Lock Screen";
 const MODES: [&str; 5] = ["Fill", "Fit", "Stretch", "Center", "Custom"];
 pub const FILLS: [FillMode; 5] = [FillMode::Fill, FillMode::Fit, FillMode::Stretch, FillMode::Center, FillMode::Custom];
 
@@ -288,7 +288,7 @@ impl Drop for Inspector {
 
 impl Inspector {
     pub fn new(mtm: MainThreadMarker, theme: &Theme) -> Self {
-        let scroll = NSScrollView::new(mtm);
+        let scroll = Retained::into_super(widgets::OverlayScroll::new(mtm));
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
@@ -510,7 +510,14 @@ impl Inspector {
         return self.displayed_item();
     }
 
+    fn leave_knobs(&mut self) {
+        if self.knobs.take().is_some_and(|knobs| knobs.choosing_color()) {
+            widgets::close_color_panel(self.scroll.mtm());
+        }
+    }
+
     fn clear(&mut self) {
+        self.leave_knobs();
         self.tabs = None;
         self.preview_view = None;
         self.lock_panel.take();
@@ -526,7 +533,6 @@ impl Inspector {
             unsafe { player.pause() };
         }
         self.controls = None;
-        self.knobs = None;
         self.playing = true;
         self.set_listening(None);
     }
@@ -685,7 +691,7 @@ impl Inspector {
         }
         let reset = reset_button(mtm, target);
 
-        let labels = ["View", "Scene", "Lock Preview"].map(widgets::ns);
+        let labels = ["View", "Settings", "Lock Screen"].map(widgets::ns);
         let selector = unsafe {
             NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
                 &NSArray::from_retained_slice(&labels),
@@ -722,8 +728,13 @@ impl Inspector {
         let children: Vec<&NSView> = view_sections.iter().map(|view| &**view).collect();
         let view_group = aligned_group(mtm, &children);
         let scene_group = aligned_group(mtm, &[]);
-        let reset_author =
-            widgets::button(mtm, "Reset Author Properties", Some("arrow.counterclockwise"), sel!(resetAuthor:), target);
+        let reset_author = widgets::button(
+            mtm,
+            "Reset Wallpaper Settings",
+            Some("arrow.counterclockwise"),
+            sel!(resetAuthor:),
+            target,
+        );
         let lock_panel = lock::Panel::new(mtm, theme, target);
 
         let mut sections =
@@ -791,6 +802,7 @@ impl Inspector {
         let Some(tabs) = &self.tabs else { return };
         let group = tabs.scene.clone();
         let reset = tabs.reset_author.clone();
+        self.leave_knobs();
         for view in group.arrangedSubviews() {
             group.removeArrangedSubview(&view);
             view.removeFromSuperview();
@@ -803,7 +815,7 @@ impl Inspector {
         } else {
             let note = widgets::label(
                 mtm,
-                "No editable author properties",
+                "This wallpaper has no settings of its own",
                 12.0,
                 &Weight::Regular,
                 &NSColor::secondaryLabelColor(),
@@ -1064,9 +1076,7 @@ impl Inspector {
         controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
         let available = source_matches(item);
         controls.reset.setEnabled(item.changed && available);
-        controls.both.setEnabled(
-            super::state::native_lock_supported() && !crate::staging_active() && available && item.playable,
-        );
+        controls.both.setEnabled(!crate::staging_active() && available && item.playable);
         widgets::alpha(&controls.reset, if item.changed && available { 1.0 } else { 0.45 });
         if let Some((player, _)) = &self.player {
             #[allow(clippy::cast_possible_truncation)]
@@ -1285,15 +1295,15 @@ fn actions(
     if primary == MainAction::Unavailable {
         wallpaper.setToolTip(Some(&widgets::ns("Wallpaper media is unavailable.")));
     }
-    let lock = widgets::button(mtm, "Lock Preview", Some("lock"), sel!(setLock:), target);
+    let lock = widgets::button(mtm, "Lock Screen", Some("lock"), sel!(setLock:), target);
     lock.setEnabled(available && item.playable);
-    lock.setToolTip(Some(&widgets::ns(if available && item.playable {
-        "Save as Lock Preview (local only)"
-    } else {
-        "Wallpaper media is unavailable."
+    lock.setToolTip(Some(&widgets::ns(match primary {
+        MainAction::Apply => "Set as Lock Screen",
+        MainAction::Optimize | MainAction::Optimizing => "Optimize this wallpaper first.",
+        MainAction::Unavailable => "Wallpaper media is unavailable.",
     })));
     lock.setAttributedTitle(&widgets::styled(
-        "Lock Preview",
+        "Lock Screen",
         &widgets::font(12.0, &Weight::Regular),
         &NSColor::secondaryLabelColor(),
     ));
@@ -1312,10 +1322,8 @@ fn actions(
     widgets::secondary(&destination);
     destination.setEnabled(available && item.playable);
     destination.setToolTip(Some(&widgets::ns("Choose a specific desktop")));
-    let both =
-        widgets::button(mtm, "Set as Wallpaper and Lock Screen (Unavailable)", Some("link"), sel!(setBoth:), target);
-    both.setEnabled(super::state::native_lock_supported() && available && item.playable);
-    both.setToolTip(Some(&widgets::ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
+    let both = widgets::button(mtm, "Set as Wallpaper and Lock Screen", Some("link"), sel!(setBoth:), target);
+    both.setEnabled(!crate::staging_active() && available && item.playable);
     let stack = widgets::stack(mtm, &[&buttons, &destination, &both], true, 8.0);
     stack.setAlignment(NSLayoutAttribute::Leading);
     buttons.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
@@ -1323,10 +1331,10 @@ fn actions(
     destination.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
     destination.trailingAnchor().constraintEqualToAnchor(&wallpaper.trailingAnchor()).setActive(true);
     if video {
-        let frame = widgets::button(mtm, "Save Preview Frame", None, sel!(lockFrame:), target);
+        let frame = widgets::button(mtm, "This Frame", None, sel!(lockFrame:), target);
         widgets::secondary(&frame);
         frame.setAttributedTitle(&widgets::styled(
-            "Save Preview Frame",
+            "This Frame",
             &widgets::font(12.0, &Weight::Regular),
             &NSColor::secondaryLabelColor(),
         ));
@@ -1361,7 +1369,8 @@ fn notice(mtm: MainThreadMarker, problem: &Problem, steam: &Steam, target: &AnyO
             tr("Downloading the Wallpaper Engine files this scene needs…")
         }
         Problem::NoFiles => tr("This scene needs files from Wallpaper Engine. Until then its preview is shown."),
-        Problem::Failed(reason) => trf("This wallpaper can’t be shown: %@", &[text(tr(reason))]),
+        Problem::NotOptimized(reason) => trf("Couldn’t optimize this wallpaper: %@", &[text(tr_error(reason))]),
+        Problem::Failed(reason) => trf("This wallpaper can’t be shown: %@", &[text(tr_error(reason))]),
     };
     let label = widgets::raw_label(mtm, &message, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
     label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
@@ -1437,8 +1446,8 @@ fn placement(
 
 const SCOPES: [(proto::HotkeyScope, &str); 3] = [
     (proto::HotkeyScope::Desktop, "Desktop"),
-    (proto::HotkeyScope::Lock, "Lock Screen (Unavailable)"),
-    (proto::HotkeyScope::Both, "Desktop and Lock Screen (Unavailable)"),
+    (proto::HotkeyScope::Lock, "Lock Screen"),
+    (proto::HotkeyScope::Both, "Desktop and Lock Screen"),
 ];
 
 fn scope_index(scope: proto::HotkeyScope) -> isize {
@@ -1465,17 +1474,6 @@ fn shortcut(
     let scope = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
     let titles: Vec<Retained<NSString>> = SCOPES.iter().map(|(_, title)| widgets::ns(title)).collect();
     scope.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
-    if let Some(menu) = scope.menu() {
-        menu.setAutoenablesItems(false);
-    }
-    if !super::state::native_lock_supported() {
-        for index in [1, 2] {
-            if let Some(item) = scope.itemAtIndex(index) {
-                item.setEnabled(false);
-            }
-        }
-        scope.setToolTip(Some(&widgets::ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
-    }
     scope.setControlSize(NSControlSize::Small);
     scope.setFont(Some(&widgets::font(12.0, &Weight::Regular)));
     unsafe {
@@ -1551,7 +1549,7 @@ fn facts(item: &Item) -> (String, String) {
         other => other.to_uppercase(),
     }));
     if item.fps > 0.0 {
-        secondary.push(format!("{:.0} fps", item.fps));
+        secondary.push(frame_rate(item.fps));
     }
     if item.bytes > 0 {
         secondary.push(super::state::size_text(item.bytes));
@@ -1595,7 +1593,7 @@ fn field(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retained<Numb
         VOLUME => (5.0, |value| format!("{value:.0}%")),
         HORIZONTAL | VERTICAL => (10.0, |value| format!("{value:+.0} px")),
         SCRUB => (1.0, duration),
-        _ => (0.05, |value| format!("{value:.2}×")),
+        _ => (0.05, |value| format!("{}×", crate::i18n::decimal(value, 2))),
     };
     let parse: fn(&str) -> Option<f64> = match tag {
         VOLUME => |s| input::number(s, "%"),

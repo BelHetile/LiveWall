@@ -228,16 +228,11 @@ pub struct Workshop {
     asked: HashSet<u64>,
 }
 
-fn size_text(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let megabytes = bytes as f64 / 1_048_576.0;
-    return if megabytes < 10.0 { format!("{megabytes:.1} MB") } else { format!("{megabytes:.0} MB") };
-}
-
 fn count_text(count: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
     return match count {
-        1_000_000.. => format!("{}.{}M", count / 1_000_000, count / 100_000 % 10),
-        10_000.. => format!("{}K", count / 1000),
+        1_000_000.. => trf("%@M", &[text(crate::i18n::decimal((count / 100_000) as f64 / 10.0, 1))]),
+        10_000.. => trf("%@K", &[text((count / 1000).to_string())]),
         _ => count.to_string(),
     };
 }
@@ -255,7 +250,7 @@ fn kind_label(kind: Kind) -> String {
 fn about(entry: &Entry) -> String {
     let mut parts = vec![kind_label(entry.kind)];
     if entry.bytes > 0 {
-        parts.push(size_text(entry.bytes));
+        parts.push(super::state::size_text(entry.bytes));
     }
     if entry.subscriptions > 0 {
         parts.push(trf("%@ subscribers", &[text(count_text(entry.subscriptions))]));
@@ -980,7 +975,7 @@ impl Workshop {
         let message = match &answer {
             Ok(page) if page.entries.is_empty() => tr("Nothing found. Try different words or filters."),
             Ok(_) => String::new(),
-            Err(error) => trf("Couldn’t load the Workshop: %@", &[text(tr(error))]),
+            Err(error) => trf("Couldn’t load the Workshop: %@", &[text(crate::i18n::tr_error(error))]),
         };
         self.note.setStringValue(&widgets::raw(&message));
         self.page = answer.unwrap_or_default();
@@ -1131,7 +1126,8 @@ impl Workshop {
         let key = entry.preview.as_ref().map(|url| Key { id, url: url.clone(), pixels });
         let detail = DetailPreview::new(mtm, sheet, key, alert.window());
         alert.setAccessoryView(Some(&detail.view));
-        alert.addButtonWithTitle(&widgets::ns("Close"));
+        let close = alert.addButtonWithTitle(&widgets::ns("Close"));
+        detail.view.addSubview(&widgets::escape_for(&close));
         let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
         manage.setToolTip(Some(&widgets::ns("Opens this item in Steam Workshop. Downloads in LiveWall are separate.")));
         let done = RcBlock::new(move |response| {
@@ -1471,9 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_and_counts_are_short() {
-        assert_eq!(size_text(14_892_923), "14 MB");
-        assert_eq!(size_text(1_600_000), "1.5 MB");
+    fn counts_are_short() {
         assert_eq!(count_text(158_872), "158K");
         assert_eq!(count_text(2_340_000), "2.3M");
         assert_eq!(count_text(912), "912");

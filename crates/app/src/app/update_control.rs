@@ -178,7 +178,7 @@ impl App {
                 || !self.pending_property_assets.is_empty()
                 || self.pending_tool_installs != 0
                 || !self.reference_update_idle()
-                || self.preparing_downloads != 0
+                || self.preparing_downloads() != 0
                 || !self.rotating.is_empty()
                 || !self.optimize.is_idle()
                 || !self.downloads.is_idle()

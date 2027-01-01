@@ -257,8 +257,7 @@ fn atomic_apply_and_persistence_reach_ipc_as_single_operations() {
 
 #[test]
 fn privacy_recovery_uses_existing_busy_and_persistence_status_without_partial_results() {
-    let recovery =
-        "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.";
+    let recovery = "It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.";
     for (args, cmd) in [
         (vec!["--json", "status"], "status"),
         (vec!["--json", "current"], "current"),

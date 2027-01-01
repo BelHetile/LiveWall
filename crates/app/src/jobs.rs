@@ -36,6 +36,44 @@ impl Drop for Flight {
     }
 }
 
+/// A stop and the handoff from asynchronous lookup to either download queue must not pass one another.
+#[derive(Default)]
+pub struct PendingDownloads(Mutex<PendingBatch>);
+
+#[derive(Default)]
+struct PendingBatch {
+    generation: u64,
+    count: usize,
+}
+
+impl PendingDownloads {
+    pub fn begin(&self) -> u64 {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        batch.count += 1;
+        batch.generation
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).count
+    }
+
+    pub fn finish<T>(&self, generation: u64, enqueue: impl FnOnce() -> T) -> Option<T> {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Even a stopped lookup may still be using local tools. Keep it busy until it actually returns.
+        batch.count -= 1;
+        if batch.generation != generation {
+            return None;
+        }
+        Some(enqueue())
+    }
+
+    pub fn stop(&self, cancel: impl FnOnce()) {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        batch.generation = batch.generation.wrapping_add(1);
+        cancel();
+    }
+}
+
 pub trait Lifecycle: Clone + Send + 'static {
     fn queued() -> Self;
     fn cancelled() -> Self;
@@ -252,6 +290,28 @@ mod tests {
         fn is_terminal(&self) -> bool {
             *self == Self::Cancelled
         }
+    }
+
+    #[test]
+    fn stopped_lookups_cannot_enqueue_or_consume_the_next_batch() {
+        let pending = PendingDownloads::default();
+        let link = pending.begin();
+        let workshop = pending.begin();
+        assert_eq!(pending.count(), 2);
+        pending.stop(|| assert!(pending.0.try_lock().is_err(), "queue scan must exclude admissions"));
+        pending.stop(|| {});
+        assert_eq!(pending.count(), 2, "unwinding lookups still block storage moves and updates");
+        let fresh = pending.begin();
+        for old in [link, workshop] {
+            assert_eq!(pending.finish(old, || panic!("stopped lookup enqueued")), None::<()>);
+        }
+        assert_eq!(pending.count(), 1);
+        let id = pending.finish(fresh, || {
+            assert!(pending.0.try_lock().is_err(), "admission must exclude a simultaneous stop");
+            42
+        });
+        assert_eq!(id, Some(42));
+        assert_eq!(pending.count(), 0);
     }
 
     #[tokio::test]

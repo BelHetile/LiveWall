@@ -1,5 +1,5 @@
-//! Pure desktop-choice invariance under arbitrary local Lock preview intent.
-//! No native window, setter, file or media decoder is used.
+//! Which pictures macOS gets, under any choice for the Lock Screen. No
+//! window, setter, file or decoder is used.
 use super::{protected, scope, still_choice};
 use crate::model::{Assignment, Availability, Item, Library, LockAssignment};
 use serde_json::json;
@@ -49,7 +49,7 @@ fn base() -> Library {
         item(1, None, 1.25, Availability::Available),
         item(2, Some(private), 4.5, Availability::Available),
         item(3, None, 8.0, Availability::Unavailable),
-        item(4, None, 19.0, Availability::Available), // preview-only
+        item(4, None, 19.0, Availability::Available), // on no desktop
     ];
     lib.placement.safe_default = Some(id(1));
     lib.placement.safe.insert(A.into(), id(1));
@@ -58,29 +58,34 @@ fn base() -> Library {
 }
 
 #[test]
-fn explicit_local_frame_of_same_or_different_item_never_changes_actual_desktop_time() {
+fn only_a_public_wallpaper_that_is_there_replaces_the_picture_of_a_desktop() {
     let mut lib = base();
     lib.placement.default.item = Some(id(1));
-    for local in [id(1), id(2), id(3), id(4), id(999)] {
-        lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
-        lib.placement.shortcut_lock_back = Some(LockAssignment { item: local, time: 12.0 });
-        assert_eq!(still_choice(&lib, &scope(A)), Some((id(1), 1.25)));
-        assert_eq!(still_choice(&lib, &scope(B)), Some((id(1), 1.25)));
-        assert!(!protected(&lib, &scope(A)));
-        assert!(!lib.blanked(A));
+    for (chosen, shown) in [
+        (id(1), (id(1), 55.0)),
+        (id(4), (id(4), 55.0)),
+        (id(2), (id(1), 1.25)),
+        (id(3), (id(1), 1.25)),
+        (id(999), (id(1), 1.25)),
+    ] {
+        lib.placement.lock = Some(LockAssignment { item: chosen, time: 55.0 });
+        lib.placement.shortcut_lock_back = Some(LockAssignment { item: chosen, time: 12.0 });
+        for space in [A, B] {
+            assert_eq!(still_choice(&lib, &scope(space)), Some(shown));
+            assert!(!protected(&lib, &scope(space)) && !lib.blanked(space));
+        }
     }
 
     lib.placement.default.item = None;
-    for local in [id(1), id(2), id(3), id(4), id(999)] {
-        lib.placement.lock = Some(LockAssignment { item: local, time: 55.0 });
+    for chosen in [id(1), id(2), id(3), id(4), id(999)] {
+        lib.placement.lock = Some(LockAssignment { item: chosen, time: 55.0 });
         assert_eq!(still_choice(&lib, &scope(A)), None);
-        assert!(!protected(&lib, &scope(A)));
-        assert!(!lib.blanked(A));
+        assert!(!protected(&lib, &scope(A)) && !lib.blanked(A));
     }
 }
 
 #[test]
-fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_revert() {
+fn seeded_choices_never_protect_or_revert_a_desktop_or_show_a_private_wallpaper() {
     for seed in [0xD15A_11A5_u64, 0xC0FF_EE61, 0xBADC_0FFE, 0x9E37_7907] {
         let mut bits = seed;
         for tick in 0..96 {
@@ -96,23 +101,21 @@ fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_
                 Some(LockAssignment { item: id(4), time: 7.5 }),
                 Some(LockAssignment { item: id(999), time: 1.0 }),
             ];
-            for local in choices {
+            for lock in choices {
                 let mut edited = original.clone();
-                edited.placement.lock = local;
+                edited.placement.lock = lock;
                 edited.placement.shortcut_lock_back =
                     choices[usize::try_from(next(&mut bits) % u64::try_from(choices.len()).unwrap()).unwrap()];
+                let chosen = lock.filter(|lock| [id(1), id(4)].contains(&lock.item)).map(|lock| (lock.item, lock.time));
                 for space in [A, B, INHERITED] {
-                    assert_eq!(edited.blanked(space), original.blanked(space), "seed {seed:x} tick {tick}");
-                    assert_eq!(
-                        still_choice(&edited, &scope(space)),
-                        still_choice(&original, &scope(space)),
-                        "seed {seed:x} tick {tick} space {space}",
-                    );
-                    assert_eq!(
-                        protected(&edited, &scope(space)),
-                        protected(&original, &scope(space)),
-                        "seed {seed:x} tick {tick} protection {space}",
-                    );
+                    let place = format!("seed {seed:x} tick {tick} space {space}");
+                    let own = still_choice(&original, &scope(space));
+                    let covered = own.is_some() || protected(&original, &scope(space));
+                    let shown = still_choice(&edited, &scope(space));
+                    assert_eq!(shown, chosen.filter(|_| covered).or(own), "{place}");
+                    assert_ne!(shown.map(|(item, _)| item), Some(id(2)), "{place}");
+                    assert_eq!(edited.blanked(space), original.blanked(space), "{place}");
+                    assert_eq!(protected(&edited, &scope(space)), protected(&original, &scope(space)), "{place}");
                 }
             }
         }
@@ -120,7 +123,7 @@ fn seeded_local_preview_and_legacy_history_never_drive_native_choice_protect_or_
 }
 
 #[test]
-fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
+fn conflicting_names_of_a_desktop_and_a_private_choice_never_feed_its_picture() {
     let mut lib = base();
     let raw = A.to_ascii_uppercase();
     lib.placement.default.item = Some(id(1));
@@ -129,8 +132,8 @@ fn native_legacy_alias_collision_and_private_frame_never_feed_native_still() {
     lib.placement.lock = Some(LockAssignment { item: id(2), time: 57.0 });
     assert!(protected(&lib, &scope(&raw)));
     assert_eq!(still_choice(&lib, &scope(&raw)), Some((id(1), 1.25)));
-    // A native still may not reveal the private source even if the local
-    // preview saved that very frame and no public candidate is available.
+    // The picture may not show the private wallpaper even if that very frame
+    // was chosen and no public one is available.
     for entry in &mut lib.items {
         if entry.id == id(1) || entry.id == id(4) {
             entry.availability = Availability::Unavailable;

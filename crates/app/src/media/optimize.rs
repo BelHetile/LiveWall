@@ -382,7 +382,7 @@ impl Worker {
         notify: &Notify,
     ) -> Result<(), TranscodeError> {
         let Some(binary) = &job.ffmpeg else {
-            return Err(TranscodeError::Failed("ffmpeg is not installed".to_string()));
+            return Err(TranscodeError::Failed(crate::tools::FFMPEG_MISSING.to_string()));
         };
         let hevc = *self.shared.hevc.get_or_init(|| ffmpeg::supports_hevc(binary)).await;
         let target = Target { fps_limit: job.fps_limit, max_pixels: job.max_pixels, hevc };

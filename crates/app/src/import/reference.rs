@@ -162,7 +162,9 @@ fn inspect_reference(
     let kind = extension_of(path)
         .and_then(|extension| kind_for(&extension))
         .filter(|kind| kind.supports_reference())
-        .ok_or_else(|| Box::new(rejected(input, "Enable Copy Added Files into Library to import this type.")))?;
+        .ok_or_else(|| {
+        Box::new(rejected(input, "Turn on “Copy Added Files into Library” to add files of this kind."))
+    })?;
     if !reference_matches(path, &source.fingerprint) {
         return Err(Box::new(rejected(input, "Import source changed; try again.")));
     }
@@ -235,7 +237,7 @@ impl StagedReferences {
                     Ok(source) => objc2::rc::autoreleasepool(|_| inspect_reference(source, input, policy)),
                     Err(ImportError::Protected) if guard.single() => return Err(ImportError::Protected),
                     Err(ImportError::Protected) => Err(Box::new(ImportError::Protected.refusal(input))),
-                    Err(_) => Err(Box::new(rejected(input, "References require a regular local image, GIF or video. Enable Copy Added Files into Library for other types."))),
+                    Err(_) => Err(Box::new(rejected(input, "Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else."))),
                 };
                 match result {
                     Ok(imported) => { report.results.push(imported.result.clone()); report.imported.push(imported); }

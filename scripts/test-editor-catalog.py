@@ -120,7 +120,8 @@ def no_producer(catalog, plurals, literals):
     if '{0} is not supported' in literals:
         remaining -= {name + ' is not supported' for name in literals if name in {
             'a web wallpaper', 'an application wallpaper'}}
-    return remaining
+    # tr_error translates what stands before a detail: "cannot import file: {error}".
+    return remaining - {text.split(': ')[0] for text in literals if ': ' in text}
 
 
 class CatalogTest(unittest.TestCase):
@@ -152,7 +153,7 @@ class CatalogTest(unittest.TestCase):
         plural_keys = self.plural.keys() | resource('en.lproj/Localizable.stringsdict').keys()
         unused = sorted(no_producer(self.ru, plural_keys, self.possible))
         self.assertEqual(unused, [], 'No production or plural resource reference:\n' + '\n'.join(unused))
-        self.assertEqual(no_producer({'obsolete'}, {}, {'active'}), {'obsolete'})
+        self.assertEqual(no_producer({'obsolete', 'cannot copy'}, {}, {'active', 'cannot copy: {error}'}), {'obsolete'})
 
     def test_positional_placeholders_and_plural_branches(self):
         self.assertEqual(signature('%@ %ld %%'), signature('%2$ld %1$@ %%'))

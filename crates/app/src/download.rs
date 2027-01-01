@@ -270,6 +270,14 @@ impl Queue {
     pub fn cancel(&self, id: &str) {
         self.jobs.cancel(&id.to_string());
     }
+
+    pub fn stop(&self) {
+        for (id, state) in self.jobs.snapshot() {
+            if !state.is_terminal() {
+                self.jobs.cancel(&id);
+            }
+        }
+    }
 }
 
 async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
@@ -293,6 +301,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     let mut child = match process.spawn_piped() {
         Ok(child) => child,
         Err(error) => {
+            let _ = std::fs::remove_dir(&job_dir);
             fail(&jobs, &id, format!("cannot start yt-dlp: {error}"));
             return;
         }
@@ -425,6 +434,44 @@ fn find_output(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_reaches_every_download_that_still_runs() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let queue = Queue::new(runtime.handle().clone());
+        for id in ["waiting", "loading", "done"] {
+            queue.jobs.insert(id.to_string());
+        }
+        queue.jobs.set_state(&"loading".to_string(), JobState::Downloading { percent: 0.4, speed: None, eta: None });
+        let done = JobState::Done { item: String::new(), path: String::new() };
+        queue.jobs.set_state(&"done".to_string(), done.clone());
+        queue.stop();
+        assert!(queue.is_cancelled("waiting") && queue.is_cancelled("loading"));
+        assert_eq!(queue.status("done"), Some(done));
+    }
+
+    #[tokio::test]
+    async fn a_missing_executable_leaves_no_download_directory() {
+        let root = tempfile::tempdir().expect("incoming folder");
+        let jobs = Registry::new(Handle::current());
+        let id = String::from("job");
+        assert!(jobs.insert(id.clone()));
+        let spec = Spec {
+            url: String::new(),
+            yt_dlp: root.path().join("missing"),
+            ffmpeg: PathBuf::new(),
+            deno: None,
+            incoming: root.path().to_owned(),
+            media_incoming: PathBuf::new(),
+            thumb_incoming: PathBuf::new(),
+            policy: probe::Policy { fps_limit: 30, max_pixels: 1080 },
+            height: 1080,
+            av1_hw: false,
+        };
+        run_job(id.clone(), spec, jobs.clone()).await;
+        assert!(matches!(jobs.status(&id), Some(JobState::Failed { .. })));
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
 
     #[test]
     fn downloaded_output_does_not_follow_links_out_of_its_job() {

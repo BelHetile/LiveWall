@@ -51,15 +51,18 @@ impl DirectAssignmentState {
     }
 }
 
-const CHANGED: &str = "Display or assignment changed. Open the selection and try again.";
-const UNAVAILABLE: &str = "The direct assignment is unavailable. Choose a public image or GIF and try again.";
+const CHANGED: &str = "The displays or wallpapers have changed. Open the menu and try again.";
+const UNAVAILABLE: &str =
+    "This wallpaper cannot be set for a single display. Choose an image or a GIF that is not in a private folder.";
 
 fn failure(error: DirectError) -> Response {
     let (code, message) = match error {
         DirectError::Changed => (ErrorCode::Invalid, CHANGED),
         DirectError::Unavailable => (ErrorCode::Invalid, UNAVAILABLE),
-        DirectError::Capacity => (ErrorCode::Busy, "Saved display assignment capacity reached."),
-        DirectError::Confirmation => (ErrorCode::Invalid, "Replace All requires explicit confirmation."),
+        DirectError::Capacity => {
+            (ErrorCode::Busy, "Too many separate wallpapers are saved. Remove some of them first.")
+        }
+        DirectError::Confirmation => (ErrorCode::Invalid, "Confirm that this wallpaper replaces all the others."),
     };
     Response::err(code, message)
 }
@@ -131,6 +134,12 @@ impl App {
             return None;
         }
         self.direct_source(id).map(|(_, token)| token)
+    }
+
+    pub(super) fn replace_own_wallpaper(&mut self, target: &proto::ApplyTarget, everywhere: bool) {
+        if let Some(scope) = self.engine.primary_live_scope() {
+            model::replace_own(&mut self.library, scope.display_key(), target, everywhere);
+        }
     }
 
     pub(super) fn direct_assignment_targets_wire(&self, item: Option<&str>) -> Response {

@@ -72,6 +72,8 @@ const INVALID_ITEM_ID: &str = "invalid item id";
 const INVALID_FOLDER_ID: &str = "invalid folder id";
 const NO_SUCH_ITEM: &str = "no such item";
 const NO_SUCH_FOLDER: &str = "no such folder";
+const NOT_CONVERTED: &str =
+    "This Mac cannot play the file as it is. Optimize the wallpaper first, or check that the file still exists.";
 const NO_OPTIMIZE_JOB: &str = "no optimize job for this item";
 const BEING_CONVERTED: &str = "this wallpaper is being converted";
 const SERIALIZATION_FAILED: &str = "serialization failed";
@@ -224,7 +226,6 @@ pub enum Event {
         job: String,
         staged: import::StagedDownload,
     },
-    DownloadResolved,
     DownloadFailed {
         reason: String,
     },
@@ -313,7 +314,7 @@ pub struct App {
     optimize: Arc<optimize::Queue>,
     downloads: Arc<download::Queue>,
     workshop: Arc<steam::Queue>,
-    preparing_downloads: usize,
+    pending_downloads: Arc<crate::jobs::PendingDownloads>,
     pending_thumbnails: RefCell<thumb::Queue>,
     artwork_counters_enabled: bool,
     shown_status: Option<WallpaperStatus>,
@@ -480,13 +481,6 @@ struct RemoveReport {
     retained_cache: usize,
 }
 
-const NATIVE_LOCK_UNAVAILABLE: &str =
-    "Independent system Lock Screen wallpaper assignment is unavailable. Use the local frame preview.";
-
-fn native_lock_unavailable() -> Response {
-    Response::err(ErrorCode::NotImplemented, NATIVE_LOCK_UNAVAILABLE)
-}
-
 /// Do not disclose whether the unselectable actual origin is a protected
 /// typed assignment, legacy playlist, or retained surface. The typed
 /// getter is not evaluated when the entire playback projection is sealed.
@@ -495,9 +489,9 @@ fn unavailable_legacy_selection(protected: bool, typed: impl FnOnce() -> bool) -
         return Response::err(ErrorCode::Locked, LOCKED);
     }
     let reason = if typed() {
-        "This display assignment has no playlist controls."
+        "This display has a wallpaper of its own, so there is nothing to switch."
     } else {
-        "Space identity unavailable; choose Default Wallpaper."
+        "macOS does not name this desktop now. Choose Default Wallpaper."
     };
     Response::err(ErrorCode::Busy, reason)
 }
@@ -519,10 +513,10 @@ fn primary_target_admission(
     match target {
         ApplyTarget::Default => Ok(()),
         ApplyTarget::Space { .. } if everywhere => {
-            Err((ErrorCode::Invalid, "All-desktop assignment requires the default target."))
+            Err((ErrorCode::Invalid, "Choose Default Wallpaper to change all desktops."))
         }
         ApplyTarget::Space { space } if unique_primary_spaces(known).contains(space.as_str()) => Ok(()),
-        ApplyTarget::Space { .. } => Err((ErrorCode::NotFound, "No such desktop Space.")),
+        ApplyTarget::Space { .. } => Err((ErrorCode::NotFound, "No such desktop.")),
     }
 }
 
@@ -554,12 +548,13 @@ fn active_legacy_targets<'a>(
 fn explicit_legacy_space_request(request: &Request) -> Option<&ApplyTarget> {
     match request {
         Request::Apply { target: target @ ApplyTarget::Space { .. }, .. }
+        | Request::ApplyBoth { target: target @ ApplyTarget::Space { .. }, everywhere: false, .. }
         | Request::PlaylistAssign { target: target @ ApplyTarget::Space { .. }, everywhere: false, .. } => Some(target),
         _ => None,
     }
 }
 
-fn local_lock_candidate(library: &Library, assignment: Option<LockAssignment>) -> Library {
+fn lock_candidate(library: &Library, assignment: Option<LockAssignment>) -> Library {
     let mut next = library.clone();
     next.placement.lock = assignment;
     next
@@ -763,7 +758,7 @@ impl App {
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
         let artifact_owner = storage.conversion_owner();
         // Nothing is read before the settings and the state of the screen are known.
-        let display_inventory = Rc::new(display_inventory::SharedDisplayInventory::default());
+        let display_inventory = Rc::new(display_inventory::SharedDisplayInventory::new());
         #[cfg(feature = "staging-support")]
         let engine = if let Some(profile) = &staging_profile {
             Engine::staging(mtm, paths, artifact_owner, profile, Rc::clone(&display_inventory))
@@ -817,7 +812,7 @@ impl App {
             optimize,
             downloads,
             workshop,
-            preparing_downloads: 0,
+            pending_downloads: Arc::default(),
             pending_thumbnails: RefCell::default(),
             artwork_counters_enabled: thumb::counter_profile(paths),
             shown_status: None,
@@ -836,11 +831,9 @@ impl App {
             app.freeze_persistence();
         }
         if !app.mutation_busy() {
-            let shortcuts_changed = !staging && app.library.migrate_shortcut_scopes();
-            let save_needed = app.repair_playlist_assignments() || normalized_playlists || shortcuts_changed;
-            let saved = save_needed && app.persist_library_checked();
-            if saved && shortcuts_changed {
-                crate::ui::queue_notice("Shortcuts saved for both screens now apply only to the desktop.".into());
+            let save_needed = app.repair_playlist_assignments() || normalized_playlists;
+            if save_needed {
+                app.persist_library_checked();
             }
         }
         app.refresh_wallpaper_tint();
@@ -916,10 +909,6 @@ impl App {
                 let _ = reply.send(response);
             }
             Event::DownloadImported { job, staged } => self.finish_download_import(&job, staged),
-            Event::DownloadResolved => {
-                self.preparing_downloads = self.preparing_downloads.saturating_sub(1);
-                crate::ui::changed();
-            }
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
             Event::WorkshopImported { job, staged } => self.finish_workshop_import(&job, staged),
             Event::WorkshopFailed { reason } => crate::ui::workshop_failed(&reason),
@@ -957,7 +946,7 @@ impl App {
                         .find(|entry| entry.id == item && self.library.visibility(entry) == visibility)
                         .ok_or_else(|| Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."))?;
                     let current = self.paths.managed_item_path(entry, visibility).map_err(|_| {
-                        Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.")
+                        Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.")
                     })?;
                     if current != folder {
                         return Err(Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."));
@@ -1361,7 +1350,7 @@ impl App {
         if !copy && visibility == Visibility::Private {
             let _ = reply.send(Response::err(
                 ErrorCode::Invalid,
-                "Enable Copy Added Files into Library before importing into a private folder.",
+                "Turn on “Copy Added Files into Library” to add files to a private folder.",
             ));
             return;
         }
@@ -1467,18 +1456,18 @@ impl App {
         if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
             self.downloads.complete(
                 job,
-                download::JobState::Failed { reason: "Configured media storage is unavailable.".into() },
+                download::JobState::Failed { reason: "The folder with the wallpapers is not available.".into() },
             );
             return;
         }
         if staged.item_ids().any(|id| self.library.items.iter().any(|item| item.id == id)) {
             self.downloads
-                .complete(job, download::JobState::Failed { reason: "Cannot publish duplicate wallpaper ID.".into() });
+                .complete(job, download::JobState::Failed { reason: "Cannot save the downloaded wallpaper.".into() });
             return;
         }
         let Ok(items) = staged.publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir()) else {
             self.downloads
-                .complete(job, download::JobState::Failed { reason: "Cannot publish downloaded wallpaper.".into() });
+                .complete(job, download::JobState::Failed { reason: "Cannot save the downloaded wallpaper.".into() });
             return;
         };
         let done =
@@ -1507,16 +1496,17 @@ impl App {
         let policy = self.probe_policy();
         let height = self.max_display_px();
         let av1_hw = probe::av1_hardware();
-        self.preparing_downloads += 1;
+        let pending = Arc::clone(&self.pending_downloads);
+        let ticket = pending.begin();
         crate::ui::changed();
         self.reply_with(reply, async move {
-            let resolved =
-                resolve_download(&url, consent || settings_consent, &paths, policy, height, av1_hw, &queue).await;
-            post(Event::DownloadResolved);
-            return match resolved {
-                Ok(id) => ok(&serde_json::json!({ "id": id, "state": "queued" })),
+            let resolved = download_spec(&url, consent || settings_consent, &paths, policy, height, av1_hw).await;
+            let response = pending.finish(ticket, || match resolved {
+                Ok(spec) => ok(&serde_json::json!({ "id": queue.enqueue(spec), "state": "queued" })),
                 Err((code, message)) => Response::err(code, message),
-            };
+            });
+            crate::ui::changed();
+            return response.unwrap_or_else(|| ok(&serde_json::json!({ "state": "cancelled" })));
         });
     }
 
@@ -1571,28 +1561,35 @@ impl App {
         spec.folder = folder;
         spec.again = again;
         let queue = Arc::clone(&self.workshop);
+        let pending = Arc::clone(&self.pending_downloads);
+        let ticket = pending.begin();
+        crate::ui::changed();
         self.reply_with(reply, async move {
-            let entry = match steam::details(&[id]).await {
-                Ok(entries) => entries.into_iter().next(),
-                Err(message) => return Response::err(ErrorCode::Internal, message),
-            };
-            let Some(entry) = entry else {
-                return Response::err(ErrorCode::NotFound, NOT_SHOWABLE);
-            };
-            if let Err(response) = may_download(&spec, consent) {
-                return response;
-            }
-            spec.title = entry.title;
-            let job = match queue.enqueue(spec) {
-                Ok(job) => job,
-                Err(reason) => return Response::err(ErrorCode::Busy, reason),
-            };
-            let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
-            if let Some(files) = files.filter(|_| drawn) {
-                let _ = queue.enqueue(files);
-            }
+            let lookup = steam::details(&[id]).await;
+            let prepared = lookup.map_err(|reason| Response::err(ErrorCode::Internal, reason)).and_then(|entries| {
+                let entry =
+                    entries.into_iter().next().ok_or_else(|| Response::err(ErrorCode::NotFound, NOT_SHOWABLE))?;
+                may_download(&spec, consent)?;
+                Ok(entry)
+            });
+            let response = pending.finish(ticket, || {
+                let entry = match prepared {
+                    Ok(entry) => entry,
+                    Err(response) => return response,
+                };
+                spec.title = entry.title;
+                let job = match queue.enqueue(spec) {
+                    Ok(job) => job,
+                    Err(reason) => return Response::err(ErrorCode::Busy, reason),
+                };
+                let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
+                if let Some(files) = files.filter(|_| drawn) {
+                    let _ = queue.enqueue(files);
+                }
+                ok(&serde_json::json!({ "id": job, "state": "queued" }))
+            });
             crate::ui::changed();
-            return ok(&serde_json::json!({ "id": job, "state": "queued" }));
+            return response.unwrap_or_else(|| ok(&serde_json::json!({ "state": "cancelled" })));
         });
     }
 
@@ -1602,7 +1599,7 @@ impl App {
             return;
         }
         if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
-            self.workshop.fail(job, "Configured media storage is unavailable.".into());
+            self.workshop.fail(job, "The folder with the wallpapers is not available.".into());
             return;
         }
         if self.workshop.is_cancelled(job) {
@@ -1708,23 +1705,25 @@ impl App {
         if !staged.intent().authorized(&self.paths, &self.library, self.unlocked, self.unlock_epoch) {
             return Err(Response::err(
                 ErrorCode::Invalid,
-                "Wallpaper changed during conversion; original media retained.",
+                "The wallpaper changed during the conversion. The original file was kept.",
             ));
         }
         let Some((control, owner)) = self.storage.conversion_owner() else {
-            return Err(Response::err(ErrorCode::Internal, "Media conversion owner lock is unavailable."));
+            return Err(Response::err(ErrorCode::Internal, "The library is in use. Try again."));
         };
         // Flush any earlier legitimate debounced metadata edits before binding
         // the transaction to the exact old authoritative manifest.
         if self.persistence_status().library_dirty && !self.persist_library_checked() {
             return Err(Response::err(ErrorCode::Internal, persistence::UNSAVED));
         }
-        let target = staged
-            .destination()
-            .map_err(|_| Response::err(ErrorCode::Media, "Cannot verify conversion destination."))?;
+        let target = staged.destination().map_err(|_| {
+            Response::err(ErrorCode::Media, "Cannot save the converted wallpaper. The original file was kept.")
+        })?;
         let path = target
             .to_str()
-            .ok_or_else(|| Response::err(ErrorCode::Invalid, "Invalid conversion destination."))?
+            .ok_or_else(|| {
+                Response::err(ErrorCode::Invalid, "Cannot save the converted wallpaper. The original file was kept.")
+            })?
             .to_owned();
         let mut next = self.library.clone();
         let entry = next
@@ -1763,7 +1762,7 @@ impl App {
                 }
                 return Err(Response::err(
                     ErrorCode::Media,
-                    "Cannot publish converted wallpaper; original media retained.",
+                    "Cannot save the converted wallpaper. The original file was kept.",
                 ));
             }
         };
@@ -1779,7 +1778,7 @@ impl App {
             }
             return Err(Response::err(
                 ErrorCode::Internal,
-                "Cannot save converted wallpaper; original media retained.",
+                "Cannot save the converted wallpaper. The original file was kept.",
             ));
         }
         self.library = next;
@@ -1853,14 +1852,14 @@ impl App {
             return;
         };
         if entry.is_external() {
-            let _ =
-                reply.send(Response::err(ErrorCode::Invalid, "Make a managed copy before rotating this wallpaper."));
+            let _ = reply
+                .send(Response::err(ErrorCode::Invalid, "Copy the file into LiveWall before rotating the wallpaper."));
             return;
         }
         let visibility = self.library.visibility(entry);
         let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
         let Ok(intent) = transaction::Intent::capture(&self.paths, entry, visibility, epoch) else {
-            let _ = reply.send(Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."));
+            let _ = reply.send(Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."));
             return;
         };
         if !(1..=3).contains(&turns) {
@@ -1968,7 +1967,7 @@ impl App {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
         if entry.is_external() {
-            return Err((ErrorCode::Invalid, "Make a managed copy before optimizing this wallpaper.".into()));
+            return Err((ErrorCode::Invalid, "Copy the file into LiveWall before optimizing the wallpaper.".into()));
         }
         let visibility = self.library.visibility(entry);
         if visibility == Visibility::Private && !self.unlocked {
@@ -1976,11 +1975,11 @@ impl App {
         }
         let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
         let intent = transaction::Intent::capture(&self.paths, entry, visibility, epoch)
-            .map_err(|_| (ErrorCode::Invalid, "Wallpaper is not at its verified managed path.".into()))?;
+            .map_err(|_| (ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.".into()))?;
         let input = intent.source().to_path_buf();
 
         if !entry.needs_optimize {
-            return Err((ErrorCode::Media, "item does not need optimization".to_string()));
+            return Err((ErrorCode::Media, "This wallpaper does not need optimizing.".to_string()));
         }
         if self.rotating.contains(&item) {
             return Err((ErrorCode::Busy, BEING_CONVERTED.to_string()));
@@ -1997,7 +1996,7 @@ impl App {
             plan::Route::Apple => None,
             plan::Route::Ffmpeg => match tools::locate(tools::ToolKind::Ffmpeg, &tools_dir) {
                 Some(path) => Some(path),
-                None => return Err((ErrorCode::ToolMissing, "ffmpeg is not installed".to_string())),
+                None => return Err((ErrorCode::ToolMissing, tools::FFMPEG_MISSING.to_string())),
             },
         };
         let fallback = plan::Source {
@@ -2021,7 +2020,7 @@ impl App {
             fallback,
         };
         if !self.optimize.enqueue(job) {
-            return Err((ErrorCode::Busy, "optimize is already queued for this item".to_string()));
+            return Err((ErrorCode::Busy, "This wallpaper is already being optimized.".to_string()));
         }
         return Ok(());
     }
@@ -2463,7 +2462,7 @@ impl App {
             destinations.push(Destination {
                 target: ApplyTarget::Default,
                 ticket,
-                label: self.strings.get("Default for Unassigned Displays and Desktops"),
+                label: self.strings.get("Default Wallpaper"),
                 binding: default_binding,
                 inherits_playlist: false,
             });
@@ -2490,14 +2489,14 @@ impl App {
         let destination = if protected {
             self.strings.get("Private wallpaper")
         } else if self.primary_direct_assignment() {
-            self.strings.get("Display assignment")
+            self.strings.get("Wallpaper of this display")
         } else {
             match target.as_ref().filter(|_| valid_active) {
                 Some(ApplyTarget::Default) => self.strings.get("Default Wallpaper"),
                 Some(ApplyTarget::Space { .. }) => {
                     self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
                 }
-                None => self.strings.get("Space identity unavailable; choose Default Wallpaper."),
+                None => self.strings.get("macOS does not name this desktop now. Choose Default Wallpaper."),
             }
         };
         let active = if protected {
@@ -2894,7 +2893,7 @@ impl App {
             && !self.is_staging()
             && self.library.legacy_scope_ambiguous(space)
         {
-            return Err(Response::err(ErrorCode::NotFound, "No such desktop Space."));
+            return Err(Response::err(ErrorCode::NotFound, "No such desktop."));
         }
         Ok(())
     }
@@ -2908,8 +2907,26 @@ impl App {
         };
     }
 
+    pub fn optimize_failure(&self, item: ItemId) -> Option<String> {
+        return match self.optimize.status(item)? {
+            optimize::JobState::Failed { reason } => Some(reason),
+            _ => None,
+        };
+    }
+
+    /// Everything that is on its way, from links and from the Workshop.
+    pub fn stop_downloads(&self) {
+        self.pending_downloads.stop(|| {
+            self.downloads.stop();
+            for job in self.workshop_jobs().into_iter().filter(|job| job.state.is_active()) {
+                self.workshop.cancel(&job.id);
+            }
+        });
+        crate::ui::changed();
+    }
+
     pub fn preparing_downloads(&self) -> usize {
-        return self.preparing_downloads;
+        return self.pending_downloads.count();
     }
 
     pub fn download_progress(&self) -> Vec<download::JobReport> {
@@ -3062,6 +3079,9 @@ impl App {
         self.paused = paused;
         self.restart_rotation();
         self.reapply();
+        // A still picture has the same status either way, the buttons do not.
+        self.sync_menu();
+        crate::ui::changed();
         return ok(&self.state());
     }
 
@@ -3102,21 +3122,19 @@ impl App {
             let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
-            let reason = entry.optimize_reason.clone();
             let external = entry.is_external();
             if !self.source_ready(id) {
                 if external {
                     return Response::err(
                         ErrorCode::Media,
-                        "Referenced file is unavailable or has changed. Relink it to continue.",
+                        "The original file is missing or has changed. Choose it again with “Relink…”.",
                     );
                 }
-                let reason =
-                    reason.unwrap_or_else(|| "media is unavailable or not playable until optimized".to_string());
-                return Response::err(ErrorCode::Media, reason);
+                return Response::err(ErrorCode::Media, NOT_CONVERTED);
             }
         }
         self.apply_target(item, target);
+        self.replace_own_wallpaper(target, everywhere);
         if everywhere {
             for assignment in self.library.placement.spaces.values_mut() {
                 assignment.item = None;
@@ -3138,18 +3156,36 @@ impl App {
         }));
     }
 
+    /// One wallpaper for the desktop and the Lock Screen, saved together.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_both_checked(
         &mut self,
-        _id: ItemId,
-        _target: &ApplyTarget,
-        _everywhere: bool,
-        _time: Option<f32>,
-        _expected_path: Option<&str>,
-        _expected_modified: Option<std::time::SystemTime>,
-        _transition: Option<&proto::Transition>,
+        id: ItemId,
+        target: &ApplyTarget,
+        everywhere: bool,
+        time: Option<f32>,
+        expected_path: Option<&str>,
+        expected_modified: Option<std::time::SystemTime>,
+        transition: Option<&proto::Transition>,
     ) -> Response {
-        self.staging_forbidden().unwrap_or_else(native_lock_unavailable)
+        if let Some(error) = self.staging_forbidden().or_else(|| self.storage_guard()) {
+            return error;
+        }
+        let lock = match self.lock_assignment(id, time, expected_path, expected_modified) {
+            Ok(lock) => lock,
+            Err(response) => return response,
+        };
+        let before = self.library.placement.lock.replace(lock);
+        let mut response = self.apply(Some(&id.to_string()), target, everywhere, transition);
+        let proto::ResponseBody::Ok { data } = &mut response.body else {
+            self.library.placement.lock = before;
+            return response;
+        };
+        data["lock"] = serde_json::json!(lock.item);
+        data["time"] = serde_json::json!(lock.time);
+        self.invalidate_lock_image_intent();
+        self.show_lock_screen();
+        response
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -3265,55 +3301,35 @@ impl App {
         return Ok(id);
     }
 
-    pub(super) fn set_local_lock_preview(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
-        if let Some(error) = self.staging_forbidden() {
-            return error;
-        }
-        if let Some(error) = self.storage_guard() {
-            return error;
-        }
-        let assignment = if let Some((item, time)) = lock {
-            if !self.unlocked && self.library.is_private_id(item) {
-                return Response::err(ErrorCode::Locked, LOCKED);
-            }
-            if !self.source_path_available(item) {
-                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
-            }
-            let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
-                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-            };
-            if !entry.is_playable() {
-                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
-            }
-            let time = match checked_lock_time(entry, time.unwrap_or(entry.still_time)) {
-                Ok(value) => value,
-                Err(error) => return Response::err(ErrorCode::Invalid, error),
-            };
-            Some(LockAssignment { item, time })
-        } else {
-            None
-        };
-        let next = local_lock_candidate(&self.library, assignment);
+    /// Saves what the Lock Screen shows. Without a wallpaper of its own it follows the desktop.
+    pub(super) fn save_lock_screen(&mut self, lock: Option<LockAssignment>) -> Response {
+        let next = lock_candidate(&self.library, lock);
         if let Err(error) = self.commit_candidate(&next) {
             return Response::err(
                 ErrorCode::Internal,
                 if error.replaced || self.persistence.recovery_required() {
                     persistence::RECOVERY_REQUIRED
                 } else {
-                    "Cannot save the local Lock Screen preview; the previous preview was retained."
+                    "Cannot save the Lock Screen wallpaper; the previous one was kept."
                 },
             );
         }
         self.library = next;
         self.invalidate_lock_image_intent();
-        // The stored desired frame is preview metadata only. In particular,
-        // do not refresh the desktop, render a native still, rotate or reapply.
-        crate::ui::changed();
-        if let Some(lock) = assignment {
-            ok(&serde_json::json!({"local-preview":lock.item,"time":lock.time,"native-applied":false}))
-        } else {
-            ok(&serde_json::json!({"local-preview":null,"native-applied":false}))
+        self.show_lock_screen();
+        ok(&serde_json::json!({ "lock": lock.map(|lock| lock.item), "time": lock.map(|lock| lock.time) }))
+    }
+
+    /// Gives macOS the picture for the Lock Screen after the choice has changed.
+    pub(super) fn show_lock_screen(&mut self) {
+        if !self.storage_busy() {
+            self.engine.refresh_desktop(&self.library, false);
+            self.refresh_active_references();
         }
+        if self.library.lock_screen().is_some() && self.keeps_macos_wallpaper() {
+            crate::ui::offer_replacement();
+        }
+        crate::ui::changed();
     }
 
     pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> Response {
@@ -3459,7 +3475,7 @@ impl App {
         if self.library.items.iter().find(|entry| entry.id == id).is_some_and(|entry| {
             !entry.properties.is_empty() && self.paths.managed_item_path(entry, self.library.visibility(entry)).is_err()
         }) {
-            return Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.");
+            return Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.");
         }
         self.pending_property_assets.retain(|(item, _), _| *item != id);
         let (volume, speed) = (self.settings.volume, self.settings.speed);
@@ -3500,7 +3516,7 @@ impl App {
         let path = self
             .paths
             .managed_item_path(entry, self.library.visibility(entry))
-            .map_err(|_| Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."))?;
+            .map_err(|_| Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."))?;
         let cover = bundle::cover(&path);
         let mut project = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?.project;
         project.translate(i18n::code());
@@ -3558,7 +3574,7 @@ impl App {
         let folder = self
             .paths
             .managed_item_path(entry, visibility)
-            .map_err(|_| Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path."))?;
+            .map_err(|_| Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."))?;
         if let Some(source) = source {
             if let Some(error) = self.media_mutation_guard() {
                 return Err(error);
@@ -3881,7 +3897,19 @@ impl App {
             Request::Apply { item, target, transition } => {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
-            Request::ApplyBoth { .. } | Request::LockFollowDesktop => native_lock_unavailable(),
+            Request::ApplyBoth { item, target, everywhere, time, transition } => {
+                let id = parse_item(item)?;
+                let path = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| entry.path.clone())
+                    .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+                let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+                self.apply_both_checked(id, target, *everywhere, *time, Some(&path), modified, transition.as_ref())
+            }
+            Request::LockFollowDesktop => self.set_lock_screen(None, None, None, None),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
             Request::Previous { transition } => self.select(Selection::Previous, transition.as_ref()),
             Request::Random { transition } => self.select(Selection::Random, transition.as_ref()),
@@ -4129,18 +4157,13 @@ impl App {
             return;
         }
         self.item_hotkey_failures.clear();
-        let bound: Vec<(ItemId, KeyCombo, proto::HotkeyScope)> = self
+        let bound: Vec<(ItemId, KeyCombo)> = self
             .library
             .items
             .iter()
-            .filter_map(|item| item.hotkey.as_ref().map(|hotkey| (item.id, hotkey.combo.clone(), hotkey.scope)))
+            .filter_map(|item| item.hotkey.as_ref().map(|hotkey| (item.id, hotkey.combo.clone())))
             .collect();
-        for (item, combo, scope) in bound {
-            if !desktop_shortcut_supported(scope) {
-                self.hotkeys.unregister_item(item);
-                self.item_hotkey_failures.insert(item, NATIVE_LOCK_UNAVAILABLE.into());
-                continue;
-            }
+        for (item, combo) in bound {
             if let Err(error) = self.hotkeys.register_item(item, &combo) {
                 self.item_hotkey_failures.insert(item, register_message(error));
             }
@@ -4170,10 +4193,6 @@ impl App {
             self.persist_library();
             return ok(&serde_json::json!({ "item": item.to_string(), "combo": null }));
         };
-        if !desktop_shortcut_supported(scope) {
-            return native_lock_unavailable();
-        }
-        let scope = proto::HotkeyScope::Desktop;
         let combo = match hotkey::parse(text) {
             Ok(combo) => combo,
             Err(error) => return Response::err(ErrorCode::Invalid, error.to_string()),
@@ -4236,13 +4255,10 @@ impl App {
 
     fn register_item_hotkeys_for(&mut self, item: ItemId) {
         let combo = self.library.items.iter().find(|entry| entry.id == item).and_then(|entry| entry.hotkey.clone());
-        if let Some(bound) = combo {
-            if !desktop_shortcut_supported(bound.scope) {
-                self.hotkeys.unregister_item(item);
-                self.item_hotkey_failures.insert(item, NATIVE_LOCK_UNAVAILABLE.into());
-            } else if let Err(error) = self.hotkeys.register_item(item, &bound.combo) {
-                self.item_hotkey_failures.insert(item, register_message(error));
-            }
+        if let Some(bound) = combo
+            && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
+        {
+            self.item_hotkey_failures.insert(item, register_message(error));
         }
     }
 
@@ -4257,22 +4273,36 @@ impl App {
             return;
         }
         let Some(scope) = entry.hotkey.as_ref().map(|binding| binding.scope) else { return };
-        // A stale callback or an ambiguous old Space is not an assignment.
-        let Some(target) = self.current_target() else { return };
-        if !desktop_shortcut_supported(scope)
-            || self.validate_primary_target(&target, false).is_err()
-            || !self.source_ready(item)
-        {
+        if !self.source_ready(item) {
             return;
         }
-        let back = self.showing_raw() == Some(item);
-        let Some(desktop) = desktop_hotkey_move(scope, back, self.library.placement.shortcut_back) else {
+        let placement = &self.library.placement;
+        let plan = hotkey_toggle(
+            scope,
+            self.showing_raw() == Some(item),
+            self.library.lock_screen().is_some_and(|lock| lock.item == item),
+            placement.shortcut_back,
+            placement.shortcut_lock_back,
+        );
+        if let Some(step) = plan.desktop {
+            self.toggle_desktop(item, step);
+        }
+        if let Some(step) = plan.lock {
+            self.toggle_lock_screen(item, step);
+        }
+    }
+
+    fn toggle_desktop(&mut self, item: ItemId, step: DesktopMove) {
+        // A stale callback or an ambiguous old Space is not an assignment.
+        let Some(target) = self.current_target() else { return };
+        if self.validate_primary_target(&target, false).is_err() {
             return;
-        };
+        }
+        let back = step != DesktopMove::Show;
         if !back {
             self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
         }
-        let next = desktop.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
+        let next = step.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
         if next.is_some_and(|id| !self.unlocked && self.library.is_private_id(id)) {
             return;
         }
@@ -4282,6 +4312,25 @@ impl App {
             self.reapply();
             self.restart_rotation_for(&target);
         }
+    }
+
+    fn toggle_lock_screen(&mut self, item: ItemId, step: LockMove) {
+        let next = match step {
+            LockMove::Show => {
+                let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else { return };
+                if self.library.is_private(entry) {
+                    return;
+                }
+                let time = references::normalized_sample_time(entry.kind, entry.duration, entry.still_time);
+                self.library.placement.shortcut_lock_back =
+                    self.library.placement.lock.filter(|current| current.item != item);
+                Some(LockAssignment { item, time })
+            }
+            LockMove::Back(previous) => {
+                previous.filter(|lock| self.library.items.iter().any(|entry| entry.id == lock.item))
+            }
+        };
+        let _ = self.save_lock_screen(next);
     }
 
     fn showing_raw(&self) -> Option<ItemId> {
@@ -4652,20 +4701,38 @@ impl DesktopMove {
     }
 }
 
-fn desktop_shortcut_supported(scope: proto::HotkeyScope) -> bool {
-    matches!(scope, proto::HotkeyScope::Desktop | proto::HotkeyScope::Both)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LockMove {
+    Show,
+    Back(Option<LockAssignment>),
 }
 
-fn desktop_hotkey_move(
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Toggle {
+    desktop: Option<DesktopMove>,
+    lock: Option<LockMove>,
+}
+
+/// What a press of a wallpaper's own shortcut changes. With both screens the desktop decides the direction, and a Lock
+/// Screen that shows something else in the meantime is left alone on the way back.
+fn hotkey_toggle(
     scope: proto::HotkeyScope,
     on_desktop: bool,
+    on_lock: bool,
     desktop_back: Option<ItemId>,
-) -> Option<DesktopMove> {
-    desktop_shortcut_supported(scope).then_some(if on_desktop {
-        DesktopMove::Back(desktop_back)
-    } else {
-        DesktopMove::Show
-    })
+    lock_back: Option<LockAssignment>,
+) -> Toggle {
+    let desktop = if on_desktop { DesktopMove::Back(desktop_back) } else { DesktopMove::Show };
+    let lock = if on_lock { LockMove::Back(lock_back) } else { LockMove::Show };
+    match scope {
+        proto::HotkeyScope::Desktop => Toggle { desktop: Some(desktop), lock: None },
+        proto::HotkeyScope::Lock => Toggle { desktop: None, lock: Some(lock) },
+        proto::HotkeyScope::Both => Toggle {
+            desktop: Some(desktop),
+            // An unchanged Lock Screen keeps its chosen frame and its return destination.
+            lock: (on_desktop == on_lock).then_some(lock),
+        },
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4938,17 +5005,16 @@ fn test_unlocked() -> bool {
     return false;
 }
 
-async fn resolve_download(
+async fn download_spec(
     url: &str,
     consent: bool,
     paths: &Paths,
     policy: probe::Policy,
     height: u32,
     av1_hw: bool,
-    queue: &download::Queue,
-) -> Result<String, (ErrorCode, String)> {
+) -> Result<download::Spec, (ErrorCode, String)> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err((ErrorCode::Invalid, "invalid url".to_string()));
+        return Err((ErrorCode::Invalid, "Paste a link that begins with http:// or https://.".to_string()));
     }
     let tools_dir = paths.tools_dir();
     let yt_dlp = require_tool(tools::ToolKind::YtDlp, &tools_dir, consent).await?;
@@ -4958,7 +5024,7 @@ async fn resolve_download(
         None if consent => tools::install(tools::ToolKind::Deno, &tools_dir).await.ok(),
         None => None,
     };
-    let spec = download::Spec {
+    return Ok(download::Spec {
         url: url.to_string(),
         yt_dlp,
         ffmpeg,
@@ -4969,8 +5035,7 @@ async fn resolve_download(
         policy,
         height,
         av1_hw,
-    };
-    return Ok(queue.enqueue(spec));
+    });
 }
 
 fn may_download(spec: &steam::Spec, consent: bool) -> Result<(), Response> {
@@ -5029,11 +5094,17 @@ mod tests {
         );
         assert_eq!(
             super::unavailable_legacy_selection(false, || true),
-            proto::Response::err(proto::ErrorCode::Busy, "This display assignment has no playlist controls.")
+            proto::Response::err(
+                proto::ErrorCode::Busy,
+                "This display has a wallpaper of its own, so there is nothing to switch."
+            )
         );
         assert_eq!(
             super::unavailable_legacy_selection(false, || false),
-            proto::Response::err(proto::ErrorCode::Busy, "Space identity unavailable; choose Default Wallpaper.")
+            proto::Response::err(
+                proto::ErrorCode::Busy,
+                "macOS does not name this desktop now. Choose Default Wallpaper."
+            )
         );
     }
 
@@ -5193,7 +5264,7 @@ mod tests {
         assert!(primary_target_admission(&for_space("one"), false, &[]).is_err());
     }
     #[test]
-    fn local_lock_preview_candidate_does_not_change_any_desktop_intent() {
+    fn a_choice_for_the_lock_screen_does_not_change_any_desktop() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
         let list = Uuid::new_v4();
@@ -5205,17 +5276,14 @@ mod tests {
         lib.placement.safe_default = Some(a);
         lib.placement.shortcut_back = Some(a);
         lib.placement.shortcut_lock_back = Some(LockAssignment { item: a, time: 0.0 });
-        let new_local = Some(LockAssignment { item: b, time: 2.0 });
-        let edited = local_lock_candidate(&lib, new_local);
+        let chosen = Some(LockAssignment { item: b, time: 2.0 });
+        let edited = lock_candidate(&lib, chosen);
         let mut expected = lib.clone();
-        expected.placement.lock = new_local;
+        expected.placement.lock = chosen;
         assert_eq!(edited, expected);
         let mut cleared = lib.clone();
         cleared.placement.lock = None;
-        assert_eq!(local_lock_candidate(&edited, None), cleared);
-        assert!(
-            matches!(native_lock_unavailable().body, proto::ResponseBody::Err(error) if error.code == ErrorCode::NotImplemented)
-        );
+        assert_eq!(lock_candidate(&edited, None), cleared);
     }
 
     #[test]
@@ -5237,28 +5305,42 @@ mod tests {
     fn desktop_shortcut_switches_to_the_wallpaper_and_back() {
         let previous = Uuid::new_v4();
         let item = Uuid::new_v4();
-        let first = desktop_hotkey_move(HotkeyScope::Desktop, false, None);
-        assert_eq!(first, Some(DesktopMove::Show));
-        assert_eq!(first.map(|step| step.resolve(item)), Some(Some(item)));
-        assert_eq!(
-            desktop_hotkey_move(HotkeyScope::Desktop, true, Some(previous)).map(|step| step.resolve(item)),
-            Some(Some(previous))
-        );
-        assert_eq!(desktop_hotkey_move(HotkeyScope::Desktop, true, None).map(|step| step.resolve(item)), Some(None));
+        let first = hotkey_toggle(HotkeyScope::Desktop, false, false, None, None);
+        assert_eq!(first, Toggle { desktop: Some(DesktopMove::Show), lock: None });
+        assert_eq!(first.desktop.map(|step| step.resolve(item)), Some(Some(item)));
+        let second = hotkey_toggle(HotkeyScope::Desktop, true, true, Some(previous), None);
+        assert_eq!(second.desktop.map(|step| step.resolve(item)), Some(Some(previous)));
+        assert_eq!(second.lock, None);
+        let nowhere = hotkey_toggle(HotkeyScope::Desktop, true, false, None, None);
+        assert_eq!(nowhere.desktop.map(|step| step.resolve(item)), Some(None));
     }
 
     #[test]
-    fn both_shortcuts_retain_the_desktop_half_without_a_lock_screen_setter() {
-        assert!(!desktop_shortcut_supported(HotkeyScope::Lock));
+    fn a_lock_screen_shortcut_brings_the_previous_lock_screen_back() {
+        let previous = Some(LockAssignment { item: Uuid::new_v4(), time: 3.0 });
         for on_desktop in [false, true] {
-            for back in [None, Some(Uuid::new_v4())] {
-                assert_eq!(desktop_hotkey_move(HotkeyScope::Lock, on_desktop, back), None);
-                assert_eq!(
-                    desktop_hotkey_move(HotkeyScope::Both, on_desktop, back),
-                    desktop_hotkey_move(HotkeyScope::Desktop, on_desktop, back)
-                );
+            let show = hotkey_toggle(HotkeyScope::Lock, on_desktop, false, None, previous);
+            assert_eq!(show, Toggle { desktop: None, lock: Some(LockMove::Show) });
+            for back in [previous, None] {
+                let second = hotkey_toggle(HotkeyScope::Lock, on_desktop, true, None, back);
+                assert_eq!(second, Toggle { desktop: None, lock: Some(LockMove::Back(back)) });
             }
         }
+    }
+
+    #[test]
+    fn with_both_screens_the_desktop_decides_the_direction() {
+        let show = hotkey_toggle(HotkeyScope::Both, false, false, None, None);
+        assert_eq!(show, Toggle { desktop: Some(DesktopMove::Show), lock: Some(LockMove::Show) });
+        // The user changed just the desktop. Catching it up must not reset the existing lock frame or its history.
+        let prior = Some(LockAssignment { item: Uuid::new_v4(), time: 4.5 });
+        let catch_up = hotkey_toggle(HotkeyScope::Both, false, true, None, prior);
+        assert_eq!(catch_up, Toggle { desktop: Some(DesktopMove::Show), lock: None });
+        assert_eq!(hotkey_toggle(HotkeyScope::Both, true, true, None, prior).lock, Some(LockMove::Back(prior)));
+        let back = hotkey_toggle(HotkeyScope::Both, true, true, None, None);
+        assert_eq!(back, Toggle { desktop: Some(DesktopMove::Back(None)), lock: Some(LockMove::Back(None)) });
+        let other = hotkey_toggle(HotkeyScope::Both, true, false, None, None);
+        assert_eq!(other.lock, None, "a Lock Screen that shows something else is left alone");
     }
 
     #[test]
@@ -5376,7 +5458,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_lock_preview_records_round_trip_but_only_desktop_shortcut_can_restore() {
+    fn a_shortcut_finds_both_earlier_screens_after_a_restart() {
         let (before, shortcut) = (Uuid::new_v4(), Uuid::new_v4());
         let earlier_lock = LockAssignment { item: before, time: 2.0 };
         let mut library = Library::default();
@@ -5386,12 +5468,15 @@ mod tests {
         library.placement.shortcut_lock_back = Some(earlier_lock);
         let restarted: Library = serde_json::from_str(&serde_json::to_string(&library).expect("save")).expect("load");
         assert_eq!(restarted, library);
-        assert_eq!(desktop_hotkey_move(HotkeyScope::Lock, true, restarted.placement.shortcut_back), None);
-        assert_eq!(
-            desktop_hotkey_move(HotkeyScope::Desktop, true, restarted.placement.shortcut_back)
-                .map(|step| step.resolve(shortcut)),
-            Some(Some(before))
+        let back = hotkey_toggle(
+            HotkeyScope::Both,
+            true,
+            true,
+            restarted.placement.shortcut_back,
+            restarted.placement.shortcut_lock_back,
         );
+        assert_eq!(back.desktop.map(|step| step.resolve(shortcut)), Some(Some(before)));
+        assert_eq!(back.lock, Some(LockMove::Back(Some(earlier_lock))));
         let empty = serde_json::to_string(&Library::default()).expect("save");
         assert!(!empty.contains("shortcut"), "{empty}");
         let older: Library = serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("older");
@@ -5400,5 +5485,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "app/app_lock_local_stress.rs"]
-mod app_lock_local_stress;
+#[path = "app/app_lock_stress.rs"]
+mod app_lock_stress;

@@ -140,7 +140,7 @@ impl Purpose {
             return Err(INVALID_URL.into());
         }
         if !(200..300).contains(&status) {
-            return Err(format!("the server answered with status {status}"));
+            return Err(format!("the server answered with an error: {status}"));
         }
         if length < -1 {
             return Err(INVALID_TYPE.into());
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(browse.check_response(IMAGE, 200, 200, Some("text/html")), Err(INVALID_URL.into()));
         assert_eq!(
             browse.check_response(BROWSE_URL, 404, 200, Some("text/html")),
-            Err("the server answered with status 404".into())
+            Err("the server answered with an error: 404".into())
         );
         assert_eq!(
             browse.check_response(BROWSE_URL, 200, i64::try_from(browse.limit()).unwrap() + 1, Some("text/html")),

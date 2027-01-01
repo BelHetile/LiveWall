@@ -408,6 +408,29 @@ impl PlaylistSchedule {
         Ok(())
     }
 
+    /// A day or a week that is empty or still divided equally between the wallpapers is divided again when more are
+    /// added. Otherwise a new one would be in the playlist and never be shown.
+    fn divided_again(&self, before: &[ItemId], after: &[ItemId]) -> Option<Self> {
+        if after.len() <= before.len() {
+            return None;
+        }
+        let equally_divided = |slots: &[DailySlot]| {
+            slots.len() == before.len()
+                && slots.iter().zip(before).enumerate().all(|(index, (slot, item))| {
+                    slot.item == *item && slot.start_minute == equal_start(index, slots.len())
+                })
+        };
+        match self {
+            Self::Daily { slots } if slots.is_empty() || equally_divided(slots) => {
+                Some(Self::Daily { slots: equal_daily_slots(after).ok()? })
+            }
+            Self::Weekly { days } if *days == [None; 7] || *days == repeat_weekly_days(before) => {
+                Some(Self::Weekly { days: repeat_weekly_days(after) })
+            }
+            _ => None,
+        }
+    }
+
     /// Keep surviving slot identities/boundaries. Removing a middle segment
     /// extends the prior one; removing the first shifts the next to midnight.
     /// Empty schedules remain explicit and never fall into the timer mode.
@@ -464,6 +487,21 @@ impl PlaylistSchedule {
     }
 }
 
+/// Nearest five-minute position for dragging a border between its neighbours.
+pub fn dragged_daily_minute(previous: u16, next: u16, wanted: u16) -> Option<u16> {
+    const STEP: u16 = 5;
+    if previous >= next || next > 1440 {
+        return None;
+    }
+    let first = (previous / STEP + 1) * STEP;
+    let last = (next - 1) / STEP * STEP;
+    (first <= last).then(|| ((wanted.min(next) + STEP / 2) / STEP * STEP).clamp(first, last))
+}
+
+fn equal_start(index: usize, count: usize) -> u16 {
+    u16::try_from(index * MAX_DAILY_SLOTS / count).unwrap_or_default()
+}
+
 /// Equal adjacent whole-minute segments of the 24-hour day. Each new
 /// segment gets its own stable identity even when wallpapers are repeated.
 pub fn equal_daily_slots(items: &[ItemId]) -> Result<Vec<DailySlot>, PlaylistError> {
@@ -472,7 +510,7 @@ pub fn equal_daily_slots(items: &[ItemId]) -> Result<Vec<DailySlot>, PlaylistErr
     }
     let mut slots = Vec::with_capacity(items.len());
     for (index, item) in items.iter().copied().enumerate() {
-        let minute = u16::try_from(index * MAX_DAILY_SLOTS / items.len()).unwrap_or_default();
+        let minute = equal_start(index, items.len());
         slots.push(DailySlot { id: Uuid::new_v4(), start_minute: minute, item });
     }
     Ok(slots)
@@ -588,9 +626,7 @@ impl Playlist {
 
     fn apply_options(&mut self, edit: PlaylistEdit) -> Result<(), PlaylistError> {
         if edit.clear_transition && edit.transition.is_some() {
-            return Err(PlaylistError::Invalid(
-                "Choose a playlist transition or inherit the global transition, not both.",
-            ));
+            return Err(PlaylistError::Invalid("Choose a transition for the playlist or the general one, not both."));
         }
         if edit.clear_hotkey && edit.hotkey.is_some() {
             return Err(PlaylistError::Invalid("Set or clear the playlist shortcut, not both."));
@@ -654,7 +690,7 @@ pub struct Assignment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-/// Persisted local desired Lock Screen preview, not native system assignment proof.
+/// The wallpaper and the moment of it that the Lock Screen shows.
 pub struct LockAssignment {
     pub item: ItemId,
     #[serde(default)]
@@ -735,6 +771,11 @@ impl Library {
 
     pub fn is_private_id(&self, id: ItemId) -> bool {
         return self.items.iter().find(|item| item.id == id).is_some_and(|item| self.is_private(item));
+    }
+
+    /// The wallpaper chosen for the Lock Screen. A private one is never shown there, so it follows the desktop then.
+    pub fn lock_screen(&self) -> Option<LockAssignment> {
+        self.placement.lock.filter(|lock| !self.is_private_id(lock.item))
     }
 
     pub fn playlist(&self, id: PlaylistId) -> Option<&Playlist> {
@@ -866,6 +907,12 @@ impl Library {
         }
         if let Some(items) = edit.items.take() {
             replacement.items = self.validated_members(items)?;
+            if edit.schedule.is_none()
+                && let Some(schedule) = original.schedule.divided_again(&original.items, &replacement.items)
+                && self.check_schedule_capacity(Some(id), schedule.daily_slot_count()).is_ok()
+            {
+                replacement.schedule = schedule;
+            }
         }
         if let Some(interval) = edit.interval_minutes {
             replacement.interval_minutes = playlist_interval(interval)?;
@@ -927,17 +974,6 @@ impl Library {
             }
         }
         changed | self.reconcile_playlist_assignments()
-    }
-
-    pub fn migrate_shortcut_scopes(&mut self) -> bool {
-        let mut changed = false;
-        for binding in self.items.iter_mut().filter_map(|item| item.hotkey.as_mut()) {
-            if binding.scope == HotkeyScope::Both {
-                binding.scope = HotkeyScope::Desktop;
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Repair only playlist-specific data loaded from disk. Legacy assignments
@@ -1221,14 +1257,14 @@ impl Style {
         if name.is_empty() {
             return Err("a style needs a name".to_string());
         }
-        let colour = |value: &str| {
+        let color = |value: &str| {
             let hex = value.trim().trim_start_matches('#');
             if hex.len() == 6 && hex.chars().all(|character| character.is_ascii_hexdigit()) {
                 return Ok(format!("#{}", hex.to_ascii_uppercase()));
             }
-            return Err(format!("“{value}” is not a #RRGGBB colour"));
+            return Err(format!("“{value}” is not a #RRGGBB color"));
         };
-        return Ok(Self { name: name.chars().take(40).collect(), accent: colour(accent)?, canvas: colour(canvas)? });
+        return Ok(Self { name: name.chars().take(40).collect(), accent: color(accent)?, canvas: color(canvas)? });
     }
 
     pub fn export(&self) -> String {
@@ -2158,6 +2194,135 @@ mod tests {
     }
 
     #[test]
+    fn added_wallpapers_join_a_schedule_that_nobody_has_changed() {
+        let (mut library, items) = playlist_fixture(4);
+        let [a, b, c, d] = [items[0], items[1], items[2], items[3]];
+        let add = |library: &mut Library, id, items: &[ItemId]| {
+            let edit = PlaylistEdit { items: Some(items.to_vec()), ..PlaylistEdit::default() };
+            library.edit_playlist(id, None, edit).unwrap();
+            library.playlist(id).unwrap().schedule.clone()
+        };
+        let parts = |schedule: &PlaylistSchedule| match schedule {
+            PlaylistSchedule::Daily { slots } => slots.iter().map(|slot| (slot.start_minute, slot.item)).collect(),
+            _ => Vec::new(),
+        };
+        let empty = PlaylistEdit {
+            schedule: Some(PlaylistSchedule::Daily { slots: Vec::new() }),
+            ..playlist_edit("Daily", Vec::new())
+        };
+        let daily = library.create_playlist(empty).unwrap();
+        assert_eq!(parts(&add(&mut library, daily, &[a])), [(0, a)]);
+        assert_eq!(parts(&add(&mut library, daily, &[a, b])), [(0, a), (720, b)]);
+        let schedule = add(&mut library, daily, &[a, b, c]);
+        assert_eq!(parts(&schedule), [(0, a), (480, b), (960, c)]);
+
+        // One border is moved: from now on only the user changes the day.
+        let PlaylistSchedule::Daily { mut slots } = schedule else { panic!("the kind of the schedule changed") };
+        slots[1].start_minute = 490;
+        let moved = PlaylistEdit { schedule: Some(PlaylistSchedule::Daily { slots }), ..PlaylistEdit::default() };
+        library.edit_playlist(daily, None, moved).unwrap();
+        assert_eq!(parts(&add(&mut library, daily, &[a, b, c, d])), [(0, a), (490, b), (960, c)]);
+        // Without any part there is nothing to keep.
+        let none = PlaylistEdit {
+            items: Some(vec![a]),
+            schedule: Some(PlaylistSchedule::Daily { slots: Vec::new() }),
+            ..PlaylistEdit::default()
+        };
+        library.edit_playlist(daily, None, none).unwrap();
+        assert_eq!(parts(&add(&mut library, daily, &[a, b])), [(0, a), (720, b)]);
+
+        let empty = PlaylistEdit {
+            schedule: Some(PlaylistSchedule::Weekly { days: [None; 7] }),
+            ..playlist_edit("Weekly", Vec::new())
+        };
+        let weekly = library.create_playlist(empty).unwrap();
+        let week = |items: &[ItemId]| PlaylistSchedule::Weekly { days: repeat_weekly_days(items) };
+        assert_eq!(add(&mut library, weekly, &[a]), week(&[a]));
+        assert_eq!(add(&mut library, weekly, &[a, b]), week(&[a, b]));
+        assert_eq!(
+            add(&mut library, weekly, &[b]),
+            PlaylistSchedule::Weekly { days: [None, Some(b), None, Some(b), None, Some(b), None] }
+        );
+        assert_eq!(
+            add(&mut library, weekly, &[b, c]),
+            PlaylistSchedule::Weekly { days: [None, Some(b), None, Some(b), None, Some(b), None] }
+        );
+    }
+
+    fn schedule_random() -> impl FnMut(u16) -> u16 {
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(0x3714_026a_u32, |s| s.parse().unwrap());
+        println!("reproduce with LIVEWALL_QA_SEED={seed}");
+        assert_ne!(seed, 0);
+        let mut state = seed;
+        move |bound: u16| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            u16::try_from(state % u32::from(bound)).unwrap()
+        }
+    }
+
+    #[test]
+    fn adding_members_only_redivides_empty_or_untouched_schedules() {
+        let mut random = schedule_random();
+        for run in 0..96 {
+            let count = if run == 0 { 1439 } else { 2 + usize::from(random(48)) };
+            let add = if run == 0 { 1 } else { 1 + usize::from(random(9)) };
+            let after: Vec<_> = (1..=count + add).map(|id| Uuid::from_u128(id as u128)).collect();
+            let before = &after[..count];
+            let mut original = equal_daily_slots(before).unwrap();
+            let kind = run % 3;
+            if kind == 1 {
+                original.clear();
+            } else if kind == 2 {
+                let at = usize::from(random(u16::try_from(count - 1).unwrap())) + 1;
+                original[at].start_minute -= 1;
+            }
+            let saved = PlaylistSchedule::Daily { slots: original };
+            let changed = saved.divided_again(before, &after);
+            if kind == 2 {
+                assert!(changed.is_none(), "custom day, run {run}");
+            } else {
+                let Some(PlaylistSchedule::Daily { slots }) = changed else { panic!("no day, run {run}") };
+                assert_eq!(slots.len(), after.len());
+                assert_eq!(slots.iter().map(|slot| slot.id).collect::<HashSet<_>>().len(), slots.len());
+                assert_eq!(slots[0].start_minute, 0);
+                assert!(slots.windows(2).all(|pair| pair[0].start_minute < pair[1].start_minute));
+                let schedule = PlaylistSchedule::Daily { slots };
+                for minute in 0..1440 {
+                    let owner = ((usize::from(minute) + 1) * after.len() - 1) / 1440;
+                    assert_eq!(schedule.calendar_slot(0, minute).unwrap().item, Some(after[owner]), "run {run}");
+                }
+            }
+
+            let mut days = std::array::from_fn(|day| Some(before[day % count]));
+            if kind == 1 {
+                days = [None; 7];
+            } else if kind == 2 {
+                days[usize::from(random(7))] = None;
+            }
+            let expected = (kind != 2)
+                .then(|| PlaylistSchedule::Weekly { days: std::array::from_fn(|day| Some(after[day % after.len()])) });
+            assert_eq!(PlaylistSchedule::Weekly { days }.divided_again(before, &after), expected, "week, run {run}");
+        }
+    }
+
+    #[test]
+    fn dragged_borders_match_the_nearest_legal_five_minute_mark() {
+        let mut random = schedule_random();
+        let mut samples = vec![(0, 900, 0), (0, 900, 1200), (1435, 1440, 1440), (3, 8, 4), (0, 1440, 1439)];
+        for _ in 0..2048 {
+            let previous = random(1439);
+            let next = previous + 2 + random(1439 - previous);
+            samples.push((previous, next, random(1441)));
+        }
+        for (previous, next, wanted) in samples {
+            let expected = (previous + 1..next).filter(|m| m % 5 == 0).min_by_key(|m| (m.abs_diff(wanted), *m));
+            assert_eq!(dragged_daily_minute(previous, next, wanted), expected, "{previous}..{next}, wanted {wanted}");
+        }
+    }
+
+    #[test]
     fn playlist_options_are_retained_by_mode_switches_and_explicit_clear_is_unambiguous() {
         let (mut library, items) = playlist_fixture(2);
         let id = library
@@ -2535,23 +2700,6 @@ mod tests {
         let before = settings.clone();
         assert!(apply_patch(&mut settings, &serde_json::json!({ "appearance": { "wallpaper_tint": "bad" } })).is_err());
         assert_eq!(settings, before);
-    }
-
-    #[test]
-    fn legacy_shortcut_scopes_are_migrated_only_once() {
-        let combo = KeyCombo::new("x", vec![proto::Modifier::Command]);
-        let mut library = Library::default();
-        for scope in [HotkeyScope::Lock, HotkeyScope::Both, HotkeyScope::Desktop] {
-            let item = Item { hotkey: Some(ItemHotkey { combo: combo.clone(), scope }), ..sample_item() };
-            library.items.push(item);
-        }
-        assert!(library.migrate_shortcut_scopes());
-        assert!(!library.migrate_shortcut_scopes());
-        let after_restart: Library = serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
-        let wanted = [HotkeyScope::Lock, HotkeyScope::Desktop, HotkeyScope::Desktop];
-        for (item, expected) in after_restart.items.iter().zip(wanted) {
-            assert!(item.hotkey.as_ref().is_some_and(|key| key.scope == expected && key.combo == combo));
-        }
     }
 
     #[test]

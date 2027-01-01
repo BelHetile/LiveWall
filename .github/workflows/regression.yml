@@ -95,7 +95,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
       - name: Native safe regression, no desktop E2Es or ignored tests
-        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --test dialogs --no-fail-fast -- --test-threads=1
 
       - name: Installer rollback fixtures (temporary fake bundles only)
         run: bash scripts/test-install.sh

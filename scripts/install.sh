@@ -370,7 +370,7 @@ install_bundle() (
         trap - EXIT INT TERM
         if [[ "$code" != 0 ]] && exists "$work"; then
             if ! recover_stage "$work" "$dest"; then
-                printf 'Previous installation retained; check %s before retrying.\n' "$work" >&2
+                printf 'The previous LiveWall is kept in %s.\n' "$work" >&2
             elif [[ -n "$was_running" && "$was_running" != stopped && "${live_app:-}" != "" \
                 && "$(app_id_or_absent "$dest")" == "$old_id" && "$(running_image)" == stopped ]] && validate_candidate "$live_app"; then
                 start_app "$live_app" || printf 'Open the restored LiveWall yourself.\n' >&2
@@ -387,23 +387,23 @@ install_bundle() (
     check_download && [[ "$(file_id "$source")" == "$source_id" && "$(app_id_or_absent "$dest")" == "$old_id" ]] \
         && record_state "$work" "$old_id" "$new_id" || fail "The installation changed while staging."
     was_running="$(running_image)" && live_app="$(target_to_quit "$parent" "$was_running")" || fail "Quit the other copy of LiveWall and try again."
-    quit_for_install "$live_app" "$work" || fail "Quit could not be verified; the previous app was not replaced."
+    quit_for_install "$live_app" "$work" || fail "LiveWall did not quit, so it was not replaced. Run the command again."
     [[ "$(running_image)" == stopped && "$(app_id_or_absent "$dest")" == "$old_id" && "$(file_id "$work/LiveWall.app")" == "$new_id" ]] \
         && validate_candidate "$work/LiveWall.app" || fail "The installation changed before publication."
     if [[ "$old_id" == absent ]]; then
         move_bundle exclusive "$work/LiveWall.app" "$dest"
     else
         move_bundle swap "$work/LiveWall.app" "$dest"
-    fi || fail "macOS could not publish the new app. No non-atomic replacement was attempted."
+    fi || fail "macOS did not let the installer put LiveWall into $parent. Allow the app you run this command in under System Settings > Privacy & Security > App Management and run it again."
     [[ "$(file_id "$dest")" == "$new_id" && "$(app_id_or_absent "$work/LiveWall.app")" == "$old_id" ]] \
         && validate_candidate "$dest" && [[ "$(bundle_seal "$dest")" == "$seal" ]] || fail "Cannot verify the published app."
     start_app "$dest" || fail "macOS could not start the new app."
-    deadline=$((SECONDS+15))
+    deadline=$((SECONDS+30))
     while ((SECONDS < deadline)); do
         if ready_at "$dest"; then published=1; break; fi
         /bin/sleep .25
     done
-    [[ "$published" == 1 ]] || fail "LiveWall did not finish starting. The previous app is retained until recovery is safe."
+    [[ "$published" == 1 ]] || fail "The new LiveWall did not start within 30 seconds."
     record_state "$work" "$old_id" "$new_id" complete && finish_stage "$work" "$stamp" "$old_id" || fail "LiveWall started, but $work could not be removed."
 )
 

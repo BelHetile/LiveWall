@@ -81,7 +81,7 @@ pub fn kind_for(extension: &str) -> Option<ItemKind> {
     return match extension.to_ascii_lowercase().as_str() {
         "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(ItemKind::Video),
         "gif" => Some(ItemKind::Gif),
-        "png" | "jpg" | "jpeg" | "heic" | "webp" | "tiff" | "bmp" => Some(ItemKind::Image),
+        "png" | "jpg" | "jpeg" | "heic" | "webp" | "tiff" | "tif" | "bmp" => Some(ItemKind::Image),
         bundle::PACKAGE => Some(ItemKind::Scene),
         _ => None,
     };
@@ -537,6 +537,7 @@ mod tests {
         assert_eq!(kind_for("GIF"), Some(ItemKind::Gif));
         assert_eq!(kind_for("png"), Some(ItemKind::Image));
         assert_eq!(kind_for("jpeg"), Some(ItemKind::Image));
+        assert_eq!(kind_for("TIF"), Some(ItemKind::Image));
         assert_eq!(kind_for("PKG"), Some(ItemKind::Scene));
         assert_eq!(kind_for("avi"), None);
         assert_eq!(kind_for("txt"), None);

@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::ui::inspector::slider_value::{number, slider_text, stepped};
 use crate::ui::palette::{Rgb, Theme};
-use crate::ui::widgets::{self, Weight};
+use crate::ui::widgets::{self, TextField, Weight};
 
 const NAME_WIDTH: CGFloat = 134.0;
 const SLIDER_WIDTH: CGFloat = 104.0;
@@ -30,7 +30,7 @@ enum Field {
     Slider(Retained<NSSlider>, Retained<NSTextField>),
     Color(Retained<NSColorWell>),
     Choice(Retained<NSPopUpButton>),
-    Text(Retained<NSTextField>),
+    Text(Retained<TextField>),
     Files { choose: Retained<NSButton>, clear: Retained<NSButton> },
 }
 
@@ -117,12 +117,9 @@ fn build(
             return (Field::Choice(popup), view);
         }
         Control::Text => {
-            let field = widgets::input(mtm, "", WIDE);
+            let field = TextField::new(mtm, WIDE);
             small(&field);
             wire(&field, tag, target);
-            if let Some(cell) = field.cell() {
-                cell.setSendsActionOnEndEditing(true);
-            }
             field.setContentCompressionResistancePriority_forOrientation(
                 750.0,
                 NSLayoutConstraintOrientation::Horizontal,
@@ -223,6 +220,10 @@ impl Knobs {
         let Field::Files { choose, clear } = field else { return None };
         return (std::ptr::eq(sender, &raw const **choose) || std::ptr::eq(sender, &raw const **clear))
             .then_some(property);
+    }
+
+    pub fn choosing_color(&self) -> bool {
+        return self.rows.iter().any(|(_, field)| matches!(field, Field::Color(well) if well.isActive()));
     }
 
     // A tag may be reused after an inspector rebuild. Only accept the actual current control.

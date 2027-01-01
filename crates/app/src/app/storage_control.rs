@@ -24,7 +24,8 @@ const PLAN_LIFETIME: Duration = Duration::from_mins(10);
 const BUSY: &str = "Wait for imports, downloads, conversion, and previews to finish before moving storage.";
 const FROZEN: &str = "Storage migration is in progress or requires restarting LiveWall.";
 const STALE: &str = "The storage plan expired or the library changed. Review a new plan.";
-const RECOVERY: &str = "Storage commit could not be fully synchronized. Close and reopen LiveWall; both media directories have been retained.";
+const RECOVERY: &str =
+    "The move could not be finished. Quit and reopen LiveWall. Both folders with the files are still there.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,7 +193,7 @@ impl StorageControl {
 fn signature(library: &Library) -> Result<[u8; 32], Response> {
     serde_json::to_vec(library)
         .map(|bytes| Sha256::digest(&bytes).into())
-        .map_err(|_| Response::err(ErrorCode::Internal, "Cannot verify the library manifest."))
+        .map_err(|_| Response::err(ErrorCode::Internal, "Cannot check the library."))
 }
 
 fn response_error(response: &Response) -> String {
@@ -265,7 +266,7 @@ impl App {
             && self.pending_property_copies == 0
             && self.pending_tool_installs == 0
             && self.reference_jobs_idle()
-            && self.preparing_downloads == 0
+            && self.preparing_downloads() == 0
             && self.rotating.is_empty()
             && self.pending_thumbnails.borrow().is_empty()
             && self.optimize.is_idle()
@@ -310,7 +311,7 @@ impl App {
     ) -> Result<(), (Response, oneshot::Sender<Response>)> {
         let fail = |response, reply| Err((response, reply));
         if self.storage.control.is_none() {
-            return fail(Response::err(ErrorCode::Internal, "Storage owner lock is unavailable."), reply);
+            return fail(Response::err(ErrorCode::Internal, "The library is in use. Try again."), reply);
         }
         if self.mutation_busy() || self.storage.phase == Phase::Planning || !self.storage_jobs_idle() {
             return fail(Response::err(ErrorCode::Busy, BUSY), reply);
@@ -390,24 +391,29 @@ impl App {
         }
         let Some(ready) = self.storage.ready.as_ref() else { return Response::err(ErrorCode::Invalid, STALE) };
         let Ok(current) = signature(&self.library) else {
-            return Response::err(ErrorCode::Internal, "Cannot verify the library manifest.");
+            return Response::err(ErrorCode::Internal, "Cannot check the library.");
         };
         if ready.plan.id() != id || !valid_plan(current, ready.signature, Instant::now(), ready.expires) {
             return Response::err(ErrorCode::Invalid, STALE);
         }
         let Some(control) = self.storage.control.as_ref() else {
-            return Response::err(ErrorCode::Internal, "Storage owner lock is unavailable.");
+            return Response::err(ErrorCode::Internal, "The library is in use. Try again.");
         };
         if control.verify().is_err() {
-            self.storage
-                .fail(Phase::RecoveryRequired, "LiveWall storage owner lock was replaced. Close and reopen LiveWall.");
+            self.storage.fail(
+                Phase::RecoveryRequired,
+                "Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.",
+            );
             self.hide_display_inventory();
             self.rotation.stop();
             self.stop_reference_checks();
             let _ = self.engine.quiesce_storage();
             self.nap.end();
             crate::ui::changed();
-            return Response::err(ErrorCode::Internal, "LiveWall storage owner lock was replaced.");
+            return Response::err(
+                ErrorCode::Internal,
+                "Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.",
+            );
         }
         let worker_control = Arc::clone(control);
         // Flush the old authoritative manifest with explicit error handling.
@@ -475,7 +481,7 @@ impl App {
             crate::ui::changed();
             return ok(&json!({"phase":"copying","cancelling":true}));
         }
-        Response::err(ErrorCode::Invalid, "No matching cancellable storage plan.")
+        Response::err(ErrorCode::Invalid, "There is no move to cancel.")
     }
 
     pub(super) fn storage_relocked(&mut self) {
@@ -529,7 +535,8 @@ impl App {
         let same = signature(&self.library).is_ok_and(|value| value == job.signature);
         if let Err(phase) = commit_preflight(owned, same) {
             if phase == Phase::RecoveryRequired {
-                self.storage.fail(phase, "LiveWall storage owner lock was replaced. Close and reopen LiveWall.");
+                self.storage
+                    .fail(phase, "Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.");
                 crate::ui::changed();
             } else {
                 self.storage.fail(phase, STALE);
@@ -553,14 +560,15 @@ impl App {
             .as_ref()
             .is_none_or(|root| root.owner != self.storage.owner || storage::validate_root(root).is_err())
         {
-            self.storage
-                .fail(Phase::Failed, "The ready media root could not be verified; the original library was retained.");
+            self.storage.fail(Phase::Failed, "The new folder could not be checked. The library stays where it was.");
             self.resume_storage();
             return;
         }
         if self.storage.control.as_ref().is_none_or(|lock| lock.verify().is_err()) {
-            self.storage
-                .fail(Phase::RecoveryRequired, "LiveWall storage owner lock was replaced. Close and reopen LiveWall.");
+            self.storage.fail(
+                Phase::RecoveryRequired,
+                "Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.",
+            );
             crate::ui::changed();
             return;
         }
@@ -594,7 +602,7 @@ impl App {
         {
             self.storage.fail(
                 Phase::RecoveryRequired,
-                "Configured storage is unavailable or its owner changed. Close and reopen LiveWall.",
+                "The folder with the wallpapers is not available now. Quit and reopen LiveWall.",
             );
             crate::ui::changed();
             return;

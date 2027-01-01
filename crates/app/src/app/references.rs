@@ -11,7 +11,7 @@ use proto::{ApplyTarget, ErrorCode, Response, ResponseBody};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{AddReport, App, Event, LOCKED, NO_SUCH_ITEM, ok, parse_item, post};
+use super::{AddReport, App, Event, LOCKED, NO_SUCH_ITEM, checked_lock_time, ok, parse_item, post};
 use crate::import::{self, ImportError, StagedReferences, StagedUserImport};
 use crate::media::thumb;
 use crate::model::{
@@ -23,7 +23,7 @@ use crate::platform::{cancel_timer, schedule_timer};
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 16;
 const MANAGED_ONLY: &str =
-    "Make a managed copy of this reference before changing its media or keeping it in a private folder.";
+    "Copy the file into LiveWall before changing the wallpaper or moving it into a private folder.";
 
 #[derive(Default)]
 pub(super) struct ReferenceWork {
@@ -220,7 +220,7 @@ fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>, sl
 }
 
 /// An inherited origin shares one candidate scan, not one scan per live
-/// window. Dormant assignments and local Lock preview/history are never
+/// window. Dormant assignments and the history of shortcuts are never
 /// hidden native demand. A sealed mixed list's members are not scanned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ReferenceScanOrigin {
@@ -277,7 +277,7 @@ fn reference_demand(
             demand.active.push(id);
         }
     };
-    for id in live_items {
+    for id in live_items.into_iter().chain(library.lock_screen().map(|lock| lock.item)) {
         add_active(&mut demand, id, true);
     }
     for target in targets {
@@ -767,7 +767,7 @@ impl App {
         if !consent {
             let _ = reply.send(Response::err(
                 ErrorCode::ConsentRequired,
-                "Confirm making a managed copy; the original stays where it is.",
+                "Confirm the copy into LiveWall. The original file stays where it is.",
             ));
             return;
         }
@@ -779,7 +779,8 @@ impl App {
             }
         };
         if !self.references.mutations.insert(old.id) {
-            let _ = reply.send(Response::err(ErrorCode::Busy, "A reference operation is already running."));
+            let _ = reply
+                .send(Response::err(ErrorCode::Busy, "Another file is still being copied. Wait until it is finished."));
             return;
         }
         let paths = self.paths.clone();
@@ -799,7 +800,8 @@ impl App {
             }
         };
         if !self.references.mutations.insert(old.id) {
-            let _ = reply.send(Response::err(ErrorCode::Busy, "A reference operation is already running."));
+            let _ = reply
+                .send(Response::err(ErrorCode::Busy, "Another file is still being copied. Wait until it is finished."));
             return;
         }
         let paths = self.paths.clone();
@@ -826,7 +828,7 @@ impl App {
             .cloned()
             .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
         let key = ReferenceKey::capture(&old)
-            .ok_or_else(|| Response::err(ErrorCode::Invalid, "This wallpaper is already managed."))?;
+            .ok_or_else(|| Response::err(ErrorCode::Invalid, "The file of this wallpaper is already in LiveWall."))?;
         if self.library.is_private(&old) {
             return Err(Response::err(ErrorCode::Invalid, MANAGED_ONLY));
         }
@@ -862,7 +864,7 @@ impl App {
             // Old public reference variants must not outlive a conversion which
             // could subsequently be placed in a private folder.
             thumb::discard_owned(&self.paths, Visibility::Public, old.id)
-                .map_err(|_| Response::err(ErrorCode::Internal, "Cannot clear reference artwork before conversion."))?;
+                .map_err(|_| Response::err(ErrorCode::Internal, "The file could not be copied now. Try again."))?;
             let report = staged
                 .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
                 .map_err(ImportError::response)?;
@@ -975,13 +977,13 @@ impl App {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         let Ok(path) = self.paths.managed_item_path(candidate, self.library.visibility(candidate)) else {
-            return Response::err(ErrorCode::Invalid, "Wallpaper is not at its verified managed path.");
+            return Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.");
         };
         let Some(item) = self.library.items.iter_mut().find(|item| item.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
         };
         if !item.kind.has_settings() || item.is_external() {
-            return Response::err(ErrorCode::Invalid, "This wallpaper has no author properties.");
+            return Response::err(ErrorCode::Invalid, "This wallpaper has no settings of its own");
         }
         let Ok(bundle) = scene::bundle::cover(&path) else {
             return Response::err(ErrorCode::Media, "Cannot read the author properties.");
@@ -1002,54 +1004,58 @@ impl App {
         ok(&json!({"item":id}))
     }
 
-    pub fn set_local_lock_preview_checked(
+    /// The wallpaper and the moment for the Lock Screen, if the wallpaper is still the one the user saw.
+    pub(super) fn lock_assignment(
+        &self,
+        id: ItemId,
+        time: Option<f32>,
+        expected_path: Option<&str>,
+        expected_modified: Option<SystemTime>,
+    ) -> Result<LockAssignment, Response> {
+        let private = self.library.is_private_id(id);
+        if !self.unlocked && private {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
+        }
+        let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
+        };
+        if private {
+            return Err(Response::err(ErrorCode::Invalid, "Private wallpapers are never shown on the Lock Screen."));
+        }
+        if !item.is_playable() || !self.source_path_available(id) {
+            return Err(Response::err(ErrorCode::Media, "Wallpaper media is unavailable."));
+        }
+        if expected_modified.is_none()
+            || expected_path != Some(item.path.as_str())
+            || std::fs::metadata(&item.path).and_then(|metadata| metadata.modified()).ok() != expected_modified
+        {
+            return Err(Response::err(ErrorCode::Invalid, "Wallpaper changed; choose the frame again."));
+        }
+        let time = time.unwrap_or_else(|| normalized_sample_time(item.kind, item.duration, item.still_time));
+        let time = checked_lock_time(item, time).map_err(|error| Response::err(ErrorCode::Invalid, error))?;
+        Ok(LockAssignment { item: id, time })
+    }
+
+    /// Shows a wallpaper on the Lock Screen. Without one it follows the desktop.
+    pub fn set_lock_screen(
         &mut self,
         id: Option<ItemId>,
         time: Option<f32>,
         expected_path: Option<&str>,
         expected_modified: Option<SystemTime>,
     ) -> Response {
-        if let Some(error) = self.staging_forbidden() {
+        if let Some(error) = self.staging_forbidden().or_else(|| self.storage_guard()) {
             return error;
         }
-        if let Some(error) = self.storage_guard() {
-            return error;
-        }
-        if let Some(id) = id {
-            if !self.unlocked && self.library.is_private_id(id) {
-                return Response::err(ErrorCode::Locked, LOCKED);
-            }
-            let Some(item) = self.library.items.iter().find(|item| item.id == id) else {
-                return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-            };
-            if !item.is_playable() || !self.source_path_available(id) {
-                return Response::err(ErrorCode::Media, "Wallpaper media is unavailable.");
-            }
-            if expected_modified.is_none()
-                || expected_path != Some(item.path.as_str())
-                || std::fs::metadata(&item.path).and_then(|metadata| metadata.modified()).ok() != expected_modified
-            {
-                return Response::err(ErrorCode::Invalid, "Wallpaper changed; choose the frame again.");
-            }
-            if let Some(time) = time
-                && (!time.is_finite()
-                    || time < 0.0
-                    || (matches!(item.kind, ItemKind::Video | ItemKind::Gif)
-                        && item.duration > 0.0
-                        && f64::from(time) >= item.duration))
-            {
-                return Response::err(ErrorCode::Invalid, "Select a valid frame within the wallpaper duration.");
-            }
-            self.references.lock_intent = None;
-            self.set_local_lock_preview(Some((id, time)))
-        } else {
-            self.references.lock_intent = None;
-            self.set_local_lock_preview(None)
+        let lock = id.map(|id| self.lock_assignment(id, time, expected_path, expected_modified)).transpose();
+        match lock {
+            Ok(lock) => self.save_lock_screen(lock),
+            Err(response) => response,
         }
     }
 
     pub fn lock_image_revision(&self) -> (Option<LockAssignment>, u64, Option<crate::model::MediaRoot>) {
-        (self.library.placement.lock, self.unlock_epoch, self.library.media_root.clone())
+        (self.library.lock_screen(), self.unlock_epoch, self.library.media_root.clone())
     }
 
     pub fn lock_image_pending(&self) -> bool {
@@ -1098,7 +1104,7 @@ impl App {
         self.paths.managed_item_path(item, self.library.visibility(item)).is_ok()
     }
 
-    pub fn import_local_lock_preview_image(&mut self, path: String) -> Response {
+    pub fn import_lock_image(&mut self, path: String) -> Response {
         if let Some(error) = self.staging_forbidden() {
             return error;
         }
@@ -1111,7 +1117,7 @@ impl App {
             return Response::err(ErrorCode::Invalid, "Choose a supported still image.");
         }
         if self.references.lock_intent.is_some() {
-            return Response::err(ErrorCode::Busy, "A local Lock Screen preview image is already being imported.");
+            return Response::err(ErrorCode::Busy, "A Lock Screen image is already being imported.");
         }
         let token = Uuid::new_v4();
         self.references.lock_intent = Some(token);
@@ -1143,10 +1149,7 @@ impl App {
         self.references.lock_intent = None;
         let result = (|| -> Result<(), Response> {
             if self.storage_guard().is_some() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
-                return Err(Response::err(
-                    ErrorCode::Invalid,
-                    "Local Lock Screen preview selection changed; import cancelled.",
-                ));
+                return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
             }
             let staged = staged.map_err(ImportError::response)?;
             if !staged.is_single_kind(ItemKind::Image) {
@@ -1166,8 +1169,7 @@ impl App {
             match self.commit_candidate(&next) {
                 Ok(()) => {
                     self.library = next;
-                    // Local preview intent only, never refresh native desktop stills.
-                    crate::ui::changed();
+                    self.show_lock_screen();
                     Ok(())
                 }
                 Err(error) if error.replaced || self.persistence.recovery_required() => {
@@ -1443,5 +1445,5 @@ mod tests {
 mod reference_stress;
 
 #[cfg(test)]
-#[path = "reference_lock_local_stress.rs"]
-mod reference_lock_local_stress;
+#[path = "reference_lock_stress.rs"]
+mod reference_lock_stress;

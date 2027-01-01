@@ -112,6 +112,29 @@ pub fn trp(key: &str, count: i64, args: &[Arg]) -> String {
     return table(active()).plural(key, count, args);
 }
 
+/// What went wrong somewhere below the windows. A detail after a colon, for example from macOS, stays as it is.
+pub fn tr_error(message: &str) -> String {
+    error_text(table(active()), message)
+}
+
+fn error_text(strings: &Strings, message: &str) -> String {
+    if let Some(whole) = strings.table.get(message) {
+        return whole.clone();
+    }
+    if let Some((head, detail)) = message.split_once(": ")
+        && let Some(prefix) = strings.table.get(head)
+    {
+        return format!("{prefix}: {detail}");
+    }
+    message.to_string()
+}
+
+/// A number with a fraction, the way the language writes it.
+pub fn decimal(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    return if active() == Language::Ru { text.replace('.', ",") } else { text };
+}
+
 pub fn text(value: impl Into<String>) -> Arg {
     return Arg::Text(value.into());
 }
@@ -263,6 +286,19 @@ fn parse_stringsdict(bytes: &[u8]) -> BTreeMap<String, PluralEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_known_part_of_an_error_is_translated() {
+        let russian = table(Language::Ru);
+        assert_ne!(russian.get("cannot import file"), "cannot import file");
+        let head = russian.get("cannot import file");
+        assert_ne!(russian.get("Cancel"), "Cancel");
+        assert_eq!(error_text(russian, "cannot import file: Cancel"), format!("{head}: Cancel"));
+        assert_eq!(error_text(russian, "cannot import file: No space left: 28"), format!("{head}: No space left: 28"));
+        assert_eq!(error_text(russian, "unknown: Cancel"), "unknown: Cancel");
+        assert_eq!(error_text(russian, "App rule: %@"), russian.get("App rule: %@"));
+        assert_eq!(error_text(table(Language::En), "no colon"), "no colon");
+    }
 
     #[test]
     fn russian_plural_categories_follow_cldr() {

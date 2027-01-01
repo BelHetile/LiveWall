@@ -16,9 +16,8 @@ use crate::app::{self, ScopedDestination};
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, ItemKind};
 
-const CHANGED: &str = "Display or assignment changed. Open the selection and try again.";
-const UNAVAILABLE: &str =
-    "Direct display assignments require a public playable image or GIF and verified display identity.";
+const CHANGED: &str = "The displays or wallpapers have changed. Open the menu and try again.";
+const UNAVAILABLE: &str = "Only an image or a GIF that is not in a private folder can be set for a single display.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +56,7 @@ pub(super) fn valid_destination(row: &ScopedDestination) -> bool {
 
 pub(super) fn captured_choice(row: &ScopedDestination, source: Option<&str>, kind: ItemKind) -> Option<ApplyChoice> {
     let source = source.filter(|source| proto::direct_digest(source))?;
-    if !supported_source(kind) || !valid_destination(row) {
+    if !valid_destination(row) || (typed_ticket(&row.ticket) && !supported_source(kind)) {
         return None;
     }
     Some(ApplyChoice { ticket: row.ticket.clone(), source_revision: source.to_owned() })
@@ -90,8 +89,8 @@ pub(super) fn scope_name(row: &ScopedDestination) -> String {
             let name = trf("Desktop %ld", &[ordinal(row.space_number.unwrap_or_default())]);
             if row.active { trf("%@ · Current desktop", &[text(name)]) } else { name }
         }
-        DirectAssignmentTarget::GlobalDefault => tr("Set Default Wallpaper (preserve individual overrides)"),
-        DirectAssignmentTarget::ReplaceAll => tr("Replace All Saved Assignments…"),
+        DirectAssignmentTarget::GlobalDefault => tr("Default Wallpaper"),
+        DirectAssignmentTarget::ReplaceAll => tr("Use Everywhere…"),
     }
 }
 
@@ -128,7 +127,7 @@ impl Choices {
     pub(super) fn capture(id: ItemId, kind: ItemKind) -> Self {
         let (rows, source) = app::with(|app| {
             let rows = app.direct_assignment_destinations();
-            let source = if supported_source(kind) && !rows.is_empty() { app.direct_source_ticket(id) } else { None };
+            let source = if rows.is_empty() { None } else { app.direct_source_ticket(id) };
             (rows, source)
         })
         .unwrap_or_default();
@@ -139,28 +138,23 @@ impl Choices {
         captured_choice(row, self.source.as_deref(), self.kind)
     }
 
-    pub(super) fn default_choice(&self) -> Option<ApplyChoice> {
-        self.rows
-            .iter()
-            .find(|row| matches!(row.ticket.target, DirectAssignmentTarget::GlobalDefault))
-            .and_then(|row| self.choice(row))
-    }
-
-    /// Do not offer a second legacy action with the same visual desktop
-    /// label when the actual checked typed route is available for this item.
-    pub(super) fn covers_primary_space(&self, raw: &str) -> bool {
-        let Ok(raw) = uuid::Uuid::parse_str(raw) else { return false };
-        self.rows.iter().any(|row| {
-            row.primary
-                && self.choice(row).is_some()
-                && matches!(&row.ticket.target, DirectAssignmentTarget::DisplaySpace { space, .. }
-                if uuid::Uuid::parse_str(space).ok() == Some(raw))
-        })
-    }
-
-    pub(super) fn append(&self, mtm: MainThreadMarker, menu: &NSMenu, id: ItemId, actions: &AnyObject) {
+    /// The displays next to the primary one, whose desktops the menu already has, and the choice that replaces all.
+    pub(super) fn append(
+        &self,
+        mtm: MainThreadMarker,
+        menu: &NSMenu,
+        id: ItemId,
+        desktops: usize,
+        actions: &AnyObject,
+    ) {
         let mut groups = BTreeMap::<usize, (String, Retained<NSMenu>)>::new();
-        for row in self.rows.iter().filter(|row| typed_ticket(&row.ticket) && valid_destination(row)) {
+        let mut others = self
+            .rows
+            .iter()
+            .filter(|row| !row.primary && typed_ticket(&row.ticket) && valid_destination(row))
+            .peekable();
+        let several = others.peek().is_some();
+        for row in others {
             let Some(number) = row.display_number else { continue };
             let Some(choice) = self.choice(row) else { continue };
             let (_, group) = groups.entry(number).or_insert_with(|| {
@@ -176,38 +170,31 @@ impl Choices {
                 actions,
             );
             let tip = if row.space_number.is_none() {
-                "Sets this display's default, preserving its individual desktop overrides."
+                "For the whole display. Its desktops with a wallpaper of their own keep it."
             } else {
-                "Saves an assignment for this verified desktop. Current live status is shown separately."
+                "Only for this desktop."
             };
             entry.setToolTip(Some(&widgets::ns(tip)));
             group.addItem(&entry);
         }
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        if groups.is_empty() {
-            menu.addItem(&disabled(mtm, "Individual Display Assignments Unavailable", UNAVAILABLE));
-        } else {
-            for (_, (name, group)) in groups {
-                let entry = NSMenuItem::new(mtm);
-                entry.setTitle(&widgets::raw(&name));
-                entry.setSubmenu(Some(&group));
-                menu.addItem(&entry);
+        if several {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            if groups.is_empty() {
+                menu.addItem(&disabled(mtm, "Separate Displays Are Unavailable", UNAVAILABLE));
             }
         }
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let replacement =
-            self.rows.iter().find(|row| requires_confirmation(&row.ticket)).and_then(|row| self.choice(row));
-        if let Some(choice) = replacement {
-            let entry = library_actions::menu_item(
-                mtm,
-                &tr("Replace All Saved Assignments…"),
-                id,
-                library_actions::Action::Direct { choice },
-                actions,
-            );
+        for (_, (name, group)) in groups {
+            let entry = NSMenuItem::new(mtm);
+            entry.setTitle(&widgets::raw(&name));
+            entry.setSubmenu(Some(&group));
             menu.addItem(&entry);
-        } else {
-            menu.addItem(&disabled(mtm, "Replace All Saved Assignments…", UNAVAILABLE));
+        }
+        let everywhere =
+            self.rows.iter().find(|row| requires_confirmation(&row.ticket)).and_then(|row| self.choice(row));
+        if let Some(choice) = everywhere.filter(|_| several || desktops > 1) {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let action = library_actions::Action::Direct { choice };
+            menu.addItem(&library_actions::menu_item(mtm, &tr("Use Everywhere…"), id, action, actions));
         }
     }
 }
@@ -262,10 +249,12 @@ pub(super) fn reset(mtm: MainThreadMarker, sender: &NSMenuItem) {
         return;
     };
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&widgets::ns("Clear Saved Override?"));
-    alert.setInformativeText(&widgets::ns("This display or desktop will inherit the next applicable saved assignment. The wallpaper remains in the library."));
-    alert.addButtonWithTitle(&widgets::ns("Clear Override"));
-    alert.addButtonWithTitle(&widgets::ns("Cancel"));
+    alert.setMessageText(&widgets::ns("Remove the Separate Wallpaper?"));
+    alert.setInformativeText(&widgets::ns(
+        "The default wallpaper will be shown there again. The wallpaper stays in your library.",
+    ));
+    alert.addButtonWithTitle(&widgets::ns("Use the Default"));
+    widgets::add_cancel(&alert);
     dialogs::contextual_sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let ticket = ticket.clone();

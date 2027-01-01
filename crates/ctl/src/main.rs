@@ -1,6 +1,3 @@
-#[cfg(target_os = "macos")]
-mod manual_install;
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -22,7 +19,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_mins(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_CHUNK: usize = 8192;
-const MANUAL_INSTALL_UNKNOWN: &str = "UNKNOWN_REQUIRES_REVIEW";
 
 #[derive(Parser)]
 #[command(name = "lwctl", version, about = "Control the running LiveWall app")]
@@ -36,45 +32,60 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Read-only metadata check for a fresh-only manual install; not a restoration certificate")]
-    ManualInstallState,
+    #[command(about = "Pause the wallpapers")]
     Pause,
+    #[command(about = "Play the wallpapers again")]
     Resume,
+    #[command(about = "Pause or play the wallpapers")]
     TogglePause,
+    #[command(about = "Mute all wallpapers")]
     Mute,
+    #[command(about = "Let the wallpapers play their sound")]
     Unmute,
+    #[command(about = "Show the next wallpaper on the current desktop")]
     Next {
         #[command(flatten)]
         transition: TransitionArgs,
     },
+    #[command(about = "Show the previous wallpaper on the current desktop")]
     Previous {
         #[command(flatten)]
         transition: TransitionArgs,
     },
+    #[command(about = "Show a random wallpaper on the current desktop")]
     Random {
         #[command(flatten)]
         transition: TransitionArgs,
     },
+    #[command(about = "Show whether LiveWall plays, and why not")]
     Status,
+    #[command(about = "Show the wallpaper of the current desktop")]
     Current,
+    #[command(about = "Quit LiveWall and put your own desktop pictures back")]
     Quit,
+    #[command(about = "List the desktops of the primary display")]
     Spaces,
+    #[command(about = "List what every desktop of every display shows")]
     Windows,
+    #[command(about = "List the pictures macOS has for every desktop")]
     Desktop,
+    #[command(about = "Show which pause rules apply now")]
     Rules,
+    #[command(about = "Lock the private folders")]
     Lock,
-    #[command(about = "Legacy unsupported Lock Screen request; no system wallpaper change")]
+    #[command(about = "Let the Lock Screen follow the desktop again")]
     LockFollowDesktop,
-    #[command(subcommand, about = "Inspect or retry pending library and settings persistence")]
+    #[command(subcommand, about = "Show whether everything is saved, or save again")]
     Persistence(PersistenceCommand),
-    #[command(subcommand)]
+    #[command(subcommand, about = "List, add, remove, rename and move wallpapers")]
     Library(LibraryCommand),
-    #[command(subcommand, about = "Plan and copy managed wallpaper storage; retain the old library")]
+    #[command(subcommand, about = "Move the wallpaper files to another folder or disk")]
     Storage(StorageCommand),
-    #[command(subcommand)]
+    #[command(subcommand, about = "Create, rename, lock and delete folders")]
     Folder(FolderCommand),
-    #[command(subcommand, about = "Manage named wallpaper playlists and their desktop assignments")]
+    #[command(subcommand, about = "Create, change and delete playlists, and choose where they play")]
     Playlist(Box<PlaylistCommand>),
+    #[command(about = "Set the wallpaper, or remove it without --item")]
     Apply {
         #[arg(long)]
         item: Option<String>,
@@ -83,18 +94,19 @@ enum Command {
         #[command(flatten)]
         transition: TransitionArgs,
     },
-    #[command(about = "Legacy unsupported Desktop and Lock Screen request; changes neither")]
+    #[command(about = "Show one wallpaper on the desktop and the Lock Screen")]
     ApplyBoth {
         item: String,
         #[command(flatten)]
         target: TargetArgs,
-        #[arg(long, help = "Legacy flag retained for wire compatibility; requires --target default")]
+        #[arg(long, help = "Also replace the wallpapers of single desktops; requires --target default")]
         everywhere: bool,
-        #[arg(long, help = "Legacy sample time in seconds; no system Lock Screen effect")]
+        #[arg(long, help = "Moment of the wallpaper for the Lock Screen, in seconds")]
         time: Option<f32>,
         #[command(flatten)]
         transition: TransitionArgs,
     },
+    #[command(about = "Change how a wallpaper fills the screen")]
     SetGeometry {
         item: String,
         #[arg(long, value_enum)]
@@ -106,6 +118,7 @@ enum Command {
         #[arg(long, default_value_t = 1.0)]
         zoom: f64,
     },
+    #[command(about = "Change the volume, speed and still frame of a wallpaper")]
     SetItem {
         item: String,
         #[arg(long)]
@@ -117,61 +130,61 @@ enum Command {
         #[arg(long)]
         still_time: Option<f32>,
     },
-    #[command(subcommand)]
+    #[command(subcommand, about = "Show or change the settings")]
     Settings(SettingsCommand),
-    #[command(subcommand)]
+    #[command(subcommand, about = "Show or change the shortcuts of LiveWall")]
     Hotkeys(HotkeysCommand),
-    #[command(subcommand)]
+    #[command(subcommand, about = "Show or change whether LiveWall opens at login")]
     LoginItem(LoginItemCommand),
+    #[command(about = "Show what the menu in the menu bar contains")]
     Menu,
+    #[command(about = "Show which video and Workshop download tools are installed")]
     Tools,
+    #[command(about = "Install a video or Workshop download tool")]
     ToolsInstall {
+        #[arg(help = "ffmpeg, yt-dlp or deno (Homebrew), or depot-downloader (pinned download)")]
         tool: String,
-        #[arg(long)]
+        #[arg(long, help = "Agree to the installation")]
         consent: bool,
     },
-    Probe {
-        path: String,
-    },
+    #[command(about = "Show whether this Mac can play a file")]
+    Probe { path: String },
+    #[command(about = "Download a video from a link")]
     Download {
         url: String,
-        #[arg(long)]
+        #[arg(long, help = "Agree to install what the download needs")]
         consent: bool,
         #[arg(long, help = "Submit and exit without streaming progress")]
         no_wait: bool,
     },
-    DownloadStatus {
-        id: String,
-    },
-    DownloadCancel {
-        id: String,
-    },
-    Optimize {
-        id: String,
-    },
-    OptimizeStatus {
-        id: String,
-    },
-    OptimizeCancel {
-        id: String,
-    },
+    #[command(about = "Show how far a download is")]
+    DownloadStatus { id: String },
+    #[command(about = "Stop a download")]
+    DownloadCancel { id: String },
+    #[command(about = "Convert a video for this Mac")]
+    Optimize { id: String },
+    #[command(about = "Show how far a conversion is")]
+    OptimizeStatus { id: String },
+    #[command(about = "Stop a conversion")]
+    OptimizeCancel { id: String },
+    #[command(about = "List the downloads")]
     Downloads,
+    #[command(about = "Turn a video or an image by 90 degrees")]
     Rotate {
         id: String,
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
         turns: u8,
     },
+    #[command(about = "Give a wallpaper a shortcut, or clear it")]
     ItemHotkey {
         item: String,
         #[arg(help = "Combo such as ctrl+opt+1; omit to clear the binding")]
         combo: Option<String>,
-        #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop, help = "Desktop only; legacy Lock and Both scopes are unsupported")]
+        #[arg(long, value_enum, default_value_t = HotkeyScope::Desktop, help = "What the shortcut switches")]
         scope: HotkeyScope,
     },
     #[command(about = "List the settings of a scene or a web wallpaper")]
-    Properties {
-        item: String,
-    },
+    Properties { item: String },
     #[command(about = "Change a setting of a scene or a web wallpaper")]
     SetProperty {
         item: String,
@@ -188,6 +201,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum WorkshopCommand {
+    #[command(about = "Search the Workshop")]
     Search {
         #[arg(help = "Words, a Workshop link or an item number", num_args = 0..)]
         text: Vec<String>,
@@ -205,12 +219,13 @@ enum WorkshopCommand {
         #[arg(long, default_value_t = 1)]
         page: u32,
     },
+    #[command(about = "Download a wallpaper into the library")]
     Download {
         #[arg(help = "Workshop link or item number")]
         item: String,
         #[arg(long, help = "Download another copy without replacing the existing wallpaper")]
         again: bool,
-        #[arg(long)]
+        #[arg(long, help = "Agree to install what the download needs")]
         consent: bool,
         #[arg(long, help = "Destination public folder ID; omit to keep unfiled")]
         folder: Option<String>,
@@ -221,92 +236,95 @@ enum WorkshopCommand {
     Files {
         #[arg(long, help = "Use an existing wallpaper_engine folder instead of downloading")]
         folder: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Agree to install what the download needs")]
         consent: bool,
         #[arg(long, help = "Submit and exit without streaming progress")]
         no_wait: bool,
     },
+    #[command(about = "Forget the Steam account")]
     SignOut,
 }
 
 #[derive(Subcommand)]
 enum LibraryCommand {
+    #[command(about = "List the wallpapers and folders with their IDs")]
     List,
+    #[command(about = "Add files, or folders of Wallpaper Engine wallpapers")]
     Add {
         paths: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = "ID of the folder to put them into")]
         folder: Option<String>,
     },
-    Remove {
-        ids: Vec<String>,
-    },
+    #[command(about = "Remove wallpapers; linked files stay where they are")]
+    Remove { ids: Vec<String> },
+    #[command(about = "Give a wallpaper another name")]
     Rename {
         id: String,
         #[arg(long)]
         title: String,
     },
+    #[command(about = "Put wallpapers into a folder, or out of it without --folder")]
     Move {
         ids: Vec<String>,
         #[arg(long)]
         folder: Option<String>,
     },
-    #[command(about = "Copy an external reference into owned storage without changing its original")]
+    #[command(about = "Copy a linked file into the library; the original stays where it is")]
     MakeManaged {
         id: String,
-        #[arg(long)]
+        #[arg(long, help = "Agree to copy the file")]
         consent: bool,
     },
-    #[command(about = "Explicitly relink an unavailable external reference to an existing local file")]
-    Relink {
-        id: String,
-        path: std::path::PathBuf,
-    },
+    #[command(about = "Choose the file of a linked wallpaper again after it has moved or changed")]
+    Relink { id: String, path: std::path::PathBuf },
 }
 
 #[derive(Subcommand)]
 enum PersistenceCommand {
+    #[command(about = "Show whether everything is saved")]
     Status,
+    #[command(about = "Try to save again what could not be saved")]
     Retry,
 }
 
 #[derive(Subcommand)]
 enum StorageCommand {
-    #[command(alias = "get")]
+    #[command(alias = "get", about = "Show where the files are and how far a move is")]
     Status,
-    #[command(about = "Read-only plan for a fresh library child under the selected folder")]
-    Plan {
-        parent: std::path::PathBuf,
-    },
+    #[command(about = "Check whether the files can move to a folder; changes nothing")]
+    Plan { parent: std::path::PathBuf },
     #[command(
-        about = "Confirm the exact plan ID; retain the old media backup",
-        long_about = "Confirm and copy the exact reviewed plan, keeping the old media. After migration, do not open older LiveWall versions against the new manifest; use a verified compatible backup first."
+        about = "Copy the files as planned; the old ones stay as a backup",
+        long_about = "Copy the files as planned; the old ones stay as a backup. Do not open the library with LiveWall 2.3.0 or older afterwards."
     )]
     Migrate {
         plan: String,
-        #[arg(long)]
+        #[arg(long, help = "Agree to the move as it is planned")]
         consent: bool,
     },
-    Cancel {
-        plan: String,
-    },
+    #[command(about = "Stop a move; the files stay where they were")]
+    Cancel { plan: String },
 }
 
 #[derive(Subcommand)]
 enum PlaylistCommand {
+    #[command(about = "List the playlists with their wallpapers and schedules")]
     List,
+    #[command(about = "Create a playlist")]
     Create {
         name: String,
         #[arg(long = "item", help = "Wallpaper UUID; repeat in the desired playback order")]
         items: Vec<String>,
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Timer interval in minutes (retained for other modes)")]
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Minutes between two wallpapers of a timer")]
         interval_minutes: u32,
-        #[arg(long, help = "Shuffle timer playback (retained for other modes)")]
+        #[arg(long, help = "Random order; only for a timer")]
         shuffle: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         auto_rotate: bool,
         #[command(flatten)]
         options: PlaylistOptionsArgs,
     },
+    #[command(about = "Change a playlist; what is not named stays as it is")]
     Update {
         id: String,
         #[arg(long)]
@@ -317,39 +335,42 @@ enum PlaylistCommand {
             help = "Replace members with these UUIDs in order; repeat"
         )]
         items: Vec<String>,
-        #[arg(long, conflicts_with = "items", help = "Explicitly remove every member")]
+        #[arg(long, conflicts_with = "items", help = "Remove all wallpapers from the list")]
         clear_items: bool,
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Timer interval in minutes (retained for other modes)")]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440), help = "Minutes between two wallpapers of a timer")]
         interval_minutes: Option<u32>,
-        #[arg(long, action = clap::ArgAction::Set, help = "Shuffle timer playback (retained for other modes)")]
+        #[arg(long, action = clap::ArgAction::Set, help = "Random order; only for a timer")]
         shuffle: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         auto_rotate: Option<bool>,
         #[command(flatten)]
         options: PlaylistOptionsArgs,
-        #[arg(long, help = "Remove the playlist transition override and use the global transition")]
+        #[arg(long, help = "Use the transition from the settings again")]
         clear_transition: bool,
-        #[arg(long, help = "Remove this playlist's hotkey", conflicts_with = "hotkey")]
+        #[arg(long, help = "Remove the shortcut", conflicts_with = "hotkey")]
         clear_hotkey: bool,
-        #[arg(long, help = "Reject stale changes when the playlist revision differs")]
+        #[arg(long, help = "Change nothing if the playlist has another revision by now")]
         expected_revision: Option<u64>,
     },
+    #[command(about = "Delete a playlist; its wallpapers stay in the library")]
     Delete {
         id: String,
-        #[arg(long, help = "Reject stale deletion when the playlist revision differs")]
+        #[arg(long, help = "Delete nothing if the playlist has another revision by now")]
         expected_revision: Option<u64>,
     },
+    #[command(about = "Play a playlist on the desktops")]
     Assign {
         id: String,
         #[command(flatten)]
         target: TargetArgs,
-        #[arg(long, help = "Explicitly assign the default playlist to all desktop targets")]
+        #[arg(long, help = "Also replace what single desktops have; requires --target default")]
         everywhere: bool,
     },
+    #[command(about = "Stop the playlist; its last wallpaper stays")]
     Unassign {
         #[command(flatten)]
         target: TargetArgs,
-        #[arg(long, help = "Explicitly clear playlist assignment on all desktop targets")]
+        #[arg(long, help = "Also clear the playlists of single desktops; requires --target default")]
         everywhere: bool,
     },
 }
@@ -358,15 +379,15 @@ enum PlaylistCommand {
 struct PlaylistOptionsArgs {
     #[arg(long, value_parser = parse_schedule, help = "timer, manual, or daily/weekly schedule JSON (local time; week starts Monday)")]
     schedule: Option<PlaylistSchedule>,
-    #[arg(long, action = clap::ArgAction::Set, help = "Wait for the current video to finish in Timer mode")]
+    #[arg(long, action = clap::ArgAction::Set, help = "Let a video play to its end first; only for a timer")]
     wait_video_end: Option<bool>,
-    #[arg(long, action = clap::ArgAction::Set, help = "Allow automatic schedule changes while playback is paused")]
+    #[arg(long, action = clap::ArgAction::Set, help = "Change the wallpaper also while playback is paused")]
     change_while_paused: Option<bool>,
-    #[arg(long, action = clap::ArgAction::Set, help = "Start at the first member on assignment in Timer or Manual mode")]
+    #[arg(long, action = clap::ArgAction::Set, help = "Start with the first wallpaper; not for daily and weekly schedules")]
     start_first: Option<bool>,
     #[command(flatten)]
     transition: TransitionArgs,
-    #[arg(long, value_parser = parse_playlist_hotkey, help = "Desktop hotkey, e.g. ctrl+opt+1")]
+    #[arg(long, value_parser = parse_playlist_hotkey, help = "Shortcut, e.g. ctrl+opt+1")]
     hotkey: Option<KeyCombo>,
 }
 
@@ -408,36 +429,37 @@ fn parse_playlist_hotkey(text: &str) -> Result<KeyCombo, String> {
 
 #[derive(Subcommand)]
 enum FolderCommand {
-    Create {
-        name: String,
-    },
-    Rename {
-        id: String,
-        name: String,
-    },
-    Delete {
-        id: String,
-    },
+    #[command(about = "Create a folder")]
+    Create { name: String },
+    #[command(about = "Give a folder another name")]
+    Rename { id: String, name: String },
+    #[command(about = "Delete a folder; its wallpapers stay in the library")]
+    Delete { id: String },
+    #[command(about = "Make a folder private, or an ordinary one again")]
     Lock {
         id: String,
-        #[arg(long, action = clap::ArgAction::Set)]
+        #[arg(long, action = clap::ArgAction::Set, help = "Whether it opens only with Touch ID or the password")]
         locked: Option<bool>,
-        #[arg(long, action = clap::ArgAction::Set)]
+        #[arg(long, action = clap::ArgAction::Set, help = "Whether the library hides it while it is locked")]
         hidden: Option<bool>,
     },
+    #[command(about = "Choose the icon of a folder, or the usual one without an icon")]
     Icon {
         id: String,
+        #[arg(help = "Name of an SF Symbol, such as symbol:leaf")]
         icon: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum SettingsCommand {
+    #[command(about = "Show the settings as JSON")]
     Get,
+    #[command(about = "Change settings")]
     Set {
         #[arg(
-            help = "JSON object of settings fields to patch",
-            long_help = "JSON object of settings fields to patch. If disabling copy_added_files, do not open older LiveWall versions against a library containing references; older versions may treat originals as managed files."
+            help = "JSON object with the settings to change",
+            long_help = "JSON object with the settings to change. If you turn copy_added_files off, do not open the library with LiveWall 2.3.0 or older: it would treat the linked files as its own."
         )]
         patch: String,
     },
@@ -445,7 +467,9 @@ enum SettingsCommand {
 
 #[derive(Subcommand)]
 enum HotkeysCommand {
+    #[command(about = "List the shortcuts")]
     Get,
+    #[command(about = "Change or clear a shortcut")]
     Set {
         #[arg(value_enum)]
         action: HotkeyAction,
@@ -456,7 +480,9 @@ enum HotkeysCommand {
 
 #[derive(Subcommand)]
 enum LoginItemCommand {
+    #[command(about = "Show whether LiveWall opens at login")]
     Get,
+    #[command(about = "Let LiveWall open at login, or not")]
     Set {
         #[arg(action = clap::ArgAction::Set)]
         enabled: bool,
@@ -548,17 +574,6 @@ impl TargetArgs {
     }
 }
 
-#[cfg(target_os = "macos")]
-impl manual_install::State {
-    fn label(self) -> &'static str {
-        match self {
-            Self::NoRecognizedLocalEvidence => "NO_RECOGNIZED_LOCAL_EVIDENCE",
-            Self::PriorEvidence => "PRIOR_EVIDENCE_REQUIRES_REVIEW",
-            Self::Unknown => MANUAL_INSTALL_UNKNOWN,
-        }
-    }
-}
-
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -568,29 +583,6 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-
-    // This fixed command has no profile/argument override and never reaches IPC.
-    if matches!(cli.command, Command::ManualInstallState) {
-        if cli.json || std::env::args_os().count() != 2 {
-            eprintln!("lwctl: manual-install-state takes no arguments or options");
-            return ExitCode::from(EXIT_USAGE);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let state = manual_install::state(None);
-            println!("{}", state.label());
-            return ExitCode::from(if state == manual_install::State::NoRecognizedLocalEvidence {
-                EXIT_OK
-            } else {
-                EXIT_ERROR
-            });
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            println!("{MANUAL_INSTALL_UNKNOWN}");
-            return ExitCode::from(EXIT_ERROR);
-        }
-    }
 
     let streams = matches!(
         cli.command,
@@ -803,9 +795,6 @@ fn storage_request(command: StorageCommand) -> Result<Request, String> {
 
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
-        Command::ManualInstallState => {
-            return Err("manual-install-state is a local metadata check, not an IPC request".into());
-        }
         Command::Pause => Request::Pause,
         Command::Resume => Request::Resume,
         Command::TogglePause => Request::TogglePause,
@@ -1159,6 +1148,15 @@ mod tests {
     }
 
     #[test]
+    fn install_help_names_each_supported_download_tool_without_changing_the_request() {
+        let help = Cli::try_parse_from(["lwctl", "tools-install", "--help"]).err().expect("help").to_string();
+        for tool in ["ffmpeg", "yt-dlp", "deno", "depot-downloader"] {
+            assert!(help.contains(tool), "missing {tool} in help");
+            assert_eq!(request(&["tools-install", tool]), Request::ToolsInstall { tool: tool.into(), consent: false });
+        }
+    }
+
+    #[test]
     fn playlist_commands_preserve_order_and_distinguish_partial_update_from_clear() {
         assert_eq!(request(&["playlist", "list"]), Request::PlaylistList);
         assert_eq!(
@@ -1392,24 +1390,6 @@ mod tests {
             request(&["apply", "--item", "i"]),
             Request::Apply { item: Some("i".into()), target: ApplyTarget::Default, transition: None }
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn labels_are_fixed_informational_and_not_restoration_certificates() {
-        use manual_install::State;
-
-        assert_eq!(State::NoRecognizedLocalEvidence.label(), "NO_RECOGNIZED_LOCAL_EVIDENCE");
-        assert_eq!(State::PriorEvidence.label(), "PRIOR_EVIDENCE_REQUIRES_REVIEW");
-        assert_eq!(State::Unknown.label(), "UNKNOWN_REQUIRES_REVIEW");
-    }
-
-    #[test]
-    fn manual_install_state_is_never_an_ipc_request() {
-        let cli = Cli::try_parse_from(["lwctl", "manual-install-state"]).unwrap();
-        assert!(matches!(cli.command, Command::ManualInstallState));
-        assert!(build_request(cli.command).is_err());
-        assert!(Cli::try_parse_from(["lwctl", "manual-install-state", "other"]).is_err());
     }
 
     #[test]

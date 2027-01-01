@@ -99,7 +99,8 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::SetItem { item: id, .. }
         | Request::Properties { item: id }
         | Request::SetProperty { item: id, .. }
-        | Request::Apply { item: Some(id), .. } => item(id),
+        | Request::Apply { item: Some(id), .. }
+        | Request::ApplyBoth { item: id, .. } => item(id),
         Request::FolderRename { id, .. } | Request::FolderDelete { id } | Request::FolderIcon { id, .. } => folder(id),
         _ => false,
     };
@@ -221,7 +222,7 @@ impl App {
                 if item.is_external() {
                     return Err(Response::err(
                         ErrorCode::Invalid,
-                        "Make a managed copy before using a private folder.",
+                        "Copy the file into LiveWall before moving the wallpaper into a private folder.",
                     ));
                 }
                 ids.push(item.id);
@@ -253,7 +254,7 @@ impl App {
             ));
         }
         let Some((control, owner)) = self.storage.conversion_owner() else {
-            return Err(Response::err(ErrorCode::Internal, "Cannot verify the privacy relocation owner."));
+            return Err(Response::err(ErrorCode::Internal, "The library is in use. Try again."));
         };
         // Flush older legitimate debounced edits before binding the journal to
         // the authoritative old manifest. A failed save never starts a move.
@@ -263,12 +264,17 @@ impl App {
         super::playlists::repair_assignments(&mut next, self.unlocked);
         let plan = match Plan::prepare(&self.paths, &self.library, &mut next, owner) {
             Ok(Some(plan)) => plan,
-            Ok(None) => return Err(Response::err(ErrorCode::Internal, "Cannot verify the privacy relocation.")),
+            Ok(None) => {
+                return Err(Response::err(
+                    ErrorCode::Internal,
+                    "The files could not be moved safely, so nothing was changed.",
+                ));
+            }
             Err(error) => {
                 tracing::warn!(%error, "privacy relocation preflight refused");
                 return Err(Response::err(
                     ErrorCode::Invalid,
-                    "Cannot verify all privacy relocation files and destinations. No change was applied.",
+                    "The files could not be moved safely, so nothing was changed.",
                 ));
             }
         };
@@ -276,7 +282,7 @@ impl App {
         if self.engine.prepare_privacy_move(&ids).is_err() {
             return Err(Response::err(
                 ErrorCode::Busy,
-                "The privacy change was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.",
+                "The folder was not changed, because macOS may still show one of these wallpapers. Choose another wallpaper and try again.",
             ));
         }
         // Preview files are expendable caches, never authoritative media.
@@ -286,7 +292,7 @@ impl App {
             if thumb::discard_owned_many(&self.paths, visibility, &ids).is_err() {
                 return Err(Response::err(
                     ErrorCode::Busy,
-                    "Cannot verify privacy artwork cleanup. No change was applied.",
+                    "The files could not be moved safely, so nothing was changed.",
                 ));
             }
         }
@@ -720,14 +726,14 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_local_lock_preview_never_selects_or_blanks_native_desktop() {
+    fn an_unavailable_wallpaper_of_the_lock_screen_blanks_no_desktop() {
         let mut unavailable = item("/missing.png");
         unavailable.availability = crate::model::Availability::Unavailable;
         let open = item("/open.png");
         let (hidden, available) = (unavailable.id, open.id);
         let mut library = Library { items: vec![unavailable, open], ..Library::default() };
         library.placement.lock = Some(LockAssignment { item: hidden, time: 0.0 });
-        assert!(!library.blanked("S"), "local-only missing preview is not a desktop assignment");
+        assert!(!library.blanked("S"), "the Lock Screen is not a desktop assignment");
         library.placement.default.item = Some(available);
         assert!(!library.blanked("S"), "valid desktop fallback is retained");
         assert!(!library.blanked("another"));
@@ -838,5 +844,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "privacy_disabled_lock_stress.rs"]
-mod privacy_disabled_lock_stress;
+#[path = "privacy_lock_stress.rs"]
+mod privacy_lock_stress;

@@ -3,18 +3,20 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImageScaling, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
-    NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSSlider, NSStackView, NSStatusBarButton, NSSwitch, NSTextField,
-    NSView, NSViewController,
+    NSApplication, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSImageScaling, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSPopUpButton, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSSlider, NSStackView,
+    NSStatusBarButton, NSSwitch, NSTextField, NSView, NSViewController,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRectEdge, NSString};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPointInRect, NSRectEdge, NSString};
 use proto::{ApplyTarget, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,8 +28,7 @@ use crate::ui::ScopeTicket;
 use crate::ui::widgets::{self, Weight};
 
 const WIDTH: f64 = 440.0;
-const HEIGHT: f64 = 400.0;
-const WARNING_HEIGHT: f64 = 485.0;
+const MARGIN: f64 = 12.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Thumbnail {
@@ -309,22 +310,21 @@ fn mount_content(
     rows: &[&NSStackView],
 ) {
     let body = NSView::new(mtm);
-    body.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(WIDTH, HEIGHT)));
+    body.widthAnchor().constraintEqualToConstant(WIDTH).setActive(true);
     body.addSubview(stack);
     stack.setTranslatesAutoresizingMaskIntoConstraints(false);
     stack.leadingAnchor().constraintEqualToAnchor_constant(&body.leadingAnchor(), 14.0).setActive(true);
     stack.trailingAnchor().constraintEqualToAnchor_constant(&body.trailingAnchor(), -14.0).setActive(true);
-    stack.topAnchor().constraintEqualToAnchor_constant(&body.topAnchor(), 12.0).setActive(true);
+    stack.topAnchor().constraintEqualToAnchor_constant(&body.topAnchor(), MARGIN).setActive(true);
     top.leadingAnchor().constraintEqualToAnchor(&stack.leadingAnchor()).setActive(true);
     top.trailingAnchor().constraintEqualToAnchor(&stack.trailingAnchor()).setActive(true);
-    stack.bottomAnchor().constraintLessThanOrEqualToAnchor_constant(&body.bottomAnchor(), -12.0).setActive(true);
+    stack.bottomAnchor().constraintEqualToAnchor_constant(&body.bottomAnchor(), -MARGIN).setActive(true);
     for row in rows {
         row.trailingAnchor().constraintLessThanOrEqualToAnchor(&stack.trailingAnchor()).setActive(true);
     }
     let controller = NSViewController::new(mtm);
     controller.setView(&body);
     popover.setContentViewController(Some(&controller));
-    popover.setContentSize(CGSize::new(WIDTH, HEIGHT));
 }
 
 impl Content {
@@ -346,7 +346,6 @@ impl Content {
         let transport = widgets::stack(mtm, &[&prev, &pause, &next, &random], false, 6.0);
         let mute = button(mtm, "Mute", MenuAction::ToggleMute, target);
         let volume = volume_slider(mtm, target, sel!(popoverVolume:));
-        volume.setToolTip(Some(&widgets::ns("Default Volume")));
         let label = |title| widgets::label(mtm, title, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
         let volume_label = label("");
         let item_volume_label = label("");
@@ -484,7 +483,6 @@ impl Content {
             if !warning_attached {
                 self.stack.addArrangedSubview(&self.warning_row);
             }
-            popover.setContentSize(CGSize::new(WIDTH, WARNING_HEIGHT));
         } else {
             if warning_attached {
                 self.stack.removeArrangedSubview(&self.warning_row);
@@ -492,7 +490,6 @@ impl Content {
             }
             self.warning.setStringValue(&widgets::raw(""));
             self.warning.setToolTip(None);
-            popover.setContentSize(CGSize::new(WIDTH, HEIGHT));
         }
 
         // Only a changed public thumbnail is decoded. Nothing else is fetched,
@@ -511,6 +508,7 @@ impl Content {
             self.art.setImage(artwork.as_deref());
         }
         self.localize(state);
+        popover.setContentSize(CGSize::new(WIDTH, self.stack.fittingSize().height + 2.0 * MARGIN));
         self.last.replace(Some(state.clone()));
     }
 
@@ -542,8 +540,7 @@ impl Content {
             self.target.selectItem(None);
         }
         self.target.setEnabled(!state.destinations.is_empty());
-        self.target
-            .setToolTip(Some(&widgets::ns("The global default keeps individual display and desktop assignments.")));
+        self.target.setToolTip(Some(&widgets::ns("Displays and desktops with a wallpaper of their own keep it.")));
         self.refresh_playlist(owner, state);
     }
 
@@ -623,7 +620,8 @@ impl Content {
             self.shuffle_row.addArrangedSubview(&switch);
             self.shuffle.replace(Some((choice.cloned(), switch)));
         }
-        let title = if matches!(choice, Some(ShuffleChoice::Legacy { .. })) { "Legacy Shuffle" } else { "Shuffle" };
+        let title =
+            if matches!(choice, Some(ShuffleChoice::Legacy { .. })) { "Shuffle the Library" } else { "Shuffle" };
         self.shuffle_label.setStringValue(&widgets::ns(title));
         if let Some((_, control)) = self.shuffle.borrow().as_ref() {
             control.setState(if choice.is_some_and(shuffle_value) {
@@ -633,7 +631,7 @@ impl Content {
             });
             control.setEnabled(choice.is_some());
             control.setToolTip(Some(&widgets::ns(if target.is_some_and(|target| target.inherits_playlist) {
-                "Uses the default playlist. Select the global default to modify its shuffle."
+                "The default playlist is used here. Choose Default Wallpaper to change its order."
             } else if target.is_some_and(|target| target.binding == Binding::Sealed) {
                 "Unlock private folders to change this playlist."
             } else if choice.is_none() {
@@ -674,8 +672,9 @@ impl Content {
             caption.setStringValue(&widgets::ns(title));
             caption.setToolTip(Some(&widgets::ns(title)));
         }
+        self.volume.setToolTip(Some(&widgets::ns("Default Volume")));
         for control in [&self.prev, &self.pause, &self.next, &self.random] {
-            control.setToolTip(Some(&widgets::ns("Controls the current desktop on the primary display.")));
+            control.setToolTip(Some(&widgets::ns("For the current desktop of the primary display.")));
         }
         self.retry.setTitle(&widgets::ns("Retry Save"));
         self.prev.setTitle(&widgets::ns("Previous"));
@@ -718,6 +717,8 @@ struct Ivars {
     fallback: Retained<NSMenu>,
     popover: Retained<NSPopover>,
     content: RefCell<Option<Content>>,
+    /// Tells of clicks in other apps. The popover only closes by itself while this app is the active one.
+    outside: RefCell<Option<Retained<AnyObject>>>,
 }
 
 define_class!(
@@ -734,6 +735,7 @@ define_class!(
             if let Some(content) = self.ivars().content.borrow().as_ref() {
                 content.clear();
             }
+            self.forget_clicks();
         }
     }
 
@@ -862,11 +864,40 @@ impl Target {
             content.update(self, &ivars.popover, &state);
         }
         ivars.popover.showRelativeToRect_ofView_preferredEdge(ivars.anchor.bounds(), &ivars.anchor, NSRectEdge::MinY);
-        if !ivars.popover.isShown() {
+        if ivars.popover.isShown() {
+            self.watch_clicks();
+            // Otherwise Escape goes to the app that is in front.
+            if let Some(window) =
+                ivars.popover.contentViewController().and_then(|controller| controller.view().window())
+            {
+                window.makeKeyWindow();
+            }
+        } else {
             if let Some(content) = ivars.content.borrow().as_ref() {
                 content.clear();
             }
             self.native_menu();
+        }
+    }
+
+    fn watch_clicks(&self) {
+        self.forget_clicks();
+        let ivars = self.ivars();
+        let (popover, anchor) = (ivars.popover.clone(), ivars.anchor.clone());
+        let clicked = RcBlock::new(move |_: NonNull<NSEvent>| {
+            // A click on the status item closes it anyway.
+            let place = NSEvent::mouseLocation();
+            if !anchor.window().is_some_and(|window| NSPointInRect(place, window.frame())) {
+                popover.close();
+            }
+        });
+        let buttons = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        ivars.outside.replace(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(buttons, &clicked));
+    }
+
+    fn forget_clicks(&self) {
+        if let Some(monitor) = self.ivars().outside.take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
         }
     }
 
@@ -894,6 +925,7 @@ impl Popover {
             fallback: Retained::from(fallback),
             popover,
             content: RefCell::new(None),
+            outside: RefCell::new(None),
         });
         let target: Retained<Target> = unsafe { msg_send![super(target), init] };
         let ivars = target.ivars();

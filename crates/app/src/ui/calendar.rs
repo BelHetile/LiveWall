@@ -138,7 +138,11 @@ fn boundary_index(slots: &[DailySlot], drag: Boundary) -> Option<usize> {
 
 fn bounded_boundary(slots: &[DailySlot], drag: Boundary, desired: u16) -> Option<u16> {
     let at = boundary_index(slots, drag)?;
-    Some(desired.clamp(slots[at - 1].start_minute + 1, slots.get(at + 1).map_or(DAY, |slot| slot.start_minute) - 1))
+    crate::model::dragged_daily_minute(
+        slots[at - 1].start_minute,
+        slots.get(at + 1).map_or(DAY, |s| s.start_minute),
+        desired,
+    )
 }
 
 fn edited_boundary(slots: &[DailySlot], drag: Boundary) -> Option<Vec<DailySlot>> {
@@ -303,7 +307,7 @@ impl DailyView {
             this.addSubview(tick);
         }
         this.setToolTip(Some(&widgets::ns(
-            "Drag the boundary between two wallpapers; use Edit Playlist for exact times.",
+            "Drag the border between two wallpapers. For exact times use Edit Playlist.",
         )));
         this
     }
@@ -411,12 +415,12 @@ impl DailyView {
         let width = self.bounds().size.width.max(1.0);
         let civil = ivars.civil.get();
         let label = if let Some(drag) = ivars.drag.get() {
-            trf("Segment starts at %@", &[text(time(drag.preview))])
+            trf("Starts at %@", &[text(time(drag.preview))])
         } else {
             trf("Local time: %@", &[text(time(civil.minute))])
         };
         let label = if ivars.data.borrow().as_ref().is_some_and(|data| data.slots.len() > MAX_IMAGES) {
-            format!("{label} · {}", tr("Many segments; use Edit Playlist for exact times"))
+            format!("{label} · {}", tr("Too many parts for pictures. For exact times use Edit Playlist."))
         } else {
             label
         };
@@ -777,8 +781,8 @@ mod tests {
         let key = Key { id: Uuid::new_v4(), revision: 3 };
         let mut edit = boundary_at(key, &original, 150.0, 600.0).unwrap();
         assert_eq!(edit.slot, original[1].id);
-        assert_eq!(bounded_boundary(&original, edit, 0), Some(1));
-        assert_eq!(bounded_boundary(&original, edit, 1200), Some(899));
+        assert_eq!(bounded_boundary(&original, edit, 0), Some(5));
+        assert_eq!(bounded_boundary(&original, edit, 1200), Some(895));
         edit.preview = 450;
         let next = edited_boundary(&original, edit).unwrap();
         assert_eq!(next[0], original[0]);

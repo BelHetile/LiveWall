@@ -35,6 +35,13 @@ pub fn seconds(input: &str) -> Option<f64> {
     (remainder < 60.0 && value.is_finite()).then_some(value)
 }
 
+pub fn scene_time_known(requested: Option<f32>, ready: Option<f64>, pending: Option<f32>) -> bool {
+    requested.is_some_and(|time| {
+        pending.is_some_and(|queued| queued.to_bits() == time.to_bits())
+            || ready.is_some_and(|shown| shown.to_bits() == f64::from(time).to_bits())
+    })
+}
+
 pub fn unfinished(editing: bool, current: &str, settled: &str) -> bool {
     editing && current != settled
 }
@@ -69,6 +76,17 @@ pub fn toggle_mute<T: Copy + Eq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finishing_the_same_scene_time_does_not_restart_the_still() {
+        let first = Some(7.5);
+        assert!(!scene_time_known(first, None, None));
+        assert!(scene_time_known(first, None, first), "Return then leaving the field before the render finishes");
+        assert!(scene_time_known(first, Some(7.5), None));
+        assert!(!scene_time_known(Some(9.0), None, first), "a different time supersedes queued work");
+        assert!(!scene_time_known(first, None, None), "failure or selection change permits another render");
+        assert!(!scene_time_known(None, None, None), "invalid input still gets an explanation");
+    }
 
     fn rng(default: u32) -> impl FnMut() -> u32 {
         let mut state = std::env::var("LIVEWALL_QA_SEED").map_or(default, |v| v.parse().expect("decimal seed"));

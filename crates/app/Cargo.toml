@@ -19,6 +19,12 @@ path = "src/staging_main.rs"
 required-features = ["staging-support"]
 
 [[test]]
+name = "dialogs"
+path = "tests/dialogs.rs"
+harness = false
+required-features = ["test-support"]
+
+[[test]]
 name = "e2e_desktop"
 path = "tests/e2e_desktop.rs"
 harness = false
@@ -101,6 +107,7 @@ objc2-app-kit = { workspace = true, features = [
   "NSScreen",
   "NSColor",
   "NSWorkspace",
+  "NSAccessibility",
   "NSGraphics",
   "NSMenu",
   "NSMenuItem",
@@ -121,6 +128,7 @@ objc2-app-kit = { workspace = true, features = [
   "NSAttributedString",
   "NSBox",
   "NSColorList",
+  "NSColorPanel",
   "NSColorWell",
   "NSDragging",
   "NSDraggingItem",

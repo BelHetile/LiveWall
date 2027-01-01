@@ -543,6 +543,13 @@ class ReleasePolicyTest < Minitest::Test
     end
   end
 
+  def test_release_notes_route_legacy_upgrades_through_the_installer
+    notes = ReleasePolicy.named(release.fetch('jobs').fetch('release'), 'Release notes').fetch('run')
+    assert_match(/2\.3\.0 or older, leave LiveWall open/, notes)
+    assert_match(/first installation .*LiveWall\.dmg/, notes)
+    refute_match(/choose\s+(?:\*\*)?Replace/i, notes)
+  end
+
   def test_privilege_and_secret_scope_cannot_widen
     assert_refused { |d| d['jobs']['release']['permissions']['contents'] = 'write' }
     assert_refused { |d| d['jobs']['release']['env'] = {'LEAK' => ReleasePolicy::PRIVATE_REF} }

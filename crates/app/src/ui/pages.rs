@@ -140,9 +140,6 @@ impl Pages {
         let banner_width = banner.view.widthAnchor().constraintEqualToConstant(520.0);
         banner_width.setPriority(700.0);
         banner_width.setActive(true);
-        let wide = player.view.widthAnchor().constraintEqualToConstant(player::MAX_WIDTH);
-        wide.setPriority(700.0);
-        wide.setActive(true);
         let this = Self {
             view,
             canvas,

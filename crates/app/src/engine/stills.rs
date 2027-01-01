@@ -592,49 +592,38 @@ impl Engine {
         }
     }
 
+    fn still_of(&mut self, library: &Library, slot: still::SceneSlot, id: ItemId, time: f32) -> Still {
+        let Some(item) = library.items.iter().find(|entry| entry.id == id) else { return Still::Unavailable };
+        let (longest, visibility) = (self.display.max_px(), library.visibility(item));
+        let Some(source) = self.stills.source(item, visibility) else { return Still::Unavailable };
+        if item.kind == ItemKind::Web {
+            let portrait = self.portrait(item.id);
+            return self.stills.ensure_page(item, &source, visibility, longest, portrait);
+        }
+        self.stills.ensure(item, &source, f64::from(time), visibility, longest, slot)
+    }
+
     fn resolve_stills(&mut self, library: &Library, targets: &[Target]) -> (BTreeMap<String, String>, Vec<String>) {
         self.stills.begin_scene_pass();
         let mut stills = BTreeMap::new();
         let mut blanked = Vec::new();
         for target in targets {
-            // Local Lock frame intent is sampled by the preview UI only. It
-            // is never a native desktop still source or an assignment trigger.
             if !self.desktop.can_request(target) {
                 continue;
             }
-            let choice = self.desktop.scope(target).and_then(|scope| still_choice(library, &scope));
-            let chosen = choice.and_then(|(id, time)| {
-                let item = library.items.iter().find(|entry| entry.id == id)?;
-                let source = self.stills.source(item, library.visibility(item))?;
-                Some((item, time, source))
-            });
-            let Some((item, time, source)) = chosen else {
-                // Restore only the existing desktop lane's verified owned
-                // takeover, never because a local Lock preview is missing.
-                // No eligible public still at this exact verified target:
-                // only the separately captured/applied owned original may be
-                // reverted by Desktop. No local Lock intent is consulted.
-                blanked.push(target.space.clone());
-                continue;
-            };
-            let (longest, visibility) = (self.display.max_px(), library.visibility(item));
-            let still = if item.kind == ItemKind::Web {
-                let portrait = self.portrait(item.id);
-                self.stills.ensure_page(item, &source, visibility, longest, portrait)
-            } else {
-                self.stills.ensure(
-                    item,
-                    &source,
-                    f64::from(time),
-                    visibility,
-                    longest,
-                    still::SceneSlot::Desktop(item.id),
-                )
-            };
+            let choices = self.desktop.scope(target).map(|scope| still_choices(library, &scope)).unwrap_or_default();
+            let mut still = Still::Unavailable;
+            for (slot, id, time) in choices.into_iter().flatten() {
+                still = self.still_of(library, slot, id, time);
+                if !matches!(still, Still::Unavailable) {
+                    break;
+                }
+            }
             match still {
                 Still::Ready(path) => {
                     stills.insert(target.space.clone(), path);
                 }
+                // Without a picture that may be shown the desktop gets its own one back.
                 Still::Unavailable => blanked.push(target.space.clone()),
                 Still::Pending => {}
             }
@@ -650,10 +639,26 @@ fn protected(library: &Library, scope: &LiveScope) -> bool {
     scope.binding(library).assignment.item.is_some_and(|id| library.is_private_id(id))
 }
 
+type Choice = (still::SceneSlot, ItemId, f32);
+
+/// The pictures macOS may show on a desktop, the best first. macOS has no picture of its own for the Lock Screen and
+/// takes that of a desktop, so the one chosen for the Lock Screen goes to every desktop with a wallpaper.
+fn still_choices(library: &Library, scope: &LiveScope) -> [Option<Choice>; 2] {
+    let own = scope.select(library, false, false).item().and_then(|id| {
+        let item = library.items.iter().find(|entry| entry.id == id)?;
+        (!library.is_private(item)).then_some((still::SceneSlot::Desktop(id), id, item.still_time))
+    });
+    let covered = own.is_some() || protected(library, scope);
+    let lock = library
+        .lock_screen()
+        .filter(|lock| covered && library.playable_item(Some(lock.item)).is_some())
+        .map(|lock| (still::SceneSlot::Lock, lock.item, lock.time));
+    [lock, own]
+}
+
+#[cfg(test)]
 fn still_choice(library: &Library, scope: &LiveScope) -> Option<(ItemId, f32)> {
-    let id = scope.select(library, false, false).item()?;
-    let item = library.items.iter().find(|entry| entry.id == id)?;
-    (!library.is_private(item)).then_some((id, item.still_time))
+    still_choices(library, scope).into_iter().flatten().next().map(|(_, id, time)| (id, time))
 }
 
 /// A desktop of one display for the tests.
@@ -747,17 +752,38 @@ mod tests {
     }
 
     #[test]
-    fn local_lock_frame_never_changes_actual_desktop_still_choice() {
+    fn the_choice_for_the_lock_screen_goes_to_every_desktop_with_a_wallpaper() {
         let (mut library, open, hidden) = private_desktop();
-        for lock in
-            [Some(LockAssignment { item: hidden, time: 7.0 }), Some(LockAssignment { item: open, time: 2.0 }), None]
-        {
-            library.placement.lock = lock;
-            assert_eq!(still_choice(&library, &scope("")), Some((open, 1.0)));
+        library.items.push(entry("/other.mp4", 3.0));
+        let (other, second) = (library.items[2].id, "12345678-abcd-4abc-8abc-000000000002");
+        library.placement.spaces.insert(second.into(), Assignment { item: Some(other), ..Assignment::default() });
+        for (lock, default, own) in [
+            (None, Some((open, 1.0)), Some((other, 3.0))),
+            (Some((open, 2.0)), Some((open, 2.0)), Some((open, 2.0))),
+            (Some((other, 5.0)), Some((other, 5.0)), Some((other, 5.0))),
+            (Some((hidden, 7.0)), Some((open, 1.0)), Some((other, 3.0))),
+        ] {
+            library.placement.lock = lock.map(|(item, time)| LockAssignment { item, time });
+            assert_eq!(still_choice(&library, &scope("")), default);
+            assert_eq!(still_choice(&library, &scope(second)), own);
         }
         library.placement.default.item = None;
+        library.placement.safe_default = None;
         library.placement.lock = Some(LockAssignment { item: open, time: 2.0 });
-        assert_eq!(still_choice(&library, &scope("")), None);
+        assert_eq!(still_choice(&library, &scope("")), None, "a desktop without a wallpaper keeps the picture it has");
+        assert_eq!(still_choice(&library, &scope(second)), Some((open, 2.0)));
+    }
+
+    #[test]
+    fn without_its_wallpaper_the_lock_screen_shows_that_of_the_desktop() {
+        let (mut library, open, _) = private_desktop();
+        library.items.push(entry("/other.mp4", 3.0));
+        library.placement.lock = Some(LockAssignment { item: library.items[2].id, time: 5.0 });
+        assert_eq!(still_choices(&library, &scope("")).iter().flatten().count(), 2, "both are at hand");
+        library.items[2].availability = Availability::Unavailable;
+        assert_eq!(still_choice(&library, &scope("")), Some((open, 1.0)));
+        library.items.pop();
+        assert_eq!(still_choice(&library, &scope("")), Some((open, 1.0)));
     }
 
     #[test]
@@ -786,11 +812,10 @@ mod tests {
         library.placement.default.item = Some(public_id);
         assert!(!protected(&library, &scope("")));
         library.placement.lock = Some(LockAssignment { item: hidden_id, time: 1.0 });
-        assert!(!protected(&library, &scope("")), "local-only private frame is not a desktop takeover");
+        assert!(!protected(&library, &scope("")), "a private choice for the Lock Screen is no desktop takeover");
         library.items[0].availability = Availability::Unavailable;
-        assert!(!protected(&library, &scope("")), "local-only missing frame does not drive desktop protection");
+        assert!(!protected(&library, &scope("")), "nor is a missing one");
         library.items[0].availability = Availability::Available;
-        assert!(!protected(&library, &scope("")), "local-only private frame remains independent");
         assert_eq!(still_choice(&library, &scope("")), Some((public_id, 2.0)));
         library.placement.lock = None;
         library.placement.default.item = Some(hidden_id);
@@ -957,5 +982,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "stills_lock_local_stress.rs"]
-mod stills_lock_local_stress;
+#[path = "stills_lock_stress.rs"]
+mod stills_lock_stress;

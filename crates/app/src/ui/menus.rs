@@ -147,7 +147,7 @@ fn wallpaper_menus(mtm: MainThreadMarker, bar: &NSMenu, target: &AnyObject) {
         "Wallpaper",
         &[
             menu_item(mtm, "Set as Wallpaper", sel!(setWallpaper:), Some(target), 0, Some(("\r", command))),
-            menu_item(mtm, "Save as Lock Preview", sel!(setLock:), Some(target), 0, Some(("l", shift))),
+            menu_item(mtm, "Set as Lock Screen", sel!(setLock:), Some(target), 0, Some(("l", shift))),
             menu_item(
                 mtm,
                 inspector::FRAME_TO_LOCK,
@@ -212,17 +212,15 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
         let both = NSMenuItem::new(mtm);
-        both.setTitle(&ns("Set as Wallpaper and Lock Screen (Unavailable)"));
+        both.setTitle(&ns("Set as Wallpaper and Lock Screen"));
         both.setSubmenu(Some(&super::library_actions::both_destinations(mtm, ui, source.id)));
-        both.setEnabled(source.playable && super::state::native_lock_supported());
-        both.setToolTip(Some(&ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
+        both.setEnabled(source.playable);
         menu.addItem(&both);
         let preview = stable("Preview Wallpaper", Action::Preview);
         preview.setEnabled(source.playable);
         menu.addItem(&preview);
-        let lock = stable("Save as Lock Preview", Action::LockPreview);
+        let lock = stable("Set as Lock Screen", Action::LockScreen);
         lock.setEnabled(source.playable);
-        lock.setToolTip(Some(&ns(super::state::NATIVE_LOCK_UNAVAILABLE)));
         menu.addItem(&lock);
         let turnable = source.kind.turns() && !source.reference && source.playable;
         for (title, turns) in [("Rotate 90° Clockwise", 1), ("Rotate 90° Counterclockwise", 3)] {
@@ -277,15 +275,12 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         menu.addItem(&finder);
         if source.reference {
             menu.addItem(&stable("Relink…", Action::Relink));
-            let copy = stable("Make Managed Copy…", Action::MakeManagedCopy);
+            let copy = stable("Copy into LiveWall…", Action::MakeManagedCopy);
             copy.setEnabled(source.availability == crate::model::Availability::Available);
             menu.addItem(&copy);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&stable(
-            if source.reference { "Remove Reference…" } else { "Remove from Library…" },
-            Action::Delete,
-        ));
+        menu.addItem(&stable("Remove from Library…", Action::Delete));
         return Some(menu);
     });
 }

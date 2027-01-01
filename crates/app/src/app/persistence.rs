@@ -13,8 +13,8 @@ use crate::model::Library;
 
 pub(super) const UNSAVED: &str = "Changes could not be saved. Retry saving before closing LiveWall.";
 pub(super) const RECOVERY_REQUIRED: &str =
-    "Storage ownership or commit could not be verified. Close and reopen LiveWall; media has been retained.";
-pub(super) const PRIVACY_RECOVERY_REQUIRED: &str = "A privacy change could not be verified. Media has been retained. Do not assume it is hidden. Close and reopen LiveWall.";
+    "It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.";
+pub(super) const PRIVACY_RECOVERY_REQUIRED: &str = "It is not certain that the wallpapers are hidden now. Quit and reopen LiveWall to finish. Your files are still there.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Document {

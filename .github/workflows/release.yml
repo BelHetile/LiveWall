@@ -124,7 +124,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
       - name: Unit and offline integration tests
-        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --test dialogs --no-fail-fast -- --test-threads=1
 
       - name: Installer rollback fixtures
         run: bash scripts/test-install.sh
@@ -185,13 +185,13 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "This command installs LiveWall or upgrades the copy you have. The library and the settings stay where they are. LiveWall 2.3.0 and older cannot update themselves, so upgrade them once this way."
+            echo "This command installs LiveWall or upgrades the copy you have. Your library and your settings stay where they are. If you have 2.3.0 or older, leave LiveWall open: the command then remembers your own desktop pictures."
             echo
             echo '```bash'
             echo "curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
             echo '```'
             echo
-            echo "Or download **LiveWall.dmg**, quit LiveWall, drag the new one to Applications and choose **Replace** if Finder asks. LiveWall is not notarized, so macOS can block the first launch: allow it in **System Settings → Privacy & Security**."
+            echo "For a first installation you can also download **LiveWall.dmg** and drag LiveWall to Applications. LiveWall is not notarized, so macOS can block the first launch: allow it in **System Settings → Privacy & Security**."
           } >> build/notes.md
           cat build/notes.md
 

@@ -37,6 +37,11 @@ impl RowState {
 }
 
 impl Projection {
+    /// Hidden windows have no artwork. Reopening rebuilds the index from the current redacted rows.
+    pub fn for_window(visible: bool, rows: impl IntoIterator<Item = (ItemId, bool)>) -> (Self, Vec<usize>) {
+        if visible { Self::from_rows(rows) } else { (Self::default(), Vec::new()) }
+    }
+
     /// A single pass over newly projected visible rows. Track only actual
     /// retained images, never all requested IDs. Return any duplicate or
     /// unexpectedly over-cap image rows so the caller releases them before

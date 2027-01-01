@@ -201,7 +201,8 @@ impl Panel {
             self.labels.borrow_mut().push(label);
         }
         if can_reset {
-            let button = widgets::compact(mtm, "Clear Saved Override…", Some(sel!(showScopedReset:)), Some(actions));
+            let button =
+                widgets::compact(mtm, "Remove a Separate Wallpaper…", Some(sel!(showScopedReset:)), Some(actions));
             self.stack.addArrangedSubview(&button);
             self.reset.replace(Some(button));
         }

@@ -62,6 +62,113 @@ impl FolderChoice {
     }
 }
 
+/// The inspector follows the selection until somebody opens or closes it by hand, and that lasts until the next time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InspectorPane {
+    by_hand: Option<bool>,
+    there: bool,
+    vacant: bool,
+    collapsed: bool,
+}
+
+impl InspectorPane {
+    pub fn new(vacant: bool) -> Self {
+        Self { by_hand: None, there: true, vacant, collapsed: vacant }
+    }
+
+    /// `collapsed` is how it is now, `there` whether the page has an inspector, `vacant` whether nothing is selected.
+    /// Returns how it has to be.
+    pub fn fit(&mut self, collapsed: bool, there: bool, vacant: bool) -> bool {
+        if self.there && collapsed != self.collapsed {
+            self.by_hand = (collapsed != self.vacant).then_some(collapsed);
+        }
+        let wanted = !there || self.by_hand.unwrap_or(vacant);
+        *self = Self { by_hand: self.by_hand, there, vacant, collapsed: wanted };
+        return wanted;
+    }
+
+    pub fn collapsed(self) -> bool {
+        return self.collapsed;
+    }
+
+    /// Closed by the program for another reason than the selection.
+    pub fn close(&mut self) {
+        self.collapsed = true;
+    }
+
+    pub fn closed_by_hand(self) -> bool {
+        return self.by_hand == Some(true);
+    }
+
+    pub fn opened_by_hand(self) -> bool {
+        return self.by_hand == Some(false);
+    }
+}
+
+#[cfg(test)]
+mod inspector_pane_tests {
+    use super::InspectorPane;
+
+    const OPEN: bool = false;
+    const CLOSED: bool = true;
+    const NOTHING: bool = true;
+    const SELECTED: bool = false;
+
+    #[test]
+    fn it_follows_the_selection() {
+        let mut pane = InspectorPane::new(NOTHING);
+        assert_eq!(pane.fit(CLOSED, true, NOTHING), CLOSED);
+        assert_eq!(pane.fit(CLOSED, true, SELECTED), OPEN);
+        assert_eq!(pane.fit(OPEN, true, SELECTED), OPEN);
+        assert_eq!(pane.fit(OPEN, true, NOTHING), CLOSED);
+    }
+
+    #[test]
+    fn closed_by_hand_it_stays_closed_until_it_is_opened_by_hand() {
+        let mut pane = InspectorPane::new(SELECTED);
+        for selection in [SELECTED, SELECTED, NOTHING, SELECTED] {
+            assert_eq!(pane.fit(CLOSED, true, selection), CLOSED);
+            assert!(pane.closed_by_hand());
+        }
+        assert_eq!(pane.fit(OPEN, true, SELECTED), OPEN);
+        assert!(!pane.closed_by_hand() && !pane.opened_by_hand());
+        assert_eq!(pane.fit(OPEN, true, NOTHING), CLOSED);
+    }
+
+    #[test]
+    fn opened_by_hand_it_stays_open_without_a_selection() {
+        let mut pane = InspectorPane::new(NOTHING);
+        for selection in [NOTHING, SELECTED, NOTHING] {
+            assert_eq!(pane.fit(OPEN, true, selection), OPEN);
+            assert!(pane.opened_by_hand());
+        }
+        assert_eq!(pane.fit(CLOSED, true, NOTHING), CLOSED);
+        assert!(!pane.opened_by_hand());
+        assert_eq!(pane.fit(CLOSED, true, SELECTED), OPEN);
+    }
+
+    #[test]
+    fn pages_without_an_inspector_keep_it_closed_and_change_nothing() {
+        for (by_hand, back) in [(None, OPEN), (Some(CLOSED), CLOSED)] {
+            let mut pane = InspectorPane::new(SELECTED);
+            if let Some(collapsed) = by_hand {
+                pane.fit(collapsed, true, SELECTED);
+            }
+            assert_eq!(pane.fit(by_hand.unwrap_or(OPEN), false, NOTHING), CLOSED);
+            assert_eq!(pane.fit(OPEN, false, NOTHING), CLOSED);
+            assert_eq!(pane.fit(CLOSED, true, SELECTED), back);
+        }
+    }
+
+    #[test]
+    fn closing_it_for_another_reason_is_not_a_choice() {
+        let mut pane = InspectorPane::new(SELECTED);
+        pane.close();
+        assert_eq!(pane.fit(CLOSED, true, SELECTED), OPEN);
+        assert!(!pane.closed_by_hand());
+    }
+}
+
 pub fn folder_position(ids: &[FolderId], id: FolderId) -> Option<usize> {
     return ids.iter().position(|candidate| *candidate == id);
 }
@@ -73,15 +180,6 @@ pub fn folder_glyph(library: &Library, folder: usize) -> Option<&'static str> {
 
 pub fn desktop_name(space: usize) -> String {
     return trf("Desktop %ld", &[Arg::Int(i64::try_from(space + 1).unwrap_or(0))]);
-}
-
-/// Independent native Lock Screen assignment is not proved by the desktop
-/// picture setter. The existing Lock model is a desired local preview only.
-pub const NATIVE_LOCK_UNAVAILABLE: &str =
-    "Separate native Lock Screen assignment is unavailable. This is a local preview.";
-
-pub fn native_lock_supported() -> bool {
-    false
 }
 
 pub fn privacy_title(unlocked: bool) -> &'static str {
@@ -504,13 +602,15 @@ pub fn visible_media_summary(items: &[Item], visible: &[usize]) -> String {
     let summary = summarize_media(visible.iter().filter_map(|index| items.get(*index)).map(|item| item.bytes));
     let count = Arg::Int(i64::try_from(summary.count).unwrap_or(i64::MAX));
     let bytes = text(size_text(summary.bytes));
-    if summary.unknown == 0 {
-        trf("Wallpapers: %ld · Media: %@", &[count, bytes])
+    if summary.count == 0 {
+        trf("Wallpapers: %ld", &[count])
+    } else if summary.unknown == 0 {
+        trf("Wallpapers: %ld · Files: %@", &[count, bytes])
     } else if summary.unknown == summary.count {
-        trf("Wallpapers: %ld · Media size unavailable", &[count])
+        trf("Wallpapers: %ld · Size of files unknown", &[count])
     } else {
         trf(
-            "Wallpapers: %ld · Known media: %@ · Unknown sizes: %ld",
+            "Wallpapers: %ld · Files: %@ · Unknown size: %ld",
             &[count, bytes, Arg::Int(i64::try_from(summary.unknown).unwrap_or(i64::MAX))],
         )
     }
@@ -531,16 +631,24 @@ fn tally(kinds: &[ItemKind], chosen: Option<ItemKind>) -> Vec<(Option<ItemKind>,
         .collect();
 }
 
+pub fn frame_rate(rate: impl Into<f64>) -> String {
+    return trf("%@ fps", &[text(format!("{:.0}", rate.into()))]);
+}
+
 pub fn size_text(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
-    let megabytes = bytes as f64 / 1_048_576.0;
-    return if megabytes >= 1000.0 {
-        format!("{:.1} GB", megabytes / 1024.0)
+    let kilobytes = bytes as f64 / 1024.0;
+    let megabytes = kilobytes / 1024.0;
+    let (unit, value, digits) = if megabytes >= 1000.0 {
+        ("%@ GB", megabytes / 1024.0, 1)
     } else if megabytes >= 10.0 {
-        format!("{megabytes:.0} MB")
+        ("%@ MB", megabytes, 0)
+    } else if megabytes >= 0.1 {
+        ("%@ MB", megabytes, 1)
     } else {
-        format!("{megabytes:.1} MB")
+        ("%@ KB", kilobytes.ceil(), 0)
     };
+    return trf(unit, &[text(crate::i18n::decimal(value, digits))]);
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -567,7 +675,7 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         let all = mine.contains(&Target::All);
         let short = if all { tr("All") } else { spaces.join(", ") };
         let long = match (all, spaces.len()) {
-            (true, _) => tr("Default for Unassigned Displays and Desktops"),
+            (true, _) => tr("Default Wallpaper"),
             (false, 1) => trf("Desktop %@", &[text(short.clone())]),
             (false, _) => trf("Desktops %@", &[text(short.clone())]),
         };
@@ -577,7 +685,7 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
         out.push(Marker { icon: "display", text: short, tip: long, active });
     }
     if targets.contains(&Target::Lock) {
-        out.push(Marker { icon: "lock.fill", text: tr("Lock Preview"), tip: lock_tip(library), active: false });
+        out.push(Marker { icon: "lock.fill", text: tr("Lock Screen"), tip: lock_tip(library), active: false });
     }
     if let Some(badge) = library.items.get(item).and_then(super::storage_ui::storage_badge) {
         out.push(Marker { icon: "link", text: tr(badge), tip: tr(badge), active: false });
@@ -586,13 +694,14 @@ pub fn markers(library: &Library, item: usize, scope: Scope) -> Vec<Marker> {
 }
 
 pub fn lock_tip(library: &Library) -> String {
-    if !library.lock_explicit && !library.primary_scope_available {
-        return tr("Local Lock preview follows the saved default");
+    if !library.lock_explicit {
+        return tr("Lock Screen follows the desktop");
     }
-    return library.lock.as_ref().filter(|lock| lock.time > 0.0).map_or_else(
-        || tr("Lock Preview (Local)"),
-        |lock| trf("Local Lock preview · Frame at %@", &[text(duration(lock.time))]),
-    );
+    return library
+        .lock
+        .as_ref()
+        .filter(|lock| lock.time > 0.0)
+        .map_or_else(|| tr("Lock Screen"), |lock| trf("Lock Screen · Frame at %@", &[text(duration(lock.time))]));
 }
 
 #[cfg(test)]
@@ -845,6 +954,9 @@ mod tests {
         assert_eq!(size_text(14_892_923), "14 MB");
         assert_eq!(size_text(1_600_000), "1.5 MB");
         assert_eq!(size_text(15_246_000_000), "14.2 GB");
+        assert_eq!(size_text(104_858), "0.1 MB");
+        assert_eq!(size_text(40_000), "40 KB", "a small picture is not \"0.0 MB\"");
+        assert_eq!((size_text(1).as_str(), size_text(0).as_str()), ("1 KB", "0 KB"));
     }
 }
 
