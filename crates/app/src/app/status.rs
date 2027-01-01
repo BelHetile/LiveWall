@@ -190,8 +190,12 @@ impl App {
         } else {
             Sound::On
         };
-        let sound = preview
-            .or((item.kind == ItemKind::Video && item.audio_codec.is_some()).then_some(sound));
+        let audible = match item.kind {
+            ItemKind::Scene | ItemKind::Web => true,
+            ItemKind::Video => item.audio_codec.is_some(),
+            ItemKind::Image | ItemKind::Gif => false,
+        };
+        let sound = preview.or(audible.then_some(sound));
         return Some(WallpaperStatus {
             state,
             reason,
