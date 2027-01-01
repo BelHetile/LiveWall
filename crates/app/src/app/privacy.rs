@@ -217,6 +217,8 @@ pub fn denies(library: &Library, request: &Request) -> bool {
         | Request::SetItem { item: id, .. }
         | Request::ItemHotkey { item: id, .. }
         | Request::LockScreen { item: Some(id), .. }
+        | Request::Properties { item: id }
+        | Request::SetProperty { item: id, .. }
         | Request::Apply { item: Some(id), .. } => item(id),
         Request::FolderRename { id, .. }
         | Request::FolderDelete { id }
@@ -241,6 +243,7 @@ impl App {
         let playback = self.playback();
         self.engine.hide_private(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, false);
+        self.sync_audio_demand();
         self.refresh_power();
     }
 
@@ -367,6 +370,9 @@ mod tests {
             playable: true,
             needs_optimize: false,
             optimize_reason: None,
+            workshop: None,
+            properties: BTreeMap::new(),
+            bytes: None,
         };
     }
 

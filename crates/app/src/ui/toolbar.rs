@@ -767,6 +767,35 @@ impl StatusBadge {
 }
 
 fn describe(status: &Status) -> (Light, String, Option<String>, String) {
+    use crate::engine::scene::{SceneFailure, SceneUiState};
+    if let Some(scene) = &status.scene {
+        match scene {
+            SceneUiState::Loading => {
+                return (
+                    Light::Yellow,
+                    tr("Loading scene…"),
+                    None,
+                    tr("Loading the scene…"),
+                );
+            }
+            SceneUiState::Failed { reason } => {
+                let full = match reason {
+                    SceneFailure::Load(message) => trf(
+                        "The scene could not be loaded: %@",
+                        &[Arg::Text(message.clone())],
+                    ),
+                    SceneFailure::MissingShared { .. } => {
+                        tr("Wallpaper Engine shared files are missing.")
+                    }
+                    SceneFailure::Crashed => tr("The scene stopped unexpectedly."),
+                    SceneFailure::DeviceLost => tr("The graphics device was lost."),
+                    SceneFailure::Timeout => tr("The scene took too long to load."),
+                };
+                return (Light::Red, tr("Scene failed"), None, full);
+            }
+            SceneUiState::Ready { .. } => {}
+        }
+    }
     let reason = status.reason.as_ref();
     let brief = reason
         .map(|(brief, _)| brief.clone())

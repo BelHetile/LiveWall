@@ -16,6 +16,7 @@ const INVALID_ITEM_ID: &str = i18n::key("invalid item id");
 const INVALID_FOLDER_ID: &str = i18n::key("invalid folder id");
 const INVALID_PLAYLIST_ID: &str = i18n::key("invalid playlist id");
 const INVALID_ENTRY_ID: &str = i18n::key("invalid playlist entry id");
+pub(super) const NO_PROPERTIES: &str = i18n::key("this wallpaper has no properties to change");
 const SERIALIZATION_FAILED: &str = i18n::key("serialization failed");
 
 impl App {
@@ -180,6 +181,11 @@ impl App {
                 ok(&serde_json::json!({ "id": id, "state": "cancelled" }))
             }
             Request::Downloads => ok(&self.downloads.reports()),
+            Request::Properties { item } => self.properties(item),
+            Request::SetProperty { item, name, value } => {
+                self.set_property(item, name, value.as_ref())
+            }
+            Request::SetProperties { item, changes } => self.set_properties(item, changes),
             Request::Quit => ok(&serde_json::json!({})),
             Request::LibraryAdd { .. }
             | Request::Tools

@@ -99,6 +99,13 @@ pub const fn key(text: &'static str) -> &'static str {
     return text;
 }
 
+pub fn we_language() -> &'static str {
+    return match catalog().language() {
+        "ru" => "ru-ru",
+        _ => "en-us",
+    };
+}
+
 pub fn tr(key: &str) -> String {
     return catalog().get(key);
 }
@@ -167,6 +174,17 @@ pub fn percent(fraction: f64) -> String {
 
 pub fn english(key: &str, args: &[Arg]) -> String {
     return autoreleasepool(|_| render(&NSString::from_str(key), DEVELOPMENT, args));
+}
+
+pub fn language() -> &'static str {
+    return catalog().language();
+}
+
+pub fn tr_language(key: &str, language: &str) -> String {
+    if language == catalog().language() {
+        return catalog().get(key);
+    }
+    return Catalog::resources(language).get(key);
 }
 
 type FormatSend = unsafe extern "C" fn(

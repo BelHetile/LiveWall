@@ -798,5 +798,105 @@
 	<string>Сначала давние</string>
 	<key>Most Recent First</key>
 	<string>Сначала недавние</string>
+	<key>Scenes</key>
+	<string>Сцены</string>
+	<key>Web Pages</key>
+	<string>Веб-страницы</string>
+	<key>Scene</key>
+	<string>Сцена</string>
+	<key>Loading the scene…</key>
+	<string>Загрузка сцены…</string>
+	<key>The scene could not be loaded: %@</key>
+	<string>Не удалось загрузить сцену: %@</string>
+	<key>Wallpaper Engine shared files are missing.</key>
+	<string>Не хватает общих файлов Wallpaper Engine.</string>
+	<key>The scene stopped unexpectedly.</key>
+	<string>Сцена неожиданно остановилась.</string>
+	<key>The graphics device was lost.</key>
+	<string>Графическое устройство недоступно.</string>
+	<key>The scene took too long to load.</key>
+	<string>Сцена слишком долго загружается.</string>
+	<key>System sound for reactions is unavailable.</key>
+	<string>Системный звук для реакций недоступен.</string>
+	<key>Not shown: %@</key>
+	<string>Не показано: %@</string>
+	<key>Web Page</key>
+	<string>Веб-страница</string>
+	<key>this wallpaper has no properties to change</key>
+	<string>у этих обоев нет изменяемых свойств</string>
+	<key>React to Sound</key>
+	<string>Реагировать на звук</string>
+	<key>Visualizers move to what your Mac plays</key>
+	<string>Визуализаторы двигаются под звук вашего Mac</string>
+	<key>Frame Rate</key>
+	<string>Частота кадров</string>
+	<key>Choose Folder…</key>
+	<string>Выбрать папку…</string>
+	<key>Scene Files</key>
+	<string>Файлы сцен</string>
+	<key>Shared shaders and textures from Wallpaper Engine</key>
+	<string>Общие шейдеры и текстуры из Wallpaper Engine</string>
+	<key>Ready</key>
+	<string>Готово</string>
+	<key>Missing</key>
+	<string>Отсутствуют</string>
+	<key>This folder has no Wallpaper Engine files.</key>
+	<string>В этой папке нет файлов Wallpaper Engine.</string>
+	<key>Alignment</key>
+	<string>Выравнивание</string>
+	<key>Background Image</key>
+	<string>Фоновое изображение</string>
+	<key>Blur</key>
+	<string>Размытие</string>
+	<key>Brightness</key>
+	<string>Яркость</string>
+	<key>Choose File</key>
+	<string>Выбрать файл</string>
+	<key>Choose Folder</key>
+	<string>Выбрать папку</string>
+	<key>Choose Image</key>
+	<string>Выбрать изображение</string>
+	<key>Choose…</key>
+	<string>Выбрать…</string>
+	<key>Color</key>
+	<string>Цвет</string>
+	<key>Contrast</key>
+	<string>Контрастность</string>
+	<key>Couldn’t add the file: %@</key>
+	<string>Не удалось добавить файл: %@</string>
+	<key>Loading scene…</key>
+	<string>Загрузка сцены…</string>
+	<key>Opacity</key>
+	<string>Непрозрачность</string>
+	<key>Playback Rate</key>
+	<string>Скорость воспроизведения</string>
+	<key>Properties</key>
+	<string>Свойства</string>
+	<key>Reset All</key>
+	<string>Сбросить всё</string>
+	<key>Rotation</key>
+	<string>Поворот</string>
+	<key>Scene failed</key>
+	<string>Ошибка сцены</string>
+	<key>Scheme Color</key>
+	<string>Цвет схемы</string>
+	<key>The file has no usable name</key>
+	<string>У файла нет подходящего имени</string>
+	<key>The folder has no files</key>
+	<string>В папке нет файлов</string>
+	<key>The folder has no usable name</key>
+	<string>У папки нет подходящего имени</string>
+	<key>invalid value for this property</key>
+	<string>недопустимое значение свойства</string>
+	<key>this property cannot be changed</key>
+	<string>это свойство нельзя изменить</string>
+	<key>unknown property</key>
+	<string>неизвестное свойство</string>
+	<key>The folder has more than %ld files.</key>
+	<string>В папке больше %ld файлов.</string>
+	<key>The folder is larger than %@.</key>
+	<string>Папка больше %@.</string>
+	<key>The folder is nested more than %ld levels deep.</key>
+	<string>Папка вложена глубже %ld уровней.</string>
 </dict>
 </plist>

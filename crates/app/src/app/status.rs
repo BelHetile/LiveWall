@@ -31,6 +31,7 @@ pub struct WallpaperStatus {
     pub state: PlayState,
     pub reason: Option<PauseReason>,
     pub sound: Option<Sound>,
+    pub scene: Option<crate::engine::scene::SceneUiState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +139,7 @@ impl App {
         let animated = self
             .showing_item()
             .and_then(|id| self.library.item(id))
-            .is_some_and(|item| item.kind != ItemKind::Image);
+            .is_some_and(|item| item.kind.is_animated());
         if !animated {
             return None;
         }
@@ -161,13 +162,19 @@ impl App {
         let preview = self.previewing.map(|previewing| Sound::Preview {
             here: previewing == id,
         });
-        if item.kind == ItemKind::Image {
+        if !item.kind.is_animated() {
             return Some(WallpaperStatus {
                 state: PlayState::Still,
                 reason: None,
                 sound: preview,
+                scene: None,
             });
         }
+        let scene = if item.kind == ItemKind::Scene {
+            self.engine.scene_state(id).cloned()
+        } else {
+            None
+        };
         let reason = self.pause_reason();
         let state = if self.engine.unloaded(id) {
             PlayState::Unloaded
@@ -189,6 +196,7 @@ impl App {
             state,
             reason,
             sound,
+            scene,
         });
     }
 

@@ -15,13 +15,17 @@ pub struct ImageNode {
 impl ImageNode {
     pub fn new(path: &str) -> Option<Self> {
         let image = crate::media::orient::upright_image(std::path::Path::new(path))?;
+        return Some(Self::from_image(image));
+    }
+
+    pub fn from_image(image: CFRetained<CGImage>) -> Self {
         let width = u32::try_from(CGImage::width(Some(&image))).map_or(0.0, f64::from);
         let height = u32::try_from(CGImage::height(Some(&image))).map_or(0.0, f64::from);
-        return Some(Self {
+        return Self {
             size: Size::new(width, height),
             layers: LayerSet::default(),
             image,
-        });
+        };
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {

@@ -38,6 +38,7 @@ objc2-foundation = { workspace = true, features = [
   "NSData",
   "NSURL",
   "NSValue",
+  "NSUUID",
   "NSBundle",
   "NSAppleEventDescriptor",
   "NSAppleEventManager",
@@ -60,6 +61,13 @@ objc2-foundation = { workspace = true, features = [
   "NSNumberFormatter",
   "NSDistributedNotificationCenter",
   "NSProcessInfo",
+  "NSKeyValueCoding",
+  "NSCoder",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSURLAuthenticationChallenge",
+  "NSURLCredential",
+  "NSURLSession",
   "block2",
 ] }
 objc2-app-kit = { workspace = true, features = [
@@ -84,6 +92,8 @@ objc2-app-kit = { workspace = true, features = [
   "NSStatusItem",
   "NSStatusBarButton",
   "NSButton",
+  "NSClickGestureRecognizer",
+  "NSGestureRecognizer",
   "NSControl",
   "NSImage",
   "NSCell",
@@ -117,9 +127,13 @@ objc2-app-kit = { workspace = true, features = [
   "NSFont",
   "NSFontDescriptor",
   "NSGlassEffectView",
+  "NSGraphicsContext",
   "NSImageView",
+  "NSBitmapImageRep",
+  "NSImageRep",
   "NSLayoutAnchor",
   "NSLayoutConstraint",
+  "NSLayoutGuide",
   "NSMenuItemBadge",
   "NSMenuToolbarItem",
   "NSPasteboard",
@@ -130,6 +144,7 @@ objc2-app-kit = { workspace = true, features = [
   "NSScroller",
   "NSSearchField",
   "NSSearchToolbarItem",
+  "NSSecureTextField",
   "NSSegmentedControl",
   "NSShadow",
   "NSSlider",
@@ -165,6 +180,8 @@ objc2-app-kit = { workspace = true, features = [
   "objc2-uniform-type-identifiers",
 ] }
 objc2-uniform-type-identifiers = { workspace = true, features = ["std", "UTType", "UTCoreTypes"] }
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
 objc2-core-foundation = { workspace = true, features = [
   "std",
   "CFArray",
@@ -213,8 +230,10 @@ objc2-core-video = { workspace = true, features = [
   "objc2-core-graphics",
 ] }
 objc2-quartz-core = { workspace = true, features = [
+  "block2",
   "std",
   "CALayer",
+  "CAMetalLayer",
   "CAGradientLayer",
   "CATransform3D",
   "CAMediaTiming",
@@ -274,10 +293,38 @@ objc2-local-authentication = { workspace = true, features = [
   "LAContext",
   "block2",
 ] }
+objc2-web-kit = { workspace = true, features = [
+  "std",
+  "WKWebView",
+  "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
+  "WKUserContentController",
+  "WKUserScript",
+  "WKPreferences",
+  "WKScriptMessage",
+  "WKScriptMessageHandler",
+  "WKFrameInfo",
+  "WKNavigation",
+  "WKNavigationDelegate",
+  "WKNavigationAction",
+  "WKNavigationResponse",
+  "WKUIDelegate",
+  "WKSnapshotConfiguration",
+  "WKContentWorld",
+  "WKBackForwardList",
+  "WKOpenPanelParameters",
+  "WKWindowFeatures",
+  "WKSecurityOrigin",
+  "bitflags",
+  "objc2-app-kit",
+  "objc2-core-foundation",
+  "block2",
+] }
 block2.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
 proto.workspace = true
+scene.workspace = true
 
 [dev-dependencies]
 plist.workspace = true

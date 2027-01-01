@@ -10,7 +10,8 @@ use objc2_core_foundation::{CGFloat, CGSize};
 
 use proto::HotkeyAction;
 
-use super::form::{self, Form, row, titles};
+use super::form::{self, Form, row, titles, titles_of_rates};
+use super::scenes::{self, Scenes};
 use super::{
     APPEARANCE, CHECKBOX_INDENT, COVERED, DURATION, FRAME_RATE, FRAME_RATES, FULLSCREEN,
     HIDE_DESKTOP, HOT, IDLE_AFTER, IDLE_MINUTES, LOCK_IDLE, LOCK_SCREEN, LOGIN, MODES, NOTE_WIDTH,
@@ -84,15 +85,14 @@ fn general(build: &mut Builder, location: &str) -> Retained<NSTabViewItem> {
         &tr("Convert videos that need it for smooth playback"),
         CHECKBOX_INDENT,
     );
-    let rates: Vec<String> = FRAME_RATES
-        .iter()
-        .map(|rate| format!("{rate} fps"))
-        .collect();
-    form.line(&tr("Frame Rate Limit"), &build.choice(&rates, FRAME_RATE));
+    form.line(
+        &tr("Frame Rate Limit"),
+        &build.choice(&titles_of_rates(&FRAME_RATES), FRAME_RATE),
+    );
     return form.page(&tr("General"), "gearshape");
 }
 
-fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
+fn playback(build: &mut Builder) -> (Retained<NSTabViewItem>, Scenes) {
     let mut form = Form::new(build.mtm);
     form.section(
         &tr("Sound"),
@@ -111,7 +111,8 @@ fn playback(build: &mut Builder) -> Retained<NSTabViewItem> {
     form.line(&tr("Duration"), &length);
     controls.push(control(&style));
     build.group(TRANSITION, controls);
-    return form.page(&tr("Playback"), "play.rectangle");
+    let scenes = scenes::rows(build, &mut form);
+    return (form.page(&tr("Playback"), "play.rectangle"), scenes);
 }
 
 fn shortcuts(build: &mut Builder) -> Retained<NSTabViewItem> {
@@ -192,9 +193,11 @@ fn location() -> String {
 
 pub(super) fn build(mtm: MainThreadMarker) -> Panel {
     let mut build = Builder::new(mtm, target(mtm));
+    let general = general(&mut build, &location());
+    let (playback, scenes) = playback(&mut build);
     let items = [
-        general(&mut build, &location()),
-        playback(&mut build),
+        general,
+        playback,
         shortcuts(&mut build),
         privacy(&mut build),
     ];
@@ -227,5 +230,6 @@ pub(super) fn build(mtm: MainThreadMarker) -> Panel {
         knobs: build.knobs,
         groups: build.groups,
         recorders: build.recorders,
+        scenes,
     };
 }

@@ -8,7 +8,10 @@ use objc2_app_kit::{
 use objc2_foundation::NSArray;
 use proto::{FillMode, HotkeyScope};
 
+use crate::engine::scene::{SceneFailure, SceneUiState};
 use crate::i18n::{Arg, tr, trf};
+use crate::model::ItemKind;
+use crate::platform::audio::CaptureStatus;
 use crate::ui::state::{Marker, TAG_ALL, desktop_name, favorite_title, markers, wallpaper_title};
 use crate::ui::view::{Item, Library, Settings};
 use crate::ui::{controls, folders, ns};
@@ -26,6 +29,8 @@ impl Inspector {
         sync_placement(controls, item);
         self.sync_actions(controls, library, item);
         sync_library(controls, library, item);
+        sync_scene(controls, item);
+        self.sync_properties(item);
         sync_favorite(controls, item);
         self.sync_shortcut(controls, library, item);
         self.sync_markers(controls, library, index);
@@ -286,4 +291,68 @@ fn fill_index(mode: FillMode) -> isize {
         .position(|(candidate, _)| *candidate == mode)
         .and_then(|index| isize::try_from(index).ok())
         .unwrap_or(0);
+}
+
+fn sync_scene(controls: &Controls, item: &Item) {
+    let text = scene_text(item.scene_state.as_ref());
+    let audio = if item.kind == ItemKind::Scene {
+        audio_text(&item.audio_status)
+    } else {
+        None
+    };
+    if let Some(text) = &text {
+        controls.scene_info.setStringValue(&ns(text));
+    } else {
+        controls.scene_info.setStringValue(&ns(""));
+    }
+    if let Some(text) = &audio {
+        controls.audio_info.setStringValue(&ns(text));
+    } else {
+        controls.audio_info.setStringValue(&ns(""));
+    }
+    controls.audio_info.setHidden(audio.is_none());
+    controls
+        .scene_section
+        .setHidden(text.is_none() && audio.is_none());
+}
+
+fn audio_text(status: &CaptureStatus) -> Option<String> {
+    return match status {
+        CaptureStatus::Unavailable(_) | CaptureStatus::Failed(_) => {
+            Some(tr("System sound for reactions is unavailable."))
+        }
+        CaptureStatus::Stopped | CaptureStatus::Running { .. } => None,
+    };
+}
+
+fn scene_text(state: Option<&SceneUiState>) -> Option<String> {
+    let state = state?;
+    match state {
+        SceneUiState::Loading => Some(tr("Loading the scene…")),
+        SceneUiState::Ready { skipped, .. } => skipped_text(skipped),
+        SceneUiState::Failed { reason } => match reason {
+            SceneFailure::Load(message) => Some(trf(
+                "The scene could not be loaded: %@",
+                &[Arg::Text(message.clone())],
+            )),
+            SceneFailure::MissingShared { skipped } => {
+                let mut text = tr("Wallpaper Engine shared files are missing.");
+                if let Some(parts) = skipped_text(skipped) {
+                    text.push('\n');
+                    text.push_str(&parts);
+                }
+                Some(text)
+            }
+            SceneFailure::Crashed => Some(tr("The scene stopped unexpectedly.")),
+            SceneFailure::DeviceLost => Some(tr("The graphics device was lost.")),
+            SceneFailure::Timeout => Some(tr("The scene took too long to load.")),
+        },
+    }
+}
+
+fn skipped_text(skipped: &[String]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    return Some(trf("Not shown: %@", &[Arg::Text(skipped.join("\n"))]));
 }

@@ -8,6 +8,7 @@ pub struct Display {
     pub id: u32,
     pub frame: CGRect,
     pub scale: f64,
+    pub max_hz: u32,
 }
 
 impl Display {
@@ -19,14 +20,20 @@ impl Display {
                 id: 0,
                 frame: CGRect::ZERO,
                 scale: 1.0,
+                max_hz: 60,
             };
         }
         let screen = screens.objectAtIndex(0);
+        let max_hz = u32::try_from(screen.maximumFramesPerSecond())
+            .ok()
+            .filter(|hz| *hz > 0)
+            .unwrap_or(60);
         return Self {
             uuid: uuid(&screen),
             id: screen_number(&screen).unwrap_or(0),
             frame: screen.frame(),
             scale: screen.backingScaleFactor(),
+            max_hz,
         };
     }
 

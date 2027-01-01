@@ -2,16 +2,19 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::NSTimer;
 
 use crate::app::Event;
 use crate::engine::image::ImageNode;
 use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
+use crate::engine::page::PageNode;
 use crate::engine::stills::Still;
 use crate::engine::video::VideoNode;
 use crate::engine::{Engine, Playback};
-use crate::model::{ItemId, Library};
+use crate::model::{ItemId, ItemKind, Library};
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
@@ -25,7 +28,7 @@ struct Waiting {
 
 pub struct Unloaded {
     pub time: f64,
-    still: String,
+    pub still: String,
 }
 
 #[derive(Default)]
@@ -62,6 +65,13 @@ impl Unload {
     pub fn cancel(&mut self, item: ItemId) {
         cancel_timer(self.timers.remove(&item));
         self.waiting.remove(&item);
+    }
+
+    pub fn wait_for(&mut self, item: ItemId, path: &str, time: f64) {
+        self.waiting.entry(item).or_insert(Waiting {
+            path: path.to_string(),
+            time,
+        });
     }
 
     pub fn forget(&mut self, item: ItemId) {
@@ -115,6 +125,8 @@ impl Engine {
         match self.nodes.get(&item) {
             Some(Node::Video(_)) => self.unload_video_tick(item, library, playback.stop_after),
             Some(Node::Gif(_)) => self.unload_gif_tick(item, playback.stop_after),
+            Some(Node::Page(_)) => self.unload_page_tick(item, library, playback.stop_after),
+            Some(Node::Scene(_)) => self.unload_scene_tick(item, playback.stop_after),
             _ => {}
         }
     }
@@ -130,13 +142,58 @@ impl Engine {
             return;
         };
         self.unload.waiting.remove(&item);
-        self.perform_unload(item, path, time, library);
+        self.perform_unload(item, path, time, library, None);
+    }
+
+    fn unload_page_tick(&mut self, item: ItemId, library: &Library, stop_after: u32) {
+        let Some(page) = self.nodes.get(&item).and_then(Node::page) else {
+            return;
+        };
+        if page.is_playing() {
+            return;
+        }
+        let paused = page.paused_seconds();
+        if !should_unload(paused, stop_after) {
+            self.unload.reschedule(item, paused, stop_after);
+            return;
+        }
+        let Some(entry) = library.item(item) else {
+            return;
+        };
+        let time = paused.max(1.0);
+        let snapshot = page
+            .snapshot()
+            .map(|(image, version)| (image.clone(), version));
+        let still = match snapshot {
+            Some((image, version)) => {
+                self.stills
+                    .ensure_snapshot(entry, version, time, library.visibility(entry), &image)
+            }
+            None => self.ensure_still(entry, time, library.visibility(entry)),
+        };
+        match still {
+            Still::Ready(path) => self.perform_unload(item, &path, time, library, None),
+            Still::Pending(path) => {
+                self.unload
+                    .waiting
+                    .entry(item)
+                    .or_insert(Waiting { path, time });
+            }
+        }
     }
 
     pub(super) fn reload_video(&mut self, item: ItemId, time: f64, library: &Library) {
         let Some(entry) = library.item(item) else {
             return;
         };
+        if entry.kind == ItemKind::Web {
+            self.reload_page(item, library);
+            return;
+        }
+        if entry.kind == ItemKind::Scene {
+            self.reload_scene(item, library);
+            return;
+        }
         let video = VideoNode::new(self.mtm, item, &entry.path);
         let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
@@ -152,6 +209,49 @@ impl Engine {
         }
         self.unload.unloaded.remove(&item);
         self.check_cover(item);
+    }
+
+    fn reload_page(&mut self, item: ItemId, library: &Library) {
+        let Some(entry) = library.item(item) else {
+            return;
+        };
+        let Some(mut page) = PageNode::new(
+            self.mtm,
+            item,
+            std::path::Path::new(&entry.path),
+            &entry.properties,
+            self.page_fps,
+        ) else {
+            return;
+        };
+        let muted = self.page_muted || entry.muted || self.page_silenced == Some(item);
+        page.start();
+        page.apply_playback(true, muted, entry.volume, self.page_fps);
+        let Some(mut old) = self.nodes.insert(item, Node::Page(page)) else {
+            return;
+        };
+        let keys: Vec<SurfaceKey> = old.layers().keys().cloned().collect();
+        self.unload.uncover(item);
+        old.layers_mut().clear();
+        for key in &keys {
+            self.attach(item, key);
+        }
+        self.unload.unloaded.remove(&item);
+    }
+
+    fn unload_scene_tick(&mut self, item: ItemId, stop_after: u32) {
+        let Some(scene) = self.nodes.get(&item).and_then(Node::scene) else {
+            return;
+        };
+        if scene.is_playing() {
+            return;
+        }
+        let paused = scene.paused_seconds();
+        if !should_unload(paused, stop_after) {
+            self.unload.reschedule(item, paused, stop_after);
+            return;
+        }
+        self.request_scene_unload(item);
     }
 
     fn unload_video_tick(&mut self, item: ItemId, library: &Library, stop_after: u32) {
@@ -170,8 +270,8 @@ impl Engine {
             return;
         };
         let time = video.current_time();
-        match self.stills.ensure(entry, time, library.visibility(entry)) {
-            Still::Ready(path) => self.perform_unload(item, &path, time, library),
+        match self.ensure_still(entry, time, library.visibility(entry)) {
+            Still::Ready(path) => self.perform_unload(item, &path, time, library, None),
             Still::Pending(path) => {
                 self.unload
                     .waiting
@@ -198,11 +298,21 @@ impl Engine {
         tracing::info!(%item, bytes, "released paused GIF frames");
     }
 
-    fn perform_unload(&mut self, item: ItemId, still_path: &str, time: f64, library: &Library) {
+    pub(super) fn perform_unload(
+        &mut self,
+        item: ItemId,
+        still_path: &str,
+        time: f64,
+        library: &Library,
+        image: Option<CFRetained<CGImage>>,
+    ) {
         let Some(node) = self.nodes.get(&item) else {
             return;
         };
-        let Some(image) = ImageNode::new(still_path) else {
+        let Some(image) = image.map_or_else(
+            || ImageNode::new(still_path),
+            |image| Some(ImageNode::from_image(image)),
+        ) else {
             return;
         };
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();

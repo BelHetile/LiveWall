@@ -142,7 +142,11 @@ fn is_terminal(data: &Value) -> bool {
 
 fn finish_download(data: &Value) -> Result<(), String> {
     return match data.get("state").and_then(Value::as_str) {
-        Some("error" | "failed") => Err("download failed".into()),
+        Some("error" | "failed") => Err(data
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("download failed")
+            .into()),
         Some("cancelled" | "canceled") => Err("download cancelled".into()),
         _ => {
             match data.get("path").and_then(Value::as_str) {

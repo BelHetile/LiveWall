@@ -35,11 +35,11 @@ use block2::RcBlock;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSSplitViewDidResizeSubviewsNotification, NSWindowDidChangeOcclusionStateNotification,
-    NSWindowOcclusionState,
+    NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter,
-    NSNotificationName, NSObjectProtocol, NSString, NSTimer,
+    NSNotificationName, NSObjectProtocol, NSString, NSTimer, NSURL,
 };
 use proto::{ErrorCode, Request, Response, ResponseBody};
 use uuid::Uuid;
@@ -78,8 +78,9 @@ struct Ui {
 
 impl Ui {
     fn reload(&mut self, mtm: MainThreadMarker) {
+        let selected = self.selected;
         let thumbs = &mut self.thumbs;
-        let Some(library) = app::with(|app| view::build(app, thumbs)) else {
+        let Some(library) = app::with(|app| view::build(app, thumbs, selected)) else {
             return;
         };
         let sealed = self.library.unlocked && !library.unlocked;
@@ -174,7 +175,6 @@ impl Ui {
             .show(&self.library, self.selected_index(), self.filter.scope);
     }
 
-    #[allow(deprecated)]
     fn open(&self, mtm: MainThreadMarker) {
         show_in_dock(mtm, true);
         if self.window.isMiniaturized() {
@@ -184,7 +184,7 @@ impl Ui {
             self.window.orderFrontRegardless();
         } else {
             self.window.makeKeyAndOrderFront(None);
-            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            NSApplication::sharedApplication(mtm).activate();
         }
         self.focus();
     }
@@ -236,12 +236,15 @@ impl Ui {
         if self.selected == id && !reveal {
             return;
         }
-        self.selected = id;
         self.grid.select(id, reveal);
-        self.show_selected();
+        self.picked(id);
     }
 
-    fn show_selected(&mut self) {
+    fn picked(&mut self, id: Option<ItemId>) {
+        if self.selected != id {
+            self.selected = id;
+            app::with(|app| view::load_properties(app, &mut self.library, id));
+        }
         self.strip.select(self.selected);
         self.inspector
             .show(&self.library, self.selected_index(), self.filter.scope);
@@ -258,6 +261,10 @@ fn ns(value: &str) -> Retained<NSString> {
 
 fn env(name: &str) -> Option<String> {
     return std::env::var(name).ok().filter(|value| !value.is_empty());
+}
+
+fn read<R>(body: impl FnOnce(&Ui) -> R) -> Option<R> {
+    return UI.with_borrow(|ui| ui.as_ref().map(body));
 }
 
 fn update(change: impl FnOnce(&mut Ui, MainThreadMarker)) {
@@ -380,7 +387,7 @@ fn watch_visibility(
 pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     windows::application_icon(mtm);
     let mut thumbs = Thumbs::default();
-    let Some(library) = app::with(|app| view::build(app, &mut thumbs)) else {
+    let Some(mut library) = app::with(|app| view::build(app, &mut thumbs, None)) else {
         return Err("LiveWall engine is not installed".to_string());
     };
     let mode = app::with(|app| app.settings().appearance.mode).unwrap_or_default();
@@ -398,6 +405,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
                 .get(toolbar::desktop_item(&library, filter.scope)?)
         })
         .map(|item| item.id);
+    app::with(|app| view::load_properties(app, &mut library, selected));
     inspector.show(
         &library,
         selected.and_then(|id| library.position(id)),
@@ -488,11 +496,10 @@ pub fn auth_began() {
     REFOCUS.store(active, Ordering::Relaxed);
 }
 
-#[allow(deprecated)]
 pub fn auth_ended() {
     later(|ui, mtm| {
         if REFOCUS.swap(false, Ordering::Relaxed) {
-            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            NSApplication::sharedApplication(mtm).activate();
             ui.window.makeKeyAndOrderFront(None);
         }
     });
@@ -657,6 +664,14 @@ pub fn dismiss_sheets() {
 
 pub fn focus() {
     update(|ui, _| ui.focus());
+}
+
+pub fn open_url(url: &str) {
+    if let Some(ns_url) = NSURL::URLWithString(&ns(url))
+        && !NSWorkspace::sharedWorkspace().openURL(&ns_url)
+    {
+        tracing::warn!(%url, "cannot open the link");
+    }
 }
 
 pub fn select(index: Option<usize>) {

@@ -11,8 +11,8 @@ use crate::platform::{cancel_timer, schedule_timer};
 
 pub struct ActiveTransition {
     pub old: ItemId,
-    layer: Retained<CALayer>,
-    timer: Retained<NSTimer>,
+    pub(crate) layer: Retained<CALayer>,
+    pub(crate) timer: Retained<NSTimer>,
 }
 
 impl Engine {
@@ -21,6 +21,12 @@ impl Engine {
     }
 
     pub(super) fn begin_transitions(&mut self, spec: Option<&transition::ResolvedTransition>) {
+        for entry in self.deferred.values_mut() {
+            if entry.pending_spec {
+                entry.spec = spec.cloned();
+                entry.pending_spec = false;
+            }
+        }
         let pending = std::mem::take(&mut self.pending_starts);
         if pending.is_empty() {
             return;

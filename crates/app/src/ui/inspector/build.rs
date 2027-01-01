@@ -17,6 +17,7 @@ use crate::ui::state::{duration, wallpaper_title};
 use crate::ui::view::Item;
 use crate::ui::{controls, layout, ns};
 
+use super::properties::PropertyPanel;
 use super::text::facts;
 use super::{
     Controls, HORIZONTAL, INSET, Inspector, MODES, SCOPES, SPEED, VERTICAL, VOLUME, ZOOM, font,
@@ -262,26 +263,49 @@ impl Inspector {
         let transport = self.transport(mtm, item);
         let header = header(mtm, item, &self.target);
         let actions = self.actions(mtm, item);
-        let playback = self.playback(mtm);
+        let playback = self.playback(mtm, item);
         let placement = self.placement(mtm);
         let library = self.library(mtm);
         let shortcut = self.shortcut(mtm, item);
+        let property_panel = PropertyPanel::build(mtm, item, &self.target);
+        let scene_info = NSTextField::wrappingLabelWithString(&ns(""), mtm);
+        scene_info.setFont(Some(&font(NSFont::smallSystemFontSize())));
+        scene_info.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        scene_info.setSelectable(true);
+        scene_info.setPreferredMaxLayoutWidth(260.0);
+        let audio_info = NSTextField::wrappingLabelWithString(&ns(""), mtm);
+        audio_info.setFont(Some(&font(NSFont::smallSystemFontSize())));
+        audio_info.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        audio_info.setSelectable(true);
+        audio_info.setPreferredMaxLayoutWidth(260.0);
+        let scene_body = controls::stack(
+            mtm,
+            &[&scene_info, &audio_info],
+            NSUserInterfaceLayoutOrientation::Vertical,
+        );
+        layout::pin_horizontal(&scene_info, &scene_body, 0.0);
+        layout::pin_horizontal(&audio_info, &scene_body, 0.0);
+        let scene_section = section(mtm, &tr("Scene"), &scene_body);
+        scene_section.setHidden(item.kind != ItemKind::Scene);
 
         let playback_rule = separator(mtm);
         let playback_section = section(mtm, &tr("Playback"), &playback.view);
-        for view in [
-            controls::view(&transport.view),
-            controls::view(&playback_rule),
-            controls::view(&playback_section),
-        ] {
-            view.setHidden(!video);
-        }
+        let has_playback = matches!(item.kind, ItemKind::Video | ItemKind::Scene | ItemKind::Web);
+        let transport_view = controls::view(&transport.view);
+        transport_view.setHidden(!video);
         let mut sections: Vec<Retained<NSView>> = vec![controls::view(&preview)];
-        sections.push(controls::view(&transport.view));
+        sections.push(transport_view);
         sections.push(controls::view(&header.view));
+        sections.push(controls::view(&scene_section));
         sections.push(controls::view(&actions.view));
-        sections.push(controls::view(&playback_rule));
-        sections.push(controls::view(&playback_section));
+        if has_playback {
+            sections.push(controls::view(&playback_rule));
+            sections.push(controls::view(&playback_section));
+        }
+        if let Some(panel) = &property_panel {
+            sections.push(controls::view(&separator(mtm)));
+            sections.push(controls::view(&panel.view()));
+        }
         sections.push(controls::view(&separator(mtm)));
         sections.push(controls::view(&placement.view));
         sections.push(controls::view(&separator(mtm)));
@@ -299,6 +323,7 @@ impl Inspector {
         }
 
         self.start_clock(&transport.scrub, &transport.time, item.duration);
+        self.property_panel = property_panel;
         self.controls = Some(Controls {
             play: transport.play,
             listen: transport.listen,
@@ -321,6 +346,9 @@ impl Inspector {
             recorder: shortcut.recorder,
             clear: shortcut.clear,
             scope: shortcut.scope,
+            scene_section,
+            scene_info,
+            audio_info,
         });
     }
 
@@ -428,7 +456,7 @@ impl Inspector {
         };
     }
 
-    fn playback(&self, mtm: MainThreadMarker) -> Playback {
+    fn playback(&self, mtm: MainThreadMarker, item: &Item) -> Playback {
         let target: &AnyObject = &self.target;
         let mute = symbol_button(mtm, "speaker.wave.2.fill");
         let widest = ["speaker.wave.2.fill", "speaker.slash.fill"]
@@ -445,14 +473,24 @@ impl Inspector {
         let speed_value = controls::value_field(mtm, "", "×", 2);
         tagged(&speed, &speed_value, SPEED, target);
         let blank = NSView::new(mtm);
-        let view = form(
-            mtm,
-            &[
-                (&tr("Volume"), vec![&mute, &volume, &volume_value]),
-                (&tr("Speed"), vec![&blank, &speed, &speed_value]),
-            ],
-            2,
-        );
+        let volume_label = tr("Volume");
+        let view = if item.kind == ItemKind::Video {
+            let speed_label = tr("Speed");
+            form(
+                mtm,
+                &[
+                    (&volume_label, vec![&mute, &volume, &volume_value]),
+                    (&speed_label, vec![&blank, &speed, &speed_value]),
+                ],
+                2,
+            )
+        } else {
+            form(
+                mtm,
+                &[(&volume_label, vec![&mute, &volume, &volume_value])],
+                2,
+            )
+        };
         return Playback {
             view,
             mute,

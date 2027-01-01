@@ -1,13 +1,17 @@
 pub mod desktop;
 pub mod gif;
 pub mod image;
+pub mod page;
+pub mod scene;
 pub mod still;
 pub mod transition;
 pub mod video;
 pub mod window;
 
+mod audio;
 pub mod display;
 mod layer;
+mod media;
 mod node;
 mod occlusion;
 mod report;
@@ -16,11 +20,16 @@ mod transitions;
 mod unload;
 mod wake;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use ::scene::GpuContext;
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_quartz_core::CALayer;
 
 use crate::engine::desktop::{Desktop, Mode};
 use crate::engine::display::Display;
@@ -28,6 +37,8 @@ use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
+use crate::engine::page::{PageEvent, PageNode};
+use crate::engine::scene::SceneUiState;
 use crate::engine::stills::Stills;
 use crate::engine::transitions::ActiveTransition;
 use crate::engine::unload::Unload;
@@ -35,8 +46,11 @@ use crate::engine::video::VideoNode;
 use crate::engine::wake::Wake;
 use crate::engine::window::WallpaperWindow;
 use crate::geometry::{self, Size};
+use crate::i18n;
+use crate::media::orient::upright_image;
 use crate::model::{ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
+use crate::platform::pointer::{PointerEvent, PointerKind, PointerMonitor};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 
@@ -46,6 +60,12 @@ struct Surface {
     frame: CGRect,
     active: bool,
     item: Option<ItemId>,
+}
+
+pub(super) struct DeferredStart {
+    pub old: ItemId,
+    pub spec: Option<transition::ResolvedTransition>,
+    pub pending_spec: bool,
 }
 
 pub struct Engine {
@@ -64,6 +84,24 @@ pub struct Engine {
     occlusion: Occlusion,
     wake: Wake,
     reveal: bool,
+    page_fps: u32,
+    page_muted: bool,
+    page_silenced: Option<ItemId>,
+    gpu: Option<Arc<GpuContext>>,
+    scene_states: HashMap<ItemId, SceneUiState>,
+    scene_assets: Option<PathBuf>,
+    scene_language: &'static str,
+    deferred: HashMap<SurfaceKey, DeferredStart>,
+    retired_layers: HashMap<SurfaceKey, Retained<CALayer>>,
+    scene_unloads: HashMap<ItemId, u64>,
+    scene_pending_reloads: HashSet<ItemId>,
+    pointer: Option<PointerMonitor>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct PageUpdate {
+    pub still: bool,
+    pub playing: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -74,6 +112,8 @@ pub struct Playback {
     pub verdict: rules::Verdict,
     pub reveal: bool,
     pub silenced: Option<ItemId>,
+    pub fps: u32,
+    pub scene_assets: Option<PathBuf>,
 }
 
 impl Engine {
@@ -97,6 +137,7 @@ impl Engine {
         if !crate::dev::isolated() {
             desktop.recover(mtm);
         }
+        ::scene::use_shader_cache(paths.scene_shader_cache());
         return Self {
             mtm,
             cgs,
@@ -113,6 +154,18 @@ impl Engine {
             occlusion: Occlusion::default(),
             wake: Wake::default(),
             reveal: true,
+            page_fps: 30,
+            page_muted: false,
+            page_silenced: None,
+            gpu: None,
+            scene_states: HashMap::new(),
+            scene_assets: None,
+            scene_language: i18n::we_language(),
+            deferred: HashMap::new(),
+            retired_layers: HashMap::new(),
+            scene_unloads: HashMap::new(),
+            scene_pending_reloads: HashSet::new(),
+            pointer: None,
         };
     }
 
@@ -134,10 +187,30 @@ impl Engine {
         transition: Option<&transition::ResolvedTransition>,
     ) {
         self.reveal = playback.reveal;
+        let assets_changed = self.scene_assets != playback.scene_assets;
+        let existing_scenes: Vec<ItemId> = if assets_changed {
+            self.nodes
+                .iter()
+                .filter(|(_, node)| node.scene().is_some())
+                .map(|(item, _)| *item)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.scene_assets.clone_from(&playback.scene_assets);
         self.apply_assignments(library, transition.is_some(), playback.reveal);
         self.apply_frames(library);
         self.begin_transitions(transition);
         self.update_playback(library, playback);
+        for item in existing_scenes {
+            if self
+                .nodes
+                .get(&item)
+                .is_some_and(|node| node.scene().is_some())
+            {
+                self.rehome(item, library);
+            }
+        }
     }
 
     pub fn hide_private(&mut self, library: &Library, playback: &Playback) {
@@ -165,6 +238,10 @@ impl Engine {
 
     pub fn forget(&mut self, item: ItemId) {
         self.finish_transitions_matching(|active| active.old == item);
+        self.deferred.retain(|_, entry| entry.old != item);
+        self.scene_states.remove(&item);
+        self.scene_unloads.remove(&item);
+        self.scene_pending_reloads.remove(&item);
         for surface in self.surfaces.values_mut() {
             if surface.item == Some(item) {
                 surface.item = None;
@@ -293,6 +370,10 @@ impl Engine {
 
     fn remove_surface(&mut self, key: &SurfaceKey) {
         self.finish_transition(key);
+        if let Some(entry) = self.deferred.remove(key) {
+            self.detach(entry.old, key);
+        }
+        self.remove_retired(key);
         let Some(surface) = self.surfaces.remove(key) else {
             return;
         };
@@ -316,7 +397,13 @@ impl Engine {
 
     fn detach(&mut self, item: ItemId, key: &SurfaceKey) {
         if let Some(node) = self.nodes.get_mut(&item) {
+            if let Some(scene) = node.scene_mut() {
+                scene.detach(key);
+            }
             node.layers_mut().detach(key);
+            if let Some(page) = node.page_mut() {
+                page.forget_key(key);
+            }
         }
     }
 
@@ -337,25 +424,57 @@ impl Engine {
                 continue;
             }
             self.finish_transition(&key);
-            let keep_old = animate && current.is_some() && item.is_some();
-            if !keep_old {
-                if let Some(old) = current {
+            let previous = self.deferred.remove(&key);
+            let (old, hidden_current) = match previous {
+                Some(entry) => (Some(entry.old), current),
+                None => (current, None),
+            };
+            if let Some(hidden) = hidden_current
+                && Some(hidden) != item
+            {
+                self.detach(hidden, &key);
+            }
+            let old = old.filter(|old| {
+                if reveal || !library.is_private_id(*old) {
+                    return true;
+                }
+                self.detach(*old, &key);
+                return false;
+            });
+            let old = old.filter(|old| Some(*old) != item);
+            if let Some(surface) = self.surfaces.get_mut(&key) {
+                surface.item = None;
+            }
+            let Some(item) = item else {
+                if let Some(old) = old {
                     self.detach(old, &key);
                 }
-                if let Some(surface) = self.surfaces.get_mut(&key) {
-                    surface.item = None;
-                }
+                continue;
+            };
+            self.ensure_node(item, library);
+            self.attach(item, &key);
+            if let Some(surface) = self.surfaces.get_mut(&key) {
+                surface.item = Some(item);
             }
-            if let Some(item) = item {
-                self.ensure_node(item, library);
-                self.attach(item, &key);
-                if let Some(surface) = self.surfaces.get_mut(&key) {
-                    surface.item = Some(item);
-                }
-                if let Some(old) = current
-                    && keep_old
-                {
+            let waits_for_frame = self
+                .nodes
+                .get(&item)
+                .and_then(Node::scene)
+                .is_some_and(|scene| !scene.has_poster(&key));
+            if let Some(old) = old {
+                if waits_for_frame {
+                    self.deferred.insert(
+                        key.clone(),
+                        DeferredStart {
+                            old,
+                            spec: None,
+                            pending_spec: true,
+                        },
+                    );
+                } else if animate {
                     self.pending_starts.push((key.clone(), old));
+                } else {
+                    self.detach(old, &key);
                 }
             }
         }
@@ -373,16 +492,19 @@ impl Engine {
             self.nodes.remove(&item);
             self.unload.forget(item);
             self.wake.forget(item);
+            self.scene_unloads.remove(&item);
         }
+        self.release_gpu_if_idle();
     }
 
-    pub(super) fn apply_frames(&self, library: &Library) {
+    pub(super) fn apply_frames(&mut self, library: &Library) {
+        let scale = self.display.scale;
         for (key, surface) in &self.surfaces {
             let Some(item) = surface.item else { continue };
             let Some(entry) = library.item(item) else {
                 continue;
             };
-            let Some(node) = self.nodes.get(&item) else {
+            let Some(node) = self.nodes.get_mut(&item) else {
                 continue;
             };
             let placement = geometry::resolve(
@@ -393,11 +515,23 @@ impl Engine {
             );
             let rect = placement.rect;
             let frame = CGRect::new(CGPoint::new(rect.x, rect.y), CGSize::new(rect.w, rect.h));
-            node.layers().set_frame(key, frame);
+            if let Some(scene) = node.scene_mut() {
+                scene.set_scale(scale);
+            }
+            node.set_frame(key, frame);
         }
     }
 
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
+        let assets_changed = self.scene_assets != playback.scene_assets;
+        if assets_changed {
+            self.scene_assets.clone_from(&playback.scene_assets);
+        }
+        let language = i18n::we_language();
+        self.scene_language = language;
+        self.stills
+            .configure_scene(self.scene_assets.clone(), self.display_px());
+        let display_hz = self.display.max_hz;
         let states: HashMap<SurfaceKey, bool> = self
             .surfaces
             .iter()
@@ -409,6 +543,9 @@ impl Engine {
             };
             return should_play(playback.paused, playback.verdict.action, *active);
         };
+        self.page_fps = playback.fps;
+        self.page_muted = playback.muted;
+        self.page_silenced = playback.silenced;
         let mut playing_count = 0usize;
         let mut resumed: Vec<ItemId> = Vec::new();
         let mut idle: Vec<ItemId> = Vec::new();
@@ -452,6 +589,46 @@ impl Engine {
                         idle.push(*item);
                     }
                 }
+                Node::Page(page) => {
+                    let entry = library.item(*item);
+                    let volume = entry.map_or(1.0_f32, |entry| entry.volume);
+                    let muted = playback.muted
+                        || playback.silenced == Some(*item)
+                        || entry.is_none_or(|entry| entry.muted);
+                    let was = page.is_playing();
+                    page.apply_playback(playing, muted, volume, playback.fps);
+                    if page.is_playing() {
+                        if !was {
+                            resumed.push(*item);
+                        }
+                    } else {
+                        idle.push(*item);
+                    }
+                }
+                Node::Scene(scene) => {
+                    let visible = scene
+                        .layers
+                        .keys()
+                        .filter(|key| states.get(key).copied().unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    scene.set_visible(visible);
+                    let entry = library.item(*item);
+                    let volume = entry.map_or(1.0_f32, |entry| entry.volume);
+                    let muted = playback.muted
+                        || playback.silenced == Some(*item)
+                        || entry.is_none_or(|entry| entry.muted);
+                    let was = scene.is_playing();
+                    scene.apply_language(language);
+                    scene.apply_playback(playing, playback.fps, display_hz, muted, volume);
+                    if scene.is_playing() {
+                        if !was {
+                            resumed.push(*item);
+                        }
+                    } else {
+                        idle.push(*item);
+                    }
+                }
                 Node::Image(_) => {}
             }
         }
@@ -474,9 +651,68 @@ impl Engine {
             self.unload.schedule(item, playback.stop_after);
         }
         for (item, time) in reloading {
-            self.reload_video(item, time, library);
+            let scene = library
+                .item(item)
+                .is_some_and(|entry| entry.kind == ItemKind::Scene);
+            if scene {
+                self.reload_scene(item, library);
+            } else {
+                self.reload_video(item, time, library);
+            }
         }
         self.playing = playing_count;
+        self.watch_pointer();
+        if assets_changed {
+            self.reload_scene_nodes(library);
+        }
+    }
+
+    fn watch_pointer(&mut self) {
+        let wanted = self.nodes.values().any(|node| match node {
+            Node::Scene(scene) => scene.is_playing(),
+            Node::Page(page) => page.is_playing(),
+            _ => false,
+        });
+        if !wanted {
+            self.pointer = None;
+        } else if self.pointer.is_none() {
+            self.pointer = PointerMonitor::start(self.mtm);
+        }
+    }
+
+    pub fn on_pointer(&self, event: PointerEvent) {
+        for (key, surface) in &self.surfaces {
+            let frame = surface.frame;
+            let point = CGPoint::new(
+                event.location.x - frame.origin.x,
+                event.location.y - frame.origin.y,
+            );
+            let inside = (0.0..frame.size.width).contains(&point.x)
+                && (0.0..frame.size.height).contains(&point.y);
+            let held = matches!(event.kind, PointerKind::Drag | PointerKind::Up);
+            if !surface.active || !(inside || held) {
+                continue;
+            }
+            match surface.item.and_then(|item| self.nodes.get(&item)) {
+                Some(Node::Scene(scene)) if scene.is_playing() => {
+                    scene.point(key, event.kind, point);
+                }
+                Some(Node::Page(page)) => page.point(key, event.kind, point),
+                _ => {}
+            }
+        }
+    }
+
+    fn reload_scene_nodes(&mut self, library: &Library) {
+        let items: Vec<ItemId> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.scene().is_some())
+            .map(|(item, _)| *item)
+            .collect();
+        for item in items {
+            self.rehome(item, library);
+        }
     }
 
     fn ensure_node(&mut self, item: ItemId, library: &Library) {
@@ -488,13 +724,34 @@ impl Engine {
         }
     }
 
-    fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
+    fn build_node(&mut self, item: ItemId, library: &Library) -> Option<Node> {
         let entry = library.item(item)?;
         let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         return match entry.kind {
             ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
             ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
-            ItemKind::Image => ImageNode::new(&entry.path).map(Node::Image),
+            ItemKind::Web => PageNode::new(
+                self.mtm,
+                item,
+                Path::new(&entry.path),
+                &entry.properties,
+                self.page_fps,
+            )
+            .map(Node::Page)
+            .or_else(|| ImageNode::new(&entry.picture()).map(Node::Image)),
+            ItemKind::Scene => self
+                .build_scene_node(item, library, 0.0, None)
+                .map(|mut node| {
+                    if let Some(scene) = node.scene_mut() {
+                        scene.set_poster(
+                            upright_image(&scene::first_frame_path(Path::new(&entry.path)))
+                                .or_else(|| upright_image(Path::new(&entry.picture()))),
+                        );
+                    }
+                    return node;
+                })
+                .or_else(|| ImageNode::new(&entry.picture()).map(Node::Image)),
+            ItemKind::Image => ImageNode::new(&entry.picture()).map(Node::Image),
         };
     }
 
@@ -519,9 +776,67 @@ impl Engine {
             return;
         }
         let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
-        let Some(fresh) = self.build_node(item, library) else {
+        let old_is_scene = node.scene().is_some();
+        if old_is_scene {
+            self.scene_states.remove(&item);
+            let Some(mut fresh) = self.build_scene_node(item, library, 0.0, None) else {
+                if matches!(
+                    self.scene_states.get(&item),
+                    Some(SceneUiState::Failed { .. })
+                ) {
+                    self.replace_scene_with_cover(item, library);
+                }
+                return;
+            };
+            if let Some(scene) = fresh.scene_mut() {
+                let entry = library.item(item);
+                let volume = entry.map_or(1.0_f32, |entry| entry.volume);
+                let muted = self.page_muted
+                    || self.page_silenced == Some(item)
+                    || entry.is_none_or(|entry| entry.muted);
+                scene.apply_language(self.scene_language);
+                scene.apply_playback(true, self.page_fps, self.display.max_hz, muted, volume);
+            }
+            layer::without_actions(|| {
+                let Some(mut old) = self.nodes.insert(item, fresh) else {
+                    return;
+                };
+                for key in &keys {
+                    if let Some(layer) = old.layers_mut().take(key)
+                        && let Some(previous) = self.retired_layers.insert(key.clone(), layer)
+                    {
+                        previous.removeFromSuperlayer();
+                    }
+                }
+                for key in &keys {
+                    self.attach(item, key);
+                }
+                self.apply_frames(library);
+            });
+            self.scene_unloads.remove(&item);
+            return;
+        }
+        let Some(mut fresh) = self.build_node(item, library) else {
             return;
         };
+        if let Some(page) = fresh.page_mut() {
+            let entry = library.item(item);
+            let volume = entry.map_or(1.0_f32, |entry| entry.volume);
+            let muted = self.page_muted
+                || library.item(item).is_none_or(|entry| entry.muted)
+                || self.page_silenced == Some(item);
+            page.start();
+            page.apply_playback(true, muted, volume, self.page_fps);
+        }
+        if let Some(scene) = fresh.scene_mut() {
+            let entry = library.item(item);
+            let volume = entry.map_or(1.0_f32, |entry| entry.volume);
+            let muted = self.page_muted
+                || self.page_silenced == Some(item)
+                || entry.is_none_or(|entry| entry.muted);
+            scene.apply_language(self.scene_language);
+            scene.apply_playback(true, self.page_fps, self.display.max_hz, muted, volume);
+        }
         layer::without_actions(|| {
             let Some(mut old) = self.nodes.insert(item, fresh) else {
                 return;
@@ -532,6 +847,49 @@ impl Engine {
             self.apply_frames(library);
             old.layers_mut().clear();
         });
+    }
+
+    pub fn on_page_event(&mut self, event: PageEvent) -> PageUpdate {
+        let mut update = PageUpdate::default();
+        let item = match &event {
+            PageEvent::Loaded { item, .. }
+            | PageEvent::Failed { item, .. }
+            | PageEvent::Crashed { item, .. }
+            | PageEvent::Message { item, .. }
+            | PageEvent::Snapshot { item, .. }
+            | PageEvent::DetachDeadline { item, .. } => *item,
+        };
+        let Some(page) = self.nodes.get_mut(&item).and_then(Node::page_mut) else {
+            return update;
+        };
+        let was_playing = page.is_playing();
+        match event {
+            PageEvent::Loaded { generation, .. } => page.on_loaded(generation),
+            PageEvent::Failed {
+                generation,
+                message,
+                ..
+            } => page.on_failed(generation, &message),
+            PageEvent::Crashed { generation, .. } => page.on_crashed(generation),
+            PageEvent::Message {
+                generation, text, ..
+            } => page.on_message(generation, &text),
+            PageEvent::Snapshot {
+                generation,
+                poster,
+                result,
+                ..
+            } => update.still = page.on_snapshot(generation, poster, result),
+            PageEvent::DetachDeadline { generation, .. } => page.on_detach_deadline(generation),
+        }
+        update.playing = was_playing != page.is_playing();
+        return update;
+    }
+
+    pub fn page_set_properties(&mut self, item: ItemId, payload: &serde_json::Value) {
+        if let Some(page) = self.nodes.get_mut(&item).and_then(Node::page_mut) {
+            page.set_properties(payload);
+        }
     }
 }
 
@@ -583,6 +941,9 @@ mod tests {
             playable: true,
             needs_optimize: false,
             optimize_reason: None,
+            workshop: None,
+            properties: std::collections::BTreeMap::new(),
+            bytes: None,
         };
         assert_eq!(item.geometry(), proto::Geometry::default());
         item.modes.insert(

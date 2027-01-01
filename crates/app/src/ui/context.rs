@@ -361,7 +361,7 @@ pub fn dragged_files(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String> {
 }
 
 pub fn media_in(path: &Path) -> Vec<String> {
-    if !path.is_dir() {
+    if !path.is_dir() || crate::import::bundle_root(path).is_some() {
         return vec![path.to_string_lossy().into_owned()];
     }
     let mut files: Vec<String> = std::fs::read_dir(path)
@@ -374,6 +374,7 @@ pub fn media_in(path: &Path) -> Vec<String> {
                 .and_then(|value| value.to_str())
                 .and_then(crate::import::kind_for)
                 .is_some()
+                || crate::import::bundle_root(file).is_some()
         })
         .map(|file| file.to_string_lossy().into_owned())
         .collect();

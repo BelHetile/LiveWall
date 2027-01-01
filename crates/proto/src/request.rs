@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -242,6 +244,19 @@ pub enum Request {
     IconList,
     IconRemove {
         icon: String,
+    },
+    Properties {
+        item: String,
+    },
+    SetProperty {
+        item: String,
+        name: String,
+        #[serde(default)]
+        value: Option<Value>,
+    },
+    SetProperties {
+        item: String,
+        changes: BTreeMap<String, Option<Value>>,
     },
 }
 
@@ -505,6 +520,24 @@ mod tests {
             Request::IconList,
             Request::IconRemove {
                 icon: "image:a.png".into(),
+            },
+            Request::Properties { item: "a".into() },
+            Request::SetProperty {
+                item: "a".into(),
+                name: "speed".into(),
+                value: Some(json!(1.5)),
+            },
+            Request::SetProperty {
+                item: "a".into(),
+                name: "speed".into(),
+                value: None,
+            },
+            Request::SetProperties {
+                item: "a".into(),
+                changes: BTreeMap::from([
+                    ("speed".into(), Some(json!(1.5))),
+                    ("glow".into(), None),
+                ]),
             },
         ];
     }

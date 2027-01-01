@@ -21,6 +21,7 @@ use crate::ui::{submit, windows};
 
 pub(super) mod form;
 mod pages;
+mod scenes;
 mod sync;
 
 pub(super) use self::sync::{pick, sync};
@@ -48,6 +49,8 @@ const LOCK_IDLE: isize = 19;
 const IDLE_AFTER: isize = 20;
 const HIDE_DESKTOP: isize = 21;
 const APPEARANCE: isize = 22;
+const LISTEN: isize = 23;
+const SCENE_RATE: isize = 24;
 
 const MODES: [(AppearanceMode, &str, &str); 3] = [
     (AppearanceMode::System, "system", i18n::key("System")),
@@ -55,6 +58,7 @@ const MODES: [(AppearanceMode, &str, &str); 3] = [
     (AppearanceMode::Dark, "dark", i18n::key("Dark")),
 ];
 const FRAME_RATES: [u32; 6] = [24, 30, 48, 60, 90, 120];
+const SCENE_RATES: [u32; 4] = [15, 30, 60, 120];
 const RELEASES: [(&str, u32); 5] = [
     (i18n::key("Never"), 0),
     (i18n::key("After 15 Seconds"), 15),
@@ -80,7 +84,7 @@ const PAUSE_KEYS: [&str; 3] = [
     "pause_when_maximized",
     "pause_when_hot",
 ];
-const CHECKS: [(isize, &[&str], bool); 9] = [
+const CHECKS: [(isize, &[&str], bool); 10] = [
     (OPEN_LIBRARY, &["open_library_at_launch"], false),
     (FULLSCREEN, &["pause_when_fullscreen"], false),
     (COVERED, &["pause_when_maximized"], false),
@@ -90,6 +94,7 @@ const CHECKS: [(isize, &[&str], bool); 9] = [
     (LOCK_SCREEN, &["privacy", "lock_on_screen_lock"], false),
     (LOCK_IDLE, &["privacy", "lock_on_idle"], false),
     (HIDE_DESKTOP, &["privacy", "hide_desktop"], false),
+    (LISTEN, &["scenes", "listen"], false),
 ];
 
 define_class!(
@@ -133,6 +138,12 @@ define_class!(
             app::with(app::App::restore_hotkeys);
             sync();
         }
+
+        #[unsafe(method(chooseSceneFiles:))]
+        fn choose_scene_files(&self, _sender: Option<&AnyObject>) {
+            scenes::choose(self.mtm());
+        }
+
     }
 );
 
@@ -143,6 +154,7 @@ struct Panel {
     knobs: Vec<(Retained<NSSlider>, Retained<NSTextField>)>,
     groups: Vec<(isize, Vec<Retained<NSControl>>)>,
     recorders: Vec<Retained<Recorder>>,
+    scenes: scenes::Scenes,
 }
 
 thread_local! {
@@ -239,6 +251,9 @@ fn choose(mtm: MainThreadMarker, tag: isize, index: usize) {
         FRAME_RATE => FRAME_RATES
             .get(index)
             .map(|rate| json!({ "optimize_fps_limit": rate })),
+        SCENE_RATE => SCENE_RATES
+            .get(index)
+            .map(|rate| json!({ "scenes": { "fps_limit": rate } })),
         RELEASE => RELEASES
             .get(index)
             .map(|(_, seconds)| json!({ "stop_after_seconds": seconds })),
@@ -264,7 +279,6 @@ fn number(tag: isize, value: f64) {
     }
 }
 
-#[allow(deprecated)]
 pub(super) fn show(mtm: MainThreadMarker, tab: Option<isize>) {
     PANEL.with(|panel| {
         let mut panel = panel.borrow_mut();
@@ -278,7 +292,7 @@ pub(super) fn show(mtm: MainThreadMarker, tab: Option<isize>) {
             tabs.setSelectedTabViewItemIndex(tab);
         }
         panel.window.makeKeyAndOrderFront(None);
-        objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
     });
     sync();
 }

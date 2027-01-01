@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use proto::FillMode;
+use scene::{Kind, Project};
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::media::{probe, thumb};
@@ -46,12 +49,31 @@ pub struct Report {
     pub skipped: usize,
 }
 
+pub type Bases = HashMap<u64, PathBuf>;
+
 struct Prepared {
     id: Uuid,
     path: PathBuf,
     probe: probe::Probe,
     verdict: probe::Verdict,
     needs_optimize: bool,
+    title: Option<String>,
+    workshop: Option<u64>,
+    properties: BTreeMap<String, Value>,
+    bytes: Option<u64>,
+}
+
+pub fn bundle_root(path: &Path) -> Option<&Path> {
+    if path.is_dir() {
+        return path.join(scene::PROJECT).is_file().then_some(path);
+    }
+    let name = path.file_name()?.to_str()?;
+    if name != scene::PROJECT && name != "scene.pkg" {
+        return None;
+    }
+    return path
+        .parent()
+        .filter(|dir| dir.join(scene::PROJECT).is_file());
 }
 
 pub fn kind_for(extension: &str) -> Option<ItemKind> {
@@ -69,14 +91,17 @@ pub async fn run(
     thumbs_dir: &Path,
     policy: probe::Policy,
     transfer: Transfer,
+    bases: Bases,
 ) -> Report {
+    let bases = Arc::new(bases);
     let mut set = tokio::task::JoinSet::new();
     for (index, input) in inputs.iter().enumerate() {
         let input = input.clone();
         let dest_dir = dest_dir.to_path_buf();
         let thumbs_dir = thumbs_dir.to_path_buf();
+        let bases = Arc::clone(&bases);
         set.spawn(async move {
-            let outcome = import_one(input, dest_dir, thumbs_dir, policy, transfer).await;
+            let outcome = import_one(input, dest_dir, thumbs_dir, policy, transfer, bases).await;
             return (index, outcome);
         });
     }
@@ -111,16 +136,19 @@ async fn import_one(
     thumbs_dir: PathBuf,
     policy: probe::Policy,
     transfer: Transfer,
+    bases: Arc<Bases>,
 ) -> Result<ImportedItem, Box<PathResult>> {
-    let Some(extension) = extension_of(Path::new(&input)) else {
-        return Err(skipped(&input, "unsupported format"));
-    };
-    let Some(kind) = kind_for(&extension) else {
-        return Err(skipped(&input, "unsupported format"));
-    };
     let task_input = PathBuf::from(&input);
     let task = tokio::task::spawn_blocking(move || {
-        prepare(&task_input, &extension, kind, &dest_dir, policy, transfer)
+        if let Some(root) = bundle_root(&task_input) {
+            return prepare_bundle(root, &dest_dir, policy, &bases);
+        }
+        let known = extension_of(&task_input)
+            .and_then(|extension| kind_for(&extension).map(|kind| (extension, kind)));
+        let Some((extension, kind)) = known else {
+            return Err(skipped(&task_input.to_string_lossy(), "unsupported format"));
+        };
+        return prepare(&task_input, &extension, kind, &dest_dir, policy, transfer);
     });
     let prepared = match task.await {
         Ok(Ok(prepared)) => prepared,
@@ -136,11 +164,14 @@ async fn import_one(
     )
     .await
     .map(|path| path.to_string_lossy().into_owned());
+    let title = prepared
+        .title
+        .unwrap_or_else(|| title_of(Path::new(&input)));
     let result = PathResult {
-        path: input.clone(),
+        path: input,
         status: PathStatus::Imported,
         id: Some(prepared.id.to_string()),
-        title: Some(title_of(Path::new(&input))),
+        title: Some(title.clone()),
         thumbnail: thumbnail.clone(),
         verdict: Some(prepared.verdict.clone()),
         reason: None,
@@ -149,7 +180,7 @@ async fn import_one(
         id: prepared.id,
         kind: prepared.probe.kind,
         path: prepared.path.to_string_lossy().into_owned(),
-        title: title_of(Path::new(&input)),
+        title,
         added_at: jiff::Timestamp::now(),
         folder: None,
         mode: FillMode::Fill,
@@ -172,6 +203,9 @@ async fn import_one(
         playable: prepared.probe.decodable,
         needs_optimize: prepared.needs_optimize,
         optimize_reason: reason_text(&prepared.verdict),
+        workshop: prepared.workshop,
+        properties: prepared.properties,
+        bytes: prepared.bytes,
     };
     return Ok(ImportedItem { item, result });
 }
@@ -222,6 +256,90 @@ fn prepare(
         probe: found,
         verdict,
         needs_optimize,
+        title: None,
+        workshop: None,
+        properties: BTreeMap::new(),
+        bytes: None,
+    });
+}
+
+fn prepare_bundle(
+    root: &Path,
+    dest_dir: &Path,
+    policy: probe::Policy,
+    bases: &Bases,
+) -> Result<Prepared, Box<PathResult>> {
+    let refuse = |error: scene::Error| skipped(&root.to_string_lossy(), &error.to_string());
+    let project = Project::read(root).map_err(refuse)?;
+    let base = match project.kind {
+        Kind::Preset => Some(base_of(root, &project, bases).map_err(refuse)?),
+        _ => None,
+    };
+    let main = base.as_ref().map_or(&project, |(_, main)| main);
+    let main_root = base.as_ref().map_or(root, |(dir, _)| dir.as_path());
+    let mut prepared = match main.kind {
+        Kind::Video => {
+            let file = scene::inside(main_root, &main.file).map_err(refuse)?;
+            let known = extension_of(&file)
+                .and_then(|extension| kind_for(&extension).map(|kind| (extension, kind)));
+            let Some((extension, kind)) = known else {
+                return Err(skipped(&root.to_string_lossy(), "unsupported format"));
+            };
+            prepare(&file, &extension, kind, dest_dir, policy, Transfer::Copy)?
+        }
+        Kind::Scene => prepare_folder(root, &project, base.as_ref(), dest_dir, ItemKind::Scene)
+            .map_err(refuse)?,
+        Kind::Web => prepare_folder(root, &project, base.as_ref(), dest_dir, ItemKind::Web)
+            .map_err(refuse)?,
+        Kind::Preset => return Err(refuse(scene::Error::NoBase)),
+    };
+    prepared.title = project.title;
+    prepared.workshop = project.workshop;
+    prepared.properties = project.preset;
+    return Ok(prepared);
+}
+
+fn base_of(
+    root: &Path,
+    project: &Project,
+    bases: &Bases,
+) -> Result<(PathBuf, Project), scene::Error> {
+    let id = project.base.ok_or(scene::Error::NoBase)?;
+    let sibling = root.with_file_name(id.to_string());
+    let dir = [Some(&sibling), bases.get(&id)]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.join(scene::PROJECT).is_file())
+        .ok_or(scene::Error::MissingBase(id))?;
+    return Ok((dir.clone(), Project::read(dir)?));
+}
+
+fn prepare_folder(
+    root: &Path,
+    project: &Project,
+    base: Option<&(PathBuf, Project)>,
+    dest_dir: &Path,
+    kind: ItemKind,
+) -> Result<Prepared, scene::Error> {
+    let id = Uuid::new_v4();
+    let suffix = if kind == ItemKind::Web {
+        "web"
+    } else {
+        "scene"
+    };
+    let path = dest_dir.join(format!("{id}.{suffix}"));
+    let base = base.map(|(dir, main)| (dir.as_path(), main));
+    let installed = scene::install(root, project, base, &path)?;
+    return Ok(Prepared {
+        id,
+        path,
+        probe: probe::Probe::still(kind, installed.width, installed.height),
+        verdict: probe::Verdict::Playable,
+        needs_optimize: false,
+        title: None,
+        workshop: None,
+        properties: BTreeMap::new(),
+        bytes: Some(installed.bytes),
     });
 }
 
@@ -324,6 +442,7 @@ mod tests {
             &thumbs,
             policy(),
             Transfer::Copy,
+            Bases::new(),
         )
         .await;
         assert!(report.imported.is_empty());
@@ -347,10 +466,58 @@ mod tests {
             &thumbs,
             policy(),
             Transfer::Copy,
+            Bases::new(),
         )
         .await;
         assert!(report.imported.is_empty());
         assert_eq!(report.skipped, 1);
         assert_eq!(report.results[0].status, PathStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn workshop_folders_become_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("Wallpapers");
+        let thumbs = dir.path().join("Thumbs");
+        for folder in [&dest, &thumbs] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let write = |name: &str, project: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("project.json"), project).expect("project");
+            return folder.to_string_lossy().into_owned();
+        };
+        let page = write(
+            "3861685286",
+            r#"{"type":"Web","file":"index.html","title":"Page"}"#,
+        );
+        std::fs::write(Path::new(&page).join("index.html"), b"page").expect("page");
+        let preset = write(
+            "3569914110",
+            r#"{"dependency":"3861685286","title":"Mine","preset":{"rate":2}}"#,
+        );
+        let lost = write("3569914111", r#"{"dependency":"1","preset":{}}"#);
+        let program = write("3569914112", r#"{"type":"application","file":"a.exe"}"#);
+
+        let report = run(
+            &[page, preset, lost, program],
+            &dest,
+            &thumbs,
+            policy(),
+            Transfer::Copy,
+            Bases::new(),
+        )
+        .await;
+        assert_eq!(report.imported.len(), 2);
+        assert_eq!(report.skipped, 2);
+        let [page, preset] = [&report.imported[0].item, &report.imported[1].item];
+        assert_eq!((page.kind, page.title.as_str()), (ItemKind::Web, "Page"));
+        assert_eq!(page.workshop, Some(3_861_685_286));
+        assert_eq!(preset.kind, ItemKind::Web);
+        assert_eq!(preset.workshop, Some(3_569_914_110));
+        assert_eq!(preset.properties["rate"], serde_json::json!(2));
+        assert!(Path::new(&preset.path).join("index.html").is_file());
+        assert_eq!(std::fs::read_dir(&dest).expect("read").count(), 2);
     }
 }

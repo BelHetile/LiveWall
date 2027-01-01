@@ -199,11 +199,13 @@ pub enum Only {
 }
 
 impl Only {
-    pub const ALL: [(Only, &str); 6] = [
+    pub const ALL: [(Only, &str); 8] = [
         (Only::Favorites, key("Favorites")),
         (Only::Kind(ItemKind::Video), key("Videos")),
         (Only::Kind(ItemKind::Gif), key("GIFs")),
         (Only::Kind(ItemKind::Image), key("Images")),
+        (Only::Kind(ItemKind::Scene), key("Scenes")),
+        (Only::Kind(ItemKind::Web), key("Web Pages")),
         (Only::Fits, key("Fits My Screen")),
         (Only::Optimizable, key("Needs Optimizing")),
     ];

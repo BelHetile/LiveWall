@@ -179,7 +179,7 @@ pub struct JobReport {
 }
 
 impl JobReport {
-    fn new(id: &str, state: Phase, progress: f64) -> Self {
+    pub fn new(id: &str, state: Phase, progress: f64) -> Self {
         return Self {
             id: id.to_string(),
             state,
@@ -393,6 +393,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
         &spec.thumbs,
         spec.policy,
         Transfer::Move,
+        import::Bases::new(),
     )
     .await;
     let _ = std::fs::remove_dir_all(&job_dir);

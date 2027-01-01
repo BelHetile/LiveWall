@@ -335,8 +335,7 @@ pub(super) fn context_menu(
         if let Some(id) = ui.grid.pick(index)
             && ui.selected != Some(id)
         {
-            ui.selected = Some(id);
-            ui.show_selected();
+            ui.picked(Some(id));
         }
     });
     return context::menu(mtm);
@@ -452,8 +451,7 @@ impl GridSource {
         let id = index.and_then(|index| self.ivars().ids.borrow().get(index).copied());
         update(move |ui, _| {
             if ui.selected != id {
-                ui.selected = id;
-                ui.show_selected();
+                ui.picked(id);
             }
         });
     }

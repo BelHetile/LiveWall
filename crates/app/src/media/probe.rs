@@ -98,10 +98,37 @@ fn container_of(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase);
 }
 
+impl Probe {
+    pub fn still(kind: ItemKind, width: u32, height: u32) -> Self {
+        return Self {
+            kind,
+            container: None,
+            width,
+            height,
+            fps: 0.0,
+            codec: None,
+            bit_depth: None,
+            color_primaries: None,
+            transfer: None,
+            hdr: false,
+            audio: false,
+            audio_codec: None,
+            duration: 0.0,
+            frames: None,
+            decodable: true,
+            decode_error: None,
+            av1_hw: false,
+            bit_rate: None,
+        };
+    }
+}
+
 pub fn inspect(path: &Path, kind: ItemKind) -> Probe {
     return match kind {
         ItemKind::Video => video_probe(path),
-        ItemKind::Gif | ItemKind::Image => image_probe(path, kind),
+        ItemKind::Gif | ItemKind::Image | ItemKind::Scene | ItemKind::Web => {
+            image_probe(path, kind)
+        }
     };
 }
 
@@ -324,26 +351,9 @@ fn reader_error(reader: &AVAssetReader) -> Option<String> {
 }
 
 fn image_probe(path: &Path, kind: ItemKind) -> Probe {
-    let mut probe = Probe {
-        kind,
-        container: container_of(path),
-        width: 0,
-        height: 0,
-        fps: 0.0,
-        codec: None,
-        bit_depth: None,
-        color_primaries: None,
-        transfer: None,
-        hdr: false,
-        audio: false,
-        audio_codec: None,
-        duration: 0.0,
-        frames: None,
-        decodable: false,
-        decode_error: None,
-        av1_hw: false,
-        bit_rate: None,
-    };
+    let mut probe = Probe::still(kind, 0, 0);
+    probe.container = container_of(path);
+    probe.decodable = false;
     let Some(url) = cf_file_url(path) else {
         probe.decode_error = Some("invalid path".to_string());
         return probe;

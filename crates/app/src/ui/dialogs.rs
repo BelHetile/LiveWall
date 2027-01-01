@@ -247,6 +247,16 @@ pub fn delete_playlist(mtm: MainThreadMarker, id: PlaylistId, name: String) {
     });
 }
 
+pub fn panel_sheet(panel: &NSOpenPanel, done: impl Fn(NSModalResponse) + 'static) {
+    match host() {
+        Some(window) => {
+            let block = RcBlock::new(done);
+            panel.beginSheetModalForWindow_completionHandler(&window, &block);
+        }
+        None => done(panel.runModal()),
+    }
+}
+
 pub fn add_files(mtm: MainThreadMarker) {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
@@ -256,7 +266,7 @@ pub fn add_files(mtm: MainThreadMarker) {
     let types = unsafe { [UTTypeImage, UTTypeMovie, UTTypeGIF] };
     panel.setAllowedContentTypes(&NSArray::from_slice(&types));
     let chosen = panel.clone();
-    let finish = move |response: NSModalResponse| {
+    panel_sheet(&panel, move |response| {
         if response != NSModalResponseOK {
             return;
         }
@@ -274,14 +284,7 @@ pub fn add_files(mtm: MainThreadMarker) {
                 .filter(|index| !ui.library.sealed(*index));
             context::import(ui, paths, folder);
         });
-    };
-    match host() {
-        Some(window) => {
-            let block = RcBlock::new(finish);
-            panel.beginSheetModalForWindow_completionHandler(&window, &block);
-        }
-        None => finish(panel.runModal()),
-    }
+    });
 }
 
 pub fn download_sheet(mtm: MainThreadMarker) {

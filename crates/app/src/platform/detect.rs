@@ -102,6 +102,20 @@ fn on_screen_windows(frame: rules::Rect) -> Vec<Window> {
     return windows;
 }
 
+pub fn window_layer(number: u32) -> Option<i64> {
+    let raw = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, number)?;
+    if raw.count() == 0 {
+        return None;
+    }
+    let pointer = unsafe { raw.value_at_index(0) };
+    if pointer.is_null() {
+        return None;
+    }
+    let value: &CFType = unsafe { &*pointer.cast::<CFType>() };
+    let dictionary = downcast_dict(Some(value))?;
+    return cf_i64(dictionary.get(unsafe { kCGWindowLayer }).as_deref());
+}
+
 fn cf_rect(dictionary: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<rules::Rect> {
     let bounds = dictionary.get(key)?;
     let bounds = bounds.downcast_ref::<CFDictionary>()?;

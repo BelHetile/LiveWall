@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
@@ -9,13 +10,14 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimeZero};
 use objc2_foundation::NSError;
+use scene::GpuContext;
 use sha2::{Digest, Sha256};
 
 use crate::app::{Event, post};
 use crate::atomic;
 use crate::cf::file_url;
 use crate::media::av::CM_TIMESCALE;
-use crate::model::{ItemId, ItemKind};
+use crate::model::{Item, ItemId, ItemKind};
 
 const PNG_TYPE: &str = "public.png";
 const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "tif", "tiff"];
@@ -55,11 +57,83 @@ pub fn mtime_secs(path: &str) -> i64 {
         .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
 }
 
-pub fn generate(item: ItemId, kind: ItemKind, path: &str, still_time: f64, dest: PathBuf) {
-    match kind {
-        ItemKind::Video => generate_video(item, path, still_time, dest),
-        ItemKind::Gif | ItemKind::Image => spawn_frame(item, path, dest),
+pub struct SceneStill {
+    pub shared: Option<PathBuf>,
+    pub viewport: (u32, u32),
+    pub gpu: Option<Arc<GpuContext>>,
+}
+
+pub fn generate(item: &Item, still_time: f64, dest: PathBuf, scene_still: Option<SceneStill>) {
+    match item.kind {
+        ItemKind::Video => generate_video(item.id, &item.path, still_time, dest),
+        ItemKind::Gif | ItemKind::Image => spawn_frame(item.id, Path::new(&item.path), dest),
+        ItemKind::Scene => generate_scene(item, still_time, dest, scene_still),
+        ItemKind::Web => {
+            spawn_frame(item.id, &Path::new(&item.path).join(scene::COVER), dest);
+        }
     }
+}
+
+fn generate_scene(item: &Item, still_time: f64, dest: PathBuf, config: Option<SceneStill>) {
+    let item_id = item.id;
+    let dir = PathBuf::from(&item.path);
+    let properties = item.properties.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = render_scene_still(&dir, &properties, still_time, config);
+        match result {
+            Ok(bytes) => match atomic::write(&dest, &bytes) {
+                Ok(()) => post(Event::StillReady {
+                    item: item_id,
+                    path: dest,
+                }),
+                Err(error) => {
+                    tracing::warn!(item = %item_id, %error, "cannot write still");
+                    failed(&dest);
+                }
+            },
+            Err(message) => {
+                tracing::warn!(item = %item_id, %message, "cannot render a scene still; using the cover");
+                let cover = dir.join(scene::COVER);
+                match crate::media::orient::upright_image(&cover) {
+                    Some(image) => finish(item_id, &image, &dest),
+                    None => failed(&dest),
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn render_scene_still(
+    dir: &Path,
+    properties: &std::collections::BTreeMap<String, serde_json::Value>,
+    still_time: f64,
+    config: Option<SceneStill>,
+) -> Result<Vec<u8>, String> {
+    let config = config.ok_or_else(|| "scene still has no settings".to_string())?;
+    let gpu = match config.gpu {
+        Some(gpu) => gpu,
+        None => Arc::new(GpuContext::new().map_err(|error| error.to_string())?),
+    };
+    let storage = crate::engine::scene::read_storage(dir);
+    let assets = scene::SceneAssetSource::open(dir, config.shared.as_deref())
+        .map_err(|error| error.to_string())?
+        .with_user_property_overrides(properties.clone())
+        .with_property_files(dir.join("files"))
+        .with_saved_storage(storage);
+    let viewport = (config.viewport.0.max(1), config.viewport.1.max(1));
+    let mut renderer = scene::SceneRenderer::load_for_viewport(
+        &gpu,
+        &assets,
+        scene::wgpu::TextureFormat::Bgra8Unorm,
+        Some(viewport),
+    )
+    .map_err(|error| error.to_string())?;
+    let png = renderer
+        .render_to_png_bytes(&gpu, viewport.0, viewport.1, still_time as f32, None)
+        .map_err(|error| error.to_string())?;
+    renderer.destroy();
+    return Ok(png);
 }
 
 fn generate_video(item: ItemId, path: &str, still_time: f64, dest: PathBuf) {
@@ -90,10 +164,10 @@ fn generate_video(item: ItemId, path: &str, still_time: f64, dest: PathBuf) {
     unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
 }
 
-fn spawn_frame(item: ItemId, path: &str, dest: PathBuf) {
-    let path = path.to_string();
+fn spawn_frame(item: ItemId, path: &Path, dest: PathBuf) {
+    let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let Some(image) = crate::media::orient::upright_image(Path::new(&path)) else {
+        let Some(image) = crate::media::orient::upright_image(&path) else {
             failed(&dest);
             return;
         };

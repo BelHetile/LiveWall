@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::engine::still;
 use crate::i18n;
 use crate::media::{optimize, thumb};
-use crate::model::{FolderId, IMAGE_PREFIX, Icon, Item, ItemId, LockAssignment};
+use crate::model::{FolderId, IMAGE_PREFIX, Icon, Item, ItemId, ItemKind, LockAssignment};
 use crate::paths::{DirKind, Paths, Visibility};
 use crate::platform::hotkeys::Owner;
 
@@ -21,6 +21,12 @@ const INVALID_COLOR: &str = i18n::key("color must be a tag name or a #RRGGBB hex
 const NO_SUCH_ICON: &str = i18n::key("no such icon image");
 
 fn discard_media(paths: &Paths, item: &Item) {
+    if item.kind == ItemKind::Web {
+        crate::engine::page::remove_data_store(item.id);
+    }
+    if item.kind == ItemKind::Scene {
+        crate::engine::scene::remove_storage(std::path::Path::new(&item.path));
+    }
     let file = std::path::Path::new(&item.path);
     let managed = [Visibility::Public, Visibility::Private]
         .into_iter()
@@ -39,7 +45,12 @@ fn discard_media(paths: &Paths, item: &Item) {
 }
 
 fn remove_quietly(path: &std::path::Path) {
-    match std::fs::remove_file(path) {
+    let removed = if path.is_dir() && !path.is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -520,6 +531,9 @@ mod tests {
             playable: true,
             needs_optimize: false,
             optimize_reason: None,
+            workshop: None,
+            properties: BTreeMap::new(),
+            bytes: None,
         };
     }
 
@@ -575,6 +589,23 @@ mod tests {
             )
             .exists()
         );
+    }
+
+    #[test]
+    fn folder_items_move_and_disappear_whole() {
+        let (_guard, paths) = setup();
+        let mut item = item("");
+        item.kind = ItemKind::Web;
+        let folder = paths.wallpapers_dir().join(format!("{}.web", item.id));
+        fs::create_dir_all(folder.join("js")).expect("folder");
+        fs::write(folder.join("js/main.js"), b"1").expect("file");
+        item.path = folder.to_string_lossy().into_owned();
+        relocate(&paths, &mut item, Visibility::Private, None).expect("private");
+        assert!(!folder.exists());
+        assert!(std::path::Path::new(&item.path).join("js/main.js").exists());
+        assert!(item.path.contains("/private/"));
+        discard_media(&paths, &item);
+        assert!(!std::path::Path::new(&item.path).exists());
     }
 
     #[test]

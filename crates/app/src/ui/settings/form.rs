@@ -220,6 +220,10 @@ pub(in crate::ui) fn row(mtm: MainThreadMarker, views: &[&NSView]) -> Retained<N
     return Retained::into_super(stack);
 }
 
+pub(in crate::ui) fn titles_of_rates(rates: &[u32]) -> Vec<String> {
+    return rates.iter().map(|rate| format!("{rate} fps")).collect();
+}
+
 pub(in crate::ui) fn titles<T>(items: &[(&str, T)]) -> Vec<String> {
     return items.iter().map(|(title, _)| tr(title)).collect();
 }

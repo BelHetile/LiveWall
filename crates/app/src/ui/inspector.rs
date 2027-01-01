@@ -4,8 +4,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSButton, NSColor, NSFont, NSGridView, NSMenuItem, NSPopUpButton, NSScreen, NSScrollView,
-    NSSlider, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSViewController,
+    NSButton, NSColor, NSColorWell, NSFont, NSGridView, NSMenuItem, NSPopUpButton, NSScreen,
+    NSScrollView, NSSlider, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewController,
 };
 use objc2_av_foundation::{AVPlayerLooper, AVQueuePlayer};
 use objc2_core_foundation::CGFloat;
@@ -26,6 +27,7 @@ use self::text::parse_time;
 
 mod build;
 mod player;
+mod properties;
 mod sync;
 mod text;
 
@@ -209,6 +211,110 @@ define_class!(
         fn remove_item(&self, _sender: Option<&AnyObject>) {
             context::confirm_delete(self.mtm());
         }
+
+        #[unsafe(method(propertyBool:))]
+        fn property_bool(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            let on = controls::is_on(sender);
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_bool(&mut ui.library, index, tag, on);
+            });
+        }
+
+        #[unsafe(method(propertySlide:))]
+        fn property_slide(&self, sender: &NSSlider) {
+            let tag = sender.tag();
+            let value = sender.doubleValue();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_slide(&mut ui.library, index, tag, value);
+            });
+        }
+
+        #[unsafe(method(propertyTyped:))]
+        fn property_typed(&self, sender: &NSTextField) {
+            let tag = sender.tag();
+            let value = sender.doubleValue();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_typed(&mut ui.library, index, tag, value);
+            });
+        }
+
+        #[unsafe(method(propertyCombo:))]
+        fn property_combo(&self, sender: &NSPopUpButton) {
+            let tag = sender.tag();
+            let chosen = sender.indexOfSelectedItem();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_combo(&mut ui.library, index, tag, chosen);
+            });
+        }
+
+        #[unsafe(method(propertyColor:))]
+        fn property_color(&self, sender: &NSColorWell) {
+            let tag = sender.tag();
+            let color = sender.color();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_color(&mut ui.library, index, tag, &color);
+            });
+        }
+
+        #[unsafe(method(propertyText:))]
+        fn property_text(&self, sender: &NSTextField) {
+            let tag = sender.tag();
+            let text = sender.stringValue().to_string();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_text(&mut ui.library, index, tag, &text);
+            });
+        }
+
+        #[unsafe(method(propertyChoose:))]
+        fn property_choose(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            let request = crate::ui::read(|ui| {
+                let index = ui.selected_index()?;
+                return ui.inspector.choose_request(&ui.library, index, tag);
+            })
+            .flatten();
+            if let Some(request) = request {
+                properties::choose(request);
+            }
+        }
+
+        #[unsafe(method(propertyReset:))]
+        fn property_reset(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_reset(&mut ui.library, index, tag);
+            });
+        }
+
+        #[unsafe(method(propertyResetAll:))]
+        fn property_reset_all(&self, _sender: Option<&AnyObject>) {
+            selected(move |ui, index| {
+                ui.inspector
+                    .property_reset_all(&mut ui.library, index);
+            });
+        }
+
+        #[unsafe(method(propertyLink:))]
+        fn property_link(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            selected(move |ui, index| ui.inspector.property_link(&ui.library, index, tag));
+        }
+
+        #[unsafe(method(propertyGroup:))]
+        fn property_group(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            selected(move |ui, _index| {
+                ui.inspector.property_group(&ui.library, tag);
+            });
+        }
     }
 );
 
@@ -367,10 +473,15 @@ struct Controls {
     recorder: Retained<Recorder>,
     clear: Retained<NSButton>,
     scope: Retained<NSPopUpButton>,
+    scene_section: Retained<NSStackView>,
+    scene_info: Retained<NSTextField>,
+    audio_info: Retained<NSTextField>,
 }
 
 pub struct Inspector {
     pub controller: Retained<NSViewController>,
+    property_panel: Option<properties::PropertyPanel>,
+    property_pending: Option<properties::PendingProperties>,
     content: Retained<NSStackView>,
     empty: Retained<NSTextField>,
     scroll: Retained<NSScrollView>,
@@ -462,6 +573,8 @@ impl Inspector {
             listening: None,
             visible: false,
             scopes: HashMap::new(),
+            property_panel: None,
+            property_pending: None,
         };
     }
 
@@ -520,6 +633,11 @@ impl Inspector {
     }
 
     fn clear(&mut self) {
+        self.flush_properties();
+        if let Some(mut pending) = self.property_pending.take() {
+            cancel_timer(pending.timer.take());
+        }
+        self.property_panel = None;
         let views = self.content.arrangedSubviews();
         for view in &views {
             self.content.removeArrangedSubview(&view);

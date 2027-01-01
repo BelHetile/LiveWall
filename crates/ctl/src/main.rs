@@ -134,6 +134,18 @@ enum Command {
         id: String,
     },
     Downloads,
+    Properties {
+        item: String,
+    },
+    SetProperty {
+        item: String,
+        name: String,
+        #[arg(
+            help = "JSON or plain text; leave it out to reset",
+            allow_hyphen_values = true
+        )]
+        value: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -623,6 +635,12 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::OptimizeStatus { id } => Request::OptimizeStatus { id },
         Command::OptimizeCancel { id } => Request::OptimizeCancel { id },
         Command::Downloads => Request::Downloads,
+        Command::Properties { item } => Request::Properties { item },
+        Command::SetProperty { item, name, value } => Request::SetProperty {
+            item,
+            name,
+            value: value.map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text))),
+        },
     };
     return Ok(request);
 }
@@ -630,6 +648,23 @@ fn build_request(command: Command) -> Result<Request, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(words: &[&str]) -> Request {
+        let cli = Cli::try_parse_from([&["lwctl"], words].concat()).expect("arguments");
+        return build_request(cli.command).expect("request");
+    }
+
+    #[test]
+    fn property_values_are_json_or_text() {
+        let value = |words: &[&str]| match request(&[&["set-property", "a", "b"], words].concat()) {
+            Request::SetProperty { value, .. } => value,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(value(&["-1.5"]), Some(serde_json::json!(-1.5)));
+        assert_eq!(value(&["true"]), Some(serde_json::json!(true)));
+        assert_eq!(value(&["0.5 1 0"]), Some(serde_json::json!("0.5 1 0")));
+        assert_eq!(value(&[]), None);
+    }
 
     #[test]
     fn parse_clock_accepts_minutes_after_midnight() {

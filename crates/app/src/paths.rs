@@ -67,6 +67,14 @@ impl Paths {
         return self.join("swap-state.json");
     }
 
+    pub fn scene_shader_cache(&self) -> PathBuf {
+        return self.join("SceneShaders");
+    }
+
+    pub fn workshop_dir(&self) -> PathBuf {
+        return self.join("Wallpaper Engine");
+    }
+
     pub fn wallpapers_dir(&self) -> PathBuf {
         return self.dir_for(DirKind::Wallpapers, Visibility::Public);
     }
@@ -120,6 +128,7 @@ impl Paths {
             self.incoming_dir(),
             self.tools_dir(),
             self.icons_dir(),
+            self.scene_shader_cache(),
         ] {
             create_private_dir(&dir)?;
         }

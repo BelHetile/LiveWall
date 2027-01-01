@@ -28,6 +28,18 @@ pub enum ItemKind {
     Video,
     Gif,
     Image,
+    Scene,
+    Web,
+}
+
+impl ItemKind {
+    pub fn is_animated(self) -> bool {
+        return matches!(self, Self::Video | Self::Gif | Self::Scene | Self::Web);
+    }
+
+    pub fn is_folder(self) -> bool {
+        return matches!(self, Self::Scene | Self::Web);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +92,12 @@ pub struct Item {
     pub favorite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_at: Option<jiff::Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +214,16 @@ impl Library {
 }
 
 impl Item {
+    pub fn picture(&self) -> String {
+        if !self.kind.is_folder() {
+            return self.path.clone();
+        }
+        return std::path::Path::new(&self.path)
+            .join(scene::COVER)
+            .to_string_lossy()
+            .into_owned();
+    }
+
     pub fn geometry(&self) -> Geometry {
         return self.modes.get(&self.mode).copied().unwrap_or_default();
     }
@@ -506,6 +534,25 @@ pub struct Settings {
     pub appearance: Appearance,
     pub browse: Browse,
     pub privacy: Privacy,
+    pub scenes: Scenes,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scenes {
+    pub fps_limit: u32,
+    pub listen: bool,
+    pub assets_folder: Option<String>,
+}
+
+impl Default for Scenes {
+    fn default() -> Self {
+        return Self {
+            fps_limit: 30,
+            listen: true,
+            assets_folder: None,
+        };
+    }
 }
 
 impl Default for Settings {
@@ -530,6 +577,7 @@ impl Default for Settings {
             appearance: Appearance::default(),
             browse: Browse::default(),
             privacy: Privacy::default(),
+            scenes: Scenes::default(),
         };
     }
 }
@@ -540,6 +588,7 @@ impl Settings {
         self.speed = self.speed.clamp(0.25, 4.0);
         self.optimize_fps_limit = self.optimize_fps_limit.clamp(15, 120);
         self.privacy.idle_minutes = self.privacy.idle_minutes.clamp(1, 1440);
+        self.scenes.fps_limit = self.scenes.fps_limit.clamp(10, 120);
         self.transition.normalize();
     }
 }
@@ -672,6 +721,9 @@ mod tests {
             playable: true,
             needs_optimize: false,
             optimize_reason: None,
+            workshop: None,
+            properties: BTreeMap::new(),
+            bytes: None,
             hotkey: Some(ItemHotkey {
                 combo: proto::KeyCombo::new("1", vec![proto::Modifier::Control]),
                 scope: proto::HotkeyScope::Both,
@@ -709,6 +761,9 @@ mod tests {
             playable: true,
             needs_optimize: false,
             optimize_reason: None,
+            workshop: None,
+            properties: BTreeMap::new(),
+            bytes: None,
             hotkey: None,
             favorite: false,
             used_at: None,

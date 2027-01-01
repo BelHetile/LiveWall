@@ -8,6 +8,8 @@ pub fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Video => i18n::key("Video"),
         ItemKind::Gif => i18n::key("GIF"),
         ItemKind::Image => i18n::key("Image"),
+        ItemKind::Scene => i18n::key("Scene"),
+        ItemKind::Web => i18n::key("Web Page"),
     };
 }
 

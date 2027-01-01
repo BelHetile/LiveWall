@@ -44,14 +44,27 @@ impl App {
         let dest = self.paths.wallpapers_dir();
         let thumbs = self.paths.thumbs_dir();
         let policy = self.probe_policy();
+        let bases = self.bundle_folders();
         self.handle.spawn(async move {
-            let report = import::run(&paths, &dest, &thumbs, policy, import::Transfer::Copy).await;
+            let transfer = import::Transfer::Copy;
+            let report = import::run(&paths, &dest, &thumbs, policy, transfer, bases).await;
             post(Event::ImportDone {
                 report,
                 folder,
                 reply,
             });
         });
+    }
+
+    fn bundle_folders(&self) -> import::Bases {
+        return self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.kind.is_folder())
+            .filter(|item| self.unlocked || !self.library.is_private_id(item.id))
+            .filter_map(|item| Some((item.workshop?, PathBuf::from(&item.path))))
+            .collect();
     }
 
     pub(super) fn finish_import(

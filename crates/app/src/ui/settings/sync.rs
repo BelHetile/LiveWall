@@ -8,8 +8,8 @@ use crate::ui::{controls, ns};
 
 use super::{
     APPEARANCE, CHECKS, DURATION, FRAME_RATE, FRAME_RATES, IDLE_AFTER, IDLE_MINUTES, LOCK_IDLE,
-    LOGIN, MODES, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, STYLE, STYLES, TRANSITION, VOLUME,
-    with_panel,
+    LOGIN, MODES, PAUSE, PAUSE_KEYS, Panel, RELEASE, RELEASES, SCENE_RATE, SCENE_RATES, STYLE,
+    STYLES, TRANSITION, VOLUME, scenes, with_panel,
 };
 
 impl Panel {
@@ -51,6 +51,7 @@ impl Panel {
             .and_then(Value::as_str)
             .unwrap_or("system");
         let rate = whole(&["optimize_fps_limit"]);
+        let scene_rate = whole(&["scenes", "fps_limit"]);
         let release = whole(&["stop_after_seconds"]);
         let idle_minutes = whole(&["privacy", "idle_minutes"]);
         for popup in &self.popups {
@@ -66,6 +67,12 @@ impl Panel {
                     FRAME_RATES.len(),
                     FRAME_RATES.iter().position(|value| *value == rate),
                     &format!("{rate} fps"),
+                ),
+                SCENE_RATE => pick(
+                    popup,
+                    SCENE_RATES.len(),
+                    SCENE_RATES.iter().position(|value| *value == scene_rate),
+                    &format!("{scene_rate} fps"),
                 ),
                 RELEASE => pick(
                     popup,
@@ -150,4 +157,5 @@ pub(crate) fn sync() {
         return;
     };
     with_panel(|panel| panel.sync(&values, &hotkeys));
+    scenes::refresh();
 }

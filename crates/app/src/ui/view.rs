@@ -7,15 +7,17 @@ use std::time::SystemTime;
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::NSImage;
-use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope};
+use proto::{ApplyTarget, FillMode, Geometry, HotkeyScope, PropertyReport};
 use uuid::Uuid;
 
 use crate::app::{self, App};
 use crate::engine::display::Display;
+use crate::engine::scene::SceneUiState;
 use crate::engine::still;
 use crate::media::thumb;
 use crate::model::{self, ItemId, ItemKind};
 use crate::paths::DirKind;
+use crate::platform::audio::CaptureStatus;
 use crate::playlist::{self, EntryId, PlaylistId};
 use crate::ui::ns;
 use crate::ui::state::Scope;
@@ -59,6 +61,9 @@ pub struct Item {
     pub bytes: u64,
     pub hotkey: Option<(String, HotkeyScope)>,
     pub hotkey_problem: Option<String>,
+    pub scene_state: Option<SceneUiState>,
+    pub audio_status: CaptureStatus,
+    pub properties: Vec<PropertyReport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,6 +182,7 @@ pub struct Status {
     pub state: crate::app::PlayState,
     pub reason: Option<(String, String)>,
     pub sound: Option<crate::app::Sound>,
+    pub scene: Option<SceneUiState>,
 }
 
 impl Library {
@@ -427,8 +433,29 @@ fn fits(item: &model::Item, screen: Option<&Display>) -> bool {
     return stretch <= MAX_STRETCH;
 }
 
+fn item_properties(app: &App, id: ItemId) -> Vec<PropertyReport> {
+    let Some(entry) = app.library().item(id) else {
+        return Vec::new();
+    };
+    if !matches!(entry.kind, ItemKind::Scene | ItemKind::Web) {
+        return Vec::new();
+    }
+    return crate::properties::Schema::load(Path::new(&entry.path))
+        .report(&entry.properties, crate::i18n::language());
+}
+
+pub fn load_properties(app: &App, library: &mut Library, id: Option<ItemId>) {
+    let Some(id) = id else {
+        return;
+    };
+    let Some(item) = library.items.iter_mut().find(|item| item.id == id) else {
+        return;
+    };
+    item.properties = item_properties(app, id);
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
+pub fn build(app: &App, thumbs: &mut Thumbs, selected: Option<ItemId>) -> Library {
     let model = app.library();
     let defaults = app.settings();
     let unlocked = app.is_unlocked();
@@ -482,12 +509,24 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
                 fps: item.fps,
                 codec: item.codec.clone(),
                 duration: item.duration,
-                bytes: fs::metadata(&item.path).map_or(0, |meta| meta.len()),
+                bytes: item.bytes.unwrap_or_else(|| {
+                    return fs::metadata(&item.path).map_or(0, |meta| meta.len());
+                }),
                 hotkey: item
                     .hotkey
                     .as_ref()
                     .map(|bound| (crate::hotkey::display(&bound.combo), bound.scope)),
                 hotkey_problem: app.item_hotkey_failure(item.id).map(ToString::to_string),
+                scene_state: app.scene_state(item.id).cloned(),
+                audio_status: app.audio_status().clone(),
+                properties: if selected == Some(item.id)
+                    && matches!(item.kind, ItemKind::Scene | ItemKind::Web)
+                {
+                    crate::properties::Schema::load(Path::new(&item.path))
+                        .report(&item.properties, crate::i18n::language())
+                } else {
+                    Vec::new()
+                },
             };
         })
         .collect();
@@ -539,6 +578,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs) -> Library {
             .reason
             .map(|reason| (reason.brief(), reason.localized())),
         sound: status.sound,
+        scene: status.scene,
     });
 
     let (runs, running) = runs(app, &spaces);

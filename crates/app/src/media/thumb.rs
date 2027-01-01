@@ -60,6 +60,7 @@ fn generate(kind: ItemKind, path: &Path, duration: f64, dest: &Path) -> io::Resu
     let image = match kind {
         ItemKind::Video => video_frame(path, duration)?,
         ItemKind::Gif | ItemKind::Image => image_frame(path)?,
+        ItemKind::Scene | ItemKind::Web => image_frame(&path.join(scene::COVER))?,
     };
     let bytes = encode_image(&image, JPEG_TYPE, "thumbnail")?;
     return atomic::write(dest, &bytes);

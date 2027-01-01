@@ -1,7 +1,10 @@
+use std::path::PathBuf;
+
 use objc2_core_foundation::CGRect;
 
 use crate::engine::Playback;
-use crate::model::ItemId;
+use crate::engine::scene::{SceneFailure, SceneUiState};
+use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, detect, schedule_timer, system};
 use crate::rules;
 
@@ -18,6 +21,8 @@ impl App {
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
             silenced: self.previewing,
+            fps: self.settings.scenes.fps_limit,
+            scene_assets: Some(self.scene_assets()),
         };
     }
 
@@ -28,6 +33,8 @@ impl App {
         self.previewing = item;
         let playback = self.playback();
         self.engine.refresh_playback(&self.library, &playback);
+        self.media_force = true;
+        self.sync_audio_demand();
         self.publish_status();
     }
 
@@ -59,6 +66,8 @@ impl App {
         self.verdict = rules::evaluate(&self.snapshot, &config);
         let playback = self.playback();
         self.engine.refresh_playback(&self.library, &playback);
+        self.media_force = true;
+        self.sync_audio_demand();
         self.refresh_power();
         self.publish_status();
         self.sync_playlists();
@@ -93,6 +102,8 @@ impl App {
         let playback = self.playback();
         self.engine.sync(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, force_desktop);
+        self.media_force = true;
+        self.sync_audio_demand();
         crate::ui::changed();
     }
 
@@ -106,6 +117,8 @@ impl App {
         self.engine
             .reapply(&self.library, &playback, Some(&transition));
         self.engine.refresh_desktop(&self.library, false);
+        self.media_force = true;
+        self.sync_audio_demand();
         self.refresh_power();
         self.publish_status();
     }
@@ -129,6 +142,40 @@ impl App {
         self.refresh_rules();
         if !asleep {
             self.engine.on_wake();
+        }
+    }
+
+    pub(crate) fn scene_assets(&self) -> PathBuf {
+        if let Some(folder) = self.settings.scenes.assets_folder.as_deref() {
+            let folder = folder.trim();
+            if !folder.is_empty() {
+                return PathBuf::from(folder);
+            }
+        }
+        return self.paths.workshop_dir().join("assets");
+    }
+
+    pub(in crate::app) fn retry_scenes_without_assets(&mut self) {
+        let ids: Vec<ItemId> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Scene)
+            .filter(|item| {
+                matches!(
+                    self.engine.scene_state(item.id),
+                    Some(SceneUiState::Failed {
+                        reason: SceneFailure::MissingShared { .. }
+                    })
+                )
+            })
+            .map(|item| item.id)
+            .collect();
+        for id in ids {
+            self.engine.forget(id);
+        }
+        if self.scene_assets().is_dir() {
+            self.reapply();
         }
     }
 

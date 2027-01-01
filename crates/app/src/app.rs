@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 
 use crate::download;
 use crate::engine::Engine;
+use crate::engine::page::PageEvent;
+use crate::engine::scene::{SceneEvent, SceneNews, SceneUpdate};
 use crate::i18n;
 use crate::import;
 use crate::media::optimize;
@@ -22,6 +24,7 @@ use crate::model::{Browse, FolderId, Item, ItemId, Library, Settings, apply_patc
 use crate::paths::Paths;
 use crate::platform::hotkeys::{Hotkeys, Owner};
 use crate::platform::observe::Observers;
+use crate::platform::pointer::PointerEvent;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::system::{self, LoginItemStatus};
 use crate::playlist::PlaylistId;
@@ -33,12 +36,15 @@ use self::privacy::current_title;
 use self::route::ok;
 use self::shortcuts::register_all;
 
+mod audio;
 mod library;
+mod media;
 mod media_jobs;
 mod placement;
 mod playback;
 mod playlists;
 mod privacy;
+mod properties;
 mod route;
 mod shortcuts;
 mod status;
@@ -63,6 +69,7 @@ pub enum Event {
     ThermalChanged,
     ScreensaverChanged(bool),
     SystemWake,
+    Pointer(PointerEvent),
     OcclusionChanged,
     OcclusionSettled,
     WakeCheck {
@@ -85,6 +92,8 @@ pub enum Event {
     GifTick {
         item: ItemId,
     },
+    Page(PageEvent),
+    Scene(SceneEvent),
     StillReady {
         item: ItemId,
         path: PathBuf,
@@ -127,6 +136,8 @@ pub enum Event {
         reason: String,
     },
     Reply(Request, Response),
+    AudioTick,
+    MediaTick,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -150,6 +161,10 @@ pub struct App {
     idle_timer: Option<Retained<NSTimer>>,
     playlist_timer: Option<Retained<NSTimer>>,
     engine: Engine,
+    audio: audio::AudioFeed,
+    media: media::MediaFeed,
+    media_timer: Option<Retained<NSTimer>>,
+    media_force: bool,
     nap: system::AppNap,
     _observers: Observers,
     hotkeys: Hotkeys,
@@ -220,6 +235,10 @@ impl App {
             library,
             settings,
             engine: Engine::new(mtm, paths),
+            audio: audio::AudioFeed::new(),
+            media: media::MediaFeed::new(),
+            media_timer: None,
+            media_force: true,
             nap: system::AppNap::new(),
             _observers: Observers::install(mtm),
             hotkeys,
@@ -277,6 +296,13 @@ impl App {
             }
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
             Event::Reply(request, response) => crate::ui::reply(&request, &response),
+            Event::AudioTick => {
+                if self.audio.tick(&mut self.engine) {
+                    crate::ui::changed();
+                }
+                return;
+            }
+            Event::MediaTick => {}
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
             Event::PlaylistTick | Event::ClockChanged => self.sync_playlists(),
@@ -287,6 +313,37 @@ impl App {
                 self.refresh_power();
             }
             Event::GifTick { item } => self.engine.on_gif_tick(item),
+            Event::Page(event) => {
+                if page_needs_media_refresh(&event) {
+                    self.media_force = true;
+                }
+                let update = self.engine.on_page_event(event);
+                if update.still {
+                    self.engine.refresh_desktop(&self.library, false);
+                }
+                if update.playing {
+                    self.refresh_power();
+                }
+            }
+            Event::Scene(event) => {
+                if scene_needs_media_refresh(&event) {
+                    self.media_force = true;
+                }
+                let update = self.engine.on_scene_event(event, &self.library);
+                match update {
+                    SceneUpdate::None => {}
+                    SceneUpdate::Still => self.engine.refresh_desktop(&self.library, false),
+                    SceneUpdate::Changed | SceneUpdate::Unloaded => {
+                        if update == SceneUpdate::Unloaded {
+                            let playback = self.playback();
+                            self.engine.refresh_playback(&self.library, &playback);
+                            self.refresh_power();
+                        }
+                        self.publish_status();
+                        crate::ui::changed();
+                    }
+                }
+            }
             Event::StillReady { item, path } => {
                 self.engine
                     .on_still_ready(item, &path.to_string_lossy(), &self.library);
@@ -323,6 +380,7 @@ impl App {
                 self.refresh_rules();
             }
             Event::ScreensaverChanged(active) => self.on_screensaver(active),
+            Event::Pointer(event) => self.engine.on_pointer(event),
             Event::OcclusionChanged => {
                 if self.engine.on_occlusion_changed() {
                     self.refresh_rules();
@@ -341,6 +399,7 @@ impl App {
             }
             Event::FrontmostChanged | Event::GeometryTick => self.refresh_rules(),
         }
+        self.sync_audio_demand();
         self.sync_menu();
     }
 
@@ -389,6 +448,10 @@ impl App {
     }
 
     fn wind_down(&mut self) {
+        self.media.shutdown();
+        crate::platform::cancel_timer(self.media_timer.take());
+        self.audio.shutdown();
+        self.engine.shutdown_scenes();
         if !crate::dev::isolated() {
             self.engine.restore_desktop();
             process::kill_all();
@@ -459,6 +522,14 @@ impl App {
         return self.paused;
     }
 
+    pub fn scene_state(&self, item: ItemId) -> Option<&crate::engine::scene::SceneUiState> {
+        return self.engine.scene_state(item);
+    }
+
+    pub fn audio_status(&self) -> &crate::platform::audio::CaptureStatus {
+        return self.audio.status();
+    }
+
     pub fn paths(&self) -> &Paths {
         return &self.paths;
     }
@@ -482,14 +553,36 @@ impl App {
     }
 
     fn update_settings(&mut self, patch: &Value) -> Result<Response, Response> {
+        let assets = self.scene_assets();
         if let Err(message) = apply_patch(&mut self.settings, patch) {
             return Err(Response::err(ErrorCode::Invalid, message));
         }
         self.persist_settings();
         self.refresh_rules();
         self.sync_idle_timer();
+        if self.scene_assets() != assets {
+            self.retry_scenes_without_assets();
+        }
         return Ok(route::ok(&self.settings));
     }
+}
+
+fn page_needs_media_refresh(event: &PageEvent) -> bool {
+    return match event {
+        PageEvent::Loaded { .. }
+        | PageEvent::Failed { .. }
+        | PageEvent::Crashed { .. }
+        | PageEvent::DetachDeadline { .. } => true,
+        PageEvent::Message { text, .. } => text.contains("mediaSubscribed"),
+        PageEvent::Snapshot { .. } => false,
+    };
+}
+
+fn scene_needs_media_refresh(event: &SceneEvent) -> bool {
+    return matches!(
+        event.news,
+        SceneNews::Loaded { .. } | SceneNews::Usage(_) | SceneNews::Failed(_)
+    );
 }
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
