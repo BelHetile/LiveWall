@@ -10,14 +10,11 @@ use crate::app::Event;
 use crate::engine::artifacts;
 use crate::engine::multi_live::NativeGate;
 use crate::engine::scoped_live::LiveScope;
-use crate::engine::static_baseline::{StaticBaselineStatus, StaticLane};
+use crate::model::ItemId;
 use crate::model::scoped_assignment::DisplayKey;
-use crate::model::{Item, ItemId};
-use crate::paths::Paths;
-use crate::platform::desktop as ffi;
+use crate::platform::desktop::{self as ffi, MAC_PICTURE};
 use crate::platform::multi_display::{Capture, Whereabouts};
 use crate::platform::{cancel_timer, schedule_timer};
-use uuid::Uuid;
 
 const SWAP_VERSION: u32 = 1;
 const VERIFY_INTERVAL: f64 = 0.5;
@@ -29,8 +26,6 @@ const RESTORE_RESEND: Duration = milliseconds(600);
 const RESTORE_POLL: Duration = milliseconds(50);
 /// How long a picture that was sent a moment before may take to show up.
 const LANDING: Duration = milliseconds(1000);
-/// The picture every Mac comes with.
-const MAC_PICTURE: &str = "/System/Library/CoreServices/DefaultDesktop.heic";
 
 /// The system of the tests is five times as fast.
 const fn milliseconds(real: u64) -> Duration {
@@ -210,8 +205,8 @@ enum Shown {
     File(String),
     /// A colour or something else macOS does not name a file for.
     Other,
-    /// macOS only tells that there is something, as for its moving wallpapers and the one of a new Mac. It could not be
-    /// given back.
+    /// macOS only tells that there is something, as for its moving wallpapers and, since macOS 26, the one of a new Mac.
+    /// It could not be given back.
     Nameless,
 }
 
@@ -251,11 +246,24 @@ fn restore_step(ours: Option<bool>, landing: bool, sent: Option<Duration>) -> St
     }
 }
 
+enum Retry {
+    Send,
+    Wait,
+    GiveWay,
+}
+
 #[derive(Clone, Debug)]
 struct Pending {
     display_id: u32,
     space: String,
     still: String,
+    sent: Instant,
+    tries: u8,
+}
+
+/// An original on its way back to a desktop that lost its wallpaper.
+#[derive(Clone, Copy, Debug)]
+struct Returning {
     sent: Instant,
     tries: u8,
 }
@@ -278,11 +286,11 @@ pub struct Desktop {
     owned: Vec<PathBuf>,
     private: Vec<PathBuf>,
     artifacts: Option<artifacts::Store>,
-    static_lane: StaticLane,
     recorded: BTreeMap<String, Original>,
     applied: BTreeMap<String, String>,
     pending: BTreeMap<String, Pending>,
     deferred: BTreeMap<String, (Target, String)>,
+    returning: BTreeMap<String, Returning>,
     timer: Option<objc2::rc::Retained<NSTimer>>,
     locked: bool,
     last_error: Option<String>,
@@ -315,7 +323,6 @@ impl Desktop {
         artifacts: Option<artifacts::Store>,
         inert: bool,
     ) -> Self {
-        let static_lane = StaticLane::new(artifacts.as_ref(), inert);
         return Self {
             api,
             mode,
@@ -329,11 +336,11 @@ impl Desktop {
             owned: root_paths(owned),
             private: root_paths(private),
             artifacts,
-            static_lane,
             recorded: BTreeMap::new(),
             applied: BTreeMap::new(),
             pending: BTreeMap::new(),
             deferred: BTreeMap::new(),
+            returning: BTreeMap::new(),
             timer: None,
             locked: false,
             last_error: inert.then(|| STAGING_WARNING.to_owned()),
@@ -344,17 +351,12 @@ impl Desktop {
         self.inert || crate::staging_active()
     }
 
-    /// Only the old separately verified single-screen route can issue an
-    /// ordinary native desktop setter. This is not a new native lease release
-    /// or the dedicated static lane's authority. Unissued deferred attempts
-    /// may be discarded, issued records and durable leases must remain.
+    /// Topology changes can discard unissued requests, not commands already sent or their durable leases.
     pub(super) fn set_native_gate(&mut self, gate: Option<NativeGate>) {
         self.native_gate = gate;
         if self.native_suspended() {
             self.deferred.clear();
-            if !self.static_lane.held() {
-                cancel_timer(self.timer.take());
-            }
+            cancel_timer(self.timer.take());
         } else {
             self.schedule();
         }
@@ -365,7 +367,7 @@ impl Desktop {
     }
 
     fn fresh_native(&self, mtm: MainThreadMarker) -> bool {
-        !self.unavailable() && !self.static_lane.held() && self.native_gate.as_ref().is_some_and(|gate| gate.fresh(mtm))
+        !self.unavailable() && self.native_gate.as_ref().is_some_and(|gate| gate.fresh(mtm))
     }
 
     pub(super) fn native_targets(&self) -> Vec<Target> {
@@ -410,7 +412,7 @@ impl Desktop {
 
     /// Reads what a previous run wrote down. The pictures come back with the next `restore`.
     pub fn recover(&mut self) {
-        if self.unavailable() || self.static_lane.held() {
+        if self.unavailable() {
             return;
         }
         let Some(artifacts) = &self.artifacts else {
@@ -481,7 +483,7 @@ impl Desktop {
 
     /// Gives every desktop its own picture back whose picture does not follow a wallpaper, after a crash all of them.
     pub(super) fn restore_others(&mut self, mtm: MainThreadMarker, look: impl Fn() -> Option<Capture>) {
-        if self.unavailable() || self.native_suspended() || self.static_lane.held() {
+        if self.unavailable() || self.native_suspended() {
             return;
         }
         let (followed, strays) = (self.followed(), self.strays(mtm));
@@ -503,12 +505,7 @@ impl Desktop {
         stills: &BTreeMap<String, String>,
         force: bool,
     ) {
-        if self.unavailable()
-            || self.native_suspended()
-            || self.static_lane.held()
-            || self.artifacts.is_none()
-            || self.swap_blocked
-        {
+        if self.unavailable() || self.native_suspended() || self.artifacts.is_none() || self.swap_blocked {
             return;
         }
         if !self.fresh_native(mtm) {
@@ -523,8 +520,9 @@ impl Desktop {
         // actual still to apply.
         let requested: Vec<_> = targets.iter().filter(|target| stills.contains_key(&target.space)).cloned().collect();
         self.nameless.clear();
-        self.capture(mtm, &requested);
-        self.apply(mtm, targets, stills);
+        if self.capture(mtm, &requested) {
+            self.apply(mtm, targets, stills);
+        }
         self.schedule();
     }
 
@@ -560,86 +558,8 @@ impl Desktop {
     pub(super) fn can_request(&self, target: &Target) -> bool {
         !self.unavailable()
             && !self.native_suspended()
-            && !self.static_lane.held()
             && setter_space(self.mode, &target.space)
             && self.native_gate.as_ref().is_some_and(|gate| gate.target(target, self.mode))
-    }
-
-    pub(super) fn static_baseline_status(&self) -> StaticBaselineStatus {
-        self.static_lane.status()
-    }
-    pub(super) fn static_baseline_held(&self) -> bool {
-        self.static_lane.held()
-    }
-    pub(super) fn static_baseline_blocks_item(&self, item: ItemId) -> bool {
-        self.static_lane.blocks_item(item)
-    }
-    pub(super) fn static_baseline_revision(&self) -> Option<Uuid> {
-        self.static_lane.revision()
-    }
-    pub(super) fn clear_static_baseline_plan(&mut self) {
-        self.static_lane.clear_plan();
-    }
-    pub(super) fn static_baseline_authority_changed(&mut self) {
-        self.static_lane.authority_changed();
-        if self.static_lane.held() && self.pending.is_empty() {
-            cancel_timer(self.timer.take());
-        }
-    }
-    fn static_quiet(&self) -> bool {
-        !self.unavailable()
-            && !self.locked
-            && !self.swap_blocked
-            && self.recorded.is_empty()
-            && self.applied.is_empty()
-            && self.pending.is_empty()
-            && self.deferred.is_empty()
-    }
-    pub(super) fn static_baseline_plan(
-        &mut self,
-        mtm: MainThreadMarker,
-        item: &Item,
-        paths: &Paths,
-    ) -> std::io::Result<Uuid> {
-        self.static_lane.clear_plan();
-        if !self.static_quiet() {
-            return Err(std::io::Error::other("An existing desktop operation is unresolved."));
-        }
-        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
-        if store.load_swap::<SwapState>()?.is_some() {
-            return Err(std::io::Error::other("An existing desktop original is unresolved."));
-        }
-        self.static_lane.plan(mtm, store, item, paths)
-    }
-    pub(super) fn static_baseline_apply(
-        &mut self,
-        mtm: MainThreadMarker,
-        item: &Item,
-        token: Uuid,
-        paths: &Paths,
-    ) -> std::io::Result<()> {
-        if !self.static_quiet() {
-            self.static_lane.clear_plan();
-            return Err(std::io::Error::other("An existing desktop operation is unresolved."));
-        }
-        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
-        if !matches!(store.load_swap::<SwapState>(), Ok(None)) {
-            self.static_lane.clear_plan();
-            return Err(std::io::Error::other("An existing desktop original is unresolved."));
-        }
-        let result = self.static_lane.apply(mtm, store, item, token, paths);
-        self.schedule();
-        result
-    }
-    pub(super) fn static_baseline_restore(&mut self, mtm: MainThreadMarker) -> std::io::Result<()> {
-        self.static_lane.clear_plan();
-        if self.unavailable() || self.locked {
-            return Err(std::io::Error::other("The screen is unavailable."));
-        }
-        let store = self.artifacts.as_ref().ok_or_else(|| std::io::Error::other("Desktop owner unavailable."))?;
-        let result = self.static_lane.restore(mtm, store);
-        self.schedule();
-        result
     }
 
     pub(super) fn identity_warning(&self, targets: &[Target]) -> Option<&'static str> {
@@ -657,11 +577,11 @@ impl Desktop {
             return None;
         }
         Some(artifacts::LeaseTarget {
+            retired: None,
             mode: self.mode,
             display_id: target.display_id,
             display_uuid: self.native_gate.as_ref()?.identity(target.display_id)?.as_str().to_owned(),
             space: target.space.clone(),
-            default_authority: None,
         })
     }
     // No OS setter is called until the exact potential use is durable.
@@ -684,7 +604,7 @@ impl Desktop {
 
     /// Lets go of the files the desktops do not show any more, by what the system says they show. No timeout is a proof.
     pub(super) fn observe_leases(&self, mtm: MainThreadMarker) {
-        if self.unavailable() || self.native_suspended() || self.static_lane.held() {
+        if self.unavailable() || self.native_suspended() {
             return;
         }
         let Some(store) = &self.artifacts else {
@@ -740,12 +660,24 @@ impl Desktop {
         }
     }
 
+    /// Lets go of the files of these wallpapers on displays that are not connected.
+    pub(super) fn release_away(&self, displays: &Capture, wallpapers: &[ItemId]) {
+        let away = |target: &artifacts::LeaseTarget| {
+            DisplayKey::parse(&target.display_uuid).is_some_and(|display| !displays.connected(&display))
+        };
+        if !self.unavailable()
+            && let Some(store) = &self.artifacts
+            && let Err(error) = store.release(wallpapers, away)
+        {
+            tracing::warn!(%error, "cannot release the pictures of displays that are away");
+        }
+    }
+
     /// The files all desktops show now. Nothing when that is not known for every one of them, or a picture is on its way.
     pub(super) fn pictures(&self, displays: &Capture) -> Option<HashSet<String>> {
         if self.unavailable()
-            || self.static_lane.held()
             || self.mode != Mode::PerSpace
-            || !self.pending.is_empty()
+            || !self.settled()
             || !self.deferred.is_empty()
             || !displays.complete()
         {
@@ -768,15 +700,15 @@ impl Desktop {
         }
         Some(seen)
     }
+
     pub fn on_lock(&mut self) {
         if !self.unavailable() {
             self.locked = true;
-            self.static_baseline_authority_changed();
         }
     }
 
     pub fn settled(&self) -> bool {
-        return self.pending.is_empty() && !self.static_lane.held();
+        self.pending.is_empty() && self.returning.is_empty()
     }
 
     /// Installation must not begin while an already-issued native setter is
@@ -804,8 +736,9 @@ impl Desktop {
         self.update(mtm, targets, stills, true);
     }
 
-    fn capture(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
+    fn capture(&mut self, mtm: MainThreadMarker, targets: &[Target]) -> bool {
         let before = self.recorded.clone();
+        let mut refresh = Vec::new();
         for target in targets {
             let surface = target.key(self.mode);
             let shown = self.picture(mtm, target.display_id, &target.space);
@@ -818,12 +751,16 @@ impl Desktop {
                     }
                 }
             // Nothing of ours is there now. A picture the user has chosen since is the one to give back.
-            } else if self.recorded.contains_key(&surface)
-                && !self.applied.contains_key(&surface)
-                && !sent
-                && shown.is_some_and(|shown| !self.ours(&shown))
+            } else if !sent
+                && let Some(shown) = &shown
+                && !self.ours(shown)
+                && self.recorded.get(&surface).is_some_and(|original| {
+                    !self.applied.contains_key(&surface)
+                        || original.url.as_deref() != shown.path()
+                        || *shown == Shown::Other
+                })
             {
-                self.recorded.remove(&surface);
+                refresh.push(target.clone());
             }
             // The number of a display can be another one after a restart.
             if let Some(original) = self.recorded.get_mut(&surface)
@@ -834,6 +771,7 @@ impl Desktop {
             }
         }
         let mut needed = capture_targets(self.mode, &self.recorded, targets);
+        needed.extend(refresh);
         // The pictures of the user come first, a copy of ours gets back what one of them gets.
         needed.sort_by_cached_key(|target| self.shows_ours(mtm, target));
         for target in needed {
@@ -843,13 +781,27 @@ impl Desktop {
                 && let Some(original) = self.original(mtm, &target, identity.display_uuid)
                 && self.fresh_target(mtm, &target)
             {
-                self.recorded.insert(target.key(self.mode), original);
+                let key = target.key(self.mode);
+                if self.recorded.get(&key).is_none_or(|old| {
+                    old.url != original.url
+                        || old.config != original.config
+                        || old.display_uuid != original.display_uuid
+                        || old.display_id != original.display_id
+                }) {
+                    self.recorded.insert(key, original);
+                }
+            } else if self.recorded.contains_key(&target.key(self.mode)) {
+                // A changed original could not be captured. Keep the durable record and do not send a setter.
+                self.recorded = before;
+                return false;
             }
         }
         if self.recorded != before && !self.persist() {
             // No new desktop writes until the matching original is durable.
             self.recorded = before;
+            return false;
         }
+        true
     }
 
     /// What the desktop gets back one day. macOS gives a new desktop the picture of another one, and that can be ours.
@@ -955,6 +907,7 @@ impl Desktop {
                 }
             }
         }
+        self.returning.remove(&surface);
         self.applied.insert(surface.clone(), still.clone());
         let tries = self.pending.get(&surface).filter(|last| last.still == still).map_or(1, |last| last.tries);
         self.pending.insert(
@@ -963,25 +916,52 @@ impl Desktop {
         );
     }
 
+    /// Looks at the desktops as long as something is on its way.
     fn schedule(&mut self) {
-        if (self.pending.is_empty() && !self.static_lane.needs_tick()) || self.timer.is_some() {
-            return;
+        if self.settled() {
+            self.stop_verify();
+        } else if self.timer.is_none() {
+            self.timer = Some(schedule_timer(VERIFY_INTERVAL, true, || Event::DesktopVerify));
         }
-        let interval = if self.static_lane.needs_tick() { 0.25 } else { VERIFY_INTERVAL };
-        self.timer = Some(schedule_timer(interval, true, || Event::DesktopVerify));
+    }
+
+    /// Do not replay a lost setter over a picture chosen while it was in flight.
+    /// Record the choice first: the earlier OS request might still arrive after this read.
+    fn may_retry(&mut self, mtm: MainThreadMarker, target: &Target) -> Retry {
+        if !self.fresh_target(mtm, target) {
+            return Retry::Wait;
+        }
+        let Some(shown) = self.picture(mtm, target.display_id, &target.space) else { return Retry::Wait };
+        if shown == Shown::Nameless {
+            return Retry::Wait;
+        }
+        if self.ours(&shown) {
+            return Retry::Send;
+        }
+        let key = target.key(self.mode);
+        let Some(old) = self.recorded.get(&key) else { return Retry::Wait };
+        let Some(uuid) = &old.display_uuid else { return Retry::Wait };
+        let Some(current) = self.original(mtm, target, uuid.clone()) else { return Retry::Wait };
+        if !self.fresh_target(mtm, target) || current.url.as_deref() != shown.path() {
+            return Retry::Wait;
+        }
+        if old.url == current.url && old.config == current.config {
+            return Retry::Send;
+        }
+        let prior = self.recorded.insert(key.clone(), current);
+        if self.persist() {
+            self.deferred.remove(&key);
+            self.applied.remove(&key);
+            // Keep the durable in-flight lease until the OS is observed or recovery settles it.
+            return Retry::GiveWay;
+        } else if let Some(prior) = prior {
+            self.recorded.insert(key, prior);
+        }
+        Retry::Wait
     }
 
     pub fn verify_tick(&mut self, mtm: MainThreadMarker) {
         if self.unavailable() {
-            return;
-        }
-        if self.static_lane.held() {
-            if let Some(store) = &self.artifacts {
-                self.static_lane.verify_tick(mtm, store);
-            }
-            if !self.static_lane.needs_tick() {
-                cancel_timer(self.timer.take());
-            }
             return;
         }
         if !self.fresh_native(mtm) {
@@ -999,6 +979,30 @@ impl Desktop {
             if !arrived && !late {
                 continue;
             }
+            if !arrived {
+                match self.may_retry(mtm, &target) {
+                    Retry::Send => {}
+                    Retry::GiveWay => {
+                        // Quit still waits for the dropped or late request instead of prematurely releasing its lease.
+                        if let Some(pending) = self.pending.get_mut(&surface) {
+                            pending.sent = Instant::now();
+                            pending.tries = TRIES;
+                        }
+                        continue;
+                    }
+                    Retry::Wait => {
+                        if tries >= TRIES {
+                            self.pending.remove(&surface);
+                            self.deferred.remove(&surface);
+                            self.applied.remove(&surface);
+                        } else if let Some(pending) = self.pending.get_mut(&surface) {
+                            pending.sent = Instant::now();
+                            pending.tries = tries + 1;
+                        }
+                        continue;
+                    }
+                }
+            }
             if !arrived && tries < TRIES && !self.deferred.contains_key(&surface) {
                 if let Some(pending) = self.pending.get_mut(&surface) {
                     (pending.sent, pending.tries) = (Instant::now(), tries + 1);
@@ -1015,14 +1019,38 @@ impl Desktop {
                 self.send(mtm, &target, still);
             }
         }
-        if self.pending.is_empty() {
-            self.stop_verify();
+        self.follow_originals(mtm);
+        self.schedule();
+    }
+
+    /// An original can get lost on its way like any other picture. That it is back counts only after a moment: a picture
+    /// of ours that was sent before it can still arrive.
+    fn follow_originals(&mut self, mtm: MainThreadMarker) {
+        for (surface, last) in self.returning.clone() {
+            let Some(original) = self.recorded.get(&surface).cloned() else {
+                self.returning.remove(&surface);
+                continue;
+            };
+            let ours = self.picture(mtm, original.display_id, &original.space).map(|shown| self.ours(&shown));
+            if last.sent.elapsed() < if ours == Some(false) { LANDING } else { RESEND } {
+                continue;
+            }
+            let over = ours == Some(false)
+                || last.tries >= TRIES
+                || (ours == Some(true) && !self.send_original(mtm, &original));
+            if over {
+                self.returning.remove(&surface);
+            } else {
+                self.returning.insert(surface, Returning { sent: Instant::now(), tries: last.tries + 1 });
+            }
         }
     }
+
     fn stop_verify(&mut self) {
         cancel_timer(self.timer.take());
         self.pending.clear();
         self.deferred.clear();
+        self.returning.clear();
     }
 
     /// Gives all desktops the pictures back they had before. `look` reads the displays. What is not back within a moment
@@ -1035,13 +1063,6 @@ impl Desktop {
         if self.unavailable() {
             return;
         }
-        if self.static_lane.held() {
-            // Dedicated static selection persists until explicit Restore.
-            // Ordinary Quit/startup must not issue its native setter.
-            self.static_baseline_authority_changed();
-            self.stop_verify();
-            return;
-        }
         if self.swap_blocked || self.artifacts.is_none() {
             self.stop_verify();
             return;
@@ -1051,9 +1072,8 @@ impl Desktop {
         let over = self.give_back(mtm, &mut open, keep, look);
         self.pending.retain(|surface, _| keep.contains(surface));
         self.deferred.retain(|surface, _| keep.contains(surface));
-        if self.pending.is_empty() {
-            self.stop_verify();
-        }
+        self.returning.retain(|surface, _| keep.contains(surface));
+        self.schedule();
         self.applied.retain(|surface, _| keep.contains(surface));
         self.leftover = false;
         if !open.is_empty() {
@@ -1086,12 +1106,26 @@ impl Desktop {
         keep: &BTreeSet<String>,
         look: impl Fn() -> Option<Capture>,
     ) -> Vec<Original> {
+        // A crash discards the in-memory queue, not a setter already handed to macOS. On startup an unchanged original
+        // can still be the picture *before* that request lands. Without the ledger that can be so on every desktop.
+        let in_flight = self.artifacts.as_ref().and_then(|store| store.held().ok()).map(|leases| {
+            let asked = leases.into_iter().filter(|(_, pending)| pending.is_some());
+            asked.map(|(target, _)| surface_key(target.mode, target.display_id, &target.space)).collect::<BTreeSet<_>>()
+        });
         let start = Instant::now();
         let mut sent = BTreeMap::<String, Instant>::new();
+        let mut empty = super::restore_readback::EmptyReadbacks::default();
+        let mut previous = None;
         let mut over = Vec::new();
         let mut searched = false;
+        let mut first = true;
         loop {
             let displays = look();
+            let observation = displays.as_ref().map(|one| (one.revision, one.epoch));
+            if observation != previous {
+                previous = observation;
+                empty = super::restore_readback::EmptyReadbacks::default();
+            }
             if let Some(displays) = displays.as_ref().filter(|_| !searched) {
                 self.add_copies(mtm, displays, open, keep);
                 searched = true;
@@ -1100,13 +1134,22 @@ impl Desktop {
             for (key, original) in open.clone() {
                 let Some(displays) = &displays else { break };
                 let step = match self.find(displays, &original) {
-                    Whereabouts::Unknown => continue,
+                    Whereabouts::Unknown => {
+                        empty.forget(&key);
+                        continue;
+                    }
                     Whereabouts::Removed => Step::Done,
                     Whereabouts::Here(display) => {
                         let shown = self.picture(mtm, display, &original.space);
-                        let unsure = self.pending.contains_key(&key) || shown == Some(Shown::Nameless);
-                        let landing = unsure && start.elapsed() < LANDING;
-                        let ours = shown.map(|shown| self.ours(&shown));
+                        let unsure = self.pending.contains_key(&key)
+                            || in_flight.as_ref().is_none_or(|known| known.contains(&key))
+                            || shown == Some(Shown::Nameless);
+                        let landing = unsure && (first || start.elapsed() < LANDING);
+                        let ours = if empty.confirmed(&key, display, shown == Some(Shown::Nameless)) {
+                            shown.map(|shown| self.ours(&shown))
+                        } else {
+                            None
+                        };
                         let step = restore_step(ours, landing, sent.get(&key).map(Instant::elapsed));
                         if step == Step::Send {
                             if !self.put_back(mtm, display, &original) {
@@ -1123,9 +1166,10 @@ impl Desktop {
                     waiting = true;
                 }
             }
-            if !waiting || start.elapsed() >= RESTORE_TIMEOUT {
+            if !waiting || (!first && start.elapsed() >= RESTORE_TIMEOUT) {
                 break;
             }
+            first = false;
             std::thread::sleep(RESTORE_POLL);
         }
         over
@@ -1191,8 +1235,7 @@ impl Desktop {
             .into_iter()
             .filter(|target| {
                 let actual = Target { display_id: target.display_id, space: target.space.clone() };
-                target.default_authority.is_none()
-                    && target.mode == self.mode
+                target.mode == self.mode
                     && self.can_request(&actual)
                     && self.physical_matches(target.display_id, &target.display_uuid)
             })
@@ -1221,7 +1264,7 @@ impl Desktop {
     }
 
     pub fn protect(&mut self, mtm: MainThreadMarker, protection: Protection<'_>) {
-        if self.unavailable() || self.native_suspended() || self.static_lane.held() || !self.fresh_native(mtm) {
+        if self.unavailable() || self.native_suspended() || !self.fresh_native(mtm) {
             return;
         }
         let Protection { targets, spaces, safe, neutral } = protection;
@@ -1280,6 +1323,7 @@ impl Desktop {
                 self.applied.remove(space);
                 self.pending.remove(space);
                 self.deferred.remove(space);
+                self.returning.insert(space.clone(), Returning { sent: Instant::now(), tries: 1 });
                 continue;
             }
             if let Some((path, target)) = neutral.zip(target.or(captured.as_ref()))
@@ -1290,9 +1334,6 @@ impl Desktop {
             // Keep the unsafe takeover tracked if macOS refuses the restore,
             // so another refresh can retry rather than treating it as gone.
             tracing::warn!(space, "could not replace a private system wallpaper with a safe image");
-        }
-        if self.pending.is_empty() {
-            self.stop_verify();
         }
         self.schedule();
     }
@@ -1308,30 +1349,32 @@ impl Desktop {
 
     /// Desktops without a wallpaper get their own picture back.
     pub fn revert(&mut self, mtm: MainThreadMarker, targets: &[Target]) {
-        if self.unavailable() || self.native_suspended() || self.static_lane.held() || !self.fresh_native(mtm) {
+        if self.unavailable() || self.native_suspended() || !self.fresh_native(mtm) {
             return;
         }
         for target in targets {
             let surface = target.key(self.mode);
-            let shown = self.picture(mtm, target.display_id, &target.space);
-            let theirs = !self.pending.contains_key(&surface) && shown.is_some_and(|shown| !self.ours(&shown));
+            if self.returning.contains_key(&surface) {
+                continue;
+            }
+            let ours = self.picture(mtm, target.display_id, &target.space).map(|shown| self.ours(&shown));
             let applied = self.applied.remove(&surface).is_some();
             let pending = self.pending.remove(&surface).is_some();
             self.deferred.remove(&surface);
-            let copy = !self.recorded.contains_key(&surface) && self.shows_ours(mtm, target);
-            if copy {
-                self.capture(mtm, std::slice::from_ref(target));
+            // Somebody else's picture stays, unless one of ours is on its way.
+            if !pending && !ours.unwrap_or(applied) {
+                continue;
             }
-            if (applied || pending || copy)
-                && !theirs
-                && let Some(original) = self.recorded.get(&surface).filter(|one| !is_owned(one, &self.owned))
+            if !self.recorded.contains_key(&surface) && !self.capture(mtm, std::slice::from_ref(target)) {
+                continue;
+            }
+            if let Some(original) = self.recorded.get(&surface).filter(|one| !is_owned(one, &self.owned))
+                && self.send_original(mtm, original)
             {
-                self.send_original(mtm, original);
+                self.returning.insert(surface, Returning { sent: Instant::now(), tries: 1 });
             }
         }
-        if self.pending.is_empty() {
-            self.stop_verify();
-        }
+        self.schedule();
     }
 
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
@@ -1347,6 +1390,7 @@ impl Desktop {
             && self.fresh_target(mtm, &target)
             && self.put_back(mtm, target.display_id, original)
     }
+
     fn persist(&self) -> bool {
         let state = SwapState { v: SWAP_VERSION, mode: self.mode, surfaces: self.recorded.clone() };
         if let Err(error) = self

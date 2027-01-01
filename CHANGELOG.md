@@ -24,8 +24,10 @@ All notable changes to LiveWall are listed here. The format is based on
 - External references can recognize a previously verified local volume after it reconnects with a new device number.
 
 ### Upgrade notes
-- 2.3.0 and older cannot update themselves. Use the command in the README, or quit LiveWall and replace it from the
-  DMG. The library and the settings stay where they are.
+- 2.3.0 and older cannot update themselves. To upgrade an existing installation, use the command in the README
+  while LiveWall is still open. The installer preserves its record of your original wallpapers if quitting
+  interrupts the upgrade. Quitting the old version yourself and dragging in the DMG does not provide that
+  protection. The installer does not move your library or settings.
 - Independent or combined system Lock Screen assignment is unsupported; the local still preview does not change it.
   Exact system restoration after a crash or topology change and physical multi-display operation are not guaranteed.
 

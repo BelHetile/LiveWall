@@ -87,7 +87,8 @@ def app_pid():
 
 
 def start(damaged_notice=False):
-    run("open", APP)
+    # Right after a crash the system can still believe that the app is running.
+    until("macOS opens the app", lambda: run("open", APP))
     if damaged_notice:
         pid = until("new app process", app_pid)
         script = """on run opts
@@ -143,12 +144,12 @@ def pixels(out):
     return [tuple(raw[(y * 9 + x) * 3:(y * 9 + x) * 3 + 3]) for y in range(2, 7) for x in range(2, 7)]
 
 
-def visible(item, out, color):
+def visible(item, out, color, tells_ready=True):
     def probe():
         current, windows = ctl("current"), ctl("windows")
-        if current.get("item") != item or current.get("ready") is not True:
+        if current.get("item") != item or tells_ready and current.get("ready") is not True:
             return False
-        if not any(w["item"] == item and w["active"] and w["ready"] and w["is_on_active_space"]
+        if not any(w["item"] == item and w["active"] and (w["ready"] or not tells_ready) and w["is_on_active_space"]
                    for w in windows["windows"]):
             return False
         frame = pixels(out)
@@ -304,9 +305,10 @@ def upgrade(out, fixtures, old, case):
     if case != "empty":
         ids = [add(path) for path, _ in fixtures[:2]]
         ctl("apply", "--item", ids[chosen], "--target", "default")
-        visible(ids[chosen], out, fixtures[chosen][1])
-    managed = {Path(x["path"]): hashlib.sha256(Path(x["path"]).read_bytes()).digest()
-               for x in ctl("library", "list")["items"]}
+        # 2.3.0 never calls a still picture ready.
+        visible(ids[chosen], out, fixtures[chosen][1], tells_ready=chosen == 1)
+    files = {x["id"]: Path(x["path"]) for x in ctl("library", "list")["items"]}
+    managed = {path: hashlib.sha256(path.read_bytes()).digest() for path in files.values()}
     stop(crash=case == "kill")
     if case == "damaged":
         # Preserve *the old app's actual manifest*, not an invented model of its layout.
@@ -337,13 +339,16 @@ def upgrade(out, fixtures, old, case):
     else:
         need({x["id"] for x in items} == set(ids), "v2.3.0 library changed during migration.")
         if ids:
-            visible(ids[chosen], out, fixtures[chosen][1])
+            current, other = ids[chosen], ids[1 - chosen]
+            visible(current, out, fixtures[chosen][1])
             folder = ctl("folder", "create", "Secret")["id"]
-            ctl("library", "move", ids[0], "--folder", folder)
-            ctl("folder", "lock", folder, "--locked", "true")
-            need(ids[0] not in {x["id"] for x in ctl("library", "list")["items"]}, "Locked item is visible.")
-            ctl("library", "remove", ids[-1])
-            need(ids[-1] not in {x["id"] for x in ctl("library", "list")["items"]}, "Old item was not removed.")
+            ctl("library", "move", other, "--folder", folder)
+            # Refused until the desktops have told what they show after the upgrade.
+            until("a folder can be locked", lambda: ctl("folder", "lock", folder, "--locked", "true"))
+            need(other not in {x["id"] for x in ctl("library", "list")["items"]}, "Locked item is visible.")
+            ctl("library", "remove", current)
+            need(current not in {x["id"] for x in ctl("library", "list")["items"]}, "Old item was not removed.")
+            until("the removed wallpaper leaves the disk", lambda: not os.path.lexists(files[current]))
     fresh = add(fixtures[2][0])
     ctl("apply", "--item", fresh, "--target", "default")
     visible(fresh, out, fixtures[2][1])

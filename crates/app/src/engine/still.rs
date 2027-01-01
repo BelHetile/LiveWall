@@ -240,11 +240,12 @@ pub(super) fn stamped_item_key(item: &Item, source: &Source, time: f64) -> Strin
     if source.external {
         return item_key(item, source.fingerprint.modified.seconds, time);
     }
-    let stamp = serde_json::to_string(&source.fingerprint).unwrap_or_default();
+    // The numbers of a file and of its volume do not outlive a restart or a move to another Mac.
+    let (size, modified) = (source.fingerprint.size, source.fingerprint.modified);
     let properties = serde_json::to_string(&item.properties).unwrap_or_default();
     cache_key(
-        &format!("managed-v2:{}\n{}\n{stamp}\n{properties}", item.id, item.path),
-        source.fingerprint.modified.seconds,
+        &format!("managed-v3:{}\n{}\n{size} {}\n{properties}", item.id, item.path, modified.nanoseconds),
+        modified.seconds,
         time,
     )
 }

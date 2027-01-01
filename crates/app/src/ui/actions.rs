@@ -1,5 +1,5 @@
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenu, NSMenuItem,
@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::app::{self, Event, post};
 use crate::model::ItemId;
+use crate::ui::inspector::input::same_inspector_target;
 use crate::ui::settings::{self, Change, Input};
 use crate::ui::state::{
     FolderChoice, FolderDestination, KINDS, Scope, Sort, TAG_DELETE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER,
@@ -19,11 +20,10 @@ use crate::ui::state::{
 };
 use crate::ui::widgets::{self, NumberField, ns};
 use crate::ui::{
-    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, send, submit, sync_inspector,
-    toolbar, update, view,
+    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, send, submit, sync_inspector, toolbar,
+    update, view,
 };
 
-const VOLUME_ON: f64 = 0.6;
 const MODE_NAMES: [&str; 3] = ["system", "light", "dark"];
 pub const PRIVACY_KEY: &str = "x";
 
@@ -215,16 +215,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(defaultScreenOptIn:))]
-        fn default_screen_opt_in(&self, sender: &NSSwitch) {
-            super::screen_integration::toggle(self.mtm(), sender);
-        }
-
-        #[unsafe(method(restoreDefaultScreen:))]
-        fn restore_default_screen(&self, _sender: Option<&AnyObject>) {
-            super::screen_integration::restore(self.mtm());
-        }
-
         #[unsafe(method(retrySave:))]
         fn retry_save(&self, _sender: Option<&AnyObject>) {
             submit(|app| Some(app.dispatch(&Request::PersistenceRetry)));
@@ -361,15 +351,17 @@ define_class!(
         }
 
         #[unsafe(method(delete:))]
-        fn delete(&self, _sender: Option<&AnyObject>) {
-            dialogs::confirm_delete(self.mtm(), None);
+        fn delete(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
+                super::library_actions::confirm_remove(self.mtm(), id);
+            }
         }
     }
 
     impl Actions {
         #[unsafe(method(showWorkshop:))]
         fn show_workshop(&self, _sender: Option<&AnyObject>) {
-            later(Ui::show_workshop);
+            super::opening(Ui::show_workshop);
         }
 
         #[unsafe(method(workshopMature:))]
@@ -569,7 +561,7 @@ define_class!(
 
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: Option<&AnyObject>) {
-            update(|ui, mtm| ui.show_settings(mtm, None));
+            super::open_settings();
         }
 
         #[unsafe(method(checkForUpdates:))]
@@ -881,8 +873,8 @@ define_class!(
         }
 
         #[unsafe(method(resetSettings:))]
-        fn reset_settings(&self, _sender: Option<&AnyObject>) {
-            if let Some(id) = selected_id() {
+        fn reset_settings(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
                 submit(move |app| Some(app.reset_item(id)));
             }
         }
@@ -892,7 +884,7 @@ define_class!(
             let back = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>().map(NSMenuItem::tag).or_else(|| {
                 sender.downcast_ref::<NSButton>().map(|button| button.tag())
             })) == Some(inspector::ROTATE_LEFT);
-            if let Some(id) = selected_id() {
+            if let Some(id) = operation_item(sender) {
                 let request = Request::Rotate { id: id.to_string(), turns: if back { 3 } else { 1 } };
                 submit(move |app| {
                     app.submit(request);
@@ -902,8 +894,8 @@ define_class!(
         }
 
         #[unsafe(method(optimize:))]
-        fn optimize(&self, _sender: Option<&AnyObject>) {
-            if let Some(id) = selected_id() {
+        fn optimize(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
                 let request = Request::Optimize { id: id.to_string() };
                 submit(move |app| Some(app.dispatch(&request)));
             }
@@ -942,16 +934,16 @@ define_class!(
         }
 
         #[unsafe(method(mute:))]
-        fn mute(&self, _sender: Option<&AnyObject>) {
+        fn mute(&self, sender: &NSButton) {
             update(|ui, _| {
-                let Some(item) = selected_item(ui) else {
-                    return;
-                };
+                let selected = inspector_target(ui);
+                let from = ui.inspector.view_button_item(sender);
+                let Some(item) = selected_item(ui) else { return };
                 let settings = &mut item.settings;
-                settings.muted = !settings.muted;
-                if !settings.muted && settings.volume <= 0.0 {
-                    settings.volume = VOLUME_ON;
-                }
+                let Some((muted, volume)) = inspector::input::toggle_mute(selected, from, settings.muted, settings.volume)
+                    else { return };
+                settings.muted = muted;
+                settings.volume = volume;
                 commit_item(item.id, Some(settings.volume), None, Some(settings.muted));
                 sync_inspector(ui);
             });
@@ -1092,8 +1084,26 @@ fn table_filter_menu(mtm: MainThreadMarker, ui: &Ui, column: isize) -> Retained<
     menu
 }
 
+/// Commands of the menu bar that do not need the library window. Their keys work while it has never been opened too.
+fn works_alone(action: Sel) -> bool {
+    [
+        sel!(showSettings:),
+        sel!(showWorkshop:),
+        sel!(togglePrivacy:),
+        sel!(download:),
+        sel!(showGrid:),
+        sel!(showList:),
+        sel!(run:),
+        sel!(quit:),
+    ]
+    .contains(&action)
+}
+
 fn validate(item: &NSMenuItem) -> bool {
     let action = item.action();
+    if !super::built() && !action.is_some_and(works_alone) {
+        return false;
+    }
     if action == Some(sel!(folderLock:)) && item.tag() == TAG_ICON_FOLDER {
         return UI.with(|ui| {
             ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.filter.folder.is_some()))
@@ -1165,11 +1175,14 @@ fn validate(item: &NSMenuItem) -> bool {
     if action != Some(sel!(togglePrivacy:)) {
         return true;
     }
-    if let Some((unlocked, guarded)) = UI.with(|slot| {
+    let shown = UI.with(|slot| {
         let slot = slot.try_borrow().ok()?;
         let library = &slot.as_ref()?.library;
         Some((library.unlocked, library.has_locked))
-    }) {
+    });
+    if let Some((unlocked, guarded)) =
+        shown.or_else(|| app::with(|app| (app.is_unlocked(), app.library().folders.iter().any(|folder| folder.locked))))
+    {
         item.setTitle(&ns(privacy_title(unlocked)));
         item.setKeyEquivalent(&ns(if unlocked { PRIVACY_KEY } else { "" }));
         item.setHidden(!guarded);
@@ -1227,6 +1240,19 @@ fn commit_item(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Optio
     });
 }
 
+fn operation_item(sender: Option<&AnyObject>) -> Option<ItemId> {
+    UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let ui = slot.as_ref()?;
+        if let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) {
+            inspector::input::bound_item(inspector_target(ui), ui.inspector.view_button_item(button))
+        } else {
+            let at = ui.visible_selection(ui.selected)?;
+            ui.library.items.get(at).map(|item| item.id)
+        }
+    })
+}
+
 fn inspector_target(ui: &Ui) -> Option<ItemId> {
     if !ui.seen || ui.pages.page != super::state::Page::Library {
         return None;
@@ -1234,10 +1260,6 @@ fn inspector_target(ui: &Ui) -> Option<ItemId> {
     let index = ui.visible_selection(ui.selected)?;
     let selected = ui.library.items.get(index)?.id;
     return same_inspector_target(ui.inspector.displayed_item(), selected).then_some(selected);
-}
-
-fn same_inspector_target(current: Option<ItemId>, captured: ItemId) -> bool {
-    return current == Some(captured);
 }
 
 fn adjust(sender: &NSControl, value: f64, live: bool) {

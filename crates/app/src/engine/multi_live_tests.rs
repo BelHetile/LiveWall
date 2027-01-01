@@ -220,3 +220,24 @@ fn thousands_of_switches_never_lose_a_place() {
         }
     }
 }
+
+#[test]
+fn checking_one_target_never_rebuilds_the_list_of_a_hundred_desktops() {
+    let ids: Vec<_> = (1..=100).collect();
+    let mut display = screen(1, 1, true, &ids);
+    topology(&mut display).spaces[0].raw_uuid.clear();
+    let (_, live) = live(&[display]);
+    let gate = live.native_gate().unwrap();
+    for mode in [Mode::PerSpace, Mode::Screen] {
+        let expected = gate.targets(mode);
+        let before = TARGET_LISTS.get();
+        let names = ids.iter().copied().map(uuid).chain([String::new(), "*".into(), "unrecognized".into()]);
+        for space in names {
+            for number in [1, 2] {
+                let target = Target { display_id: number, space: space.clone() };
+                assert_eq!(gate.target(&target, mode), expected.contains(&target));
+            }
+        }
+        assert_eq!(TARGET_LISTS.get(), before, "a membership check does not allocate the whole list");
+    }
+}

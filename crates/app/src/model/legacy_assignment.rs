@@ -121,6 +121,26 @@ impl Library {
         }
     }
 
+    /// Drop references in the manifest only; the transaction caller owns media files and cursor selection.
+    pub fn remove_items_from_manifest(&mut self, ids: &[ItemId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let keep = |id: &ItemId| !removed.contains(id);
+        self.items.retain(|item| keep(&item.id));
+        for assignment in std::iter::once(&mut self.placement.default).chain(self.placement.spaces.values_mut()) {
+            assignment.item = assignment.item.filter(keep);
+        }
+        self.placement.lock = self.placement.lock.filter(|lock| keep(&lock.item));
+        self.placement.shortcut_back = self.placement.shortcut_back.filter(keep);
+        self.placement.shortcut_lock_back = self.placement.shortcut_lock_back.filter(|lock| keep(&lock.item));
+        self.placement.safe_default = self.placement.safe_default.filter(keep);
+        self.placement.safe.retain(|_, id| keep(id));
+        self.placement.display_targets.forget_items(ids);
+        self.forget_playlist_items(ids);
+    }
+
     pub fn forget_safe(&mut self, removed: &[ItemId]) {
         self.placement.safe_default = self.placement.safe_default.filter(|id| !removed.contains(id));
         self.placement.safe.retain(|_, id| !removed.contains(id));

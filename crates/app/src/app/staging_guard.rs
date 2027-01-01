@@ -57,7 +57,6 @@ pub(super) fn request_allowed(request: &Request) -> bool {
         | Request::Spaces
         | Request::Windows
         | Request::Desktop
-        | Request::StaticBaselineStatus
         | Request::Rules
         | Request::LibraryList
         | Request::PersistenceGet
@@ -206,10 +205,7 @@ pub(crate) fn validate_library(paths: &Paths, library: &Library) -> io::Result<(
 }
 
 pub(crate) fn validate_settings(settings: &Settings) -> io::Result<()> {
-    if settings.default_screen_static_opt_in
-        || settings.scenes.engine_folder.is_some()
-        || settings.scenes.steam_account.is_some()
-    {
+    if settings.scenes.engine_folder.is_some() || settings.scenes.steam_account.is_some() {
         return Err(invalid());
     }
     Ok(())

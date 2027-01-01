@@ -30,7 +30,6 @@ pub enum Action {
     Apply { ticket: ScopeTicket },
     Direct { choice: direct_assignment::ApplyChoice },
     ApplyBoth { ticket: ScopeTicket },
-    StaticBaselineApply,
     Preview,
     LockPreview,
     Rotate { turns: u8 },
@@ -142,7 +141,6 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
         Action::Apply { .. }
             | Action::Direct { .. }
             | Action::ApplyBoth { .. }
-            | Action::StaticBaselineApply
             | Action::LockPreview
             | Action::Finder
             | Action::Relink
@@ -173,7 +171,6 @@ pub fn handle(mtm: MainThreadMarker, sender: &NSMenuItem) {
                 direct_assignment::apply(id, choice, false);
             }
         }
-        Action::StaticBaselineApply => super::screen_integration::plan(id),
         Action::Rename => rename(mtm, id),
         Action::Finder => reveal(id),
         Action::Relink => super::storage_ui::relink(mtm, id),

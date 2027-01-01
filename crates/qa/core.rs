@@ -28,12 +28,34 @@ pub(crate) mod update_plan;
 #[path = "../app/src/ui/artwork.rs"]
 mod artwork;
 mod calendar_stress;
+#[path = "../app/src/ui/inspector/input.rs"]
+mod editor_input;
+#[path = "../app/src/ui/folder_positions.rs"]
+mod folder_positions;
 mod input_budget;
 #[path = "../app/src/engine/old_stills.rs"]
 mod old_stills;
 #[path = "../app/src/ui/playlist_rows.rs"]
 mod playlist_rows;
+#[path = "../app/src/ui/private_presentation.rs"]
+mod private_presentation;
+#[path = "../app/src/ui/settings/recorder_input.rs"]
+mod recorder_input;
 mod reference_stress;
+#[path = "../app/src/engine/restore_readback.rs"]
+mod restore_readback;
+#[path = "../app/src/engine/retired_lease.rs"]
+mod retired_lease;
+#[path = "../app/src/ui/playlist_editor/schedule_input.rs"]
+mod schedule_input;
+#[path = "../app/src/ui/inspector/slider_value.rs"]
+mod slider_value;
+#[path = "../app/src/ui/tile_target.rs"]
+mod tile_target;
+#[path = "../app/src/ui/wall_layout.rs"]
+mod wall_layout;
+#[path = "../app/src/ui/weight_measure.rs"]
+mod weight_measure;
 
 use model::{Settings, WallpaperTint, apply_patch};
 use serde_json::json;

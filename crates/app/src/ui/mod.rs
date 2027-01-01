@@ -18,9 +18,9 @@ mod player;
 mod playlist_editor;
 mod playlists;
 mod preview_geometry;
+mod private_presentation;
 mod raster;
 mod revisions;
-mod screen_integration;
 mod settings;
 mod sidebar;
 mod signin;
@@ -164,13 +164,25 @@ fn build_artwork_projection(library: &mut Library, thumbs: &mut Thumbs) -> artwo
 }
 
 impl Ui {
-    fn prepare_privacy_projection(&self, library: &Library) -> (bool, bool) {
+    fn prepare_privacy_projection(&mut self, library: &Library) -> (bool, bool) {
         let locked_now = self.library.unlocked && !library.unlocked;
         let playlist_lost = playlist_projection_lost(
             library.unlocked,
             self.library.playlists.iter().map(|list| list.id),
             library.playlists.iter().map(|list| list.id),
         );
+        if locked_now {
+            let protected_titles = self.library.items.iter().filter_map(|item| {
+                let folder = self.library.locks.get(item.folder?)?;
+                folder.locked.then_some(item.title.as_str())
+            });
+            let displayed = self.toolbar.search.stringValue().to_string();
+            if private_presentation::protected_query(&self.filter.query, &displayed, protected_titles) {
+                self.filter.query.clear();
+                self.toolbar.search.abortEditing();
+                self.toolbar.search.setStringValue(&widgets::raw(""));
+            }
+        }
         if locked_now || playlist_lost {
             playlists::cancel_sheet(self);
         }
@@ -1101,6 +1113,8 @@ impl Drop for Ui {
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    // The menus do not keep what they call, and they are there without the library window.
+    static ACTIONS: RefCell<Option<Retained<Actions>>> = const { RefCell::new(None) };
 }
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -1185,6 +1199,25 @@ fn deliver(change: impl FnOnce(&mut Ui) + Send + 'static) {
 
 fn later(change: impl FnOnce(&mut Ui, MainThreadMarker) + Send + 'static) {
     DispatchQueue::main().exec_async(|| update(change));
+}
+
+/// Like `later`, for what has to work although nobody has opened the library yet.
+fn opening(change: impl FnOnce(&mut Ui, MainThreadMarker) + Send + 'static) {
+    DispatchQueue::main().exec_async(|| with_window(change));
+}
+
+fn with_window(change: impl FnOnce(&mut Ui, MainThreadMarker) + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if build(mtm) {
+        update(change);
+        return;
+    }
+    let change = RefCell::new(Some(change));
+    let _ = schedule_block(0.08, false, move || {
+        if let Some(change) = change.take() {
+            with_window(change);
+        }
+    });
 }
 
 fn submit(work: impl FnOnce(&mut App) -> Option<Response> + Send + 'static) {
@@ -1386,7 +1419,12 @@ pub(crate) fn artwork_metrics() -> ArtworkMetrics {
 
 pub fn changed() {
     if !PENDING.swap(true, Ordering::SeqCst) {
-        DispatchQueue::main().exec_async(|| coalesced_ui_tick(&PENDING, Ui::reload));
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new().filter(|_| !built()) {
+                sync_look(mtm);
+            }
+            coalesced_ui_tick(&PENDING, Ui::reload);
+        });
     }
 }
 
@@ -1764,8 +1802,45 @@ fn launched_as_login_item() -> bool {
     return descriptor.is_some_and(|descriptor| descriptor.enumCodeValue() == login_item);
 }
 
+/// Whether the library window is there, open or closed.
+fn built() -> bool {
+    UI.with(|slot| slot.try_borrow().map_or(true, |slot| slot.is_some()))
+}
+
+fn actions(mtm: MainThreadMarker) -> Retained<Actions> {
+    ACTIONS.with_borrow_mut(|slot| slot.get_or_insert_with(|| Actions::new(mtm)).clone())
+}
+
+/// What the settings say about the whole app, which its menus and messages follow without a window too.
+fn sync_look(mtm: MainThreadMarker) -> bool {
+    app::with(|app| (app.settings().dock_icon, Look::mode(&app.settings().appearance)))
+        .map(|(dock, mode)| {
+            DOCK_ICON.store(dock, Ordering::SeqCst);
+            windows::set_appearance(mtm, mode);
+        })
+        .is_some()
+}
+
+fn set_menu(mtm: MainThreadMarker) {
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&menus::main_menu(mtm, &actions(mtm))));
+}
+
+/// What has to be there from the start. The library window is not: it takes more memory than all the rest, and
+/// `LiveWall` mostly runs for the wallpaper alone.
 pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     windows::application_icon(mtm);
+    if !sync_look(mtm) {
+        return Err("LiveWall engine is not installed".to_string());
+    }
+    set_menu(mtm);
+    Ok(())
+}
+
+/// Makes the library window when it is needed for the first time. `false` if the app is busy for a moment.
+fn build(mtm: MainThreadMarker) -> bool {
+    if built() {
+        return true;
+    }
     let mut thumbs = Thumbs::default();
     let Some((mut library, values, hotkeys, appearance, location, recovery_required)) = app::with(|app| {
         let settings = app.settings();
@@ -1789,7 +1864,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
             app.persistence_status().recovery_required,
         );
     }) else {
-        return Err("LiveWall engine is not installed".to_string());
+        return false;
     };
     DOCK_ICON.store(values.get("dock_icon").and_then(Value::as_bool).unwrap_or(true), Ordering::SeqCst);
     let look = Look::new(&appearance);
@@ -1797,9 +1872,7 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     let mut filter = initial_filter(&library);
     filter.list = appearance.list;
 
-    let actions = Actions::new(mtm);
-    NSApplication::sharedApplication(mtm).setMainMenu(Some(&menus::main_menu(mtm, &actions)));
-
+    let actions = actions(mtm);
     let pages = pages::Pages::new(mtm, &look.colors, &actions);
     let sidebar = sidebar::Sidebar::new(mtm, &look.colors, &actions);
     let wall = pages.wall.clone();
@@ -1858,29 +1931,30 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), String> {
     };
     ui.tick();
     UI.with_borrow_mut(|slot| *slot = Some(ui));
-    return Ok(());
+    true
 }
 
 pub fn launched() {
     let login = launched_as_login_item();
-    update(|ui, mtm| {
-        let open = ui.values.get("open_library_at_launch").and_then(Value::as_bool).unwrap_or(true);
-        let settings_tab = env("LW_UI_SETTINGS").and_then(|tab| tab.parse::<isize>().ok());
-        if open && !login || settings_tab.is_some() {
+    let open = !login && app::with(|app| app.settings().open_library_at_launch).unwrap_or(true);
+    let settings_tab = env("LW_UI_SETTINGS").and_then(|tab| tab.parse::<isize>().ok());
+    if (open || settings_tab.is_some()) && MainThreadMarker::new().is_some_and(build) {
+        update(|ui, mtm| {
             ui.open(mtm);
-        }
-        if let Some(index) = ui.selected {
-            ui.wall.reveal(index);
-        }
-        if let Some(tab) = settings_tab {
-            ui.show_settings(mtm, Some(tab));
-        }
-        if let Some(path) = env("LW_UI_WINDOW_FILE")
-            && let Err(error) = std::fs::write(&path, ui.window.windowNumber().to_string())
-        {
+            if let Some(index) = ui.selected {
+                ui.wall.reveal(index);
+            }
+            if let Some(tab) = settings_tab {
+                ui.show_settings(mtm, Some(tab));
+            }
+        });
+    }
+    if let Some(path) = env("LW_UI_WINDOW_FILE") {
+        let number = UI.with_borrow(|ui| ui.as_ref().map_or(0, |ui| ui.window.windowNumber()));
+        if let Err(error) = std::fs::write(&path, number.to_string()) {
             tracing::warn!(%error, %path, "cannot write window number");
         }
-    });
+    }
 }
 
 /// Something the user has to know about the start, once the windows are there.
@@ -1889,11 +1963,12 @@ pub fn tell(notice: &crate::Notice) {
 }
 
 pub fn relocalize() {
-    DispatchQueue::main().exec_async(|| {
+    after_ui_available(|| {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let Some(mut old) = UI.with(|ui| ui.try_borrow_mut().ok().and_then(|mut slot| slot.take())) else {
+        set_menu(mtm);
+        let Some(mut old) = UI.take() else {
             return;
         };
         let visible = old.window.isVisible();
@@ -1918,11 +1993,7 @@ pub fn relocalize() {
         old.clear_artwork_demand();
         old.window.orderOut(None);
         drop(old);
-        if let Err(error) = install(mtm) {
-            tracing::warn!(%error, "cannot rebuild the library window");
-            return;
-        }
-        update(|ui, mtm| {
+        with_window(move |ui, mtm| {
             ui.window.setFrame_display(frame, false);
             ui.filter.scope = scope;
             ui.filter.sort = sort;
@@ -1956,7 +2027,7 @@ pub fn relocalize() {
 }
 
 pub fn reopen() {
-    later(Ui::open);
+    opening(Ui::open);
     DispatchQueue::main().exec_async(became_active);
 }
 
@@ -1980,7 +2051,7 @@ fn window_open() -> bool {
 }
 
 pub(crate) fn open_settings() {
-    later(|ui, mtm| ui.show_settings(mtm, None));
+    opening(|ui, mtm| ui.show_settings(mtm, None));
 }
 
 #[cfg(test)]

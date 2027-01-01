@@ -426,6 +426,7 @@ pub struct Stroke {
 
 impl Stroke {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        meter!(draws);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.numbers.0, &self.numbers.1);
         pass.set_bind_group(1, &self.pictures, &[]);

@@ -196,7 +196,14 @@ impl NativeGate {
     }
 
     pub fn target(&self, target: &Target, mode: Mode) -> bool {
-        self.targets(mode).contains(target)
+        self.display().is_some_and(|display| {
+            target.display_id == display.display_number
+                && display.desktops().any(|space| {
+                    space.raw_uuid == target.space
+                        && addressed(display, space)
+                        && (mode == Mode::PerSpace || display.shows(space))
+                })
+        })
     }
 
     pub fn identity(&self, id: u32) -> Option<&DisplayKey> {
@@ -209,6 +216,8 @@ impl NativeGate {
 
     /// The desktops whose picture can be set.
     pub fn targets(&self, mode: Mode) -> Vec<Target> {
+        #[cfg(test)]
+        TARGET_LISTS.set(TARGET_LISTS.get() + 1);
         let Some(display) = self.display() else { return Vec::new() };
         display
             .desktops()
@@ -234,6 +243,11 @@ impl NativeGate {
     pub fn fresh(&self, mtm: MainThreadMarker) -> bool {
         self.shared.capture_current(mtm).as_ref() == Some(&self.expected)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TARGET_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

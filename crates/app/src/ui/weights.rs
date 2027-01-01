@@ -1,13 +1,12 @@
 //! File sizes are display metadata, not authorization to open or mutate a source.
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+#[path = "weight_measure.rs"]
+mod weight_measure;
+use weight_measure::Size;
 
 use crate::model::{Item, ItemId, ItemKind};
 use crate::paths::{DirKind, Paths, Visibility};
-
-/// When the file changed last and how large it is; a folder counts with everything in it.
-type Size = (Option<SystemTime>, u64);
 
 #[derive(PartialEq, Eq)]
 struct Revision {
@@ -29,20 +28,13 @@ struct Check {
     paths: Paths,
     item: Item,
     revision: Weak<Revision>,
-    known: Size,
 }
 
 impl Check {
     // Only the worker touches disk; reject escaped paths just as an ordinary managed read would.
     fn measure(&self, visibility: Visibility) -> Size {
         let Ok(path) = self.paths.managed_item_path(&self.item, visibility) else { return (None, 0) };
-        let Ok(stat) = std::fs::symlink_metadata(&path) else { return (None, 0) };
-        let modified = stat.modified().ok();
-        // Counting the files of a folder takes a while, so it is done once per change.
-        if modified.is_some() && modified == self.known.0 {
-            return self.known;
-        }
-        (modified, if stat.is_dir() { scene::bundle::weight(&path) } else { stat.len() })
+        weight_measure::measure(&path, scene::bundle::weight)
     }
 }
 
@@ -91,7 +83,7 @@ impl Weights {
         {
             if std::mem::take(&mut entry.old) {
                 let revision = Arc::downgrade(&entry.revision);
-                self.pending.push(Check { paths: paths.clone(), item: item.clone(), revision, known: entry.size });
+                self.pending.push(Check { paths: paths.clone(), item: item.clone(), revision });
             }
             return entry.size;
         }
@@ -103,12 +95,7 @@ impl Weights {
             visibility,
         });
         let known = (None, 0);
-        self.pending.push(Check {
-            paths: paths.clone(),
-            item: item.clone(),
-            revision: Arc::downgrade(&revision),
-            known,
-        });
+        self.pending.push(Check { paths: paths.clone(), item: item.clone(), revision: Arc::downgrade(&revision) });
         self.entries.insert(item.id, Entry { revision, size: known, old: false });
         known
     }
@@ -188,17 +175,20 @@ mod tests {
     }
 
     #[test]
-    fn five_hundred_rows_check_only_new_files() {
+    fn five_thousand_rows_check_only_new_files_even_while_scrolling() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().canonicalize().unwrap());
         paths.ensure().unwrap();
-        let mut items: Vec<_> = (0..500).map(|_| test_item(ItemId::new_v4())).collect();
+        let mut items: Vec<_> = (0..5000).map(|_| test_item(ItemId::new_v4())).collect();
         for item in &mut items {
             prepare(&paths, item, &[1]);
         }
         let mut cache = Weights::default();
-        assert_eq!(look(&mut cache, &paths, &items).0, 500);
-        assert_eq!(look(&mut cache, &paths, &items), (0, vec![1; 500]));
+        assert_eq!(look(&mut cache, &paths, &items).0, 5000);
+        assert_eq!(look(&mut cache, &paths, &items), (0, vec![1; 5000]));
+        for viewport in items.chunks(48) {
+            assert_eq!(look(&mut cache, &paths, viewport).0, 0);
+        }
         items[17].title = "new title".into();
         assert_eq!(look(&mut cache, &paths, &items).0, 0);
         items[17].media_revision = Some(ItemId::new_v4());
@@ -220,9 +210,9 @@ mod tests {
         }
         let mut cache = Weights::default();
         look(&mut cache, &paths, &items);
+        let original = std::fs::metadata(&items[1].path).unwrap().modified().unwrap();
         prepare(&paths, &mut items[1], &[1; 3]);
-        let later = SystemTime::now() + std::time::Duration::from_mins(1);
-        std::fs::File::options().write(true).open(&items[1].path).unwrap().set_modified(later).unwrap();
+        std::fs::File::options().write(true).open(&items[1].path).unwrap().set_modified(original).unwrap();
         assert_eq!(look(&mut cache, &paths, &items), (0, vec![1, 1]));
         cache.recheck();
         assert_eq!(look(&mut cache, &paths, &items), (2, vec![1, 1]));

@@ -1,7 +1,11 @@
 //! A native playlist schedule editor: stable draft slot UUIDs, contiguous
 //! civil-time boundaries and real member UUIDs. Edits are submitted together.
 
+mod schedule_input;
+
 use std::cell::{Cell, RefCell};
+
+use schedule_input::{MemberIndex, parse_minute, time, valid_boundary};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -109,35 +113,6 @@ impl Draft {
     }
 }
 
-fn parse_minute(input: &str) -> Option<u16> {
-    let (hour, minute) = input.trim().split_once(':')?;
-    if hour.is_empty()
-        || hour.len() > 2
-        || minute.len() != 2
-        || !hour.bytes().all(|byte| byte.is_ascii_digit())
-        || !minute.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let hour: u16 = hour.parse().ok()?;
-    let minute: u16 = minute.parse().ok()?;
-    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
-}
-
-fn time(minute: u16) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-fn valid_boundary(slots: &[DailySlot], at: usize, minute: u16) -> bool {
-    if at >= slots.len() || minute >= 1440 {
-        return false;
-    }
-    if at == 0 {
-        return minute == 0;
-    }
-    minute > slots[at - 1].start_minute && slots.get(at + 1).is_none_or(|next| minute < next.start_minute)
-}
-
 fn equalize(slots: &mut [DailySlot]) {
     let count = slots.len();
     if count == 0 {
@@ -233,8 +208,8 @@ fn selected_member(control: &NSPopUpButton) -> Option<ItemId> {
     control.selectedItem().and_then(|item| widgets::menu_id(&item))
 }
 
-fn title(members: &[Member], id: ItemId) -> String {
-    members.iter().find(|member| member.id == id).map_or_else(|| tr("No Wallpaper"), |member| member.name.clone())
+fn title(ivars: &ScheduleIvars, id: ItemId) -> String {
+    ivars.index.get(id).and_then(|at| ivars.members.get(at)).map_or_else(|| tr("No Wallpaper"), |m| m.name.clone())
 }
 
 const TIMELINE_COLUMNS: usize = 240;
@@ -341,6 +316,7 @@ impl Timeline {
 struct ScheduleIvars {
     draft: RefCell<Draft>,
     members: Vec<Member>,
+    index: MemberIndex,
     mode: Retained<NSSegmentedControl>,
     choices: Retained<NSPopUpButton>,
     member: Retained<NSPopUpButton>,
@@ -446,7 +422,7 @@ define_class!(
             let mut draft = ivars.draft.borrow_mut();
             if draft.mode != Mode::Weekly { return }
             let member = widgets::menu_id(sender);
-            if member.is_some_and(|id| !ivars.members.iter().any(|entry| entry.id == id)) { return }
+            if member.is_some_and(|id| ivars.index.get(id).is_none()) { return }
             if let Some(value) = draft.weekly.get_mut(day) { *value = member; }
             drop(draft);
             self.render();
@@ -572,7 +548,7 @@ impl ScheduleControl {
         if daily {
             for (at, slot) in draft.daily.iter().enumerate() {
                 let end = draft.daily.get(at + 1).map_or(1440, |next| next.start_minute);
-                let label = format!("{}–{}  {}", time(slot.start_minute), time(end), title(&ivars.members, slot.item));
+                let label = format!("{}–{}  {}", time(slot.start_minute), time(end), title(ivars, slot.item));
                 let item = NSMenuItem::new(mtm);
                 item.setTitle(&widgets::raw(&label));
                 choices.addItem(&item);
@@ -591,8 +567,7 @@ impl ScheduleControl {
             }
         } else if weekly {
             for (at, button) in ivars.weekdays.iter().enumerate() {
-                let name =
-                    draft.weekly[at].map_or_else(|| tr("No wallpaper scheduled"), |id| title(&ivars.members, id));
+                let name = draft.weekly[at].map_or_else(|| tr("No wallpaper scheduled"), |id| title(ivars, id));
                 button.setTitle(&widgets::raw(&name));
                 button.setToolTip(Some(&widgets::raw(&format!("{} · {name}", tr(WEEKDAYS[at])))));
             }
@@ -794,6 +769,7 @@ impl Editor {
         scroll.setDocumentView(Some(&document));
         let controller = ScheduleControl::alloc(mtm).set_ivars(ScheduleIvars {
             draft: RefCell::new(draft),
+            index: MemberIndex::new(members.iter().map(|member| member.id)),
             members,
             mode: mode.clone(),
             choices: choices.clone(),

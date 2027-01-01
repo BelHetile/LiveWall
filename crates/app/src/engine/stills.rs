@@ -89,17 +89,32 @@ impl Stills {
             .prepare_privacy(ids, shown)
     }
 
+    fn dismiss(
+        &self,
+        ids: &[ItemId],
+        pictures: &[(&Item, Visibility)],
+        shown: Option<&HashSet<String>>,
+    ) -> io::Result<()> {
+        let artifacts =
+            self.artifacts.as_ref().ok_or_else(|| io::Error::other("Artwork lease ledger is unavailable."))?;
+        artifacts.dismiss(ids, pictures)?;
+        if let Some(shown) = shown {
+            artifacts.clear_known_legacy(ids, shown)?;
+            artifacts.sweep_old(shown)?;
+        }
+        Ok(())
+    }
+
     fn record(
         &self,
         item: &Item,
-        source: &Source,
         visibility: Visibility,
         path: &Path,
         stage: Option<&Path>,
         direct: bool,
     ) -> io::Result<()> {
         match &self.artifacts {
-            Some(artifacts) => artifacts.record(item, source, visibility, path, stage, direct),
+            Some(artifacts) => artifacts.record(item, visibility, path, stage, direct),
             // Pure native unit fixtures exercise encoding/publication in their
             // own temporary directories, without actual OS desktop writes.
             None if cfg!(test) => Ok(()),
@@ -198,7 +213,7 @@ impl Stills {
             drawn
         };
         if valid_cache_leaf(&dest) {
-            return if self.record(item, source, visibility, &dest, None, false).is_ok() {
+            return if self.record(item, visibility, &dest, None, false).is_ok() {
                 Still::Ready(path)
             } else {
                 Still::Unavailable
@@ -237,7 +252,7 @@ impl Stills {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.pending.is_empty() && self.artifacts.as_ref().map_or(cfg!(test), artifacts::Store::storage_idle)
+        self.pending.is_empty()
     }
 
     pub fn ensure(
@@ -253,7 +268,7 @@ impl Stills {
             return Still::Unavailable;
         }
         if let Some(path) = direct_image_path(item, source) {
-            return if self.record(item, source, visibility, Path::new(&path), None, true).is_ok() {
+            return if self.record(item, visibility, Path::new(&path), None, true).is_ok() {
                 Still::Ready(path)
             } else {
                 Still::Unavailable
@@ -261,7 +276,7 @@ impl Stills {
         }
         let Some((dest, path)) = self.place(item, source, time, visibility) else { return Still::Unavailable };
         if valid_cache_leaf(&dest) {
-            return if self.record(item, source, visibility, &dest, None, false).is_ok() {
+            return if self.record(item, visibility, &dest, None, false).is_ok() {
                 Still::Ready(path)
             } else {
                 Still::Unavailable
@@ -316,11 +331,11 @@ impl Stills {
             return Ok(false);
         }
         if valid_cache_leaf(&expected) {
-            self.record(entry, &source, visibility, &expected, None, false)?;
+            self.record(entry, visibility, &expected, None, false)?;
             return Ok(true);
         }
         // The exact staged inode is durably attributed before publication.
-        self.record(entry, &source, visibility, &expected, Some(staged.path()), false)?;
+        self.record(entry, visibility, &expected, Some(staged.path()), false)?;
         match staged.persist_noclobber(&expected) {
             Ok(file) => {
                 file.sync_all()?;
@@ -331,7 +346,7 @@ impl Stills {
                 Ok(true)
             }
             Err(_) if valid_cache_leaf(&expected) => {
-                self.record(entry, &source, visibility, &expected, None, false)?;
+                self.record(entry, visibility, &expected, None, false)?;
                 Ok(true)
             }
             Err(error) => Err(error.error),
@@ -356,13 +371,15 @@ fn valid_cache_leaf(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() })
 }
 
+/// Managed images retain their native path only after the actual owned
+/// canonical source was validated. References never hand macOS an external
+/// original; they always have a separate owned still.
+pub(crate) fn handed_over(item: &Item) -> bool {
+    !item.is_external() && item.kind == ItemKind::Image && still::accepts(&item.path)
+}
+
 fn direct_image_path(item: &Item, source: &Source) -> Option<String> {
-    // Managed images retain their native path only after the actual owned
-    // canonical source was validated. References never hand macOS an external
-    // original; they always have a separate owned still.
-    (!source.external && item.kind == ItemKind::Image && still::accepts(&item.path))
-        .then(|| source.path_str().map(str::to_owned))
-        .flatten()
+    (!source.external && handed_over(item)).then(|| source.path_str().map(str::to_owned)).flatten()
 }
 
 #[cfg(test)]
@@ -384,7 +401,7 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
 
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
-        if self.staging_unsupported() || self.desktop.native_suspended() || self.desktop.static_baseline_held() {
+        if self.staging_unsupported() || self.desktop.native_suspended() {
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
@@ -396,7 +413,7 @@ impl Engine {
         if self.staging_unsupported() {
             return;
         }
-        if self.desktop.native_suspended() || self.desktop.static_baseline_held() {
+        if self.desktop.native_suspended() {
             self.desktop.on_unlock(self.mtm, &[], &BTreeMap::new());
             return;
         }
@@ -468,6 +485,38 @@ impl Engine {
 
     pub fn on_still_failed(&mut self, path: &str) {
         self.stills.settle(path);
+    }
+
+    /// Settles what the desktops tell and returns the files they show, if that is known for all of them. Nobody sees a
+    /// display that is not connected, so it keeps none of these wallpapers from leaving.
+    fn settle_pictures_of(&self, ids: &[ItemId]) -> Option<HashSet<String>> {
+        if self.staging_unsupported() {
+            return None;
+        }
+        self.desktop.observe_leases(self.mtm);
+        let displays = self.multi_live.look(self.mtm)?;
+        self.desktop.release_removed(&displays);
+        self.desktop.release_away(&displays, ids);
+        self.desktop.pictures(&displays)
+    }
+
+    /// Refuse a privacy change while macOS may still show one of these wallpapers. A refused operation never changes the
+    /// desktop, or leaves an indefinite hidden hold.
+    pub(crate) fn prepare_privacy_move(&self, ids: &[ItemId]) -> io::Result<()> {
+        let shown = self.settle_pictures_of(ids);
+        if let Some(shown) = &shown {
+            self.stills.clear_known_legacy(ids, shown)?;
+        }
+        self.stills.prepare_privacy(ids, shown.as_ref())
+    }
+
+    /// The wallpapers have left the library, `pictures` are those of them macOS may have been given as they are. What a
+    /// desktop still shows goes once it has another picture.
+    pub(crate) fn dismiss(&self, ids: &[ItemId], pictures: &[(&Item, Visibility)]) -> io::Result<()> {
+        let shown = self.settle_pictures_of(ids);
+        self.stills.dismiss(ids, pictures, shown.as_ref())?;
+        self.sweep_stills();
+        Ok(())
     }
 
     fn sweep_stills(&self) {

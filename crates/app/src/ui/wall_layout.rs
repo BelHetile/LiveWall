@@ -1,11 +1,28 @@
 //! Logical library geometry and selection, independent of mounted `AppKit` rows.
 use std::ops::Range;
 
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use crate::geometry::Rect;
 
 use crate::model::ItemId;
 
 pub(super) const MAX_MOUNTED: usize = 128;
+pub const TILE_ASPECT: f64 = 10.0 / 16.0;
+pub(super) const PADDING: f64 = 16.0;
+pub(super) const COLUMN_GAP: f64 = 16.0;
+pub(super) const ROW_HEIGHT: f64 = 78.0;
+
+pub(super) fn metrics(width: f64, height: f64, list: bool) -> (f64, usize, f64, f64, f64) {
+    const MIN_TILE: f64 = 240.0;
+    const ROW_GAP: f64 = 22.0;
+    const LABEL_HEIGHT: f64 = 42.0;
+    let usable = (width - PADDING * 2.0).max(MIN_TILE);
+    if list {
+        return (usable, 1, usable, ROW_HEIGHT, 2.0);
+    }
+    let columns = grid_columns(usable, height, MIN_TILE, COLUMN_GAP, TILE_ASPECT, LABEL_HEIGHT, ROW_GAP);
+    let tile = (usable - COLUMN_GAP * points(columns - 1)) / points(columns);
+    (usable, columns, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LogicalRow {
@@ -40,6 +57,14 @@ impl Default for Layout {
     }
 }
 
+pub(super) fn mount_tile<T>(
+    previous: &mut std::collections::HashMap<ItemId, T>,
+    id: ItemId,
+    build: impl FnOnce() -> T,
+) -> (T, bool) {
+    previous.remove(&id).map_or_else(|| (build(), true), |tile| (tile, false))
+}
+
 fn points(value: usize) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
@@ -61,15 +86,14 @@ impl Layout {
             && (self.tile_width + self.column_gap).is_finite()
     }
 
-    pub fn frame(self, position: usize) -> Option<CGRect> {
+    pub fn rect(self, position: usize) -> Option<Rect> {
         if !self.valid() || position >= self.count {
             return None;
         }
         let columns = self.columns.max(1);
         let x = self.left + points(position % columns) * (self.tile_width + self.column_gap);
         let y = self.top + points(position / columns) * (self.tile_height + self.row_gap);
-        (x.is_finite() && y.is_finite())
-            .then(|| CGRect::new(CGPoint::new(x, y), CGSize::new(self.tile_width, self.tile_height)))
+        (x.is_finite() && y.is_finite()).then_some(Rect { x, y, w: self.tile_width, h: self.tile_height })
     }
 
     pub fn visible_range(self, origin_y: f64, height: f64) -> Range<usize> {
@@ -183,15 +207,15 @@ mod tests {
         };
         assert_eq!(layout.visible_range(50.0, 620.0), 0..9);
         assert_eq!(layout.mount_range(50.0, 620.0), 0..12);
-        let last = layout.frame(999).unwrap();
-        assert!(last.origin.y + last.size.height < layout.document_height(100.0));
-        assert!(layout.mount_range(last.origin.y, 620.0).contains(&999));
-        assert!(layout.mount_range(last.origin.y, 620.0).len() <= MAX_MOUNTED);
-        assert!(layout.frame(1000).is_none());
+        let last = layout.rect(999).unwrap();
+        assert!(last.y + last.h < layout.document_height(100.0));
+        assert!(layout.mount_range(last.y, 620.0).contains(&999));
+        assert!(layout.mount_range(last.y, 620.0).len() <= MAX_MOUNTED);
+        assert!(layout.rect(1000).is_none());
         assert_eq!(layout.mount_range(f64::NAN, 620.0), 0..0);
         let invalid = Layout { top: f64::NAN, ..layout };
         assert_eq!(invalid.mount_range(50.0, 620.0), 0..0);
-        assert!(invalid.frame(0).is_none());
+        assert!(invalid.rect(0).is_none());
         assert_eq!(grid_columns(850.0, 700.0, 240.0, 16.0, 0.625, 42.0, 22.0), 3);
     }
 

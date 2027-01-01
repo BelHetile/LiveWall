@@ -211,10 +211,6 @@ pub fn context_menu(mtm: MainThreadMarker, index: usize) -> Option<Retained<NSMe
         wallpaper.setSubmenu(Some(&destinations));
         wallpaper.setEnabled(ui.library.items.get(index).is_some_and(|entry| entry.playable));
         menu.addItem(&wallpaper);
-        let screen = stable("Apply to Default Screen…", Action::StaticBaselineApply);
-        screen.setEnabled(super::screen_integration::can_apply(source.id));
-        screen.setToolTip(Some(&ns("Enable Default Screen Integration in General Settings. Only supported public managed static wallpapers may be applied.")));
-        menu.addItem(&screen);
         let both = NSMenuItem::new(mtm);
         both.setTitle(&ns("Set as Wallpaper and Lock Screen (Unavailable)"));
         both.setSubmenu(Some(&super::library_actions::both_destinations(mtm, ui, source.id)));

@@ -148,6 +148,7 @@ impl Post {
             ],
         });
         let slot = |_| {
+            meter!(allocations);
             let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("post"),
                 size: 32,
@@ -214,6 +215,7 @@ impl Post {
     ) {
         let slot = &mut self.slots[number];
         if slot.settings.replace(settings) != Some(settings) {
+            meter!(writes);
             gpu.queue.write_buffer(&slot.buffer, 0, bytemuck::cast_slice(&settings));
         }
         let known = slot.group.take().filter(|(known, _)| Some(*known) == key).map(|(_, group)| group);
@@ -244,6 +246,7 @@ impl Post {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        meter!(draws);
         pass.draw(0..3, 0..1);
     }
 

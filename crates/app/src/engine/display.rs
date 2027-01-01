@@ -3,6 +3,8 @@ use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNumber, NSString};
 
+use crate::platform::multi_display::display_uuid;
+
 pub struct Display {
     pub uuid: String,
     pub id: u32,
@@ -72,13 +74,7 @@ fn screen_number(screen: &NSScreen) -> Option<u32> {
 }
 
 fn uuid(screen: &NSScreen) -> String {
-    if let Some(identifier) = screen_number(screen) {
-        let uuid = unsafe { objc2_color_sync::CGDisplayCreateUUIDFromDisplayID(identifier) };
-        if let Some(string) = objc2_core_foundation::CFUUID::new_string(None, Some(&uuid)) {
-            return string.to_string();
-        }
-    }
-    return screen.localizedName().to_string();
+    return screen_number(screen).and_then(display_uuid).unwrap_or_else(|| screen.localizedName().to_string());
 }
 
 #[cfg(test)]

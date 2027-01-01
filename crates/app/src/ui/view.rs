@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[path = "folder_positions.rs"]
+mod folder_positions;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -799,14 +801,15 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
     let unlocked = app.is_unlocked();
     let folders = app::visible_folders(model, unlocked);
     let folder_ids: Vec<Uuid> = folders.iter().map(|folder| folder.id).collect();
+    let positions = folder_positions::index(folder_ids.iter().copied());
+    let shown = app::visible_items(model, unlocked);
     let files = app.scene_files().is_some();
     let steam = Steam {
         jobs: app.workshop_jobs().into_iter().filter(|job| job.state.is_active()).collect(),
-        owned: app::visible_items(model, unlocked).iter().filter_map(|item| item.workshop).collect(),
+        owned: shown.iter().filter_map(|item| item.workshop).collect(),
         files,
         account: defaults.scenes.steam_account.clone(),
     };
-    let shown = app::visible_items(model, unlocked);
     thumbs.keep(&shown);
     let items: Vec<Item> = shown
         .into_iter()
@@ -844,7 +847,7 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
                 title: item.title.clone(),
                 path: PathBuf::from(&item.path),
                 kind: item.kind,
-                folder: item.folder.and_then(|id| folder_ids.iter().position(|candidate| *candidate == id)),
+                folder: item.folder.and_then(|id| positions.get(&id).copied()),
                 image: artwork.then(|| thumbs.cached(app, item)).flatten(),
                 added: item.added_at,
                 settings: Settings {

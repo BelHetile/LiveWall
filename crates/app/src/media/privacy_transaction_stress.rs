@@ -274,11 +274,18 @@ fn plan(fixture: &Fixture, step: usize) -> (Plan, Library) {
 /// Model a crash after a proper owner journal but only a prefix/permutation
 /// of descriptors was staged, versus after durable authority and a partially
 /// completed final publication. No process-kill/power-loss simulation.
-fn interrupted(f: &Fixture, plan: &Plan, next: &Library, rng: &mut Rng, committed: bool) -> (PathBuf, Vec<Uuid>) {
+fn interrupted(
+    f: &Fixture,
+    plan: &Plan,
+    next: &Library,
+    rng: &mut Rng,
+    committed: bool,
+    cut: Option<usize>,
+) -> (PathBuf, Vec<Uuid>) {
     let dirs = Directories::open(&f.paths).unwrap();
     let mut order: Vec<_> = plan.moves.iter().collect();
     rng.shuffle(&mut order);
-    let count = rng.choose(order.len() - 1) + 1;
+    let count = cut.unwrap_or_else(|| rng.choose(order.len() - 1) + 1);
     let (stage, pending): (_, Vec<_>) = if committed {
         let prepared = plan.begin(&f.control, &f.paths, &f.before, next, f.owner).unwrap();
         prepared.verify(&f.control, &f.paths, &f.before, next, f.owner).unwrap();
@@ -368,6 +375,30 @@ fn adversary(f: &Fixture, stage: &Path, expected: &Library, pending: &[Uuid], co
 }
 
 #[test]
+fn restart_recovers_every_publication_prefix_on_both_sides_of_the_manifest_commit() {
+    let seed = seed();
+    for committed in [false, true] {
+        let mut cut = 0;
+        loop {
+            let mut rng = Rng(seed);
+            let f = Fixture::new(&mut rng, seed, 1);
+            let (plan, next) = plan(&f, 1);
+            let moves = plan.moves.len();
+            let (stage, _) = interrupted(&f, &plan, &next, &mut rng, committed, Some(cut));
+            let authoritative = if committed { &next } else { &f.before };
+            assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, *authoritative);
+            f.assert_final(committed, &stage, &next, cut);
+            assert!(!stage.exists());
+            assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+            if cut == moves {
+                break;
+            }
+            cut += 1;
+        }
+    }
+}
+
+#[test]
 fn seeded_mixed_direction_relocation_adversaries_preserve_exact_authority_and_inodes() {
     let seed = seed();
     let mut rng = Rng(seed);
@@ -376,7 +407,7 @@ fn seeded_mixed_direction_relocation_adversaries_preserve_exact_authority_and_in
         let fixture = Fixture::new(&mut rng, seed, step);
         let (plan, next) = plan(&fixture, step);
         let committed = (step / 4).is_multiple_of(2);
-        let (stage, pending) = interrupted(&fixture, &plan, &next, &mut rng, committed);
+        let (stage, pending) = interrupted(&fixture, &plan, &next, &mut rng, committed, None);
         let authority = if committed { &next } else { &fixture.before };
         adversary(&fixture, &stage, authority, &pending, committed, step);
         let startup = fixture.control.bootstrap(&fixture.paths).unwrap();

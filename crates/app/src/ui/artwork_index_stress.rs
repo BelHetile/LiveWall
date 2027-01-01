@@ -6,6 +6,42 @@ use std::collections::HashSet;
 use super::{BATCH, Demand, MAX_ARTWORK, Projection, RowState};
 use crate::model::{Availability, ItemId};
 
+#[test]
+fn scrolling_five_thousand_rows_only_requests_arrivals_or_an_invalidated_image() {
+    let count = 5000;
+    let width = 32;
+    let mut demand = Demand::default();
+    let mut starts = 0;
+    for offset in 0..=count - width {
+        let ids: Vec<_> = (offset..offset + width).map(id).collect();
+        demand.set(ids.clone());
+        let mut issued = Vec::new();
+        while demand.ready() {
+            let batch = demand.take_batch();
+            assert!(batch.len() <= BATCH);
+            issued.extend(batch);
+        }
+        if offset == 0 {
+            assert_eq!(issued, ids);
+        } else {
+            assert_eq!(issued, vec![id(offset + width - 1)]);
+        }
+        starts += issued.len();
+        assert!(!demand.set(ids.clone()) && !demand.ready());
+        if offset == 2500 {
+            let edited = ids[9];
+            demand.source_changed(edited);
+            demand.revisit();
+            for unchanged in ids.iter().copied().filter(|id| *id != edited) {
+                demand.satisfied(unchanged);
+            }
+            assert_eq!(demand.take_batch(), vec![edited]);
+            assert!(!demand.ready());
+        }
+    }
+    assert_eq!(starts, count);
+}
+
 fn id(value: usize) -> ItemId {
     ItemId::from_u128(u128::try_from(value + 1).unwrap())
 }

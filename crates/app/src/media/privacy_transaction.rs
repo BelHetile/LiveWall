@@ -511,6 +511,22 @@ struct Journal {
     plan: Plan,
     stage: Identity,
 }
+impl Journal {
+    /// A volume has another number after a restart, or when its disk was connected again.
+    fn on_volume(&self, device: u64) -> Self {
+        let mut journal = self.clone();
+        let Self { plan, stage } = &mut journal;
+        let written = plan.roots.public.device;
+        let media = plan.moves.iter_mut().filter_map(|entry| entry.stamp.as_mut()).map(|stamp| &mut stamp.identity);
+        let Roots { public, private, stage_parent } = &mut plan.roots;
+        for one in [public, private, stage_parent, stage].into_iter().chain(media) {
+            if one.device == written {
+                one.device = device;
+            }
+        }
+        journal
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct BeginFailure {
@@ -600,14 +616,16 @@ fn verify_staged(journal: &Journal, dirs: &Directories, stage: &Directory) -> io
 /// reconciled only if every row has exactly one proven inode; collisions or
 /// missing/replaced evidence fail before moving any row.
 pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, owner: Uuid) -> io::Result<()> {
-    let Some(journal) = control.privacy_journal::<Journal>()? else { return Ok(()) };
-    let plan = &journal.plan;
+    let Some(written) = control.privacy_journal::<Journal>()? else { return Ok(()) };
+    let plan = &written.plan;
     let current = signature(library)?;
     if signature(&control.transaction_manifest()?)? != current || (current != plan.before && current != plan.after) {
         return Err(invalid("privacy relocation journal does not match authoritative manifest"));
     }
     let committed = current == plan.after;
     let dirs = Directories::open(paths)?;
+    let journal = written.on_volume(dirs.public.id.device);
+    let plan = &journal.plan;
     plan.validate(paths, owner, &dirs)?;
     plan.validate_manifest(library, committed, &dirs)?;
     let stage = dirs.open_stage(plan.operation, journal.stage)?;
@@ -655,7 +673,7 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
     if let Some(stage) = &stage {
         dirs.remove_stage(plan.operation, stage)?;
     }
-    control.clear_privacy_journal(&journal)
+    control.clear_privacy_journal(&written)
 }
 
 #[cfg(test)]
@@ -822,6 +840,27 @@ mod tests {
         assert_eq!(fs::read(&public).unwrap(), b"owned source bytes");
         assert!(!f.source.exists());
         assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_interrupted_move_is_finished_when_the_volume_has_another_number() {
+        for committed in [false, true] {
+            let f = fixture(false);
+            let mut next = f.library.clone();
+            let folder = next.create_folder("Vault".into());
+            next.set_folder_flags(folder, Some(true), Some(true));
+            next.move_items(&[f.id], Some(folder));
+            let plan = Plan::prepare(&f.paths, &f.library, &mut next, f.owner).unwrap().unwrap();
+            plan.begin(&f.control, &f.paths, &f.library, &next, f.owner).ok().unwrap();
+            if committed {
+                f.control.commit(&f.paths.library_file(), &next).unwrap();
+            }
+            crate::media::transaction::renumber(&f.control.root().join("privacy-relocation.json"));
+            let hidden = PathBuf::from(&next.items[0].path);
+            assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, if committed { next } else { f.library });
+            assert_eq!((f.source.exists(), hidden.exists()), (!committed, committed));
+            assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+        }
     }
 
     #[test]

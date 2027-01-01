@@ -560,6 +560,11 @@ pub fn plan(paths: &Paths, library: &Library, parent: &Path, owner: Uuid) -> Res
     return plan_with_limits(paths, library, parent, owner, LIMITS);
 }
 
+fn unique_item_ids(library: &Library) -> bool {
+    let mut ids = std::collections::HashSet::with_capacity(library.items.len());
+    library.items.iter().all(|item| ids.insert(item.id))
+}
+
 fn plan_with_limits(
     paths: &Paths,
     library: &Library,
@@ -567,6 +572,9 @@ fn plan_with_limits(
     owner: Uuid,
     limits: Limits,
 ) -> Result<MigrationPlan> {
+    if !unique_item_ids(library) {
+        return Err(StorageError::UnsafeSource);
+    }
     if owner.is_nil()
         || paths.media_root() != library.media_root.as_ref()
         || library.media_root.as_ref().is_some_and(|root| root.owner != owner)
@@ -998,7 +1006,7 @@ impl StagedMigration {
     /// library still agrees with the exact dry-run inventory. The caller must
     /// durably/atomically commit this snapshot under its fixed control lock.
     pub fn apply_to(&self, library: &Library) -> Result<Library> {
-        if library.media_root != self.plan.previous {
+        if library.media_root != self.plan.previous || !unique_item_ids(library) {
             return Err(StorageError::SourceChanged);
         }
         validate_root(&self.plan.root)?;
@@ -1010,31 +1018,27 @@ impl StagedMigration {
             destination.verify(&Path::new(&self.plan.root.path).join(&entry.relative))?;
         }
         let mut next = library.clone();
-        let mut seen = BTreeSet::new();
-        for item in &library.items {
+        let mut managed = 0;
+        for item in &mut next.items {
             if item.is_external() {
                 continue;
             }
             let mapping = self.plan.map.get(&item.id).ok_or(StorageError::SourceChanged)?;
-            if !seen.insert(item.id)
-                || item.path != mapping.original
+            if item.path != mapping.original
                 || item.kind != mapping.kind
                 || library.visibility(item) != mapping.visibility
             {
                 return Err(StorageError::SourceChanged);
             }
-        }
-        if seen.len() != self.plan.map.len() {
-            return Err(StorageError::SourceChanged);
-        }
-        for item in &mut next.items {
-            if let Some(mapping) = self.plan.map.get(&item.id) {
-                let path = Path::new(&self.plan.root.path).join(&mapping.relative);
-                item.path = path.to_str().ok_or(StorageError::UnsafeSource)?.into();
-                if mapping.missing.is_some() {
-                    item.availability = crate::model::Availability::Unavailable;
-                }
+            managed += 1;
+            let path = Path::new(&self.plan.root.path).join(&mapping.relative);
+            item.path = path.to_str().ok_or(StorageError::UnsafeSource)?.into();
+            if mapping.missing.is_some() {
+                item.availability = crate::model::Availability::Unavailable;
             }
+        }
+        if managed != self.plan.map.len() {
+            return Err(StorageError::SourceChanged);
         }
         next.media_root = Some(self.plan.root.clone());
         return Ok(next);
@@ -1295,6 +1299,32 @@ mod tests {
         assert!(relocated.ensure().is_err());
         assert!(!root.exists());
         assert!(public.exists());
+    }
+
+    #[test]
+    fn a_duplicate_id_cannot_turn_an_external_reference_into_a_migrated_path() {
+        let (temp, paths, parent, mut library, owner) = fixture();
+        let original = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"managed");
+        let staged = run(plan(&paths, &library, &parent, owner).unwrap()).unwrap();
+        let source = temp.path().join("referenced.png");
+        fs::write(&source, b"external").unwrap();
+        let mut reference = library.items[0].clone();
+        reference.path = source.to_str().unwrap().into();
+        reference.storage = MediaStorage::ExternalReference {
+            fingerprint: SourceFingerprint {
+                identity: SourceIdentity { volume: None, device: 1, inode: 1, birth: None },
+                size: 8,
+                modified: FileTime { seconds: 0, nanoseconds: 0 },
+            },
+        };
+        library.items.push(reference);
+        for _ in 0..2 {
+            assert!(matches!(plan(&paths, &library, &parent, owner), Err(StorageError::UnsafeSource)));
+            assert!(matches!(staged.apply_to(&library), Err(StorageError::SourceChanged)));
+            library.items.reverse();
+        }
+        assert_eq!(fs::read(original).unwrap(), b"managed");
+        assert_eq!(fs::read(source).unwrap(), b"external");
     }
 
     #[test]

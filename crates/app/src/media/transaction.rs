@@ -443,7 +443,7 @@ impl Side {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Journal {
     version: u8,
     owner: Uuid,
@@ -458,6 +458,15 @@ struct Journal {
 impl Journal {
     fn visibility(&self) -> Visibility {
         Visibility::from(self.private)
+    }
+    /// A volume has another number after a restart, or when its disk was connected again.
+    fn on_this_volume(&self, paths: &Paths) -> io::Result<Self> {
+        let mut journal = self.clone();
+        if journal.old.stamp.device == journal.new.stamp.device {
+            let device = fs::symlink_metadata(paths.owned_media_dir(self.visibility())?)?.dev();
+            (journal.old.stamp.device, journal.new.stamp.device) = (device, device);
+        }
+        Ok(journal)
     }
     fn validate(&self, paths: &Paths, owner: Uuid) -> io::Result<()> {
         if self.version != VERSION
@@ -499,9 +508,10 @@ impl Journal {
 /// Shared by the immediate commit/rollback path and startup before Incoming
 /// cleanup. Do not infer the result from file existence or a guessed phase.
 pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, owner: Uuid) -> io::Result<()> {
-    let Some(journal) = control.media_journal::<Journal>()? else {
+    let Some(written) = control.media_journal::<Journal>()? else {
         return Ok(());
     };
+    let journal = written.on_this_volume(paths)?;
     journal.validate(paths, owner)?;
     let current = signature(library)?;
     if signature(&control.transaction_manifest()?)? != current {
@@ -546,7 +556,26 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
     }
     sync_directory(&root)?;
     journal.validate_authority(paths, library, winner)?;
-    control.clear_media_journal(&journal)
+    control.clear_media_journal(&written)
+}
+
+/// What a journal says when its volume has got another number in the meantime.
+#[cfg(test)]
+pub(super) fn renumber(journal: &Path) {
+    use serde_json::Value;
+    fn change(value: &mut Value) {
+        match value {
+            Value::Object(fields) => fields.iter_mut().for_each(|(name, field)| match field.as_u64() {
+                Some(number) if name == "device" => *field = (number + 1).into(),
+                _ => change(field),
+            }),
+            Value::Array(entries) => entries.iter_mut().for_each(change),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+    change(&mut value);
+    fs::write(journal, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[cfg(test)]
@@ -711,6 +740,22 @@ mod tests {
         // Startup uses the same logic before scratch reset; another reopen is idempotent.
         let startup = f.lock.bootstrap(&f.paths).unwrap();
         assert_eq!(startup.library, next);
+    }
+    #[test]
+    fn an_interrupted_conversion_is_finished_when_the_volume_has_another_number() {
+        for committed in [false, true] {
+            let f = fixture();
+            let (staged, next, target) = stage(&f);
+            assert!(staged.publish(&f.lock, f.owner, &f.library, &next).is_ok());
+            if committed {
+                f.lock.commit(&f.paths.library_file(), &next).unwrap();
+            }
+            renumber(&f.lock.root().join("media-conversion.json"));
+            let startup = f.lock.bootstrap(&f.paths).unwrap();
+            assert_eq!(startup.library, if committed { next } else { f.library });
+            assert_eq!((f.original.exists(), target.exists()), (!committed, committed));
+            assert!(f.lock.media_journal::<Journal>().unwrap().is_none());
+        }
     }
     #[test]
     fn mismatched_media_during_manifest_writer_aborts_before_rename_and_keeps_journal() {

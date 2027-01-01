@@ -18,7 +18,7 @@ checked_tool() {
 }
 
 # System and home installs share the same transaction, including older releases
-# which have no installer in the bundle. No step writes the LiveWall profile.
+# which have no installer in the bundle. Only a record removed by a legacy Quit may be restored.
 require_clean_installer_environment() {
     local mode="${1:-release}" name
     [[ "$UID" != 0 && "$EUID" == "$UID" && -n "${HOME:-}" ]] || fail "Run as your own account, without sudo."
@@ -155,27 +155,64 @@ check_running_target() {
 
 # 2.3 and older throw their record of the original desktop pictures away when they quit, also for the displays that
 # are not connected then. The new version gives those back once it finds the record.
-old_pictures() {
-    [[ "$(checked_tool plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist")" == 2.[0-3].* \
-        && -f "$2" && ! -L "$2" ]] || return 0
-    /bin/cat -- "$2"
+remember_pictures() {
+    local app="$1" record="$2" work="$3" version directory parent
+    version="$(checked_tool plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" || return 1
+    [[ "$version" == 2.[0-3].* ]] || return 0
+    if ! exists "$record"; then ! exists "$work/pictures"; return; fi
+    [[ -f "$record" && ! -L "$record" ]] || return 1
+    directory="$(cd -P -- "$(dirname "$record")" && pwd -P)" && parent="$(file_id "$directory")" || return 1
+    if exists "$work/pictures"; then
+        [[ -f "$work/pictures" && ! -L "$work/pictures" && -f "$work/pictures-parent" && ! -L "$work/pictures-parent" ]] &&
+            [[ "$(/bin/cat "$work/pictures-parent")" == "$parent" ]] && /usr/bin/cmp -s "$record" "$work/pictures"
+        return
+    fi
+    ! exists "$work/pictures" && ! exists "$work/pictures.new" && ! exists "$work/pictures-parent" || return 1
+    (set -C; umask 077; printf '%s\n' "$parent" > "$work/pictures-parent" &&
+        /bin/cat "$record" > "$work/pictures.new") &&
+        /usr/bin/cmp -s "$record" "$work/pictures.new" &&
+        /bin/mv "$work/pictures.new" "$work/pictures"
+}
+
+# Restore only after the old process has stopped, into the same profile directory.
+# A late Quit reply, signal or retry must not lose the old bytes or overwrite a new record.
+settle_pictures() {
+    local work="$1" base="$HOME/Library/Application Support/LiveWall" directory parent tmp
+    exists "$work/pictures" || return 0
+    [[ -f "$work/pictures" && ! -L "$work/pictures" && -f "$work/pictures-parent" && ! -L "$work/pictures-parent" ]] &&
+        IFS= read -r parent < "$work/pictures-parent" && [[ "$parent" =~ ^[0-9]+:[0-9]+$ ]] &&
+        directory="$(cd -P -- "$base" && pwd -P)" && [[ "$(file_id "$directory")" == "$parent" ]] &&
+        [[ "$(running_image)" == stopped ]] || return 1
+    if ! exists "$directory/swap-state.json"; then
+        tmp="$(checked_tool mktemp "$directory/.livewall-pictures.XXXXXXXXXXXX")" || return 1
+        if ! /bin/cat "$work/pictures" > "$tmp" || ! /usr/bin/cmp -s "$work/pictures" "$tmp" ||
+            [[ "$(file_id "$directory")" != "$parent" ]] || ! /bin/ln "$tmp" "$directory/swap-state.json"; then
+            /bin/rm -f "$tmp"
+            return 1
+        fi
+        /bin/rm -f "$tmp" || return 1
+    else
+        [[ -f "$directory/swap-state.json" && ! -L "$directory/swap-state.json" ]] || return 1
+    fi
+    /bin/rm -f "$work/pictures" "$work/pictures-parent"
 }
 
 quit_for_install() {
-    local app="$1" running pictures record="$HOME/Library/Application Support/LiveWall/swap-state.json" i
+    local app="$1" work="$2" running record="$HOME/Library/Application Support/LiveWall/swap-state.json" i tries=40
     check_running_target "$app" || return 1
     running="$(running_image)" || return 1
     [[ "$running" != stopped ]] || return 0
-    [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] && pictures="$(old_pictures "$app" "$record")" || return 1
-    ctl "$app" quit >/dev/null || return 1
-    for ((i=0;i<40;i++)); do
-        running="$(running_image)" || return 1
-        if [[ "$running" == stopped ]]; then
-            [[ -z "$pictures" ]] || exists "$record" || (umask 077; printf '%s\n' "$pictures" > "$record") || return 1
-            return 0
-        fi
-        [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] || return 1
-        /bin/sleep .25
+    [[ "$running" == "$app/Contents/MacOS/LiveWall" ]] && remember_pictures "$app" "$record" "$work" || return 1
+    # Without an answer it may still be on its way out.
+    ctl "$app" quit >/dev/null || tries=12
+    for ((i=0;i<tries;i++)); do
+        # A process that is ending is listed a little longer than the file it runs is known.
+        running="$(running_image)" || running=ending
+        case "$running" in
+            stopped) settle_pictures "$work"; return ;;
+            ending|"$app/Contents/MacOS/LiveWall") /bin/sleep .25 ;;
+            *) return 1 ;;
+        esac
     done
     return 1
 }
@@ -238,13 +275,13 @@ discard_stage() {
         for leaf in "$work"/*; do
             case "${leaf##*/}" in
                 LiveWall.app) ordinary_directory "$leaf" || exit 1 ;;
-                state|state.new) [[ -f "$leaf" && ! -L "$leaf" ]] || exit 1 ;;
+                state|state.new|pictures-parent|pictures.new) [[ -f "$leaf" && ! -L "$leaf" ]] || exit 1 ;;
                 *) exit 1 ;;
             esac
         done
         [[ "$(file_id "$work")" == "$stamp" ]] || exit 1
         /bin/rm -rf -- "$work/LiveWall.app" || exit 1
-        /bin/rm -f -- "$work/state" "$work/state.new" && /bin/rmdir -- "$work"
+        /bin/rm -f -- "$work/state" "$work/state.new" "$work/pictures-parent" "$work/pictures.new" && /bin/rmdir -- "$work"
     )
 }
 
@@ -279,8 +316,12 @@ recover_stage() {
         [[ "$current" == "$new_id" && ( "$saved" == "$old_id" || "$saved" == absent ) ]] && validate_candidate "$dest" || return 1
         finish_stage "$work" "$stamp" "$old_id"
     elif [[ "$current" == "$old_id" && ( "$new_id" == staging || "$saved" == "$new_id" ) ]]; then
-        # The previous app is still in place; only staging was interrupted.
-        discard_stage "$work" "$stamp"
+        # A new explicit install can retry an interrupted Quit of this same old app.
+        # Its current record must still match the retained copy before a new Quit.
+        if [[ "${3:-}" == retry ]] && exists "$work/pictures" && [[ "$(running_image)" == "$dest/Contents/MacOS/LiveWall" ]]; then
+            quit_for_install "$dest" "$work" || return 1
+        fi
+        settle_pictures "$work" && discard_stage "$work" "$stamp"
     elif [[ "$current" == "$new_id" && "$saved" == "$old_id" ]]; then
         if [[ "$old_id" == absent ]] && validate_candidate "$dest"; then
             # First launch may need normal macOS approval. There is no older app to roll back.
@@ -294,7 +335,7 @@ recover_stage() {
             return
         fi
         running="$(running_image)" || return 1
-        if [[ "$running" != stopped ]]; then quit_for_install "$dest" || return 1; fi
+        if [[ "$running" != stopped ]]; then quit_for_install "$dest" "$work" || return 1; fi
         [[ "$(running_image)" == stopped ]] || return 1
         [[ "$old_id" != absent ]] && validate_candidate "$work/LiveWall.app" && move_bundle swap "$work/LiveWall.app" "$dest" || return 1
         [[ "$(app_id_or_absent "$dest")" == "$old_id" && "$(file_id "$work/LiveWall.app")" == "$new_id" ]] || return 1
@@ -318,7 +359,7 @@ install_bundle() (
     lock_parent || fail "Another installer is working in $parent. Wait and try again."
     drop_empty_stage "$work"
     if exists "$work"; then
-        recover_stage "$work" "$dest" || fail "Cannot safely recover $work. Keep it and check the previous installation."
+        recover_stage "$work" "$dest" retry || fail "Cannot safely recover $work. Keep it and check the previous installation."
     fi
     old_id="$(app_id_or_absent "$dest")" || fail "The destination is not an ordinary application folder."
     if [[ "$old_id" != absent ]]; then is_livewall "$dest" || fail "$dest is not LiveWall. Move it away and try again."; fi
@@ -346,7 +387,7 @@ install_bundle() (
     check_download && [[ "$(file_id "$source")" == "$source_id" && "$(app_id_or_absent "$dest")" == "$old_id" ]] \
         && record_state "$work" "$old_id" "$new_id" || fail "The installation changed while staging."
     was_running="$(running_image)" && live_app="$(target_to_quit "$parent" "$was_running")" || fail "Quit the other copy of LiveWall and try again."
-    quit_for_install "$live_app" || fail "Quit could not be verified; the previous app was not replaced."
+    quit_for_install "$live_app" "$work" || fail "Quit could not be verified; the previous app was not replaced."
     [[ "$(running_image)" == stopped && "$(app_id_or_absent "$dest")" == "$old_id" && "$(file_id "$work/LiveWall.app")" == "$new_id" ]] \
         && validate_candidate "$work/LiveWall.app" || fail "The installation changed before publication."
     if [[ "$old_id" == absent ]]; then

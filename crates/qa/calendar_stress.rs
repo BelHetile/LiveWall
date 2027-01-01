@@ -214,3 +214,98 @@ fn seeded_calendar_edits_and_restarts_match_the_minute_oracle() {
         assert_clock_lookup(&actual.schedule, seed, step);
     }
 }
+
+#[test]
+fn controlled_calendar_clock_matches_each_minute_through_dst_sleep_and_rollback() {
+    use crate::playlist::CivilNow;
+    use jiff::{Timestamp, tz::TimeZone};
+
+    let ids = [1, 2, 3, 4, 5, 6, 7].map(Uuid::from_u128);
+    let minutes = [0_u16, 75, 135, 195];
+    let daily = PlaylistSchedule::Daily {
+        slots: minutes
+            .into_iter()
+            .zip(ids)
+            .map(|(start_minute, item)| DailySlot { id: item, start_minute, item })
+            .collect(),
+    };
+    let weekly = PlaylistSchedule::Weekly { days: ids.map(Some) };
+    let zone = jiff::tz::db().get("America/New_York").unwrap();
+    let stamp = |s: &str| s.parse::<Timestamp>().unwrap().as_second();
+    let spring = stamp("2026-03-08T07:00:00Z");
+    let autumn = stamp("2026-11-01T06:00:00Z");
+    for (schedule, is_weekly) in [(&daily, false), (&weekly, true)] {
+        let mut next = None;
+        let mut shown = None;
+        // Two separate offset transitions, a jump across months of sleep,
+        // a clock set back, and a time-zone change at the same instant.
+        for (start, count, utc) in [
+            (spring - 7 * 86400, 14 * 1440, false),
+            (autumn - 7 * 86400, 14 * 1440, false),
+            (spring - 3600, 180, false),
+            (spring - 3600, 180, true),
+        ] {
+            let zone = if utc { TimeZone::UTC } else { zone.clone() };
+            let mut wakes = 0;
+            for step in 0..count {
+                let t = start + step * 60;
+                let now = Timestamp::from_second(t).unwrap();
+                // Epoch day zero is Thursday, UTC-5 standard / UTC-4 in DST.
+                let offset = if utc {
+                    0
+                } else if (spring..autumn).contains(&t) {
+                    -4
+                } else {
+                    -5
+                };
+                let local = t + offset * 3600;
+                let weekday = usize::try_from((local.div_euclid(86400) + 3).rem_euclid(7)).unwrap();
+                let minute = u16::try_from(local.rem_euclid(86400) / 60).unwrap();
+                let expected =
+                    if is_weekly { ids[weekday] } else { ids[minutes.partition_point(|at| *at <= minute) - 1] };
+                // On an external clock change the app cancels the previous timer.
+                // A late wake uses one present occurrence, never missed events.
+                if step == 0 || next.is_none_or(|deadline| now >= deadline) {
+                    let clock = CivilNow::at(now, zone.clone());
+                    shown = clock.occurrence(schedule).unwrap().1;
+                    next = clock.next_boundary_timestamp(schedule);
+                    assert!(next.is_some_and(|deadline| deadline > now));
+                    wakes += 1;
+                }
+                assert_eq!(shown, Some(expected), "UTC={now} weekly={is_weekly} offset={offset}");
+            }
+            // One wake per real change plus midnight / DST; no minute polling.
+            assert!(wakes <= (count / 1440 + 1) * if is_weekly { 2 } else { 6 });
+        }
+    }
+}
+
+#[test]
+fn one_hour_of_unchanged_calendar_requests_keeps_one_timer() {
+    use crate::playlist::CivilAlarm;
+    use jiff::Timestamp;
+    use std::time::Duration;
+
+    let mut alarm = CivilAlarm::default();
+    let boundary = Timestamp::from_second(7_200).unwrap();
+    let mut armed = None;
+    let mut rebuilds = 0;
+    for second in 0..3_600_u32 {
+        // Clock reads are not atomic. Simulate different sampling latency each
+        // time without sleeping or depending on the machine running this test.
+        let wall = Timestamp::new(i64::from(second), i32::try_from(second % 17 * 100_000).unwrap()).unwrap();
+        let elapsed = Duration::from_secs(u64::from(second));
+        let next = alarm.deadline(elapsed, wall, boundary);
+        if armed != Some(next) {
+            armed = Some(next);
+            rebuilds += 1;
+        }
+    }
+    assert_eq!(rebuilds, 1);
+    // A wall-clock jump must not keep an obsolete monotonic deadline even if
+    // the next absolute boundary is identical.
+    let elapsed = Duration::from_hours(1);
+    assert_eq!(alarm.deadline(elapsed, Timestamp::from_second(5_400).unwrap(), boundary), Duration::from_mins(90));
+    alarm.invalidate();
+    assert_eq!(alarm.deadline(elapsed, Timestamp::from_second(1_800).unwrap(), boundary), Duration::from_mins(150));
+}

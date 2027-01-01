@@ -171,7 +171,6 @@ impl StorageControl {
         self.control.as_ref().is_some_and(|control| {
             control.media_journal::<Value>().is_ok_and(|journal| journal.is_none())
                 && control.privacy_journal::<Value>().is_ok_and(|journal| journal.is_none())
-                && control.load_static::<Value>().is_ok_and(|journal| journal.is_none())
         })
     }
 
@@ -234,7 +233,6 @@ pub(super) fn request_allowed(request: &Request) -> bool {
             | Request::Spaces
             | Request::Windows
             | Request::Desktop
-            | Request::StaticBaselineStatus
             | Request::Rules
             | Request::HotkeysGet
             | Request::LoginItemGet

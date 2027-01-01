@@ -342,6 +342,22 @@ mod tests {
         assert!(read_one(&path, "materials/sky.tex").is_err());
     }
 
+    // A changed file may still have the same size and saved mtime. Prefer a reload over mixing assets from two revisions.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_unix_stamp_invalidates_even_an_otherwise_identical_open_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.pkg");
+        std::fs::write(&path, sample()).unwrap();
+        let mut opened = OnDisk::open(&path).unwrap();
+        assert_eq!(opened.read("scene.json", 10).unwrap().as_deref(), Some(b"{}".as_slice()));
+        // Model the prior observation without a sleep or filesystem timestamp-resolution assumption.
+        opened.changed.0 = opened.changed.0.wrapping_sub(1);
+        assert!(matches!(opened.read("scene.json", 10), Err(Error::Format("the open scene package changed"))));
+        let fresh = OnDisk::open(&path).unwrap();
+        assert_eq!(fresh.read("scene.json", 10).unwrap().as_deref(), Some(b"{}".as_slice()));
+    }
+
     #[test]
     fn package_bounds_are_checked_before_allocating_or_seeking() {
         let dir = tempfile::tempdir().unwrap();

@@ -116,13 +116,11 @@ module ReleasePolicy
     require_policy(!fixture.key?('if') && !fixture['continue-on-error'], 'offline policy fixtures may skip or ignore failure')
     require_policy(fixture.fetch('run').lines.map(&:strip) == [
       'ruby scripts/test-release-policy.rb',
-      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-probe.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-publisher-proof.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-release-transport.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v',
-      'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-default-space-trial.py -v',
       'PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v'
     ], 'offline policy fixtures are missing or execute additional work')
   end

@@ -67,11 +67,6 @@ enum Command {
     LockFollowDesktop,
     #[command(subcommand, about = "Inspect or retry pending library and settings persistence")]
     Persistence(PersistenceCommand),
-    #[command(
-        subcommand,
-        about = "Explicitly plan, apply or restore a static wallpaper on the verified default screen"
-    )]
-    StaticBaseline(StaticBaselineCommand),
     #[command(subcommand)]
     Library(LibraryCommand),
     #[command(subcommand, about = "Plan and copy managed wallpaper storage; retain the old library")]
@@ -272,31 +267,6 @@ enum LibraryCommand {
 enum PersistenceCommand {
     Status,
     Retry,
-}
-
-#[derive(Subcommand)]
-enum StaticBaselineCommand {
-    #[command(about = "Read the current static default-screen operation and recovery status")]
-    Status,
-    #[command(about = "Check eligibility for a public managed image and obtain a fresh one-use proof")]
-    Plan {
-        #[arg(help = "Wallpaper UUID")]
-        item: String,
-    },
-    #[command(about = "Request the exact planned static wallpaper; requires explicit opt-in and consent")]
-    Apply {
-        #[arg(help = "Same wallpaper UUID used for the plan")]
-        item: String,
-        #[arg(long, help = "Fresh opaque proof returned by the plan; never reused")]
-        proof: String,
-        #[arg(long, help = "Explicitly confirm this static default-screen change (required)")]
-        consent: bool,
-    },
-    #[command(about = "Request restoration of the recorded original; read status for confirmed completion")]
-    Restore {
-        #[arg(long, help = "Explicitly confirm restoration (required)")]
-        consent: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -831,40 +801,6 @@ fn storage_request(command: StorageCommand) -> Result<Request, String> {
     });
 }
 
-fn static_baseline_identifier(value: &str) -> bool {
-    // Treat the one-use proof as opaque; the running app checks its exact
-    // identity, expiry and scope. Refuse malformed/oversize input before IPC
-    // without printing either user-supplied value in a diagnostic.
-    return !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic());
-}
-
-fn static_baseline_request(command: StaticBaselineCommand) -> Result<Request, String> {
-    return Ok(match command {
-        StaticBaselineCommand::Status => Request::StaticBaselineStatus,
-        StaticBaselineCommand::Plan { item } => {
-            if !static_baseline_identifier(&item) {
-                return Err("a valid wallpaper ID is required".into());
-            }
-            Request::StaticBaselinePlan { item }
-        }
-        StaticBaselineCommand::Apply { item, proof, consent } => {
-            if !consent {
-                return Err("static baseline apply requires explicit --consent".into());
-            }
-            if !static_baseline_identifier(&item) || !static_baseline_identifier(&proof) {
-                return Err("a valid wallpaper ID and fresh proof are required".into());
-            }
-            Request::StaticBaselineApply { item, proof, consent }
-        }
-        StaticBaselineCommand::Restore { consent } => {
-            if !consent {
-                return Err("static baseline restore requires explicit --consent".into());
-            }
-            Request::StaticBaselineRestore { consent }
-        }
-    });
-}
-
 fn build_request(command: Command) -> Result<Request, String> {
     let request = match command {
         Command::ManualInstallState => {
@@ -889,7 +825,6 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::LockFollowDesktop => Request::LockFollowDesktop,
         Command::Persistence(PersistenceCommand::Status) => Request::PersistenceGet,
         Command::Persistence(PersistenceCommand::Retry) => Request::PersistenceRetry,
-        Command::StaticBaseline(command) => static_baseline_request(command)?,
         Command::Library(command) => library_request(command)?,
         Command::Storage(command) => storage_request(command)?,
         Command::Playlist(command) => playlist_request(*command)?,
@@ -1452,25 +1387,11 @@ mod tests {
     }
 
     #[test]
-    fn static_baseline_commands_are_explicit_and_never_ordinary_apply() {
-        assert_eq!(request(&["static-baseline", "status"]), Request::StaticBaselineStatus);
-        assert_eq!(request(&["static-baseline", "plan", "i"]), Request::StaticBaselinePlan { item: "i".into() });
-        assert_eq!(
-            request(&["static-baseline", "apply", "i", "--proof", "opaque:token", "--consent"]),
-            Request::StaticBaselineApply { item: "i".into(), proof: "opaque:token".into(), consent: true }
-        );
-        assert_eq!(
-            request(&["static-baseline", "restore", "--consent"]),
-            Request::StaticBaselineRestore { consent: true }
-        );
+    fn ordinary_apply_uses_the_default_target() {
         assert_eq!(
             request(&["apply", "--item", "i"]),
             Request::Apply { item: Some("i".into()), target: ApplyTarget::Default, transition: None }
         );
-        assert!(static_baseline_identifier(&"a".repeat(128)));
-        for invalid in [String::new(), "a b".into(), "a\n".into(), "ü".into(), "a".repeat(129)] {
-            assert!(!static_baseline_identifier(&invalid));
-        }
     }
 
     #[cfg(target_os = "macos")]

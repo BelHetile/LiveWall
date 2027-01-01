@@ -195,6 +195,114 @@ mod tests {
     const TARGET: RunningApp = RunningApp { build: 401, cdhash: [2; 20], executable: [4; 32] };
 
     #[test]
+    fn generated_update_callbacks_obey_consent_and_release_every_hold() {
+        let seed: u32 = std::env::var("LIVEWALL_QA_SEED")
+            .map_or(Ok(0xd67a_139b), |s| s.parse())
+            .expect("LIVEWALL_QA_SEED must be a decimal u32");
+        eprintln!("updater: LIVEWALL_QA_SEED={seed}");
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rng >> 16
+        };
+
+        // The oracle uses the event index of each presentation, not the implementation's generation.
+        let mut state = OfferConsent::default();
+        let mut flow = Flow::default();
+        let mut offered = None;
+        let mut approved = None;
+        let mut ticket = None;
+        let mut held = None;
+        let mut active = false;
+        let mut grants = 0;
+        for step in 0..8192 {
+            match next() % 10 {
+                0 => {
+                    assert_eq!(flow.begin(), held.take(), "begin: {seed}/{step}");
+                    state.replace(None);
+                    offered = None;
+                    approved = None;
+                    active = true;
+                }
+                1..=3 if active && held.is_none() => {
+                    let facts = UpdateIdentity { target_build: 399 + u64::from(next() % 5), ..marker().identity };
+                    offered = (facts.target_build > SOURCE.build).then_some((step, facts));
+                    approved = None;
+                    state.replace(facts.valid().then_some(facts));
+                    // Sometimes an older dialog remains queued even as the offer changes.
+                    if next() % 3 != 0 {
+                        ticket = state.presented(facts).map(|id| (step, id));
+                    }
+                }
+                4 => {
+                    if let Some((presented, id)) = ticket {
+                        let current = offered.filter(|(seq, _)| *seq == presented);
+                        assert_eq!(state.approve(id), current.is_some(), "accept: {seed}/{step}");
+                        if let Some((_, identity)) = current {
+                            approved = Some(identity);
+                        }
+                    }
+                }
+                5 => {
+                    // A finished download may request installation without ever showing a dialog.
+                    assert_eq!(state.authorized(), approved, "download: {seed}/{step}");
+                    if let Some(identity) = state.authorized() {
+                        assert!(active && held.is_none(), "unexpected grant: {seed}/{step}");
+                        grants += 1;
+                        flow.hold(identity);
+                        held = Some(identity);
+                        state.replace(None);
+                        offered = None;
+                        approved = None;
+                    }
+                }
+                6 | 7 => {
+                    // Cancellation, failed transfer or ordinary finish must release exactly once.
+                    assert_eq!(flow.finish(), held.take(), "cancel: {seed}/{step}");
+                    active = false;
+                    state.replace(None);
+                    offered = None;
+                    approved = None;
+                }
+                8 => {
+                    let last =
+                        held.map_or(LastUpdate::None, |identity| LastUpdate::Recorded(InstallMarker { identity }));
+                    let running = if next() % 2 == 0 { Some(SOURCE) } else { Some(TARGET) };
+                    let helper = next() % 2 == 0;
+                    let installed =
+                        held.is_some_and(|identity| running == Some(TARGET) && identity.target_build == TARGET.build);
+                    let expected = if installed {
+                        AtStart::Installed
+                    } else if held.is_some() && helper {
+                        AtStart::Wait
+                    } else {
+                        AtStart::Over
+                    };
+                    assert_eq!(at_start(last, running, helper, Duration::ZERO), expected, "restart: {seed}/{step}");
+                    assert_ne!(
+                        at_start(last, running, helper, HELPER_PATIENCE),
+                        AtStart::Wait,
+                        "timeout: {seed}/{step}"
+                    );
+                    flow = Flow::default();
+                    state = OfferConsent::default();
+                    held = None;
+                    active = false;
+                    offered = None;
+                    approved = None;
+                    ticket = None;
+                }
+                _ => {}
+            }
+            assert_eq!(state.authorized(), approved, "offer: {seed}/{step}");
+            assert_eq!(flow.generation().is_some(), active, "flow: {seed}/{step}");
+        }
+        assert!(grants > 0, "no completed update in seed {seed}");
+        assert_eq!(flow.finish(), held);
+        assert_eq!(flow.finish(), None);
+    }
+
+    #[test]
     fn only_a_current_explicitly_accepted_offer_can_reserve_installation() {
         let first = marker().identity;
         let second = UpdateIdentity { target_build: 402, ..first };

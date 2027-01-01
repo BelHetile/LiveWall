@@ -44,7 +44,6 @@ fn seed() -> u32 {
 // admission is only one layer; actual outside path/OS/worker checks separate.
 const ADMITTED: &[&str] = &[
     "status",
-    "static-baseline-status",
     "current",
     "quit",
     "lock",
@@ -106,16 +105,8 @@ fn staging_exact_wire_policy_denies_os_network_assignment_and_hotkey_mutations()
     }
 }
 
-const FORBIDDEN_SETTINGS: &[&str] = &[
-    "launch_at_login",
-    "hotkeys",
-    "scenes",
-    "privacy",
-    "tools",
-    "workshop_show_mature_results",
-    "app_rules",
-    "default_screen_static_opt_in",
-];
+const FORBIDDEN_SETTINGS: &[&str] =
+    &["launch_at_login", "hotkeys", "scenes", "privacy", "tools", "workshop_show_mature_results", "app_rules"];
 
 fn preserved_settings(before: &Value, after: &Value) {
     // Metadata-only updates cannot change these settings, even when the
@@ -189,37 +180,6 @@ fn seeded_staging_settings_admission_and_merged_protected_fields_remain_safe() {
     external.scenes.engine_folder = None;
     external.scenes.steam_account = Some("fixture-account".into());
     assert!(validate_settings(&external).is_err());
-}
-
-#[test]
-fn default_static_screen_opt_in_is_legacy_false_and_never_admitted_in_staging() {
-    let mut before = Settings::default();
-    before.scenes.listen = false;
-    assert!(!before.default_screen_static_opt_in);
-    let mut historical = serde_json::to_value(&before).unwrap();
-    historical.as_object_mut().unwrap().remove("default_screen_static_opt_in");
-    let restored: Settings = serde_json::from_value(historical).unwrap();
-    assert!(!restored.default_screen_static_opt_in);
-    assert!(validate_settings(&restored).is_ok());
-    for value in [json!(false), json!(true), Value::Null, json!("true"), json!(1)] {
-        let patch = json!({"muted":false,"default_screen_static_opt_in":value});
-        assert!(!settings_patch_allowed(&patch));
-        assert!(!request_allowed(&Request::SettingsSet { patch }));
-    }
-    let ordinary = json!({"default_screen_static_opt_in":true});
-    assert!(apply_patch(&mut before, &ordinary).is_ok());
-    assert!(before.default_screen_static_opt_in);
-    assert!(validate_settings(&before).is_err(), "preseeded true must not activate staging");
-    for wire in [
-        r#"{"cmd":"static-baseline-plan","item":"fixture"}"#,
-        r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token"}"#,
-        r#"{"cmd":"static-baseline-apply","item":"fixture","proof":"fixture-token","consent":true}"#,
-        r#"{"cmd":"static-baseline-restore"}"#,
-        r#"{"cmd":"static-baseline-restore","consent":true}"#,
-    ] {
-        let request: Request = serde_json::from_str(wire).unwrap();
-        assert!(!request_allowed(&request), "staging must decline the dedicated system setter path");
-    }
 }
 
 fn header(width: u32, height: u32) -> [u8; 33] {

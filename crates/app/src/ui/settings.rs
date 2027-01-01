@@ -1,3 +1,4 @@
+mod recorder_input;
 mod rule_editor;
 
 use std::cell::Cell;
@@ -6,11 +7,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSColorWell, NSColorWellStyle, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSLayoutAttribute, NSLayoutConstraintOrientation, NSPopUpButton, NSScrollView,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSSwitch, NSTabViewController,
-    NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView, NSViewController,
-    NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSApplication, NSBezierPath, NSColor, NSColorWell, NSColorWellStyle, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSLayoutAttribute, NSLayoutConstraintOrientation,
+    NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSSwitch,
+    NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView,
+    NSViewController, NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowStyleMask,
+    NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
 use objc2_foundation::{NSArray, NSString};
@@ -24,7 +26,9 @@ use crate::ui::palette::{Look, Rgb, Theme};
 use crate::ui::view::Steam;
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
+pub(super) const RECORDER_HINT: &str = "Click or press Space to record a shortcut. Delete clears it; Escape cancels.";
 const WIDTH: CGFloat = 540.0;
+const CORNER: CGFloat = 6.0;
 const ESCAPE: u32 = 53;
 const DELETE: u32 = 51;
 const FORWARD_DELETE: u32 = 117;
@@ -207,16 +211,28 @@ define_class!(
             !crate::staging_active()
         }
 
+        // Like the buttons around it: the Tab key only stops here for people who use the keyboard for everything.
         #[unsafe(method(canBecomeKeyView))]
         fn can_become_key_view(&self) -> bool {
-            false
+            !crate::staging_active() && NSApplication::sharedApplication(self.mtm()).isFullKeyboardAccessEnabled()
+        }
+
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_ring_mask_bounds(&self) -> CGRect {
+            self.bounds()
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            // While it records the border already tells where the keys go.
+            if !self.ivars().recording.get() {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), CORNER, CORNER).fill();
+            }
         }
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
-            if crate::staging_active() { return false.into(); }
-            self.begin();
-            true
+            !crate::staging_active()
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -228,14 +244,24 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
             if super::staging_denied() { return; }
-            if let Some(window) = self.window() {
-                window.makeFirstResponder(Some(self));
+            if let Some(window) = self.window() && window.makeFirstResponder(Some(self)) {
+                self.begin();
             }
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            self.key(event);
+            use recorder_input::Key;
+            let flags = event.modifierFlags();
+            let modifiers = NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control;
+            match recorder_input::key(self.ivars().recording.get(), event.keyCode(), flags.intersects(modifiers),
+                                      flags.contains(NSEventModifierFlags::Shift)) {
+                Key::Capture => self.key(event),
+                Key::Start => self.begin(),
+                Key::Next => if let Some(window) = self.window() { window.selectNextKeyView(Some(self)); },
+                Key::Previous => if let Some(window) = self.window() { window.selectPreviousKeyView(Some(self)); },
+                Key::Forward => { let () = unsafe { msg_send![super(self), keyDown: event] }; }
+            }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -254,7 +280,7 @@ impl RecorderView {
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
-            layer.setCornerRadius(6.0);
+            layer.setCornerRadius(CORNER);
             layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternarySystemFillColor())));
         }
         let label = &this.ivars().label;
@@ -269,7 +295,7 @@ impl RecorderView {
             objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
         );
         this.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
-        this.setToolTip(Some(&widgets::ns("Click, then press a shortcut. ⌫ clears it, ⎋ cancels.")));
+        this.setToolTip(Some(&widgets::ns(RECORDER_HINT)));
         return this;
     }
 
@@ -302,14 +328,16 @@ impl RecorderView {
 
     fn begin(&self) {
         self.ivars().recording.set(true);
+        self.noteFocusRingMaskChanged();
         let accent = NSColor::controlAccentColor();
         self.paint("Type Shortcut…", &NSColor::secondaryLabelColor(), Some(&accent));
         crate::ui::recording(true);
     }
 
     fn end(&self) {
-        self.ivars().recording.set(false);
-        crate::ui::recording(false);
+        if self.ivars().recording.replace(false) {
+            crate::ui::recording(false);
+        }
     }
 
     fn finish(&self) {
@@ -327,6 +355,10 @@ impl RecorderView {
     }
 
     fn key(&self, event: &NSEvent) {
+        // Holding the key that activated the recorder must not bind its first auto-repeat.
+        if event.isARepeat() {
+            return;
+        }
         let bind = self.ivars().bind.get();
         let code = u32::from(event.keyCode());
         match code {
@@ -401,7 +433,6 @@ pub struct Settings {
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
     persistence: PersistenceRows,
-    screen_integration: super::screen_integration::Rows,
     lock_follow: LockFollowRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
@@ -541,7 +572,6 @@ struct General {
     updates: UpdateRows,
     storage: super::storage_ui::Rows,
     persistence: PersistenceRows,
-    screen_integration: super::screen_integration::Rows,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
 }
@@ -556,7 +586,7 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, mut switches, mut popups, updates, storage, persistence, screen_integration } =
+        let General { page: general, mut switches, mut popups, updates, storage, persistence } =
             general(mtm, location, target);
         let (scenes, workshop, steam, scene_rate, listen, adaptive, mature) = scenes(mtm, target);
         popups.push(scene_rate);
@@ -633,7 +663,6 @@ impl Settings {
             updates,
             storage,
             persistence,
-            screen_integration,
             lock_follow,
             tabs,
             height,
@@ -741,7 +770,6 @@ impl Settings {
     pub fn sync_runtime(&self) {
         self.updates.sync_offer(self.window.mtm());
         self.persistence.sync();
-        self.screen_integration.sync();
         self.lock_follow.sync();
     }
 
@@ -1097,8 +1125,12 @@ fn knob(mtm: MainThreadMarker, value: f64, min: f64, max: f64, tag: isize, targe
     slider.widthAnchor().constraintEqualToConstant(150.0).setActive(true);
     let (step, format): (f64, fn(f64) -> String) =
         if tag == DURATION { (50.0, |value| format!("{value:.0} ms")) } else { (5.0, |value| format!("{value:.0}%")) };
-    let field =
-        NumberField::new(mtm, Units { step, format, parse: widgets::number }, tag, 62.0, sel!(settingTyped:), target);
+    let parse: fn(&str) -> Option<f64> = if tag == DURATION {
+        |s| super::inspector::input::number(s, "ms")
+    } else {
+        |s| super::inspector::input::number(s, "%")
+    };
+    let field = NumberField::new(mtm, Units { step, format, parse }, tag, 62.0, sel!(settingTyped:), target);
     field.show(value);
     return (slider, field);
 }
@@ -1183,29 +1215,12 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(mtm, "Frame Rate Limit", None, &frame_rate),
         ],
     );
-    let screen_integration = super::screen_integration::Rows::new(mtm, target);
-    let screen_card = form(
-        mtm,
-        "Default Screen Integration",
-        &[
-            line(
-                mtm,
-                "Allow Explicit Static Wallpaper Changes",
-                Some(
-                    "Only one current display and a verified static original are supported. Clear ordinary LiveWall assignments and automatic rotation first. Use Apply to Default Screen in a wallpaper’s menu; separate native Lock Screen assignment is unavailable.",
-                ),
-                &screen_integration.opt_in,
-            ),
-            screen_integration.row(mtm),
-        ],
-    );
     let (updates_card, updates) = updates_form(mtm, target);
     return General {
-        page: page(mtm, &[&startup, &screen_card, &updates_card, &library]),
+        page: page(mtm, &[&startup, &updates_card, &library]),
         updates,
         storage,
         persistence,
-        screen_integration,
         switches: vec![login, open_library, dock, optimize, copy_added],
         popups: vec![language, frame_rate],
     };

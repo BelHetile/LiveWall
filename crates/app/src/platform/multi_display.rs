@@ -1,13 +1,26 @@
 //! What macOS says about the displays, their desktops and the session of the user. Only reads.
 use std::collections::BTreeSet;
+use std::ptr::NonNull;
 
 use objc2::MainThreadMarker;
+use objc2_core_foundation::{CFRetained, CFUUID};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::default_screen;
+use super::display_snapshot;
 use super::spaces::SpaceKind;
 use crate::model::scoped_assignment::DisplayKey;
+
+#[link(name = "ColorSync", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Option<NonNull<CFUUID>>;
+}
+
+/// The name a display keeps for ever. One that has just been disconnected has none.
+pub(crate) fn display_uuid(number: u32) -> Option<String> {
+    let uuid = unsafe { CFRetained::from_raw(CGDisplayCreateUUIDFromDisplayID(number)?) };
+    CFUUID::new_string(None, Some(&uuid)).map(|uuid| uuid.to_string())
+}
 
 /// The frame of a display in the coordinates of windows.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -102,6 +115,10 @@ impl Capture {
     /// Whether the system told the desktops of every display.
     pub fn complete(&self) -> bool {
         self.displays.iter().all(|display| display.desktops().next().is_some())
+    }
+
+    pub fn connected(&self, display: &DisplayKey) -> bool {
+        self.displays.iter().any(|one| one.physical_uuid == *display)
     }
 
     /// Looks for a desktop that was written down earlier. The first one of a display has no name, so it is found by the
@@ -208,7 +225,7 @@ pub(crate) struct Observer {
 impl Observer {
     /// Nothing comes back while the displays are changing. What was read before still holds then.
     pub fn capture(&mut self, mtm: MainThreadMarker) -> Option<Capture> {
-        self.accept(default_screen::read_multi_display::<Reading>(mtm)?)
+        self.accept(display_snapshot::read_multi_display::<Reading>(mtm)?)
     }
 
     /// After a lock or sleep the session has to prove itself again.
@@ -310,6 +327,11 @@ pub(crate) mod tests {
 
     fn read(observer: &mut Observer, authority: &Value, displays: &[Value]) -> Option<Capture> {
         observer.accept(serde_json::from_value(json!({"authority": authority, "displays": displays})).unwrap())
+    }
+
+    #[test]
+    fn a_display_that_is_gone_has_no_name() {
+        assert_eq!(display_uuid(0x7fff_1234), None);
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub mod model;
 
 use model::scoped_assignment::{DisplayKey, ScopedTarget, VerifiedSpaceKey};
 use model::{Assignment, Item, ItemId, Library, PlaylistEdit};
+mod mixed_requests;
+
 use serde_json::json;
 use uuid::Uuid;
 

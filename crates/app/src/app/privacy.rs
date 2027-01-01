@@ -122,6 +122,15 @@ fn selected_members(library: &Library, ids: &[String]) -> (HashSet<ItemId>, Vec<
     (members, missing)
 }
 
+fn folder_change(library: &Library, folder: &Folder, locked: Option<bool>, hidden: Option<bool>) -> Option<Library> {
+    if locked.unwrap_or(folder.locked) == folder.locked && hidden.unwrap_or(folder.hidden) == folder.hidden {
+        return None;
+    }
+    let mut next = library.clone();
+    next.set_folder_flags(folder.id, locked, hidden);
+    Some(next)
+}
+
 impl App {
     pub fn library_view(&self) -> LibraryView<'_> {
         return LibraryView {
@@ -394,8 +403,10 @@ impl App {
         if was_locked && !self.unlocked && (unlocking || restyling) {
             return Response::err(ErrorCode::Locked, LOCKED);
         }
-        let mut next = self.library.clone();
-        next.set_folder_flags(id, locked, hidden);
+        let success = || ok(&serde_json::json!({"id":id.to_string(), "locked":locked,"hidden":hidden}));
+        let Some(next) = folder_change(&self.library, folder, locked, hidden) else {
+            return success();
+        };
         if let Err(error) = self.commit_privacy_candidate(next) {
             return error;
         }
@@ -403,7 +414,7 @@ impl App {
             self.lock();
         }
         self.refresh_visibility();
-        ok(&serde_json::json!({"id":id.to_string(), "locked":locked,"hidden":hidden}))
+        success()
     }
 }
 
@@ -450,6 +461,26 @@ mod tests {
             workshop: None,
             properties: BTreeMap::new(),
         };
+    }
+
+    #[test]
+    fn unchanged_folder_policy_never_builds_a_manifest_even_with_5000_items() {
+        let mut library = Library::default();
+        let id = library.create_folder("Policies".into());
+        let template = item("fixture.png");
+        library.items = (0..5_000_u128).map(|n| Item { id: Uuid::from_u128(n + 1), ..template.clone() }).collect();
+        for value in [false, true] {
+            library.set_folder_flags(id, Some(value), Some(!value));
+            let folder = &library.folders[0];
+            for locked in [None, Some(value)] {
+                for hidden in [None, Some(!value)] {
+                    assert!(folder_change(&library, folder, locked, hidden).is_none());
+                }
+            }
+            let changed = folder_change(&library, folder, None, Some(value)).unwrap();
+            assert_eq!(changed.items, library.items);
+            assert_eq!((changed.folders[0].locked, changed.folders[0].hidden), (value, value));
+        }
     }
 
     fn vault() -> (Library, Item, Item) {

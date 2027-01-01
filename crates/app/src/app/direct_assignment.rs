@@ -218,7 +218,6 @@ impl App {
         if ticket.assignment_revision != self.direct_assignment.revision() {
             return failure(DirectError::Changed);
         }
-        self.engine.clear_static_baseline_plan();
         let inventory = &self.display_inventory;
         match self.commit_candidate_checked(&next, || {
             if capture.as_ref().is_some_and(|expected| !inventory.matches_current(expected))

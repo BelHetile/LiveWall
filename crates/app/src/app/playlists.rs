@@ -12,13 +12,12 @@ use uuid::Uuid;
 use super::{App, Event, LOCKED, Selection, ok, parse_item, privacy};
 use crate::engine::{VideoEndState, VideoEndWatch};
 use crate::model::{
-    Assignment, CalendarKey, DailySlot, ItemId, Library, Playlist, PlaylistEdit, PlaylistError, PlaylistId,
-    PlaylistSchedule,
+    Assignment, DailySlot, ItemId, Library, Playlist, PlaylistEdit, PlaylistError, PlaylistId, PlaylistSchedule,
 };
 #[cfg(test)]
 use crate::platform::spaces;
 use crate::platform::{cancel_timer, schedule_timer};
-use crate::playlist::{self, Direction, ShuffleCycle};
+use crate::playlist::{self, CivilAlarm, CivilNow, Direction, Occurrence, ShuffleCycle};
 use crate::{hotkey, random, rules};
 
 // Darwin's uptime clock stops during sleep. Rotation intervals use elapsed time since boot, including sleep,
@@ -142,73 +141,6 @@ impl Plan {
     }
 }
 
-/// Civil time is the source of truth for calendar playlists. No history of
-/// missed wall-clock events is retained across a sleep, DST jump or restart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Occurrence {
-    date: jiff::civil::Date,
-    key: CalendarKey,
-}
-
-struct CivilNow {
-    zoned: jiff::Zoned,
-    weekday: usize,
-    minute: u16,
-}
-
-impl CivilNow {
-    fn current() -> Self {
-        Self::at(jiff::Timestamp::now(), jiff::tz::TimeZone::system())
-    }
-
-    fn at(timestamp: jiff::Timestamp, zone: jiff::tz::TimeZone) -> Self {
-        let zoned = timestamp.to_zoned(zone);
-        let weekday = usize::try_from(zoned.weekday().to_monday_zero_offset()).unwrap_or(0);
-        let minute = u16::try_from(i16::from(zoned.hour()) * 60 + i16::from(zoned.minute())).unwrap_or(0);
-        Self { zoned, weekday, minute }
-    }
-
-    fn occurrence(&self, schedule: &PlaylistSchedule) -> Option<(Occurrence, Option<ItemId>)> {
-        let slot = schedule.calendar_slot(self.weekday, self.minute)?;
-        Some((Occurrence { date: self.zoned.date(), key: slot.key }, slot.item))
-    }
-
-    // A real local boundary or time-zone offset transition, whichever comes first.
-    fn next_boundary_timestamp(&self, schedule: &PlaylistSchedule) -> Option<jiff::Timestamp> {
-        let next = match schedule {
-            PlaylistSchedule::Daily { slots } if !slots.is_empty() => {
-                slots.iter().find(|slot| slot.start_minute > self.minute).map_or(1440, |slot| slot.start_minute)
-            }
-            PlaylistSchedule::Weekly { .. } => 1440,
-            _ => return None,
-        };
-        let date = if next == 1440 { self.zoned.date().tomorrow().ok()? } else { self.zoned.date() };
-        let minute = next % 1440;
-        let hour = i8::try_from(minute / 60).ok()?;
-        let minute = i8::try_from(minute % 60).ok()?;
-        let civil = date.at(hour, minute, 0, 0);
-        let zone = self.zoned.time_zone();
-        let current = self.zoned.timestamp();
-        let boundary = zone.to_ambiguous_timestamp(civil);
-        let transition = zone.following(current).next().map(|change| change.timestamp());
-        [boundary.earlier().ok(), boundary.later().ok()]
-            .into_iter()
-            .flatten()
-            // Jiff resolves a nonexistent civil minute by shifting it into a
-            // different hour. Such a timestamp is not a timeline boundary.
-            // The real offset transition still triggers a current-state check.
-            .filter(|timestamp| timestamp.to_zoned(zone.clone()).datetime() == civil)
-            .chain(transition)
-            .filter(|timestamp| *timestamp > current)
-            .min()
-    }
-
-    fn next_boundary(&self, schedule: &PlaylistSchedule) -> Option<f64> {
-        self.next_boundary_timestamp(schedule)
-            .map(|timestamp| self.zoned.timestamp().duration_until(timestamp).as_secs_f64())
-    }
-}
-
 struct Wait {
     watch: VideoEndWatch,
     expires: Instant,
@@ -263,6 +195,7 @@ struct Slot {
     deadline: Instant,
     cycle: ShuffleCycle,
     suspended: bool,
+    calendar_alarm: CivilAlarm,
     manual_override: Option<Occurrence>,
     wait: Option<Wait>,
 }
@@ -274,6 +207,7 @@ impl Slot {
             deadline: if plan.calendar { now } else { now + plan.interval },
             cycle: ShuffleCycle::default(),
             suspended: false,
+            calendar_alarm: CivilAlarm::default(),
             manual_override: None,
             wait: None,
         }
@@ -654,6 +588,9 @@ impl App {
     }
 
     pub(super) fn calendar_clock_changed(&mut self) {
+        for slot in self.rotation.slots.values_mut() {
+            slot.calendar_alarm.invalidate();
+        }
         self.rotation.cancel();
         self.restart_rotation();
     }
@@ -696,11 +633,11 @@ impl App {
                 continue;
             }
             let Some(list) = self.library.playlist(id) else { continue };
-            let Some(seconds) = civil.next_boundary(&list.schedule) else {
+            let Some(boundary) = civil.next_boundary_timestamp(&list.schedule) else {
                 slot.suspended = true;
                 continue;
             };
-            slot.deadline = now + Duration::from_secs_f64(seconds);
+            slot.deadline = Instant(slot.calendar_alarm.deadline(now.0, civil.zoned.timestamp(), boundary));
             let occurrence = civil.occurrence(&list.schedule);
             if slot.manual_override.is_some() && occurrence.is_some_and(|(key, _)| slot.manual_override == Some(key)) {
                 continue;

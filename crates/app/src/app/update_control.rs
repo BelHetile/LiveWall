@@ -110,7 +110,6 @@ pub(super) fn request_allowed(request: &Request) -> bool {
             | Request::Spaces
             | Request::Windows
             | Request::Desktop
-            | Request::StaticBaselineStatus
             | Request::Rules
             | Request::HotkeysGet
             | Request::LoginItemGet
@@ -157,10 +156,6 @@ impl App {
         if status.settings_dirty {
             self.persist_settings();
         }
-    }
-
-    pub(super) fn clean_idle_for_static_baseline(&self) -> bool {
-        self.update_facts().evaluate() == UpdateReadiness::Ready && !self.mutation_busy()
     }
 
     fn update_facts(&self) -> ReadinessFacts {

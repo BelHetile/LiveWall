@@ -142,6 +142,7 @@ impl Library {
         let general = &document.general;
         let format = if general.hdr { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
         let blank = Rc::new(Sheet::single(gpu.pixels(1, 1, &[255; 4], false)));
+        meter!(allocations);
         let zeros = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zeros"),
             size: 64,
@@ -247,6 +248,7 @@ impl Library {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let size = bytes.len().max(4) as u64;
         let buffer = buffer.filter(|buffer| buffer.size() >= size).unwrap_or_else(|| {
+            meter!(allocations);
             return self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vertices"),
                 size: size.next_power_of_two(),
@@ -254,6 +256,7 @@ impl Library {
                 mapped_at_creation: false,
             });
         });
+        meter!(writes);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         return buffer;
     }
@@ -274,12 +277,14 @@ impl Library {
 
     pub fn indices(&self, data: &[u32]) -> wgpu::Buffer {
         let bytes: &[u8] = bytemuck::cast_slice(data);
+        meter!(allocations);
         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("indices"),
             size: bytes.len().max(4) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        meter!(writes);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         return buffer;
     }

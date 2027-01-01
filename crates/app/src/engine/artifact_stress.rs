@@ -56,11 +56,11 @@ struct Surface {
 impl Surface {
     fn target(&self) -> LeaseTarget {
         LeaseTarget {
+            retired: None,
             mode: if self.screen { Mode::Screen } else { Mode::PerSpace },
             display_id: self.display,
             display_uuid: self.physical.into(),
             space: self.space.into(),
-            default_authority: None,
         }
     }
 

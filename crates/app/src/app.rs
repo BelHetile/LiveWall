@@ -50,7 +50,6 @@ mod privacy;
 mod references;
 #[cfg(any(test, feature = "staging-support"))]
 pub(crate) mod staging_guard;
-mod static_baseline;
 mod storage_control;
 mod update_control;
 
@@ -568,17 +567,7 @@ fn local_lock_candidate(library: &Library, assignment: Option<LockAssignment>) -
 
 fn removal_candidate(library: &Library, ids: &[ItemId], unlocked: bool) -> Library {
     let mut next = library.clone();
-    next.items.retain(|item| !ids.contains(&item.id));
-    next.placement.default.item = clear_if_removed(next.placement.default.item, ids);
-    for assignment in next.placement.spaces.values_mut() {
-        assignment.item = clear_if_removed(assignment.item, ids);
-    }
-    next.placement.lock = next.placement.lock.filter(|lock| !ids.contains(&lock.item));
-    next.placement.shortcut_back = clear_if_removed(next.placement.shortcut_back, ids);
-    next.placement.shortcut_lock_back = next.placement.shortcut_lock_back.filter(|lock| !ids.contains(&lock.item));
-    next.placement.display_targets.forget_items(ids);
-    next.forget_safe(ids);
-    next.forget_playlist_items(ids);
+    next.remove_items_from_manifest(ids);
     playlists::repair_assignments(&mut next, unlocked);
     next
 }
@@ -851,7 +840,7 @@ impl App {
             let save_needed = app.repair_playlist_assignments() || normalized_playlists || shortcuts_changed;
             let saved = save_needed && app.persist_library_checked();
             if saved && shortcuts_changed {
-                crate::ui::queue_notice("Wallpaper shortcuts saved for the Lock Screen now work on the desktop only. You can change them in the library.".into());
+                crate::ui::queue_notice("Shortcuts saved for both screens now apply only to the desktop.".into());
             }
         }
         app.refresh_wallpaper_tint();
@@ -868,23 +857,6 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, event: Event) {
-        if matches!(
-            &event,
-            Event::DisplayChanged
-                | Event::SpacesChanged
-                | Event::DisplaysRetry
-                | Event::DisplayAsleep(_)
-                | Event::ScreensaverChanged(_)
-                | Event::ScreenLocked
-                | Event::ScreenUnlocked
-                | Event::SystemWake
-        ) {
-            // Physical/session changes invalidate a prepared consent and make
-            // any held native lease unresolved. Never invoke a setter here.
-            self.engine.static_baseline_authority_changed();
-        } else if matches!(&event, Event::WallpaperChanged { .. } | Event::PersistenceRecovery) {
-            self.engine.clear_static_baseline_plan();
-        }
         match event {
             Event::Quit => self.shutdown(),
             Event::Request(request, reply) => self.request(request, reply, true),
@@ -1083,14 +1055,8 @@ impl App {
             }
             Event::StillFailed { path } => self.engine.on_still_failed(&path),
             Event::DesktopVerify => {
-                let before = self.engine.static_baseline_status();
                 if !self.persistence.recovery_required() && self.verify_persistence_owner() {
                     self.engine.on_desktop_verify();
-                } else {
-                    self.engine.static_baseline_authority_changed();
-                }
-                if before != self.engine.static_baseline_status() {
-                    crate::ui::changed();
                 }
             }
             Event::CoverTick { item, generation } => {
@@ -1267,7 +1233,6 @@ impl App {
     }
 
     fn request(&mut self, request: Request, reply: oneshot::Sender<Response>, wire: bool) {
-        self.invalidate_static_baseline_request(&request);
         if let Some(error) = self.staging_request_guard(&request) {
             let _ = reply.send(error);
             return;
@@ -1740,9 +1705,6 @@ impl App {
             return Err(error);
         }
         let id = staged.intent().item();
-        if self.engine.static_baseline_blocks_item(id) {
-            return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
-        }
         if !staged.intent().authorized(&self.paths, &self.library, self.unlocked, self.unlock_epoch) {
             return Err(Response::err(
                 ErrorCode::Invalid,
@@ -1886,10 +1848,6 @@ impl App {
                 return;
             }
         };
-        if self.engine.static_baseline_blocks_item(item) {
-            let _ = reply.send(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
-            return;
-        }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             let _ = reply.send(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
             return;
@@ -2005,9 +1963,6 @@ impl App {
             && let proto::ResponseBody::Err(error) = error.body
         {
             return Err((error.code, error.message));
-        }
-        if self.engine.static_baseline_blocks_item(item) {
-            return Err((ErrorCode::Busy, static_baseline::ACTIVE_LEASE.into()));
         }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
@@ -3203,7 +3158,6 @@ impl App {
 
     pub fn lock(&mut self) {
         self.direct_assignment.invalidate();
-        self.engine.clear_static_baseline_plan();
         self.unlock_epoch += 1;
         if let Some(context) = self.unlock_pending.take() {
             auth::cancel(&context);
@@ -3704,7 +3658,6 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
-        self.invalidate_static_baseline_request(request);
         if let Some(error) = self.staging_request_guard(request) {
             return error;
         }
@@ -3731,8 +3684,7 @@ impl App {
         // without changing wallpaper playback status.
         if matches!(
             request,
-            Request::SettingsSet { .. }
-                | Request::LibraryRename { .. }
+            Request::LibraryRename { .. }
                 | Request::LibraryMove { .. }
                 | Request::LibraryRemove { .. }
                 | Request::FolderLock { .. }
@@ -3963,10 +3915,6 @@ impl App {
                 }
             }
             Request::Desktop => ok(&self.engine.desktop_report(self.unlocked)),
-            Request::StaticBaselineStatus => self.static_baseline_wire_status(),
-            Request::StaticBaselinePlan { item } => self.static_baseline_plan(item),
-            Request::StaticBaselineApply { item, proof, consent } => self.static_baseline_apply(item, proof, *consent),
-            Request::StaticBaselineRestore { consent } => self.static_baseline_restore(*consent),
             Request::Rules => {
                 if self.playback_redacted() {
                     ok(&serde_json::json!({
@@ -3982,20 +3930,17 @@ impl App {
             }
             Request::SettingsGet => ok(&self.settings),
             Request::SettingsSet { patch } => {
+                let mut candidate = self.settings.clone();
+                if !apply_patch(&mut candidate, patch).map_err(|message| Response::err(ErrorCode::Invalid, message))? {
+                    if self.persistence_status().settings_dirty {
+                        self.persist_settings();
+                    }
+                    return Ok(ok(&self.settings));
+                }
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
                 let rotation = self.rotation_settings();
                 let engine_folder = self.settings.scenes.engine_folder.clone();
                 let revealed = self.reveals_desktop();
-                let mut candidate = self.settings.clone();
-                if let Err(message) = apply_patch(&mut candidate, patch) {
-                    return Err(Response::err(ErrorCode::Invalid, message));
-                }
-                if self.settings.default_screen_static_opt_in
-                    && !candidate.default_screen_static_opt_in
-                    && self.engine.static_baseline_held()
-                {
-                    return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
-                }
                 self.settings = candidate;
                 if patch.get("appearance").is_some() {
                     self.refresh_wallpaper_tint();
@@ -4020,6 +3965,7 @@ impl App {
                 }
                 self.refresh_rules();
                 self.sync_idle_timer();
+                self.menu.update_popover(|| self.status_popover_state(false));
                 ok(&self.settings)
             }
             Request::HotkeysGet => ok(&self.hotkeys_report()),
@@ -4555,9 +4501,6 @@ impl App {
             return Err(error);
         }
         let parsed: Vec<ItemId> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
-        if parsed.iter().any(|id| self.engine.static_baseline_blocks_item(*id)) {
-            return Err(Response::err(ErrorCode::Busy, static_baseline::ACTIVE_LEASE));
-        }
         let chosen: std::collections::HashSet<_> = parsed.iter().copied().collect();
         let removed: Vec<_> = self
             .library
@@ -4578,21 +4521,13 @@ impl App {
             return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
         }
         // Unverified/forged rows are still removable as metadata only. They
-        // never authorize a file or artwork deletion. Bind actual managed
-        // source identities before asking for OS lease retirement.
+        // never authorize a file or artwork deletion.
         let managed: std::collections::HashMap<_, _> = removed
             .iter()
             .filter_map(|(item, visibility)| {
                 removal_source_proof(&self.paths, item, *visibility).map(|proof| (item.id, proof))
             })
             .collect();
-        let managed_ids: Vec<_> = managed.keys().copied().collect();
-        if !managed_ids.is_empty() && self.engine.prepare_privacy_move(&managed_ids).is_err() {
-            return Err(Response::err(
-                ErrorCode::Busy,
-                "Removal was not applied. Switch away from affected wallpapers and retry when desktop pictures can be verified.",
-            ));
-        }
         let next = removal_candidate(&self.library, &parsed, self.unlocked);
         if let Err(error) = self.commit_candidate(&next) {
             return Err(Response::err(
@@ -4612,7 +4547,8 @@ impl App {
         self.prune_reference_bookkeeping();
         let mut report = RemoveReport { removed: removed.len(), ..RemoveReport::default() };
         let mut cache_ids = Vec::with_capacity(removed.len());
-        for (item, visibility) in removed {
+        let mut pictures = Vec::new();
+        for &(ref item, visibility) in &removed {
             self.hotkeys.unregister_item(item.id);
             self.item_hotkey_failures.remove(&item.id);
             self.engine.forget(item.id);
@@ -4625,14 +4561,25 @@ impl App {
             }
             if !item.is_external()
                 && (!managed.contains_key(&item.id)
-                    || removal_source_proof(&self.paths, &item, visibility).as_ref() != managed.get(&item.id))
+                    || removal_source_proof(&self.paths, item, visibility).as_ref() != managed.get(&item.id))
             {
                 report.retained_media += 1;
                 report.retained_cache += 1;
                 continue;
             }
-            report.retained_media += usize::from(cleanup_removed_media(&self.paths, &item, visibility));
+            // macOS shows a picture from its own file, so that one goes only after the desktop has let go of it.
+            if crate::engine::handed_over(item) && !self.is_staging() {
+                pictures.push((item, visibility));
+            } else {
+                report.retained_media += usize::from(cleanup_removed_media(&self.paths, item, visibility));
+            }
             cache_ids.push(item.id);
+        }
+        if !self.is_staging()
+            && let Err(error) = self.engine.dismiss(&parsed, &pictures)
+        {
+            tracing::warn!(%error, "cannot delete the pictures of removed wallpapers");
+            report.retained_media += pictures.len();
         }
         if !cache_ids.is_empty() {
             let mut retained = std::collections::HashSet::new();
@@ -4730,10 +4677,6 @@ enum Selection {
 
 pub fn engine_root(folder: &std::path::Path) -> Option<PathBuf> {
     return [folder.to_path_buf(), folder.join("assets")].into_iter().find(|folder| scene::files::is_engine(folder));
-}
-
-fn clear_if_removed(item: Option<ItemId>, removed: &[Uuid]) -> Option<ItemId> {
-    return item.filter(|id| !removed.contains(id));
 }
 
 fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMap<HotkeyAction, String>) {

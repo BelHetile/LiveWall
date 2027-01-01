@@ -16,6 +16,7 @@ const RETRY: Duration = Duration::from_secs(5);
 struct Voice {
     player: Option<Retained<AVAudioPlayer>>,
     paused: bool,
+    retry_file: Option<usize>,
     finished: bool,
     turn: usize,
     resting: Option<Instant>,
@@ -42,6 +43,22 @@ fn pick(playlist: Playlist, turn: usize, count: usize, chance: f32) -> usize {
     return turn % count;
 }
 
+// A failed resume is not the end of a track: keep the positioned player until the audio route returns.
+fn resume_paused(paused: &mut bool, resting: &mut Option<Instant>, now: Instant, play: impl FnOnce() -> bool) -> bool {
+    if !*paused {
+        return false;
+    }
+    if resting.is_none_or(|until| now >= until) {
+        if play() {
+            *paused = false;
+            *resting = None;
+        } else {
+            *resting = now.checked_add(RETRY);
+        }
+    }
+    return true;
+}
+
 impl Drop for Voice {
     fn drop(&mut self) {
         if let Some(player) = &self.player {
@@ -55,7 +72,11 @@ impl Voice {
         if count == 0 || self.unavailable.len() == count {
             return None;
         }
-        let start = pick(playlist, self.turn, count, chance);
+        let start = self
+            .retry_file
+            .take()
+            .filter(|index| *index < count)
+            .unwrap_or_else(|| pick(playlist, self.turn, count, chance));
         let file = (start..count).chain(0..start).find(|index| !self.unavailable.contains(index))?;
         self.turn = file + 1;
         return Some(file);
@@ -91,12 +112,13 @@ impl Voice {
                 player.setNumberOfLoops(ENDLESS);
             }
             if !player.play() {
-                self.turn = index;
+                self.retry_file = Some(index);
                 self.resting = Instant::now().checked_add(RETRY);
                 return;
             }
         }
         self.paused = false;
+        self.resting = None;
         self.player = Some(player);
     }
 
@@ -109,8 +131,7 @@ impl Voice {
         let level = (sound.volume * volume).clamp(0.0, 1.0);
         if let Some(player) = &self.player {
             unsafe { player.setVolume(level) };
-            if std::mem::take(&mut self.paused) {
-                unsafe { player.play() };
+            if resume_paused(&mut self.paused, &mut self.resting, Instant::now(), || unsafe { player.play() }) {
                 return;
             }
             if unsafe { player.isPlaying() } {
@@ -165,6 +186,24 @@ mod tests {
             voice.unavailable.insert(2);
             assert_eq!(voice.next_file(mode, 3, 0.0), None);
         }
+    }
+
+    #[test]
+    fn unavailable_audio_output_retries_the_original_random_track_and_paused_player() {
+        let mut voice = Voice::default();
+        let file = voice.next_file(Playlist::Random, 3, 0.0).unwrap();
+        voice.retry_file = Some(file);
+        assert_eq!(voice.next_file(Playlist::Random, 3, 1.0), Some(file));
+        assert_eq!(voice.next_file(Playlist::Random, 3, 1.0), Some(2));
+
+        let now = Instant::now();
+        let (mut paused, mut wait) = (true, None);
+        assert!(resume_paused(&mut paused, &mut wait, now, || false));
+        assert!(paused);
+        assert!(resume_paused(&mut paused, &mut wait, now + RETRY / 2, || panic!("too early")));
+        assert!(resume_paused(&mut paused, &mut wait, now + RETRY, || true));
+        assert!(!paused && wait.is_none());
+        assert!(!resume_paused(&mut paused, &mut wait, now + RETRY, || panic!("already playing")));
     }
 
     #[test]

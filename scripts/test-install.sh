@@ -45,14 +45,24 @@ fi
 file_id() { [[ -e "$1" && ! -L "$1" ]] && ls -id -- "$1" | awk '{print "1:"$1}'; }
 account_home() { printf '%s\n' "$HOME"; }
 lock_parent() { [[ "$MODE" != lockbusy ]]; }
-running_image() { [[ "$MODE" != queryfail ]] && cat "$process"; }
+running_image() {
+    [[ "$MODE" != queryfail ]] || return 2
+    [[ "$(head -n 1 "$process")" == ending ]] || { cat "$process"; return; }
+    tail -n +2 "$process" > "$process.next" && mv "$process.next" "$process"
+    return 2
+}
 trash_previous() { [[ "$1" == "$work/LiveWall.app" ]] && mv -- "$1" "$root/trashed.$RANDOM.$RANDOM"; }
 stage_copy() { [[ "$MODE" != copyfail ]] && cp -R "$1" "$2"; }
 owned_stage() { [[ "$1" == "$work" ]] && ordinary_directory "$1"; }
 ctl() {
     [[ "$1" == "$dest" ]] || { unexpected; return 1; }
     case "$2" in
-        quit) touch "$root/quit"; [[ "$MODE" != quitfail ]] && printf 'stopped\n' > "$process" && { [[ -z "$FORGETS" ]] || rm -f "$FORGETS"; } ;;
+        quit)
+            touch "$root/quit"; [[ "$MODE" != quitfail ]] || return 1
+            if [[ "$MODE" == slowquit ]]; then printf 'ending\nending\nstopped\n'; else printf 'stopped\n'; fi > "$process"
+            [[ -z "$FORGETS" ]] || rm -f "$FORGETS"
+            if [[ "$MODE" == quit_interrupted ]]; then trap - EXIT; exit 86; fi
+            [[ "$MODE" != quietquit ]] ;;
         status) [[ "$(cat "$process")" == "$dest/Contents/MacOS/LiveWall" ]] ;;
         *) unexpected ;;
     esac
@@ -74,6 +84,7 @@ move_bundle() {
 checked_tool() {
     local tool="$1"; shift
     case "$tool" in
+        mktemp) command mktemp "$@" ;;
         plutil)
             [[ "$1" != -lint ]] || return 0
             case "$2" in
@@ -129,6 +140,12 @@ for MODE in quitfail launchfail; do
     [[ "$(file_id "$dest")" == "$old" && ! -e "$work" && -e "$root/quit" && "$(cat "$process")" != stopped ]]
     echo "PASS: $MODE preserves or restores the previous running installation"
 done
+for MODE in slowquit quietquit; do
+    make_old="$MODE"; reset_case; MODE="$make_old"; make_app "$dest" 2.3.0; start_app "$dest"
+    test_install
+    [[ -e "$root/quit" && ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 ]]
+    echo "PASS: $MODE still replaces the old bundle"
+done
 record="$HOME/Library/Application Support/LiveWall/swap-state.json"
 mkdir -p "${record%/*}"
 for version in 2.3.0 2.4.0; do
@@ -140,6 +157,20 @@ done
 reset_case; make_app "$dest" 2.3.0; start_app "$dest"; printf before > "$record"; FORGETS=""; test_install
 [[ "$(cat "$record")" == before ]]; rm "$record"
 echo 'PASS: the original pictures 2.3 forgets while quitting reach the new version'
+# A lost reply can follow an already completed Quit. A terminated installer
+# has no shell variables on retry. Both must preserve even the exact last byte.
+for interrupt in quietquit quit_interrupted; do
+    reset_case; make_app "$dest" 2.3.0; start_app "$dest"
+    printf 'original\n\n\n' > "$record"; cp "$record" "$root/expected"
+    FORGETS="$record"; MODE="$interrupt"
+    if [[ "$interrupt" == quietquit ]]; then version=2.4.0; test_install; else version=2.3.0; expect_failure; fi
+    MODE=good; FORGETS=""
+    if exists "$work"; then recover_stage "$work" "$dest"; fi
+    cmp "$record" "$root/expected"
+    [[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == "$version" ]]
+done
+echo 'PASS: lost Quit reply and abrupt exit preserve the exact legacy pictures record'
+
 reset_case; make_app "$dest" 2.3.0; rm "$dest/Contents/MacOS/lwctl"; MODE=brokenold
 test_install
 [[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 && -x "$dest/Contents/MacOS/lwctl" ]]
@@ -185,6 +216,58 @@ reset_case
 )
 echo 'PASS: documented build settings allowed only while building; profile override refused'
 
+# Exercise crashes after and single failures before every transaction phase.
+# The hooks wrap only these named fixture functions; originals still run. The
+# helper app, replacement, ledger and retry below use the real transaction.
+for point in initial stage_copy sealed remember_pictures quit_for_install settle_pictures move_bundle start_app complete trash_previous discard_stage \
+    lock_parent file_id running_image plutil lipo codesign mktemp; do
+    kinds="fail_before stop_after"
+    # Utility results can be consumed inside a command substitution; failure is
+    # injected there, whereas abrupt whole-transaction stops belong at phases above.
+    case "$point" in lock_parent|file_id|running_image|plutil|lipo|codesign|mktemp) kinds=fail_before ;; esac
+    for kind in $kinds; do (
+        reset_case; make_app "$dest" 2.3.0; start_app "$dest"
+        printf 'old wallpaper\n\n' > "$record"; cp "$record" "$root/expected"
+        FORGETS="$record"
+        case "$point" in
+            initial|sealed|complete) fn=record_state ;;
+            plutil|lipo|codesign|mktemp) fn=checked_tool ;;
+            *) fn="$point" ;;
+        esac
+        # The function name comes only from the fixed list above.
+        original="$(declare -f "$fn")"; eval "${original/#$fn /ordinary }"
+        selected() {
+            case "$point" in
+                initial) [[ "$3" == staging ]] ;;
+                sealed) [[ "$3" != staging && "${4:-pending}" == pending ]] ;;
+                complete) [[ "${4:-pending}" == complete ]] ;;
+                plutil|lipo|codesign|mktemp) [[ "$1" == "$point" ]] ;;
+                *) return 0 ;;
+            esac
+        }
+        inject() {
+            if [[ ! -f "$root/armed" ]] || ! selected "$@"; then ordinary "$@"; return; fi
+            rm "$root/armed"; : > "$root/injected"
+            [[ "$kind" != fail_before ]] || return 73
+            ordinary "$@" || return 1
+            trap - EXIT; exit 86
+        }
+        rm -f "$root/injected"; : > "$root/armed"; eval "$fn() { inject \"\$@\"; }"
+        if test_install > "$root/step.log" 2>&1; then echo "Missing failure: $point/$kind" >&2; exit 1; fi
+        [[ -f "$root/injected" ]] || { cat "$root/step.log" >&2; exit 1; }
+        eval "$original"
+        # Empty old locks are discarded on entry. A phase with a retained
+        # record and a running original requires an explicit retry of its Quit.
+        if exists "$work"; then
+            drop_empty_stage "$work"
+            if exists "$work"; then recover_stage "$work" "$dest" retry; fi
+        fi
+        validate_candidate "$dest"; cmp "$record" "$root/expected"
+        [[ ! -e "$work" && ! -e "$root/unexpected-system-action" ]]
+        printf 'PASS: installer %s / %s\n' "$point" "$kind"
+    ); done
+done
+
 # Download boundary fixture: typed parser/curl/stat/ditto are fully mocked.
 # No network, actual platform temp lookup, archive extraction, or helper run.
 download_parent="$root/download-parent"
@@ -198,9 +281,11 @@ manifest="$download_root/SHA256SUMS.txt"
 write_sums() { printf '%s  LiveWall-macOS.zip\n%s  LiveWall.dmg\n' "$hash" "$dmg_hash" > "$manifest"; }
 write_sums
 BOUNDARY_MODE=good
+boundary_arm="$root/download-armed"
 
 checked_tool() {
     local name="$1"; shift
+    if [[ "${fail_once:-}" == "$name" && -e "$boundary_arm" ]]; then rm "$boundary_arm"; return 74; fi
     case "$name" in
         getconf)
             [[ "$#" == 1 && "$1" == DARWIN_USER_TEMP_DIR ]] || { unexpected; return 2; }
@@ -231,6 +316,10 @@ checked_tool() {
                 https://github.com/BelHetile/LiveWall/releases/download/v2.4.0/SHA256SUMS.txt) [[ "$7" == 5 && "${14}" == -fsSL && "${13}" == 65536 ]] || { unexpected; return 2; } ;;
                 *) unexpected; return 2 ;;
             esac
+            if [[ -n "${cut_at:-}" ]]; then
+                printf '%s' "${payload:0:cut_at}" > "${17}"
+                return 18
+            fi
             touch "$root/mock-curl" ;;
         plutil)
             [[ "$#" == 9 && "$1" == -extract && "$3" == raw && "$4" == -expect \
@@ -300,6 +389,29 @@ done
 BOUNDARY_MODE=oversized
 if bounded_download "$download_root/LiveWall-macOS.zip" 536870912; then exit 1; fi
 BOUNDARY_MODE=good
+make_app "$dest" 2.3.0
+old_id="$(file_id "$dest")"
+for fail_once in getconf stat curl plutil shasum ditto; do
+    : > "$boundary_arm"
+    case "$fail_once" in
+        getconf) if private_download_parent >/dev/null; then exit 1; fi ;;
+        stat) if verify_download_root "$download_parent" "$parent_stamp" "$download_root" "$root_stamp"; then exit 1; fi ;;
+        curl) if fetch_release "$download_root/network-fixture"; then exit 1; fi ;;
+        plutil) if release_tag "$download_root/release.json" >/dev/null; then exit 1; fi ;;
+        shasum|ditto) if extract_private_zip "$download_parent" "$parent_stamp" "$download_root" "$root_stamp" "$hash"; then exit 1; fi ;;
+    esac
+    [[ ! -e "$boundary_arm" && ! -e "$root/mock-extract" && ! -e "$download_root/LiveWall.app" ]]
+    echo "PASS: download command failed once: $fail_once"
+done
+unset fail_once
+payload='short release fixture'
+for ((cut_at=0;cut_at<=${#payload};cut_at++)); do
+    if fetch_asset "$download_root/network-fixture" v2.4.0 LiveWall-macOS.zip; then exit 1; fi
+    [[ "$(cat "$download_root/network-fixture")" == "${payload:0:cut_at}" && ! -e "$root/mock-extract" ]]
+done
+unset cut_at
+[[ "$(file_id "$dest")" == "$old_id" && "$(cat "$dest/Contents/Info.plist")" == 2.3.0 && ! -e "$work" ]]
+echo 'PASS: interrupted synthetic download at every byte refuses to continue'
 umask 077
 extract_private_zip "$download_parent" "$parent_stamp" "$download_root" "$root_stamp" "$hash"
 [[ "$(umask)" == 0077 && -e "$root/mock-extract" ]]

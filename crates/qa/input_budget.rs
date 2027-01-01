@@ -63,3 +63,25 @@ fn repeated_scroll_reads_only_demanded_rows_and_retains_bounded_images() {
         assert_eq!(projection.retained_ids().count(), artwork::MAX_ARTWORK);
     }
 }
+
+#[test]
+fn repeated_settings_requests_only_schedule_work_for_effective_changes() {
+    // One request each simulated second; count the same decision used at dispatch,
+    // not wall-clock timings, filesystem timestamps or the speed of the Mac.
+    let mut settings = model::Settings { muted: false, ..Default::default() };
+    let mut work = Vec::new();
+    for second in 0..3600 {
+        let patch = match second {
+            200..400 => serde_json::json!({"muted":true}),
+            400..600 => serde_json::json!({"muted":false}),
+            _ => serde_json::json!({}),
+        };
+        if model::apply_patch(&mut settings, &patch).unwrap() {
+            work.push(second);
+        }
+    }
+    assert_eq!(work, [200, 400]);
+    let previous = settings.clone();
+    assert!(model::apply_patch(&mut settings, &serde_json::json!({"volume":"bad"})).is_err());
+    assert_eq!(previous, settings);
+}

@@ -666,6 +666,36 @@ impl Layer {
         });
     }
 
+    pub fn set_reference(&mut self, library: &Library, object: &Object, referenced: bool) -> Result<(), Error> {
+        if self.referenced == referenced {
+            return Ok(());
+        }
+        // A direct-only layer has no shader for its offscreen result. Prepare it before replacing a working layer.
+        if referenced && self.finish.is_none() {
+            let mut next = match &object.content {
+                Content::Image(image) => Self::image(library, object, image, true)?,
+                Content::Text(text) => Self::text(library, object, text, true)?,
+                _ => return Ok(()),
+            };
+            next.seconds = self.seconds;
+            if let (Some(old), Some(new)) = (&mut self.skin, &mut next.skin) {
+                std::mem::swap(&mut old.sway, &mut new.sway);
+                std::mem::swap(&mut old.placed, &mut new.placed);
+            }
+            *self = next;
+        } else {
+            self.referenced = referenced;
+            self.kept = None;
+            if !referenced && self.chains.is_empty() {
+                self.release();
+                self.slots.clear();
+                self.current = 0;
+                self.limit = 0;
+            }
+        }
+        Ok(())
+    }
+
     pub fn hidden_needs_sync(&self, object: &Object) -> bool {
         self.skin.is_some()
             || self

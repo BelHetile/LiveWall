@@ -649,8 +649,6 @@ pub enum Request {
     Spaces,
     Windows,
     Desktop,
-    /// Independent, explicitly consented one-screen static system route.
-    StaticBaselineStatus,
     /// Cached typed destinations and optional explicitly captured source token.
     DirectAssignmentTargets {
         #[serde(default)]
@@ -663,19 +661,6 @@ pub enum Request {
         source_revision: Option<String>,
         #[serde(default)]
         replace_all_confirmed: bool,
-    },
-    StaticBaselinePlan {
-        item: String,
-    },
-    StaticBaselineApply {
-        item: String,
-        proof: String,
-        #[serde(default)]
-        consent: bool,
-    },
-    StaticBaselineRestore {
-        #[serde(default)]
-        consent: bool,
     },
     Rules,
     LibraryList,
@@ -1008,11 +993,6 @@ impl Request {
             {
                 return Err("The direct assignment selection or proof is invalid.");
             }
-            Self::StaticBaselineApply { proof, .. }
-                if proof.is_empty() || proof.len() > 128 || !proof.bytes().all(|byte| byte.is_ascii_graphic()) =>
-            {
-                return Err("The static screen proof token is invalid.");
-            }
             Self::SetGeometry { geometry, .. }
                 if ![geometry.x, geometry.y, geometry.zoom].into_iter().all(f64::is_finite) =>
             {
@@ -1250,34 +1230,10 @@ mod tests {
         ];
     }
 
-    #[test]
-    fn static_baseline_requests_require_explicit_consent_and_bounded_proof() {
-        let decode_request = |bytes: &[u8]| decode::<RequestEnvelope>(bytes).unwrap().request;
-        let token = "12345678-1234-4321-8765-123456789abc";
-        let apply = decode_request(
-            format!(r#"{{"v":1,"cmd":"static-baseline-apply","item":"item","proof":"{token}"}}"#).as_bytes(),
-        );
-        assert_eq!(apply, Request::StaticBaselineApply { item: "item".into(), proof: token.into(), consent: false });
-        assert_eq!(
-            decode_request(br#"{"v":1,"cmd":"static-baseline-restore"}"#),
-            Request::StaticBaselineRestore { consent: false }
-        );
-        for proof in [String::new(), "a b".into(), "a".repeat(129), "é".into()] {
-            assert!(Request::StaticBaselineApply { item: "item".into(), proof, consent: true }.validate_ipc().is_err());
-        }
-        assert!(
-            Request::StaticBaselineApply { item: "item".into(), proof: token.into(), consent: true }
-                .validate_ipc()
-                .is_ok()
-        );
-        assert!(!Request::StaticBaselineStatus.allowed_during_privacy_recovery());
-    }
-
     fn phase4_requests() -> Vec<Request> {
         return vec![
             Request::PersistenceGet,
             Request::PersistenceRetry,
-            Request::StaticBaselineStatus,
             Request::DirectAssignmentTargets { item: None },
             Request::DirectAssignment {
                 item: None,
@@ -1289,9 +1245,6 @@ mod tests {
                 source_revision: None,
                 replace_all_confirmed: false,
             },
-            Request::StaticBaselinePlan { item: "a".into() },
-            Request::StaticBaselineApply { item: "a".into(), proof: "opaque-proof".into(), consent: true },
-            Request::StaticBaselineRestore { consent: true },
             Request::LockFollowDesktop,
             Request::ApplyBoth {
                 item: "a".into(),

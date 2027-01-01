@@ -1,4 +1,6 @@
+pub(super) mod input;
 mod lock;
+pub(super) mod slider_value;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -472,6 +474,17 @@ impl Inspector {
             return None;
         }
         return self.displayed_item();
+    }
+
+    pub fn view_button_item(&self, sender: &NSButton) -> Option<ItemId> {
+        if self.tab != Tab::View
+            || !self.seen
+            || sender.isHiddenOrHasHiddenAncestor()
+            || !sender.isDescendantOf(&self.content)
+        {
+            return None;
+        }
+        self.displayed_item()
     }
 
     pub fn adjustment_item(&self, sender: &NSControl) -> Option<ItemId> {
@@ -1005,8 +1018,9 @@ impl Inspector {
         }
         let settings = &item.settings;
         let silent = settings.muted || settings.volume <= 0.0;
-        widgets::set_icon(&controls.mute, if silent { "speaker.slash.fill" } else { "speaker.wave.2.fill" });
-        widgets::set_icon(&controls.play, if self.playing { "pause.fill" } else { "play.fill" });
+        let [sound, playback] = input::transport_labels(silent, self.playing);
+        widgets::set_icon(&controls.mute, sound);
+        widgets::set_icon(&controls.play, playback);
         let listening = self.listening.is_some();
         let tint = if listening { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
         controls.listen.setContentTintColor(Some(&tint));
@@ -1044,7 +1058,7 @@ impl Inspector {
         controls.recorder.show(item.hotkey.as_ref());
         let tip = match &item.hotkey_problem {
             Some(problem) => widgets::raw(&crate::i18n::trf("Not active: %@", &[text(problem.clone())])),
-            None => widgets::ns("Click, then press a shortcut. ⌫ clears it, ⎋ cancels."),
+            None => widgets::ns(super::settings::RECORDER_HINT),
         };
         controls.recorder.setToolTip(Some(&tip));
         controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
@@ -1583,15 +1597,13 @@ fn field(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retained<Numb
         SCRUB => (1.0, duration),
         _ => (0.05, |value| format!("{value:.2}×")),
     };
-    let parse: fn(&str) -> Option<f64> = if tag == SCRUB { seconds } else { widgets::number };
-    return NumberField::new(mtm, Units { step, format, parse }, tag, VALUE_WIDTH, sel!(typed:), target);
-}
-
-fn seconds(text: &str) -> Option<f64> {
-    let Some((minutes, rest)) = text.split_once(':') else {
-        return widgets::number(text);
+    let parse: fn(&str) -> Option<f64> = match tag {
+        VOLUME => |s| input::number(s, "%"),
+        HORIZONTAL | VERTICAL => |s| input::number(s, "px"),
+        SCRUB => input::seconds,
+        _ => |s| input::number(s, "×"),
     };
-    return Some(widgets::number(minutes)? * 60.0 + widgets::number(rest)?);
+    return NumberField::new(mtm, Units { step, format, parse }, tag, VALUE_WIDTH, sel!(typed:), target);
 }
 
 fn fill_folders(popup: &NSPopUpButton, library: &Library, source: &Item) {

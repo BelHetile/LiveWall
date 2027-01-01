@@ -4,11 +4,79 @@
 //! position/intersection oracle. No native windows or real assets are opened.
 use std::collections::BTreeSet;
 
-use super::{Layout, LogicalRow, MAX_MOUNTED, step};
+use super::{COLUMN_GAP, Layout, LogicalRow, MAX_MOUNTED, PADDING, metrics, step};
+
+#[test]
+fn card_frames_fit_in_reading_order_at_every_supported_width() {
+    for width in 520..=5120 {
+        let width = f64::from(width);
+        for (height, list) in [(640.0, false), (2160.0, false), (2160.0, true)] {
+            let (_, columns, tile_width, tile_height, row_gap) = metrics(width, height, list);
+            let layout = Layout {
+                columns,
+                count: 5000,
+                left: PADDING,
+                top: 14.0,
+                tile_width,
+                tile_height,
+                column_gap: COLUMN_GAP,
+                row_gap,
+            };
+            // Every column, a row boundary, and the final (possibly partial) row.
+            for pos in (0..columns * 2).chain(5000 - columns..5000) {
+                let card = layout.rect(pos).unwrap();
+                assert!(card.x >= PADDING && card.x + card.w <= width - PADDING + 1e-8, "{width} {pos}");
+                if pos > 0 {
+                    let before = layout.rect(pos - 1).unwrap();
+                    if pos.is_multiple_of(columns) {
+                        assert!(card.y >= before.y + before.h && card.x <= before.x);
+                    } else {
+                        assert!(card.x >= before.x + before.w && (card.y - before.y).abs() < 1e-8);
+                    }
+                }
+            }
+        }
+    }
+}
 use crate::model::ItemId;
 
 const DEFAULT_SEED: u32 = 0x53e1_2adb;
 const STEPS: usize = 1024;
+
+#[test]
+fn five_thousand_wallpapers_only_construct_tiles_entering_the_viewport() {
+    use std::collections::HashMap;
+    let width = 32;
+    let mut previous = HashMap::new();
+    let mut render = |ids: &[ItemId]| {
+        let mut built = 0;
+        let mut next = HashMap::new();
+        for &id in ids {
+            let known = previous.contains_key(&id);
+            let (tile, fresh) = super::mount_tile(&mut previous, id, || {
+                built += 1;
+                id
+            });
+            assert_eq!(tile, id);
+            assert!(next.insert(id, tile).is_none());
+            assert_ne!(fresh, known);
+        }
+        previous = next;
+        assert!(previous.len() <= width);
+        built
+    };
+    for start in 0..=5000 - width {
+        let rows: Vec<_> = (start..start + width).map(id).collect();
+        assert_eq!(render(&rows), if start == 0 { width } else { 1 });
+        assert_eq!(render(&rows), 0);
+        if start == 2500 {
+            let mut changed = rows.clone();
+            changed[9] = id(6000);
+            assert_eq!(render(&changed), 1);
+            assert_eq!(render(&rows), 1);
+        }
+    }
+}
 
 struct Rng(u32);
 
@@ -149,16 +217,16 @@ fn assert_positions(layout: Layout, origin: f64, height: f64, backing: &[ItemId]
         let row = rows[position];
         assert_eq!(backing.get(row.index), Some(&row.id));
         assert!(mounted_ids.insert(row.id));
-        let rect = layout.frame(position).unwrap();
+        let rect = layout.rect(position).unwrap();
         let x = layout.left + points(position % layout.columns) * (layout.tile_width + layout.column_gap);
         let y = layout.top + points(position / layout.columns) * stride;
-        assert!((rect.origin.x - x).abs() < 1e-8 && (rect.origin.y - y).abs() < 1e-8);
-        assert!((rect.size.width - layout.tile_width).abs() < 1e-8);
-        assert!((rect.size.height - layout.tile_height).abs() < 1e-8);
+        assert!((rect.x - x).abs() < 1e-8 && (rect.y - y).abs() < 1e-8);
+        assert!((rect.w - layout.tile_width).abs() < 1e-8);
+        assert!((rect.h - layout.tile_height).abs() < 1e-8);
     }
     let document = layout.top + points(rows.len().div_ceil(layout.columns)) * stride + 32.0;
     assert!((layout.document_height(32.0) - document).abs() < 1e-8);
-    assert!(layout.frame(rows.len()).is_none());
+    assert!(layout.rect(rows.len()).is_none());
 }
 
 fn assert_keyboard(layout: Layout, rows: &[LogicalRow], selected: Option<ItemId>, delta: isize) -> Option<ItemId> {
@@ -177,9 +245,9 @@ fn assert_keyboard(layout: Layout, rows: &[LogicalRow], selected: Option<ItemId>
     assert_eq!(actual, expected.copied(), "logical keyboard selection cannot use recycled native indices");
     if let Some(row) = actual {
         let position = rows.iter().position(|logical| logical.id == row.id).unwrap();
-        let frame = layout.frame(position).unwrap();
+        let frame = layout.rect(position).unwrap();
         assert!(
-            layout.mount_range(frame.origin.y, layout.tile_height).contains(&position),
+            layout.mount_range(frame.y, layout.tile_height).contains(&position),
             "offscreen keyboard destination must have a revealable logical frame"
         );
     }
@@ -288,7 +356,7 @@ fn virtual_wall_invalid_viewports_and_geometry_fail_closed() {
     ] {
         assert_eq!(invalid.visible_range(0.0, 620.0), 0..0);
         assert_eq!(invalid.mount_range(0.0, 620.0), 0..0);
-        assert!(invalid.frame(0).is_none());
+        assert!(invalid.rect(0).is_none());
         assert!(invalid.document_height(32.0).abs() < f64::EPSILON);
     }
 }

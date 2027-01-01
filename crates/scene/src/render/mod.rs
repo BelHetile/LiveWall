@@ -1,3 +1,26 @@
+// Count actual scene rendering commands in tests, rather than timing the machine or estimating from object counts.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    draws: usize,
+    writes: usize,
+    allocations: usize,
+}
+
+#[cfg(test)]
+std::thread_local! { static WORK: std::cell::Cell<Work> = std::cell::Cell::new(Work::default()); }
+
+macro_rules! meter {
+    ($field:ident) => {
+        #[cfg(test)]
+        crate::render::WORK.with(|stamp| {
+            let mut work = stamp.get();
+            work.$field += 1;
+            stamp.set(work);
+        });
+    };
+}
+
 pub mod gpu;
 
 mod dust;
@@ -267,11 +290,16 @@ impl Renderer {
             document.objects.iter().flat_map(|object| object.dependencies.iter().copied()).collect();
         self.node_order = document.objects.entries().map(|(index, _)| index).collect();
         for &index in &self.node_order {
-            if self.nodes.contains_key(&index) {
-                continue;
-            }
             let object = &document.objects[index];
             let referenced = wanted.contains(&object.id);
+            if let Some(node) = self.nodes.get_mut(&index) {
+                if let Some(Node::Layer(layer)) = node
+                    && let Err(error) = layer.set_reference(&self.library, object, referenced)
+                {
+                    self.library.report(&error.to_string());
+                }
+                continue;
+            }
             let layer = |layer: Layer| Some(Node::Layer(Box::new(layer)));
             let node = match &object.content {
                 Content::Image(image) => Layer::image(&self.library, object, image, referenced).map(layer),
@@ -622,6 +650,132 @@ mod tests {
     const TINT: &str = "uniform sampler2D g_Texture0; varying vec2 v_Place;
         uniform vec3 u_Tint; // {\"material\":\"tint\",\"type\":\"color\",\"default\":\"1 1 1\"}
         void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_Place).rgb * u_Tint, 1.0); }";
+
+    fn generated_scene(gpu: &Rc<Gpu>, state: &mut u32, moving: bool) -> (Renderer, usize) {
+        use crate::package::Package;
+        let mut next = || {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *state >> 16
+        };
+        let count = 2 + next() as usize % 5;
+        let mut objects = Vec::new();
+        for index in 0..count {
+            let at = format!("{} {} 0", next() % 54 + 5, next() % 26 + 3);
+            let mut item = json!({"id":index+1, "image":"box.json", "size":"8 8", "origin":at});
+            if moving && index == 0 {
+                item["alpha"] = json!({"value":1, "animation":{"c0":[{"frame":0,"value":0.1},{"frame":9,"value":1}],
+                    "options":{"fps":1,"length":10,"mode":"loop"}}});
+                item["brightness"] = json!({"value":1,"script":"export function update(v){return 1;}"});
+                item["effects"] = json!([{"file":"effect.json"}]);
+            }
+            objects.push(item);
+        }
+        if moving {
+            objects.push(json!({"id":91,"particle":"dust.json","origin":"32 16 0"}));
+        }
+        let root = json!({"general":{"orthogonalprojection":{"width":64,"height":32}},"objects":objects});
+        let dust = r#"{"material":"m.json","maxcount":6,"emitter":[{"name":"sphererandom","rate":1}],"initializer":[{"name":"lifetimerandom","min":1,"max":2}]}"#;
+        let doc = Document::parse(&root);
+        let entries = [
+            ("dust.json", dust),
+            ("box.json", r#"{"material":"m.json","solidlayer":true}"#),
+            ("effect.json", r#"{"passes":[{"material":"m.json"}]}"#),
+            ("m.json", r#"{"passes":[{"shader":"box","textures":["$white"],"blending":"normal"}]}"#),
+            ("materials/util/effectpassthrough.json", r#"{"passes":[{"shader":"box"}]}"#),
+            ("shaders/box.vert", VERTEX),
+            ("shaders/box.frag", "uniform vec4 g_Color4; void main(){gl_FragColor=g_Color4;}"),
+        ]
+        .map(|(name, data)| (name, data.as_bytes()));
+        let files = Files::new(Package::parse(pack(&entries).unwrap()).unwrap(), None);
+        (Renderer::new(Rc::clone(gpu), files, doc, Rc::new(Plain)), objects.len())
+    }
+
+    #[test]
+    fn hidden_layer_tracks_a_dependency_created_and_removed_by_script() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else {
+            eprintln!("SKIP: no GPU adapter");
+            return;
+        };
+        let (mut scene, _) = generated_scene(&gpu, &mut 12, false);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.target(64, 32, format);
+        scene.board.borrow_mut().document.objects[0].visible = false;
+        let sample = |scene: &mut Renderer| {
+            scene.advance(1.0 / 30.0);
+            scene.draw(&target.view, format, 64, 32);
+            scene.nodes[&0].as_ref().unwrap().layer().unwrap().result().is_some()
+        };
+        assert!(!sample(&mut scene));
+        let id = scene.board.borrow().document.objects[0].id;
+        let consumer = scene.board.borrow_mut().document.create(&json!({"dependencies":[id]})).unwrap();
+        assert!(sample(&mut scene), "a new consumer needs its hidden source rendered into a picture");
+        assert!(scene.board.borrow_mut().document.remove(consumer));
+        assert!(!sample(&mut scene), "the last consumer left; the hidden source no longer needs a picture");
+        assert!(scene.problems().is_empty(), "{:?}", scene.problems());
+        eprintln!("ran GPU runtime dependency regression");
+    }
+
+    #[test]
+    fn seeded_scenes_spend_only_bounded_work_through_a_simulated_hour() {
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(17_734_u32, |s| s.parse().expect("u32 seed"));
+        eprintln!("LIVEWALL_QA_SEED={seed}");
+        let Ok(gpu) = Gpu::open().map(Rc::new) else {
+            eprintln!("SKIP: no GPU adapter");
+            return;
+        };
+        let mut state = seed;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let targets = [(64, 32), (96, 48)].map(|(w, h)| (gpu.target(w, h, format), w, h));
+        for moving in [false, true] {
+            let (mut scene, count) = generated_scene(&gpu, &mut state, moving);
+            let weak = Rc::downgrade(&scene.board);
+            let mut elapsed = 0;
+            let mut intervals = 0;
+            let mut frames = 0;
+            while elapsed < 3600 {
+                // A suspended player sends no tick; resume must not inject time spent asleep.
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                intervals += 1;
+                if state >> 29 == 0 {
+                    assert_eq!(scene.board.borrow().clock.to_bits(), f64::from(elapsed).to_bits());
+                    continue;
+                }
+                scene.advance(1.0);
+                elapsed += 1;
+                let board = scene.board.borrow();
+                assert_eq!(board.clock.to_bits(), f64::from(elapsed).to_bits());
+                assert!(board.document.objects.iter().all(|obj| obj.origin.is_finite()
+                    && obj.size.is_finite()
+                    && obj.alpha.is_finite()
+                    && obj.brightness.is_finite()));
+                assert_eq!((scene.nodes.len(), scene.node_order.len()), (count, count));
+                drop(board);
+                if elapsed % 97 != 0 {
+                    continue;
+                }
+                let index = usize::from(elapsed >= 1800);
+                let (target, w, h) = &targets[index];
+                WORK.with(|v| v.set(Work::default()));
+                let drawn = scene.redraw(&target.view, format, *w, *h);
+                let work = WORK.with(Cell::get);
+                assert!(
+                    work.draws <= 5 * count + 6 && work.writes <= 4 * count + 8 && work.allocations <= 6 * count + 20,
+                    "seed={seed}, moving={moving}, t={elapsed}, {work:?}"
+                );
+                if !moving && ((600..1800).contains(&elapsed) || elapsed >= 2400) {
+                    assert!(!drawn, "static scene submitted a frame at {elapsed}");
+                    assert_eq!(work, Work::default(), "seed={seed}, idle t={elapsed}");
+                }
+                frames += usize::from(drawn);
+            }
+            assert!(intervals > elapsed && frames >= 2, "seed={seed}, frames={frames}");
+            assert!(scene.problems().is_empty(), "{:?}", scene.problems());
+            drop(scene);
+            assert!(weak.upgrade().is_none(), "scene retained after teardown");
+            gpu.wait().unwrap();
+        }
+        eprintln!("ran GPU scene budgets and two simulated hours");
+    }
 
     #[test]
     fn a_scene_rests_until_something_changes() {

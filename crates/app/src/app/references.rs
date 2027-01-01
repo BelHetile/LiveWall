@@ -207,7 +207,7 @@ fn bounded_candidates(ids: &[ItemId], states: &HashMap<ItemId, Availability>, cu
 
 // Retain the explicitly selected first ID, then discover Unknown sources
 // before rechecking already-known viewport neighbors. Order and dedup stable.
-fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>) -> Vec<ItemId> {
+fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>, slots: usize) -> Vec<ItemId> {
     let mut seen = HashSet::new();
     ids.first()
         .into_iter()
@@ -215,6 +215,7 @@ fn prioritized_checks(ids: &[ItemId], states: &HashMap<ItemId, Availability>) ->
         .chain(ids.iter())
         .copied()
         .filter(|id| states.contains_key(id) && seen.insert(*id))
+        .take(slots)
         .collect()
 }
 
@@ -466,7 +467,8 @@ impl App {
         let now = Instant::now();
         let pending = self.references.pending.borrow();
         let checked = self.references.checked.borrow();
-        if pending.len() >= MAX_PENDING {
+        let slots = MAX_PENDING.saturating_sub(pending.len());
+        if slots == 0 {
             return;
         }
         // Skip cooldown/pending IDs before indexing any library rows. Index
@@ -493,7 +495,7 @@ impl App {
             .map(|item| (item.id, item))
             .collect();
         let states = external.iter().map(|(id, item)| (*id, item.availability)).collect();
-        for id in prioritized_checks(ids, &states) {
+        for id in prioritized_checks(ids, &states, slots) {
             if self.references.pending.borrow().len() >= MAX_PENDING {
                 break;
             }
@@ -1361,19 +1363,32 @@ mod tests {
         for id in &ids[20..] {
             states.insert(*id, Availability::Unknown);
         }
-        let first = prioritized_checks(&ids, &states);
+        let first = prioritized_checks(&ids, &states, MAX_PENDING);
         assert_eq!(first[0], ids[0]);
         assert_eq!(&first[1..MAX_PENDING], &ids[20..20 + MAX_PENDING - 1]);
         for id in &first[..MAX_PENDING] {
             states.remove(id);
         }
-        let tail = prioritized_checks(&ids, &states);
+        let tail = prioritized_checks(&ids, &states, MAX_PENDING);
         assert_eq!(&tail[..13], &ids[35..48]);
         // Deleted/completed IDs cannot occupy a candidate with absent state.
         assert!(!tail.contains(&ids[0]));
         let mut doubled = ids.clone();
         doubled.extend(ids.iter().copied());
-        assert_eq!(prioritized_checks(&doubled, &states), tail);
+        assert_eq!(prioritized_checks(&doubled, &states, MAX_PENDING), tail);
+    }
+
+    #[test]
+    fn a_5000_item_playlist_only_builds_the_worklist_that_can_start() {
+        let ids: Vec<_> = (1..=5_000_u128).map(Uuid::from_u128).collect();
+        let mut states: HashMap<_, _> = ids.iter().copied().map(|id| (id, Availability::Available)).collect();
+        states.insert(ids[4_999], Availability::Unknown);
+        assert!(prioritized_checks(&ids, &states, 0).is_empty());
+        assert_eq!(prioritized_checks(&ids, &states, 1), [ids[0]]);
+        assert_eq!(prioritized_checks(&ids, &states, 2), [ids[0], ids[4_999]]);
+        let batch = prioritized_checks(&ids, &states, MAX_PENDING);
+        assert_eq!(batch.len(), MAX_PENDING);
+        assert_eq!(&batch[2..], &ids[1..MAX_PENDING - 1]);
     }
 
     #[test]

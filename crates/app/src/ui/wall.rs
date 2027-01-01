@@ -24,7 +24,15 @@ use objc2_quartz_core::{
     kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCATransitionFade,
 };
 
-use super::wall_layout::{self, Layout as LogicalLayout, LogicalRow};
+pub use super::wall_layout::TILE_ASPECT;
+use super::wall_layout::{self, COLUMN_GAP, Layout as LogicalLayout, LogicalRow, PADDING, ROW_HEIGHT};
+
+impl LogicalLayout {
+    fn frame(self, position: usize) -> Option<CGRect> {
+        let r = self.rect(position)?;
+        Some(CGRect::new(CGPoint::new(r.x, r.y), CGSize::new(r.w, r.h)))
+    }
+}
 
 #[path = "playlist_rows.rs"]
 mod playlist_rows;
@@ -37,15 +45,11 @@ use crate::ui::widgets::{self, Passive, Weight};
 use crate::ui::{actions, drop, later, menus, player};
 use playlist_rows::PlaylistRows;
 
-pub const TILE_ASPECT: CGFloat = 10.0 / 16.0;
-const PADDING: CGFloat = 16.0;
-const MIN_TILE: CGFloat = 240.0;
-const COLUMN_GAP: CGFloat = 16.0;
-const ROW_GAP: CGFloat = 22.0;
-const LABEL_HEIGHT: CGFloat = 42.0;
+#[path = "tile_target.rs"]
+mod tile_target;
+
 const RADIUS: CGFloat = 16.0;
 const RING_GAP: CGFloat = 5.0;
-const ROW_HEIGHT: CGFloat = 78.0;
 const ROW_ART: CGFloat = 96.0;
 const MORPH: f64 = 0.3;
 const STATUS_WIDTH: CGFloat = 280.0;
@@ -381,9 +385,10 @@ define_class!(
                 return;
             }
             FIRST_CLICK.with(|first| first.set((event.clickCount() == 1).then_some((id, event.timestamp()))));
-            let Some(index) = super::library_actions::visible_index(id) else { return };
+            let Some(index) = tile_target::after(id, crate::ui::focus, super::library_actions::visible_index) else {
+                return;
+            };
             self.ivars().pressed.set(Some(event.locationInWindow()));
-            crate::ui::focus();
             crate::ui::select(Some(index));
         }
 
@@ -406,12 +411,10 @@ define_class!(
 
         #[unsafe(method_id(menuForEvent:))]
         fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
-            if let Some(index) = super::library_actions::visible_index(self.ivars().ident) {
-                crate::ui::select(Some(index));
-                menus::context_menu(self.mtm(), index)
-            } else {
-                None
-            }
+            let id = self.ivars().ident;
+            super::library_actions::visible_index(id)
+                .and_then(|index| tile_target::after(id, || crate::ui::select(Some(index)), super::library_actions::visible_index))
+                .and_then(|index| menus::context_menu(self.mtm(), index))
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -467,10 +470,17 @@ impl TileView {
             note.setString_forType(&widgets::raw(&payload), &drop::playlist_order());
         }
         let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&*note));
-        let thumb = ivars.thumb.borrow().clone();
+        // AppKit owns the drag image independently of the tile. A later relock cannot take it back.
+        let public = crate::app::with(|app| {
+            !app.persistence_status().recovery_required
+                && super::private_presentation::public_drag(app.library(), ivars.ident)
+        })
+        .unwrap_or(false);
+        let thumb = if public { ivars.thumb.borrow().clone() } else { widgets::symbol("photo.on.rectangle", 30.0) };
         let shape = thumb.as_ref().map(|image| image.size()).filter(|size| size.width > 0.0 && size.height > 0.0);
         let aspect = shape.map_or(TILE_ASPECT, |size| size.height / size.width);
-        let size = CGSize::new(LIFTED, LIFTED * aspect);
+        let width = if public { LIFTED } else { 40.0 };
+        let size = CGSize::new(width, width * aspect);
         let point = self.convertPoint_fromView(now, None);
         let origin = CGPoint::new(point.x - size.width / 2.0, point.y - size.height / 2.0);
         let contents = thumb.as_deref().map(AsRef::<AnyObject>::as_ref);
@@ -1757,18 +1767,18 @@ impl WallView {
         for (position, logical) in wanted {
             let (rank, schedule, current) = playlist_rows.row(logical.id);
             let row = RowContext { list, rank, current, schedule, calendar: ivars.calendar.get() };
-            let (tile, fresh) = if let Some(tile) = previous.remove(&logical.id) {
-                if refresh {
-                    tile.content(library, logical.index, filter.scope, theme);
-                    tile.row_details(library, logical.index, row);
-                }
-                (tile, false)
-            } else {
-                let tile = TileView::new(self.mtm(), logical.index, library, filter.scope, theme);
+            let (tile, fresh) = wall_layout::mount_tile(&mut previous, logical.id, || {
+                TileView::new(self.mtm(), logical.index, library, filter.scope, theme)
+            });
+            if !fresh && refresh {
+                tile.content(library, logical.index, filter.scope, theme);
+            }
+            if fresh || refresh {
                 tile.row_details(library, logical.index, row);
+            }
+            if fresh {
                 ivars.document.addSubview(&tile);
-                (tile, true)
-            };
+            }
             tile.set_selected(ivars.selected.get() == Some(logical.id));
             Self::place_mounted(&tile, layout, position, list, animate && !fresh, refresh);
             tiles.push(tile);
@@ -1966,24 +1976,8 @@ impl WallView {
         }
         ivars.last_width.set(width);
         ivars.last_height.set(room.height);
-        let usable = (width - PADDING * 2.0).max(MIN_TILE);
         let list = ivars.list.get();
-        let (columns, tile, height, gap) = if list {
-            (1, usable, ROW_HEIGHT, 2.0)
-        } else {
-            let columns = wall_layout::grid_columns(
-                usable,
-                room.height,
-                MIN_TILE,
-                COLUMN_GAP,
-                TILE_ASPECT,
-                LABEL_HEIGHT,
-                ROW_GAP,
-            );
-            let count = f64::from(u32::try_from(columns).unwrap_or(1));
-            let tile = (usable - COLUMN_GAP * (count - 1.0)) / count;
-            (columns, tile, tile * TILE_ASPECT + LABEL_HEIGHT, ROW_GAP)
-        };
+        let (usable, columns, tile, height, gap) = wall_layout::metrics(width, room.height, list);
         ivars.columns.set(columns);
         let header_room = if ivars.playlist.view.isHidden() { 0.0 } else { PLAYLIST_ROOM };
         ivars.playlist.view.setFrame(CGRect::new(CGPoint::new(PADDING, TOP), CGSize::new(usable, PLAYLIST_ROOM - TOP)));

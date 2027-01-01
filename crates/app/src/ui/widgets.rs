@@ -81,9 +81,7 @@ pub struct NumberIvars {
     settled: RefCell<String>,
 }
 
-fn unfinished(editing: bool, current: &str, settled: &str) -> bool {
-    editing && current != settled
-}
+use super::inspector::input::unfinished;
 
 define_class!(
     #[unsafe(super(NSTextField))]
@@ -161,7 +159,7 @@ impl NumberField {
     /// The number the user has entered; from now on the text may be replaced by what became of it.
     pub fn value(&self) -> Option<f64> {
         let ivars = self.ivars();
-        let text = self.stringValue().to_string();
+        let text = self.current_text();
         let value = (ivars.units.parse)(&text);
         *ivars.settled.borrow_mut() = text;
         return value;
@@ -170,13 +168,17 @@ impl NumberField {
     pub fn show(&self, value: f64) {
         let ivars = self.ivars();
         let text = (ivars.units.format)(value);
-        let current = self.stringValue().to_string();
+        let current = self.current_text();
         // A refresh must not replace unfinished input or move the cursor.
         if current == text || unfinished(self.editing(), &current, &ivars.settled.borrow()) {
             return;
         }
         self.setStringValue(&ns(&text));
         *ivars.settled.borrow_mut() = text;
+    }
+
+    fn current_text(&self) -> String {
+        self.currentEditor().map_or_else(|| self.stringValue().to_string(), |editor| editor.string().to_string())
     }
 
     pub fn editing(&self) -> bool {
@@ -188,19 +190,6 @@ impl NumberField {
         let Some(editor) = focus.downcast_ref::<NSText>().filter(|text| text.isFieldEditor()) else { return false };
         unsafe { editor.delegate() }.is_some_and(|field| field.isKindOfClass(Self::class()))
     }
-}
-
-pub fn number(text: &str) -> Option<f64> {
-    let cleaned: String = text
-        .chars()
-        .map(|character| match character {
-            ',' => '.',
-            '−' => '-',
-            other => other,
-        })
-        .filter(|character| character.is_ascii_digit() || matches!(character, '.' | '-' | '+'))
-        .collect();
-    return cleaned.parse().ok();
 }
 
 pub enum Weight {
@@ -289,7 +278,11 @@ pub fn styled(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttribut
 }
 
 pub fn symbol(name: &str, size: CGFloat) -> Option<Retained<NSImage>> {
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&raw(name), None)?;
+    return described_symbol(name, size, None);
+}
+
+fn described_symbol(name: &str, size: CGFloat, description: Option<&NSString>) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&raw(name), description)?;
     let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { NSFontWeightMedium });
     return image.imageWithSymbolConfiguration(&config);
 }
@@ -594,10 +587,15 @@ pub fn icon_button(mtm: MainThreadMarker, name: &str, action: Sel, target: &AnyO
     return button;
 }
 
-pub fn set_icon(button: &NSButton, name: &str) {
-    if let Some(image) = symbol(name, 13.0) {
+pub fn set_icon(button: &NSButton, (name, action): (&str, &str)) {
+    let description = ns(action);
+    if button.toolTip().as_deref() == Some(&description) {
+        return;
+    }
+    if let Some(image) = described_symbol(name, 13.0, Some(&description)) {
         button.setImage(Some(&image));
     }
+    button.setToolTip(Some(&description));
 }
 
 pub fn lock_mark(item: &NSMenuItem, icon: Option<&str>, checked: bool) {

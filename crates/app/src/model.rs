@@ -932,7 +932,7 @@ impl Library {
     pub fn migrate_shortcut_scopes(&mut self) -> bool {
         let mut changed = false;
         for binding in self.items.iter_mut().filter_map(|item| item.hotkey.as_mut()) {
-            if binding.scope != HotkeyScope::Desktop {
+            if binding.scope == HotkeyScope::Both {
                 binding.scope = HotkeyScope::Desktop;
                 changed = true;
             }
@@ -1324,8 +1324,6 @@ pub struct Settings {
     pub app_rules: Vec<AppRule>,
     pub optimize_on_import: bool,
     pub copy_added_files: bool,
-    /// Preference only; authorizes no native setter or saved baseline.
-    pub default_screen_static_opt_in: bool,
     pub optimize_fps_limit: u32,
     pub stop_after_seconds: u32,
     pub adaptive_fps: bool,
@@ -1359,7 +1357,6 @@ impl Default for Settings {
             app_rules: Vec::new(),
             optimize_on_import: true,
             copy_added_files: true,
-            default_screen_static_opt_in: false,
             optimize_fps_limit: 30,
             stop_after_seconds: 30,
             adaptive_fps: false,
@@ -1398,13 +1395,16 @@ impl Settings {
     }
 }
 
-pub fn apply_patch(settings: &mut Settings, patch: &Value) -> Result<(), String> {
+pub fn apply_patch(settings: &mut Settings, patch: &Value) -> Result<bool, String> {
     let mut base = serde_json::to_value(&*settings).map_err(|error| error.to_string())?;
     merge_patch(&mut base, patch);
     let mut merged: Settings = serde_json::from_value(base).map_err(|error| error.to_string())?;
     merged.normalize();
+    if *settings == merged {
+        return Ok(false);
+    }
     *settings = merged;
-    return Ok(());
+    Ok(true)
 }
 
 fn merge_patch(target: &mut Value, patch: &Value) {
@@ -1432,13 +1432,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn obsolete_prerelease_desktop_preference_is_ignored() {
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        let expected = old.clone();
+        for enabled in [false, true] {
+            old["default_screen_static_opt_in"] = enabled.into();
+            let loaded: Settings = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(serde_json::to_value(loaded).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn settings_defaults_from_empty_object() {
         let settings: Settings = serde_json::from_str("{}").expect("empty object");
         assert!(settings.muted);
         assert!((settings.volume - 1.0).abs() < f32::EPSILON);
         assert!((settings.speed - 1.0).abs() < f32::EPSILON);
         assert!(!settings.auto_rotate);
-        assert!(!settings.default_screen_static_opt_in);
         assert_eq!(settings.rotate_minutes, 30);
         assert!(!settings.shuffle);
         assert!(settings.pause_when_maximized);
@@ -2537,9 +2547,11 @@ mod tests {
         }
         assert!(library.migrate_shortcut_scopes());
         assert!(!library.migrate_shortcut_scopes());
-        assert!(library.items.iter().all(|item| {
-            item.hotkey.as_ref().is_some_and(|key| key.scope == HotkeyScope::Desktop && key.combo == combo)
-        }));
+        let after_restart: Library = serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        let wanted = [HotkeyScope::Lock, HotkeyScope::Desktop, HotkeyScope::Desktop];
+        for (item, expected) in after_restart.items.iter().zip(wanted) {
+            assert!(item.hotkey.as_ref().is_some_and(|key| key.scope == expected && key.combo == combo));
+        }
     }
 
     #[test]

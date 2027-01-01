@@ -88,6 +88,31 @@ mod tests {
     }
 
     #[test]
+    fn seeded_valid_shader_sequences_translate_deterministically_with_linear_dispatch() {
+        use std::fmt::Write as _;
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(478_273_u32, |s| s.parse().expect("u32 seed"));
+        eprintln!("LIVEWALL_QA_SEED={seed}");
+        let mut state = seed;
+        for count in [8, 32, 96] {
+            let mut source =
+                String::from("float pick(float x){return x;} vec2 pick(vec2 x){return x;} void main(){float v=0.1;");
+            for _ in 0..count {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                writeln!(source, "v=pick(v*0.{}+0.{});", (state >> 8) % 9 + 1, state % 9 + 1).unwrap();
+            }
+            source.push_str("gl_FragColor=vec4(v,v,v,1.0);}");
+            let once = || {
+                emit::OVERLOAD_CALLS.with(|n| n.set(0));
+                let module = fragment(&source);
+                emit::OVERLOAD_CALLS.with(|n| assert_eq!(n.get(), count, "seed={seed}, calls={count}"));
+                assert!(module.code.len() <= 8192 + 96 * count, "seed={seed}, bytes={}", module.code.len());
+                module.code
+            };
+            assert_eq!(once(), once(), "seed={seed}, calls={count}");
+        }
+    }
+
+    #[test]
     fn projected_bounds_need_an_unmodified_quad_and_density_needs_uniform_pixels() {
         let flat = "uniform mat4 g_ModelViewProjectionMatrix; attribute vec3 a_Position; varying vec2 uv; void main(){gl_Position=mul(vec4(a_Position,1),g_ModelViewProjectionMatrix);uv=a_Position.xy;}";
         let color = "varying vec2 uv; void main(){gl_FragColor=vec4(1);}";

@@ -15,7 +15,7 @@ use crate::import;
 use crate::model::{FolderId, ItemId, PlaylistId};
 use crate::paths::Visibility;
 use crate::ui::view::FolderLock;
-use crate::ui::{UI, Ui, later, report, submit};
+use crate::ui::{UI, Ui, opening, report, submit};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Load {
@@ -238,7 +238,7 @@ fn add(load: Load, target: Option<ImportTarget>) -> bool {
     }
     let mut accepted = !paths.is_empty();
     if accepted {
-        later(move |ui, _| ui.add_to(paths, target));
+        opening(move |ui, _| ui.add_to(paths, target));
     }
     let mut rejection = None;
     for link in load.links {

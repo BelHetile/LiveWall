@@ -2,7 +2,105 @@
 
 use std::collections::HashSet;
 
-use crate::model::{Availability, Item, ItemId};
+use crate::model::{Availability, CalendarKey, Item, ItemId, PlaylistSchedule};
+
+/// Civil time is the source of truth for calendar playlists. No history of
+/// missed wall-clock events is retained across a sleep, DST jump or restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    date: jiff::civil::Date,
+    key: CalendarKey,
+}
+
+pub struct CivilNow {
+    pub(crate) zoned: jiff::Zoned,
+    weekday: usize,
+    pub(crate) minute: u16,
+}
+
+impl CivilNow {
+    pub fn current() -> Self {
+        Self::at(jiff::Timestamp::now(), jiff::tz::TimeZone::system())
+    }
+
+    pub fn at(timestamp: jiff::Timestamp, zone: jiff::tz::TimeZone) -> Self {
+        let zoned = timestamp.to_zoned(zone);
+        let weekday = usize::try_from(zoned.weekday().to_monday_zero_offset()).unwrap_or(0);
+        let minute = u16::try_from(i16::from(zoned.hour()) * 60 + i16::from(zoned.minute())).unwrap_or(0);
+        Self { zoned, weekday, minute }
+    }
+
+    pub fn occurrence(&self, schedule: &PlaylistSchedule) -> Option<(Occurrence, Option<ItemId>)> {
+        let slot = schedule.calendar_slot(self.weekday, self.minute)?;
+        Some((Occurrence { date: self.zoned.date(), key: slot.key }, slot.item))
+    }
+
+    // A real local boundary or time-zone offset transition, whichever comes first.
+    pub fn next_boundary_timestamp(&self, schedule: &PlaylistSchedule) -> Option<jiff::Timestamp> {
+        let next = match schedule {
+            PlaylistSchedule::Daily { slots } if !slots.is_empty() => {
+                slots.iter().find(|slot| slot.start_minute > self.minute).map_or(1440, |slot| slot.start_minute)
+            }
+            PlaylistSchedule::Weekly { .. } => 1440,
+            _ => return None,
+        };
+        let date = if next == 1440 { self.zoned.date().tomorrow().ok()? } else { self.zoned.date() };
+        let minute = next % 1440;
+        let hour = i8::try_from(minute / 60).ok()?;
+        let minute = i8::try_from(minute % 60).ok()?;
+        let civil = date.at(hour, minute, 0, 0);
+        let zone = self.zoned.time_zone();
+        let current = self.zoned.timestamp();
+        let boundary = zone.to_ambiguous_timestamp(civil);
+        let transition = zone.following(current).next().map(|change| change.timestamp());
+        [boundary.earlier().ok(), boundary.later().ok()]
+            .into_iter()
+            .flatten()
+            // Jiff resolves a nonexistent civil minute by shifting it into a
+            // different hour. Such a timestamp is not a timeline boundary.
+            // The real offset transition still triggers a current-state check.
+            .filter(|timestamp| timestamp.to_zoned(zone.clone()).datetime() == civil)
+            .chain(transition)
+            .filter(|timestamp| *timestamp > current)
+            .min()
+    }
+
+    pub fn next_boundary(&self, schedule: &PlaylistSchedule) -> Option<f64> {
+        self.next_boundary_timestamp(schedule)
+            .map(|timestamp| self.zoned.timestamp().duration_until(timestamp).as_secs_f64())
+    }
+}
+
+/// Maps a civil boundary to an elapsed-time deadline without rebuilding a timer
+/// every time the two clocks are sampled a few microseconds apart.
+#[derive(Default)]
+pub struct CivilAlarm(Option<(jiff::Timestamp, std::time::Duration)>);
+
+impl CivilAlarm {
+    pub fn invalidate(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn deadline(
+        &mut self,
+        elapsed: std::time::Duration,
+        wall: jiff::Timestamp,
+        boundary: jiff::Timestamp,
+    ) -> std::time::Duration {
+        use std::time::Duration;
+        let predicted = elapsed + Duration::from_secs_f64(wall.duration_until(boundary).as_secs_f64().max(0.0));
+        if let Some((previous, deadline)) = self.0
+            && previous == boundary
+            && deadline > elapsed
+            // The one-shot calendar timer already permits up to one second of tolerance.
+            && deadline.abs_diff(predicted) <= Duration::from_secs(1)
+        {
+            return deadline;
+        }
+        self.0 = Some((boundary, predicted));
+        predicted
+    }
+}
 
 /// A playlist can be assigned while a member's external source is still being
 /// checked. This is admission to checking, not authorization to play a source.

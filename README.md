@@ -238,13 +238,7 @@ LiveWall writes your own desktop pictures down before it replaces them with a st
 when it quits. After a crash the next start does that. A picture you choose yourself in the meantime stays. `lwctl desktop`
 shows the state of every desktop. There is no separate wallpaper for the Lock Screen, it shows the picture of the desktop.
 
-The separate **Default Screen Integration** preference (off by default) allows an explicitly planned one-shot
-static desktop change on a verified awake single-screen session, with a known personal static original, clean
-unassigned playback state and a public managed image. Enabling the preference changes no system picture. Use a
-fresh plan proof and explicit consent; status must confirm macOS readback, not merely report a request accepted.
-Restore the original explicitly; if source, screen, session or restoration evidence cannot be verified, LiveWall
-retains recovery information instead of guessing. This is not a per-Space, multi-monitor, playlist, private or
-Lock Screen setter. Ordinary `apply` stays the live desktop selection. The legacy `apply-both` and
+Ordinary `apply` selects the live desktop wallpaper. The legacy `apply-both` and
 `lock-follow-desktop` commands return `NotImplemented` and make no Desktop or Lock change; they remain recognized
 only for wire compatibility (the `lock` command still locks private folders).
 
@@ -262,10 +256,6 @@ folder {create,rename,delete,lock,icon ID [symbol:NAME|image:FILE]}
 rotate ID [--turns 1|2|3]
 item-hotkey ID [COMBO] [--scope desktop]
 apply [--item ID] [--target default|space] [--target-id ID]
-static-baseline status
-static-baseline plan ITEM_ID
-static-baseline apply ITEM_ID --proof TOKEN --consent
-static-baseline restore --consent
 set-geometry ID --mode fill|fit|stretch|center|custom [--x N --y N --zoom N]
 set-item ID [--volume N --speed N --muted BOOL --still-time N]
 properties ID  set-property ID NAME [VALUE]   (for a file or folder, its full path)

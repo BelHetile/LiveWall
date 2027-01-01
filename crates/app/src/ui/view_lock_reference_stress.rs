@@ -7,6 +7,66 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[test]
+fn filtered_selections_match_the_surviving_identity_after_edits_and_relocking() {
+    use crate::ui::state::{Filter, Scope, Sort};
+    let seed: u32 =
+        std::env::var("LIVEWALL_QA_SEED").map_or(0x282f_95bd, |s| s.parse().expect("decimal LIVEWALL_QA_SEED"));
+    println!("library selection seed={seed}");
+    let mut random = seed;
+    let mut next = || {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        random
+    };
+    let mut live = [true; 96];
+    let mut chosen = None;
+    for turn in 0..1024 {
+        let slot = usize::try_from(next() % 96).unwrap();
+        if turn % 3 == 0 {
+            live[slot] = !live[slot];
+        }
+        let unlocked = next() & 32 != 0;
+        let group = (turn % 3 != 0).then(|| next() % 4);
+        let descending = turn % 2 == 0;
+        let mut library = Library::recovery_projection();
+        let mut expected = Vec::new();
+        for (index, present) in live.iter().copied().enumerate() {
+            if !present || (!unlocked && index.is_multiple_of(3)) {
+                continue;
+            }
+            let value = u128::try_from(index + 1).unwrap();
+            let mut item = fixture(value, false, Availability::Available);
+            item.title = format!("group{}-{:03}", index % 4, index);
+            if group.is_none_or(|group| usize::try_from(group).unwrap() == index % 4) {
+                expected.push((index % 4, index, item.id));
+            }
+            library.items.push(item);
+        }
+        let filter = Filter {
+            scope: Scope::All,
+            folder: None,
+            playlist: None,
+            sort: if descending { Sort::NameDescending } else { Sort::NameAscending },
+            kind: None,
+            query: group.map_or_else(String::new, |g| format!("GROUP{g}")),
+            list: true,
+        };
+        expected.sort_unstable();
+        if descending {
+            expected.reverse();
+        }
+        let ids: Vec<_> = filter.visible(&library).iter().map(|pos| library.items[*pos].id).collect();
+        assert_eq!(ids, expected.iter().map(|row| row.2).collect::<Vec<_>>(), "seed={seed} turn={turn}");
+        if !ids.is_empty() && turn % 4 == 0 {
+            chosen = Some(ids[usize::try_from(next()).unwrap() % ids.len()]);
+        }
+        let allowed = chosen.filter(|id| expected.iter().any(|row| row.2 == *id));
+        let target = filter.visible_selection(&library.items, chosen.and_then(|id| library.position(id)));
+        assert_eq!(target.map(|p| library.items[p].id), allowed, "seed={seed} turn={turn}");
+        chosen = allowed;
+    }
+}
+
 fn fixture(value: u128, reference: bool, availability: Availability) -> Item {
     Item {
         id: Uuid::from_u128(value),
