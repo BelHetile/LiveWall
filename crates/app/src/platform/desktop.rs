@@ -16,6 +16,14 @@ use plist::Value;
 use crate::cf::{cf_ref, cf_string, file_url};
 use crate::platform::multi_display::display_uuid;
 
+/// Only for the probe.
+pub fn note(text: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/lw-trace.txt") {
+        let _ = writeln!(file, "{} {text}", jiff::Zoned::now().strftime("%H:%M:%S%.3f"));
+    }
+}
+
 /// The picture every Mac comes with.
 pub const MAC_PICTURE: &str = "/System/Library/CoreServices/DefaultDesktop.heic";
 
@@ -83,6 +91,7 @@ impl DesktopApi {
         }
         let Some(fns) = self.space else { return false };
         let space = CFString::from_str(space);
+        note(&format!("native set on '{space}' of {display}: {:?}", image_path(config)));
         unsafe {
             (fns.set)(display, std::ptr::from_ref(config).cast(), 0, 0, CFRetained::as_ptr(&space).as_ptr().cast());
         }

@@ -509,6 +509,7 @@ impl Desktop {
             return;
         }
         if !self.fresh_native(mtm) {
+            ffi::note("update: not fresh");
             self.set_native_gate(None);
             return;
         }
@@ -520,7 +521,9 @@ impl Desktop {
         // actual still to apply.
         let requested: Vec<_> = targets.iter().filter(|target| stills.contains_key(&target.space)).cloned().collect();
         self.nameless.clear();
-        if self.capture(mtm, &requested) {
+        let captured = self.capture(mtm, &requested);
+        ffi::note(&format!("update: requested {}, replacing {}, captured {captured}, nameless {:?}, recorded {:?}, applied {:?}, pending {:?}", requested.len(), self.replacing, self.nameless, self.recorded.keys().collect::<Vec<_>>(), self.applied, self.pending.keys().collect::<Vec<_>>()));
+        if captured {
             self.apply(mtm, targets, stills);
         }
         self.schedule();
@@ -775,6 +778,7 @@ impl Desktop {
         // The pictures of the user come first, a copy of ours gets back what one of them gets.
         needed.sort_by_cached_key(|target| self.shows_ours(mtm, target));
         for target in needed {
+            ffi::note(&format!("needed '{}': fresh {}, lease {}, original {}, mac picture {}", target.space, self.fresh_target(mtm, &target), self.lease_target(&target).is_some(), self.lease_target(&target).is_some_and(|one| self.original(mtm, &target, one.display_uuid).is_some()), mac_picture(self.mode).is_some()));
             // Without something to go back to the desktop is left alone.
             if self.fresh_target(mtm, &target)
                 && let Some(identity) = self.lease_target(&target)
@@ -871,6 +875,7 @@ impl Desktop {
             return;
         }
         let surface = target.key(self.mode);
+        ffi::note(&format!("send '{surface}' {still}"));
         let Some(identity) = self.lease_target(target) else {
             return;
         };
@@ -979,6 +984,7 @@ impl Desktop {
             if !arrived && !late {
                 continue;
             }
+            ffi::note(&format!("verify '{surface}': arrived {arrived}, tries {tries}, shown {:?}, still {still}", self.picture(mtm, target.display_id, &target.space)));
             if !arrived {
                 match self.may_retry(mtm, &target) {
                     Retry::Send => {}

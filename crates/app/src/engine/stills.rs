@@ -399,12 +399,16 @@ fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
     }
 }
 
+use crate::platform::desktop::note as ffi_note;
+
 impl Engine {
     pub fn refresh_desktop(&mut self, library: &Library, force: bool) {
         if self.staging_unsupported() || self.desktop.native_suspended() {
+            ffi_note("refresh: suspended");
             return;
         }
         let (targets, stills) = self.desktop_stills(library);
+        ffi_note(&format!("refresh: targets {}, stills {stills:?}", targets.len()));
         self.desktop.update(self.mtm, &targets, &stills, force);
         self.sweep_stills();
     }
