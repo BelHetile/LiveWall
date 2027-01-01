@@ -18,13 +18,21 @@ const UNKNOWN_PROPERTY: &str = i18n::key("unknown property");
 const FIXED_PROPERTY: &str = i18n::key("this property cannot be changed");
 const INVALID_PROPERTY_VALUE: &str = i18n::key("invalid value for this property");
 
-fn page_payload(dir: &Path, overrides: &BTreeMap<String, Value>) -> Option<Value> {
+fn page_payload(
+    dir: &Path,
+    overrides: &BTreeMap<String, Value>,
+    changes: &BTreeMap<String, Option<Value>>,
+) -> Option<Value> {
     let bytes = fs::read(dir.join(crate::properties::schema::PROJECT)).ok()?;
     let project: Value = serde_json::from_slice(&bytes).ok()?;
-    return Some(properties_payload_for_page(&project, overrides, dir));
+    let mut payload = properties_payload_for_page(&project, overrides, dir);
+    if let Some(entries) = payload.as_object_mut() {
+        entries.retain(|name, _| changes.contains_key(name));
+    }
+    return Some(payload);
 }
 
-struct Applied {
+pub(super) struct Applied {
     id: ItemId,
     schema: Schema,
     overrides: BTreeMap<String, Value>,
@@ -57,7 +65,7 @@ impl App {
         value: Option<&Value>,
     ) -> Response {
         let changes = BTreeMap::from([(name.to_string(), value.cloned())]);
-        let applied = match self.change_properties(item, &changes) {
+        let applied = match self.change_properties(item, &changes, false) {
             Ok(applied) => applied,
             Err(response) => return response,
         };
@@ -75,7 +83,7 @@ impl App {
         item: &str,
         changes: &BTreeMap<String, Option<Value>>,
     ) -> Response {
-        let applied = match self.change_properties(item, changes) {
+        let applied = match self.change_properties(item, changes, false) {
             Ok(applied) => applied,
             Err(response) => return response,
         };
@@ -83,10 +91,11 @@ impl App {
         return ok(&serde_json::json!({ "item": applied.id.to_string(), "properties": report }));
     }
 
-    fn change_properties(
+    pub(super) fn change_properties(
         &mut self,
         item: &str,
         changes: &BTreeMap<String, Option<Value>>,
+        preview: bool,
     ) -> Result<Applied, Response> {
         let id = parse_item(item)?;
         let Some(entry) = self.library.item(id) else {
@@ -120,12 +129,18 @@ impl App {
                 });
             }
         }
-        if overrides != before {
-            if let Some(entry) = self.library.item_mut(id) {
-                entry.properties = overrides.clone();
-            }
+        let edited = overrides != before;
+        let unsaved = !preview && self.previewed.remove(&id);
+        if edited && let Some(entry) = self.library.item_mut(id) {
+            entry.properties = overrides.clone();
+        }
+        if preview && edited {
+            self.previewed.insert(id);
+        } else if edited || unsaved {
             self.persist_library();
-            self.apply_properties(id, kind, &dir, &overrides);
+        }
+        if edited || (unsaved && kind == ItemKind::Scene) {
+            self.apply_properties(id, kind, &dir, &overrides, changes, preview);
         }
         return Ok(Applied {
             id,
@@ -140,14 +155,20 @@ impl App {
         kind: ItemKind,
         dir: &Path,
         overrides: &BTreeMap<String, Value>,
+        changes: &BTreeMap<String, Option<Value>>,
+        preview: bool,
     ) {
         match kind {
             ItemKind::Web => {
-                if let Some(payload) = page_payload(dir, overrides) {
+                if let Some(payload) = page_payload(dir, overrides, changes) {
                     self.engine.page_set_properties(id, &payload);
                 }
             }
             ItemKind::Scene => {
+                if preview {
+                    self.engine.preview_scene_properties(id, &self.library);
+                    return;
+                }
                 self.engine.apply_scene_properties(id, &self.library);
                 self.publish_status();
             }

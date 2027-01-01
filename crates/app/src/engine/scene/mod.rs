@@ -93,6 +93,7 @@ pub enum Command {
     },
     Properties {
         overrides: BTreeMap<String, Value>,
+        preview: bool,
     },
     Shutdown,
 }
@@ -362,8 +363,8 @@ impl SceneNode {
         });
     }
 
-    pub fn set_properties(&mut self, overrides: BTreeMap<String, Value>) {
-        self.send(Command::Properties { overrides });
+    pub fn set_properties(&mut self, overrides: BTreeMap<String, Value>, preview: bool) {
+        self.send(Command::Properties { overrides, preview });
     }
 
     pub fn apply_language(&mut self, language: &'static str) {

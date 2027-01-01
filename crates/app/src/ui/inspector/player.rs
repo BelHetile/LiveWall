@@ -113,6 +113,13 @@ impl Inspector {
         }
     }
 
+    pub(super) fn scrub(&self, seconds: f64) {
+        self.seek(seconds);
+        if let Some(controls) = &self.controls {
+            controls.time.setStringValue(&ns(&duration(seconds)));
+        }
+    }
+
     pub(super) fn jump(&self, seconds: Option<f64>, length: f64) {
         let seconds = seconds.or_else(|| {
             self.time()

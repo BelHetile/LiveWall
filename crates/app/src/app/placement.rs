@@ -156,7 +156,9 @@ impl App {
     pub fn use_frame(&mut self, item: ItemId, time: f32) -> Response {
         let linked = self.library.placement.lock.is_none();
         if linked && self.followed().map(|lock| lock.item) == Some(item) {
-            return self.set_item(&item.to_string(), None, None, None, Some(time));
+            return self
+                .set_item(&item.to_string(), None, None, None, Some(time))
+                .unwrap_or_else(|error| error);
         }
         return self.set_lock(Some((item, Some(time))));
     }
@@ -194,14 +196,24 @@ impl App {
         mode: proto::FillMode,
         geometry: proto::Geometry,
     ) -> Result<Response, Response> {
+        let id = self.edit_geometry(item, mode, geometry)?;
+        self.save_and_reapply();
+        return Ok(ok(&serde_json::json!({ "item": id.to_string() })));
+    }
+
+    pub(super) fn edit_geometry(
+        &mut self,
+        item: &str,
+        mode: proto::FillMode,
+        geometry: proto::Geometry,
+    ) -> Result<ItemId, Response> {
         let id = parse_item(item)?;
         let Some(entry) = self.library.item_mut(id) else {
             return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         };
         entry.mode = mode;
         entry.modes.insert(mode, geometry);
-        self.save_and_reapply();
-        return Ok(ok(&serde_json::json!({ "item": id.to_string() })));
+        return Ok(id);
     }
 
     pub(super) fn apply_target(&mut self, item: Option<ItemId>, target: &ApplyTarget) {

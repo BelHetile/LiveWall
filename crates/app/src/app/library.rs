@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use proto::{ErrorCode, FillMode, Response};
+use proto::{ErrorCode, FillMode, Request, Response};
 use uuid::Uuid;
 
 use crate::engine::still;
@@ -267,13 +267,23 @@ impl App {
         speed: Option<f32>,
         muted: Option<bool>,
         still_time: Option<f32>,
-    ) -> Response {
-        let id = match parse_item(item) {
-            Ok(id) => id,
-            Err(response) => return response,
-        };
+    ) -> Result<Response, Response> {
+        let id = self.edit_item(item, volume, speed, muted, still_time)?;
+        self.save_and_reapply();
+        return Ok(ok(&serde_json::json!({ "item": id.to_string() })));
+    }
+
+    fn edit_item(
+        &mut self,
+        item: &str,
+        volume: Option<f32>,
+        speed: Option<f32>,
+        muted: Option<bool>,
+        still_time: Option<f32>,
+    ) -> Result<ItemId, Response> {
+        let id = parse_item(item)?;
         let Some(entry) = self.library.item_mut(id) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         };
         if let Some(volume) = volume {
             entry.volume = volume.clamp(0.0, 1.0);
@@ -287,8 +297,38 @@ impl App {
         if let Some(still_time) = still_time {
             entry.still_time = still_time.max(0.0);
         }
-        self.save_and_reapply();
-        return ok(&serde_json::json!({ "item": id.to_string() }));
+        return Ok(id);
+    }
+
+    pub fn preview(&mut self, request: &Request) {
+        let edited = match request {
+            Request::SetItem {
+                item,
+                volume,
+                speed,
+                muted,
+                still_time,
+            } => self
+                .edit_item(item, *volume, *speed, *muted, *still_time)
+                .map(|_| {
+                    let playback = self.playback();
+                    self.engine.refresh_playback(&self.library, &playback);
+                }),
+            Request::SetGeometry {
+                item,
+                mode,
+                geometry,
+            } => self
+                .edit_geometry(item, *mode, *geometry)
+                .map(|_| self.engine.apply_frames(&self.library)),
+            Request::SetProperties { item, changes } => {
+                self.change_properties(item, changes, true).map(|_| ())
+            }
+            _ => return,
+        };
+        if edited.is_ok() {
+            self.publish_status();
+        }
     }
 
     pub(super) fn remove_items(&mut self, ids: &[String]) -> usize {

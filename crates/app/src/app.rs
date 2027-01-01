@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,6 +204,7 @@ pub struct App {
     preparing_downloads: usize,
     shown_status: Option<WallpaperStatus>,
     previewing: Option<ItemId>,
+    previewed: HashSet<ItemId>,
     displays: usize,
     shop: shop::Runtime,
 }
@@ -278,6 +280,7 @@ impl App {
             preparing_downloads: 0,
             shown_status: None,
             previewing: None,
+            previewed: HashSet::new(),
             displays: system::online_display_count(),
             paths: paths.clone(),
             shop: shop::Runtime::default(),

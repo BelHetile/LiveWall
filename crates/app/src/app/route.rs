@@ -138,7 +138,7 @@ impl App {
                 speed,
                 muted,
                 still_time,
-            } => self.set_item(item, *volume, *speed, *muted, *still_time),
+            } => self.set_item(item, *volume, *speed, *muted, *still_time)?,
             Request::LockScreen { item: None, .. } => self.set_lock(None),
             Request::LockScreen {
                 item: Some(id),

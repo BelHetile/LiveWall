@@ -438,7 +438,9 @@ impl<'a> Worker<'a> {
                 });
                 return ControlFlow::Break(());
             }
-            Command::Properties { overrides } => return self.set_properties(&overrides),
+            Command::Properties { overrides, preview } => {
+                return self.set_properties(&overrides, preview);
+            }
             Command::Shutdown => {
                 self.renderer.destroy();
                 self.save_storage();
@@ -488,7 +490,11 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn set_properties(&mut self, overrides: &BTreeMap<String, Value>) -> ControlFlow<()> {
+    fn set_properties(
+        &mut self,
+        overrides: &BTreeMap<String, Value>,
+        preview: bool,
+    ) -> ControlFlow<()> {
         if self
             .renderer
             .set_user_property_overrides(&self.config.gpu, overrides)
@@ -496,6 +502,9 @@ impl<'a> Worker<'a> {
             self.dirty = true;
             self.stills.changed_at = Some(Instant::now() + CHANGED_STILL_DELAY);
             self.static_scene = self.renderer.is_strictly_static();
+            return ControlFlow::Continue(());
+        }
+        if preview {
             return ControlFlow::Continue(());
         }
         let time = f64::from(self.scene_time());

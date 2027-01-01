@@ -21,7 +21,7 @@ use crate::platform::cancel_timer;
 use crate::ui::recorder::{Recorder, rescope, unbind};
 use crate::ui::state::{Scope, TAG_ALL};
 use crate::ui::view::{Item, Library};
-use crate::ui::{Ui, context, controls, layout, submit, update};
+use crate::ui::{Ui, context, controls, layout, preview, submit, update};
 
 use self::text::parse_time;
 
@@ -155,7 +155,7 @@ define_class!(
         #[unsafe(method(scrub:))]
         fn scrub(&self, sender: &NSSlider) {
             let value = sender.doubleValue().max(0.0);
-            update(move |ui, _| ui.inspector.seek(value));
+            update(move |ui, _| ui.inspector.scrub(value));
         }
 
         #[unsafe(method(seekTo:))]
@@ -385,24 +385,23 @@ fn adjust(tag: isize, value: f64, live: bool) {
             ZOOM => settings.zoom = value.max(0.1),
             _ => {}
         }
-        if !live {
-            match tag {
-                VOLUME => commit(id, Some(settings.volume), None, Some(settings.muted)),
-                SPEED => commit(id, None, Some(settings.speed), None),
-                _ => {
-                    let geometry = Geometry {
-                        x: settings.x,
-                        y: settings.y,
-                        zoom: settings.zoom,
-                    };
-                    let request = Request::SetGeometry {
-                        item: id.to_string(),
-                        mode,
-                        geometry,
-                    };
-                    submit(move |app| Some(app.dispatch(&request)));
-                }
-            }
+        let request = match tag {
+            VOLUME => playback(id, Some(settings.volume), None, Some(settings.muted)),
+            SPEED => playback(id, None, Some(settings.speed), None),
+            _ => Request::SetGeometry {
+                item: id.to_string(),
+                mode,
+                geometry: Geometry {
+                    x: settings.x,
+                    y: settings.y,
+                    zoom: settings.zoom,
+                },
+            },
+        };
+        if live {
+            preview(request);
+        } else {
+            submit(move |app| Some(app.dispatch(&request)));
         }
         ui.inspector.sync(&ui.library, index);
     });
@@ -422,16 +421,20 @@ fn speed_from_slider(position: f64) -> f64 {
     return 1.0 + (position - 0.5) / 0.5 * (SPEED_MAX - 1.0);
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn commit(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Option<bool>) {
-    let request = Request::SetItem {
+    let request = playback(id, volume, speed, muted);
+    submit(move |app| Some(app.dispatch(&request)));
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn playback(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Option<bool>) -> Request {
+    return Request::SetItem {
         item: id.to_string(),
         volume: volume.map(|value| value as f32),
         speed: speed.map(|value| value as f32),
         muted,
         still_time: None,
     };
-    submit(move |app| Some(app.dispatch(&request)));
 }
 
 define_class!(

@@ -149,6 +149,17 @@ impl Engine {
         self.reload_scene_properties(item, library);
     }
 
+    pub fn preview_scene_properties(&mut self, item: ItemId, library: &Library) {
+        if matches!(
+            self.scene_states.get(&item),
+            Some(SceneUiState::Ready { .. })
+        ) && let Some(entry) = library.item(item)
+            && let Some(scene) = self.scene_mut(item)
+        {
+            scene.set_properties(entry.properties.clone(), true);
+        }
+    }
+
     fn reload_scene_properties(&mut self, item: ItemId, library: &Library) {
         let is_ready = matches!(
             self.scene_states.get(&item),
@@ -158,7 +169,7 @@ impl Engine {
             && let Some(entry) = library.item(item)
             && let Some(scene) = self.scene_mut(item)
         {
-            scene.set_properties(entry.properties.clone());
+            scene.set_properties(entry.properties.clone(), false);
             return;
         }
         self.scene_states.remove(&item);

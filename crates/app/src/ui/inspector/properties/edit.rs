@@ -9,7 +9,7 @@ use crate::model::ItemId;
 use crate::platform::{cancel_timer, schedule_block};
 use crate::properties::schema::{format_color, snap_slider};
 use crate::ui::view::{Item, Library};
-use crate::ui::{open_url, submit, update};
+use crate::ui::{open_url, preview, submit, update};
 
 use super::super::Inspector;
 use super::choose::ChooseRequest;
@@ -64,6 +64,10 @@ impl Inspector {
                 changes: BTreeMap::new(),
             });
         }
+        preview(Request::SetProperties {
+            item: id.to_string(),
+            changes: BTreeMap::from([(name.clone(), value.clone())]),
+        });
         if let Some(pending) = self.property_pending.as_mut() {
             pending.changes.insert(name, value);
             cancel_timer(pending.timer.take());

@@ -305,6 +305,12 @@ fn submit(work: impl FnOnce(&mut App) -> Option<Response> + Send + 'static) {
     });
 }
 
+fn preview(request: Request) {
+    DispatchQueue::main().exec_async(move || {
+        app::with(|app| app.preview(&request));
+    });
+}
+
 fn notice(message: String) {
     DispatchQueue::main().exec_async(move || dialogs::notice(&message));
 }
