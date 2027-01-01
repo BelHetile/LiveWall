@@ -26,10 +26,11 @@ steps() {
   green=$(titled green); red=$(titled red); blue=$(titled blue)
   ctl apply --item "$green" --target default >/dev/null; sleep 4; state "LiveWall shows green"; echo "   report: $(report)"
   ctl apply --item "$blue" --target default >/dev/null; sleep 4; state "and blue"
-  open "$app"; sleep 4; echo "the tab: $(osascript probe/tab.applescript 'Lock Preview')"; sleep 2; shot "kept-$1-hint"
+  stop; open --env LW_UI_SELECT=blue "$app"; for _ in $(seq 60); do ctl status >/dev/null && break; sleep 0.5; done; sleep 5; echo "the tab: $(osascript probe/tab.applescript 'Lock Preview')"; sleep 2; shot "kept-$1-hint"
   echo "the button: $(osascript probe/tab.applescript 'Replace macOS Wallpaper')"; sleep 4; shot "kept-$1-after"; conceal
   state "given up"; echo "   report: $(report)"
   ctl apply --item "$red" --target default >/dev/null; sleep 4; state "red"
+  stop; sleep 2; state "after quitting"; start; sleep 5; conceal; state "started again"; echo "   report: $(report)"
   stop; sleep 2; state "after quitting"; ls "$support" | tr '\n' ' '; echo
 }
 echo; echo "=== the wallpaper of a new Mac"
