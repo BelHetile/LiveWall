@@ -3,7 +3,7 @@
 source probe/common.sh
 prepare
 bash probe/make.sh || exit 1
-for one in origin poll; do swiftc -O "probe/$one.swift" -o "$run/$one" 2>&1 | grep error; done
+for one in origin poll ax; do swiftc -O "probe/$one.swift" -o "$run/$one" 2>&1 | grep error; done
 store="$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
 again() { killall WallpaperAgent; sleep 5; }
 asked() { "$run/origin" get 2>&1 | tr '\n' ' ' | sed -E 's/ +/ /g' | cut -c1-330; }
@@ -20,16 +20,23 @@ echo; echo "=== what macOS answers while its own helper starts again, with a pic
 "$run/poll" 6 > "$run/poll.txt" & eye=$!; sleep 1; "$run/post" com.apple.screenIsLocked; sleep 2; "$run/post" com.apple.screenIsUnlocked; wait $eye; echo "locked and unlocked: $(cat "$run/poll.txt")"
 "$run/poll" 10 > "$run/poll.txt" & eye=$!; sleep 1; "$run/second" 5; wait $eye; echo "a second display for 5 s: $(cat "$run/poll.txt")"
 
+ax() { AX_ANY=1 "$run/ax" "$@"; }
+sheet() { ax tree 45 | sed -n '/ Sheet/,/^ [A-Z][a-zA-Z]* /p' | grep -E 'StaticText|Button' | cut -c1-330; }
+tab() { ax tree 45 | grep -E 'macOS|RadioButton|Lock Screen' | grep -vE 'MenuItem' | cut -c1-260; }
+
 steps() {
   use fixed; fresh; start; sleep 3; ctl settings set "$quiet" >/dev/null
   ctl library add "$run"/{green,red}.png "$run"/{blue,gold}.mp4 >/dev/null; sleep 3; conceal
   green=$(titled green); red=$(titled red); blue=$(titled blue)
   ctl apply --item "$green" --target default >/dev/null; sleep 4; state "LiveWall shows green"; echo "   report: $(report)"
-  ctl apply --item "$blue" --target default >/dev/null; sleep 4; state "and blue"
-  stop; open --env LW_UI_SELECT=blue "$app"; for _ in $(seq 60); do ctl status >/dev/null && break; sleep 0.5; done; sleep 2; open "$app"; sleep 6; echo "the tab: $(osascript probe/tab.applescript 'Lock Preview')"; sleep 2; shot "kept-$1-hint"
-  echo "the button: $(osascript probe/tab.applescript 'Replace macOS Wallpaper')"; sleep 4; shot "kept-$1-after"; conceal
+  ctl apply --item "$red" --target default >/dev/null; sleep 4; state "and red"
+  open "$app"; sleep 4; ax raise; ax click "StaticText:blue"; sleep 2; ax press "RadioButton:Lock Screen"; sleep 2; shot "kept-$1-tab"; tab
+  echo "--- a wallpaper for the Lock Screen only"; ax key 37 cmd shift; sleep 3; shot "kept-$1-question"; sheet
+  ax press "Button:Cancel"; sleep 2; conceal; state "declined"; echo "   report: $(report)"
+  open "$app"; sleep 3; ax raise; echo "the button: $(ax press 'Button:Replace macOS Wallpaper')"; sleep 4; sheet; shot "kept-$1-after"; conceal
   state "given up"; echo "   report: $(report)"
-  ctl apply --item "$red" --target default >/dev/null; sleep 4; state "red"
+  ctl apply --item "$green" --target default >/dev/null; sleep 4; state "green, the Lock Screen keeps blue"
+  ctl lock-follow-desktop >/dev/null; sleep 4; state "the Lock Screen follows again"
   stop; sleep 2; state "after quitting"; start; sleep 5; conceal; state "started again"; echo "   report: $(report)"
   stop; sleep 2; state "after quitting"; ls "$support" | tr '\n' ' '; echo
 }
