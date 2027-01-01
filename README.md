@@ -3,8 +3,8 @@
 <h1 align="center">LiveWall</h1>
 
 <p align="center">
-  Videos, GIFs and images as your macOS desktop wallpaper, below the desktop icons, on every Space.
-  A native app written in Rust, with hardware video decoding and no permission prompts.
+  Videos, GIFs, images and Wallpaper Engine wallpapers on your macOS desktop, below the desktop icons, on every Space.
+  A native app written in Rust, with hardware video decoding.
 </p>
 
 <p align="center">
@@ -22,6 +22,8 @@
 - Optional: [Homebrew](https://brew.sh). LiveWall uses it to install `ffmpeg` (for WebM, MKV, VP8 and AV1 on Macs
   without AV1 decoding) and `yt-dlp` + `deno` (for links). It asks before installing anything. MP4, MOV, GIF and
   images need nothing extra.
+- Optional: a Steam account that owns [Wallpaper Engine](https://store.steampowered.com/app/431960), to download from
+  its Workshop.
 
 ## Install
 
@@ -59,6 +61,13 @@ make install
 - **Wallpapers:** videos (mp4, mov, m4v, webm, mkv), animated GIFs and images (png, jpg, heic, webp, tiff, bmp),
   below the desktop icons on every Space, including full-screen app Spaces. One wallpaper for all desktops, or a
   different one per desktop (keys 1–9 in the library, ` for all).
+- **Wallpaper Engine:** scene, web and video wallpapers, with their own settings in the inspector. Scenes and web pages
+  react to the mouse and to the sound your Mac plays. macOS asks for permission to record system audio the first time
+  such a wallpaper runs; **Settings → Playback → React to Sound** turns it off. The frame rate limit is there too.
+- **Workshop:** **File → Browse Workshop…** (⌘B) opens a window to search, filter and sort the Workshop, subscribe to,
+  favorite and rate wallpapers, and download them with your Steam account. Sign in with a QR code or your password;
+  only the sign-in token is saved, in an encrypted file. The first scene also downloads the shaders and textures
+  scenes share. If you have a copy of Wallpaper Engine, choose its folder in **Settings → Playback** instead.
 - **Library:** add files and folders with a button or by drag & drop (files are copied into the library), or
   paste a video link (YouTube first; other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports may work).
   New files land in the folder you are viewing. Folders live in the sidebar: created private right away if you
@@ -155,6 +164,11 @@ menu  tools  tools-install TOOL [--consent]
 probe PATH
 download URL [--consent] [--no-wait]  download-status ID  download-cancel ID  downloads
 optimize ID  optimize-status ID  optimize-cancel ID
+properties ID  set-property ID NAME [VALUE]
+workshop search [TEXT…] [--view all|subscribed|favorites|following|friends] [--type scene|video|web|preset]
+                [--genre G] [--resolution R] [--feature F] [--rating everyone|questionable|mature]
+                [--sort popular|top-rated|recent|updated|subscribed] [--span today|week|month|year|all] [--page N]
+workshop {download ID|LINK [--no-wait],sign-out}
 ```
 
 `apply`, `next`, `previous`, `random` and `playlist play` take a transition:
@@ -173,6 +187,7 @@ optimize ID  optimize-status ID  optimize-cancel ID
 lwctl next -t wipe --angle 90 --duration 0.8
 lwctl settings set '{"transition":{"kind":"grow","pos":"bottom-left"}}'
 lwctl playlist set ID '{"change":"timer","minutes":15,"shuffle":true}'
+lwctl workshop search night lake --type scene --sort top-rated --span all
 ```
 
 ## Data
@@ -187,6 +202,9 @@ Everything lives in `~/Library/Application Support/LiveWall/`:
 | `Wallpapers/`, `Thumbs/`, `Stills/` | media, thumbnails, still frames |
 | `private/` | the same for locked folders (hidden, owner-only) |
 | `Incoming/` | downloads in progress |
+| `steam-login` | the encrypted Steam sign-in, works only on this Mac |
+| `Wallpaper Engine/` | Workshop downloads and the files scenes share |
+| `WorkshopPreviews/` | cached Workshop pictures |
 
 ## Uninstall
 
