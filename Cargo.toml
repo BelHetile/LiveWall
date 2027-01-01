@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/ctl", "crates/app", "crates/scene"]
+members = ["crates/proto", "crates/ctl", "crates/app", "crates/scene", "crates/workshop"]
 
 [workspace.package]
 version = "2.1.0"
@@ -92,6 +92,7 @@ sha2 = "0.10"
 base64 = "0.22"
 proto = { package = "livewall-proto", path = "crates/proto" }
 scene = { package = "livewall-scene", path = "crates/scene" }
+workshop = { package = "livewall-workshop", path = "crates/workshop" }
 
 [profile.release]
 lto = "thin"

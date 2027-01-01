@@ -1,0 +1,26 @@
+[package]
+name = "livewall-workshop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Steam Workshop client for LiveWall"
+
+[lints]
+workspace = true
+
+[dependencies]
+proto.workspace = true
+serde.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+libc.workspace = true
+ring = "0.17"
+reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "charset", "system-proxy", "rustls-no-provider"] }
+bytes = "1"
+regex = "1"
+prost = "0.14"
+steamroom = { git = "https://github.com/landaire/steamroom", rev = "11479d357a042bdaf6004da4db4ffc9ff482e357" }
+steamroom-client = { git = "https://github.com/landaire/steamroom", rev = "11479d357a042bdaf6004da4db4ffc9ff482e357" }
