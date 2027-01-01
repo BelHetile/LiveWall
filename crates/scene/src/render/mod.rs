@@ -1,0 +1,20 @@
+mod assets;
+mod context;
+mod error;
+mod hlsl_implicit;
+mod particles;
+mod puppet;
+mod scene_renderer;
+mod surface;
+mod text;
+mod texture;
+mod timeline;
+mod video_tex;
+mod we_shader;
+
+pub use assets::SceneAssetSource;
+pub use context::GpuContext;
+pub use error::RenderError;
+pub use scene_renderer::{SceneAlignment, SceneLoadReport, SceneQualityConfig, SceneRenderer};
+pub use surface::SceneSurface;
+pub use we_shader::use_shader_cache;

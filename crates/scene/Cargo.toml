@@ -1,0 +1,67 @@
+[package]
+name = "livewall-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wallpaper Engine packages, projects and scenes for LiveWall"
+
+[lints]
+workspace = true
+
+[dependencies]
+block2.workspace = true
+fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "hdr", "jpeg", "png", "tga", "tiff", "webp"] }
+lz4_flex = "0.14.2"
+naga = { version = "31.0.1", features = ["glsl-in", "wgsl-out"] }
+objc2.workspace = true
+objc2-av-foundation = { workspace = true, features = [
+  "std",
+  "AVAsset",
+  "AVAssetTrack",
+  "AVAssetReader",
+  "AVAssetReaderOutput",
+  "AVAsynchronousKeyValueLoading",
+  "AVMediaFormat",
+  "block2",
+  "objc2-core-media",
+  "objc2-core-foundation",
+] }
+objc2-audio-toolbox.workspace = true
+objc2-core-audio-types.workspace = true
+objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFDictionary", "CFString"] }
+objc2-core-media = { workspace = true, features = [
+  "std",
+  "CMTime",
+  "CMTimeRange",
+  "CMSampleBuffer",
+  "objc2-core-video",
+] }
+objc2-core-video = { workspace = true, features = [
+  "std",
+  "CVBase",
+  "CVBuffer",
+  "CVImageBuffer",
+  "CVPixelBuffer",
+  "CVReturn",
+] }
+objc2-foundation = { workspace = true, features = [
+  "std",
+  "NSArray",
+  "NSDate",
+  "NSDictionary",
+  "NSError",
+  "NSString",
+  "NSTimeZone",
+  "NSURL",
+  "NSValue",
+] }
+png = "0.18.1"
+pollster = "1.0.3"
+rquickjs = "0.15.0"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["metal", "std", "wgsl"] }

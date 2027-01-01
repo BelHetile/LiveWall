@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/ctl", "crates/app"]
+members = ["crates/proto", "crates/ctl", "crates/app", "crates/scene"]
 
 [workspace.package]
 version = "2.1.0"
@@ -47,6 +47,25 @@ objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "AudioHardware",
+  "objc2",
+  "objc2-core-audio-types",
+  "objc2-foundation",
+] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "AudioFile",
+  "AUComponent",
+  "AudioComponent",
+  "AudioOutputUnit",
+  "AudioUnitProperties",
+  "ExtendedAudioFile",
+  "objc2-core-audio-types",
+  "objc2-core-foundation",
+] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
   "CGPath",
 ] }
@@ -72,6 +91,7 @@ libc = "0.2"
 sha2 = "0.10"
 base64 = "0.22"
 proto = { package = "livewall-proto", path = "crates/proto" }
+scene = { package = "livewall-scene", path = "crates/scene" }
 
 [profile.release]
 lto = "thin"
