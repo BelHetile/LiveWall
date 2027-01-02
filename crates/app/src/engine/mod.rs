@@ -30,7 +30,7 @@ mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
@@ -50,7 +50,7 @@ use crate::engine::scoped_live::Selection;
 use crate::engine::stills::Stills;
 use crate::engine::timed::Scheduled;
 use crate::engine::transitions::{ActiveTransition, Waiting};
-use crate::engine::unload::{COVER_LIMIT, Unload};
+use crate::engine::unload::Unload;
 use crate::engine::video::VideoNode;
 use crate::engine::wake::Wake;
 use crate::engine::window::WallpaperWindow;
@@ -81,6 +81,8 @@ struct Surface {
     item: Option<ItemId>,
 }
 const STAGING_RENDER_WARNING: &str = "Live wallpaper rendering is unavailable in staging.";
+/// Everything takes its time after a login, and the picture of macOS is better than a window without one.
+const BLANK_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effects {
@@ -778,7 +780,7 @@ impl Engine {
         for (key, surface) in &mut self.surfaces {
             let (Some(since), Some(item)) = (surface.hidden, surface.item) else { continue };
             let node = self.nodes.get(&item);
-            if since.elapsed() >= COVER_LIMIT || node.is_some_and(|node| node.problem().is_some() || node.ready(key)) {
+            if since.elapsed() >= BLANK_LIMIT || node.is_some_and(|node| node.problem().is_some() || node.ready(key)) {
                 surface.window.reveal();
                 surface.hidden = None;
                 shown = true;

@@ -19,8 +19,8 @@ use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
 
 const COVER_POLL: f64 = 0.05;
-/// Nothing waits longer for the first frame of a wallpaper.
-pub(super) const COVER_LIMIT: Duration = Duration::from_secs(3);
+/// Nothing waits longer for the first frame of a wallpaper. A page with a file that never comes needs almost four seconds.
+const COVER_LIMIT: Duration = Duration::from_secs(5);
 
 struct Waiting {
     generation: ItemId,

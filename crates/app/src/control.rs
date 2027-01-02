@@ -823,6 +823,19 @@ mod tests {
         assert!(write_bounded(io::sink(), &items, exact - 1).is_err());
     }
 
+    /// A program that another test starts at the same moment shares every open file, and its lock, until it really runs.
+    fn acquire_again(root: &Path) -> ControlLock {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match ControlLock::acquire(root) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     fn marker() -> InstallMarker {
         InstallMarker {
             identity: crate::update_plan::UpdateIdentity {
@@ -848,7 +861,7 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, MODE);
         drop(lock);
 
-        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let lock = acquire_again(paths.control_dir());
         lock.bootstrap(&paths).unwrap();
         assert_eq!(lock.last_update(), LastUpdate::Recorded(marker()));
         lock.commit(&lock.root().join(MANIFEST), &Library::default()).unwrap();
@@ -902,7 +915,7 @@ mod tests {
         lock.record_install_marker(&marker()).unwrap();
         drop(lock);
 
-        let lock = ControlLock::acquire(paths.control_dir()).unwrap();
+        let lock = acquire_again(paths.control_dir());
         lock.bootstrap(&paths).unwrap();
         lock.clear_install_marker().unwrap();
         assert_eq!(fs::read(paths.swap_state_file()).unwrap(), swap);
@@ -960,7 +973,7 @@ mod tests {
         assert_eq!(ControlLock::acquire(&root).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         let inode = identity(&fs::metadata(root.join("owner.lock")).unwrap());
         drop(first);
-        let second = ControlLock::acquire(&root).unwrap();
+        let second = acquire_again(&root);
         assert_eq!(identity(&fs::metadata(root.join("owner.lock")).unwrap()), inode);
         second.verify().unwrap();
     }
@@ -1181,7 +1194,7 @@ mod tests {
         fs::write(root.join(MANIFEST), serde_json::to_vec(&library).unwrap()).unwrap();
         drop(guard);
         let paths = Paths::at(link).follow_link().unwrap();
-        let guard = ControlLock::acquire(paths.control_dir()).unwrap();
+        let guard = acquire_again(paths.control_dir());
         let startup = guard.bootstrap(&paths).unwrap();
         assert_eq!(guard.root(), root);
         let place = startup.paths.managed_item_path(&startup.library.items[0], crate::paths::Visibility::Public);
