@@ -15,8 +15,8 @@ mod asset;
 mod guarded;
 mod reference;
 pub use asset::{StagedExternalAsset, validate_external_asset};
-pub(crate) use guarded::rename_exclusive;
 pub use guarded::{ImportError, StagedDownload, StagedUserImport};
+pub(crate) use guarded::{flush_download, rename_exclusive};
 #[cfg(test)]
 pub use reference::capture_reference;
 pub use reference::{StagedReferences, reference_matches, stage_managed_copy, validate_reference};

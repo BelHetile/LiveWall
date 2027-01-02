@@ -501,7 +501,7 @@
 	<key>cannot read this video</key>
 	<string>это видео не удалось прочитать</string>
 	<key>cannot encode this video</key>
-	<string>это видео не удалось преобразовать</string>
+	<string>это видео не удалось конвертировать</string>
 	<key>cannot copy this video</key>
 	<string>это видео не удалось скопировать</string>
 	<key>cannot copy the sound of this video</key>
@@ -511,7 +511,7 @@
 	<key>the video encoder is not available</key>
 	<string>кодировщик видео недоступен</string>
 	<key>the conversion was interrupted</key>
-	<string>преобразование прервалось</string>
+	<string>конвертация прервалась</string>
 	<key>This Mac cannot play the file as it is. Optimize the wallpaper first, or check that the file still exists.</key>
 	<string>Этот Mac не может показать файл как есть. Сначала оптимизируйте обои или проверьте, на месте ли файл.</string>
 	<key>Couldn’t optimize this wallpaper: %@</key>
@@ -519,7 +519,7 @@
 	<key>This wallpaper does not need optimizing.</key>
 	<string>Эти обои не нужно оптимизировать.</string>
 	<key>Converting this video needs ffmpeg. With Homebrew from brew.sh, run “brew install ffmpeg” in Terminal.</key>
-	<string>Для преобразования этого видео нужен ffmpeg. Установите Homebrew с сайта brew.sh и выполните в Терминале «brew install ffmpeg».</string>
+	<string>Для конвертации этого видео нужен ffmpeg. Установите Homebrew с сайта brew.sh и выполните в Терминале «brew install ffmpeg».</string>
 	<key>cannot unpack DepotDownloader</key>
 	<string>не удалось распаковать DepotDownloader</string>
 	<key>The downloaded DepotDownloader is damaged. Try again later.</key>
@@ -1232,6 +1232,8 @@
 	<string>В этой сборке обновления не настроены.</string>
 	<key>Move LiveWall to the Applications folder to get updates.</key>
 	<string>Чтобы получать обновления, переместите LiveWall в папку «Программы».</string>
+	<key>Move LiveWall to the Applications folder in your home folder to get updates.</key>
+	<string>Чтобы получать обновления, переместите LiveWall в папку «Программы» в своей домашней папке.</string>
 	<key>Update LiveWall from the account that installed it.</key>
 	<string>Обновлять LiveWall нужно из учётной записи, в которой он установлен.</string>
 	<key>The updater is busy.</key>
@@ -1589,9 +1591,9 @@
 	<key>The library was not moved. %@</key>
 	<string>Библиотека не перенесена. %@</string>
 	<key>The library is in its new folder. Quit and reopen LiveWall to finish. The old folder stays as a backup.</key>
-	<string>Библиотека уже в новой папке. Закройте и снова откройте LiveWall, чтобы завершить перенос. Старая папка останется резервной копией.</string>
+	<string>Библиотека уже в новой папке. Завершите и снова откройте LiveWall, чтобы закончить перенос. Старая папка останется резервной копией.</string>
 	<key>LiveWall cannot use the library now. Connect its disk if it is missing, then quit and reopen LiveWall. Do not delete the old folder.</key>
-	<string>LiveWall сейчас не может работать с библиотекой. Если её диск отключён, подключите его, затем закройте и снова откройте LiveWall. Старую папку не удаляйте.</string>
+	<string>LiveWall сейчас не может работать с библиотекой. Если её диск отключён, подключите его, затем завершите и снова откройте LiveWall. Старую папку не удаляйте.</string>
 	<key>The state of the library is unknown.</key>
 	<string>Состояние библиотеки неизвестно.</string>
 	<key>Review &amp; Move…</key>
@@ -1603,13 +1605,13 @@
 	<key>Move LiveWall Library?</key>
 	<string>Перенести библиотеку LiveWall?</string>
 	<key>After the move, quit and reopen LiveWall.</key>
-	<string>После переноса закройте и снова откройте LiveWall.</string>
+	<string>После переноса завершите и снова откройте LiveWall.</string>
 	<key>Move Library</key>
 	<string>Перенести библиотеку</string>
 	<key>Quit and reopen LiveWall?</key>
 	<string>Закрыть и снова открыть LiveWall?</string>
 	<key>Open LiveWall again to finish the move. The old folder stays as a backup.</key>
-	<string>Снова откройте LiveWall, чтобы завершить перенос. Старая папка останется резервной копией.</string>
+	<string>Снова откройте LiveWall, чтобы закончить перенос. Старая папка останется резервной копией.</string>
 	<key>Linked file</key>
 	<string>Файл по ссылке</string>
 	<key>Checking original…</key>
@@ -1757,7 +1759,7 @@
 	<key>Importing image…</key>
 	<string>Импорт изображения…</string>
 	<key>Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.</key>
-	<string>Библиотеку заняла другая копия LiveWall. Закройте и снова откройте LiveWall.</string>
+	<string>Библиотеку заняла другая копия LiveWall. Завершите и снова откройте LiveWall.</string>
 	<key>Lock Screen selection changed; import canceled.</key>
 	<string>Обои экрана блокировки изменились. Импорт отменён.</string>
 	<key>Copy the file into LiveWall before changing the wallpaper or moving it into a private folder.</key>
@@ -1773,13 +1775,13 @@
 	<key>Select one file of the same wallpaper type.</key>
 	<string>Выберите один файл того же типа обоев.</string>
 	<key>The move could not be finished. Quit and reopen LiveWall. Both folders with the files are still there.</key>
-	<string>Не удалось завершить перенос. Закройте и снова откройте LiveWall. Обе папки с файлами на месте.</string>
+	<string>Не удалось закончить перенос. Завершите и снова откройте LiveWall. Обе папки с файлами на месте.</string>
 	<key>Copying was interrupted. The library stays where it was.</key>
 	<string>Копирование прервано. Библиотека осталась на прежнем месте.</string>
 	<key>The library could not be moved.</key>
 	<string>Не удалось перенести библиотеку.</string>
 	<key>The library cannot be changed now. Wait until it has been moved, or quit and reopen LiveWall.</key>
-	<string>Сейчас библиотеку нельзя менять. Дождитесь конца переноса или закройте и снова откройте LiveWall.</string>
+	<string>Сейчас библиотеку нельзя менять. Дождитесь конца переноса или завершите и снова откройте LiveWall.</string>
 	<key>The library is in use. Try again.</key>
 	<string>Библиотека занята. Попробуйте ещё раз.</string>
 	<key>The plan was closed because the private folders were locked.</key>
@@ -1799,7 +1801,7 @@
 	<key>Unlock private folders before moving the library.</key>
 	<string>Разблокируйте приватные папки перед переносом библиотеки.</string>
 	<key>Wait until imports, downloads, conversions and previews are finished, then move the library.</key>
-	<string>Дождитесь окончания импорта, загрузок, преобразования и предпросмотра, затем перенесите библиотеку.</string>
+	<string>Дождитесь окончания импорта, загрузок, конвертации и предпросмотра, затем перенесите библиотеку.</string>
 	<key>Wallpaper changed; choose the frame again.</key>
 	<string>Обои изменились. Выберите кадр заново.</string>
 	<key>Wallpaper changed; try again.</key>
@@ -1809,7 +1811,7 @@
 	<key>The wallpaper setting changed; try again.</key>
 	<string>Настройка обоев изменилась. Повторите попытку.</string>
 	<key>The folder with the wallpapers is not available now. Quit and reopen LiveWall.</key>
-	<string>Папка с обоями сейчас недоступна. Закройте и снова откройте LiveWall.</string>
+	<string>Папка с обоями сейчас недоступна. Завершите и снова откройте LiveWall.</string>
 	<key>LiveWall 2.3.0 and older do not know linked files or a moved library, and could change your original files. Before you go back to such a version, copy all linked files into LiveWall.</key>
 	<string>LiveWall 2.3.0 и старее не знает файлов по ссылке и перенесённой библиотеки и может изменить ваши исходные файлы. Перед возвратом к такой версии скопируйте все файлы по ссылке в LiveWall.</string>
 	<key>Link to Files Instead of Copying Them?</key>
@@ -1817,7 +1819,7 @@
 	<key>Link to Files</key>
 	<string>Ссылаться на файлы</string>
 	<key>It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.</key>
-	<string>Не удалось проверить, сохранилось ли изменение. Закройте и снова откройте LiveWall. Файлы на месте.</string>
+	<string>Не удалось проверить, сохранилось ли изменение. Завершите и снова откройте LiveWall. Файлы на месте.</string>
 	<key>Changes waiting to be saved.</key>
 	<string>Изменения ожидают сохранения.</string>
 	<key>All changes saved</key>
@@ -1903,11 +1905,11 @@
 	<key>ms</key>
 	<string>мс</string>
 	<key>The wallpaper changed during the conversion. The original file was kept.</key>
-	<string>Обои изменились во время преобразования. Исходный файл остался.</string>
+	<string>Обои изменились во время конвертации. Исходный файл остался.</string>
 	<key>Cannot save the converted wallpaper. The original file was kept.</key>
-	<string>Не удалось сохранить преобразованные обои. Исходный файл остался.</string>
+	<string>Не удалось сохранить конвертированные обои. Исходный файл остался.</string>
 	<key>It is not certain that the wallpapers are hidden now. Quit and reopen LiveWall to finish. Your files are still there.</key>
-	<string>Не удалось проверить, скрыты ли обои. Закройте и снова откройте LiveWall, чтобы закончить. Файлы на месте.</string>
+	<string>Не удалось проверить, скрыты ли обои. Завершите и снова откройте LiveWall, чтобы закончить. Файлы на месте.</string>
 	<key>Wait for imports and wallpaper changes to finish. The privacy change was not applied.</key>
 	<string>Дождитесь завершения импорта и изменения обоев. Настройка приватности не была применена.</string>
 	<key>The files could not be moved safely, so nothing was changed.</key>
@@ -1925,11 +1927,11 @@
 	<key>Save your changes before installing an update.</key>
 	<string>Сохраните изменения перед установкой обновления.</string>
 	<key>Quit and reopen LiveWall before installing an update.</key>
-	<string>Перед установкой обновления закройте и снова откройте LiveWall.</string>
+	<string>Перед установкой обновления завершите и снова откройте LiveWall.</string>
 	<key>Finish active operations before installing an update.</key>
 	<string>Дождитесь завершения активных операций перед установкой обновления.</string>
 	<key>LiveWall is installing an update and will reopen by itself. If this takes longer than a minute, quit and reopen LiveWall.</key>
-	<string>LiveWall устанавливает обновление и сам откроется снова. Если это длится больше минуты, закройте и откройте LiveWall.</string>
+	<string>LiveWall устанавливает обновление и сам откроется снова. Если это длится больше минуты, завершите и снова откройте LiveWall.</string>
 	<key>● Update Available…</key>
 	<string>● Доступно обновление…</string>
 	<key>Ready to Install</key>

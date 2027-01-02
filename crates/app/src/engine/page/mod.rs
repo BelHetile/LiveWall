@@ -89,6 +89,8 @@ pub struct PageNode {
     settle_token: Option<u64>,
     retry: Option<(u64, Retained<NSTimer>)>,
     retries: usize,
+    /// Whether the library was told that it cannot be shown.
+    failed: bool,
     listens: bool,
     ear: Option<Ear>,
     heard: Instant,
@@ -143,6 +145,7 @@ impl PageNode {
             settle_token: None,
             retry: None,
             retries: 0,
+            failed: false,
             listens: false,
             ear: None,
             heard: Instant::now(),
@@ -506,6 +509,7 @@ impl PageNode {
         tracing::warn!(item = %self.item, %problem, "cannot show the page");
         self.close();
         self.problem = Some(problem);
+        self.failed = true;
         return Change::Failed;
     }
 
@@ -543,7 +547,9 @@ impl PageNode {
         }
         self.retries = 0;
         self.wind();
-        return if opened && first { Change::First } else { Change::Pictured };
+        // The library still shows the problem of a page that is there again.
+        let back = opened && std::mem::take(&mut self.failed);
+        return if opened && first || back { Change::First } else { Change::Pictured };
     }
 
     // The page as it looks with its present settings, once there is such a picture.
@@ -698,7 +704,9 @@ mod tests {
     #[test]
     fn a_page_that_found_no_network_is_opened_again() {
         let (_dir, mut page) = fixture();
-        page.problem = Some("offline".into());
+        page.picture = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]);
+        (page.shown, page.pace.playing) = (true, true);
+        assert!(matches!(page.fail("offline".into()), Change::Failed));
         page.retry_later();
         let first = page.retry.as_ref().expect("timer").0;
         page.retry_later();
@@ -712,6 +720,8 @@ mod tests {
         assert!(page.problem().is_none() && page.next == Next::Open && page.retry.is_none());
         page.on_wake();
         assert!(page.retry.is_none(), "a page without a problem is left alone");
+        assert!(matches!(page.receive(None), Change::First), "the library hears that it is back");
+        assert!(matches!(page.receive(None), Change::Pictured));
     }
 
     #[test]

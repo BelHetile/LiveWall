@@ -273,7 +273,7 @@ mod tests {
             Some(source((1280, 720), 24.0, Audio::Drop))
         );
         let turned = "  Stream #0:0: Video: h264 (High), yuv420p(progressive), 640x360 [SAR 1:1 DAR 16:9], 30 fps\n    Side data:\n      Display Matrix: rotation of -90.00 degrees\n  Stream #0:1: Audio: mp3, 44100 Hz\n";
-        assert_eq!(facts(turned).unwrap().0, source((360, 640), 30.0, Audio::Copy));
+        assert_eq!(facts(turned).unwrap().0, source((360, 640), 30.0, Audio::Encode));
         assert_eq!(
             ["p010le", "yuv420p12be", "nv12", "yuv420p", "rgb565le", "gray16le", ""].map(bit_depth),
             [10, 12, 8, 8, 8, 16, 8]

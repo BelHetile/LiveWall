@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::app::{Event, post};
 use crate::cf::file_url;
+use crate::media::av::mark;
 use crate::model::ItemId;
 use crate::platform::schedule_block;
 
@@ -35,6 +36,7 @@ const OFFLINE: [isize; 8] = [-1001, -1003, -1004, -1005, -1006, -1009, -1018, -1
 // WebKit lets go of the memory of a page some time after the page is gone.
 const FORGET_AFTER: [f64; 4] = [3.0, 10.0, 30.0, 120.0];
 const MAX_UNANSWERED: u32 = 4;
+const MARKS: u32 = 32;
 
 pub enum News {
     Drawn,
@@ -164,7 +166,9 @@ impl Location {
             return None;
         }
         let file = page::file(&folder, note)?;
-        (file != folder && file.starts_with(&folder)).then_some(Self { folder, file })
+        let inside = file.strip_prefix(&folder).ok().filter(|inside| !inside.as_os_str().is_empty())?;
+        let folder = marked(&folder, mark());
+        Some(Self { file: folder.join(inside), folder })
     }
 
     pub(super) fn folder(&self) -> &Path {
@@ -175,6 +179,16 @@ impl Location {
         let folder = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&self.folder.to_string_lossy()), true);
         (file_url(&self.file), folder)
     }
+}
+
+// The films of a page need another address too once their disk was away, see `open_anew`. Every file of the page gets it
+// from that of the folder, and more slashes in a row still lead to the same one.
+fn marked(folder: &Path, mark: u32) -> PathBuf {
+    let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else { return folder.into() };
+    let mut address = parent.as_os_str().to_owned();
+    (0..=mark % MARKS).for_each(|_| address.push("/"));
+    address.push(name);
+    return address.into();
 }
 
 pub struct PageView {
@@ -413,6 +427,17 @@ mod tests {
         assert_eq!(Path::new(&file.path().unwrap().to_string()), canonical.join("nested/index.html"));
         assert!(Location::resolve(&alias, &json!({"file": "escape.html"})).is_none());
         assert!(Location::resolve(&alias, &json!({"file": "../project-other/index.html"})).is_none());
+    }
+
+    #[test]
+    fn a_page_gets_another_address_of_the_same_folder() {
+        let folder = Path::new("/Volumes/Disk/Library/page");
+        let text = |mark| marked(folder, mark).into_os_string().into_string().unwrap();
+        assert_eq!(text(0), "/Volumes/Disk/Library/page");
+        assert_eq!(text(2), "/Volumes/Disk/Library///page");
+        let addresses: std::collections::HashSet<_> = (0..MARKS).map(text).collect();
+        assert!(addresses.len() == MARKS as usize && text(MARKS) == text(0));
+        assert!((0..MARKS).all(|mark| marked(folder, mark) == folder));
     }
 
     #[test]

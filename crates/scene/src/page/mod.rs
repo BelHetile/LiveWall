@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -29,20 +29,17 @@ pub struct Start {
     pub paused: bool,
 }
 
-// Authors write "file:///" before what they are given, and the names in it are encoded.
+// Authors write "file:///" before what they are given, and the names in it are encoded. Several slashes in a row are
+// another address of the same file, so they stay.
 fn address(path: &Path) -> String {
     let mut out = String::new();
-    for part in path.components() {
-        let std::path::Component::Normal(part) = part else { continue };
-        if !out.is_empty() {
+    for byte in path.to_string_lossy().trim_start_matches(is_separator).bytes() {
+        if is_separator(char::from(byte)) {
             out.push('/');
-        }
-        for byte in part.to_string_lossy().bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~!*'()".contains(&byte) {
-                out.push(char::from(byte));
-            } else {
-                let _ = write!(out, "%{byte:02X}");
-            }
+        } else if byte.is_ascii_alphanumeric() || b"-_.~!*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     return out;
@@ -293,6 +290,8 @@ mod tests {
         assert_eq!(users["on"]["value"], json!(true));
         let image = "Users/me/Night%20Sky.web/livewall-files/image/%D0%9C%D0%BE%D1%91%20%D1%84%D0%BE%D1%82%D0%BE.jpg";
         assert_eq!(users["image"]["value"], json!(image));
+        let moved = super::users(&root, &changed, Path::new("/Users/me///Night Sky.web"));
+        assert_eq!(moved["image"]["value"], json!(image.replace("me/", "me///")), "it stays below the page");
 
         let dir = tempfile::tempdir().expect("tempdir");
         let slides = dir.path().join("livewall-files/slides");

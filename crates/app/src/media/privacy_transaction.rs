@@ -680,7 +680,8 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
 /// The way out when `recover` cannot prove the move any more: every file goes to the place the library names. Nothing is
 /// deleted or written over, and what the library does not know stays in the staging folder.
 pub(crate) fn hand_back(control: &ControlLock, paths: &Paths, library: &Library) -> io::Result<()> {
-    let Some(written) = control.privacy_journal::<Journal>()? else { return Ok(()) };
+    // Nobody knows what was to be moved when another version has written that down in its own way.
+    let Ok(Some(written)) = control.privacy_journal::<Journal>() else { return Ok(()) };
     let dirs = Directories::open(paths)?;
     let stage = dirs.stage_path(written.plan.operation);
     let staged = Directory::open(stage.clone()).ok();
@@ -964,6 +965,17 @@ mod tests {
             assert_eq!(fs::read(&foreign).unwrap(), b"of somebody else");
             assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, library);
         }
+    }
+
+    #[test]
+    fn a_move_written_down_by_another_version_never_stops_the_start() {
+        let f = fixture(false);
+        let journal = f.control.root().join("privacy-relocation.json");
+        f.control.commit(&journal, &serde_json::json!({"plan": {"moves": []}})).unwrap();
+        assert!(recover(&f.control, &f.paths, &f.library, f.owner).is_err());
+        assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, f.library);
+        assert_eq!(fs::read(&f.source).unwrap(), b"owned source bytes");
+        assert!(!journal.exists() && crate::store::last_damaged(&journal).is_some());
     }
 
     #[test]

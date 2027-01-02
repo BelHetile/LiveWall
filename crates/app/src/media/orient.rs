@@ -8,7 +8,7 @@ use objc2_core_graphics::{
 };
 use objc2_image_io::{
     CGImageDestination, CGImageSource, kCGImageDestinationMergeMetadata, kCGImageDestinationOrientation,
-    kCGImagePropertyOrientation,
+    kCGImageDestinationPreserveGainMap, kCGImagePropertyOrientation,
 };
 
 use crate::cf::{cf_file_url, cf_i64};
@@ -141,10 +141,11 @@ pub fn rotate_image(input: &Path, output: &Path, turns: u8) -> Result<(), String
     if own.as_ref().is_some_and(|kind| turn_in_place(&source, kind, &target_url, &value)) {
         return Ok(());
     }
-    let kind = own.unwrap_or_else(|| CFString::from_static_str(PNG));
+    // macOS cannot do that with a HEIC photo whose HDR is in a second picture.
+    let (kept, kind) = (own.is_some(), own.unwrap_or_else(|| CFString::from_static_str(PNG)));
     let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or(UNSAVED)?;
-    let keys: [&CFString; 1] = [unsafe { kCGImagePropertyOrientation }];
-    let values: [&CFType; 1] = [value.as_ref()];
+    let keys: [&CFString; 2] = unsafe { [kCGImagePropertyOrientation, kCGImageDestinationPreserveGainMap] };
+    let values: [&CFType; 2] = [value.as_ref(), CFBoolean::new(kept).as_ref()];
     let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
     let properties: &CFDictionary = unsafe { (*properties).cast_unchecked() };
     unsafe { destination.add_image_from_source(&source, 0, Some(properties)) };
@@ -183,6 +184,8 @@ pub(crate) fn stage_rotate(intent: Intent, turns: u8) -> Result<Staged, String> 
 #[cfg(test)]
 pub mod tests {
     use std::path::PathBuf;
+
+    use objc2_image_io::kCGImageAuxiliaryDataTypeISOGainMap;
 
     use super::*;
 
@@ -391,7 +394,7 @@ pub mod tests {
     #[test]
     fn turning_a_photo_costs_no_quality() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for (kind, ext) in [("public.jpeg", "jpg"), ("public.heic", "heic"), ("public.tiff", "tiff")] {
+        for (kind, ext) in [("public.jpeg", "jpg"), (PNG, "png"), ("public.heic", "heic"), ("public.tiff", "tiff")] {
             let source = open(&wide_png(dir.path())).expect("source");
             let path = |name: &str| dir.path().join(format!("{name}.{ext}"));
             let photo = path("photo");
@@ -422,6 +425,21 @@ pub mod tests {
                 };
                 assert!(scan(&from) == scan("photo"), "the picture was compressed again");
             }
+        }
+    }
+
+    #[test]
+    fn a_turned_photo_keeps_its_hdr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("0.heic"), include_bytes!("hdr.heic")).expect("photo");
+        for (turn, direction) in [6, 3, 8, 1].into_iter().enumerate() {
+            let output = path(&format!("{}.heic", turn + 1));
+            rotate_image(&path(&format!("{turn}.heic")), &output, 1).expect("rotate");
+            let source = open(&output).expect("turned");
+            assert_eq!(orientation(&source), direction);
+            let map = unsafe { source.auxiliary_data_info_at_index(0, kCGImageAuxiliaryDataTypeISOGainMap) };
+            assert!(map.is_some(), "turn {turn}");
         }
     }
 

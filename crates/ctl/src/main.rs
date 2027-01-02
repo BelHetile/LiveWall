@@ -1056,7 +1056,9 @@ fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
         ResponseBody::Err(body) => return refused(body),
     };
     let Some(id) = data.get("id").and_then(Value::as_str) else {
-        return print_response(&response, &raw, json);
+        // It was stopped before it was in the queue.
+        let stopped = data.get("state").and_then(Value::as_str) == Some("cancelled");
+        return if stopped { finish_download(data, None) } else { print_response(&response, &raw, json) };
     };
     let id = id.to_string();
     if is_terminal(data) {
@@ -1439,6 +1441,14 @@ mod tests {
         assert_eq!(download_answer(&data, None), "/a/b.mp4");
         assert_eq!(download_answer(&data, Some(&raw)), raw);
         assert_eq!(download_answer(&json!({ "state": "done" }), None), r#"{"state":"done"}"#);
+    }
+
+    #[test]
+    fn a_download_stopped_before_it_is_queued_is_no_success() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"{\"v\":1,\"status\":\"ok\",\"data\":{\"state\":\"cancelled\"}}\n").unwrap();
+        let frame = request_frame(request(&["download", "https://example.com/clip.mp4"])).unwrap();
+        assert_eq!(run_download(&mut client, &frame, true), EXIT_ERROR);
     }
 
     #[test]

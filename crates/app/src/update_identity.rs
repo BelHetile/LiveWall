@@ -28,8 +28,15 @@ pub(crate) fn wrong_place(app: &Path) -> Option<&'static str> {
     if !product_location(app) {
         return Some("Move LiveWall to the Applications folder to get updates.");
     }
-    let owner = fs::symlink_metadata(app).ok()?.uid();
-    return (owner != uid()).then_some("Update LiveWall from the account that installed it.");
+    return irreplaceable(app);
+}
+
+fn irreplaceable(app: &Path) -> Option<&'static str> {
+    if fs::symlink_metadata(app).ok()?.uid() != uid() {
+        return Some("Update LiveWall from the account that installed it.");
+    }
+    let replaceable = app.parent().is_some_and(writable);
+    return (!replaceable).then_some("Move LiveWall to the Applications folder in your home folder to get updates.");
 }
 
 /// Whether Sparkle is still busy with this app.
@@ -283,4 +290,25 @@ pub(crate) fn production_image() -> io::Result<ProductionImage> {
         cdhash: crate::control::decode_hex(&static_hash).ok_or_else(unavailable)?,
         executable: crate::control::decode_hex(&executable).ok_or_else(unavailable)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn a_copy_that_gets_no_updates_says_what_helps() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("LiveWall.app");
+        fs::create_dir(&app).unwrap();
+        assert_eq!(wrong_place(&app), Some("Move LiveWall to the Applications folder to get updates."));
+        assert_eq!(irreplaceable(&app), None);
+        assert!(irreplaceable(Path::new("/usr")).is_some_and(|text| text.contains("account")));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let reason = irreplaceable(&app);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(reason.is_some_and(|text| text.contains("your home folder")));
+    }
 }

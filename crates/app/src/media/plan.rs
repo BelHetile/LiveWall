@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::media::probe::{self, Probe};
 
-const PASSTHROUGH_AUDIO: [&str; 5] = ["aac", "alac", "ac-3", "ec-3", "mp3"];
+// macOS finds no sound in an MP4 file with MP3, so that is not among them.
+const PASSTHROUGH_AUDIO: [&str; 4] = ["aac", "alac", "ac-3", "ec-3"];
 const BPP_8BIT: f64 = 0.07;
 const BPP_10BIT: f64 = 0.10;
 const MIN_BITRATE: u64 = 2_000_000;
@@ -539,6 +540,7 @@ mod tests {
     fn audio_plan_covers_every_case() {
         assert_eq!(audio_plan(Some("aac"), true), Audio::Copy);
         assert_eq!(audio_plan(Some("opus"), true), Audio::Encode);
+        assert_eq!(audio_plan(Some("mp3"), true), Audio::Encode);
         assert_eq!(audio_plan(None, true), Audio::Drop);
         assert_eq!(audio_plan(None, false), Audio::Encode);
         assert_eq!(audio_plan(Some("aac"), false), Audio::Encode);

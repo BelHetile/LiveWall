@@ -39,7 +39,9 @@ use objc2_video_toolbox::{
 
 use crate::cf::{cf_file_url, cf_string, file_url, ns_string, object};
 use crate::engine::gif::frame_delays;
-use crate::media::av::{CM_TIMESCALE, asset, format_description, image_size, load_track, thumbnail_options};
+use crate::media::av::{
+    CM_TIMESCALE, TICK, asset, first_picture, format_description, image_size, load_track, thumbnail_options,
+};
 use crate::media::plan::{
     AAC_BITRATE, AAC_CHANNELS, AAC_SAMPLE_RATE, Audio, GifPlan, VideoPlan, bitrate, even, scale_dims,
 };
@@ -295,6 +297,7 @@ struct Pipeline {
     video_out: Retained<AVAssetReaderTrackOutput>,
     video_in: Retained<AVAssetWriterInput>,
     audio: Option<(Retained<AVAssetReaderTrackOutput>, Retained<AVAssetWriterInput>)>,
+    begins: f64,
 }
 
 impl Pipeline {
@@ -341,7 +344,8 @@ impl Pipeline {
                 reader.addOutput(audio_out);
             }
         }
-        return Ok(Self { reader, writer, video_out, video_in, audio });
+        let begins = first_picture(&track).map_or(0.0, |first| first - 1.5 * TICK);
+        return Ok(Self { reader, writer, video_out, video_in, audio, begins });
     }
 
     fn start(&self) -> Result<(), TranscodeError> {
@@ -430,7 +434,7 @@ fn pump_video(
     let input = pipeline.video_in.clone();
     let progress = Arc::clone(progress);
     let cancel = Arc::clone(cancel);
-    let duration = plan.duration;
+    let (begins, duration) = (pipeline.begins, plan.duration);
     let pace = Pace::new(plan.fps_limit);
     let pass = move || {
         while unsafe { input.isReadyForMoreMediaData() } {
@@ -444,7 +448,8 @@ fn pump_video(
                 return;
             };
             let time = unsafe { sample.presentation_time_stamp().seconds() };
-            if !pace.keeps(time) {
+            // Where a cut video has only its sound, the reader makes up black pictures.
+            if time < begins || !pace.keeps(time) {
                 continue;
             }
             if !unsafe { input.appendSampleBuffer(&sample) } {
@@ -1064,6 +1069,19 @@ mod tests {
             transcode_video(&source, &new, 2560, 30);
             assert_eq!(colors_of(&new), colors);
         }
+    }
+
+    #[test]
+    fn a_converted_cut_video_gets_no_black_pictures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, new) = (dir.path().join("cut.mp4"), dir.path().join("new.mp4"));
+        // Two seconds of sound, and pictures from 0.5 to 1.5 s.
+        std::fs::write(&source, include_bytes!("cut.mp4")).expect("write");
+        transcode_video(&source, &new, 2560, 30);
+        let track = load_track(&asset(&new), unsafe { AVMediaTypeVideo }.expect("media type")).expect("tracks");
+        let track = track.expect("video");
+        let (begins, end) = (first_picture(&track).expect("only sound"), unsafe { track.timeRange().end().seconds() });
+        assert!((begins - 0.5).abs() < 0.01 && (end - 1.5).abs() < 0.01, "pictures from {begins} to {end}");
     }
 
     #[test]

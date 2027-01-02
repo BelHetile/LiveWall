@@ -19,13 +19,13 @@ use objc2_image_io::{
 use crate::cf::{cf_i64, file_url};
 
 pub const CM_TIMESCALE: i32 = 600;
-const TICK: f64 = 1.0 / 600.0;
+pub const TICK: f64 = 1.0 / 600.0;
 
 static MARK: AtomicU32 = AtomicU32::new(0);
 
 /// Opens a video.
 pub fn asset(path: impl AsRef<Path>) -> Retained<AVURLAsset> {
-    let url = marked(file_url(path), MARK.load(Ordering::Relaxed));
+    let url = marked(file_url(path), mark());
     return unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
 }
 
@@ -33,6 +33,10 @@ pub fn asset(path: impl AsRef<Path>) -> Retained<AVURLAsset> {
 /// dead files for the same address as long as anything holds one of them, even if the disk is back.
 pub fn open_anew() {
     MARK.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn mark() -> u32 {
+    return MARK.load(Ordering::Relaxed);
 }
 
 // The mark changes the address, but not the file it leads to.

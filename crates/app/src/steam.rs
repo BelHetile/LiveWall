@@ -564,6 +564,7 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     for entry in &mut staged.items {
         entry.workshop = Some(item);
     }
+    import::flush_download(&staged.media()).await?;
     return Ok(Some(staged));
 }
 

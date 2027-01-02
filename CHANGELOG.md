@@ -46,7 +46,7 @@ All notable changes to LiveWall are listed here. The format is based on
   stopped with an error, and web wallpapers kept every sound they had played in memory.
 - The still of a scene with a video inside needed up to 1 GB of memory, and some of these videos were not shown.
 - Converted WebM and MKV videos looked much worse than the original, converted GIFs were lighter, and the colors of
-  some videos changed. WebP pictures could not be turned, and every turn cost JPEG and HEIC pictures some quality.
+  some videos changed. WebP pictures could not be turned, and turning cost JPEG and HEIC photos quality and their HDR.
 - Videos that were cut without converting them often had no still for the Lock Screen and were black for a moment at
   every repetition.
 - A wallpaper from an external disk turned black or stood still after the disk was pulled out, also once it was back.

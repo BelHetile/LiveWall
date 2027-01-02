@@ -141,13 +141,17 @@ pub fn validate_reference(paths: &Paths, item: &Item) -> Result<ReferenceSnapsho
     return Ok(observed);
 }
 
-fn unlinked(input: &Path) -> &'static str {
+fn unlinked(input: &Path) -> String {
+    if let Err(error) = fs::metadata(input) {
+        return format!("cannot import file: {error}");
+    }
     let kind = extension_of(input).and_then(|extension| kind_for(&extension));
-    return if kind.is_some_and(crate::model::ItemKind::supports_reference) {
+    let reason = if kind.is_some_and(crate::model::ItemKind::supports_reference) {
         "This file can’t be linked. Turn on “Copy Added Files into Library”."
     } else {
         "Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else."
     };
+    return reason.into();
 }
 
 fn rejected(input: &str, reason: &str) -> PathResult {
@@ -246,7 +250,7 @@ impl StagedReferences {
                     Ok(source) => objc2::rc::autoreleasepool(|_| inspect_reference(source, input, policy)),
                     Err(ImportError::Protected) if guard.single() => return Err(ImportError::Protected),
                     Err(error @ (ImportError::Protected | ImportError::Remote)) => Err(Box::new(error.refusal(input))),
-                    Err(_) => Err(Box::new(rejected(input, unlinked(Path::new(input))))),
+                    Err(_) => Err(Box::new(rejected(input, &unlinked(Path::new(input))))),
                 };
                 match result {
                     Ok(imported) => {
@@ -317,6 +321,17 @@ mod tests {
         let paths = Paths::at(temp.path().join("data"));
         paths.ensure().unwrap();
         return (temp, paths);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_linked_gets_the_reason_that_is_true() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::write(path("linked twice.png"), b"picture").unwrap();
+        fs::write(path("notes.txt"), b"text").unwrap();
+        assert!(unlinked(&path("gone.png")).starts_with("cannot import file: No such file or directory"));
+        assert!(unlinked(&path("linked twice.png")).starts_with("This file can"));
+        assert!(unlinked(&path("notes.txt")).starts_with("Only images"));
     }
 
     #[test]

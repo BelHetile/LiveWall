@@ -474,11 +474,7 @@ impl StagedDownload {
                 .and_then(|result| result.reason)
                 .unwrap_or_else(|| super::FAILED.into()));
         }
-        let folder = media.path().to_owned();
-        tokio::task::spawn_blocking(move || flush(&folder))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+        flush_download(media.path()).await?;
         return Ok(Self { media, thumbs, report });
     }
     pub fn item_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
@@ -491,6 +487,12 @@ impl StagedDownload {
 }
 
 /// Nobody else has a copy of a download, so it must be on the disk before the library names it.
+pub(crate) async fn flush_download(download: &Path) -> Result<(), String> {
+    let folder = download.to_owned();
+    let flushed = tokio::task::spawn_blocking(move || flush(&folder)).await.map_err(|error| error.to_string())?;
+    return flushed.map_err(|error| error.to_string());
+}
+
 fn flush(path: &Path) -> io::Result<()> {
     fn hand_over(path: &Path) -> io::Result<()> {
         let kind = fs::symlink_metadata(path)?.file_type();
