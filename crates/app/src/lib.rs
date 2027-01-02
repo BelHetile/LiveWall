@@ -37,7 +37,7 @@ pub use control::{ControlLock, Startup};
 #[cfg(feature = "test-support")]
 pub use engine::layer::check_detached_view;
 #[cfg(feature = "test-support")]
-pub use engine::page::check_forgetting;
+pub use engine::page::{check_first_picture, check_forgetting};
 pub use i18n::{Arg, Strings, select_language};
 pub use ipc::{BindOutcome, cleanup, prepare, serve};
 pub use model::Language;

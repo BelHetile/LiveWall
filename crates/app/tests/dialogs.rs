@@ -13,6 +13,7 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     livewall::check_detached_view(mtm);
     livewall::check_forgetting(mtm);
+    livewall::check_first_picture(mtm);
     nothing_is_deleted_by_return(mtm);
     layers_follow_light_and_dark(mtm);
     let room = playlist_editor_room(mtm);

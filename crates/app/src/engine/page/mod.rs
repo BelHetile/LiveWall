@@ -301,7 +301,14 @@ impl PageNode {
             .is_some_and(|(version, failures)| version == self.version && failures >= MAX_SNAPSHOT_FAILURES)
     }
 
+    // Before it has drawn itself a page is white. The first picture is taken by `tick`, and then the page can be seen.
     fn shoot(&mut self) {
+        if self.shown {
+            self.take_picture();
+        }
+    }
+
+    fn take_picture(&mut self) {
         if let Some(view) = self.view.as_ref().filter(|_| self.asked.is_none() && !self.failed_current_snapshot()) {
             self.asked = Some(self.version);
             view.shoot();
@@ -392,7 +399,7 @@ impl PageNode {
         if self.settle_token == Some(token) {
             self.cancel_settle();
             if !self.shown {
-                self.shoot();
+                self.take_picture();
             }
             return;
         }
@@ -627,10 +634,73 @@ impl Drop for PageNode {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn sample(html: &str) -> (tempfile::TempDir, PageNode) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = crate::paths::Paths::at(dir.path().join("control"));
+    paths.ensure().expect("owned root");
+    let id = ItemId::new_v4();
+    let folder = paths.wallpapers_dir().join(id.to_string());
+    std::fs::create_dir(&folder).expect("owned page");
+    std::fs::write(folder.join("project.json"), br#"{"type":"web","file":"index.html"}"#).unwrap();
+    std::fs::write(folder.join("index.html"), html).unwrap();
+    let item: Item = serde_json::from_value(serde_json::json!({
+        "id": id, "kind": "web", "path": folder,
+        "title": "test", "added_at": "2024-01-01T00:00:00Z"
+    }))
+    .expect("item");
+    let source = Source::capture(&paths, &item, crate::paths::Visibility::Public).expect("owned page source");
+    return (dir, PageNode::new(&item, source));
+}
+
+/// A page is white until it has drawn itself. The desktop asks for its picture at once and must not get that one. Nobody
+/// has to see the page for it, this window has never been on the screen as far as `AppKit` knows.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn check_first_picture(mtm: MainThreadMarker) {
+    use objc2_core_foundation::CGSize;
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
+    use objc2_foundation::{NSDate, NSRunLoop};
+
+    use crate::model::scoped_assignment::DisplayKey;
+
+    let (_dir, mut page) = sample("<!doctype html><style>html { background: #103060 }</style>");
+    let frame = CGRect::new(CGPoint::ZERO, CGSize::new(320.0, 200.0));
+    let window = WallpaperWindow::create(mtm, frame, false).expect("a window");
+    window.show();
+    let display = DisplayKey::parse("12345678-abcd-4abc-8abc-000000000001").expect("a display");
+    let key = SurfaceKey::new(display, "one");
+    page.attach(&key, &window);
+    page.place = Some(key);
+    page.start(mtm);
+    let end = Instant::now() + Duration::from_secs(20);
+    let picture = loop {
+        if let Some(picture) = page.portrait() {
+            break picture;
+        }
+        assert!(Instant::now() < end, "the page does not draw itself");
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        page.update(mtm);
+        if let Some(token) = page.settle_token {
+            page.tick(token);
+        }
+    };
+    let mut pixel = [0_u8; 4];
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("a color space");
+    let info = CGImageAlphaInfo::PremultipliedLast.0;
+    let canvas = unsafe { CGBitmapContextCreate(pixel.as_mut_ptr().cast(), 1, 1, 8, 4, Some(&space), info) };
+    let canvas = canvas.expect("a canvas");
+    CGContext::draw_image(Some(&canvas), CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)), Some(&picture));
+    drop(canvas);
+    let near = pixel.iter().zip([16_u8, 48, 96, 255]).all(|(is, wanted)| is.abs_diff(wanted) < 8);
+    assert!(near && page.loaded(), "the first picture of the page is {pixel:?}");
+    page.close();
+    window.close();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn resting_pages_do_not_poll_and_stationary_pages_need_fewer_ticks() {
@@ -642,22 +712,7 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, PageNode) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = crate::paths::Paths::at(dir.path().join("control"));
-        paths.ensure().expect("owned root");
-        let id = ItemId::new_v4();
-        let folder = paths.wallpapers_dir().join(id.to_string());
-        std::fs::create_dir(&folder).expect("owned page");
-        std::fs::write(folder.join("project.json"), br#"{"type":"web","file":"index.html"}"#).unwrap();
-        std::fs::write(folder.join("index.html"), b"<html></html>").unwrap();
-        let item: Item = serde_json::from_value(json!({
-            "id": id, "kind": "web", "path": folder,
-            "title": "test", "added_at": "2024-01-01T00:00:00Z"
-        }))
-        .expect("item");
-        let source = Source::capture(&paths, &item, crate::paths::Visibility::Public).expect("owned page source");
-        let node = PageNode::new(&item, source);
-        (dir, node)
+        return sample("<html></html>");
     }
 
     #[test]

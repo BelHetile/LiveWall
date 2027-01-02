@@ -210,6 +210,14 @@ fn unite_files(configuration: &WKWebViewConfiguration) {
     }
 }
 
+// WebKit draws nothing for a page that is covered or on another desktop. A new one draws itself once anyway: the Lock
+// Screen needs its picture, and nobody has to wait for it later.
+fn draw_unseen(web: &WKWebView, on: bool) {
+    if web.respondsToSelector(sel!(_setWindowOcclusionDetectionEnabled:)) {
+        let () = unsafe { msg_send![web, _setWindowOcclusionDetectionEnabled: !on] };
+    }
+}
+
 // What a page remembers is kept apart from other pages and goes with its wallpaper.
 fn store_id(item: ItemId) -> Option<Retained<NSUUID>> {
     return NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&item.to_string()));
@@ -305,6 +313,7 @@ impl PageView {
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         web.setAlphaValue(0.0);
+        draw_unseen(&web, true);
         host.addSubview(&web);
         let (file, grant) = location.urls();
         unsafe {
@@ -329,6 +338,7 @@ impl PageView {
 
     pub fn reveal(&self) {
         self.web.setAlphaValue(1.0);
+        draw_unseen(&self.web, false);
     }
 
     // A hidden page draws nothing, and WebKit slows its timers down.

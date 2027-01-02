@@ -62,7 +62,7 @@ impl Paths {
         Ok(Self { base: profile.data(), media: None, linked: None })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn at(base: PathBuf) -> Self {
         return Self { base, media: None, linked: None };
     }

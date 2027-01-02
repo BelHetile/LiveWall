@@ -53,7 +53,8 @@
     announce();
   }
 
-  // Frames come only while somebody can see the page, so a covered one is not drawn yet.
+  // After two frames the page has drawn itself. They come only while somebody can see it, but WebKit takes every new page
+  // for one that is seen.
   function announce() {
     nextFrame?.(() => nextFrame(() => tell({ drawn: true })));
   }
