@@ -382,6 +382,7 @@ impl Ui {
             // Relocking or sealing a formerly visible playlist must immediately
             // discard private artwork and stale controls even when covered.
             self.release_artwork();
+            self.cover_miniature(mtm);
             self.wall.reload(&self.library, &self.filter, &[], None, &self.look.colors);
             self.sidebar.sync(&self.library, &self.filter, self.pages.page);
             if playlist_lost {
@@ -1091,7 +1092,18 @@ impl Ui {
     }
 
     fn watch(&mut self, mtm: MainThreadMarker) {
+        if !self.window.isMiniaturized() && self.window.miniwindowImage().is_some() {
+            self.window.setMiniwindowImage(None);
+        }
         self.set_seen(mtm, window_seen(&self.window));
+    }
+
+    // The Dock keeps the picture of a minimized window, with the private wallpapers that were in it.
+    fn cover_miniature(&self, mtm: MainThreadMarker) {
+        if self.window.isMiniaturized() {
+            let icon = NSApplication::sharedApplication(mtm).applicationIconImage();
+            self.window.setMiniwindowImage(icon.as_deref());
+        }
     }
 
     fn set_seen(&mut self, mtm: MainThreadMarker, seen: bool) {
