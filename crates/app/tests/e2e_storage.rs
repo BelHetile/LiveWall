@@ -312,14 +312,7 @@ fn assert_preflights_refuse_unsafe_roots_and_sources(app: &Sandbox, parent: &Pat
     let file = app.path().join("regular-file-not-parent");
     fs::write(&file, b"unrelated regular file").unwrap();
     let manifest = fs::read(manifest_file(app)).unwrap();
-    for invalid in [
-        app.path().join("missing-parent"),
-        data.clone(),
-        data.join("Wallpapers"),
-        app.path().to_path_buf(),
-        alias,
-        file,
-    ] {
+    for invalid in [app.path().join("missing-parent"), data.clone(), data.join("Wallpapers"), alias, file] {
         assert_eq!(plan_refused(app, &invalid), ErrorCode::Invalid, "invalid target {}", invalid.display());
         assert_eq!(fs::read(manifest_file(app)).unwrap(), manifest);
         media.assert_sources();

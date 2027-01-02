@@ -21,6 +21,8 @@ use serde_json::Value;
 use crate::app::{Event, post};
 use crate::engine::catcher::on_screen;
 use crate::engine::layer::{LayerSet, set_image, without_actions};
+#[cfg(feature = "test-support")]
+pub use crate::engine::page::view::check_forgetting;
 pub use crate::engine::page::view::forget;
 use crate::engine::page::view::{Location, News, PageView};
 use crate::engine::scene::{self as scenes, Change, Pace};

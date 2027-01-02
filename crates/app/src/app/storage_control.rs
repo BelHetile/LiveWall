@@ -266,7 +266,7 @@ impl App {
             && self.pending_property_copies == 0
             && self.pending_tool_installs == 0
             && self.reference_jobs_idle()
-            && self.preparing_downloads() == 0
+            && self.pending_downloads.idle()
             && self.rotating.is_empty()
             && self.pending_thumbnails.borrow().is_empty()
             && self.optimize.is_idle()

@@ -1,10 +1,15 @@
 use std::path::Path;
 
-use objc2_core_foundation::{CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGAffineTransform,
+};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
 };
-use objc2_image_io::{CGImageDestination, CGImageSource, kCGImagePropertyOrientation};
+use objc2_image_io::{
+    CGImageDestination, CGImageSource, kCGImageDestinationMergeMetadata, kCGImageDestinationOrientation,
+    kCGImagePropertyOrientation,
+};
 
 use crate::cf::{cf_file_url, cf_i64};
 use crate::media::av::thumbnail_options;
@@ -15,6 +20,8 @@ const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
 const MIN_PX: usize = 64;
 const PNG: &str = "public.png";
+// The kinds whose orientation macOS changes without touching the picture. WebP for one it only reads.
+const TURNED_IN_PLACE: [&str; 4] = ["public.jpeg", PNG, "public.heic", "public.tiff"];
 
 pub const NOT_TURNED: &str = "Only videos and images can be rotated.";
 
@@ -111,20 +118,31 @@ pub fn write_png(input: &Path, output: &Path, max_px: usize) -> Result<(), Strin
     return Ok(());
 }
 
-/// The kind of a picture, if macOS can also write it. WebP for one it only reads.
-fn writable(source: &CGImageSource) -> Option<CFRetained<CFString>> {
-    let kinds = unsafe { CGImageDestination::type_identifiers() };
-    let kinds: &CFArray<CFString> = unsafe { (*kinds).cast_unchecked() };
-    return unsafe { source.r#type() }.filter(|own| kinds.iter().any(|kind| kind == *own));
+fn kind_to_keep(source: &CGImageSource) -> Option<CFRetained<CFString>> {
+    return unsafe { source.r#type() }.filter(|own| TURNED_IN_PLACE.contains(&own.to_string().as_str()));
+}
+
+// Every other way writes the picture anew, and a JPEG loses quality each time.
+fn turn_in_place(source: &CGImageSource, kind: &CFString, target: &CFURL, orientation: &CFNumber) -> bool {
+    let Some(destination) = (unsafe { CGImageDestination::with_url(target, kind, 1, None) }) else { return false };
+    let keys: [&CFString; 2] = unsafe { [kCGImageDestinationOrientation, kCGImageDestinationMergeMetadata] };
+    let values: [&CFType; 2] = [orientation.as_ref(), CFBoolean::new(true).as_ref()];
+    let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
+    return unsafe { destination.copy_image_source(source, Some(options), std::ptr::null_mut()) };
 }
 
 pub fn rotate_image(input: &Path, output: &Path, turns: u8) -> Result<(), String> {
     const UNSAVED: &str = "cannot save the rotated image";
     let source = open(input)?;
-    let kind = writable(&source).unwrap_or_else(|| CFString::from_static_str(PNG));
     let target_url = cf_file_url(output).ok_or(UNSAVED)?;
-    let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or(UNSAVED)?;
     let value = CFNumber::new_i64(i64::from(turn_exif(orientation(&source), turns)));
+    let own = kind_to_keep(&source);
+    if own.as_ref().is_some_and(|kind| turn_in_place(&source, kind, &target_url, &value)) {
+        return Ok(());
+    }
+    let kind = own.unwrap_or_else(|| CFString::from_static_str(PNG));
+    let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or(UNSAVED)?;
     let keys: [&CFString; 1] = [unsafe { kCGImagePropertyOrientation }];
     let values: [&CFType; 1] = [value.as_ref()];
     let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
@@ -144,7 +162,7 @@ pub(crate) fn stage_rotate(intent: Intent, turns: u8) -> Result<Staged, String> 
         ItemKind::Video => "mov",
         ItemKind::Image => {
             let source = open(&input)?;
-            let own = input.extension().and_then(|ext| ext.to_str()).filter(|_| writable(&source).is_some());
+            let own = input.extension().and_then(|ext| ext.to_str()).filter(|_| kind_to_keep(&source).is_some());
             own.unwrap_or("png")
         }
         ItemKind::Gif | ItemKind::Scene | ItemKind::Web => return Err(NOT_TURNED.to_string()),
@@ -366,6 +384,43 @@ pub mod tests {
         write_png(&input, &icon, 16).expect("icon");
         assert_eq!(upright_size(&icon), (16, 8));
         assert!(write_png(&dir.path().join("missing.png"), &icon, 16).is_err());
+    }
+
+    #[test]
+    fn turning_a_photo_costs_no_quality() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (kind, ext) in [("public.jpeg", "jpg"), ("public.heic", "heic"), ("public.tiff", "tiff")] {
+            let source = open(&wide_png(dir.path())).expect("source");
+            let path = |name: &str| dir.path().join(format!("{name}.{ext}"));
+            let photo = path("photo");
+            let url = cf_file_url(&photo).expect("url");
+            let writer = unsafe { CGImageDestination::with_url(&url, &CFString::from_static_str(kind), 1, None) };
+            let writer = writer.expect("writer");
+            unsafe { writer.add_image_from_source(&source, 0, None) };
+            assert!(unsafe { writer.finalize() });
+            let coded = |name: &str| {
+                let source = open(&path(name)).expect("photo");
+                let image = unsafe { source.image_at_index(0, None) }.expect("decodes");
+                let data = CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref()).expect("pixels");
+                return data.to_vec();
+            };
+            let mut from = "photo".to_string();
+            for (turn, size) in [(32, 64), (64, 32), (32, 64), (64, 32)].into_iter().enumerate() {
+                let next = format!("turned-{turn}");
+                rotate_image(&path(&from), &path(&next), 1).expect("rotate");
+                assert_eq!(upright_size(&path(&next)), size);
+                assert!(coded(&next) == coded("photo"), "the pixels of a {ext} changed in turn {turn}");
+                from = next;
+            }
+            if ext == "jpg" {
+                let scan = |name: &str| {
+                    let bytes = std::fs::read(path(name)).unwrap();
+                    let start = bytes.windows(2).position(|pair| pair == [0xff, 0xda]).expect("a scan");
+                    return bytes[start..].to_vec();
+                };
+                assert!(scan(&from) == scan("photo"), "the picture was compressed again");
+            }
+        }
     }
 
     #[test]

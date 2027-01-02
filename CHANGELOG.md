@@ -40,12 +40,13 @@ All notable changes to LiveWall are listed here. The format is based on
 - Your own desktop pictures come back on every desktop of every display, also on desktops that were not visible, after a
   crash, and when macOS loses the change.
 - LiveWall crashed at every start on macOS 15 once all shortcuts were cleared.
+- Deleting a web wallpaper crashed LiveWall if no web wallpaper had been shown since it started.
 - Some damaged scenes from the Workshop crashed or froze LiveWall.
 - Sounds a scene had ended went on, one sound that could not be played stopped the others, some music visualizers
   stopped with an error, and web wallpapers kept every sound they had played in memory.
 - The still of a scene with a video inside needed up to 1 GB of memory, and some of these videos were not shown.
 - Converted WebM and MKV videos looked much worse than the original, converted GIFs were lighter, and the colors of
-  some videos changed. WebP pictures could not be turned.
+  some videos changed. WebP pictures could not be turned, and every turn cost JPEG and HEIC pictures some quality.
 - A link to a playlist or a channel downloaded all of its videos, although only one was kept.
 - Web wallpapers that show a website stayed empty after a moment without network, and a muted one could still be heard.
 - A wallpaper added from a locked or read-only file could not be made private, and its file stayed behind when it was

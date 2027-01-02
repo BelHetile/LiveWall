@@ -829,46 +829,7 @@ mod tests {
     }
 
     fn item(title: &str, kind: ItemKind, folder: Option<usize>) -> Item {
-        Item {
-            id: uuid::Uuid::nil(),
-            title: title.into(),
-            path: std::path::PathBuf::new(),
-            kind,
-            folder,
-            image: None,
-            added: jiff::Timestamp::UNIX_EPOCH,
-            settings: crate::ui::view::Settings {
-                volume: 1.0,
-                muted: false,
-                speed: 1.0,
-                mode: proto::FillMode::default(),
-                x: 0.0,
-                y: 0.0,
-                zoom: 1.0,
-            },
-            modes: std::collections::BTreeMap::new(),
-            changed: false,
-            playable: true,
-            reference: false,
-            availability: crate::model::Availability::Available,
-            source_fingerprint: None,
-            media_revision: None,
-            optimizable: false,
-            progress: None,
-            width: 0,
-            height: 0,
-            fps: 0.0,
-            codec: None,
-            duration: 0.0,
-            bytes: 0,
-            modified: None,
-            hotkey: None,
-            hotkey_scope: proto::HotkeyScope::default(),
-            hotkey_problem: None,
-            sound: false,
-            properties: std::collections::BTreeMap::new(),
-            problem: None,
-        }
+        Item { folder, ..Item::sample(title, kind) }
     }
 
     #[test]

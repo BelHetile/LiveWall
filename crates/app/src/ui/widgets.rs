@@ -462,7 +462,10 @@ pub fn fade(view: &NSView) {
     layer.addAnimation_forKey(&transition, None);
 }
 
+// A view without a layer of its own tells its old values while a change is on its way, and "show" and then "hide" in the
+// same moment would leave it on the screen.
 pub fn alpha(view: &NSView, value: CGFloat) {
+    view.setWantsLayer(true);
     if same(view.alphaValue(), value) {
         return;
     }
@@ -471,6 +474,7 @@ pub fn alpha(view: &NSView, value: CGFloat) {
 
 pub fn reveal(view: &NSView, visible: bool) {
     let value = if visible { 1.0 } else { 0.0 };
+    view.setWantsLayer(true);
     if view.isHidden() != visible && same(view.alphaValue(), value) {
         return;
     }

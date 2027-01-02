@@ -73,6 +73,8 @@ use crate::ui::widgets::ns;
 pub use playlist_editor::room as playlist_editor_room;
 #[cfg(feature = "test-support")]
 pub use settings::waits_after_removal;
+#[cfg(feature = "test-support")]
+pub use wall::keeps_its_button;
 pub use widgets::ask;
 #[cfg(feature = "test-support")]
 pub use widgets::{add_cancel, add_removal, fill, repaint};

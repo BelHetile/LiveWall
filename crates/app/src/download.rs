@@ -20,6 +20,7 @@ pub const MAX_HEIGHT: u32 = 2160;
 pub const H264_CEILING: u32 = 1080;
 pub const LW_PROGRESS: &str = "LWPROG ";
 pub const LW_POST: &str = "LWPOST ";
+const TOO_OLD: &str = "yt-dlp is too old. Run “brew upgrade yt-dlp” in Terminal, then try again.";
 
 pub fn clamp_height(pixels: u32) -> u32 {
     return pixels.clamp(MIN_HEIGHT, MAX_HEIGHT);
@@ -338,7 +339,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     let success = matches!(status, Some(Ok(exit)) if exit.success());
     if !success {
         let _ = std::fs::remove_dir_all(&job_dir);
-        fail(&jobs, &id, jobs::failure_reason(&stderr_text, "yt-dlp failed"));
+        fail(&jobs, &id, problem(&stderr_text));
         return;
     }
 
@@ -397,6 +398,14 @@ fn spawn_progress(
             }
         }
     });
+}
+
+// Versions from before November 2025 stop at an option they do not know.
+fn problem(stderr: &str) -> String {
+    if stderr.contains("no such option: --js-runtimes") {
+        return TOO_OLD.to_string();
+    }
+    return jobs::failure_reason(stderr, "yt-dlp failed");
 }
 
 fn fail(jobs: &Registry<String, JobState>, id: &String, reason: impl Into<String>) {
@@ -492,6 +501,14 @@ mod tests {
         std::os::unix::fs::symlink(&job, &linked_job).expect("job link");
         assert!(find_output(&linked_job).is_none());
         assert_eq!(std::fs::read(outside).unwrap(), [1; 100]);
+    }
+
+    #[test]
+    fn an_old_yt_dlp_is_told_from_other_problems() {
+        let usage = "Usage: yt-dlp [OPTIONS] URL [URL...]\n\nyt-dlp: error: no such option: --js-runtimes\n";
+        assert_eq!(problem(usage), TOO_OLD);
+        assert_eq!(problem("WARNING: slow\nERROR: [vimeo] 1: Private video\n"), "ERROR: [vimeo] 1: Private video");
+        assert_eq!(problem("\n"), "yt-dlp failed");
     }
 
     #[test]

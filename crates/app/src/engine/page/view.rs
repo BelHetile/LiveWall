@@ -222,8 +222,30 @@ fn try_to_forget(item: ItemId, turn: usize) {
                 try_to_forget(item, turn + 1);
             }
         });
-        unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &done, mtm) };
+        delete_store(&id, &done, mtm);
     });
+}
+
+fn delete_store(id: &NSUUID, done: &DynBlock<dyn Fn(*mut NSError)>, mtm: MainThreadMarker) {
+    // WebKit crashes if deleting is the first thing it is asked for. Any store makes it ready.
+    let _ready = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+    unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(id, done, mtm) };
+}
+
+/// For a program that has not shown a page yet.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn check_forgetting(mtm: MainThreadMarker) {
+    use objc2_foundation::{NSDate, NSRunLoop};
+
+    let answered = Rc::new(Cell::new(false));
+    let told = Rc::clone(&answered);
+    delete_store(&NSUUID::new(), &RcBlock::new(move |_: *mut NSError| told.set(true)), mtm);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !answered.get() {
+        assert!(Instant::now() < end, "WebKit does not answer");
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+    }
 }
 
 fn picture(image: *mut NSImage) -> Option<CFRetained<CGImage>> {

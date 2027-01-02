@@ -458,6 +458,8 @@
 	<string>yt-dlp завершился с ошибкой</string>
 	<key>yt-dlp downloaded no video</key>
 	<string>yt-dlp не скачал видео</string>
+	<key>yt-dlp is too old. Run “brew upgrade yt-dlp” in Terminal, then try again.</key>
+	<string>yt-dlp устарел. Выполните в Терминале «brew upgrade yt-dlp» и попробуйте снова.</string>
 	<key>the tool download redirected to an untrusted address</key>
 	<string>сервер отправил на ненадёжный адрес</string>
 	<key>the tool server sent an unexpected file type</key>

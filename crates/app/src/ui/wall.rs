@@ -160,6 +160,34 @@ fn list_geometry(width: CGFloat, ranked: bool) -> ListGeometry {
     ListGeometry { name_x, name_width, art_x: 10.0 + extra, columns }
 }
 
+// The frames of the name, of the line below it and of the chips. A row without columns has room for the chips.
+fn captions(width: CGFloat, art: CGRect, chips: CGSize, row: Option<(ListGeometry, bool)>) -> (CGRect, CGRect, CGRect) {
+    let Some((geometry, detailed)) = row else {
+        let top = art.size.height + 9.0;
+        return (
+            CGRect::new(CGPoint::new(4.0, top), CGSize::new(width - 8.0, 18.0)),
+            CGRect::new(CGPoint::new(4.0, top + 18.0), CGSize::new(width - 8.0, 15.0)),
+            CGRect::new(CGPoint::new(10.0, 10.0), chips),
+        );
+    };
+    let text = geometry.name_x;
+    let room = if detailed { geometry.name_width } else { (width - text - chips.width - 28.0).max(60.0) };
+    let chips = if detailed {
+        CGRect::new(CGPoint::new(text, 41.0), CGSize::new(chips.width.min(room), chips.height))
+    } else {
+        CGRect::new(CGPoint::new((width - chips.width - 14.0).max(text), (ROW_HEIGHT - chips.height) / 2.0), chips)
+    };
+    return (
+        CGRect::new(CGPoint::new(text, 21.0), CGSize::new(room, 18.0)),
+        CGRect::new(CGPoint::new(text, 41.0), CGSize::new(room, 15.0)),
+        chips,
+    );
+}
+
+fn put_origin(art: CGFloat) -> CGPoint {
+    return CGPoint::new(10.0, art - PUT.height - 10.0);
+}
+
 #[derive(Clone, Copy)]
 struct RowContext<'a> {
     list: bool,
@@ -486,14 +514,16 @@ impl TileView {
         if on && ivars.put.borrow().is_none() {
             let button = widgets::compact(self.mtm(), "Set", Some(sel!(put:)), Some(self));
             button.setControlSize(objc2_app_kit::NSControlSize::Regular);
+            button.setFrameSize(CGSize::new(button.fittingSize().width.max(PUT.width), PUT.height));
             button.setHidden(true);
             button.setAlphaValue(0.0);
             self.addSubview(&button);
             *ivars.put.borrow_mut() = Some(button);
         }
         let Some(button) = ivars.put.borrow().clone() else { return };
-        let bottom = ivars.plate.frame().size.height;
-        button.setFrame(CGRect::new(CGPoint::new(10.0, bottom - PUT.height - 10.0), PUT));
+        if on {
+            button.setFrameOrigin(put_origin(ivars.plate.frame().size.height));
+        }
         widgets::reveal(&button, on);
     }
 
@@ -645,30 +675,8 @@ impl TileView {
         );
         let border = if list { 0.0 } else { 3.0 };
         let highlight = CGRect::new(CGPoint::ZERO, frame.size);
-        let (name, meta, chip_frame) = if list {
-            let text = geometry.name_x;
-            let room = if detailed { geometry.name_width } else { (width - text - chips.width - 28.0).max(60.0) };
-            let chip_frame = if detailed {
-                CGRect::new(CGPoint::new(text, 41.0), CGSize::new(chips.width.min(room), chips.height))
-            } else {
-                CGRect::new(
-                    CGPoint::new((width - chips.width - 14.0).max(text), (ROW_HEIGHT - chips.height) / 2.0),
-                    chips,
-                )
-            };
-            (
-                CGRect::new(CGPoint::new(text, 21.0), CGSize::new(room, 18.0)),
-                CGRect::new(CGPoint::new(text, 41.0), CGSize::new(room, 15.0)),
-                chip_frame,
-            )
-        } else {
-            let top = art.size.height + 9.0;
-            (
-                CGRect::new(CGPoint::new(4.0, top), CGSize::new(width - 8.0, 18.0)),
-                CGRect::new(CGPoint::new(4.0, top + 18.0), CGSize::new(width - 8.0, 15.0)),
-                CGRect::new(CGPoint::new(10.0, 10.0), chips),
-            )
-        };
+        let (name, meta, chip_frame) = captions(width, art, chips, list.then_some((geometry, detailed)));
+        let button = ivars.put.borrow().clone().filter(|_| !list);
         let layers = {
             ivars.meta.setHidden(detailed && chips.width > 0.0);
             let plate = ivars.plate.clone();
@@ -702,6 +710,9 @@ impl TileView {
                 chips_view.setFrame(chip_frame);
                 name_view.setFrame(name);
                 meta_view.setFrame(meta);
+                if let Some(button) = &button {
+                    button.setFrameOrigin(put_origin(art.size.height));
+                }
                 CATransaction::begin();
                 CATransaction::setAnimationDuration(MORPH);
                 CATransaction::setAnimationTimingFunction(Some(&ease_in_out()));
@@ -719,7 +730,12 @@ impl TileView {
             layers();
             CATransaction::commit();
         }
-        self.paint_selection();
+        // What the pointer shows depends on the size of the picture, and a list has no button.
+        if ivars.hovered.get() {
+            self.hover(true);
+        } else {
+            self.paint_selection();
+        }
         self.paint_progress();
     }
 
@@ -866,6 +882,33 @@ impl TileView {
         let color = if selected { ivars.accent.borrow().clone() } else { NSColor::labelColor() };
         ivars.name.setTextColor(Some(&color));
     }
+}
+
+/// Whether the button under the pointer leaves with it and in a list, and stays in a picture that changes its size.
+#[cfg(feature = "test-support")]
+pub fn keeps_its_button(mtm: MainThreadMarker) -> bool {
+    use objc2_foundation::{NSDate, NSRunLoop};
+
+    let mut library = Library::recovery_projection();
+    library.items.push(Item::sample("One", ItemKind::Video));
+    let theme = Theme::new(crate::ui::palette::Palette::BUILT_IN[0].1);
+    let tile = TileView::new(mtm, 0, &library, Scope::All, &theme);
+    let bottom = |width: CGFloat, list: bool| {
+        tile.place(CGRect::new(CGPoint::ZERO, CGSize::new(width, width)), list, true);
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.5));
+        let button = tile.ivars().put.borrow();
+        return button.as_ref().filter(|button| !button.isHidden()).map(|button| button.frame().origin.y + PUT.height);
+    };
+    let wanted = |width: CGFloat| Some(width * TILE_ASPECT - 10.0);
+    bottom(260.0, false);
+    tile.hover(true);
+    tile.hover(false);
+    let crossed = bottom(260.0, false).is_none();
+    tile.hover(true);
+    return crossed
+        && bottom(230.0, false) == wanted(230.0)
+        && bottom(500.0, true).is_none()
+        && bottom(260.0, false) == wanted(260.0);
 }
 
 fn dark_now(mtm: MainThreadMarker) -> bool {
@@ -1843,15 +1886,13 @@ impl WallView {
             let width = STATUS_WIDTH * overall(downloads).clamp(0.0, 1.0);
             ivars.status_fill.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(width, STATUS_BAR)));
         }
-        let hidden = text.is_none();
-        if ivars.status.isHidden() != hidden {
-            widgets::reveal(&ivars.status, !hidden);
-        }
+        widgets::reveal(&ivars.status, text.is_some());
     }
 
     #[allow(clippy::unused_self)]
     fn appear(&self, view: &Retained<NSView>, show: bool) {
         let empty = view.clone();
+        empty.setWantsLayer(true);
         if show {
             if !empty.isHidden() && empty.alphaValue() >= 1.0 {
                 return;

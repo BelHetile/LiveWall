@@ -1323,6 +1323,11 @@ fn actions(
         wallpaper.fittingSize().width + lock.fittingSize().width + 8.0 > WIDTH - 2.0 * (INSET + PANEL_MARGIN);
     let buttons = widgets::stack(mtm, &[&wallpaper, &lock], vertical, 8.0);
     buttons.setDistribution(objc2_app_kit::NSStackViewDistribution::Fill);
+    if vertical {
+        for button in [&wallpaper, &lock] {
+            button.widthAnchor().constraintEqualToAnchor(&buttons.widthAnchor()).setActive(true);
+        }
+    }
     lock.heightAnchor().constraintEqualToAnchor(&wallpaper.heightAnchor()).setActive(true);
     let destination = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, true);
     widgets::secondary(&destination);

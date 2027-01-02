@@ -636,46 +636,8 @@ mod tests {
     use super::*;
 
     fn item(kind: ItemKind) -> Item {
-        Item {
-            id: uuid::Uuid::nil(),
-            title: "Test wallpaper".into(),
-            path: PathBuf::from("first"),
-            kind,
-            folder: None,
-            image: None,
-            added: jiff::Timestamp::UNIX_EPOCH,
-            settings: crate::ui::view::Settings {
-                volume: 1.0,
-                muted: true,
-                speed: 1.0,
-                mode: proto::FillMode::default(),
-                x: 0.0,
-                y: 0.0,
-                zoom: 1.0,
-            },
-            modes: std::collections::BTreeMap::new(),
-            changed: false,
-            playable: true,
-            reference: false,
-            availability: crate::model::Availability::Available,
-            source_fingerprint: None,
-            media_revision: None,
-            optimizable: false,
-            progress: None,
-            width: 0,
-            height: 0,
-            fps: 0.0,
-            codec: None,
-            duration: 0.0,
-            bytes: 42,
-            modified: Some(std::time::SystemTime::UNIX_EPOCH),
-            hotkey: None,
-            hotkey_scope: proto::HotkeyScope::default(),
-            hotkey_problem: None,
-            sound: false,
-            properties: std::collections::BTreeMap::new(),
-            problem: None,
-        }
+        let modified = Some(std::time::SystemTime::UNIX_EPOCH);
+        Item { path: PathBuf::from("first"), bytes: 42, modified, ..Item::sample("Test wallpaper", kind) }
     }
 
     #[test]
