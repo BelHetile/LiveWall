@@ -1609,7 +1609,7 @@
 	<key>Move Library</key>
 	<string>Перенести библиотеку</string>
 	<key>Quit and reopen LiveWall?</key>
-	<string>Закрыть и снова открыть LiveWall?</string>
+	<string>Завершить и снова открыть LiveWall?</string>
 	<key>Open LiveWall again to finish the move. The old folder stays as a backup.</key>
 	<string>Снова откройте LiveWall, чтобы закончить перенос. Старая папка останется резервной копией.</string>
 	<key>Linked file</key>

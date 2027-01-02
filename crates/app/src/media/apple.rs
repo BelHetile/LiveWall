@@ -344,7 +344,7 @@ impl Pipeline {
                 reader.addOutput(audio_out);
             }
         }
-        let begins = first_picture(&track).map_or(0.0, |first| first - 1.5 * TICK);
+        let begins = first_picture(&track).map_or(f64::NEG_INFINITY, |first| first - 1.5 * TICK);
         return Ok(Self { reader, writer, video_out, video_in, audio, begins });
     }
 
