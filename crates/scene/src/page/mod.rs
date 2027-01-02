@@ -76,6 +76,12 @@ fn chosen_root(folder: &Path) -> Option<PathBuf> {
     return (kind.is_dir() && contained_existing(folder, &root).is_some()).then_some(root);
 }
 
+/// The exact direct entries that a directory property will copy. The app
+/// uses this list to validate external source identities before private staging.
+pub fn chosen_sources(source: &Path) -> Vec<PathBuf> {
+    return if source.is_dir() { media_in(source) } else { vec![source.to_path_buf()] };
+}
+
 // Copies a file, or the pictures and films of a folder, to the page and gives the value its setting gets.
 pub fn take(folder: &Path, source: &Path) -> io::Result<String> {
     // Another name each time: a page may remember what it has loaded from the old one.
@@ -101,9 +107,9 @@ pub fn take(folder: &Path, source: &Path) -> io::Result<String> {
             let _ = std::fs::remove_dir(&place);
             return Err(error);
         }
-        (media_in(source), target)
+        (chosen_sources(source), target)
     } else {
-        (vec![source.to_path_buf()], place.clone())
+        (chosen_sources(source), place.clone())
     };
     for file in files {
         if let Err(error) = std::fs::copy(&file, target.join(file.file_name().unwrap_or_default())) {

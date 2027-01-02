@@ -13,12 +13,25 @@ pub struct Occlusion {
     timer: Option<Retained<NSTimer>>,
 }
 
+impl Occlusion {
+    pub(super) fn clear(&mut self) {
+        cancel_timer(self.timer.take());
+        self.occluded = false;
+    }
+}
+
 impl Engine {
     pub fn occluded(&self) -> bool {
         return self.occlusion.occluded;
     }
 
     pub fn on_occlusion_changed(&mut self) -> bool {
+        // A single web surface can be covered while another display remains visible.
+        for node in self.nodes.values_mut() {
+            if let super::node::Node::Page(page) = node {
+                page.coverage_changed();
+            }
+        }
         if self.occluded_now() {
             if !self.occlusion.occluded && self.occlusion.timer.is_none() {
                 self.occlusion.timer = Some(schedule_timer(SETTLE_SECONDS, false, || Event::OcclusionSettled));
@@ -43,15 +56,7 @@ impl Engine {
     }
 
     fn occluded_now(&self) -> bool {
-        let active: Vec<bool> = self
-            .surfaces
-            .values()
-            .filter(|surface| surface.window.is_on_active_space())
-            .map(|surface| surface.window.occluded())
-            .collect();
-        if active.is_empty() {
-            return false;
-        }
-        return active.iter().all(|occluded| *occluded);
+        let mut active = self.surfaces.values().filter(|surface| surface.window.is_on_active_space()).peekable();
+        return active.peek().is_some() && active.all(|surface| surface.window.occluded());
     }
 }

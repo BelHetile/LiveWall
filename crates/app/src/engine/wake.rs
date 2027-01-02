@@ -8,7 +8,7 @@ use crate::app::Event;
 use crate::engine::Engine;
 use crate::engine::node::Node;
 use crate::engine::video::VideoNode;
-use crate::model::ItemId;
+use crate::model::{ItemId, Library};
 use crate::platform::{cancel_timer, schedule_timer};
 
 const SETTLE_SECONDS: f64 = 3.0;
@@ -39,6 +39,14 @@ impl Wake {
     pub fn forget(&mut self, item: ItemId) {
         self.cancel_check(item);
         self.rebuilds.remove(&item);
+    }
+
+    pub(super) fn clear(&mut self) {
+        for (_, timer) in self.timers.drain() {
+            cancel_timer(Some(timer));
+        }
+        self.checks.clear();
+        self.rebuilds.clear();
     }
 
     fn schedule(&mut self, item: ItemId, delay: f64, baseline: f64, attempts: u8) {
@@ -74,8 +82,12 @@ impl Engine {
         }
     }
 
-    pub fn on_wake_check(&mut self, item: ItemId, token: ItemId) {
+    pub fn on_wake_check(&mut self, item: ItemId, token: ItemId, library: &Library) {
         let Some(check) = self.wake.take_check(item, token) else { return };
+        if self.media_source(library, item).is_none() {
+            self.lose(item);
+            return;
+        }
         let Some(video) = self.nodes.get_mut(&item).and_then(Node::video_mut).filter(|video| video.is_playing()) else {
             return;
         };

@@ -19,6 +19,7 @@ use crate::engine::layer::{LayerSet, set_image, without_actions};
 use crate::engine::scene::canvas::{Frame, News};
 use crate::engine::scene::worker::{Command, View, Worker};
 pub use crate::engine::scene::worker::{Manner, Pace, Setup};
+use crate::engine::source::Source;
 use crate::geometry::Size;
 use crate::media::orient;
 use crate::model::{Item, ItemId};
@@ -26,6 +27,7 @@ use crate::platform::spaces::SurfaceKey;
 
 const WARM_UP: f32 = 4.0;
 pub const MAX_SNAPSHOT_TIME: f32 = scene::render::MAX_STILL_SECONDS - WARM_UP;
+const SOURCE_CHANGED: &str = "the files of this wallpaper have changed or cannot be read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -42,6 +44,7 @@ pub struct SceneNode {
     pub layers: LayerSet,
     item: ItemId,
     setup: Setup,
+    source: Source,
     worker: Option<Worker>,
     frame: Option<Frame>,
     cover: OnceCell<Option<CFRetained<CGImage>>>,
@@ -70,12 +73,13 @@ pub fn still(setup: &Setup, seconds: f32, longest: u32) -> Result<Still, String>
 }
 
 impl SceneNode {
-    pub fn new(item: &Item, engine: Option<&Path>) -> Self {
+    pub(super) fn new(item: &Item, engine: Option<&Path>, source: Source) -> Self {
         let mut node = Self {
             size: Size::new(f64::from(item.width), f64::from(item.height)),
             layers: LayerSet::default(),
             item: item.id,
             setup: setup(item, engine),
+            source,
             worker: None,
             frame: None,
             cover: OnceCell::new(),
@@ -89,10 +93,20 @@ impl SceneNode {
     }
 
     fn start(&mut self) {
-        if self.worker.is_some() || self.problem.is_some() || self.setup.engine.is_none() {
+        if self.worker.is_some() || self.setup.engine.is_none() {
             return;
         }
-        let worker = Worker::start(self.item, self.setup.clone());
+        if !self.source.current_for_open() {
+            self.problem = Some(SOURCE_CHANGED.into());
+            return;
+        }
+        if self.problem.as_deref() == Some(SOURCE_CHANGED) {
+            self.problem = None;
+        }
+        if self.problem.is_some() {
+            return;
+        }
+        let worker = Worker::start(self.item, self.setup.clone(), self.source.clone());
         if let Some(view) = self.view.get() {
             worker.send(Command::View(view));
         }
@@ -144,17 +158,16 @@ impl SceneNode {
         }
     }
 
-    pub fn set_path(&mut self, path: &str) {
-        self.setup.path = PathBuf::from(path);
-    }
-
     pub fn set_engine(&mut self, engine: Option<&Path>) {
         if self.setup.engine.as_deref() == engine {
             return;
         }
+        self.release();
         self.setup.engine = engine.map(Path::to_path_buf);
         self.problem = None;
-        self.start();
+        if self.pace.playing || self.frame.is_none() {
+            self.start();
+        }
     }
 
     pub fn update(&mut self) -> Change {
@@ -194,7 +207,7 @@ impl SceneNode {
     }
 
     pub fn show_cover(&self, key: &SurfaceKey, max_px: usize) {
-        if self.frame.is_some() {
+        if self.frame.is_some() || (self.cover.get().is_none() && !self.source.current_for_open()) {
             return;
         }
         let image = self.cover.get_or_init(|| cover(&self.setup.path, max_px));
@@ -240,5 +253,32 @@ impl SceneNode {
 
     pub fn release(&mut self) {
         self.worker = None;
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn scene_without_engine_assets_never_claims_active_playback() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().expect("owned root");
+        let id = ItemId::new_v4();
+        let path = paths.wallpapers_dir().join(format!("{id}.pkg"));
+        std::fs::write(&path, b"owned scene").unwrap();
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "id":id,"kind":"scene","path":path,"title":"fixture","added_at":"1970-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let source = Source::capture(&paths, &item, crate::paths::Visibility::Public).expect("owned scene source");
+        let mut node = SceneNode::new(&item, None, source);
+        node.apply(Pace { playing: true, ..Pace::default() });
+        assert!(node.worker.is_none() && !node.is_playing() && !node.loaded());
+        assert!(node.covered());
+        node.apply(Pace::default());
+        node.apply(Pace { playing: true, ..Pace::default() });
+        assert!(!node.is_playing());
     }
 }

@@ -1,18 +1,20 @@
+use std::cell::RefCell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBox, NSBoxType, NSButton,
-    NSCellImagePosition, NSColor, NSControl, NSControlBorderShape, NSControlSize, NSControlStateValueMixed,
-    NSControlTextEditingDelegate, NSEventModifierFlags, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeight,
-    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSImage, NSImageSymbolConfiguration, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem,
-    NSStackView, NSStackViewDistribution, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSTintProminence, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView,
+    NSAccessibility, NSAlert, NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBox,
+    NSBoxType, NSButton, NSCellImagePosition, NSColor, NSColorPanel, NSControl, NSControlBorderShape, NSControlSize,
+    NSControlStateValueMixed, NSControlTextEditingDelegate, NSEventModifierFlags, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSScrollView, NSScrollerStyle, NSStackView,
+    NSStackViewDistribution, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSTintProminence,
+    NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
 };
 use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::CGColor;
@@ -26,6 +28,8 @@ use objc2_quartz_core::{
 
 use crate::ui::palette::Theme;
 use crate::ui::state::Marker;
+
+const ESCAPE: &str = "\u{1b}";
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -44,6 +48,30 @@ impl Flipped {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
         return unsafe { msg_send![super(this), init] };
+    }
+}
+
+define_class!(
+    // For what has a fixed width: a classic scroll bar would take its own from it, or make it wider now and then.
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    pub struct OverlayScroll;
+
+    impl OverlayScroll {
+        // macOS calls it too, when the app has started and when a mouse is connected.
+        #[unsafe(method(setScrollerStyle:))]
+        fn set_scroller_style(&self, _style: NSScrollerStyle) {
+            let () = unsafe { msg_send![super(self), setScrollerStyle: NSScrollerStyle::Overlay] };
+        }
+    }
+);
+
+impl OverlayScroll {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.setScrollerStyle(NSScrollerStyle::Overlay);
+        return this;
     }
 }
 
@@ -68,16 +96,100 @@ impl Passive {
     }
 }
 
+/// `AppKit` gives Escape only to a button with its own word for "Cancel", and in Russian that is another one.
+pub fn add_cancel(alert: &NSAlert) {
+    alert.addButtonWithTitle(&ns("Cancel")).setKeyEquivalent(&raw(ESCAPE));
+}
+
+/// A button that deletes something. `AppKit` does not give it Return, so it has to be clicked.
+pub fn add_removal(alert: &NSAlert, title: &str) {
+    alert.addButtonWithTitle(&ns(title)).setHasDestructiveAction(true);
+}
+
+/// Escape for a button that already has Return. What is returned belongs into the same window.
+pub fn escape_for(button: &NSButton) -> Retained<NSButton> {
+    let escape = NSButton::new(button.mtm());
+    escape.setTitle(&raw(""));
+    escape.setBordered(false);
+    escape.setRefusesFirstResponder(true);
+    if let Some(cell) = escape.cell() {
+        cell.setAccessibilityElement(false);
+    }
+    escape.setKeyEquivalent(&raw(ESCAPE));
+    unsafe {
+        escape.setTarget(Some(button));
+        escape.setAction(Some(sel!(performClick:)));
+    }
+    return escape;
+}
+
 pub struct Units {
     pub step: f64,
     pub format: fn(f64) -> String,
     pub parse: fn(&str) -> Option<f64>,
 }
 
+pub struct NumberIvars {
+    units: Units,
+    // Shown or taken over last. Any other text in a field that is being edited is not finished yet.
+    settled: RefCell<String>,
+}
+
+use super::inspector::input::unfinished;
+
+/// Return takes over what is in the field, Escape brings back what was there before. Without this Return goes on to the
+/// default button, which sets the wallpaper.
+fn finished(field: &NSTextField, view: &NSTextView, command: Sel) -> bool {
+    if command == sel!(insertNewline:) {
+        send(field);
+        unsafe { view.selectAll(None) };
+    } else if command == sel!(cancelOperation:) {
+        field.abortEditing();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn send(field: &NSTextField) {
+    unsafe { field.sendAction_to(field.action(), field.target().as_deref()) };
+}
+
 define_class!(
     #[unsafe(super(NSTextField))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Units]
+    pub struct TextField;
+
+    unsafe impl NSObjectProtocol for TextField {}
+
+    unsafe impl NSControlTextEditingDelegate for TextField {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn command(&self, _control: &NSControl, view: &NSTextView, command: Sel) -> bool {
+            finished(self, view, command)
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for TextField {}
+);
+
+impl TextField {
+    /// Its text is also taken over when the user goes on to something else.
+    pub fn new(mtm: MainThreadMarker, width: CGFloat) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        unsafe { this.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
+        if let Some(cell) = this.cell() {
+            cell.setSendsActionOnEndEditing(true);
+        }
+        one_line(&this, width);
+        return this;
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSTextField))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NumberIvars]
     pub struct NumberField;
 
     unsafe impl NSObjectProtocol for NumberField {}
@@ -99,12 +211,16 @@ impl NumberField {
         } else if command == sel!(moveDown:) {
             -1.0
         } else {
-            return false;
+            let done = finished(self, view, command);
+            if !self.editing() {
+                self.setStringValue(&raw(&self.ivars().settled.borrow()));
+            }
+            return done;
         };
-        let ivars = self.ivars();
-        if let Some(value) = (ivars.parse)(&view.string().to_string()) {
-            view.setString(&ns(&(ivars.format)(value + direction * ivars.step)));
-            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        let units = &self.ivars().units;
+        if let Some(value) = (units.parse)(&view.string().to_string()) {
+            view.setString(&ns(&(units.format)(value + direction * units.step)));
+            send(self);
         }
         return true;
     }
@@ -117,7 +233,7 @@ impl NumberField {
         action: Sel,
         target: &AnyObject,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(units);
+        let this = Self::alloc(mtm).set_ivars(NumberIvars { units, settled: RefCell::default() });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         unsafe { this.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this.setFont(Some(&digits()));
@@ -147,12 +263,29 @@ impl NumberField {
         return this;
     }
 
+    /// The number the user has entered; from now on the text may be replaced by what became of it.
     pub fn value(&self) -> Option<f64> {
-        return (self.ivars().parse)(&self.stringValue().to_string());
+        let ivars = self.ivars();
+        let text = self.current_text();
+        let value = (ivars.units.parse)(&text);
+        *ivars.settled.borrow_mut() = text;
+        return value;
     }
 
     pub fn show(&self, value: f64) {
-        self.setStringValue(&ns(&(self.ivars().format)(value)));
+        let ivars = self.ivars();
+        let text = (ivars.units.format)(value);
+        let current = self.current_text();
+        // A refresh must not replace unfinished input or move the cursor.
+        if current == text || unfinished(self.editing(), &current, &ivars.settled.borrow()) {
+            return;
+        }
+        self.setStringValue(&ns(&text));
+        *ivars.settled.borrow_mut() = text;
+    }
+
+    fn current_text(&self) -> String {
+        self.currentEditor().map_or_else(|| self.stringValue().to_string(), |editor| editor.string().to_string())
     }
 
     pub fn editing(&self) -> bool {
@@ -160,17 +293,14 @@ impl NumberField {
     }
 }
 
-pub fn number(text: &str) -> Option<f64> {
-    let cleaned: String = text
-        .chars()
-        .map(|character| match character {
-            ',' => '.',
-            '−' => '-',
-            other => other,
-        })
-        .filter(|character| character.is_ascii_digit() || matches!(character, '.' | '-' | '+'))
-        .collect();
-    return cleaned.parse().ok();
+/// The field whose text is being edited now, if it only takes the text over at the end.
+pub fn typing_in(window: &NSWindow) -> Option<Retained<NSTextField>> {
+    let focus = window.firstResponder()?;
+    let editor = focus.downcast_ref::<NSText>().filter(|text| text.isFieldEditor())?;
+    let field = unsafe { editor.delegate() }?;
+    let field: &NSTextField = AsRef::<AnyObject>::as_ref(&*field).downcast_ref()?;
+    let ours = [NumberField::class(), TextField::class()].iter().any(|class| field.isKindOfClass(class));
+    return ours.then(|| Retained::from(field));
 }
 
 pub enum Weight {
@@ -238,6 +368,11 @@ pub fn raw_label(
 pub fn input(mtm: MainThreadMarker, placeholder: &str, width: CGFloat) -> Retained<NSTextField> {
     let field = NSTextField::textFieldWithString(&ns(""), mtm);
     field.setPlaceholderString(Some(&ns(placeholder)));
+    one_line(&field, width);
+    return field;
+}
+
+fn one_line(field: &NSTextField, width: CGFloat) {
     field.setUsesSingleLineMode(true);
     field.setLineBreakMode(NSLineBreakMode::ByClipping);
     if let Some(cell) = field.cell() {
@@ -246,7 +381,6 @@ pub fn input(mtm: MainThreadMarker, placeholder: &str, width: CGFloat) -> Retain
     }
     field.setFrameSize(NSSize::new(width, field.fittingSize().height));
     field.widthAnchor().constraintEqualToConstant(width).setActive(true);
-    return field;
 }
 
 pub fn styled(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
@@ -259,7 +393,11 @@ pub fn styled(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttribut
 }
 
 pub fn symbol(name: &str, size: CGFloat) -> Option<Retained<NSImage>> {
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&raw(name), None)?;
+    return described_symbol(name, size, None);
+}
+
+fn described_symbol(name: &str, size: CGFloat, description: Option<&NSString>) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&raw(name), description)?;
     let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { NSFontWeightMedium });
     return image.imageWithSymbolConfiguration(&config);
 }
@@ -564,10 +702,22 @@ pub fn icon_button(mtm: MainThreadMarker, name: &str, action: Sel, target: &AnyO
     return button;
 }
 
-pub fn set_icon(button: &NSButton, name: &str) {
-    if let Some(image) = symbol(name, 13.0) {
+/// The color panel of macOS stays open after the color it was opened for is gone, and comes back with the next window.
+pub fn close_color_panel(mtm: MainThreadMarker) {
+    if NSColorPanel::sharedColorPanelExists(mtm) {
+        NSColorPanel::sharedColorPanel(mtm).orderOut(None);
+    }
+}
+
+pub fn set_icon(button: &NSButton, (name, action): (&str, &str)) {
+    let description = ns(action);
+    if button.toolTip().as_deref() == Some(&description) {
+        return;
+    }
+    if let Some(image) = described_symbol(name, 13.0, Some(&description)) {
         button.setImage(Some(&image));
     }
+    button.setToolTip(Some(&description));
 }
 
 pub fn lock_mark(item: &NSMenuItem, icon: Option<&str>, checked: bool) {
@@ -622,4 +772,16 @@ pub fn menu_item(
     unsafe { item.setTarget(target) };
     item.setTag(tag);
     return item;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_leaves_unfinished_input_alone_but_a_taken_over_number_is_replaced() {
+        assert!(unfinished(true, "12", "50%"));
+        assert!(!unfinished(true, "500", "500"), "the number was taken over, its limit may be shown now");
+        assert!(!unfinished(false, "12", "50%"), "nobody types any more");
+    }
 }

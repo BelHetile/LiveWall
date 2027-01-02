@@ -86,7 +86,10 @@ fn sites(board: &Board) -> Vec<Site> {
             Field::Particle(_) => (PARTICLE_EFFECT, -1),
             _ => (-1, -1),
         };
-        let name = driver.object.map_or("scene", |object| board.document.objects[object].name.as_str());
+        let name = match driver.object {
+            Some(object) => board.document.objects.get(object)?.name.as_str(),
+            None => "scene",
+        };
         return Some(Site {
             driver: index,
             label: format!("{name}: {}", driver.field.name()),
@@ -277,6 +280,47 @@ mod tests {
             (0..FORGIVEN_AFTER / 2).for_each(|_| patience.judge(false));
         }
         assert!(patience.is_over());
+    }
+
+    #[test]
+    fn seeded_text_layers_match_a_live_set_through_churn_and_each_interrupted_prefix() {
+        use std::collections::VecDeque;
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(421_987_u32, |s| s.parse().expect("u32 seed"));
+        eprintln!("LIVEWALL_QA_SEED={seed}");
+        let js = "let seed=SEED, n=0, layers=[]; export function update(){
+            seed=(Math.imul(seed,1664525)+1013904223)>>>0; n++;
+            if (!layers.length || ((seed>>>31) && layers.length<12)) {
+                layers.push(thisScene.createLayer({name:'t'+n,text:'note'}));
+            } else { thisScene.destroyLayer(layers.shift()); }
+            return String(layers.length);
+        }"
+        .replace("SEED", &seed.to_string());
+        for stop in (0..=32).chain([3600]) {
+            let b = board(&json!({"objects":[{"id":1,"name":"root","text":scripted(&js,json!("0"))}]}));
+            let weak = Rc::downgrade(&b);
+            let mut scripts = Scripts::start(&b).unwrap().unwrap();
+            let mut expected = VecDeque::new();
+            let mut state = seed;
+            for step in 1..=stop {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if expected.is_empty() || (state >> 31 != 0 && expected.len() < 12) {
+                    expected.push_back(format!("t{step}"));
+                } else {
+                    expected.pop_front();
+                }
+                b.borrow_mut().clock = f64::from(step);
+                b.borrow_mut().step = 1.0;
+                scripts.frame(0.25);
+                let read = b.borrow();
+                let actual = read.document.objects.iter().skip(1).map(|o| o.name.as_str());
+                assert!(actual.eq(expected.iter().map(String::as_str)), "seed={seed}, step={step}, {:?}", read.notes);
+                assert_eq!(text(&b, 0), expected.len().to_string());
+                assert!(read.notes.is_empty());
+            }
+            drop(scripts);
+            drop(b);
+            assert!(weak.upgrade().is_none(), "board retained after interruption {stop}");
+        }
     }
 
     #[test]

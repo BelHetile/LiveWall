@@ -49,13 +49,36 @@ pub struct Plain;
 
 impl Host for Plain {}
 
+#[derive(Default)]
+struct PendingFrame {
+    pixels: Vec<u8>,
+    row: u32,
+    ready: bool,
+}
+
+impl PendingFrame {
+    fn replace(&mut self, pixels: &[u8], row: u32) {
+        self.pixels.clear();
+        self.pixels.extend_from_slice(pixels);
+        self.row = row;
+        self.ready = true;
+    }
+
+    fn take(&mut self) -> Option<(&[u8], u32)> {
+        return std::mem::take(&mut self.ready).then_some((&self.pixels, self.row));
+    }
+}
+
 struct Reel {
     film: Box<dyn Film>,
-    sheet: Rc<Sheet>,
+    sampled: Option<u64>,
+    latest: PendingFrame,
+    revision: u64,
 }
 
 pub struct Library {
     files: Files,
+    pub composite_inputs: Cell<bool>,
     gpu: Rc<Gpu>,
     host: Rc<dyn Host>,
     format: wgpu::TextureFormat,
@@ -64,7 +87,7 @@ pub struct Library {
     sheets: RefCell<HashMap<String, Rc<Sheet>>>,
     shaders: RefCell<HashMap<String, Rc<Compiled>>>,
     fonts: RefCell<HashMap<String, Rc<Fonts>>>,
-    reels: RefCell<Vec<Reel>>,
+    reels: RefCell<HashMap<u64, Reel>>,
     post: RefCell<Post>,
     batch: RefCell<Batch>,
     blank: Rc<Sheet>,
@@ -85,6 +108,8 @@ pub struct Stage<'a> {
     // The painters at work in this frame, in their order, and whether any of them draws something new.
     pub painters: RefCell<Vec<u64>>,
     pub moves: Cell<bool>,
+    pub film: Cell<bool>,
+    pub feedback: Cell<bool>,
 }
 
 impl Stage<'_> {
@@ -117,6 +142,7 @@ impl Library {
         let general = &document.general;
         let format = if general.hdr { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
         let blank = Rc::new(Sheet::single(gpu.pixels(1, 1, &[255; 4], false)));
+        meter!(allocations);
         let zeros = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zeros"),
             size: 64,
@@ -127,6 +153,7 @@ impl Library {
         let (post, batch) = (RefCell::new(Post::new(&gpu)), RefCell::new(Batch::new(&gpu)));
         return Self {
             files,
+            composite_inputs: Cell::new(false),
             gpu,
             host,
             format,
@@ -135,7 +162,7 @@ impl Library {
             sheets: RefCell::new(HashMap::new()),
             shaders: RefCell::new(HashMap::new()),
             fonts: RefCell::new(HashMap::new()),
-            reels: RefCell::new(Vec::new()),
+            reels: RefCell::default(),
             post,
             batch,
             blank,
@@ -143,6 +170,19 @@ impl Library {
             squares: RefCell::new(None),
             problems: RefCell::new(Vec::new()),
         };
+    }
+
+    pub fn release_unused(&self) {
+        let mut reels = self.reels.borrow_mut();
+        self.sheets.borrow_mut().retain(|_, sheet| {
+            let kept = Rc::strong_count(sheet) > 1;
+            if !kept && sheet.moving {
+                reels.remove(&sheet.pictures[0].key);
+            }
+            kept
+        });
+        self.fonts.borrow_mut().retain(|_, fonts| Rc::strong_count(fonts) > 1);
+        self.shaders.borrow_mut().retain(|_, compiled| Rc::strong_count(compiled) > 1);
     }
 
     pub fn files(&self) -> &Files {
@@ -208,6 +248,7 @@ impl Library {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let size = bytes.len().max(4) as u64;
         let buffer = buffer.filter(|buffer| buffer.size() >= size).unwrap_or_else(|| {
+            meter!(allocations);
             return self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vertices"),
                 size: size.next_power_of_two(),
@@ -215,6 +256,7 @@ impl Library {
                 mapped_at_creation: false,
             });
         });
+        meter!(writes);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         return buffer;
     }
@@ -235,12 +277,14 @@ impl Library {
 
     pub fn indices(&self, data: &[u32]) -> wgpu::Buffer {
         let bytes: &[u8] = bytemuck::cast_slice(data);
+        meter!(allocations);
         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("indices"),
             size: bytes.len().max(4) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        meter!(writes);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         return buffer;
     }
@@ -290,15 +334,48 @@ impl Library {
             return self.clear();
         };
         let (width, height) = film.size();
+        if width.max(height) > self.gpu.max_side {
+            self.report("a film inside the scene exceeds the GPU texture limit");
+            return self.clear();
+        }
         let sheet = Rc::new(self.gpu.film(width, height));
-        self.reels.borrow_mut().push(Reel { film, sheet: Rc::clone(&sheet) });
+        let key = sheet.pictures[0].key;
+        self.reels
+            .borrow_mut()
+            .insert(key, Reel { film, sampled: None, latest: PendingFrame::default(), revision: key });
         return sheet;
     }
 
-    pub fn play(&self, seconds: f64) {
-        for reel in self.reels.borrow_mut().iter_mut() {
-            reel.film.frame(seconds, &mut |pixels, row| self.gpu.refill(&reel.sheet.pictures[0], pixels, row));
+    pub fn sample(&self, sheet: &Sheet, seconds: f64) {
+        let mut reels = self.reels.borrow_mut();
+        let Some(reel) = reels.get_mut(&sheet.pictures[0].key) else { return };
+        if reel.sampled.replace(seconds.to_bits()) == Some(seconds.to_bits()) {
+            return;
         }
+        let (width, height) = reel.film.size();
+        reel.film.frame(seconds, &mut |pixels, row| {
+            let Some(length) = (row as usize).checked_mul(height as usize) else { return };
+            if row < width.saturating_mul(4) || length > 128 << 20 {
+                return;
+            }
+            let Some(pixels) = pixels.get(..length) else { return };
+            reel.latest.replace(pixels, row);
+            reel.revision = super::gpu::fresh_key();
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_frames(&self) -> usize {
+        self.reels.borrow().values().filter(|reel| reel.latest.ready).count()
+    }
+
+    pub fn present(&self, picture: &Picture) -> u64 {
+        let mut reels = self.reels.borrow_mut();
+        let Some(reel) = reels.get_mut(&picture.key) else { return picture.key };
+        if let Some((pixels, row)) = reel.latest.take() {
+            self.gpu.refill(picture, pixels, row);
+        }
+        return reel.revision;
     }
 
     pub fn fonts(&self, name: &str) -> Result<Rc<Fonts>, Error> {
@@ -356,4 +433,20 @@ fn names(pass: &Pass, compiled: &Compiled) -> Vec<Option<String>> {
         .enumerate()
         .map(|(slot, known)| pass.texture(slot).map(str::to_string).or_else(|| known.clone()))
         .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_film_frame_waits_for_the_next_draw() {
+        let mut pending = PendingFrame::default();
+        for value in 0..120 {
+            pending.replace(&[value; 32], 16);
+        }
+        assert_eq!(pending.pixels.len(), 32);
+        assert_eq!(pending.take(), Some((&[119; 32][..], 16)));
+        assert_eq!(pending.take(), None);
+    }
 }

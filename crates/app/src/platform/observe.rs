@@ -13,7 +13,8 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject,
     NSObjectProtocol, NSOperationQueue, NSProcessInfoPowerStateDidChangeNotification,
-    NSProcessInfoThermalStateDidChangeNotification, NSString,
+    NSProcessInfoThermalStateDidChangeNotification, NSString, NSSystemClockDidChangeNotification,
+    NSSystemTimeZoneDidChangeNotification,
 };
 
 use crate::app::{Event, post};
@@ -66,8 +67,20 @@ pub struct Observers {
 }
 
 impl Observers {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            subscriptions: Vec::new(),
+            _power_source: PowerObserver::disabled(),
+            lock_center: None,
+            lock_observer: None,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn install(mtm: MainThreadMarker) -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let mut subscriptions = Vec::new();
         let queue = NSOperationQueue::mainQueue();
 
@@ -172,6 +185,15 @@ impl Observers {
         };
         subscriptions.push((center, thermal));
 
+        let clock_block = RcBlock::new(|_notification: NonNull<NSNotification>| post(Event::CalendarClockChanged));
+        let center = NSNotificationCenter::defaultCenter();
+        for name in [unsafe { NSSystemClockDidChangeNotification }, unsafe { NSSystemTimeZoneDidChangeNotification }] {
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&queue), &clock_block)
+            };
+            subscriptions.push((center.clone(), token));
+        }
+
         let wake_system_block = RcBlock::new(|_notification: NonNull<NSNotification>| {
             post(Event::SystemWake);
         });
@@ -235,5 +257,17 @@ impl Drop for Observers {
         if let (Some(center), Some(observer)) = (&self.lock_center, &self.lock_observer) {
             unsafe { center.removeObserver(AsRef::<AnyObject>::as_ref(&**observer)) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_observers_hold_no_system_subscriptions() {
+        let observers = Observers::disabled();
+        assert!(observers.subscriptions.is_empty());
+        assert!(observers.lock_center.is_none() && observers.lock_observer.is_none());
     }
 }

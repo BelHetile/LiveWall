@@ -7,15 +7,24 @@ use objc2_foundation::{
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 pub fn low_power_mode() -> bool {
+    if crate::staging_active() {
+        return false; // synthetic fixture, not a sensor/preference reading
+    }
     return NSProcessInfo::processInfo().isLowPowerModeEnabled();
 }
 
 pub fn thermal_hot() -> bool {
+    if crate::staging_active() {
+        return false; // synthetic fixture, not a sensor/preference reading
+    }
     let state = NSProcessInfo::processInfo().thermalState();
     return state == NSProcessInfoThermalState::Serious || state == NSProcessInfoThermalState::Critical;
 }
 
 pub fn online_display_count() -> usize {
+    if crate::staging_active() {
+        return 1; // synthetic fixture, not a sensor/preference reading
+    }
     let mut count = 0u32;
     let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &raw mut count) };
     if status != CGError::Success {
@@ -25,16 +34,23 @@ pub fn online_display_count() -> usize {
 }
 
 pub fn idle_seconds() -> f64 {
+    if crate::staging_active() {
+        return 0.0; // synthetic fixture, not a sensor/preference reading
+    }
     return CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, CGEventType(u32::MAX));
 }
 
 pub fn preferred_languages() -> Vec<String> {
+    if crate::staging_active() {
+        return vec!["en".into()]; // synthetic fixture, not a sensor/preference reading
+    }
     return NSLocale::preferredLanguages().to_vec().iter().map(ToString::to_string).collect();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LoginItemStatus {
+    Unsupported,
     NotRegistered,
     Enabled,
     RequiresApproval,
@@ -42,11 +58,17 @@ pub enum LoginItemStatus {
 }
 
 pub fn login_item_status() -> LoginItemStatus {
+    if crate::staging_active() {
+        return LoginItemStatus::Unsupported;
+    }
     let service = unsafe { SMAppService::mainAppService() };
     return map_status(unsafe { service.status() });
 }
 
 pub fn set_login_item(enabled: bool) -> Result<LoginItemStatus, String> {
+    if crate::staging_active() {
+        return Err("System login items are unavailable in staging.".into());
+    }
     let service = unsafe { SMAppService::mainAppService() };
     let result = if enabled {
         unsafe { service.registerAndReturnError() }
@@ -58,6 +80,9 @@ pub fn set_login_item(enabled: bool) -> Result<LoginItemStatus, String> {
 }
 
 pub fn open_login_items_settings() {
+    if crate::staging_active() {
+        return;
+    }
     unsafe { SMAppService::openSystemSettingsLoginItems() };
 }
 
@@ -80,7 +105,7 @@ impl AppNap {
     }
 
     pub fn begin(&mut self) {
-        if self.token.is_some() {
+        if crate::staging_active() || self.token.is_some() {
             return;
         }
         let reason = NSString::from_str("LiveWall wallpaper playback");
@@ -110,5 +135,17 @@ impl Default for AppNap {
 impl Drop for AppNap {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_login_item_is_not_reported_as_disabled_or_enabled() {
+        assert_eq!(serde_json::to_value(LoginItemStatus::Unsupported).unwrap(), "unsupported");
+        assert_ne!(LoginItemStatus::Unsupported, LoginItemStatus::NotRegistered);
+        assert_ne!(LoginItemStatus::Unsupported, LoginItemStatus::Enabled);
     }
 }

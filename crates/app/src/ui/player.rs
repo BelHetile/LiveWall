@@ -4,8 +4,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSControlSize, NSEvent, NSImage, NSImageView, NSLayoutConstraintOrientation, NSLineBreakMode,
-    NSPopUpButton, NSStackViewDistribution, NSTextField, NSView,
+    NSButton, NSColor, NSControlSize, NSEvent, NSImage, NSImageView, NSLayoutConstraint, NSLayoutConstraintOrientation,
+    NSLineBreakMode, NSPopUpButton, NSStackViewDistribution, NSStackViewVisibilityPriorityDetachOnlyIfNecessary,
+    NSTextField, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGRect, CGSize};
 use objc2_quartz_core::{CALayer, kCAGravityResizeAspectFill};
@@ -23,7 +24,9 @@ pub const HEIGHT: CGFloat = 62.0;
 pub const MARGIN: CGFloat = 14.0;
 // What the player covers at the bottom of a page.
 pub const ROOM: CGFloat = HEIGHT + MARGIN * 2.0;
-pub const MAX_WIDTH: CGFloat = 720.0;
+const WIDTH: CGFloat = 720.0;
+// A playlist also names the wallpaper that comes next.
+const WIDTH_WITH_NEXT: CGFloat = 940.0;
 const ART: CGFloat = 44.0;
 const THUMB: CGSize = CGSize::new(42.0, 27.0);
 const TITLE: CGFloat = 176.0;
@@ -104,12 +107,18 @@ impl ArtView {
 }
 
 pub struct Player {
+    menu_revision: super::revisions::Revision<super::toolbar::ScopeKey>,
     pub view: Retained<NSView>,
+    width: Retained<NSLayoutConstraint>,
     art: Retained<ArtView>,
     title: Retained<NSTextField>,
     light: Retained<NSImageView>,
     status: Retained<NSTextField>,
+    next_group: Retained<NSView>,
+    next_art: Retained<ArtView>,
+    next_title: Retained<NSTextField>,
     toggle: Retained<NSButton>,
+    navigation: [Retained<NSButton>; 3],
     scope: Retained<NSPopUpButton>,
     desktop: Retained<ArtView>,
     link: Retained<NSButton>,
@@ -134,8 +143,24 @@ fn command(
 }
 
 impl Player {
+    pub fn discard_projection(&self) {
+        for art in [&self.art, &self.next_art, &self.desktop, &self.lock] {
+            art.show(None, None);
+            art.setToolTip(None);
+        }
+        for field in [&self.title, &self.status, &self.next_title] {
+            field.setStringValue(&widgets::raw(""));
+            field.setToolTip(None);
+        }
+        self.next_group.setHidden(true);
+        self.menu_revision.clear();
+        self.scope.setMenu(None);
+        self.link.setToolTip(None);
+    }
+
     pub fn release_artwork(&self) {
         self.art.release_artwork();
+        self.next_art.release_artwork();
         self.desktop.release_artwork();
         self.lock.release_artwork();
     }
@@ -154,6 +179,10 @@ impl Player {
         words.setAlignment(objc2_app_kit::NSLayoutAttribute::Leading);
         words.widthAnchor().constraintLessThanOrEqualToConstant(TITLE).setActive(true);
         words.widthAnchor().constraintGreaterThanOrEqualToConstant(80.0).setActive(true);
+        // Where there is room, the buttons stay under the pointer when the text changes its length.
+        let steady = words.widthAnchor().constraintEqualToConstant(TITLE);
+        steady.setPriority(400.0);
+        steady.setActive(true);
 
         let previous = command(mtm, HotkeyAction::Previous, "backward.fill", 14.0, target);
         let toggle = command(mtm, HotkeyAction::TogglePause, "pause.circle.fill", 32.0, target);
@@ -184,12 +213,26 @@ impl Player {
         let pair = widgets::stack(mtm, &[&desktop, &link, &lock], false, 3.0);
         let mute = command(mtm, HotkeyAction::ToggleMute, "speaker.wave.2.fill", 13.0, target);
 
+        let next_art = ArtView::new(mtm, THUMB, 7.0);
+        let next_title = widgets::raw_label(mtm, "", 10.0, &Weight::Medium, &NSColor::secondaryLabelColor());
+        next_title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        next_title.widthAnchor().constraintLessThanOrEqualToConstant(112.0).setActive(true);
+        // In a narrow window the picture is enough, the words about the current wallpaper matter more.
+        next_title
+            .setContentCompressionResistancePriority_forOrientation(300.0, NSLayoutConstraintOrientation::Horizontal);
+        let next_group = widgets::view(&widgets::stack(mtm, &[&next_art, &next_title], false, 5.0));
+        next_group.setHidden(true);
         let gap = widgets::spacer(mtm);
-        let views: [&NSView; 7] = [&art, &words, &transport, &gap, &scope, &pair, &mute];
+        let views: [&NSView; 8] = [&art, &words, &transport, &next_group, &gap, &scope, &pair, &mute];
         let row = widgets::stack(mtm, &views, false, 14.0);
         row.setDistribution(NSStackViewDistribution::Fill);
         row.setCustomSpacing_afterView(10.0, &art);
         row.setEdgeInsets(widgets::insets(0.0, 9.0, 0.0, 16.0));
+        // In a narrow window what comes next goes first, then the words and the destination get shorter. Otherwise the bar
+        // would make the window wider when the inspector opens.
+        row.setClippingResistancePriority_forOrientation(490.0, NSLayoutConstraintOrientation::Horizontal);
+        row.setVisibilityPriority_forView(NSStackViewVisibilityPriorityDetachOnlyIfNecessary, &next_group);
+        scope.setContentCompressionResistancePriority_forOrientation(420.0, NSLayoutConstraintOrientation::Horizontal);
         for view in [&*transport as &NSView, &pair, &mute] {
             view.setContentCompressionResistancePriority_forOrientation(
                 999.0,
@@ -198,50 +241,156 @@ impl Player {
         }
         let view = widgets::surface(mtm, &row, HEIGHT / 2.0, &theme.chrome, None);
         view.heightAnchor().constraintEqualToConstant(HEIGHT).setActive(true);
-        return Self { view, art, title, light, status, toggle, scope, desktop, link, lock, mute };
+        let width = view.widthAnchor().constraintEqualToConstant(WIDTH);
+        // Below the priority the panes keep their widths with, or the bar pushes the inspector out of the window.
+        width.setPriority(240.0);
+        width.setActive(true);
+        return Self {
+            menu_revision: super::revisions::Revision::default(),
+            view,
+            width,
+            art,
+            title,
+            light,
+            status,
+            next_group,
+            next_art,
+            next_title,
+            toggle,
+            navigation: [previous, next, random],
+            scope,
+            desktop,
+            link,
+            lock,
+            mute,
+        };
     }
 
     pub fn paint(&self, theme: &Theme) {
         widgets::retint(&self.view, &theme.chrome, None);
     }
 
-    pub fn sync(&self, library: &Library, filter: &Filter, theme: &Theme, muted: bool, target: &AnyObject) {
-        let mtm = self.view.mtm();
-        let here = Target::Desktop(library.current);
-        let index = library.shown(here);
-        let item = index.map(|index| &library.items[index]);
-        self.art.show(index, library.picture(here));
-        let name = item.map_or_else(|| tr("Nothing playing"), |item| item.title.clone());
-        self.title.setStringValue(&widgets::raw(&name));
-        self.title.setToolTip(Some(&widgets::raw(&name)));
-        let (light, mut label, tip) = match &library.status {
+    pub fn sync_status(&self, library: &Library) {
+        use super::view::PlaylistBinding;
+        if library.primary_playback_protected {
+            let protected = widgets::ns("The wallpaper is private.");
+            self.light.setContentTintColor(Some(&Light::Off.color()));
+            self.status.setStringValue(&protected);
+            self.status.setToolTip(Some(&protected));
+            return;
+        }
+        if !library.primary_scope_available {
+            let unavailable = widgets::ns("Waiting for a connected display");
+            self.light.setContentTintColor(Some(&Light::Off.color()));
+            self.status.setStringValue(&unavailable);
+            self.status.setToolTip(Some(&unavailable));
+            return;
+        }
+        let (light, mut label, mut tip) = match &library.status {
+            None if library.current_wallpaper().is_some() => {
+                (Light::Off, tr("Not shown yet"), tr("The wallpaper is chosen, but it is not on the desktop yet."))
+            }
             None => (Light::Off, tr("No wallpaper"), tr("No wallpaper on this desktop")),
             Some(status) => describe(status),
         };
-        if let Some(seconds) = library.next_change {
+        match library.playback_binding() {
+            PlaylistBinding::Visible(id) => {
+                if let Some(list) = library.playlist(id) {
+                    let current = library.current_wallpaper().map(|index| library.items[index].id);
+                    let position = current.and_then(|id| list.items.iter().position(|candidate| *candidate == id));
+                    label = position.map_or_else(
+                        || list.name.clone(),
+                        |index| {
+                            trf(
+                                "%@ · %ld of %ld",
+                                &[
+                                    text(list.name.clone()),
+                                    Arg::Int(i64::try_from(index + 1).unwrap_or_default()),
+                                    Arg::Int(i64::try_from(list.items.len()).unwrap_or_default()),
+                                ],
+                            )
+                        },
+                    );
+                    tip = format!("{label} · {tip}");
+                }
+            }
+            PlaylistBinding::Sealed => label = tr("Private Playlist Locked"),
+            PlaylistBinding::Unbound => {}
+        }
+        if library.waiting_playlist_video {
+            label = format!("{label} · {}", tr("Waiting for video to finish"));
+        } else if let Some(seconds) = library.next_change {
             label = format!("{label} · {}", next_in(seconds));
         }
         self.light.setContentTintColor(Some(&light.color()));
         self.status.setStringValue(&widgets::raw(&label));
-        self.status.setToolTip(Some(&widgets::raw(&tip)));
-        let resting = library.status.as_ref().is_some_and(|status| status.reason.is_some());
+        self.status.setToolTip(Some(&widgets::raw(&format!("{label} · {tip}"))));
+    }
+
+    pub fn sync_next(&self, library: &Library) {
+        let next =
+            library.next_playlist_item.filter(|_| library.transport_available()).and_then(|id| library.position(id));
+        self.next_group.setHidden(next.is_none());
+        self.width.setConstant(if next.is_some() { WIDTH_WITH_NEXT } else { WIDTH });
+        self.next_art.show(next, next.and_then(|index| library.items[index].image.as_deref()));
+        if let Some(index) = next {
+            let label = trf("Next: %@", &[text(library.items[index].title.clone())]);
+            self.next_title.setStringValue(&widgets::raw(&label));
+            self.next_title.setToolTip(Some(&widgets::raw(&label)));
+        } else {
+            self.next_title.setStringValue(&widgets::raw(""));
+            self.next_title.setToolTip(None);
+        }
+    }
+
+    pub fn sync_artwork(&self, library: &Library) {
+        let index = library.current_wallpaper();
+        self.art.show(index, library.current_picture());
+        self.desktop.show(index, library.current_picture());
+        self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
+        self.sync_next(library);
+    }
+
+    pub fn sync(&self, library: &Library, filter: &Filter, theme: &Theme, muted: bool, target: &AnyObject) {
+        let mtm = self.view.mtm();
+        let index = library.current_wallpaper();
+        let item = index.map(|index| &library.items[index]);
+        self.art.show(index, library.current_picture());
+        let name = if library.primary_scope_available {
+            item.map_or_else(|| tr("No wallpaper is shown"), |item| item.title.clone())
+        } else {
+            tr("Waiting for a connected display")
+        };
+        self.title.setStringValue(&widgets::raw(&name));
+        self.title.setToolTip(Some(&widgets::raw(&name)));
+        self.sync_status(library);
+        self.sync_next(library);
+        let resting = library.paused_by_user;
         let icon = if resting { "play.circle.fill" } else { "pause.circle.fill" };
         self.toggle.setImage(widgets::symbol(icon, 32.0).as_deref());
+        self.toggle.setToolTip(Some(&widgets::ns(if resting { "Resume" } else { "Pause" })));
+        self.toggle.setEnabled(library.pause_available());
+        for button in &self.navigation {
+            button.setEnabled(library.transport_available());
+        }
 
         let title = filter.scope.title();
-        self.scope.setMenu(Some(&scope_menu(mtm, library, filter.scope, &title, sel!(scope:), target)));
+        self.menu_revision.changed(super::toolbar::scope_key(library, filter.scope), || {
+            self.scope.setMenu(Some(&scope_menu(mtm, library, filter.scope, &title, sel!(scope:), target)));
+        });
 
-        self.desktop.show(index, library.picture(here));
+        self.desktop.show(index, library.current_picture());
         self.desktop.setToolTip(Some(&widgets::raw(&name)));
         self.lock.show(library.shown(Target::Lock), library.picture(Target::Lock));
         self.lock.setToolTip(Some(&widgets::raw(&lock_tip(library))));
-        let follows = library.find(Target::Lock).is_none();
+        let follows = !library.lock_explicit;
         let tint = if follows { theme.accent.clone() } else { NSColor::tertiaryLabelColor() };
         self.link.setContentTintColor(Some(&tint));
+        self.link.setEnabled(!follows || library.current_wallpaper().is_some());
         self.link.setToolTip(Some(&widgets::ns(if follows {
-            "The lock screen follows the desktop. Click to keep the picture it has now."
+            "The Lock Screen follows the desktop. Click to keep the picture it has now."
         } else {
-            "The lock screen has its own wallpaper. Click to follow the desktop again."
+            "The Lock Screen has its own wallpaper. Click to follow the desktop again."
         })));
 
         let (icon, light, tip) = sound(library.status.as_ref().and_then(|status| status.sound), muted);
@@ -254,6 +403,13 @@ impl Player {
 fn next_in(seconds: f64) -> String {
     #[allow(clippy::cast_possible_truncation)]
     let minutes = (seconds / 60.0).ceil().max(1.0) as i64;
+    let (days, hours, remainder) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        return trf("next in %ld d %ld h", &[Arg::Int(days), Arg::Int(hours)]);
+    }
+    if hours > 0 {
+        return trf("next in %ld h %ld min", &[Arg::Int(hours), Arg::Int(remainder)]);
+    }
     return trf("next in %ld min", &[Arg::Int(minutes)]);
 }
 

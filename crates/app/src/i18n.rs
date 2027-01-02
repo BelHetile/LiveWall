@@ -112,6 +112,29 @@ pub fn trp(key: &str, count: i64, args: &[Arg]) -> String {
     return table(active()).plural(key, count, args);
 }
 
+/// What went wrong somewhere below the windows. A detail after a colon, for example from macOS, stays as it is.
+pub fn tr_error(message: &str) -> String {
+    error_text(table(active()), message)
+}
+
+fn error_text(strings: &Strings, message: &str) -> String {
+    if let Some(whole) = strings.table.get(message) {
+        return whole.clone();
+    }
+    if let Some((head, detail)) = message.split_once(": ")
+        && let Some(prefix) = strings.table.get(head)
+    {
+        return format!("{prefix}: {detail}");
+    }
+    message.to_string()
+}
+
+/// A number with a fraction, the way the language writes it.
+pub fn decimal(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    return if active() == Language::Ru { text.replace('.', ",") } else { text };
+}
+
 pub fn text(value: impl Into<String>) -> Arg {
     return Arg::Text(value.into());
 }
@@ -265,6 +288,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_known_part_of_an_error_is_translated() {
+        let russian = table(Language::Ru);
+        assert_ne!(russian.get("cannot import file"), "cannot import file");
+        let head = russian.get("cannot import file");
+        assert_ne!(russian.get("Cancel"), "Cancel");
+        assert_eq!(error_text(russian, "cannot import file: Cancel"), format!("{head}: Cancel"));
+        assert_eq!(error_text(russian, "cannot import file: No space left: 28"), format!("{head}: No space left: 28"));
+        assert_eq!(error_text(russian, "unknown: Cancel"), "unknown: Cancel");
+        assert_eq!(error_text(russian, "App rule: %@"), russian.get("App rule: %@"));
+        assert_eq!(error_text(table(Language::En), "no colon"), "no colon");
+    }
+
+    #[test]
     fn russian_plural_categories_follow_cldr() {
         let cases = [
             (0, "many"),
@@ -351,21 +387,44 @@ mod tests {
         assert_eq!(select_language(None, &[]), Language::En);
     }
 
-    const UI_SOURCES: [(&str, &str); 19] = [
+    const UI_SOURCES: &[(&str, &str)] = &[
         ("app.rs", include_str!("app.rs")),
+        ("app/playlists.rs", include_str!("app/playlists.rs")),
+        ("import/reference.rs", include_str!("import/reference.rs")),
+        ("app/storage_control.rs", include_str!("app/storage_control.rs")),
+        ("app/references.rs", include_str!("app/references.rs")),
+        ("menu.rs", include_str!("menu.rs")),
+        ("opening.rs", include_str!("opening.rs")),
         ("steam.rs", include_str!("steam.rs")),
         ("ui/actions.rs", include_str!("ui/actions.rs")),
+        ("ui/direct_assignment.rs", include_str!("ui/direct_assignment.rs")),
+        ("app/direct_assignment.rs", include_str!("app/direct_assignment.rs")),
+        ("app/persistence.rs", include_str!("app/persistence.rs")),
+        ("ui/pages.rs", include_str!("ui/pages.rs")),
+        ("ui/calendar.rs", include_str!("ui/calendar.rs")),
         ("ui/dialogs.rs", include_str!("ui/dialogs.rs")),
         ("ui/drop.rs", include_str!("ui/drop.rs")),
         ("ui/inspector.rs", include_str!("ui/inspector.rs")),
+        ("ui/inspector/lock.rs", include_str!("ui/inspector/lock.rs")),
         ("ui/knobs.rs", include_str!("ui/knobs.rs")),
+        ("ui/library_actions.rs", include_str!("ui/library_actions.rs")),
         ("ui/menus.rs", include_str!("ui/menus.rs")),
+        ("ui/monitor_inventory.rs", include_str!("ui/monitor_inventory.rs")),
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/palette.rs", include_str!("ui/palette.rs")),
+        ("ui/playlist_editor.rs", include_str!("ui/playlist_editor.rs")),
+        ("ui/playlists.rs", include_str!("ui/playlists.rs")),
+        ("ui/preview_geometry.rs", include_str!("ui/preview_geometry.rs")),
+        ("ui/stage.rs", include_str!("ui/stage.rs")),
+        ("ui/player.rs", include_str!("ui/player.rs")),
         ("ui/settings.rs", include_str!("ui/settings.rs")),
+        ("ui/storage_ui.rs", include_str!("ui/storage_ui.rs")),
+        ("ui/settings/rule_editor.rs", include_str!("ui/settings/rule_editor.rs")),
+        ("ui/status_popover.rs", include_str!("ui/status_popover.rs")),
         ("ui/signin.rs", include_str!("ui/signin.rs")),
         ("ui/state.rs", include_str!("ui/state.rs")),
         ("ui/toolbar.rs", include_str!("ui/toolbar.rs")),
+        ("ui/updates.rs", include_str!("ui/updates.rs")),
         ("ui/view.rs", include_str!("ui/view.rs")),
         ("ui/wall.rs", include_str!("ui/wall.rs")),
         ("ui/widgets.rs", include_str!("ui/widgets.rs")),
@@ -389,16 +448,28 @@ mod tests {
                 let Some(end) = after.find('"') else { break };
                 let literal = &after[..end];
                 rest = &after[end + 1..];
-                let interface = literal.chars().next().is_some_and(|first| first.is_ascii_uppercase() || first == '%')
+                let duration = literal.split_once(' ').is_some_and(|(count, unit)| {
+                    count.parse::<u32>().is_ok() && unit.chars().next().is_some_and(|first| first.is_ascii_uppercase())
+                });
+                let interface = (duration
+                    || literal.chars().next().is_some_and(|first| first.is_ascii_uppercase() || first == '%'))
                     && literal.chars().any(|character| character.is_ascii_lowercase())
-                    && !literal.contains('\\')
+                    && !literal.replace("\\n", "").contains('\\')
                     && !["NS", "CG", "CA", "AV", "LW_", "LIVEWALL", "SMOKE"].iter().any(|p| literal.starts_with(p));
                 if interface && !UNTRANSLATED.contains(&literal) {
-                    found.push(literal.to_string());
+                    found.push(literal.replace("\\n", "\n"));
                 }
             }
         }
         return found;
+    }
+
+    #[test]
+    fn catalog_scan_includes_numeric_choices_and_multiline_labels() {
+        assert_eq!(
+            literals(r#"("5 Minutes", "Select an item\nto preview it.")"#),
+            ["5 Minutes", "Select an item\nto preview it."]
+        );
     }
 
     #[test]

@@ -2,32 +2,26 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>%@ is already light enough for this Mac.</key>
-	<string>«%@» и так достаточно лёгкие для этого Mac.</string>
+	<key>%@ · %@</key>
+	<string>%1$@ · %2$@</string>
+	<key>OK</key>
+	<string>ОК</string>
 	<key>%@ is already used by %@. Press another combination.</key>
 	<string>%1$@ уже занято: %2$@. Нажмите другое сочетание.</string>
 	<key>%@ is already used by another app. Press another combination.</key>
 	<string>%@ уже занято другим приложением. Нажмите другое сочетание.</string>
-	<key>%@ is focused</key>
-	<string>Активно приложение «%@»</string>
-	<key>%@ is in front</key>
-	<string>%@ на переднем плане</string>
-	<key>%@ is running</key>
-	<string>%@ запущено</string>
 	<key>%@ left</key>
 	<string>осталось %@</string>
-	<key>%@ optimized: %@ → %@.</key>
-	<string>«%1$@» оптимизированы: %2$@ → %3$@.</string>
 	<key>%@ subscribers</key>
 	<string>подписчиков: %@</string>
+	<key>%@K</key>
+	<string>%@ тыс.</string>
+	<key>%@M</key>
+	<string>%@ млн</string>
 	<key>%@ was moved from “%@”.</key>
 	<string>%1$@ перенесён с «%2$@».</string>
-	<key>%@ · %ld different wallpapers</key>
-	<string>%1$@ · разных обоев: %2$ld</string>
-	<key>%@. LiveWall can download yt-dlp, ffmpeg and deno into its own folder.</key>
-	<string>%@. LiveWall может скачать yt-dlp, ffmpeg и deno в свою папку.</string>
-	<key>%@: %@</key>
-	<string>%1$@: %2$@</string>
+	<key>Video links need yt-dlp, ffmpeg and deno. LiveWall installs the missing ones with Homebrew.</key>
+	<string>Для ссылок на видео нужны yt-dlp, ffmpeg и deno. Недостающие LiveWall установит через Homebrew.</string>
 	<key>%ld Minutes</key>
 	<string>%ld мин</string>
 	<key>%ld file(s) skipped: unsupported format. Use mp4/mov/m4v/webm/mkv, png/jpg/heic/webp or gif.</key>
@@ -38,24 +32,10 @@
 	<string>Не удалось добавить в «Мои иконки» картинок: %ld.</string>
 	<key>%ld wallpaper(s) will move out of the folder and become visible to everyone.</key>
 	<string>Обои (%ld) выйдут из папки и станут видны всем.</string>
-	<key>1 minute</key>
-	<string>1 минуту</string>
-	<key>10 seconds</key>
-	<string>10 секунд</string>
-	<key>30 seconds</key>
-	<string>30 секунд</string>
-	<key>5 minutes</key>
-	<string>5 минут</string>
-	<key>A paused video still holds its decoded frames in memory. After the delay LiveWall unloads it and shows the exact paused frame, then loads it back when playback resumes. Optimizing re-encodes a video to HEVC at your screen size with the frame rate limit, which cuts decoding work; videos that are already light are left as they are.</key>
-	<string>Видео на паузе всё равно держит декодированные кадры в памяти. Через заданное время LiveWall выгружает его и показывает тот самый кадр, на котором встала пауза, а при продолжении подгружает обратно. Оптимизация перекодирует видео в HEVC под размер экрана с лимитом частоты кадров, и декодировать его становится проще; уже лёгкие видео остаются как есть.</string>
-	<key>a web wallpaper is not supported</key>
-	<string>веб-обои не поддерживаются</string>
 	<key>About LiveWall</key>
 	<string>О LiveWall</string>
 	<key>Accent</key>
 	<string>Акцент</string>
-	<key>Active</key>
-	<string>Выбрано</string>
 	<key>Add</key>
 	<string>Добавить</string>
 	<key>Add Files…</key>
@@ -64,32 +44,16 @@
 	<string>Добавить папку…</string>
 	<key>Add Wallpapers</key>
 	<string>Добавить обои</string>
-	<key>Add from Link…</key>
-	<string>Добавить по ссылке…</string>
 	<key>Add from Video Link</key>
 	<string>Добавить по ссылке на видео</string>
-	<key>Add from a link (or press ⌘V with a link copied)</key>
-	<string>Добавить по ссылке (или скопируйте ссылку и нажмите ⌘V)</string>
-	<key>Add from link</key>
-	<string>Добавить по ссылке</string>
-	<key>Add running app</key>
-	<string>Добавить запущенное приложение</string>
-	<key>Add wallpapers</key>
-	<string>Добавить обои</string>
 	<key>Add wallpapers from files, a folder, a video link or the Workshop</key>
 	<string>Добавить обои из файлов, папки, по ссылке на видео или из Мастерской</string>
-	<key>Add wallpapers in LiveWall</key>
-	<string>Добавьте обои в LiveWall</string>
 	<key>Add your own PNG, JPEG or HEIC images with Choose Image….</key>
 	<string>Добавьте свои картинки PNG, JPEG или HEIC кнопкой «Выбрать картинку…».</string>
 	<key>Added %@</key>
 	<string>Добавлено %@</string>
 	<key>Adding to library…</key>
 	<string>Добавляю в библиотеку…</string>
-	<key>Adjust</key>
-	<string>Настроить</string>
-	<key>Adjust…</key>
-	<string>Настроить…</string>
 	<key>After %ld Seconds</key>
 	<string>Через %ld с</string>
 	<key>After 1 Minute</key>
@@ -104,18 +68,72 @@
 	<string>После бездействия</string>
 	<key>All</key>
 	<string>Все</string>
-	<key>All Desktops</key>
-	<string>Все рабочие столы</string>
+	<key>The Lock Screen shows a still of the page.</key>
+	<string>На экране блокировки будет снимок страницы.</string>
+	<key>All Desktops of the Primary Display</key>
+	<string>Все рабочие столы основного экрана</string>
+	<key>Desktop selection changed; choose again.</key>
+	<string>Выбор рабочего стола изменился. Выберите его снова.</string>
+	<key>macOS does not name this desktop now. Try again later.</key>
+	<string>macOS сейчас не сообщает, какой это рабочий стол. Попробуйте позже.</string>
+	<key>Same as the desktop</key>
+	<string>Как на рабочем столе</string>
+	<key>A Lock Screen image is already being imported.</key>
+	<string>Изображение для экрана блокировки уже добавляется.</string>
+	<key>Follow Desktop</key>
+	<string>Как на рабочем столе</string>
+	<key>%@ · frame at %@</key>
+	<string>%1$@ · кадр на %2$@</string>
+	<key>Show the Desktop Wallpaper on the Lock Screen?</key>
+	<string>Показывать на экране блокировки обои рабочего стола?</string>
+	<key>The wallpaper chosen for the Lock Screen stays in your library.</key>
+	<string>Обои, выбранные для экрана блокировки, останутся в библиотеке.</string>
+	<key>Set This Frame as Lock Screen</key>
+	<string>Этот кадр — на экран блокировки</string>
+	<key>Set as Lock Screen</key>
+	<string>На экран блокировки</string>
+	<key>This Frame</key>
+	<string>Этот кадр</string>
+	<key>Desktop and Lock Screen</key>
+	<string>Рабочий стол и экран блокировки</string>
+	<key>Set as Wallpaper and Lock Screen</key>
+	<string>На рабочий стол и экран блокировки</string>
+	<key>Lock Screen follows the desktop</key>
+	<string>Экран блокировки повторяет рабочий стол</string>
+	<key>This wallpaper is on the Lock Screen</key>
+	<string>Эти обои на экране блокировки</string>
+	<key>The Lock Screen has its own wallpaper</key>
+	<string>На экране блокировки отдельные обои</string>
+	<key>Choose a moment of the video. The Lock Screen shows it as a still picture.</key>
+	<string>Выберите момент видео. На экране блокировки он будет неподвижной картинкой.</string>
+	<key>The Lock Screen will show this image.</key>
+	<string>На экране блокировки будет это изображение.</string>
+	<key>Choose a frame of the GIF. The Lock Screen shows it as a still picture.</key>
+	<string>Выберите кадр GIF. На экране блокировки он будет неподвижной картинкой.</string>
+	<key>The Wallpaper Engine files for scenes are missing, so no picture can be generated.</key>
+	<string>Нет файлов Wallpaper Engine для сцен, поэтому создать кадр нельзя.</string>
+	<key>A copy is added to the library and shown on the Lock Screen.</key>
+	<string>Копия добавится в библиотеку и появится на экране блокировки.</string>
+	<key>Generate a still for this time first.</key>
+	<string>Сначала создайте кадр для этого времени.</string>
+	<key>Keep this wallpaper on the Lock Screen even when the desktop changes.</key>
+	<string>Оставить эти обои на экране блокировки, даже если обои рабочего стола сменятся.</string>
+	<key>Show the wallpaper of the desktop on the Lock Screen again.</key>
+	<string>Снова показывать на экране блокировки обои рабочего стола.</string>
+	<key>Lock Screen · Frame at %@</key>
+	<string>Экран блокировки · кадр на %@</string>
+	<key>The Lock Screen follows the desktop. Click to keep the picture it has now.</key>
+	<string>Экран блокировки повторяет рабочий стол. Нажмите, чтобы закрепить текущие обои.</string>
+	<key>The Lock Screen has its own wallpaper. Click to follow the desktop again.</key>
+	<string>На экране блокировки отдельные обои. Нажмите, чтобы он снова повторял рабочий стол.</string>
+	<key>Set on All Desktops of the Primary Display</key>
+	<string>Установить на все рабочие столы основного экрана</string>
 	<key>All Kinds</key>
 	<string>Все типы</string>
 	<key>All Wallpapers</key>
 	<string>Все обои</string>
-	<key>All videos are already optimized.</key>
-	<string>Все видео уже оптимизированы.</string>
 	<key>All wallpapers are muted from the menu bar or hotkey</key>
 	<string>Звук всех обоев выключен из строки меню или сочетанием клавиш</string>
-	<key>Already optimal for this Mac</key>
-	<string>Уже оптимально для этого Mac</string>
 	<key>Also show wallpapers Steam marks as questionable or mature</key>
 	<string>Показывать и те обои, которые Steam помечает как откровенные или взрослые</string>
 	<key>Always locked at launch and quit. Unlocking needs Touch ID or your password.</key>
@@ -128,44 +146,26 @@
 	<string>обои-приложения не поддерживаются</string>
 	<key>Animate Wallpaper Changes</key>
 	<string>Анимировать смену обоев</string>
-	<key>Another app</key>
-	<string>Другое приложение</string>
 	<key>Another app is focused</key>
 	<string>Активно другое приложение</string>
 	<key>App rule: %@</key>
 	<string>Правило для %@</string>
-	<key>App rules — pause while these apps are…</key>
-	<string>Правила приложений — пауза, пока эти приложения…</string>
 	<key>App switcher</key>
 	<string>переключение приложений</string>
 	<key>App windows</key>
 	<string>окна приложения</string>
 	<key>Appearance</key>
 	<string>Оформление</string>
-	<key>Auto-paused: %@</key>
-	<string>Автопауза: %@</string>
-	<key>Automatic rotation</key>
-	<string>Автосмена</string>
-	<key>Back to the first frame</key>
-	<string>Вернуть первый кадр</string>
 	<key>Best Available</key>
 	<string>Лучшее доступное</string>
 	<key>Best Match</key>
 	<string>По совпадению</string>
-	<key>Both</key>
-	<string>Оба</string>
 	<key>Bring All to Front</key>
 	<string>Все окна — на передний план</string>
 	<key>Browse Wallpaper Engine Workshop…</key>
 	<string>Мастерская Wallpaper Engine…</string>
 	<key>Cancel</key>
 	<string>Отмена</string>
-	<key>Cancel Optimization</key>
-	<string>Отменить оптимизацию</string>
-	<key>Cancel download</key>
-	<string>Отменить загрузку</string>
-	<key>Cancelled.</key>
-	<string>Отменено.</string>
 	<key>Canvas</key>
 	<string>Фон</string>
 	<key>Center</key>
@@ -174,104 +174,42 @@
 	<string>Сменить иконку папки…</string>
 	<key>Change Icon…</key>
 	<string>Сменить иконку…</string>
-	<key>Change Password</key>
-	<string>Сменить пароль</string>
-	<key>Change Password…</key>
-	<string>Сменить пароль…</string>
 	<key>Change Wallpaper</key>
 	<string>Менять обои</string>
-	<key>Change folder icon</key>
-	<string>Сменить иконку папки</string>
-	<key>Change wallpaper automatically</key>
-	<string>Менять обои автоматически</string>
 	<key>Change…</key>
 	<string>Изменить…</string>
 	<key>Choose</key>
 	<string>Выбрать</string>
 	<key>Choose .livewall-style or .json files</key>
 	<string>Выберите файлы .livewall-style или .json</string>
-	<key>Choose Files…</key>
-	<string>Выбрать файлы…</string>
 	<key>Choose Folder…</key>
 	<string>Выбрать папку…</string>
 	<key>Choose Image…</key>
 	<string>Выбрать картинку…</string>
-	<key>Choose LiveWall color style files (.json).</key>
-	<string>Выберите файлы цветовых стилей LiveWall (.json).</string>
 	<key>Choose a specific desktop</key>
 	<string>Выбрать конкретный рабочий стол</string>
-	<key>Choose an image for the folder icon.</key>
-	<string>Выберите картинку для иконки папки.</string>
-	<key>Choose apps (e.g. games) that should pause the wallpaper.</key>
-	<string>Выберите приложения (например, игры), при которых обои встают на паузу.</string>
-	<key>Choose app…</key>
-	<string>Выбрать приложение…</string>
-	<key>Choose images to add to My Icons.</key>
-	<string>Выберите картинки для «Моих иконок».</string>
-	<key>Choose in System Settings…</key>
-	<string>Выбрать в Системных настройках…</string>
 	<key>Choose the “wallpaper_engine” folder of a Steam library, or a copy of its “assets” folder.</key>
 	<string>Выберите папку «wallpaper_engine» из библиотеки Steam или копию её папки «assets».</string>
-	<key>Choose videos (mp4/mov/m4v/webm/mkv), images or GIFs. Folders are scanned recursively.</key>
-	<string>Выберите видео (mp4/mov/m4v/webm/mkv), картинки или GIF. Папки просматриваются целиком.</string>
 	<key>Choose…</key>
 	<string>Выбрать…</string>
-	<key>Clear</key>
-	<string>Очистить</string>
-	<key>Click a wallpaper to adjust it</key>
-	<string>Нажмите на обои, чтобы настроить их</string>
-	<key>Click, then press a shortcut. ⌫ clears it, ⎋ cancels.</key>
-	<string>Нажмите, затем введите сочетание. ⌫ — очистить, ⎋ — отмена.</string>
+	<key>Click or press Space to record a shortcut. Delete clears it; Escape cancels.</key>
+	<string>Нажмите мышью или пробел, затем введите сочетание клавиш. Delete очищает, Escape отменяет.</string>
 	<key>Clipboard has no link or file to add.</key>
 	<string>В буфере обмена нет ссылки или файла.</string>
 	<key>Close</key>
 	<string>Закрыть</string>
 	<key>Close Window</key>
 	<string>Закрыть окно</string>
-	<key>Close all windows</key>
-	<string>закрыть все окна</string>
-	<key>Color</key>
-	<string>Цвет</string>
-	<key>Color style</key>
-	<string>Цветовой стиль</string>
 	<key>Connecting to Steam…</key>
 	<string>Подключение к Steam…</string>
-	<key>Convert to a Playable Video</key>
-	<string>Перекодировать в проигрываемое видео</string>
 	<key>Convert videos that need it for smooth playback</key>
 	<string>Конвертировать видео, которым это нужно для плавного воспроизведения</string>
-	<key>Converting %@</key>
-	<string>Перекодирую «%@»</string>
 	<key>Copy</key>
 	<string>Скопировать</string>
 	<key>Copy Added Files into Library</key>
 	<string>Копировать файлы в библиотеку</string>
-	<key>Could not add the sound track to the video.</key>
-	<string>Не удалось добавить звуковую дорожку к видео.</string>
-	<key>Could not copy %@: %@</key>
-	<string>Не удалось скопировать %1$@: %2$@</string>
-	<key>Could not determine the latest version.</key>
-	<string>Не удалось определить последнюю версию.</string>
-	<key>Could not download the tools: %@</key>
-	<string>Не удалось скачать инструменты: %@</string>
 	<key>Could not export the style: %@</key>
 	<string>Не удалось экспортировать стиль: %@</string>
-	<key>Could not optimize %@: %@</key>
-	<string>Не удалось оптимизировать «%1$@»: %2$@</string>
-	<key>Could not read %@.</key>
-	<string>Не удалось прочитать %@.</string>
-	<key>Could not save %@: %@</key>
-	<string>Не удалось сохранить %1$@: %2$@</string>
-	<key>Could not save the icon: %@</key>
-	<string>Не удалось сохранить иконку: %@</string>
-	<key>Could not set the icon: %@</key>
-	<string>Не удалось поставить иконку: %@</string>
-	<key>Could not set the password.</key>
-	<string>Не удалось установить пароль.</string>
-	<key>Could not write the converted video.</key>
-	<string>Не удалось записать перекодированное видео.</string>
-	<key>Could not write the optimized video.</key>
-	<string>Не удалось записать оптимизированное видео.</string>
 	<key>Couldn’t add “%@”: %@.</key>
 	<string>Не удалось добавить «%1$@»: %2$@.</string>
 	<key>Couldn’t connect to Steam. Check the internet connection.</key>
@@ -290,14 +228,8 @@
 	<string>Создать</string>
 	<key>Custom</key>
 	<string>Свой</string>
-	<key>Custom · still frame</key>
-	<string>Свои · статичный кадр</string>
 	<key>Cut</key>
 	<string>Вырезать</string>
-	<key>Cycle fill mode</key>
-	<string>Сменить режим заполнения</string>
-	<key>DESKTOP</key>
-	<string>РАБОЧИЙ СТОЛ</string>
 	<key>Daily</key>
 	<string>Раз в день</string>
 	<key>Dark</key>
@@ -308,22 +240,14 @@
 	<string>Дата добавления (сначала старые)</string>
 	<key>Default Volume</key>
 	<string>Громкость по умолчанию</string>
-	<key>Default playback</key>
-	<string>Воспроизведение по умолчанию</string>
 	<key>Delete</key>
 	<string>Удалить</string>
-	<key>Delete Folder</key>
-	<string>Удалить папку</string>
 	<key>Delete Folder…</key>
 	<string>Удалить папку…</string>
 	<key>Delete Style</key>
 	<string>Удалить стиль</string>
-	<key>Delete style</key>
-	<string>Удалить стиль</string>
 	<key>Delete the folder “%@”?</key>
 	<string>Удалить папку «%@»?</string>
-	<key>Delete “%@”?</key>
-	<string>Удалить «%@»?</string>
 	<key>Deselect</key>
 	<string>Снять выделение</string>
 	<key>Desktop</key>
@@ -332,54 +256,34 @@
 	<string>Рабочий стол %@</string>
 	<key>Desktop %ld</key>
 	<string>Рабочий стол %ld</string>
-	<key>Desktop and Lock Screen</key>
-	<string>Рабочий стол и экран блокировки</string>
 	<key>Desktop covered by windows</key>
 	<string>Рабочий стол закрыт окнами</string>
 	<key>Desktop is hidden</key>
 	<string>Рабочий стол скрыт</string>
 	<key>Desktops %@</key>
 	<string>Рабочие столы %@</string>
-	<key>Dismiss</key>
-	<string>Скрыть</string>
 	<key>Display asleep</key>
 	<string>Дисплей спит</string>
-	<key>Done</key>
-	<string>Готово</string>
-	<key>Double-click to open its page in Steam</key>
-	<string>Двойной щелчок открывает страницу в Steam</string>
-	<key>Double-click to rename</key>
-	<string>Двойной клик — переименовать</string>
 	<key>Download</key>
 	<string>Скачать</string>
-	<key>Download failed.</key>
-	<string>Не удалось загрузить.</string>
 	<key>Download Files</key>
 	<string>Скачать файлы</string>
 	<key>Download from URL…</key>
 	<string>Скачать по ссылке…</string>
-	<key>Download video tools?</key>
-	<string>Скачать инструменты для видео?</string>
 	<key>Downloading %@</key>
 	<string>Загрузка %@</string>
 	<key>Downloading %ld wallpapers · %@</key>
 	<string>Скачивается обоев: %1$ld · %2$@</string>
+	<key>Stop Downloading</key>
+	<string>Остановить загрузку</string>
 	<key>Downloading the Wallpaper Engine files this scene needs…</key>
 	<string>Скачиваются файлы Wallpaper Engine, нужные этой сцене…</string>
-	<key>Downloading yt-dlp and Deno…</key>
-	<string>Скачиваю yt-dlp и Deno…</string>
-	<key>Downloading yt-dlp…</key>
-	<string>Скачиваю yt-dlp…</string>
 	<key>Downloading…</key>
 	<string>Скачиваются…</string>
 	<key>Drop files here, add wallpapers, or try a different search, filter or folder.</key>
 	<string>Перетащите сюда файлы, добавьте обои или измените поиск, фильтр или папку.</string>
 	<key>Drop to add to the library</key>
 	<string>Отпустите, чтобы добавить в библиотеку</string>
-	<key>Drop to add to your library</key>
-	<string>Отпустите, чтобы добавить в библиотеку</string>
-	<key>Drop videos, images, GIFs or links here</key>
-	<string>Перетащите сюда видео, картинки, GIF или ссылки</string>
 	<key>Duration</key>
 	<string>Длительность</string>
 	<key>Edit</key>
@@ -390,16 +294,12 @@
 	<string>English</string>
 	<key>Enter Full Screen</key>
 	<string>Перейти в полноэкранный режим</string>
-	<key>Enter the folder password.</key>
-	<string>Введите пароль папки.</string>
 	<key>Every</key>
 	<string>Каждые</string>
 	<key>Every %ld min</key>
 	<string>Каждые %ld мин</string>
 	<key>Export</key>
 	<string>Экспортировать</string>
-	<key>Export Current…</key>
-	<string>Экспортировать текущий…</string>
 	<key>Export…</key>
 	<string>Экспорт…</string>
 	<key>External Display Connects</key>
@@ -410,16 +310,8 @@
 	<string>Файл</string>
 	<key>Fill</key>
 	<string>Залить</string>
-	<key>Fill Mode</key>
-	<string>Режим заполнения</string>
-	<key>Fill mode</key>
-	<string>Режим заполнения</string>
-	<key>Fill the screen</key>
-	<string>На весь экран</string>
 	<key>Find</key>
 	<string>Найти</string>
-	<key>Find the frame with the slider under the preview (or the frame buttons), then click “Use Current Frame”.</key>
-	<string>Найдите кадр ползунком под превью (или кнопками по кадру) и нажмите «Взять этот кадр».</string>
 	<key>Finder search</key>
 	<string>поиск в Finder</string>
 	<key>Fit</key>
@@ -430,12 +322,8 @@
 	<string>Иконка папки</string>
 	<key>Folder name</key>
 	<string>Название папки</string>
-	<key>Folder not found</key>
-	<string>Папка не найдена</string>
 	<key>Folders</key>
 	<string>Папки</string>
-	<key>Follow desktop</key>
-	<string>Как на рабочем столе</string>
 	<key>Force Quit</key>
 	<string>принудительное завершение</string>
 	<key>Forest</key>
@@ -444,8 +332,6 @@
 	<string>Частота кадров</string>
 	<key>Frame Rate Limit</key>
 	<string>Предел частоты кадров</string>
-	<key>Frame rate limit</key>
-	<string>Лимит частоты кадров</string>
 	<key>Free Memory When Paused</key>
 	<string>Освобождать память на паузе</string>
 	<key>From Files…</key>
@@ -458,10 +344,6 @@
 	<string>Из Мастерской Wallpaper Engine…</string>
 	<key>Full screen</key>
 	<string>полный экран</string>
-	<key>Full screen (own Space)</key>
-	<string>Полноэкранный режим (отдельный стол)</string>
-	<key>Fullscreen app</key>
-	<string>Приложение на весь экран</string>
 	<key>GIF</key>
 	<string>GIF</string>
 	<key>GIFs</key>
@@ -472,12 +354,6 @@
 	<string>Получаю сведения о видео…</string>
 	<key>Global</key>
 	<string>Глобальные</string>
-	<key>Go to Folder</key>
-	<string>переход к папке</string>
-	<key>Goes through the whole library</key>
-	<string>По кругу по всей библиотеке</string>
-	<key>Gold</key>
-	<string>Золото</string>
 	<key>Graphite</key>
 	<string>Графит</string>
 	<key>Grid</key>
@@ -488,8 +364,6 @@
 	<string>меню «Справка»</string>
 	<key>Hide LiveWall</key>
 	<string>Скрыть LiveWall</string>
-	<key>Hide Others</key>
-	<string>Скрыть остальные</string>
 	<key>Hide When Locked</key>
 	<string>Скрывать при блокировке</string>
 	<key>Hide others</key>
@@ -500,32 +374,14 @@
 	<string>Чем выше, тем плавнее и тем больше расход энергии</string>
 	<key>Horizontal</key>
 	<string>По горизонтали</string>
-	<key>Hotkey</key>
-	<string>Хоткей</string>
-	<key>Hotkey switches</key>
-	<string>Хоткей переключает</string>
-	<key>Hotkeys</key>
-	<string>Хоткеи</string>
-	<key>Hotkeys for switching to a specific wallpaper are set in that wallpaper's panel — none are assigned until you set them. They also work for wallpapers in locked folders, without the password.</key>
-	<string>Хоткей для конкретных обоев назначается в их панели — пока вы его не зададите, его нет. Хоткеи работают и для обоев из закрытых папок, без пароля.</string>
-	<key>Icon</key>
-	<string>Иконка</string>
 	<key>Image</key>
 	<string>Картинка</string>
 	<key>Images</key>
 	<string>Картинки</string>
 	<key>Import</key>
 	<string>Импортировать</string>
-	<key>Import Icons…</key>
-	<string>Импортировать иконки…</string>
-	<key>Import your own images once and use them for any folder.</key>
-	<string>Загрузите свои картинки один раз и ставьте их на любую папку.</string>
-	<key>Importing %ld…</key>
-	<string>Импорт: %ld…</string>
 	<key>Import…</key>
 	<string>Импорт…</string>
-	<key>In front</key>
-	<string>На переднем плане</string>
 	<key>In Library</key>
 	<string>В библиотеке</string>
 	<key>In the Library</key>
@@ -536,14 +392,72 @@
 	<string>Включая AirPlay и видеоповтор</string>
 	<key>Includes the screen saver</key>
 	<string>Включая заставку</string>
-	<key>Install</key>
-	<string>Установить</string>
 	<key>Install and Download</key>
 	<string>Установить и скачать</string>
 	<key>Install DepotDownloader?</key>
 	<string>Установить DepotDownloader?</string>
 	<key>Install download tools?</key>
 	<string>Установить инструменты для загрузки?</string>
+	<key>cannot save the icon</key>
+	<string>не удалось сохранить значок</string>
+	<key>cannot read the image</key>
+	<string>не удалось прочитать картинку</string>
+	<key>cannot open the image</key>
+	<string>не удалось открыть картинку</string>
+	<key>no such folder</key>
+	<string>этой папки уже нет</string>
+	<key>no such item</key>
+	<string>этих обоев уже нет в библиотеке</string>
+	<key>cannot import file</key>
+	<string>не удалось скопировать файл</string>
+	<key>the server answered with an error</key>
+	<string>сервер ответил ошибкой</string>
+	<key>the files of this wallpaper have changed or cannot be read</key>
+	<string>файлы этих обоев изменились или не читаются</string>
+	<key>Paste a link that begins with http:// or https://.</key>
+	<string>Вставьте ссылку, которая начинается с http:// или https://.</string>
+	<key>This wallpaper is already being optimized.</key>
+	<string>Эти обои уже оптимизируются.</string>
+	<key>Optimize this wallpaper first.</key>
+	<string>Сначала оптимизируйте эти обои.</string>
+	<key>cannot start ffmpeg</key>
+	<string>не удалось запустить ffmpeg</string>
+	<key>cannot decode a GIF frame</key>
+	<string>не удалось прочитать кадр GIF</string>
+	<key>cannot open the GIF</key>
+	<string>не удалось открыть GIF</string>
+	<key>the GIF has no frames</key>
+	<string>в GIF нет кадров</string>
+	<key>the file has no video track</key>
+	<string>в файле нет видео</string>
+	<key>cannot write the optimized video</key>
+	<string>не удалось записать готовое видео</string>
+	<key>cannot read the video size</key>
+	<string>не удалось узнать размер видео</string>
+	<key>cannot read this video</key>
+	<string>это видео не удалось прочитать</string>
+	<key>cannot encode this video</key>
+	<string>это видео не удалось преобразовать</string>
+	<key>cannot copy this video</key>
+	<string>это видео не удалось скопировать</string>
+	<key>This Mac cannot play the file as it is. Optimize the wallpaper first, or check that the file still exists.</key>
+	<string>Этот Mac не может показать файл как есть. Сначала оптимизируйте обои или проверьте, на месте ли файл.</string>
+	<key>Couldn’t optimize this wallpaper: %@</key>
+	<string>Не удалось оптимизировать эти обои: %@</string>
+	<key>This wallpaper does not need optimizing.</key>
+	<string>Эти обои не нужно оптимизировать.</string>
+	<key>Converting this video needs ffmpeg. With Homebrew from brew.sh, run “brew install ffmpeg” in Terminal.</key>
+	<string>Для преобразования этого видео нужен ffmpeg. Установите Homebrew с сайта brew.sh и выполните в Терминале «brew install ffmpeg».</string>
+	<key>cannot unpack DepotDownloader</key>
+	<string>не удалось распаковать DepotDownloader</string>
+	<key>The downloaded DepotDownloader is damaged. Try again later.</key>
+	<string>Скачанный DepotDownloader повреждён. Попробуйте позже.</string>
+	<key>Homebrew has installed a tool, but LiveWall cannot find it</key>
+	<string>Homebrew установил инструмент, но LiveWall его не находит</string>
+	<key>Homebrew could not install what the download needs</key>
+	<string>Homebrew не смог установить то, что нужно для загрузки</string>
+	<key>LiveWall installs download tools with Homebrew. Get it at brew.sh, then try again.</key>
+	<string>LiveWall ставит инструменты для загрузки через Homebrew. Установите его с сайта brew.sh и попробуйте снова.</string>
 	<key>Installing DepotDownloader…</key>
 	<string>Установка DepotDownloader…</string>
 	<key>it is a preset; add it together with the wallpaper it changes</key>
@@ -558,22 +472,14 @@
 	<string>LiveWall скачивает из Steam через DepotDownloader — бесплатную программу с открытым кодом (32 МБ, с её страницы на GitHub). Войти нужно через приложение Steam на телефоне, пароля LiveWall не видит. На аккаунте должен быть Wallpaper Engine.</string>
 	<key>LiveWall never sees your password. The sign-in stays on this Mac, so you do this once.</key>
 	<string>LiveWall не видит ваш пароль. Вход сохраняется на этом Mac, повторять его не придётся.</string>
-	<key>LOCK</key>
-	<string>БЛОКИРОВКА</string>
-	<key>LOCK SCREEN</key>
-	<string>ЭКРАН БЛОКИРОВКИ</string>
 	<key>Language</key>
 	<string>Язык</string>
 	<key>Launch at login</key>
 	<string>Запускать при входе в систему</string>
 	<key>Library</key>
 	<string>Библиотека</string>
-	<key>Library window</key>
-	<string>Окно библиотеки</string>
 	<key>Light</key>
 	<string>Светлое</string>
-	<key>Links to YouTube, Vimeo, TikTok and hundreds of other sites are downloaded with yt-dlp (it needs Deno for YouTube). If a site stops working, update the tools. Formats macOS can't play (WebM, MKV, VP9, AV1) are converted to HEVC automatically.</key>
-	<string>Ссылки на YouTube, Vimeo, TikTok и сотни других сайтов скачиваются через yt-dlp (для YouTube ему нужен Deno). Если какой-то сайт перестал работать, обновите инструменты. Форматы, которые macOS не проигрывает (WebM, MKV, VP9, AV1), автоматически перекодируются в HEVC.</string>
 	<key>List</key>
 	<string>Список</string>
 	<key>Listen to the preview; the desktop copy is muted meanwhile</key>
@@ -588,42 +494,20 @@
 	<string>LiveWall конвертирует его в HEVC; видео заиграет после конвертации.</string>
 	<key>LiveWall deletes its copy. Your original file isn’t affected.</key>
 	<string>LiveWall удалит свою копию. Исходный файл не пострадает.</string>
-	<key>LiveWall doesn't know which macOS wallpaper you had before, so the last frame is still set.</key>
-	<string>LiveWall не знает, какие обои macOS стояли раньше, поэтому остался последний кадр.</string>
 	<key>LiveWall engine is not installed</key>
 	<string>Движок LiveWall не запущен</string>
 	<key>LiveWall is busy</key>
 	<string>LiveWall занят</string>
 	<key>Location</key>
 	<string>Расположение</string>
-	<key>Lock</key>
-	<string>Закрыть</string>
 	<key>Lock Automatically</key>
 	<string>Блокировать автоматически</string>
 	<key>Lock Folder</key>
 	<string>Заблокировать папку</string>
-	<key>Lock Now</key>
-	<string>Закрыть сейчас</string>
 	<key>Lock Private Folders</key>
 	<string>Заблокировать приватные папки</string>
 	<key>Lock Screen</key>
 	<string>Экран блокировки</string>
-	<key>Lock Screen · Frame at %@</key>
-	<string>Экран блокировки · кадр на %@</string>
-	<key>Lock screen</key>
-	<string>Экран блокировки</string>
-	<key>Lock screen frame: %@</key>
-	<string>Кадр для экрана блокировки: %@</string>
-	<key>Lock screen frame: the first one</key>
-	<string>Кадр для экрана блокировки: первый</string>
-	<key>Lock screen: follow the desktop again</key>
-	<string>Экран блокировки: снова как рабочий стол</string>
-	<key>Lock the folder and hide its wallpapers</key>
-	<string>Закрыть папку и скрыть её обои</string>
-	<key>Lock “%@” with a Password</key>
-	<string>Закрыть «%@» паролем</string>
-	<key>Locked</key>
-	<string>Закрыта</string>
 	<key>Locked folders keep their wallpapers hidden until you unlock them with Touch ID.</key>
 	<string>Обои в заблокированных папках скрыты, пока вы не разблокируете их через Touch ID.</string>
 	<key>Log Out</key>
@@ -664,70 +548,36 @@
 	<string>переход на стол вправо</string>
 	<key>Move to</key>
 	<string>Переместить в</string>
-	<key>Move to Folder</key>
-	<string>Переместить в папку</string>
 	<key>Mute</key>
 	<string>Выключить звук</string>
-	<key>Mute / unmute</key>
-	<string>Звук вкл./выкл.</string>
-	<key>Mute Video</key>
-	<string>Без звука</string>
-	<key>Mute video</key>
-	<string>Без звука</string>
-	<key>Muted</key>
-	<string>Без звука</string>
 	<key>My Icons</key>
 	<string>Мои иконки</string>
 	<key>My Style</key>
 	<string>Мой стиль</string>
 	<key>My Styles</key>
 	<string>Мои стили</string>
-	<key>My icons</key>
-	<string>Мои иконки</string>
 	<key>Name (A–Z)</key>
 	<string>Название (А–Я)</string>
 	<key>Name (Z–A)</key>
 	<string>Название (Я–А)</string>
-	<key>Name the folder.</key>
-	<string>Назовите папку.</string>
 	<key>Needs at least one of ⌘ ⌃ ⌥, or an F-key</key>
 	<string>Нужна хотя бы одна из клавиш ⌘ ⌃ ⌥ или F-клавиша</string>
-	<key>Neon</key>
-	<string>Неон</string>
 	<key>Never</key>
 	<string>Никогда</string>
-	<key>New Color Style</key>
-	<string>Новый цветовой стиль</string>
 	<key>New Folder</key>
 	<string>Новая папка</string>
 	<key>New Folder…</key>
 	<string>Новая папка…</string>
-	<key>New Style…</key>
-	<string>Новый стиль…</string>
-	<key>New folder</key>
-	<string>новая папка</string>
 	<key>Newest</key>
 	<string>Новые</string>
 	<key>Next</key>
 	<string>Следующие</string>
 	<key>Next Wallpaper</key>
 	<string>Следующие обои</string>
-	<key>Next frame</key>
-	<string>Следующий кадр</string>
-	<key>Next wallpaper</key>
-	<string>Следующие обои</string>
-	<key>No Folder</key>
-	<string>Без папки</string>
 	<key>No Selection</key>
 	<string>Ничего не выбрано</string>
 	<key>No Wallpapers</key>
 	<string>Нет обоев</string>
-	<key>No app rules. Add games or heavy apps here.</key>
-	<string>Правил нет. Добавьте сюда игры или тяжёлые приложения.</string>
-	<key>No color styles found in the selected file(s).</key>
-	<string>В выбранных файлах нет цветовых стилей.</string>
-	<key>No icons yet. Import PNG, JPG, HEIC or other images — they become available for every folder.</key>
-	<string>Иконок пока нет. Импортируйте PNG, JPG, HEIC или другие картинки — они станут доступны для любой папки.</string>
 	<key>No wallpaper</key>
 	<string>Нет обоев</string>
 	<key>No wallpaper on this desktop</key>
@@ -736,114 +586,58 @@
 	<string>Нет</string>
 	<key>Not active: %@</key>
 	<string>Не работает: %@</string>
-	<key>Not installed — they will be downloaded when you first add such a link</key>
-	<string>Не установлены — скачаются, когда вы впервые добавите такую ссылку</string>
-	<key>Not set</key>
-	<string>Не задано</string>
 	<key>Not signed in</key>
 	<string>Вход не выполнен</string>
 	<key>Not when LiveWall starts at login</key>
 	<string>Кроме запуска при входе в систему</string>
-	<key>Nothing found. Try other words or another kind.</key>
-	<string>Ничего не нашлось. Попробуйте другие слова или другой вид обоев.</string>
-	<key>Nothing playing</key>
-	<string>Ничего не играет</string>
-	<key>Now Showing</key>
-	<string>Сейчас на экране</string>
-	<key>ON DESKTOP</key>
-	<string>НА РАБОЧЕМ СТОЛЕ</string>
-	<key>ON LOCK SCREEN</key>
-	<string>НА ЭКРАНЕ БЛОКИРОВКИ</string>
 	<key>Ocean</key>
 	<string>Океан</string>
-	<key>Off — enable in Settings or pick a wallpaper</key>
-	<string>Выключено — включите в настройках или выберите обои</string>
 	<key>Off: LiveWall stays in the menu bar only, also while the library is open</key>
 	<string>Выкл.: только значок в строке меню, даже с открытой библиотекой</string>
-	<key>Off: the desktop and the lock screen keep showing them; the library and the menu bar hide them</key>
-	<string>Выкл.: рабочий стол и экран блокировки показывают их; библиотека и меню скрывают</string>
 	<key>On %@</key>
 	<string>На: %@</string>
-	<key>On Login</key>
-	<string>При входе</string>
-	<key>On battery</key>
-	<string>От батареи</string>
 	<key>On your phone, open the Steam app, tap the shield (Steam Guard) and scan this code.</key>
 	<string>Откройте на телефоне приложение Steam, нажмите на щит (Steam Guard) и отсканируйте этот код.</string>
 	<key>Only videos and images can be rotated.</key>
 	<string>Повернуть можно только видео и изображения.</string>
 	<key>Open Library at Launch</key>
 	<string>Открывать библиотеку при запуске</string>
-	<key>Open LiveWall…</key>
-	<string>Открыть LiveWall…</string>
-	<key>Open Login Items</key>
-	<string>Открыть «Объекты входа»</string>
 	<key>Open at Login</key>
 	<string>Открывать при входе</string>
 	<key>Open library</key>
 	<string>Открыть библиотеку</string>
-	<key>Open the library when LiveWall starts</key>
-	<string>Открывать библиотеку при запуске</string>
 	<key>Optimize</key>
 	<string>Оптимизировать</string>
-	<key>Optimize All Videos</key>
-	<string>Оптимизировать все видео</string>
-	<key>Optimize for This Mac</key>
-	<string>Оптимизировать для этого Mac</string>
-	<key>Optimize new videos automatically</key>
-	<string>Оптимизировать новые видео автоматически</string>
 	<key>Optimize on Import</key>
 	<string>Оптимизировать при импорте</string>
 	<key>Optimize…</key>
 	<string>Оптимизировать…</string>
-	<key>Optimizing videos: %ld left</key>
-	<string>Оптимизация видео: осталось %ld</string>
 	<key>Optimizing…</key>
 	<string>Оптимизация…</string>
-	<key>Optimizing… You can keep using the Mac.</key>
-	<string>Оптимизация… Mac можно спокойно использовать.</string>
 	<key>Other files skipped: %ld.</key>
 	<string>Ещё пропущено файлов: %ld.</string>
 	<key>Page %ld of %ld · %ld wallpapers</key>
 	<string>Страница %1$ld из %2$ld · обоев: %3$ld</string>
-	<key>PAUSED</key>
-	<string>НА ПАУЗЕ</string>
-	<key>PREVIEW</key>
-	<string>ПРЕВЬЮ</string>
-	<key>Password</key>
-	<string>Пароль</string>
-	<key>Passwords don't match</key>
-	<string>Пароли не совпадают</string>
 	<key>Paste</key>
 	<string>Вставить</string>
-	<key>Paste a direct link to a video or image, or a web page that contains one.</key>
-	<string>Вставьте прямую ссылку на видео или картинку либо на страницу, где они есть.</string>
 	<key>Paste a link from YouTube, Vimeo or any site yt-dlp supports. The video is downloaded into your library.</key>
 	<string>Вставьте ссылку с YouTube, Vimeo или любого сайта, который поддерживает yt-dlp. Видео скачается в библиотеку.</string>
 	<key>Pause</key>
 	<string>Пауза</string>
-	<key>Pause / resume video</key>
-	<string>Пауза / продолжить</string>
 	<key>Pause Automatically</key>
 	<string>Ставить на паузу автоматически</string>
+	<key>Pause Preview</key>
+	<string>Приостановить предпросмотр</string>
+	<key>Play Preview</key>
+	<string>Воспроизвести предпросмотр</string>
 	<key>Pause Playback</key>
 	<string>Пауза воспроизведения</string>
-	<key>Pause Video</key>
-	<string>Поставить на паузу</string>
-	<key>Pause video when…</key>
-	<string>Ставить видео на паузу, когда…</string>
 	<key>Paused</key>
 	<string>На паузе</string>
 	<key>Paused by you</key>
 	<string>Пауза (вручную)</string>
-	<key>Paused · %@</key>
-	<string>Пауза · %@</string>
 	<key>Paused: %@</key>
 	<string>Пауза: %@</string>
-	<key>Performance</key>
-	<string>Производительность</string>
-	<key>Pick the colors after creating it.</key>
-	<string>Цвета выберете после создания.</string>
 	<key>Placement</key>
 	<string>Размещение</string>
 	<key>Play / Pause</key>
@@ -854,28 +648,16 @@
 	<string>Воспроизведение</string>
 	<key>Playing</key>
 	<string>Играет</string>
-	<key>Playing · %@</key>
-	<string>Играет · %@</string>
-	<key>Press once to switch to this wallpaper, press again to return to the previous one</key>
-	<string>Нажмите — поставятся эти обои, нажмите ещё раз — вернутся прежние</string>
-	<key>Press shortcut…</key>
-	<string>Нажмите сочетание…</string>
-	<key>Press to switch to this wallpaper, press again to go back</key>
-	<string>Нажмите — поставятся эти обои, ещё раз — вернутся прежние</string>
 	<key>Previous</key>
 	<string>Предыдущие</string>
 	<key>Previous Wallpaper</key>
-	<string>Предыдущие обои</string>
-	<key>Previous frame</key>
-	<string>Предыдущий кадр</string>
-	<key>Previous wallpaper</key>
 	<string>Предыдущие обои</string>
 	<key>Privacy</key>
 	<string>Приватность</string>
 	<key>Private</key>
 	<string>Приватная</string>
 	<key>Private wallpaper</key>
-	<string>Скрытые обои</string>
+	<string>Приватные обои</string>
 	<key>Quality</key>
 	<string>Качество</string>
 	<key>Quit LiveWall</key>
@@ -884,40 +666,22 @@
 	<string>Случайные</string>
 	<key>Random Wallpaper</key>
 	<string>Случайные обои</string>
-	<key>Random order</key>
-	<string>В случайном порядке</string>
-	<key>Random wallpaper</key>
-	<string>Случайные обои</string>
-	<key>Re-encodes to HEVC at your screen size and up to %ld fps, so it uses less energy. The original is replaced.</key>
-	<string>Перекодирует в HEVC под размер экрана и до %ld fps, чтобы тратить меньше энергии. Оригинал заменяется.</string>
 	<key>React to Sound</key>
 	<string>Реагировать на звук</string>
-	<key>Reading video info…</key>
-	<string>Читаю сведения о видео…</string>
 	<key>Ready</key>
 	<string>Готовы</string>
 	<key>Redo</key>
 	<string>Повторить</string>
-	<key>Remember size and position</key>
-	<string>Запоминать размер и положение</string>
 	<key>Remove</key>
 	<string>Удалить</string>
 	<key>Remove Icon</key>
 	<string>Удалить иконку</string>
 	<key>Remove Lock</key>
 	<string>Снять блокировку</string>
-	<key>Remove Password…</key>
-	<string>Убрать пароль…</string>
 	<key>Remove from Library</key>
 	<string>Удалить из библиотеки</string>
 	<key>Remove from Library…</key>
 	<string>Удалить из библиотеки…</string>
-	<key>Remove from My Icons</key>
-	<string>Удалить из «Моих иконок»</string>
-	<key>Remove hotkey</key>
-	<string>Убрать хоткей</string>
-	<key>Remove rule</key>
-	<string>Удалить правило</string>
 	<key>Remove “%@” from the library?</key>
 	<string>Удалить «%@» из библиотеки?</string>
 	<key>Rename</key>
@@ -926,22 +690,12 @@
 	<string>Переименовать папку</string>
 	<key>Rename Folder…</key>
 	<string>Переименовать папку…</string>
-	<key>Rename Style</key>
-	<string>Переименовать стиль</string>
 	<key>Rename Wallpaper</key>
 	<string>Переименовать обои</string>
-	<key>Rename folder</key>
-	<string>Переименовать папку</string>
 	<key>Rename…</key>
 	<string>Переименовать…</string>
-	<key>Reopen closed tab</key>
-	<string>открыть закрытую вкладку</string>
-	<key>Repeat password</key>
-	<string>Повторите пароль</string>
 	<key>Reset</key>
 	<string>Сбросить</string>
-	<key>Reset hotkeys to defaults</key>
-	<string>Сбросить хоткеи</string>
 	<key>Reset playback and placement for this wallpaper</key>
 	<string>Сбросить воспроизведение и размещение этих обоев</string>
 	<key>Reset to Defaults</key>
@@ -950,10 +704,6 @@
 	<string>Восстановить по умолчанию</string>
 	<key>Resume</key>
 	<string>Продолжить</string>
-	<key>Resume Video</key>
-	<string>Продолжить видео</string>
-	<key>Reveal in Finder</key>
-	<string>Показать в Finder</string>
 	<key>Rose</key>
 	<string>Роза</string>
 	<key>Rotate 90° Clockwise</key>
@@ -962,19 +712,13 @@
 	<string>Повернуть на 90° против часовой</string>
 	<key>Rotation</key>
 	<string>Смена обоев</string>
-	<key>Running</key>
-	<string>Запущено</string>
-	<key>Running on battery</key>
-	<string>Mac работает от батареи</string>
-	<key>Same as desktop · still frame</key>
-	<string>Как на рабочем столе · статичный кадр</string>
 	<key>Save</key>
 	<string>Сохранить</string>
 	<key>Save Style</key>
 	<string>Сохранить стиль</string>
 	<key>Save as Style…</key>
 	<string>Сохранить стиль…</string>
-	<key>Save the Custom colours as a style, or import a .livewall-style file.</key>
+	<key>Save the Custom colors as a style, or import a .livewall-style file.</key>
 	<string>Сохраните цвета «Свой» как стиль или импортируйте файл .livewall-style.</string>
 	<key>Scale</key>
 	<string>Масштаб</string>
@@ -998,34 +742,16 @@
 	<string>Поиск</string>
 	<key>Search or paste a Workshop link</key>
 	<string>Поиск или ссылка из Мастерской</string>
-	<key>Second</key>
-	<string>Второй</string>
 	<key>Select All</key>
 	<string>Выбрать всё</string>
 	<key>Selection, buttons and sliders</key>
 	<string>Выделение, кнопки и ползунки</string>
-	<key>Separate lock screen wallpaper: %@</key>
-	<string>Отдельные обои экрана блокировки: %@</string>
 	<key>Set</key>
 	<string>Поставить</string>
-	<key>Set Hotkey</key>
-	<string>Назначить хоткей</string>
-	<key>Set Password</key>
-	<string>Задать пароль</string>
-	<key>Set Password…</key>
-	<string>Задать пароль…</string>
-	<key>Set This Frame as Lock Screen</key>
-	<string>Этот кадр — на экран блокировки</string>
-	<key>Set as Lock Screen</key>
-	<string>На экран блокировки</string>
 	<key>Set as Wallpaper</key>
 	<string>Сделать обоями</string>
-	<key>Set on All Desktops</key>
-	<string>На все рабочие столы</string>
 	<key>Set on Desktop</key>
 	<string>Поставить на рабочий стол</string>
-	<key>Set on Lock Screen</key>
-	<string>Поставить на экран блокировки</string>
 	<key>Settings</key>
 	<string>Настройки</string>
 	<key>Settings…</key>
@@ -1035,33 +761,23 @@
 	<key>Shortcut</key>
 	<string>Сочетание</string>
 	<key>Shortcuts</key>
-	<string>Сочетания клавиш</string>
+	<string>Клавиши</string>
 	<key>Show</key>
 	<string>Показывать</string>
-	<key>Show All</key>
-	<string>Показать все</string>
 	<key>Show Inspector</key>
 	<string>Показать инспектор</string>
 	<key>Show in Dock</key>
 	<string>Показывать в Dock</string>
 	<key>Show in Finder</key>
 	<string>Показать в Finder</string>
-	<key>Show in the menu bar</key>
-	<string>Показывать в строке меню</string>
 	<key>Show or hide the Dock</key>
 	<string>показать или скрыть Dock</string>
-	<key>Show the wallpaper on the lock screen</key>
-	<string>Показывать обои на экране блокировки</string>
-	<key>Showing</key>
-	<string>Показываются</string>
 	<key>Shuffle</key>
 	<string>Перемешивать</string>
 	<key>Sign In to Steam</key>
 	<string>Вход в Steam</string>
 	<key>Sign Out</key>
 	<string>Выйти</string>
-	<key>Some library entries were damaged and skipped. A copy of the library file was saved as “%@”.</key>
-	<string>Часть записей библиотеки повреждена и пропущена. Копия файла библиотеки сохранена как «%@».</string>
 	<key>Sort &amp; Filter</key>
 	<string>Сортировка и фильтр</string>
 	<key>Sort By</key>
@@ -1076,8 +792,6 @@
 	<string>Spotlight</string>
 	<key>Startup</key>
 	<string>Запуск</string>
-	<key>Status</key>
-	<string>Состояние</string>
 	<key>Steam Account</key>
 	<string>Аккаунт Steam</string>
 	<key>Steam doesn’t offer this wallpaper for download. It may have been removed.</key>
@@ -1092,10 +806,6 @@
 	<string>Стиль</string>
 	<key>Style name</key>
 	<string>Название стиля</string>
-	<key>Styles are shared as small .json files — import ones you got from friends, or export yours.</key>
-	<string>Стили передаются небольшими .json-файлами — импортируйте чужие или экспортируйте свои.</string>
-	<key>Sunset</key>
-	<string>Закат</string>
 	<key>Swaps a paused video for a still frame</key>
 	<string>Заменяет видео на паузе неподвижным кадром</string>
 	<key>Switch input source</key>
@@ -1110,38 +820,14 @@
 	<string>Система</string>
 	<key>Take Private Wallpapers off the Desktop</key>
 	<string>Убирать приватные обои с рабочего стола</string>
-	<key>That doesn't look like a link.</key>
-	<string>Это не похоже на ссылку.</string>
-	<key>The %@ codec is not supported.</key>
-	<string>Кодек %@ не поддерживается.</string>
 	<key>The %ld wallpapers inside move to Unfiled.</key>
 	<string>Обои внутри (%ld) переместятся в «Без папки».</string>
-	<key>The HEVC encoder is not available.</key>
-	<string>Кодировщик HEVC недоступен.</string>
-	<key>The download could not be verified: no checksum was published for it.</key>
-	<string>Не удалось проверить загрузку: контрольная сумма не опубликована.</string>
-	<key>The downloaded file failed its integrity check.</key>
-	<string>Загруженный файл не прошёл проверку целостности.</string>
-	<key>The file has no video track.</key>
-	<string>В файле нет видеодорожки.</string>
-	<key>The file is damaged or not a video.</key>
-	<string>Файл повреждён или это не видео.</string>
 	<key>The folder is empty.</key>
 	<string>Папка пуста.</string>
-	<key>The folder was not changed.</key>
-	<string>Папка не изменена.</string>
-	<key>The library file could not be read. Changes will not be saved until LiveWall can read it again.</key>
-	<string>Не удалось прочитать файл библиотеки. Изменения не будут сохраняться, пока LiveWall не сможет его прочитать.</string>
-	<key>The library file was damaged. A copy was saved as “%@”.</key>
-	<string>Файл библиотеки был повреждён. Его копия сохранена как «%@».</string>
 	<key>the page keeps crashing</key>
 	<string>страница раз за разом аварийно завершается</string>
 	<key>the scene crashed</key>
 	<string>сцена аварийно завершилась</string>
-	<key>The server answered %ld.</key>
-	<string>Сервер ответил %ld.</string>
-	<key>The site returned a file LiveWall can't use.</key>
-	<string>Сайт отдал файл, который LiveWall не может использовать.</string>
 	<key>The wallpaper inside moves to Unfiled.</key>
 	<string>Обои внутри переместятся в «Без папки».</string>
 	<key>The wallpaper on this desktop is playing</key>
@@ -1152,32 +838,20 @@
 	<string>Они станут общедоступными.</string>
 	<key>This folder has no Wallpaper Engine files. Choose the “wallpaper_engine” folder.</key>
 	<string>В этой папке нет файлов Wallpaper Engine. Выберите папку «wallpaper_engine».</string>
-	<key>This Mac can't decode %@ video.</key>
-	<string>Этот Mac не умеет декодировать видео %@.</string>
-	<key>This Mac can't decode AV1 video (it needs an M3 chip or newer).</key>
-	<string>Этот Mac не умеет декодировать AV1 (нужен чип M3 или новее).</string>
 	<key>This Mac’s chip can’t decode AV1 video: %@.</key>
 	<string>Чип этого Mac не декодирует AV1: %@.</string>
 	<key>This desktop shows a still image</key>
 	<string>На этом рабочем столе неподвижная картинка</string>
-	<key>This folder is empty. Drag wallpapers onto the folder or use “Move to Folder” in a wallpaper’s menu.</key>
-	<string>Папка пуста. Перетащите обои на папку или выберите «Переместить в папку» в меню обоев.</string>
 	<key>This scene needs files from Wallpaper Engine. Until then its preview is shown.</key>
 	<string>Этой сцене нужны файлы Wallpaper Engine. Пока их нет, показывается превью.</string>
 	<key>This Steam account doesn’t own Wallpaper Engine, so Steam doesn’t let it download wallpapers.</key>
 	<string>На этом аккаунте Steam нет Wallpaper Engine, поэтому Steam не даёт скачивать обои.</string>
-	<key>This video can't be read.</key>
-	<string>Это видео не читается.</string>
 	<key>This wallpaper can’t be shown: %@</key>
 	<string>Эти обои не удаётся показать: %@</string>
 	<key>This wallpaper is muted in the inspector</key>
 	<string>Звук этих обоев выключен в инспекторе</string>
-	<key>Tint behind the wallpaper wall</key>
-	<string>Оттенок фона под стеной обоев</string>
-	<key>Tip: copy a link to a video or image and press ⌘V here</key>
-	<string>Совет: скопируйте ссылку на видео или картинку и нажмите здесь ⌘V</string>
-	<key>To add videos from YouTube and similar sites, LiveWall uses two free open-source tools: yt-dlp and Deno (about 100 MB, from their official GitHub releases). They are stored in LiveWall's folder and can be updated in Settings.</key>
-	<string>Чтобы добавлять видео с YouTube и похожих сайтов, LiveWall использует две бесплатные программы с открытым кодом: yt-dlp и Deno (около 100 МБ, из их официальных релизов на GitHub). Они хранятся в папке LiveWall, обновить их можно в настройках.</string>
+	<key>Background of the library</key>
+	<string>Фон библиотеки</string>
 	<key>Transitions</key>
 	<string>Переходы</string>
 	<key>Trending This Week</key>
@@ -1188,72 +862,36 @@
 	<string>Отменить</string>
 	<key>Unfiled</key>
 	<string>Без папки</string>
-	<key>Unload paused video after</key>
-	<string>Выгружать видео на паузе через</string>
 	<key>Unloaded</key>
 	<string>Выгружено</string>
 	<key>Unloaded to free memory; the desktop shows the paused frame.</key>
 	<string>Выгружено, чтобы освободить память; на рабочем столе кадр паузы.</string>
-	<key>Unlock</key>
-	<string>Открыть</string>
 	<key>Unlock Private Folders…</key>
 	<string>Разблокировать приватные папки…</string>
 	<key>Unlock private folders to move a wallpaper into a private folder</key>
 	<string>Разблокируйте приватные папки, чтобы перенести в них обои</string>
 	<key>Unlock private wallpaper folders</key>
 	<string>разблокировать приватные папки с обоями</string>
-	<key>Unlock…</key>
-	<string>Открыть…</string>
 	<key>Unmute</key>
 	<string>Включить звук</string>
 	<key>unsupported format</key>
 	<string>формат не поддерживается</string>
 	<key>Unsupported Key</key>
 	<string>Клавиша не поддерживается</string>
-	<key>Unsupported file type%@. Use mp4/mov/m4v/webm/mkv, png/jpg/heic/webp or gif.</key>
-	<string>Неподдерживаемый тип файла%@. Подойдут mp4/mov/m4v/webm/mkv, png/jpg/heic/webp или gif.</string>
-	<key>Update</key>
-	<string>Обновить</string>
-	<key>Use Current Frame</key>
-	<string>Взять этот кадр</string>
-	<key>Use Optimize for This Mac to convert it to HEVC.</key>
-	<string>Нажмите «Оптимизировать для этого Mac», чтобы конвертировать в HEVC.</string>
-	<key>Use This Frame</key>
-	<string>Этот кадр</string>
-	<key>Use as</key>
-	<string>Поставить на</string>
-	<key>Use for Lock Screen</key>
-	<string>На экран блокировки</string>
-	<key>Use them from a folder's icon picker (right-click a folder → Change Icon…).</key>
-	<string>Выбирайте их в окне иконки папки (правый клик по папке → «Сменить иконку…»).</string>
-	<key>Used by wallpapers you haven't adjusted. Click a wallpaper in the library to set its own volume and speed.</key>
-	<string>Для обоев, которые вы не настраивали. Нажмите на обои в библиотеке, чтобы задать им свою громкость и скорость.</string>
+	<key>Click Optimize to convert it to HEVC.</key>
+	<string>Нажмите «Оптимизировать», чтобы конвертировать в HEVC.</string>
 	<key>Used to download from the Workshop</key>
 	<string>Для скачивания из Мастерской</string>
 	<key>Uses more battery to keep track of windows</key>
 	<string>Расходует больше заряда на слежение за окнами</string>
-	<key>Using a custom image</key>
-	<string>Используется своя картинка</string>
 	<key>Visualizers move to what your Mac plays</key>
 	<string>Визуализаторы двигаются под то, что играет на Mac</string>
-	<key>VP8 video can't be decoded on a Mac. Try a VP9, AV1 or MP4 version of this video.</key>
-	<string>Видео VP8 на Mac не декодируется. Найдите версию этого видео в VP9, AV1 или MP4.</string>
 	<key>Vertical</key>
 	<string>По вертикали</string>
 	<key>Video</key>
 	<string>Видео</string>
-	<key>Video is also always paused while the display sleeps or the screen is locked.</key>
-	<string>Видео всегда стоит на паузе, пока дисплей спит или экран заблокирован.</string>
-	<key>Video tools are ready.</key>
-	<string>Инструменты для видео готовы.</string>
 	<key>Videos</key>
 	<string>Видео</string>
-	<key>Videos from this site need yt-dlp and Deno. Allow the download to add them.</key>
-	<string>Для видео с этого сайта нужны yt-dlp и Deno. Разрешите их скачать.</string>
-	<key>Videos from this site need yt-dlp. Allow the download to add it.</key>
-	<string>Для видео с этого сайта нужен yt-dlp. Разрешите его скачать.</string>
-	<key>Videos not optimized yet: %ld</key>
-	<string>Ещё не оптимизировано видео: %ld</string>
 	<key>View</key>
 	<string>Вид</string>
 	<key>Violet</key>
@@ -1268,8 +906,6 @@
 	<string>Ждёт другие загрузки…</string>
 	<key>Waiting for you to sign in to Steam…</key>
 	<string>Ждём входа в Steam…</string>
-	<key>Waiting in line…</key>
-	<string>В очереди…</string>
 	<key>Wallpaper</key>
 	<string>Обои</string>
 	<key>Wallpaper Engine files</key>
@@ -1278,12 +914,8 @@
 	<string>Файлы Wallpaper Engine: %@</string>
 	<key>Wallpaper Engine Scenes</key>
 	<string>Сцены Wallpaper Engine</string>
-	<key>Wallpaper Engine Workshop</key>
-	<string>Мастерская Wallpaper Engine</string>
 	<key>Wallpaper Settings</key>
 	<string>Настройки обоев</string>
-	<key>Wallpapers in this folder will be hidden until you enter the password. Their hotkeys keep working. There is no way to recover a forgotten password.</key>
-	<string>Обои в папке будут скрыты, пока вы не введёте пароль. Их хоткеи продолжат работать. Забытый пароль восстановить нельзя.</string>
 	<key>Wave</key>
 	<string>Волна</string>
 	<key>Web Page</key>
@@ -1292,8 +924,6 @@
 	<string>Веб-страницы</string>
 	<key>When an App Is Full Screen</key>
 	<string>Когда приложение на весь экран</string>
-	<key>When started at login, LiveWall stays in the background either way.</key>
-	<string>При запуске вместе с системой LiveWall в любом случае остаётся в фоне.</string>
 	<key>When the Desktop Is Covered</key>
 	<string>Когда рабочий стол закрыт окнами</string>
 	<key>When the Mac Gets Hot</key>
@@ -1302,20 +932,12 @@
 	<string>Пока заблокировано</string>
 	<key>Window</key>
 	<string>Окно</string>
-	<key>Windows cover the desktop (maximized apps)</key>
-	<string>Окна закрывают рабочий стол (развёрнутые приложения)</string>
 	<key>Wipe</key>
 	<string>Шторка</string>
 	<key>Work in any app, on the current desktop.</key>
 	<string>Работают в любом приложении, на текущем рабочем столе.</string>
-	<key>Wrong password for “%@”.</key>
-	<string>Неверный пароль для «%@».</string>
-	<key>YouTube and other sites</key>
-	<string>YouTube и другие сайты</string>
 	<key>Zoom</key>
 	<string>Изменить масштаб</string>
-	<key>a macOS shortcut</key>
-	<string>сочетание macOS</string>
 	<key>a style needs a name</key>
 	<string>у стиля должно быть название</string>
 	<key>app commands (⌘ + key)</key>
@@ -1330,26 +952,10 @@
 	<string>стол скрыт</string>
 	<key>display asleep</key>
 	<string>дисплей спит</string>
-	<key>from Homebrew</key>
-	<string>из Homebrew</string>
 	<key>full screen</key>
 	<string>полный экран</string>
-	<key>https://example.com/wallpaper.mp4</key>
-	<string>https://example.com/wallpaper.mp4</string>
 	<key>icon must be symbol:&lt;name&gt; or image:&lt;file&gt;.png</key>
 	<string>иконка должна быть symbol:&lt;имя&gt; или image:&lt;файл&gt;.png</string>
-	<key>macOS (%@)</key>
-	<string>macOS (%@)</string>
-	<key>macOS can't play this video's format, so it shows up black.</key>
-	<string>macOS не проигрывает формат этого видео, поэтому оно чёрное.</string>
-	<key>macOS doesn't let apps show live video on the lock screen. So LiveWall sets one frame of the wallpaper as the regular macOS wallpaper: you see it on the lock screen and for a moment when switching Spaces. Pick the frame in a video's panel (by default it's the first one). Turn this off to get back the macOS wallpaper you had before.</key>
-	<string>macOS не даёт приложениям показывать живое видео на экране блокировки. Поэтому LiveWall ставит один кадр обоев обычными обоями macOS: его видно на экране блокировки и на мгновение при переключении рабочих столов. Кадр выбирается в панели видео (по умолчанию — первый). Если выключить, вернутся обои macOS, которые стояли раньше.</string>
-	<key>macOS hasn't allowed LiveWall to open at login yet.</key>
-	<string>macOS пока не разрешила открывать LiveWall при входе.</string>
-	<key>mp4 · mov · m4v · webm · mkv · png · jpg · heic · webp · gif</key>
-	<string>mp4 · mov · m4v · webm · mkv · png · jpg · heic · webp · gif</string>
-	<key>mp4 · mov · m4v · webm · mkv · png · jpg · heic · webp · gif — folders work too</key>
-	<string>mp4 · mov · m4v · webm · mkv · png · jpg · heic · webp · gif — папки тоже подходят</string>
 	<key>no such icon image</key>
 	<string>нет такой картинки для иконки</string>
 	<key>rotation failed</key>
@@ -1366,20 +972,8 @@
 	<string>эти обои сейчас конвертируются</string>
 	<key>turns must be 1, 2 or 3</key>
 	<string>поворотов должно быть 1, 2 или 3</string>
-	<key>yt-dlp and Deno are installed</key>
-	<string>yt-dlp и Deno установлены</string>
-	<key>yt-dlp is not installed.</key>
-	<string>yt-dlp не установлен.</string>
-	<key>yt-dlp stopped with code %ld.</key>
-	<string>yt-dlp завершился с кодом %ld.</string>
 	<key>Русский</key>
 	<string>Русский</string>
-	<key>“%@” is locked</key>
-	<string>Папка «%@» закрыта</string>
-	<key>“%@” was added without sound: macOS can't convert its sound track.</key>
-	<string>«%@» добавлено без звука: macOS не умеет конвертировать его звуковую дорожку.</string>
-	<key>“%@” was converted without sound: macOS can't convert its sound track.</key>
-	<string>«%@» сконвертировано без звука: macOS не умеет конвертировать его звуковую дорожку.</string>
 	<key>All Categories</key>
 	<string>Все категории</string>
 	<key>Abstract</key>
@@ -1448,10 +1042,6 @@
 	<string>Отбор по категории Мастерской</string>
 	<key>Sort Workshop results</key>
 	<string>Сортировка результатов в Мастерской</string>
-	<key>Download to</key>
-	<string>Загружать в</string>
-	<key>The folder downloads go to</key>
-	<string>Папка для загруженных обоев</string>
 	<key>Original Colors</key>
 	<string>Исходные цвета</string>
 	<key>macOS Accent</key>
@@ -1460,8 +1050,8 @@
 	<string>Тема LiveWall</string>
 	<key>Live Wallpaper Tint</key>
 	<string>Оттенок живых обоев</string>
-	<key>Applies to the desktop and stage preview only</key>
-	<string>Только для рабочего стола и предпросмотра в режиме сцены</string>
+	<key>On the desktop and in the large preview</key>
+	<string>На рабочем столе и в большом предпросмотре</string>
 	<key>Loading preview…</key>
 	<string>Загрузка предпросмотра…</string>
 	<key>Preview unavailable</key>
@@ -1470,24 +1060,14 @@
 	<string>Steam не удалось выполнить запрос к Мастерской. Попробуйте ещё раз.</string>
 	<key>No wallpapers</key>
 	<string>Нет обоев</string>
-	<key>%@ · as on all desktops</key>
-	<string>%@ · как на всех рабочих столах</string>
-	<key>%@ · frame at %@</key>
-	<string>%@ · кадр в %@</string>
 	<key>As the Others</key>
 	<string>Как на остальных</string>
-	<key>Same as the desktop</key>
-	<string>Как на рабочем столе</string>
 	<key>On Screen Now</key>
 	<string>Сейчас на экране</string>
 	<key>Workshop</key>
 	<string>Мастерская</string>
 	<key>next in %ld min</key>
 	<string>смена через %ld мин</string>
-	<key>The lock screen follows the desktop. Click to keep the picture it has now.</key>
-	<string>Экран блокировки повторяет рабочий стол. Нажмите, чтобы закрепить текущие обои.</string>
-	<key>The lock screen has its own wallpaper. Click to follow the desktop again.</key>
-	<string>На экране блокировки отдельные обои. Нажмите, чтобы он снова повторял рабочий стол.</string>
 	<key>This wallpaper has no sound</key>
 	<string>У этих обоев нет звука</string>
 	<key>Where the wallpapers you choose go</key>
@@ -1506,8 +1086,6 @@
 	<string>YouTube, Vimeo и другие сайты</string>
 	<key>Preview Wallpaper</key>
 	<string>Предпросмотр обоев</string>
-	<key>Desktops: %ld · Lock Screen</key>
-	<string>Рабочие столы: %ld · Экран блокировки</string>
 	<key>Steam can include approximate matches. Put words in quotes for an exact match.</key>
 	<string>Steam может показать похожие результаты. Заключите слова в кавычки для точного поиска.</string>
 	<key>Use quotes for exact matches</key>
@@ -1524,8 +1102,6 @@
 	<string>Эти обои уже поставлены в очередь загрузки в другую папку.</string>
 	<key>Cannot save Workshop wallpaper: {error}</key>
 	<string>Не удалось сохранить обои из Мастерской: {error}</string>
-	<key>Cannot save Workshop wallpaper.</key>
-	<string>Не удалось сохранить обои из Мастерской.</string>
 	<key>Import destination changed; try again.</key>
 	<string>Место импорта изменилось. Повторите попытку.</string>
 	<key>15 Minutes</key>
@@ -1558,5 +1134,923 @@
 	<string>Недопустимое время снимка обоев.</string>
 	<key>Scene snapshots cannot simulate more than 116 seconds.</key>
 	<string>При создании снимка сцены время симуляции не может превышать 116 секунд.</string>
+	<key>Check for Updates…</key>
+	<string>Проверить обновления…</string>
+	<key>Check for Updates</key>
+	<string>Проверить обновления</string>
+	<key>Check Now…</key>
+	<string>Проверить…</string>
+	<key>Automatically Check for Updates</key>
+	<string>Проверять обновления автоматически</string>
+	<key>Software Updates</key>
+	<string>Обновления приложения</string>
+	<key>Updates are not configured for this build.</key>
+	<string>В этой сборке обновления не настроены.</string>
+	<key>The updater is busy.</key>
+	<string>Уже выполняется проверка или обновление.</string>
+	<key>Install updates only after confirmation.</key>
+	<string>Установка только после подтверждения.</string>
+	<key>Check in the background without installing.</key>
+	<string>Проверка в фоне без установки.</string>
+	<key>Wallpapers: %ld</key>
+	<string>Обои: %ld</string>
+	<key>Add files to the library first, then add them to a playlist.</key>
+	<string>Сначала добавьте файлы в библиотеку, затем в плейлист.</string>
+	<key>Add to Playlist</key>
+	<string>Добавить в плейлист</string>
+	<key>Choose Default Wallpaper to change all desktops.</key>
+	<string>Чтобы изменить все рабочие столы, выберите «Обои по умолчанию».</string>
+	<key>Assign Playlist</key>
+	<string>Назначить плейлист</string>
+	<key>Choose an interval from 1 to 1440 minutes.</key>
+	<string>Выберите интервал от 1 до 1440 минут.</string>
+	<key>Delete Playlist…</key>
+	<string>Удалить плейлист…</string>
+	<key>Delete the playlist “%@”?</key>
+	<string>Удалить плейлист «%@»?</string>
+	<key>Drag wallpapers onto the playlist or use Add to Playlist.</key>
+	<string>Перетащите обои на плейлист или выберите «Добавить в плейлист».</string>
+	<key>Edit Playlist</key>
+	<string>Изменить плейлист</string>
+	<key>Edit Playlist…</key>
+	<string>Изменить плейлист…</string>
+	<key>Enter a playlist name of 1 to 128 characters.</key>
+	<string>Введите название плейлиста длиной от 1 до 128 символов.</string>
+	<key>Every %ld Minutes</key>
+	<string>Каждые %ld мин</string>
+	<key>Invalid playlist ID.</key>
+	<string>Недопустимый идентификатор плейлиста.</string>
+	<key>Manual</key>
+	<string>Вручную</string>
+	<key>Minutes</key>
+	<string>Минуты</string>
+	<key>Move Earlier in Playlist</key>
+	<string>Переместить выше в плейлисте</string>
+	<key>Move Later in Playlist</key>
+	<string>Переместить ниже в плейлисте</string>
+	<key>New Playlist</key>
+	<string>Новый плейлист</string>
+	<key>New Playlist…</key>
+	<string>Новый плейлист…</string>
+	<key>No playable wallpapers are available.</key>
+	<string>Нет доступных для воспроизведения обоев.</string>
+	<key>No such desktop.</key>
+	<string>Этот рабочий стол не существует.</string>
+	<key>No such playlist.</key>
+	<string>Плейлист не найден.</string>
+	<key>Playlist name</key>
+	<string>Название плейлиста</string>
+	<key>Playlists</key>
+	<string>Плейлисты</string>
+	<key>Remove from Playlist</key>
+	<string>Удалить из плейлиста</string>
+	<key>Rotate Automatically</key>
+	<string>Автосмена</string>
+	<key>Rotation Interval (minutes)</key>
+	<string>Интервал смены (мин)</string>
+	<key>The playlist changed. Try again.</key>
+	<string>Плейлист изменился. Повторите попытку.</string>
+	<key>The wallpapers stay in your library.</key>
+	<string>Обои останутся в библиотеке.</string>
+	<key>Unassign from %@</key>
+	<string>Снять назначение: %@</string>
+	<key>Unassign from Default</key>
+	<string>Снять назначение по умолчанию</string>
+	<key>Playlist name must contain 1–128 characters.</key>
+	<string>Название плейлиста должно содержать 1–128 символов.</string>
+	<key>Playlist interval must be between 1 and 1440 minutes.</key>
+	<string>Интервал плейлиста должен быть от 1 до 1440 минут.</string>
+	<key>Playlist contains a missing wallpaper.</key>
+	<string>В плейлисте есть отсутствующие обои.</string>
+	<key>Playlist has too many wallpapers.</key>
+	<string>В плейлисте слишком много обоев.</string>
+	<key>Playlist library has too many wallpaper memberships.</key>
+	<string>В библиотеке слишком много связанных с плейлистами обоев.</string>
+	<key>Too many playlists.</key>
+	<string>Слишком много плейлистов.</string>
+	<key>In Use</key>
+	<string>Используется</string>
+	<key>Not in Use</key>
+	<string>Не используется</string>
+	<key>Every Minute</key>
+	<string>Каждую минуту</string>
+	<key>The wallpaper changed or is no longer available. Try again.</key>
+	<string>Обои изменились или больше недоступны. Повторите попытку.</string>
+	<key>Wallpaper name</key>
+	<string>Название обоев</string>
+	<key>Center Reveal</key>
+	<string>Появление из центра</string>
+	<key>Except Finder and LiveWall.</key>
+	<string>Кроме Finder и LiveWall.</string>
+	<key>For desktops without an assigned playlist</key>
+	<string>Для столов без назначенного плейлиста</string>
+	<key>Off by default. Applies to Workshop searches.</key>
+	<string>По умолчанию выключено. Применяется к поиску в Мастерской.</string>
+	<key>Outer Reveal</key>
+	<string>Появление снаружи</string>
+	<key>Pause Rules</key>
+	<string>Правила паузы</string>
+	<key>Random Reveal Point</key>
+	<string>Появление из случайной точки</string>
+	<key>For all apps. Rules for single apps are below.</key>
+	<string>Для всех приложений. Правила для отдельных приложений ниже.</string>
+	<key>Screen lock and display sleep still stop playback.</key>
+	<string>Блокировка экрана и сон дисплея всегда останавливают воспроизведение.</string>
+	<key>Show Mature Workshop Results</key>
+	<string>Показывать материалы 18+ в Мастерской</string>
+	<key>Simple Fade</key>
+	<string>Простое растворение</string>
+	<key>Steam Workshop</key>
+	<string>Мастерская Steam</string>
+	<key>Tint Library Window</key>
+	<string>Тонировать окно библиотеки</string>
+	<key>Uses colors of the active wallpaper behind the library.</key>
+	<string>Использует цвета текущих обоев для фона библиотеки.</string>
+	<key>When Another App Is Focused</key>
+	<string>Когда активно другое приложение</string>
+	<key>When Low Power Mode Is On</key>
+	<string>При включённом режиме энергосбережения</string>
+	<key>Wipe Down</key>
+	<string>Шторка вниз</string>
+	<key>Wipe Left</key>
+	<string>Шторка влево</string>
+	<key>Wipe Right</key>
+	<string>Шторка вправо</string>
+	<key>Wipe Up</key>
+	<string>Шторка вверх</string>
+	<key>Add Rule</key>
+	<string>Добавить правило</string>
+	<key>Adding an existing app changes its rule.</key>
+	<string>Повторное добавление меняет правило приложения.</string>
+	<key>Application Rules</key>
+	<string>Правила приложений</string>
+	<key>Choose Running App…</key>
+	<string>Выбрать запущенное приложение…</string>
+	<key>No application rules</key>
+	<string>Нет правил приложений</string>
+	<key>Pause Condition</key>
+	<string>Условие паузы</string>
+	<key>Refresh</key>
+	<string>Обновить</string>
+	<key>Refresh Running Apps</key>
+	<string>Обновить список запущенных приложений</string>
+	<key>Remove rule for %@</key>
+	<string>Удалить правило для %@</string>
+	<key>Running App</key>
+	<string>Запущенное приложение</string>
+	<key>When Frontmost</key>
+	<string>На переднем плане</string>
+	<key>While Running</key>
+	<string>Пока запущено</string>
+	<key>Menu…</key>
+	<string>Меню…</string>
+	<key>%@ · %ld of %ld</key>
+	<string>%@ · %ld из %ld</string>
+	<key>A day can have at most 1440 parts.</key>
+	<string>В сутках может быть не больше 1440 частей.</string>
+	<key>A scheduled wallpaper must belong to its playlist.</key>
+	<string>Запланированные обои должны входить в плейлист.</string>
+	<key>Add Part</key>
+	<string>Добавить часть</string>
+	<key>Add Wallpaper to Playlist</key>
+	<string>Добавить обои в плейлист</string>
+	<key>Add Wallpapers…</key>
+	<string>Добавить обои…</string>
+	<key>Add library wallpapers to schedule the day.</key>
+	<string>Добавьте обои из библиотеки, чтобы составить расписание дня.</string>
+	<key>Added</key>
+	<string>Добавлено</string>
+	<key>On a day without a wallpaper the current one of the playlist stays.</key>
+	<string>В день без обоев остаются текущие обои плейлиста.</string>
+	<key>Any Direction</key>
+	<string>Любое направление</string>
+	<key>Assign…</key>
+	<string>Назначить…</string>
+	<key>Shuffled</key>
+	<string>Вперемешку</string>
+	<key>Automatic Rotation Paused</key>
+	<string>Автосмена приостановлена</string>
+	<key>Bottom</key>
+	<string>Снизу</string>
+	<key>Cannot save imported wallpaper files.</key>
+	<string>Не удалось сохранить импортированные файлы обоев.</string>
+	<key>Change Even While Paused</key>
+	<string>Менять даже при паузе</string>
+	<key>Choose a transition for the playlist or the general one, not both.</key>
+	<string>Выберите переход плейлиста или общий переход, но не оба сразу.</string>
+	<key>Choose a playlist transition.</key>
+	<string>Выберите переход для плейлиста.</string>
+	<key>Choose an existing wallpaper from your library.</key>
+	<string>Выберите существующие обои из библиотеки.</string>
+	<key>Daily schedule must start at midnight with increasing minute boundaries.</key>
+	<string>Суточное расписание должно начинаться в полночь, с последовательно возрастающим временем начала.</string>
+	<key>Daily schedule slot IDs must be unique.</key>
+	<string>Идентификаторы сегментов суточного расписания должны быть уникальными.</string>
+	<key>Daily schedule supports at most 1440 slots.</key>
+	<string>В суточном расписании может быть не более 1440 сегментов.</string>
+	<key>Days of Week</key>
+	<string>Дни недели</string>
+	<key>Default Transition</key>
+	<string>Переход по умолчанию</string>
+	<key>Divide Day Equally</key>
+	<string>Разделить день поровну</string>
+	<key>Duration (milliseconds)</key>
+	<string>Длительность (миллисекунды)</string>
+	<key>Each part lasts until the next one starts, the last one until midnight.</key>
+	<string>Каждая часть длится до начала следующей, последняя до полуночи.</string>
+	<key>Enable mature Workshop results in Settings first.</key>
+	<string>Сначала разрешите материалы для взрослых в настройках Мастерской.</string>
+	<key>Enter a transition duration from 0 to 3600000 milliseconds.</key>
+	<string>Введите длительность перехода от 0 до 3600000 миллисекунд.</string>
+	<key>Enter a time between the starts of the parts before and after, for example 07:30.</key>
+	<string>Введите время между началом предыдущей и следующей части, например 07:30.</string>
+	<key>Some of these wallpapers are no longer in the library.</key>
+	<string>Некоторых из этих обоев уже нет в библиотеке.</string>
+	<key>This wallpaper is already in the library.</key>
+	<string>Эти обои уже есть в библиотеке.</string>
+	<key>Enter a wallpaper name of 1 to 512 printable characters.</key>
+	<string>Введите название обоев длиной от 1 до 512 печатных символов.</string>
+	<key>Finish recording the shortcut before saving.</key>
+	<string>Завершите запись сочетания клавиш перед сохранением.</string>
+	<key>Fri</key>
+	<string>Пт</string>
+	<key>Friday</key>
+	<string>Пятница</string>
+	<key>Import source changed; try again.</key>
+	<string>Источник импорта изменился. Повторите попытку.</string>
+	<key>Invalid playlist shortcut.</key>
+	<string>Недопустимое сочетание клавиш плейлиста.</string>
+	<key>Invalid schedule slot ID.</key>
+	<string>Недопустимый идентификатор сегмента расписания.</string>
+	<key>Left</key>
+	<string>Слева</string>
+	<key>LiveWall storage cannot be imported again. Use the existing wallpaper instead.</key>
+	<string>Данные хранилища LiveWall нельзя импортировать повторно. Используйте существующие обои.</string>
+	<key>Milliseconds</key>
+	<string>Миллисекунды</string>
+	<key>Mon</key>
+	<string>Пн</string>
+	<key>Monday</key>
+	<string>Понедельник</string>
+	<key>Name</key>
+	<string>Название</string>
+	<key>Next: %@</key>
+	<string>Далее: %@</string>
+	<key>No Transition</key>
+	<string>Без перехода</string>
+	<key>No Wallpaper</key>
+	<string>Нет обоев</string>
+	<key>No wallpaper scheduled</key>
+	<string>Обои не запланированы</string>
+	<key>Now Playing</key>
+	<string>Сейчас играет</string>
+	<key>Outer</key>
+	<string>Снаружи</string>
+	<key>Playlist</key>
+	<string>Плейлист</string>
+	<key>Playlist Shortcut</key>
+	<string>Сочетание клавиш плейлиста</string>
+	<key>Playlist Transition</key>
+	<string>Переход плейлиста</string>
+	<key>Playlist library has too many daily schedule slots.</key>
+	<string>В библиотеке плейлистов слишком много сегментов суточного расписания.</string>
+	<key>Private Playlist Locked</key>
+	<string>Приватный плейлист заблокирован</string>
+	<key>Remove Part</key>
+	<string>Удалить часть</string>
+	<key>Right</key>
+	<string>Справа</string>
+	<key>The wallpaper changes after this time, in the order of the playlist or shuffled.</key>
+	<string>Обои меняются через это время, по порядку плейлиста или вперемешку.</string>
+	<key>Sat</key>
+	<string>Сб</string>
+	<key>Saturday</key>
+	<string>Суббота</string>
+	<key>Schedule</key>
+	<string>Расписание</string>
+	<key>Set or clear the playlist shortcut, not both.</key>
+	<string>Назначьте или удалите сочетание клавиш плейлиста, но не оба одновременно.</string>
+	<key>Simple</key>
+	<string>Простой</string>
+	<key>Size</key>
+	<string>Размер</string>
+	<key>Start Time</key>
+	<string>Время начала</string>
+	<key>Start from First Wallpaper</key>
+	<string>Начинать с первых обоев</string>
+	<key>Stop Playlist</key>
+	<string>Остановить плейлист</string>
+	<key>Sun</key>
+	<string>Вс</string>
+	<key>Sunday</key>
+	<string>Воскресенье</string>
+	<key>There are no other visible wallpapers to add.</key>
+	<string>Нет других доступных обоев для добавления.</string>
+	<key>This shortcut is already assigned. Choose another.</key>
+	<string>Это сочетание клавиш уже назначено. Выберите другое.</string>
+	<key>Thu</key>
+	<string>Чт</string>
+	<key>Thursday</key>
+	<string>Четверг</string>
+	<key>Time of Day</key>
+	<string>Время суток</string>
+	<key>Timer</key>
+	<string>Таймер</string>
+	<key>Top</key>
+	<string>Сверху</string>
+	<key>Tue</key>
+	<string>Вт</string>
+	<key>Tuesday</key>
+	<string>Вторник</string>
+	<key>Type</key>
+	<string>Тип</string>
+	<key>Use Global Transition</key>
+	<string>Использовать общий переход</string>
+	<key>Use Previous and Next to change wallpapers manually.</key>
+	<string>Меняйте обои кнопками «Предыдущие» и «Следующие».</string>
+	<key>Wait Until Video Ends</key>
+	<string>Дождаться окончания видео</string>
+	<key>Waiting for video to finish</key>
+	<string>Ожидание окончания видео</string>
+	<key>Wed</key>
+	<string>Ср</string>
+	<key>Wednesday</key>
+	<string>Среда</string>
+	<key>Storage state changed. Review the current plan again.</key>
+	<string>Состояние хранилища изменилось. Проверьте текущий план снова.</string>
+	<key>Unlock private folders before moving storage.</key>
+	<string>Перед переносом хранилища разблокируйте приватные папки.</string>
+	<key>%@ bytes</key>
+	<string>%@ байт</string>
+	<key>New storage: %@</key>
+	<string>Новое хранилище: %@</string>
+	<key>Files to move: %@</key>
+	<string>Объём файлов: %@</string>
+	<key>Available space: %@</key>
+	<string>Свободное место: %@</string>
+	<key>Old storage retained as a backup: %@</key>
+	<string>Старое хранилище останется резервной копией: %@</string>
+	<key>Choose a destination to review the move. No files change until confirmation.</key>
+	<string>Выберите назначение, чтобы проверить план переноса. Без подтверждения файлы не изменятся.</string>
+	<key>Checking storage and available space…</key>
+	<string>Проверка хранилища и свободного места…</string>
+	<key>Moving files…</key>
+	<string>Перенос файлов…</string>
+	<key>Moving files: %@ of %@</key>
+	<string>Перенос файлов: %@ из %@</string>
+	<key>Storage move cancelled. Original storage is unchanged.</key>
+	<string>Перенос отменён. Исходное хранилище не изменилось.</string>
+	<key>Storage move failed. Original storage is retained.</key>
+	<string>Не удалось перенести хранилище. Исходное хранилище сохранено.</string>
+	<key>Storage move failed: %@</key>
+	<string>Не удалось перенести хранилище: %@</string>
+	<key>Storage move completed. Quit and reopen LiveWall to finish. Old storage is retained as a backup.</key>
+	<string>Перенос завершён. Закройте и снова откройте LiveWall. Старое хранилище сохранено как резервная копия.</string>
+	<key>Storage needs recovery. Reconnect the storage volume if disconnected and reopen LiveWall. Do not delete the old storage.</key>
+	<string>Хранилище требует восстановления. Если том отключён, подключите его и снова откройте LiveWall. Не удаляйте старое хранилище.</string>
+	<key>Storage status is unavailable.</key>
+	<string>Состояние хранилища недоступно.</string>
+	<key>Review &amp; Move…</key>
+	<string>Проверить и перенести…</string>
+	<key>Cancel Move</key>
+	<string>Отменить перенос</string>
+	<key>Choose the parent folder. LiveWall creates a new dedicated storage folder only after confirmation.</key>
+	<string>Выберите родительскую папку. LiveWall создаст отдельную папку хранилища только после подтверждения.</string>
+	<key>Move LiveWall Library?</key>
+	<string>Перенести библиотеку LiveWall?</string>
+	<key>Keep the old storage as a backup. LiveWall must be reopened after the move.</key>
+	<string>Сохраните старое хранилище как резервную копию. После переноса потребуется снова открыть LiveWall.</string>
+	<key>Move Library</key>
+	<string>Перенести библиотеку</string>
+	<key>Quit and reopen LiveWall?</key>
+	<string>Закрыть и снова открыть LiveWall?</string>
+	<key>Open LiveWall again to finish moving storage. Keep the old storage as a backup.</key>
+	<string>Снова откройте LiveWall, чтобы завершить перенос. Сохраните старое хранилище как резервную копию.</string>
+	<key>Linked file</key>
+	<string>Файл по ссылке</string>
+	<key>Checking original…</key>
+	<string>Проверка оригинала…</string>
+	<key>Original unavailable</key>
+	<string>Оригинал недоступен</string>
+	<key>Relink…</key>
+	<string>Указать файл…</string>
+	<key>Copy into LiveWall…</key>
+	<string>Скопировать в LiveWall…</string>
+	<key>Choose the original or replacement file. LiveWall never writes to the original.</key>
+	<string>Выберите оригинал или заменяющий файл. LiveWall не изменяет оригинал.</string>
+	<key>Copy the File into LiveWall?</key>
+	<string>Скопировать файл в LiveWall?</string>
+	<key>Only a copy can be kept in a private folder. Copy the file into LiveWall first, then move the wallpaper. The original file stays where it is.</key>
+	<string>В приватной папке можно хранить только копию. Сначала скопируйте файл в LiveWall, затем перенесите обои. Исходный файл останется на месте.</string>
+	<key>LiveWall gets a copy of its own, and the original file stays where it is. A copy is needed to rotate or optimize the wallpaper and to keep it in a private folder.</key>
+	<string>У LiveWall будет своя копия, а исходный файл останется на месте. Копия нужна, чтобы повернуть или оптимизировать обои и чтобы хранить их в приватной папке.</string>
+	<key>Copy into LiveWall</key>
+	<string>Скопировать в LiveWall</string>
+	<key>The wallpaper leaves the library. Your file is not deleted.</key>
+	<string>Обои исчезнут из библиотеки. Ваш файл не удалится.</string>
+	<key>Off: new images, GIFs and videos stay where they are, and LiveWall only links to them. Turn copying on to add scenes and web pages or to use private folders. Downloads are always kept by LiveWall.</key>
+	<string>Выкл.: новые картинки, GIF и видео остаются на своих местах, LiveWall только ссылается на них. Чтобы добавлять сцены и веб-страницы или пользоваться приватными папками, включите копирование. Скачанное LiveWall всегда хранит у себя.</string>
+	<key>Off: LiveWall links to images, GIFs and videos instead of copying them.</key>
+	<string>Выкл.: LiveWall ссылается на картинки, GIF и видео, а не копирует их.</string>
+	<key>A wallpaper file is missing or cannot be moved safely.</key>
+	<string>Файл обоев пропал, или его нельзя безопасно перенести.</string>
+	<key>This is the preview of the author. Enter a time from 0 to 116 seconds and generate a picture of the scene itself.</key>
+	<string>Пока показана картинка автора. Введите время от 0 до 116 секунд и создайте кадр самой сцены.</string>
+	<key>Cannot prepare or verify the new library storage. The original library remains intact.</key>
+	<string>Не удалось подготовить или проверить новое хранилище. Исходная библиотека не изменена.</string>
+	<key>Choose an existing folder outside LiveWall storage.</key>
+	<string>Выберите существующую папку вне хранилища LiveWall.</string>
+	<key>Could not generate the scene still. Try again.</key>
+	<string>Не удалось создать кадр сцены. Повторите попытку.</string>
+	<key>Could not sample GIF frames. The first frame can still be used.</key>
+	<string>Не удалось получить кадры GIF. Можно использовать первый кадр.</string>
+	<key>Could not sample this frame. Choose another time.</key>
+	<string>Не удалось получить этот кадр. Выберите другое время.</string>
+	<key>Other users could open this folder. Choose one that only you can use.</key>
+	<string>Эту папку могут открыть другие пользователи. Выберите папку, доступную только вам.</string>
+	<key>Turn on “Copy Added Files into Library” to add files of this kind.</key>
+	<string>Чтобы добавлять такие файлы, включите «Копировать файлы в библиотеку».</string>
+	<key>Enter another time from 0 to 116 seconds for a different picture.</key>
+	<string>Для другого кадра введите другое время от 0 до 116 секунд.</string>
+	<key>Enter a scene time from 0 to 116 seconds.</key>
+	<string>Введите время сцены от 0 до 116 секунд.</string>
+	<key>Frame at %@</key>
+	<string>Кадр в %@</string>
+	<key>Generate Still</key>
+	<string>Создать кадр</string>
+	<key>Generating scene still…</key>
+	<string>Создание кадра сцены…</string>
+	<key>Library storage changed; plan the move again.</key>
+	<string>Хранилище библиотеки изменилось. Составьте план переноса заново.</string>
+	<key>Copy the file into LiveWall before optimizing the wallpaper.</key>
+	<string>Перед оптимизацией обоев скопируйте файл в LiveWall.</string>
+	<key>Copy the file into LiveWall before rotating the wallpaper.</key>
+	<string>Перед поворотом обоев скопируйте файл в LiveWall.</string>
+	<key>Copy the file into LiveWall before moving the wallpaper into a private folder.</key>
+	<string>Перед переносом обоев в приватную папку скопируйте файл в LiveWall.</string>
+	<key>This wallpaper has no settings of its own</key>
+	<string>У этих обоев нет своих настроек</string>
+	<key>Not enough free space to copy the library and retain the original.</key>
+	<string>Недостаточно места для копии библиотеки с сохранением оригинала.</string>
+	<key>Preview frame</key>
+	<string>Предпросмотр кадра</string>
+	<key>Preview image</key>
+	<string>Изображение предпросмотра</string>
+	<key>The original file is missing or has changed. Choose it again with “Relink…”.</key>
+	<string>Исходный файл пропал или изменился. Выберите его заново: «Указать файл…».</string>
+	<key>Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else.</key>
+	<string>По ссылке можно добавить только картинки, GIF и видео. Для остального включите «Копировать файлы в библиотеку».</string>
+	<key>Reset Wallpaper Settings</key>
+	<string>Сбросить настройки обоев</string>
+	<key>Sampling GIF frames…</key>
+	<string>Получение кадров GIF…</string>
+	<key>Sampling frame…</key>
+	<string>Получение кадра…</string>
+	<key>Seconds</key>
+	<string>Секунды</string>
+	<key>Part of the Day</key>
+	<string>Часть дня</string>
+	<key>Click a part of the day to change it</key>
+	<string>Нажмите на часть дня, чтобы изменить её</string>
+	<key>Still at %@</key>
+	<string>Кадр в %@</string>
+	<key>Still ready</key>
+	<string>Кадр готов</string>
+	<key>Storage migration cancelled. The original library remains intact.</key>
+	<string>Перенос хранилища отменён. Исходная библиотека не изменена.</string>
+	<key>Storage migration is in progress.</key>
+	<string>Перенос хранилища уже выполняется.</string>
+	<key>The library is too large to be moved.</key>
+	<string>Библиотека слишком велика для переноса.</string>
+	<key>Video frame selection is unavailable for this wallpaper.</key>
+	<string>Выбор кадра видео для этих обоев недоступен.</string>
+	<key>The wallpaper file is not where LiveWall keeps it.</key>
+	<string>Файл обоев лежит не там, где его хранит LiveWall.</string>
+	<key>next in %ld d %ld h</key>
+	<string>смена через %ld д %ld ч</string>
+	<key>next in %ld h %ld min</key>
+	<string>смена через %ld ч %ld мин</string>
+	<key>The wallpaper file is missing or is no longer safe to access.</key>
+	<string>Файл обоев отсутствует или больше не доступен для безопасного использования.</string>
+	<key>Another file is still being copied. Wait until it is finished.</key>
+	<string>Ещё копируется другой файл. Дождитесь окончания.</string>
+	<key>The file could not be copied now. Try again.</key>
+	<string>Сейчас не удалось скопировать файл. Попробуйте ещё раз.</string>
+	<key>Cannot copy this wallpaper type.</key>
+	<string>Этот тип обоев нельзя скопировать.</string>
+	<key>Cannot save the downloaded wallpaper.</key>
+	<string>Не удалось сохранить загруженные обои.</string>
+	<key>Cannot read the author properties.</key>
+	<string>Не удалось прочитать авторские параметры.</string>
+	<key>Cannot save imported image.</key>
+	<string>Не удалось сохранить импортированное изображение.</string>
+	<key>Cannot save the current library; no migration started.</key>
+	<string>Не удалось сохранить текущую библиотеку. Перенос не начат.</string>
+	<key>Cannot save the imported image.</key>
+	<string>Не удалось сохранить импортированное изображение.</string>
+	<key>Cannot save the updated library.</key>
+	<string>Не удалось сохранить обновлённую библиотеку.</string>
+	<key>Cannot check the library.</key>
+	<string>Не удалось проверить библиотеку.</string>
+	<key>To add an image, open this tab for a wallpaper that is not in a private folder.</key>
+	<string>Чтобы добавить изображение, откройте эту вкладку у обоев не из приватной папки.</string>
+	<key>Choose Other Image…</key>
+	<string>Выбрать другое изображение…</string>
+	<key>Choose a supported still image.</key>
+	<string>Выберите поддерживаемое статичное изображение.</string>
+	<key>The folder with the wallpapers is not available.</key>
+	<string>Папка с обоями недоступна.</string>
+	<key>Confirm the copy into LiveWall. The original file stays where it is.</key>
+	<string>Подтвердите копирование в LiveWall. Исходный файл останется на месте.</string>
+	<key>Turn on “Copy Added Files into Library” to add files to a private folder.</key>
+	<string>Чтобы добавлять файлы в приватную папку, включите «Копировать файлы в библиотеку».</string>
+	<key>Importing image…</key>
+	<string>Импорт изображения…</string>
+	<key>Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.</key>
+	<string>Библиотеку заняла другая копия LiveWall. Закройте и снова откройте LiveWall.</string>
+	<key>Lock screen selection changed; import cancelled.</key>
+	<string>Обои экрана блокировки изменились. Импорт отменён.</string>
+	<key>Copy the file into LiveWall before changing the wallpaper or moving it into a private folder.</key>
+	<string>Перед изменением обоев или переносом в приватную папку скопируйте файл в LiveWall.</string>
+	<key>There is no move to cancel.</key>
+	<string>Отменять нечего: перенос не идёт.</string>
+	<key>No wallpaper was saved.</key>
+	<string>Обои не были сохранены.</string>
+	<key>Review the storage plan and confirm the move.</key>
+	<string>Проверьте план переноса хранилища и подтвердите перемещение.</string>
+	<key>Select a valid frame within the wallpaper duration.</key>
+	<string>Выберите допустимый кадр в пределах длительности обоев.</string>
+	<key>Select one file of the same wallpaper type.</key>
+	<string>Выберите один файл того же типа обоев.</string>
+	<key>The move could not be finished. Quit and reopen LiveWall. Both folders with the files are still there.</key>
+	<string>Не удалось завершить перенос. Закройте и снова откройте LiveWall. Обе папки с файлами на месте.</string>
+	<key>Storage copying was interrupted; the original library was retained.</key>
+	<string>Копирование хранилища прервано. Исходная библиотека сохранена.</string>
+	<key>Storage migration cancelled; the original library was retained.</key>
+	<string>Перенос хранилища отменён. Исходная библиотека сохранена.</string>
+	<key>Storage migration failed.</key>
+	<string>Не удалось перенести хранилище.</string>
+	<key>Storage migration is in progress or requires restarting LiveWall.</key>
+	<string>Перенос хранилища выполняется или требует перезапуска LiveWall.</string>
+	<key>Storage operation is unavailable while private folders are locked.</key>
+	<string>Операция с хранилищем недоступна, пока приватные папки заблокированы.</string>
+	<key>The library is in use. Try again.</key>
+	<string>Библиотека занята. Попробуйте ещё раз.</string>
+	<key>Storage plan closed because private folders locked.</key>
+	<string>План переноса закрыт из-за блокировки приватных папок.</string>
+	<key>Storage planning was interrupted.</key>
+	<string>Подготовка плана переноса прервана.</string>
+	<key>The new folder could not be checked. The library stays where it was.</key>
+	<string>Не удалось проверить новую папку. Библиотека осталась на прежнем месте.</string>
+	<key>The selected file is not a supported playable source.</key>
+	<string>Выбранный файл не поддерживается для воспроизведения.</string>
+	<key>The storage plan expired or the library changed. Review a new plan.</key>
+	<string>Срок плана переноса истёк или библиотека изменилась. Проверьте новый план.</string>
+	<key>The file of this wallpaper is already in LiveWall.</key>
+	<string>Файл этих обоев уже в LiveWall.</string>
+	<key>Unavailable</key>
+	<string>Недоступно</string>
+	<key>Unlock private folders before moving the library.</key>
+	<string>Разблокируйте приватные папки перед переносом библиотеки.</string>
+	<key>Wait for imports, downloads, conversion, and previews to finish before moving storage.</key>
+	<string>Перед переносом хранилища дождитесь завершения импорта, загрузок, преобразования и предпросмотра.</string>
+	<key>Wallpaper changed; choose the frame again.</key>
+	<string>Обои изменились. Выберите кадр заново.</string>
+	<key>Wallpaper changed; try again.</key>
+	<string>Обои изменились. Повторите попытку.</string>
+	<key>Wallpaper media is unavailable.</key>
+	<string>Файлы обоев недоступны.</string>
+	<key>The wallpaper setting changed; try again.</key>
+	<string>Настройка обоев изменилась. Повторите попытку.</string>
+	<key>The folder with the wallpapers is not available now. Quit and reopen LiveWall.</key>
+	<string>Папка с обоями сейчас недоступна. Закройте и снова откройте LiveWall.</string>
+	<key>LiveWall 2.3.0 and older do not know linked files or a moved library, and could change your original files. Before you go back to such a version, copy all linked files into LiveWall.</key>
+	<string>LiveWall 2.3.0 и старее не знает файлов по ссылке и перенесённой библиотеки и может изменить ваши исходные файлы. Перед возвратом к такой версии скопируйте все файлы по ссылке в LiveWall.</string>
+	<key>Link to Files Instead of Copying Them?</key>
+	<string>Ссылаться на файлы, а не копировать их?</string>
+	<key>Link to Files</key>
+	<string>Ссылаться на файлы</string>
+	<key>It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.</key>
+	<string>Не удалось проверить, сохранилось ли изменение. Закройте и снова откройте LiveWall. Файлы на месте.</string>
+	<key>Changes waiting to be saved.</key>
+	<string>Изменения ожидают сохранения.</string>
+	<key>All changes saved</key>
+	<string>Все изменения сохранены</string>
+	<key>Retry Save</key>
+	<string>Повторить сохранение</string>
+	<key>Save status is unavailable.</key>
+	<string>Состояние сохранения недоступно.</string>
+	<key>Use Current Wallpaper</key>
+	<string>Использовать текущие обои</string>
+	<key>Choose a wallpaper first.</key>
+	<string>Сначала выберите обои.</string>
+	<key>Current Wallpaper Volume</key>
+	<string>Громкость текущих обоев</string>
+	<key>Assign playlist to</key>
+	<string>Назначить плейлист на</string>
+	<key>No visible playable wallpaper with audio.</key>
+	<string>Нет доступных воспроизводимых обоев со звуком.</string>
+	<key>Private playlist (locked)</key>
+	<string>Приватный плейлист (заблокирован)</string>
+	<key>No local playlist (uses default)</key>
+	<string>Нет отдельного плейлиста (по умолчанию)</string>
+	<key>No playlist</key>
+	<string>Без плейлиста</string>
+	<key>Shuffle the Library</key>
+	<string>Случайный порядок в библиотеке</string>
+	<key>Unlock private folders to change this playlist.</key>
+	<string>Разблокируйте приватные папки, чтобы изменить этот плейлист.</string>
+	<key>Shuffle is available for timer playlists only.</key>
+	<string>Случайный порядок доступен только для плейлистов по таймеру.</string>
+	<key>The wallpaper or playlist changed. Choose again.</key>
+	<string>Обои или плейлист изменились. Выберите снова.</string>
+	<key>All Folders</key>
+	<string>Все папки</string>
+	<key>Cannot save the removal; all wallpaper files and library entries were retained.</key>
+	<string>Не удалось сохранить удаление. Все файлы обоев и записи библиотеки сохранены.</string>
+	<key>Cannot save the wallpaper setting; the previous setting was retained.</key>
+	<string>Не удалось сохранить настройку обоев. Прежняя настройка сохранена.</string>
+	<key>Changes could not be saved. Retry saving before closing LiveWall.</key>
+	<string>Не удалось сохранить изменения. Повторите сохранение перед закрытием LiveWall.</string>
+	<key>Click to sort</key>
+	<string>Нажмите для сортировки</string>
+	<key>Drag the border between two wallpapers. For exact times use Edit Playlist.</key>
+	<string>Перетащите границу между обоями. Точное время задаётся в окне «Изменить плейлист…».</string>
+	<key>Filter by folder</key>
+	<string>Фильтровать по папке</string>
+	<key>Local time: %@</key>
+	<string>Местное время: %@</string>
+	<key>Lock screen selection changed; try again.</key>
+	<string>Назначение экрана блокировки изменилось. Повторите попытку.</string>
+	<key>Too many parts for pictures. For exact times use Edit Playlist.</key>
+	<string>Частей слишком много для картинок. Точное время задаётся в окне «Изменить плейлист…».</string>
+	<key>Playlist order is fixed</key>
+	<string>Порядок плейлиста фиксирован</string>
+	<key>Removed from the library, but some of the files could not be deleted.</key>
+	<string>Удалено из библиотеки, но часть файлов удалить не удалось.</string>
+	<key>Retry Saving</key>
+	<string>Повторить сохранение</string>
+	<key>Starts at %@</key>
+	<string>Начало: %@</string>
+	<key>Size (Largest)</key>
+	<string>Размер (сначала большие)</string>
+	<key>Size (Smallest)</key>
+	<string>Размер (сначала маленькие)</string>
+	<key>Today</key>
+	<string>Сегодня</string>
+	<key>Wallpapers: %ld · Files: %@ · Unknown size: %ld</key>
+	<string>Обои: %ld · Файлы: %@ · Размер неизвестен: %ld</string>
+	<key>Wallpapers: %ld · Size of files unknown</key>
+	<string>Обои: %ld · Размер файлов неизвестен</string>
+	<key>Wallpapers: %ld · Files: %@</key>
+	<string>Обои: %ld · Файлы: %@</string>
+	<key>%@ KB</key>
+	<string>%@ КБ</string>
+	<key>%@ MB</key>
+	<string>%@ МБ</string>
+	<key>%@ GB</key>
+	<string>%@ ГБ</string>
+	<key>%@ MB/s</key>
+	<string>%@ МБ/с</string>
+	<key>%@ fps</key>
+	<string>%@ кадр/с</string>
+	<key>ms</key>
+	<string>мс</string>
+	<key>The wallpaper changed during the conversion. The original file was kept.</key>
+	<string>Обои изменились во время преобразования. Исходный файл остался.</string>
+	<key>Cannot save the converted wallpaper. The original file was kept.</key>
+	<string>Не удалось сохранить преобразованные обои. Исходный файл остался.</string>
+	<key>It is not certain that the wallpapers are hidden now. Quit and reopen LiveWall to finish. Your files are still there.</key>
+	<string>Не удалось проверить, скрыты ли обои. Закройте и снова откройте LiveWall, чтобы закончить. Файлы на месте.</string>
+	<key>Wait for imports and wallpaper changes to finish. The privacy change was not applied.</key>
+	<string>Дождитесь завершения импорта и изменения обоев. Настройка приватности не была применена.</string>
+	<key>The files could not be moved safely, so nothing was changed.</key>
+	<string>Не удалось безопасно перенести файлы, поэтому ничего не изменено.</string>
+	<key>The folder was not changed, because macOS may still show one of these wallpapers. Choose another wallpaper and try again.</key>
+	<string>Папка не изменена: macOS, возможно, ещё показывает обои из неё. Выберите другие обои и попробуйте ещё раз.</string>
+	<key>Cannot move wallpaper files; the previous library was retained.</key>
+	<string>Не удалось переместить файлы обоев. Предыдущая библиотека сохранена.</string>
+	<key>Cannot save the folder change; the previous library was retained.</key>
+	<string>Не удалось сохранить изменение папки. Предыдущая библиотека сохранена.</string>
+	<key>Recovery required</key>
+	<string>Требуется восстановление</string>
+	<key>Ready to update.</key>
+	<string>Готово к обновлению.</string>
+	<key>Save your changes before installing an update.</key>
+	<string>Сохраните изменения перед установкой обновления.</string>
+	<key>Resolve storage recovery before installing an update.</key>
+	<string>Завершите восстановление хранилища перед установкой обновления.</string>
+	<key>Finish active operations before installing an update.</key>
+	<string>Дождитесь завершения активных операций перед установкой обновления.</string>
+	<key>LiveWall is installing an update and will reopen by itself. If this takes longer than a minute, quit and reopen LiveWall.</key>
+	<string>LiveWall устанавливает обновление и сам откроется снова. Если это длится больше минуты, закройте и откройте LiveWall.</string>
+	<key>● Update Available…</key>
+	<string>● Доступно обновление…</string>
+	<key>Ready to Install</key>
+	<string>Готово к установке</string>
+	<key>The update is downloaded and checked. LiveWall will reopen by itself.</key>
+	<string>Обновление скачано и проверено. LiveWall сам откроется снова.</string>
+	<key>An earlier update was cancelled. Check for updates again to install it.</key>
+	<string>Прошлое обновление отменено. Чтобы установить его, проверьте обновления ещё раз.</string>
+	<key>The update could not be verified. Try again later.</key>
+	<string>Не удалось проверить обновление. Попробуйте позже.</string>
+	<key>Cancel Update</key>
+	<string>Отменить обновление</string>
+	<key>Install and Relaunch</key>
+	<string>Установить и перезапустить</string>
+	<key>Update Status</key>
+	<string>Состояние обновления</string>
+	<key>Missing update owner lock.</key>
+	<string>Отсутствует блокировка владельца обновления.</string>
+	<key>This action is unavailable in the isolated update test.</key>
+	<string>Это действие недоступно при изолированной проверке обновления.</string>
+	<key>Install LiveWall %@ and restart?</key>
+	<string>Установить LiveWall %@ и перезапустить?</string>
+	<key>LiveWall downloads the update, installs it and reopens by itself. You can cancel during the download.</key>
+	<string>LiveWall скачает обновление, установит его и сам откроется снова. Во время скачивания можно отменить.</string>
+	<key>Install &amp; Restart Now</key>
+	<string>Установить и перезапустить сейчас</string>
+	<key>This operation is unavailable in isolated update staging.</key>
+	<string>Эта операция недоступна в изолированной среде проверки обновления.</string>
+	<key>System hotkeys are unavailable in staging.</key>
+	<string>Системные горячие клавиши недоступны в тестовой среде.</string>
+	<key>Isolated staging: system wallpaper rendering unavailable.</key>
+	<string>Изолированная тестовая среда: отрисовка системных обоев недоступна.</string>
+	<key>Staging must use its validated startup constructor.</key>
+	<string>Тестовая среда должна запускаться через проверенный механизм инициализации.</string>
+	<key>Missing verified staging startup authority.</key>
+	<string>Отсутствует подтверждённое разрешение на запуск тестовой среды.</string>
+	<key>Synthetic staging topology; no system Spaces operation.</key>
+	<string>Используется моделируемая конфигурация рабочих пространств; системные пространства не изменяются.</string>
+	<key>Isolated staging: no physical playback or system power measurements.</key>
+	<string>Изолированная тестовая среда: без фактического воспроизведения и измерений энергопотребления системы.</string>
+	<key>Cannot save the Lock Screen wallpaper; the previous one was kept.</key>
+	<string>Не удалось сохранить обои экрана блокировки. Остались прежние.</string>
+	<key>Private wallpapers are never shown on the Lock Screen.</key>
+	<string>Приватные обои никогда не показываются на экране блокировки.</string>
+	<key>Replace macOS Wallpaper?</key>
+	<string>Заменить обои macOS?</string>
+	<key>macOS does not name every desktop now, so LiveWall leaves some of their pictures alone. The Lock Screen may show one of those.</key>
+	<string>macOS сейчас называет не все рабочие столы, поэтому LiveWall не меняет картинки некоторых из них. На экране блокировки может быть видна одна из них.</string>
+	<key>The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.</key>
+	<string>На экране блокировки остаются обои macOS: система не сообщает, какие они, и LiveWall не смог бы их вернуть. Если заменить их, после выхода из LiveWall на рабочем столе будет стандартная картинка macOS.</string>
+	<key>Replace macOS Wallpaper</key>
+	<string>Заменить обои macOS</string>
+	<key>Off: private wallpapers can stay on the desktop. LiveWall hides them only in its library and in the menu bar.</key>
+	<string>Выкл.: приватные обои могут оставаться на рабочем столе. LiveWall скрывает их только в библиотеке и в строке меню.</string>
+	<key>For the current desktop of the primary display.</key>
+	<string>Для текущего рабочего стола основного экрана.</string>
+	<key>Displays</key>
+	<string>Экраны</string>
+	<key>Displays: %ld · Desktops: %ld</key>
+	<string>Экранов: %ld · Рабочих столов: %ld</string>
+	<key>Desktops: %ld</key>
+	<string>Рабочих столов: %ld</string>
+	<key>%ld × %ld pixels</key>
+	<string>%ld × %ld пикс.</string>
+	<key>To give a display or one of its desktops an image or a GIF of its own, open the menu of a wallpaper in the Library.</key>
+	<string>Чтобы выбрать для экрана или его рабочего стола отдельную картинку или GIF, откройте меню обоев в библиотеке.</string>
+	<key>No wallpaper is chosen.</key>
+	<string>Обои не выбраны.</string>
+	<key>Only the primary display shows videos, scenes and web pages.</key>
+	<string>Видео, сцены и веб-страницы показывает только основной экран.</string>
+	<key>The wallpaper is loading…</key>
+	<string>Обои загружаются…</string>
+	<key>The wallpaper is shown.</key>
+	<string>Обои показываются.</string>
+	<key>The wallpaper cannot be loaded.</key>
+	<string>Обои не удалось загрузить.</string>
+	<key>The wallpaper is private.</key>
+	<string>Это приватные обои.</string>
+	<key>Own wallpaper: %@</key>
+	<string>Свои обои: %@</string>
+	<key>Own wallpapers are shown instead of the ones on the cards below.</key>
+	<string>Свои обои показываются вместо выбранных на карточках ниже.</string>
+	<key>Primary display</key>
+	<string>Основной экран</string>
+	<key>Display %ld</key>
+	<string>Экран %ld</string>
+	<key>Not shown yet</key>
+	<string>Ещё не показываются</string>
+	<key>No wallpaper is shown</key>
+	<string>Обои не показываются</string>
+	<key>The wallpaper is chosen, but it is not on the desktop yet.</key>
+	<string>Обои выбраны, но на рабочем столе их пока нет.</string>
+	<key>Default Wallpaper</key>
+	<string>Обои по умолчанию</string>
+	<key>Default for This Display</key>
+	<string>По умолчанию для этого экрана</string>
+	<key>%@ · Current desktop</key>
+	<string>%@ · Текущий рабочий стол</string>
+	<key>Use Everywhere…</key>
+	<string>Поставить везде…</string>
+	<key>Separate Displays Are Unavailable</key>
+	<string>Отдельные экраны недоступны</string>
+	<key>Only an image or a GIF that is not in a private folder can be set for a single display.</key>
+	<string>Для отдельного экрана можно выбрать только картинку или GIF, и не из приватной папки.</string>
+	<key>Remove the Separate Wallpaper?</key>
+	<string>Убрать отдельные обои?</string>
+	<key>The default wallpaper will be shown there again. The wallpaper stays in your library.</key>
+	<string>Там снова будут обои по умолчанию. Сами обои останутся в библиотеке.</string>
+	<key>Use the Default</key>
+	<string>Вернуть по умолчанию</string>
+	<key>Remove a Separate Wallpaper…</key>
+	<string>Убрать отдельные обои…</string>
+	<key>Use This Wallpaper Everywhere?</key>
+	<string>Поставить эти обои везде?</string>
+	<key>It becomes the default wallpaper, and the wallpapers set separately for displays and desktops are removed, also for displays that are not connected now. A wallpaper chosen for the Lock Screen stays.</key>
+	<string>Они станут обоями по умолчанию, а отдельные обои экранов и рабочих столов сбросятся, в том числе у отключённых сейчас экранов. Обои, выбранные для экрана блокировки, останутся.</string>
+	<key>Use Everywhere</key>
+	<string>Поставить везде</string>
+	<key>Only for this desktop of the primary display.</key>
+	<string>Только для этого рабочего стола основного экрана.</string>
+	<key>%@ · default wallpaper</key>
+	<string>%@ · обои по умолчанию</string>
+	<key>The displays or wallpapers have changed. Open the menu and try again.</key>
+	<string>Экраны или обои изменились. Откройте меню и попробуйте ещё раз.</string>
+	<key>This wallpaper cannot be set for a single display. Choose an image or a GIF that is not in a private folder.</key>
+	<string>Эти обои нельзя поставить на отдельный экран. Выберите картинку или GIF не из приватной папки.</string>
+	<key>Too many separate wallpapers are saved. Remove some of them first.</key>
+	<string>Сохранено слишком много отдельных обоев. Сначала уберите часть из них.</string>
+	<key>Confirm that this wallpaper replaces all the others.</key>
+	<string>Подтвердите, что эти обои заменят все остальные.</string>
+	<key>This display has a wallpaper of its own, so there is nothing to switch.</key>
+	<string>У этого экрана свои обои, переключать нечего.</string>
+	<key>Wallpaper of this display</key>
+	<string>Обои этого экрана</string>
+	<key>For the whole display. Its desktops with a wallpaper of their own keep it.</key>
+	<string>Для всего экрана. Его рабочие столы со своими обоями их сохранят.</string>
+	<key>Only for this desktop.</key>
+	<string>Только для этого рабочего стола.</string>
+	<key>macOS does not name this desktop now. Choose Default Wallpaper.</key>
+	<string>macOS сейчас не сообщает, какой это рабочий стол. Выберите «Обои по умолчанию».</string>
+	<key>All Desktops</key>
+	<string>Все рабочие столы</string>
+	<key>Separate wallpapers and playlists of the desktops are removed. Displays with a wallpaper of their own keep it.</key>
+	<string>Отдельные обои и плейлисты рабочих столов сбросятся. Экраны со своими обоями их сохранят.</string>
+	<key>Displays and desktops with a wallpaper of their own keep it.</key>
+	<string>Экраны и рабочие столы со своими обоями их сохранят.</string>
+	<key>The default playlist is used here. Choose Default Wallpaper to change its order.</key>
+	<string>Здесь идёт плейлист по умолчанию. Чтобы изменить его порядок, выберите «Обои по умолчанию».</string>
+	<key>The LiveWall folder is not available</key>
+	<string>Папка LiveWall недоступна</string>
+	<key>LiveWall keeps its library in “%@”, and this folder is not there now. Connect the disk it is on, then try again.</key>
+	<string>LiveWall хранит библиотеку в «%@», а этой папки сейчас нет. Подключите диск, на котором она лежит, и попробуйте ещё раз.</string>
+	<key>The wallpapers are not available</key>
+	<string>Обои недоступны</string>
+	<key>Your wallpapers are in “%@”, and this folder is not there now. Connect the disk it is on, then try again.</key>
+	<string>Ваши обои лежат в «%@», а этой папки сейчас нет. Подключите диск, на котором она лежит, и попробуйте ещё раз.</string>
+	<key>LiveWall is already open</key>
+	<string>LiveWall уже открыт</string>
+	<key>Another copy of LiveWall is using the library. Quit it, then try again.</key>
+	<string>Библиотекой пользуется другая копия LiveWall. Завершите её и попробуйте ещё раз.</string>
+	<key>LiveWall can't open its library</key>
+	<string>LiveWall не может открыть библиотеку</string>
+	<key>The library is in “%1$@”. Nothing was deleted. Check that you can open and change this folder, or put back a backup of it, then try again. Details: %2$@</key>
+	<string>Библиотека лежит в «%1$@». Ничего не удалено. Проверьте, что вы можете открывать и изменять эту папку, или верните её из резервной копии и попробуйте ещё раз. Подробности: %2$@</string>
+	<key>LiveWall can't start</key>
+	<string>LiveWall не может запуститься</string>
+	<key>Your library was not changed. Try again. If that does not help, restart your Mac. Details: %@</key>
+	<string>Библиотека не изменена. Попробуйте ещё раз. Если не поможет, перезагрузите Mac. Подробности: %@</string>
+	<key>Try Again</key>
+	<string>Попробовать ещё раз</string>
+	<key>The library file was damaged</key>
+	<string>Файл библиотеки повреждён</string>
+	<key>LiveWall started with an empty library. The damaged file was kept as “%1$@”. Your wallpaper files are still in “%2$@”. To add them again, copy them to another folder first.</key>
+	<string>LiveWall запущен с пустой библиотекой. Повреждённый файл сохранён как «%1$@». Файлы обоев по-прежнему лежат в «%2$@». Чтобы добавить их снова, сначала скопируйте их в другую папку.</string>
+	<key>The library file is missing</key>
+	<string>Файл библиотеки пропал</string>
+	<key>LiveWall started with an empty library. Your wallpaper files are still in “%@”. If you have a backup of “library.json”, quit LiveWall and put it there. To add the files again, copy them to another folder first.</key>
+	<string>LiveWall запущен с пустой библиотекой. Файлы обоев по-прежнему лежат в «%@». Если у вас есть резервная копия «library.json», завершите LiveWall и положите её туда. Чтобы добавить файлы снова, сначала скопируйте их в другую папку.</string>
+	<key>The settings file was damaged</key>
+	<string>Файл настроек повреждён</string>
+	<key>LiveWall started with the default settings. The damaged file was kept as “%@”.</key>
+	<string>LiveWall запущен с настройками по умолчанию. Повреждённый файл сохранён как «%@».</string>
+	<key>Missing files will not be copied. Their library entries will be kept: %@</key>
+	<string>Эти файлы не найдены и не будут скопированы. Записи в библиотеке сохранятся: %@</string>
+	<key>Cannot save the new library. The original library remains intact.</key>
+	<string>Не удалось сохранить новую библиотеку. Исходная библиотека осталась без изменений.</string>
+	<key>Files not found. Library entries were moved without their files: %@</key>
+	<string>Файлы не найдены. Записи в библиотеке перемещены без файлов: %@</string>
+	<key>Waiting for a connected display</key>
+	<string>Ожидание подключения дисплея</string>
+	<key>Select a wallpaper to preview it and change how it plays.</key>
+	<string>Выберите обои для просмотра и настройки воспроизведения.</string>
+	<key>1 Minute</key>
+	<string>1 минута</string>
+	<key>5 Minutes</key>
+	<string>5 минут</string>
+	<key>30 Minutes</key>
+	<string>30 минут</string>
+	<key>1 Hour</key>
+	<string>1 час</string>
+	<key>Choose a public playlist or import into a folder first.</key>
+	<string>Выберите открытый плейлист или сначала добавьте файлы в папку.</string>
+	<key>Download the wallpaper to the library first, then add it to the playlist.</key>
+	<string>Сначала скачайте обои в библиотеку, затем добавьте их в плейлист.</string>
+	<key>Files were added to the library. The playlist changed.</key>
+	<string>Файлы добавлены в библиотеку. Плейлист изменился.</string>
+	<key>Drop files here to add them to the library and this playlist.</key>
+	<string>Перетащите файлы сюда, чтобы добавить их в библиотеку и в этот плейлист.</string>
 </dict>
 </plist>

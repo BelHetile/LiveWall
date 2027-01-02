@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish, e.g. 2.0.1 (empty = test build only)'
+        description: 'Legacy fork release version (empty = test build only; official releases require a tag push)'
         required: false
         default: ''
 
@@ -20,34 +20,77 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# Only one release may advance the stable signed latest-download feed at once.
 concurrency:
-  group: release-${{ github.ref }}
+  group: livewall-release
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      sparkle: ${{ steps.version.outputs.sparkle }}
+      unsigned: ${{ steps.version.outputs.unsigned }}
+      build_attempt: ${{ github.run_attempt }}
+      zip_id: ${{ steps.upload_zip.outputs.artifact-id }}
+      zip_digest: ${{ steps.upload_zip.outputs.artifact-digest }}
+      dmg_id: ${{ steps.upload_dmg.outputs.artifact-id }}
+      dmg_digest: ${{ steps.upload_dmg.outputs.artifact-digest }}
+      sums_id: ${{ steps.upload_sums.outputs.artifact-id }}
+      sums_digest: ${{ steps.upload_sums.outputs.artifact-digest }}
+      notes_id: ${{ steps.upload_notes.outputs.artifact-id }}
+      notes_digest: ${{ steps.upload_notes.outputs.artifact-digest }}
+    # Compilation, test dependencies and packaging never receive a write token.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Version
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          SPARKLE=false
+          UNSIGNED=false
+          # Never interpret a manual dispatch from a tag as permission to publish.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
             V="${GITHUB_REF_NAME#v}"
-          elif [[ -n "$INPUT_VERSION" ]]; then
-            V="${INPUT_VERSION#v}"
+            if [[ "$GITHUB_REPOSITORY" == BelHetile/LiveWall ]]; then
+              [[ -n "$SPARKLE_PUBLIC_KEY" ]] || { echo "Official releases require the configured signing key; no unsigned fallback." >&2; exit 1; }
+              [[ "$V" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo "Expected a stable version tag." >&2; exit 1; }
+              SPARKLE=true
+            else
+              [[ -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Signed releases use the canonical repository only." >&2; exit 1; }
+              UNSIGNED=true
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ -n "$INPUT_VERSION" ]]; then
+              [[ "$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Official release publication requires a signed version tag push, not manual dispatch." >&2; exit 1; }
+              V="${INPUT_VERSION#v}"
+              UNSIGNED=true
+            else
+              V="0.0.0-dev"
+            fi
           else
-            V="0.0.0-dev"
+            echo "Expected a release tag push or a manual test build." >&2
+            exit 1
+          fi
+          if [[ "$UNSIGNED" == true ]]; then
+            # Keep ordinary numeric/prerelease fork versions; prevent multiline
+            # output injection or unsafe tag/asset names from manual input.
+            LEGACY_VERSION='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            [[ ${#V} -le 128 && "$V" =~ $LEGACY_VERSION ]] || { echo "Expected a valid release version." >&2; exit 1; }
           fi
           echo "value=$V" >> "$GITHUB_OUTPUT"
-          echo "Version: $V"
+          echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
+          echo "unsigned=$UNSIGNED" >> "$GITHUB_OUTPUT"
+          echo "Version: $V; signed in-app updates: $SPARKLE"
 
       - name: Toolchain
         run: |
@@ -55,14 +98,33 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cargo --version
 
+      # A configured public key and tag are not proof that the product can
+      # update. Keep official publication blocked until the runtime's exact
+      # independently reviewed compile-time activation gate is enabled.
+      - name: Require production updater activation
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        run: |
+          set -euo pipefail
+          bash scripts/assert-production-updater.sh
+
       - name: Format
         run: cargo fmt --all --check
+
+      - name: Offline release policy and probe fixtures
+        run: |
+          ruby scripts/test-release-policy.rb
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-target-policy.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-dmg-policy.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-publisher-proof.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-sparkle-release-transport.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-qa-full-staging-feed-stress.py -v
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release-package-layout.py -v
 
       - name: Lint (including opt-in native test targets)
         run: cargo clippy --workspace --all-targets --locked --features livewall/test-support -- -D warnings
 
       - name: Unit and offline integration tests
-        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --no-fail-fast -- --test-threads=1
+        run: cargo test --locked --workspace --features livewall/test-support --lib --bins --test portable_core --test workshop_flow --test workshop_cli --test dialogs --no-fail-fast -- --test-threads=1
 
       - name: Installer rollback fixtures
         run: bash scripts/test-install.sh
@@ -73,9 +135,16 @@ jobs:
       - name: Build LiveWall.app
         env:
           LIVEWALL_VERSION: ${{ steps.version.outputs.value }}
+          # The public key is not a secret. The private key never enters the build job.
+          LIVEWALL_SPARKLE_PUBLIC_KEY: ${{ steps.version.outputs.sparkle == 'true' && vars.LIVEWALL_SPARKLE_PUBLIC_KEY || '' }}
         run: ./scripts/build.sh
 
+      - name: Sparkle package and offline signed-update fixtures
+        run: bash scripts/test-sparkle.sh
+
       - name: Check the bundle
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           APP=build/LiveWall.app
           ARCHS="$(lipo -archs "$APP/Contents/MacOS/LiveWall")"
@@ -83,12 +152,16 @@ jobs:
           [[ "$ARCHS" == arm64 ]] || { echo "Expected an arm64 binary"; exit 1; }
           codesign --verify --deep --strict "$APP"
           plutil -lint "$APP/Contents/Info.plist"
-          [[ -x "$APP/Contents/MacOS/lwctl" ]]
+          [[ -x "$APP/Contents/MacOS/lwctl" ]] || { echo "Missing required executable." >&2; exit 1; }
+          [[ "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]] || { echo "Expected arm64 helper binaries." >&2; exit 1; }
+          [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")" == "$VERSION" && "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$(git rev-list --count HEAD)" ]] || { echo "Built version does not match the candidate." >&2; exit 1; }
 
       - name: Package
         run: |
+          set -euo pipefail
           cd build
-          ditto -c -k --keepParent LiveWall.app LiveWall-macOS.zip
+          ditto -c -k --norsrc --noextattr --keepParent LiveWall.app LiveWall-macOS.zip
+          python3 ../scripts/sparkle-appcast.py --verify-built-zip --app LiveWall.app --archive LiveWall-macOS.zip
           mkdir dmg
           ditto LiveWall.app dmg/LiveWall.app
           ln -s /Applications dmg/Applications
@@ -112,46 +185,668 @@ jobs:
             echo
             echo "### Install"
             echo
+            echo "This command installs LiveWall or upgrades the copy you have. Your library and your settings stay where they are. If you have 2.3.0 or older, leave LiveWall open: the command then remembers your own desktop pictures."
+            echo
             echo '```bash'
-            echo "curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
+            echo "curl -q --proto '=https' --proto-redir '=https' -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | bash"
             echo '```'
             echo
-            echo "Or open **LiveWall.dmg** and drag LiveWall to Applications. LiveWall is not notarized: on first launch open **System Settings → Privacy & Security** and click **Open Anyway** (see the README)."
+            echo "For a first installation you can also download **LiveWall.dmg** and drag LiveWall to Applications. LiveWall is not notarized, so macOS can block the first launch: allow it in **System Settings → Privacy & Security**."
           } >> build/notes.md
           cat build/notes.md
 
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
+      - name: Upload build
+        if: ${{ steps.version.outputs.sparkle != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: LiveWall-${{ steps.version.outputs.value }}
+          if-no-files-found: error
+          path: |
+            build/LiveWall-macOS.zip
+            build/LiveWall.dmg
+            build/SHA256SUMS.txt
+            build/notes.md
+
+      - name: Prepare raw release asset uploads
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py prepare-upload --stage build
+      - name: Upload raw ZIP
+        id: upload_zip
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/livewall-release-build-out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-LiveWall-macOS.zip
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+      - name: Upload raw DMG
+        id: upload_dmg
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/livewall-release-build-out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-LiveWall.dmg
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+      - name: Upload raw SUMS
+        id: upload_sums
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/livewall-release-build-out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-SHA256SUMS.txt
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+      - name: Upload raw NOTES
+        id: upload_notes
+        if: ${{ steps.version.outputs.sparkle == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/livewall-release-build-out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-notes.md
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+
+  # Legacy unsigned publication is available only in noncanonical repositories.
+  # The build above is read-only even for these releases; write permission is
+  # granted only to this upload job, which does not build or run repository code.
+  publish-unsigned:
+    needs: release
+    if: ${{ needs.release.outputs.unsigned == 'true' && needs.release.outputs.sparkle != 'true' && github.repository != 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: LiveWall-${{ needs.release.outputs.version }}
+          path: build/release-candidate
+
+      - name: Validate and publish legacy fork release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.value }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" != BelHetile/LiveWall && -z "$SPARKLE_PUBLIC_KEY" ]] || { echo "Refusing unsigned publication." >&2; exit 1; }
+          LEGACY_VERSION='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ ${#VERSION} -le 128 && "$VERSION" =~ $LEGACY_VERSION ]] || { echo "Invalid release version." >&2; exit 1; }
           TAG="v$VERSION"
-          FILES=(build/LiveWall-macOS.zip build/LiveWall.dmg build/SHA256SUMS.txt)
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo "Checkout does not match the candidate commit." >&2; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/$TAG" ]] || { echo "Release event tag does not match the candidate." >&2; exit 1; }
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$INPUT_VERSION" && "${INPUT_VERSION#v}" == "$VERSION" ]] || { echo "Manual fork version does not match the candidate." >&2; exit 1; }
+            [[ "$GITHUB_REF" != refs/tags/* || "$GITHUB_REF" == "refs/tags/$TAG" ]] || { echo "Manual fork ref does not match the release tag." >&2; exit 1; }
+          fi
           TAG_SHA="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
           if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$GITHUB_SHA" ]]; then
             echo "Tag $TAG points at $TAG_SHA, not $GITHUB_SHA; refusing to publish a different commit." >&2
             exit 1
           fi
+          [[ "$GITHUB_EVENT_NAME" != push || "$TAG_SHA" == "$GITHUB_SHA" ]] || { echo "Tag is missing or does not match the pushed commit." >&2; exit 1; }
+          cd build/release-candidate
+          for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md; do
+            [[ -f "$FILE" && ! -L "$FILE" && -s "$FILE" ]] || { echo "Missing release artifact: $FILE" >&2; exit 1; }
+          done
+          [[ $(wc -l < SHA256SUMS.txt) -eq 2 ]] &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall-macOS\.zip$' SHA256SUMS.txt &&
+            grep -Eq '^[0-9a-f]{64}  LiveWall\.dmg$' SHA256SUMS.txt &&
+            shasum -a 256 -c SHA256SUMS.txt || { echo "Release artifact checksum manifest invalid." >&2; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-              echo "Cannot verify published tag $TAG against $GITHUB_SHA; refusing to replace assets." >&2
-              exit 1
-            fi
-            gh release upload "$TAG" "${FILES[@]}" --clobber
-            gh release edit "$TAG" --title "LiveWall $VERSION" --notes-file build/notes.md
-          else
-            gh release create "$TAG" "${FILES[@]}" \
-              --target "$GITHUB_SHA" \
-              --title "LiveWall $VERSION" \
-              --notes-file build/notes.md
+            echo "Release $TAG already exists; refusing to overwrite published assets." >&2
+            exit 1
           fi
+          ARGS=(--target "$GITHUB_SHA" --title "LiveWall $VERSION" --notes-file notes.md)
+          if [[ -n "$TAG_SHA" ]]; then ARGS+=(--verify-tag); fi
+          gh release create "$TAG" LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt "${ARGS[@]}"
 
-      - name: Upload build
+  # Inner ZIP/DMG parsing executes only on this no-secret, read-only validator.
+  validate-sparkle:
+    needs: release
+    if: ${{ needs.release.outputs.sparkle == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      proof_id: ${{ steps.upload_proof.outputs.artifact-id }}
+      proof_digest: ${{ steps.upload_proof.outputs.artifact-digest }}
+      proof_sha256: ${{ steps.receipt.outputs.sha256 }}
+      proof_attempt: ${{ github.run_attempt }}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
+      BUILD_ATTEMPT: ${{ needs.release.outputs.build_attempt }}
+      ZIP_ID: ${{ needs.release.outputs.zip_id }}
+      ZIP_DIGEST: ${{ needs.release.outputs.zip_digest }}
+      DMG_ID: ${{ needs.release.outputs.dmg_id }}
+      DMG_DIGEST: ${{ needs.release.outputs.dmg_digest }}
+      SUMS_ID: ${{ needs.release.outputs.sums_id }}
+      SUMS_DIGEST: ${{ needs.release.outputs.sums_digest }}
+      NOTES_ID: ${{ needs.release.outputs.notes_id }}
+      NOTES_DIGEST: ${{ needs.release.outputs.notes_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate trusted tag and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]] || { echo "Official tag, event, repository or checkout mismatch." >&2; exit 1; }
+          [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" == "$VERSION" ]] || { echo "Tag and Cargo version mismatch." >&2; exit 1; }
+          git fetch --no-tags --no-recurse-submodules origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Release tag must be on main." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG already exists; refusing to overwrite it." >&2; exit 1
+          fi
+      - name: Independently verify production updater activation
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }
+          git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null
+          git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }
+          bash scripts/assert-production-updater.sh
+      - name: Verify artifact metadata before downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py metadata --stage validator
+      - name: Download exact raw ZIP
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.zip_id }}
+          path: ${{ runner.temp }}/livewall-release-validator/in/zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.dmg_id }}
+          path: ${{ runner.temp }}/livewall-release-validator/in/dmg
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw SUMS
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.sums_id }}
+          path: ${{ runner.temp }}/livewall-release-validator/in/sums
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw NOTES
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.notes_id }}
+          path: ${{ runner.temp }}/livewall-release-validator/in/notes
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Collect exact raw release artifacts
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py collect --stage validator
+      - name: Validate package and create publisher proof
+        id: receipt
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/livewall-release-validator"
+          CANDIDATE="$ROOT/candidate"
+          TAG="v$VERSION"
+          BUILD="$(git rev-list --count HEAD)"
+          # Never let untrusted manifest text choose a pathname to read.
+          (cd "$CANDIDATE" && shasum -a 256 LiveWall-macOS.zip LiveWall.dmg > "$ROOT/expected-sums")
+          cmp -s "$ROOT/expected-sums" "$CANDIDATE/SHA256SUMS.txt" || { echo "Release artifact checksum manifest invalid." >&2; exit 1; }
+          python3 scripts/sparkle-appcast.py --preflight-archive "$CANDIDATE/LiveWall-macOS.zip"
+          mkdir -m 700 "$ROOT/extracted"
+          ditto -x -k "$CANDIDATE/LiveWall-macOS.zip" "$ROOT/extracted"
+          APP="$ROOT/extracted/LiveWall.app"
+          codesign --verify --deep --strict "$APP"
+          [[ "$(lipo -archs "$APP/Contents/MacOS/LiveWall")" == arm64 && "$(lipo -archs "$APP/Contents/MacOS/lwctl")" == arm64 ]] || { echo "Extracted release binaries must be arm64." >&2; exit 1; }
+          plutil -lint "$APP/Contents/Info.plist"
+          [[ "$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")" == "$BUILD" ]] || { echo "Release build number must match the commit count." >&2; exit 1; }
+          DIST="$(scripts/sparkle.sh prepare)"
+          trap 'scripts/sparkle.sh cleanup "$DIST"' EXIT
+          mkdir -m 700 "$ROOT/proof-out"
+          COMMON=(--source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                  --tag "$TAG" --expected-build "$BUILD" --expected-public-key "$SPARKLE_PUBLIC_KEY"
+                  --artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"
+                  --artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"
+                  --artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"
+                  --artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST")
+          RECEIPT_SHA="$(python3 scripts/sparkle-appcast.py --create-publisher-proof "$ROOT/proof-out/validated-release-proof.json" \
+            --candidate-dir "$CANDIDATE" --app "$APP" --official-framework "$DIST/Sparkle.framework" \
+            --source-root "$GITHUB_WORKSPACE" "${COMMON[@]}")"
+          [[ "$RECEIPT_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing exact validator proof digest." >&2; exit 1; }
+          printf 'sha256=%s\n' "$RECEIPT_SHA" >> "$GITHUB_OUTPUT"
+      - name: Prepare raw publisher proof upload
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py prepare-upload --stage validator
+      - name: Upload raw publisher proof
+        id: upload_proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: LiveWall-${{ steps.version.outputs.value }}
-          path: |
-            build/LiveWall-macOS.zip
-            build/LiveWall.dmg
-            build/SHA256SUMS.txt
+          path: ${{ runner.temp }}/livewall-release-validator/out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-validated-release-proof.json
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+
+  # Environment approval protects the signing key, not package parsing.
+  # Fresh runner receives only raw ZIP + validated JSON, and no write token.
+  sign-sparkle:
+    needs: [release, validate-sparkle]
+    if: ${{ needs.release.outputs.sparkle == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    environment: sparkle-release
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      appcast_id: ${{ steps.upload_appcast.outputs.artifact-id }}
+      appcast_digest: ${{ steps.upload_appcast.outputs.artifact-digest }}
+      appcast_sha256: ${{ steps.sign.outputs.sha256 }}
+      sign_attempt: ${{ github.run_attempt }}
+      prior_tag: ${{ steps.prior.outputs.prior_tag }}
+      prior_commit: ${{ steps.prior.outputs.prior_commit }}
+      prior_build: ${{ steps.prior.outputs.prior_build }}
+      prior_asset_id: ${{ steps.prior.outputs.prior_asset_id }}
+      prior_sha256: ${{ steps.prior.outputs.prior_sha256 }}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
+      BUILD_ATTEMPT: ${{ needs.release.outputs.build_attempt }}
+      ZIP_ID: ${{ needs.release.outputs.zip_id }}
+      ZIP_DIGEST: ${{ needs.release.outputs.zip_digest }}
+      DMG_ID: ${{ needs.release.outputs.dmg_id }}
+      DMG_DIGEST: ${{ needs.release.outputs.dmg_digest }}
+      SUMS_ID: ${{ needs.release.outputs.sums_id }}
+      SUMS_DIGEST: ${{ needs.release.outputs.sums_digest }}
+      NOTES_ID: ${{ needs.release.outputs.notes_id }}
+      NOTES_DIGEST: ${{ needs.release.outputs.notes_digest }}
+      PROOF_ATTEMPT: ${{ needs.validate-sparkle.outputs.proof_attempt }}
+      PROOF_ID: ${{ needs.validate-sparkle.outputs.proof_id }}
+      PROOF_DIGEST: ${{ needs.validate-sparkle.outputs.proof_digest }}
+      PROOF_SHA256: ${{ needs.validate-sparkle.outputs.proof_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate trusted tag and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]] || { echo "Official tag, event, repository or checkout mismatch." >&2; exit 1; }
+          [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" == "$VERSION" ]] || { echo "Tag and Cargo version mismatch." >&2; exit 1; }
+          git fetch --no-tags --no-recurse-submodules origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Release tag must be on main." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG already exists; refusing to overwrite it." >&2; exit 1
+          fi
+      - name: Independently verify production updater activation
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == refs/tags/v* && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]] || { echo "Activation assertion checkout mismatch." >&2; exit 1; }
+          git ls-files --error-unmatch crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh >/dev/null
+          git diff --quiet HEAD -- crates/app/src/updater.rs crates/app/src/updater/activation.rs scripts/assert-production-updater.rs scripts/assert-production-updater.sh || { echo "Activation assertion sources changed." >&2; exit 1; }
+          bash scripts/assert-production-updater.sh
+      - name: Verify artifact metadata before downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py metadata --stage signer
+      - name: Download exact raw ZIP
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.zip_id }}
+          path: ${{ runner.temp }}/livewall-release-signer/in/zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw PROOF
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.validate-sparkle.outputs.proof_id }}
+          path: ${{ runner.temp }}/livewall-release-signer/in/proof
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Collect exact raw release artifacts
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py collect --stage signer
+      - name: Prepare pinned signing tool before key
+        id: prepare_tool
+        run: |
+          set -euo pipefail
+          DIST="$(scripts/sparkle.sh prepare)"
+          [[ -d "$DIST" && ! -L "$DIST" && "$DIST" != *$'\n'* && "$DIST" != *$'\r'* ]] || { echo "Invalid pinned signing tool directory." >&2; exit 1; }
+          [[ "$(shasum -a 256 "$DIST/bin/sign_update" | awk '{print $1}')" == 43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b ]] || { echo "Pinned signing tool mismatch." >&2; exit 1; }
+          printf 'dist=%s\n' "$DIST" >> "$GITHUB_OUTPUT"
+      - name: Read pinned prior stable release asset
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          PRIOR_TAG="$(gh release view --json tagName --jq .tagName)"
+          [[ "$PRIOR_TAG" =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ && "$PRIOR_TAG" != "$TAG" ]] || { echo "Expected a different prior stable release tag." >&2; exit 1; }
+          PRIOR_SHA="$(git rev-parse "refs/tags/$PRIOR_TAG^{commit}")"
+          git merge-base --is-ancestor "$PRIOR_SHA" "$GITHUB_SHA" || { echo "Prior stable release is not an ancestor." >&2; exit 1; }
+          PRIOR_BUILD="$(git rev-list --count "$PRIOR_SHA")"
+          python3 scripts/sparkle-release-transport.py fetch-prior --stage signer \
+            --prior-tag "$PRIOR_TAG" --prior-commit "$PRIOR_SHA" --prior-build "$PRIOR_BUILD" >> "$GITHUB_OUTPUT"
+      - name: Independently verify raw publisher proof before key
+        id: precheck
+        env:
+          DIST: ${{ steps.prepare_tool.outputs.dist }}
+          PRIOR_TAG: ${{ steps.prior.outputs.prior_tag }}
+          PRIOR_COMMIT: ${{ steps.prior.outputs.prior_commit }}
+          PRIOR_BUILD: ${{ steps.prior.outputs.prior_build }}
+          PRIOR_ASSET_ID: ${{ steps.prior.outputs.prior_asset_id }}
+          PRIOR_SHA256: ${{ steps.prior.outputs.prior_sha256 }}
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/livewall-release-signer"
+          TAG="v$VERSION"
+          BUILD="$(git rev-list --count HEAD)"
+          COMMON=(--source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                  --tag "$TAG" --expected-build "$BUILD" --expected-public-key "$SPARKLE_PUBLIC_KEY"
+                  --artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"
+                  --artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"
+                  --artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"
+                  --artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST")
+          PROOF_ARGS=(--publisher-proof "$ROOT/proof/validated-release-proof.json" --expected-proof-sha256 "$PROOF_SHA256"
+                      --candidate-dir "$ROOT/candidate" "${COMMON[@]}")
+          PRIOR_ARGS=(--previous-tag "$PRIOR_TAG" --previous-commit "$PRIOR_COMMIT" --previous-version "${PRIOR_TAG#v}" --previous-build "$PRIOR_BUILD")
+          if [[ -n "$PRIOR_ASSET_ID" ]]; then
+            [[ -n "$PRIOR_SHA256" ]] || { echo "Missing prior asset digest." >&2; exit 1; }
+            PRIOR_ARGS+=(--previous-appcast "$ROOT/prior/appcast.xml" --previous-asset-id "$PRIOR_ASSET_ID" --previous-appcast-sha256 "$PRIOR_SHA256")
+          else
+            [[ -z "$PRIOR_SHA256" ]] || { echo "Unexpected prior asset digest." >&2; exit 1; }
+          fi
+          python3 scripts/sparkle-appcast.py --check-publisher-proof --sign-tool "$DIST/bin/sign_update" "${PROOF_ARGS[@]}" "${PRIOR_ARGS[@]}"
+          mkdir -m 700 "$ROOT/signed"
+          printf 'build=%s\n' "$BUILD" >> "$GITHUB_OUTPUT"
+      - name: Sign and verify exact archive and signed appcast
+        id: sign
+        env:
+          DIST: ${{ steps.prepare_tool.outputs.dist }}
+          PRIOR_TAG: ${{ steps.prior.outputs.prior_tag }}
+          PRIOR_COMMIT: ${{ steps.prior.outputs.prior_commit }}
+          PRIOR_BUILD: ${{ steps.prior.outputs.prior_build }}
+          PRIOR_ASSET_ID: ${{ steps.prior.outputs.prior_asset_id }}
+          PRIOR_SHA256: ${{ steps.prior.outputs.prior_sha256 }}
+          BUILD: ${{ steps.precheck.outputs.build }}
+          LIVEWALL_SPARKLE_PRIVATE_KEY: ${{ secrets.LIVEWALL_SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          set +a
+          unset seed
+          seed="${LIVEWALL_SPARKLE_PRIVATE_KEY:-}"
+          unset LIVEWALL_SPARKLE_PRIVATE_KEY
+          [[ -n "$seed" ]] || { echo "Missing protected Sparkle signing secret; no release was published." >&2; exit 1; }
+          ROOT="$RUNNER_TEMP/livewall-release-signer"
+          TAG="v$VERSION"
+          COMMON=(--source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                  --tag "$TAG" --expected-build "$BUILD" --expected-public-key "$SPARKLE_PUBLIC_KEY"
+                  --artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"
+                  --artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"
+                  --artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"
+                  --artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST")
+          PROOF_ARGS=(--publisher-proof "$ROOT/proof/validated-release-proof.json" --expected-proof-sha256 "$PROOF_SHA256"
+                      --candidate-dir "$ROOT/candidate" "${COMMON[@]}")
+          PRIOR_ARGS=(--previous-tag "$PRIOR_TAG" --previous-commit "$PRIOR_COMMIT" --previous-version "${PRIOR_TAG#v}" --previous-build "$PRIOR_BUILD")
+          if [[ -n "$PRIOR_ASSET_ID" ]]; then
+            [[ -n "$PRIOR_SHA256" ]] || { echo "Missing prior asset digest." >&2; exit 1; }
+            PRIOR_ARGS+=(--previous-appcast "$ROOT/prior/appcast.xml" --previous-asset-id "$PRIOR_ASSET_ID" --previous-appcast-sha256 "$PRIOR_SHA256")
+          else
+            [[ -z "$PRIOR_SHA256" ]] || { echo "Unexpected prior asset digest." >&2; exit 1; }
+          fi
+          printf '%s' "$seed" | python3 scripts/sparkle-appcast.py "${PROOF_ARGS[@]}" "${PRIOR_ARGS[@]}" \
+            --sign-tool "$DIST/bin/sign_update" --output "$ROOT/signed/appcast.xml"
+          unset seed
+          APPCAST_SHA="$(shasum -a 256 "$ROOT/signed/appcast.xml" | awk '{print $1}')"
+          [[ "$APPCAST_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing signed appcast digest." >&2; exit 1; }
+          printf 'sha256=%s\n' "$APPCAST_SHA" >> "$GITHUB_OUTPUT"
+      - name: Prepare raw signed appcast upload
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py prepare-upload --stage signer
+      - name: Upload raw signed appcast
+        id: upload_appcast
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/livewall-release-signer/out/livewall-${{ github.run_id }}-${{ github.run_attempt }}-appcast.xml
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+      - name: Cleanup pinned signing tool
+        if: ${{ always() && steps.prepare_tool.outcome == 'success' }}
+        env:
+          DIST: ${{ steps.prepare_tool.outputs.dist }}
+        run: |
+          set -euo pipefail
+          scripts/sparkle.sh cleanup "$DIST"
+
+  # No environment secret is available to this separate draft/upload job.
+  publish-sparkle:
+    needs: [release, validate-sparkle, sign-sparkle]
+    if: ${{ needs.release.outputs.sparkle == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'BelHetile/LiveWall' }}
+    runs-on: macos-15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.LIVEWALL_SPARKLE_PUBLIC_KEY }}
+      BUILD_ATTEMPT: ${{ needs.release.outputs.build_attempt }}
+      ZIP_ID: ${{ needs.release.outputs.zip_id }}
+      ZIP_DIGEST: ${{ needs.release.outputs.zip_digest }}
+      DMG_ID: ${{ needs.release.outputs.dmg_id }}
+      DMG_DIGEST: ${{ needs.release.outputs.dmg_digest }}
+      SUMS_ID: ${{ needs.release.outputs.sums_id }}
+      SUMS_DIGEST: ${{ needs.release.outputs.sums_digest }}
+      NOTES_ID: ${{ needs.release.outputs.notes_id }}
+      NOTES_DIGEST: ${{ needs.release.outputs.notes_digest }}
+      PROOF_ATTEMPT: ${{ needs.validate-sparkle.outputs.proof_attempt }}
+      PROOF_ID: ${{ needs.validate-sparkle.outputs.proof_id }}
+      PROOF_DIGEST: ${{ needs.validate-sparkle.outputs.proof_digest }}
+      PROOF_SHA256: ${{ needs.validate-sparkle.outputs.proof_sha256 }}
+      SIGN_ATTEMPT: ${{ needs.sign-sparkle.outputs.sign_attempt }}
+      APPCAST_ID: ${{ needs.sign-sparkle.outputs.appcast_id }}
+      APPCAST_DIGEST: ${{ needs.sign-sparkle.outputs.appcast_digest }}
+      APPCAST_SHA256: ${{ needs.sign-sparkle.outputs.appcast_sha256 }}
+      PRIOR_TAG: ${{ needs.sign-sparkle.outputs.prior_tag }}
+      PRIOR_COMMIT: ${{ needs.sign-sparkle.outputs.prior_commit }}
+      PRIOR_BUILD: ${{ needs.sign-sparkle.outputs.prior_build }}
+      PRIOR_ASSET_ID: ${{ needs.sign-sparkle.outputs.prior_asset_id }}
+      PRIOR_SHA256: ${{ needs.sign-sparkle.outputs.prior_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate trusted tag and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == BelHetile/LiveWall && "$GITHUB_REF" == "refs/tags/$TAG" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]] || { echo "Official tag, event, repository or checkout mismatch." >&2; exit 1; }
+          [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)" == "$VERSION" ]] || { echo "Tag and Cargo version mismatch." >&2; exit 1; }
+          git fetch --no-tags --no-recurse-submodules origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "Release tag must be on main." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG already exists; refusing to overwrite it." >&2; exit 1
+          fi
+      - name: Verify artifact metadata before downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py metadata --stage publisher
+      - name: Download exact raw ZIP
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.zip_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.dmg_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/dmg
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw SUMS
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.sums_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/sums
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw NOTES
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.release.outputs.notes_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/notes
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw PROOF
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.validate-sparkle.outputs.proof_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/proof
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact raw APPCAST
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.sign-sparkle.outputs.appcast_id }}
+          path: ${{ runner.temp }}/livewall-release-publisher/in/appcast
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Collect exact raw release artifacts
+        run: |
+          set -euo pipefail
+          python3 scripts/sparkle-release-transport.py collect --stage publisher
+      - name: Verify full publisher proof and assemble exact assets
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/livewall-release-publisher"
+          RAW="$ROOT/candidate"
+          CANDIDATE="$ROOT/publish"
+          TAG="v$VERSION"
+          BUILD="$(git rev-list --count HEAD)"
+          COMMON=(--source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                  --tag "$TAG" --expected-build "$BUILD" --expected-public-key "$SPARKLE_PUBLIC_KEY"
+                  --artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"
+                  --artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"
+                  --artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"
+                  --artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST")
+          PROOF_ARGS=(--publisher-proof "$ROOT/proof/validated-release-proof.json" --expected-proof-sha256 "$PROOF_SHA256"
+                      --candidate-dir "$ROOT/candidate" "${COMMON[@]}")
+          python3 scripts/sparkle-appcast.py --check-publisher-proof-all "${PROOF_ARGS[@]}" --materialize-manual-proof "$ROOT/manual-install-proof.json"
+          python3 scripts/sparkle-release-transport.py assemble --stage publisher --appcast-sha256 "$APPCAST_SHA256"
+          python3 scripts/sparkle-appcast.py --check-publisher-proof-all "${PROOF_ARGS[@]}"
+          for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md; do
+            cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE" || { echo "Publication copy differs from validated asset." >&2; exit 1; }
+          done
+          [[ "$(shasum -a 256 "$CANDIDATE/appcast.xml" | awk '{print $1}')" == "$APPCAST_SHA256" ]] || { echo "Signed appcast differs from signer output." >&2; exit 1; }
+          python3 scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"
+      - name: Publish one immutable, complete signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/livewall-release-publisher"
+          RAW="$ROOT/candidate"
+          CANDIDATE="$ROOT/publish"
+          TAG="v$VERSION"
+          BUILD="$(git rev-list --count HEAD)"
+          COMMON=(--source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                  --tag "$TAG" --expected-build "$BUILD" --expected-public-key "$SPARKLE_PUBLIC_KEY"
+                  --artifact-ref LiveWall-macOS.zip "$ZIP_ID" "$ZIP_DIGEST"
+                  --artifact-ref LiveWall.dmg "$DMG_ID" "$DMG_DIGEST"
+                  --artifact-ref SHA256SUMS.txt "$SUMS_ID" "$SUMS_DIGEST"
+                  --artifact-ref notes.md "$NOTES_ID" "$NOTES_DIGEST")
+          PROOF_ARGS=(--publisher-proof "$ROOT/proof/validated-release-proof.json" --expected-proof-sha256 "$PROOF_SHA256"
+                      --candidate-dir "$ROOT/candidate" "${COMMON[@]}")
+          [[ "$(gh release view --json tagName --jq .tagName)" == "$PRIOR_TAG" ]] || { echo "Latest release changed during signing; refusing to publish an older feed." >&2; exit 1; }
+          [[ "$(git rev-parse "refs/tags/$PRIOR_TAG^{commit}")" == "$PRIOR_COMMIT" && "$(git rev-list --count "$PRIOR_COMMIT")" == "$PRIOR_BUILD" ]] || { echo "Pinned prior tag/build changed." >&2; exit 1; }
+          git merge-base --is-ancestor "$PRIOR_COMMIT" "$GITHUB_SHA" || { echo "Pinned prior release is not an ancestor." >&2; exit 1; }
+          PRIOR_REMOTE="$(git ls-remote --tags origin "refs/tags/$PRIOR_TAG^{}" | awk '{print $1}')"
+          if [[ -z "$PRIOR_REMOTE" ]]; then PRIOR_REMOTE="$(git ls-remote --tags origin "refs/tags/$PRIOR_TAG" | awk '{print $1}')"; fi
+          [[ "$PRIOR_REMOTE" == "$PRIOR_COMMIT" ]] || { echo "Remote prior release tag changed; refusing publication." >&2; exit 1; }
+          python3 scripts/sparkle-release-transport.py recheck-prior --stage publisher \
+            --prior-tag "$PRIOR_TAG" --prior-commit "$PRIOR_COMMIT" --prior-build "$PRIOR_BUILD" \
+            --expected-prior-asset-id "$PRIOR_ASSET_ID" --expected-prior-sha256 "$PRIOR_SHA256"
+          TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
+          if [[ -z "$TAG_SHA" ]]; then TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG" | awk '{print $1}')"; fi
+          [[ "$TAG_SHA" == "$GITHUB_SHA" ]] || { echo "Remote release tag changed; refusing publication." >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release/draft $TAG exists; refusing to replace assets." >&2; exit 1
+          fi
+          python3 scripts/sparkle-appcast.py --check-publisher-proof-all "${PROOF_ARGS[@]}"
+          for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md; do
+            cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE" || { echo "Publication copy differs from validated asset." >&2; exit 1; }
+          done
+          [[ "$(shasum -a 256 "$CANDIDATE/appcast.xml" | awk '{print $1}')" == "$APPCAST_SHA256" ]] || { echo "Signed appcast differs from signer output." >&2; exit 1; }
+          python3 scripts/sparkle_target_digest.py --verify-release-candidate "$CANDIDATE"
+          cd "$CANDIDATE"
+          FILES=(LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt appcast.xml)
+          # Upload to a draft first. A failed transfer must not expose a feed
+          # referencing a missing or different archive through /latest/download.
+          gh release create "$TAG" "${FILES[@]}" --verify-tag --draft --title "LiveWall $VERSION" --notes-file notes.md
+          VERIFY="$ROOT/verified-draft"
+          mkdir -m 700 "$VERIFY"
+          gh release download "$TAG" --pattern LiveWall-macOS.zip --pattern LiveWall.dmg --pattern SHA256SUMS.txt --pattern appcast.xml --dir "$VERIFY"
+          for FILE in "${FILES[@]}"; do cmp -s "$FILE" "$VERIFY/$FILE" || { echo "Draft asset verification failed: $FILE" >&2; exit 1; }; done
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/sparkle-appcast.py --check-publisher-proof-all "${PROOF_ARGS[@]}"
+          for FILE in LiveWall-macOS.zip LiveWall.dmg SHA256SUMS.txt notes.md; do
+            cmp -s "$RAW/$FILE" "$CANDIDATE/$FILE" || { echo "Publication copy differs from validated asset." >&2; exit 1; }
+          done
+          [[ "$(shasum -a 256 "$CANDIDATE/appcast.xml" | awk '{print $1}')" == "$APPCAST_SHA256" ]] || { echo "Signed appcast differs from signer output." >&2; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/sparkle_target_digest.py" --verify-release-candidate "$CANDIDATE"
+          [[ "$(gh release view --json tagName --jq .tagName)" == "$PRIOR_TAG" ]] || { echo "Latest release changed before publication; retained draft." >&2; exit 1; }
+          [[ "$(git rev-parse "refs/tags/$PRIOR_TAG^{commit}")" == "$PRIOR_COMMIT" && "$(git rev-list --count "$PRIOR_COMMIT")" == "$PRIOR_BUILD" ]] || { echo "Pinned prior tag/build changed." >&2; exit 1; }
+          git merge-base --is-ancestor "$PRIOR_COMMIT" "$GITHUB_SHA" || { echo "Pinned prior release is not an ancestor." >&2; exit 1; }
+          PRIOR_REMOTE="$(git ls-remote --tags origin "refs/tags/$PRIOR_TAG^{}" | awk '{print $1}')"
+          if [[ -z "$PRIOR_REMOTE" ]]; then PRIOR_REMOTE="$(git ls-remote --tags origin "refs/tags/$PRIOR_TAG" | awk '{print $1}')"; fi
+          [[ "$PRIOR_REMOTE" == "$PRIOR_COMMIT" ]] || { echo "Remote prior release tag changed; refusing publication." >&2; exit 1; }
+          python3 scripts/sparkle-release-transport.py recheck-prior --stage publisher \
+            --prior-tag "$PRIOR_TAG" --prior-commit "$PRIOR_COMMIT" --prior-build "$PRIOR_BUILD" \
+            --expected-prior-asset-id "$PRIOR_ASSET_ID" --expected-prior-sha256 "$PRIOR_SHA256"
+          TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
+          if [[ -z "$TAG_SHA" ]]; then TAG_SHA="$(git ls-remote --tags origin "refs/tags/$TAG" | awk '{print $1}')"; fi
+          [[ "$TAG_SHA" == "$GITHUB_SHA" ]] || { echo "Remote release tag changed; refusing publication." >&2; exit 1; }
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published verified signed LiveWall $VERSION."

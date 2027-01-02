@@ -5,12 +5,23 @@ use std::sync::OnceLock;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 
 use crate::cf::{cf_i64, cf_ref, cf_string, cf_u64, downcast_array, downcast_dict};
+use crate::model::scoped_assignment::DisplayKey;
 
 pub const ALL_SPACES: &str = "*";
 
+/// Local logical assignment fixture, not a physical CGS Space.
+pub(crate) fn staging_topology() -> Topology {
+    let name = "qa-staging-space".to_owned();
+    Topology {
+        current: name.clone(),
+        spaces: vec![Space { uuid: name, id: 1, kind: SpaceKind::User }],
+        fallback: false,
+    }
+}
+
 const CORE_GRAPHICS: &std::ffi::CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpaceKind {
     User,
@@ -33,6 +44,7 @@ pub struct Topology {
 }
 
 impl Topology {
+    #[cfg(test)]
     pub fn is_active(&self, space_uuid: &str) -> bool {
         if space_uuid == ALL_SPACES {
             return true;
@@ -41,96 +53,35 @@ impl Topology {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// One live wallpaper: a desktop of a display under the name the system gave it. The first desktop has an empty name,
+/// and `ALL_SPACES` is a window that is on every desktop.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SurfaceKey {
+    pub display: DisplayKey,
     pub space: String,
 }
 
 impl SurfaceKey {
-    pub fn new(space: impl Into<String>) -> Self {
-        return Self { space: space.into() };
+    pub fn new(display: DisplayKey, space: impl Into<String>) -> Self {
+        Self { display, space: space.into() }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SurfaceSpec {
-    pub key: SurfaceKey,
-    pub space_id: Option<u64>,
-    pub can_join_all: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Existing {
-    pub key: SurfaceKey,
-    pub space_id: Option<u64>,
-    pub can_join_all: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    Create(SurfaceSpec),
-    Remove(SurfaceKey),
-    Repin(SurfaceKey, Option<u64>),
-}
-
-fn all_spaces() -> SurfaceSpec {
-    return SurfaceSpec { key: SurfaceKey::new(ALL_SPACES), space_id: None, can_join_all: true };
-}
-
-pub fn plan(topology: &Topology) -> Vec<SurfaceSpec> {
-    if topology.fallback {
-        return vec![all_spaces()];
-    }
-    let specs: Vec<SurfaceSpec> = topology
-        .spaces
-        .iter()
-        .filter(|space| space.kind == SpaceKind::User)
-        .map(|space| SurfaceSpec {
-            key: SurfaceKey::new(space.uuid.clone()),
-            space_id: Some(space.id),
-            can_join_all: false,
-        })
-        .collect();
-    if specs.is_empty() {
-        return vec![all_spaces()];
-    }
-    return specs;
-}
-
-pub fn diff(existing: &[Existing], plan: &[SurfaceSpec]) -> Vec<Action> {
-    let mut actions = Vec::new();
-    for spec in plan {
-        match existing.iter().find(|entry| entry.key == spec.key) {
-            None => actions.push(Action::Create(spec.clone())),
-            Some(entry) => {
-                if entry.can_join_all != spec.can_join_all {
-                    actions.push(Action::Remove(spec.key.clone()));
-                    actions.push(Action::Create(spec.clone()));
-                } else if entry.space_id != spec.space_id {
-                    actions.push(Action::Repin(spec.key.clone(), spec.space_id));
-                }
-            }
-        }
-    }
-    for entry in existing {
-        if !plan.iter().any(|spec| spec.key == entry.key) {
-            actions.push(Action::Remove(entry.key.clone()));
-        }
-    }
-    return actions;
+/// The names of the desktops that can have a wallpaper of their own.
+pub fn plan(topology: &Topology) -> Vec<String> {
+    topology.spaces.iter().filter(|space| space.kind == SpaceKind::User).map(|space| space.uuid.clone()).collect()
 }
 
 type CgsMainConnectionId = unsafe extern "C" fn() -> u32;
 type CgsCopyManagedDisplaySpaces = unsafe extern "C" fn(u32) -> *mut c_void;
-type CgsAddWindowsToSpaces = unsafe extern "C" fn(u32, *const c_void, *const c_void);
-type CgsRemoveWindowsFromSpaces = unsafe extern "C" fn(u32, *const c_void, *const c_void);
+type CgsChangeWindowsOfSpaces = unsafe extern "C" fn(u32, *const c_void, *const c_void);
 
 #[derive(Clone, Copy)]
 struct FnPtrs {
     main_connection: CgsMainConnectionId,
     copy_display_spaces: CgsCopyManagedDisplaySpaces,
-    add_windows: CgsAddWindowsToSpaces,
-    remove_windows: CgsRemoveWindowsFromSpaces,
+    /// To put windows on a desktop and to take them off it.
+    pins: Option<(CgsChangeWindowsOfSpaces, CgsChangeWindowsOfSpaces)>,
 }
 
 static SYMBOLS: OnceLock<Option<FnPtrs>> = OnceLock::new();
@@ -142,13 +93,25 @@ pub struct Cgs {
 
 impl Cgs {
     pub fn load() -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let ptrs = *SYMBOLS.get_or_init(resolve);
         return Self { ptrs };
+    }
+
+    pub(crate) const fn disabled() -> Self {
+        Self { ptrs: None }
     }
 
     #[cfg(test)]
     pub fn is_available(&self) -> bool {
         return self.ptrs.is_some();
+    }
+
+    /// Without this a window can only be on all desktops at once.
+    pub fn can_pin(&self) -> bool {
+        self.ptrs.is_some_and(|ptrs| ptrs.pins.is_some())
     }
 
     fn connection(&self) -> u32 {
@@ -157,6 +120,9 @@ impl Cgs {
     }
 
     pub fn topology(&self, main_uuid: &str) -> Topology {
+        if crate::staging_active() {
+            return staging_topology();
+        }
         let Some(ptrs) = self.ptrs else {
             return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
         };
@@ -167,7 +133,13 @@ impl Cgs {
         };
         let array = unsafe { CFRetained::from_raw(ptr) };
         let entries: &CFArray<CFType> = unsafe { array.cast_unchecked() };
-        let Some(display) = parse_displays(entries).into_iter().find(|display| display.uuid == main_uuid) else {
+        // "Main" stands for all displays while they do not have separate Spaces.
+        let shared = |display: &DisplayTopology| display.uuid == "Main";
+        let displays = parse_displays(entries);
+        let found = displays.iter().position(|display| display.uuid == main_uuid);
+        let Some(display) =
+            found.or_else(|| displays.iter().position(shared)).and_then(|at| displays.into_iter().nth(at))
+        else {
             return Topology { current: String::new(), spaces: Vec::new(), fallback: true };
         };
         return Topology { current: display.current, spaces: display.spaces, fallback: false };
@@ -182,7 +154,10 @@ impl Cgs {
     }
 
     fn move_windows(&self, windows: &[u32], spaces: &[u64], add: bool) {
-        let Some(ptrs) = self.ptrs else { return };
+        if crate::staging_active() {
+            return;
+        }
+        let Some((add_windows, remove_windows)) = self.ptrs.and_then(|ptrs| ptrs.pins) else { return };
         let cid = self.connection();
         let window_numbers: Vec<CFRetained<CFNumber>> =
             windows.iter().map(|id| CFNumber::new_i64(i64::from(*id))).collect();
@@ -196,15 +171,18 @@ impl Cgs {
         let space_ptr = CFRetained::as_ptr(&space_array).as_ptr().cast::<c_void>();
         unsafe {
             if add {
-                (ptrs.add_windows)(cid, window_ptr, space_ptr);
+                add_windows(cid, window_ptr, space_ptr);
             } else {
-                (ptrs.remove_windows)(cid, window_ptr, space_ptr);
+                remove_windows(cid, window_ptr, space_ptr);
             }
         }
     }
 }
 
 fn resolve() -> Option<FnPtrs> {
+    if crate::staging_active() {
+        return None;
+    }
     unsafe {
         let handle = libc::dlopen(CORE_GRAPHICS.as_ptr(), libc::RTLD_LAZY);
         if handle.is_null() {
@@ -212,20 +190,17 @@ fn resolve() -> Option<FnPtrs> {
         }
         let main_connection = libc::dlsym(handle, c"CGSMainConnectionID".as_ptr());
         let copy_display_spaces = libc::dlsym(handle, c"CGSCopyManagedDisplaySpaces".as_ptr());
-        let add_windows = libc::dlsym(handle, c"CGSAddWindowsToSpaces".as_ptr());
-        let remove_windows = libc::dlsym(handle, c"CGSRemoveWindowsFromSpaces".as_ptr());
-        if main_connection.is_null()
-            || copy_display_spaces.is_null()
-            || add_windows.is_null()
-            || remove_windows.is_null()
-        {
+        if main_connection.is_null() || copy_display_spaces.is_null() {
             return None;
         }
+        let change = |name: &std::ffi::CStr| {
+            let symbol = libc::dlsym(handle, name.as_ptr());
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, CgsChangeWindowsOfSpaces>(symbol))
+        };
         return Some(FnPtrs {
             main_connection: std::mem::transmute::<*mut c_void, CgsMainConnectionId>(main_connection),
             copy_display_spaces: std::mem::transmute::<*mut c_void, CgsCopyManagedDisplaySpaces>(copy_display_spaces),
-            add_windows: std::mem::transmute::<*mut c_void, CgsAddWindowsToSpaces>(add_windows),
-            remove_windows: std::mem::transmute::<*mut c_void, CgsRemoveWindowsFromSpaces>(remove_windows),
+            pins: change(c"CGSAddWindowsToSpaces").zip(change(c"CGSRemoveWindowsFromSpaces")),
         });
     }
 }
@@ -239,7 +214,9 @@ struct DisplayTopology {
 fn parse_displays(entries: &CFArray<CFType>) -> Vec<DisplayTopology> {
     let mut displays = Vec::new();
     for entry in entries.iter() {
-        let Some(dict) = downcast_dict(Some(&entry)) else { continue };
+        let Some(dict) = downcast_dict(Some(&entry)) else {
+            continue;
+        };
         if let Some(display) = parse_display(dict) {
             displays.push(display);
         }
@@ -307,58 +284,26 @@ mod tests {
     }
 
     #[test]
-    fn plan_creates_one_surface_per_user_space() {
-        let topology = topology("s1", &[("s1", 10, 0), ("s2", 11, 0), ("sys", 12, 2)]);
-        let specs = plan(&topology);
-        assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].key, SurfaceKey::new("s1"));
-        assert_eq!(specs[0].space_id, Some(10));
-        assert!(!specs[0].can_join_all);
-        assert_eq!(specs[1].space_id, Some(11));
+    fn staging_topology_is_logical_only_and_disabled_cgs_has_no_symbols() {
+        let topology = staging_topology();
+        assert!(!topology.fallback);
+        assert!(topology.is_active("qa-staging-space"));
+        assert_eq!(topology.spaces.len(), 1);
+        assert_eq!(plan(&topology).len(), 1);
+        let cgs = Cgs::disabled();
+        assert!(!cgs.is_available() && !cgs.can_pin());
+        // With no resolved native pointers even direct fixture calls cannot
+        // pin windows or query a physical topology.
+        cgs.pin_window(7, 42);
+        cgs.unpin_window(7, 42);
+        assert!(cgs.topology("not-a-display").fallback);
     }
 
     #[test]
-    fn plan_falls_back_when_symbols_are_missing() {
-        let specs = plan(&Topology { current: String::new(), spaces: Vec::new(), fallback: true });
-        assert_eq!(specs.len(), 1);
-        assert!(specs[0].can_join_all);
-        assert_eq!(specs[0].key, SurfaceKey::new(ALL_SPACES));
-    }
-
-    #[test]
-    fn plan_falls_back_when_no_user_spaces_exist() {
-        let specs = plan(&topology("sys", &[("sys", 12, 2)]));
-        assert_eq!(specs.len(), 1);
-        assert!(specs[0].can_join_all);
-    }
-
-    #[test]
-    fn diff_creates_new_and_removes_stale() {
-        let specs = plan(&topology("s1", &[("s1", 10, 0)]));
-        let existing = vec![
-            Existing { key: SurfaceKey::new("s9"), space_id: Some(99), can_join_all: false },
-            Existing { key: SurfaceKey::new("s0"), space_id: Some(1), can_join_all: false },
-        ];
-        let actions = diff(&existing, &specs);
-        assert!(actions.contains(&Action::Create(specs[0].clone())));
-        assert!(actions.contains(&Action::Remove(SurfaceKey::new("s9"))));
-        assert!(actions.contains(&Action::Remove(SurfaceKey::new("s0"))));
-    }
-
-    #[test]
-    fn diff_repins_when_runtime_id_changes() {
-        let specs = plan(&topology("s1", &[("s1", 42, 0)]));
-        let existing = vec![Existing { key: SurfaceKey::new("s1"), space_id: Some(7), can_join_all: false }];
-        let actions = diff(&existing, &specs);
-        assert_eq!(actions, vec![Action::Repin(SurfaceKey::new("s1"), Some(42))]);
-    }
-
-    #[test]
-    fn diff_recreates_when_collection_behavior_changes() {
-        let specs = plan(&Topology { current: String::new(), spaces: Vec::new(), fallback: true });
-        let existing = vec![Existing { key: SurfaceKey::new(ALL_SPACES), space_id: None, can_join_all: false }];
-        let actions = diff(&existing, &specs);
-        assert_eq!(actions, vec![Action::Remove(SurfaceKey::new(ALL_SPACES)), Action::Create(specs[0].clone())]);
+    fn only_user_desktops_can_have_a_wallpaper_of_their_own() {
+        let topology = topology("s1", &[("s1", 10, 0), ("s2", 11, 0), ("app", 13, 4), ("sys", 12, 2)]);
+        assert_eq!(plan(&topology), ["s1", "s2"]);
+        assert!(plan(&Topology { current: String::new(), spaces: Vec::new(), fallback: true }).is_empty());
     }
 
     #[test]
@@ -424,6 +369,6 @@ mod tests {
 
     #[test]
     fn symbols_resolve_on_this_machine() {
-        assert!(Cgs::load().is_available(), "CGS symbols did not resolve");
+        assert!(Cgs::load().is_available() && Cgs::load().can_pin(), "CGS symbols did not resolve");
     }
 }

@@ -6,10 +6,12 @@ usage() {
 Builds LiveWall.app from source.
 
   scripts/build.sh             build for this Mac          -> build/LiveWall.app
-  scripts/build.sh --install   build, copy to /Applications and launch
+  scripts/build.sh --install   build, install or upgrade, and open LiveWall
 
 LIVEWALL_VERSION=2.1.0 scripts/build.sh   sets the version shown in About.
 LIVEWALL_BUILD=42 scripts/build.sh        sets the build number (default: commit count).
+LIVEWALL_SPARKLE_ARCHIVE=/path/to/official.tar.xz  uses the pinned archive offline.
+LIVEWALL_SPARKLE_PUBLIC_KEY=<public-key>  enables the signed release appcast (default: disabled).
 EOF
 }
 
@@ -25,6 +27,12 @@ for arg in "$@"; do
 done
 
 [[ "$(uname -m)" == "arm64" ]] || { echo "LiveWall builds for Apple Silicon (arm64) only." >&2; exit 1; }
+if [[ "$INSTALL" == 1 ]]; then
+  source scripts/install.sh
+  require_clean_installer_environment build
+  INSTALL_PARENT="$(choose_parent)" || fail "Cannot select a writable Applications folder."
+  preflight_install "$INSTALL_PARENT"
+fi
 command -v cargo >/dev/null 2>&1 || { echo "cargo not found. Install Rust first: https://rustup.rs" >&2; exit 1; }
 command -v iconutil >/dev/null 2>&1 || { echo "iconutil not found. Install the Command Line Tools: xcode-select --install" >&2; exit 1; }
 
@@ -54,18 +62,23 @@ cp -R LICENSES "$APP/Contents/Resources/"
 iconutil -c icns resources/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
+# Native Sparkle is always bundled from the checksum-verified distribution.
+# Only an explicitly configured public key enables the fixed production feed.
+source scripts/sparkle.sh
+DISTRIBUTION="$(sparkle_prepare)"
+trap 'sparkle_cleanup "$DISTRIBUTION"' EXIT
+sparkle_embed "$APP" "$DISTRIBUTION"
+sparkle_configure "$APP/Contents/Info.plist"
+sparkle_cleanup "$DISTRIBUTION"
+trap - EXIT
 plutil -lint -s "$APP/Contents/Info.plist"
 
 codesign --force --sign - "$APP/Contents/MacOS/lwctl"
 codesign --force --sign - "$APP"
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict "$APP"
 echo "==> Built $APP ($(lipo -archs "$APP/Contents/MacOS/LiveWall"))"
 
 [[ "$INSTALL" == 1 ]] || exit 0
 
-# Use the same staged validation and rollback path as the release installer.
-source scripts/install.sh
-install_bundle "$APP" /Applications/LiveWall.app
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/LiveWall.app >/dev/null 2>&1 || true
-open /Applications/LiveWall.app
-echo "==> Installed to /Applications and launched."
+install_bundle "$APP" "$INSTALL_PARENT"
+echo "==> LiveWall is open from $INSTALL_PARENT."

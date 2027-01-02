@@ -4,7 +4,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSCellImagePosition, NSColor, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSImage,
+    NSButton, NSCellImagePosition, NSColor, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo,
     NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSScrollView, NSTableCellView,
     NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewDropOperation, NSTableViewStyle, NSView,
@@ -12,13 +12,13 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGSize};
 use objc2_foundation::{NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol};
 
-use crate::model::{FolderId, ItemId};
+use crate::model::{FolderId, ItemId, PlaylistId};
 use crate::ui::palette::Theme;
 use crate::ui::state::{
     Filter, Page, TAG_DELETE_FOLDER, TAG_HIDE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER, TAG_RENAME_FOLDER,
     TAG_UNLOCK_FOLDER, folder_glyph, folder_position,
 };
-use crate::ui::view::Library;
+use crate::ui::view::{Library, Steam};
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{UI, drop, later};
 
@@ -34,30 +34,34 @@ pub enum Place {
     Page(Page),
     Folder(FolderId),
     Folders,
+    Playlists,
+    Playlist(PlaylistId),
+    NewPlaylist,
 }
 
 pub struct Entry {
     pub place: Place,
     pub title: String,
     pub note: String,
-    pub image: Option<Retained<NSImage>>,
+    custom_image: Option<(std::path::PathBuf, String)>,
     image_key: String,
 }
 
 impl Entry {
     pub fn new(place: Place, title: String, note: String, icon: &str) -> Self {
-        return Self { place, title, note, image: widgets::symbol(icon, 14.0), image_key: icon.to_owned() };
+        return Self { place, title, note, custom_image: None, image_key: icon.to_owned() };
     }
 
     fn heading(&self) -> bool {
-        return self.place == Place::Folders;
+        return matches!(self.place, Place::Folders | Place::Playlists);
     }
 
     fn same(&self, other: &Self) -> bool {
         return self.place == other.place
             && self.title == other.title
             && self.note == other.note
-            && self.image_key == other.image_key;
+            && self.image_key == other.image_key
+            && self.custom_image == other.custom_image;
     }
 }
 
@@ -98,13 +102,18 @@ define_class!(
         #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
         fn validate(
             &self,
-            _table: &NSTableView,
+            table: &NSTableView,
             info: &ProtocolObject<dyn NSDraggingInfo>,
             row: NSInteger,
-            operation: NSTableViewDropOperation,
+            _operation: NSTableViewDropOperation,
         ) -> NSDragOperation {
-            let onto = operation == NSTableViewDropOperation::On && self.taker(row).is_some();
-            if onto && drop::carried(info).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
+            if self.taker(row).is_some() && drop::carried(info).is_some() {
+                // Sidebar destinations are rows, never insertion positions.
+                table.setDropRow_dropOperation(row, NSTableViewDropOperation::On);
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
         }
 
         #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
@@ -118,6 +127,7 @@ define_class!(
             match (self.taker(row), drop::carried(info)) {
                 (Some((take, place)), Some(item)) => {
                     take(place, item);
+                    later(|ui, _| ui.lifted(false));
                     true
                 }
                 _ => false,
@@ -134,12 +144,12 @@ define_class!(
 
         #[unsafe(method(tableView:shouldSelectRow:))]
         fn selectable(&self, _table: &NSTableView, row: NSInteger) -> bool {
-            self.place(row).is_some_and(|place| place != Place::Folders)
+            self.place(row).is_some_and(|place| !matches!(place, Place::Folders | Place::Playlists))
         }
 
         #[unsafe(method(tableView:heightOfRow:))]
         fn height(&self, _table: &NSTableView, row: NSInteger) -> CGFloat {
-            if self.place(row) == Some(Place::Folders) { HEADING } else { ROW }
+            if self.place(row).is_some_and(|place| matches!(place, Place::Folders | Place::Playlists)) { HEADING } else { ROW }
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
@@ -172,6 +182,11 @@ define_class!(
         fn new_folder(&self, _sender: Option<&AnyObject>) {
             crate::ui::dialogs::new_folder(self.mtm(), None);
         }
+
+        #[unsafe(method(newPlaylist:))]
+        fn new_playlist(&self, _sender: Option<&AnyObject>) {
+            super::playlists::create(self.mtm(), None);
+        }
     }
 );
 
@@ -183,7 +198,9 @@ impl ListSource {
     }
 
     fn taker(&self, row: NSInteger) -> Option<(AcceptDrop, Place)> {
-        let place = self.place(row).filter(|place| matches!(place, Place::Folder(_) | Place::Page(Page::Library)))?;
+        let place = self
+            .place(row)
+            .filter(|place| matches!(place, Place::Folder(_) | Place::Playlist(_) | Place::Page(Page::Library)))?;
         return Some((self.ivars().manners.take?, place));
     }
 
@@ -200,8 +217,13 @@ impl ListSource {
         title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let gap = widgets::spacer(mtm);
         let end: Retained<NSView> = if heading {
-            let add = widgets::icon_button(mtm, "plus", sel!(newFolder:), self);
-            add.setToolTip(Some(&widgets::ns("New Folder")));
+            let (action, help) = if entry.place == Place::Playlists {
+                (sel!(newPlaylist:), "New Playlist")
+            } else {
+                (sel!(newFolder:), "New Folder")
+            };
+            let add = widgets::icon_button(mtm, "plus", action, self);
+            add.setToolTip(Some(&widgets::ns(help)));
             Retained::into_super(Retained::into_super(add))
         } else {
             let note = widgets::raw_label(mtm, &entry.note, 11.0, &Weight::Regular, &NSColor::tertiaryLabelColor());
@@ -211,7 +233,12 @@ impl ListSource {
         let mut views: Vec<&NSView> = Vec::new();
         let icon = NSImageView::new(mtm);
         if !heading {
-            icon.setImage(entry.image.as_deref());
+            let image = entry
+                .custom_image
+                .as_ref()
+                .and_then(|(dir, name)| super::view::icon_image(name, dir, 18.0))
+                .or_else(|| widgets::symbol(&entry.image_key, 14.0));
+            icon.setImage(image.as_deref());
             icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
             icon.setContentTintColor(Some(&self.ivars().tint.borrow()));
             icon.widthAnchor().constraintEqualToConstant(ICON).setActive(true);
@@ -296,8 +323,9 @@ impl List {
             let old = ivars.entries.borrow();
             old.len() == entries.len() && old.iter().zip(&entries).all(|(old, new)| old.same(new))
         };
-        // Pictures may have changed all the same, so they are taken over even when nothing is drawn again.
-        *ivars.entries.borrow_mut() = entries;
+        if !known {
+            *ivars.entries.borrow_mut() = entries;
+        }
         self.quietly(|ivars| {
             if !known {
                 ivars.table.reloadData();
@@ -354,10 +382,38 @@ impl Sidebar {
         self.list.paint(theme);
     }
 
+    pub fn sync_workshop_progress(&self, steam: &Steam) {
+        let ivars = self.list.source.ivars();
+        let note = workshop_note(steam);
+        let changed = {
+            let mut rows = ivars.entries.borrow_mut();
+            rows.iter_mut().enumerate().find(|(_, row)| row.place == Place::Page(Page::Workshop)).and_then(
+                |(at, row)| {
+                    if row.note == note {
+                        None
+                    } else {
+                        row.note = note;
+                        Some(at)
+                    }
+                },
+            )
+        };
+        if let Some(at) = changed {
+            ivars.table.reloadDataForRowIndexes_columnIndexes(
+                &NSIndexSet::indexSetWithIndex(at),
+                &NSIndexSet::indexSetWithIndex(0),
+            );
+        }
+    }
+
     pub fn sync(&self, library: &Library, filter: &Filter, page: Page) {
-        let selected = match (page, filter.folder.and_then(|folder| library.folder_ids.get(folder)).copied()) {
-            (Page::Library, Some(folder)) => Place::Folder(folder),
-            (page, _) => Place::Page(page),
+        let selected = if matches!(page, Page::Library | Page::Stage) && filter.playlist.is_some() {
+            filter.playlist.map_or(Place::Page(Page::Library), Place::Playlist)
+        } else {
+            match (page, filter.folder.and_then(|folder| library.folder_ids.get(folder)).copied()) {
+                (Page::Library, Some(folder)) => Place::Folder(folder),
+                (page, _) => Place::Page(page),
+            }
         };
         self.list.fill(entries(library), selected);
     }
@@ -370,17 +426,21 @@ fn free_width(button: &NSButton) {
     }
 }
 
+fn workshop_note(steam: &Steam) -> String {
+    let busy = steam.jobs.iter().filter(|job| job.workshop.is_some()).map(|job| job.progress);
+    let (jobs, done) = busy.fold((0.0, 0.0), |(jobs, done), progress| (jobs + 1.0, done + progress));
+    if jobs > 0.0 { format!("{:.0}%", done / jobs * 100.0) } else { String::new() }
+}
+
 fn entries(library: &Library) -> Vec<Entry> {
     let count = |number: usize| if number == 0 { String::new() } else { number.to_string() };
     let page = |page: Page, title: &str, note: String, icon: &str| {
         return Entry::new(Place::Page(page), crate::i18n::tr(title), note, icon);
     };
-    let busy = library.steam.jobs.iter().filter(|job| job.workshop.is_some()).map(|job| job.progress);
-    let (jobs, done) = busy.fold((0.0, 0.0), |(jobs, done), progress| (jobs + 1.0, done + progress));
-    let loading = if jobs > 0.0 { format!("{:.0}%", done / jobs * 100.0) } else { String::new() };
+    let loading = workshop_note(&library.steam);
     let mut entries = vec![
         page(Page::Library, "All Wallpapers", count(library.items.len()), "photo.on.rectangle"),
-        page(Page::Desks, "On Screen Now", count(library.desktops), "display"),
+        page(Page::Desks, "On Screen Now", String::new(), "display"),
         page(Page::Workshop, "Workshop", loading, "square.grid.3x3.topleft.filled"),
         Entry::new(Place::Folders, crate::i18n::tr("Folders"), String::new(), "folder"),
     ];
@@ -396,20 +456,39 @@ fn entries(library: &Library) -> Vec<Entry> {
         let Some(id) = library.folder_ids.get(index).copied() else { continue };
         let mut entry = Entry::new(Place::Folder(id), name.clone(), count(inside), glyph);
         if !library.sealed(index)
-            && let Some(image) = library.folder_image(index)
+            && let Some(Some(icon)) = library.icons.get(index)
         {
-            entry.image = Some(image);
-            if let Some(Some(icon)) = library.icons.get(index) {
-                entry.image_key.clone_from(icon);
-            }
+            entry.custom_image = Some((library.icons_dir.clone(), icon.clone()));
         }
         entries.push(entry);
     }
+    entries.push(Entry::new(Place::Playlists, crate::i18n::tr("Playlists"), String::new(), "list.bullet"));
+    for list in &library.playlists {
+        entries.push(Entry::new(
+            Place::Playlist(list.id),
+            list.name.clone(),
+            count(list.items.len()),
+            "music.note.list",
+        ));
+    }
+    entries.push(Entry::new(Place::NewPlaylist, crate::i18n::tr("New Playlist…"), String::new(), "plus"));
     return entries;
 }
 
 fn choose(place: Place) {
-    later(move |ui, mtm| ui.go(mtm, place));
+    if place == Place::NewPlaylist {
+        later(|ui, _| ui.sidebar.sync(&ui.library, &ui.filter, ui.pages.page));
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                super::playlists::create(mtm, None);
+            }
+        });
+    } else {
+        later(move |ui, mtm| {
+            ui.lifted(false);
+            ui.go(mtm, place);
+        });
+    }
 }
 
 fn take(place: Place, item: ItemId) {
@@ -417,6 +496,11 @@ fn take(place: Place, item: ItemId) {
 }
 
 fn folder_menu(mtm: MainThreadMarker, place: Place) -> Vec<Retained<NSMenuItem>> {
+    if let Place::Playlist(id) = place {
+        return UI.with_borrow(|slot| {
+            slot.as_ref().map_or_else(Vec::new, |ui| super::playlists::list_menu(mtm, &ui.library, id, &ui.actions))
+        });
+    }
     let Place::Folder(folder) = place else { return Vec::new() };
     return UI.with_borrow(|ui| {
         let Some(ui) = ui.as_ref() else { return Vec::new() };

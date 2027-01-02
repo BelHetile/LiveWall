@@ -6,7 +6,8 @@ use crate::shader::token::{self, Kind, Place, Token};
 
 const MAX_INCLUDES: usize = 16;
 const MAX_NESTING: usize = 64;
-const MAX_TOKENS: usize = 1 << 20;
+pub(super) const MAX_TOKENS: usize = 1 << 17;
+const SOURCE_BUDGET: usize = 4 << 20;
 
 pub type Include<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -25,6 +26,7 @@ struct Preprocessor<'a> {
     include: Include<'a>,
     included: HashSet<String>,
     macros: HashMap<String, Macro>,
+    bytes_left: usize,
     pending: Vec<Token>,
     output: Vec<Token>,
 }
@@ -43,6 +45,7 @@ pub fn run(
         include,
         included: HashSet::new(),
         macros: defines.iter().map(define).collect(),
+        bytes_left: SOURCE_BUDGET,
         pending: Vec::new(),
         output: Vec::new(),
     };
@@ -53,6 +56,10 @@ pub fn run(
 
 impl Preprocessor<'_> {
     fn file(&mut self, name: &str, source: &str, depth: usize) -> Result<(), Error> {
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(source.len())
+            .ok_or_else(|| Error::Shader("the shader and its includes exceed 4 MiB".into()))?;
         let file: Rc<str> = Rc::from(name);
         let mut branches: Vec<Branch> = Vec::new();
         for (line, text) in logical_lines(&without_comments(source)) {
@@ -60,13 +67,20 @@ impl Preprocessor<'_> {
             let live = branches.last().is_none_or(|branch| branch.live);
             let Some(directive) = text.trim_start().strip_prefix('#') else {
                 if live {
-                    self.pending.extend(token::scan(&text, &place)?);
+                    let scanned = token::scan(&text, &place)?;
+                    if scanned.len() > MAX_TOKENS.saturating_sub(self.pending.len() + self.output.len()) {
+                        return Err(place.error("the shader contains too many tokens"));
+                    }
+                    self.pending.extend(scanned);
                 }
                 continue;
             };
             let (word, rest) = split_word(directive);
             match word {
                 "if" | "ifdef" | "ifndef" => {
+                    if branches.len() >= MAX_NESTING {
+                        return Err(place.error("the directives are nested too deeply"));
+                    }
                     let holds = live && self.holds(word, rest, &place)?;
                     branches.push(Branch { outer: live, live: holds, taken: holds });
                 }
@@ -111,6 +125,9 @@ impl Preprocessor<'_> {
 
     fn define(&mut self, rest: &str, place: &Place) -> Result<(), Error> {
         let (name, tail) = split_word(rest);
+        if name.len() > token::MAX_WORD {
+            return Err(place.error("the macro name is too long"));
+        }
         let (parameters, body) = match tail.strip_prefix('(').and_then(|tail| tail.split_once(')')) {
             Some((list, body)) => {
                 let names = list.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
@@ -124,7 +141,11 @@ impl Preprocessor<'_> {
 
     fn flush(&mut self) -> Result<(), Error> {
         let pending = std::mem::take(&mut self.pending);
-        self.output.extend(expand(pending, &self.macros, 0)?);
+        let expanded = expand(pending, &self.macros, 0)?;
+        if expanded.len() > MAX_TOKENS.saturating_sub(self.output.len()) {
+            return Err(Error::Shader("the shader contains too many tokens".into()));
+        }
+        self.output.extend(expanded);
         return Ok(());
     }
 
@@ -252,7 +273,7 @@ fn expand(tokens: Vec<Token>, macros: &HashMap<String, Macro>, depth: usize) -> 
         if depth > MAX_NESTING || input.len() + output.len() > MAX_TOKENS {
             return Err(token.place.error("the macros expand to too much code"));
         }
-        let word = token.word().filter(|word| !token.hidden.iter().any(|hidden| hidden == word));
+        let word = token.word().filter(|word| !token.hidden.iter().any(|hidden| hidden.as_ref() == *word));
         let Some((name, found)) = word.and_then(|word| macros.get_key_value(word)) else {
             output.push(token);
             continue;
@@ -265,15 +286,26 @@ fn expand(tokens: Vec<Token>, macros: &HashMap<String, Macro>, depth: usize) -> 
             }
             Some(parameters) => {
                 let given = arguments(&mut input).ok_or_else(|| token.place.error("unfinished macro call"))?;
-                let given: Result<Vec<_>, _> =
-                    given.into_iter().map(|argument| expand(argument, macros, depth + 1)).collect();
-                substitute(&found.body, parameters, &given?)
+                let mut arguments = Vec::new();
+                let mut budget = MAX_TOKENS;
+                for argument in given {
+                    let expanded = expand(argument, macros, depth + 1)?;
+                    budget = budget
+                        .checked_sub(expanded.len())
+                        .ok_or_else(|| token.place.error("the macros expand to too much code"))?;
+                    arguments.push(expanded);
+                }
+                substitute(&found.body, parameters, &arguments, &token.place)?
             }
         };
+        let hidden_name: Rc<str> = Rc::from(name.as_str());
         for mut piece in paste(body)?.into_iter().rev() {
             piece.place = token.place.clone();
+            if piece.hidden.len() + token.hidden.len() >= MAX_NESTING {
+                return Err(token.place.error("the macros are nested too deeply"));
+            }
             piece.hidden.extend(token.hidden.iter().cloned());
-            piece.hidden.push(name.clone());
+            piece.hidden.push(Rc::clone(&hidden_name));
             input.push_front(piece);
         }
     }
@@ -304,15 +336,22 @@ fn arguments(input: &mut VecDeque<Token>) -> Option<Vec<Vec<Token>>> {
     return None;
 }
 
-fn substitute(body: &[Token], parameters: &[String], given: &[Vec<Token>]) -> Vec<Token> {
-    let mut out = Vec::with_capacity(body.len());
+fn substitute(body: &[Token], parameters: &[String], given: &[Vec<Token>], place: &Place) -> Result<Vec<Token>, Error> {
+    let mut out = Vec::new();
     for token in body {
         match token.word().and_then(|word| parameters.iter().position(|parameter| parameter == word)) {
-            Some(position) => out.extend(given.get(position).into_iter().flatten().cloned()),
-            None => out.push(token.clone()),
+            Some(position) => {
+                let fill = given.get(position).map_or(&[][..], Vec::as_slice);
+                if fill.len() > MAX_TOKENS.saturating_sub(out.len()) {
+                    return Err(place.error("the macros expand to too much code"));
+                }
+                out.extend_from_slice(fill);
+            }
+            None if out.len() < MAX_TOKENS => out.push(token.clone()),
+            None => return Err(place.error("the macros expand to too much code")),
         }
     }
-    return out;
+    return Ok(out);
 }
 
 fn paste(tokens: Vec<Token>) -> Result<Vec<Token>, Error> {

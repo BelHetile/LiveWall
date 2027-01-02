@@ -47,7 +47,8 @@ pub struct Catcher {
 }
 
 impl Catcher {
-    pub fn new(mtm: MainThreadMarker) -> Self {
+    pub fn new(mtm: MainThreadMarker) -> Option<Self> {
+        let level = desktop_icon_level()?;
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -56,7 +57,7 @@ impl Catcher {
             NSBackingStoreType::Buffered,
             true,
         );
-        panel.setLevel(isize::try_from(desktop_icon_level() + LEVEL_ABOVE_WALLPAPER).unwrap_or(0));
+        panel.setLevel(isize::try_from(level + LEVEL_ABOVE_WALLPAPER).unwrap_or(0));
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::Stationary
@@ -74,7 +75,7 @@ impl Catcher {
         panel.setContentView(Some(&view));
         // Said out loud, this makes a clear window take clicks as well.
         panel.setIgnoresMouseEvents(false);
-        return Self { panel, place: Cell::new(None) };
+        return Some(Self { panel, place: Cell::new(None) });
     }
 
     pub fn cover(&self, place: Option<CGRect>) {

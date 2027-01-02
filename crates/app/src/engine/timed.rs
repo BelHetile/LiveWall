@@ -24,6 +24,7 @@ pub(super) fn take_current<K: Eq + Hash, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::scoped_assignment::DisplayKey;
     use crate::platform::spaces::SurfaceKey;
 
     #[test]
@@ -42,8 +43,9 @@ mod tests {
 
     #[test]
     fn stale_transition_completion_cannot_finish_next_or_other_surface() {
-        let first = SurfaceKey::new("one");
-        let second = SurfaceKey::new("two");
+        let display = DisplayKey::parse("12345678-abcd-4abc-8abc-000000000001").unwrap();
+        let first = SurfaceKey::new(display.clone(), "one");
+        let second = SurfaceKey::new(display, "two");
         let old = ItemId::from_u128(1);
         let new = ItemId::from_u128(2);
         let other = ItemId::from_u128(3);

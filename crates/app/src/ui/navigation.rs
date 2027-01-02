@@ -2,7 +2,7 @@
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
-use proto::{ApplyTarget, Request};
+use proto::Request;
 
 use super::sidebar::Place;
 use super::state::{Page, Scope, folder_position};
@@ -12,16 +12,34 @@ use crate::model::ItemId;
 
 impl Ui {
     pub(super) fn go(&mut self, mtm: MainThreadMarker, place: Place) {
+        if self.recovery_required {
+            return;
+        }
+        if place == Place::Page(Page::Workshop) && super::staging_denied() {
+            return;
+        }
         let page = match place {
             Place::Page(Page::Library) => {
                 self.filter.folder = None;
+                self.filter.playlist = None;
                 Page::Library
             }
             Place::Page(Page::Desks) => Page::Desks,
             Place::Page(Page::Workshop) => Page::Workshop,
+            Place::Playlist(id) => {
+                if self.library.playlist(id).is_none() {
+                    return;
+                }
+                self.filter.folder = None;
+                self.filter.playlist = Some(id);
+                Page::Library
+            }
             Place::Folder(id) => {
                 let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
                 if self.library.sealed(index) {
+                    if super::staging_denied() {
+                        return;
+                    }
                     submit(|app| {
                         app.request_unlock();
                         None
@@ -30,6 +48,7 @@ impl Ui {
                     return;
                 }
                 self.filter.folder = Some(index);
+                self.filter.playlist = None;
                 Page::Library
             }
             _ => return,
@@ -53,7 +72,10 @@ impl Ui {
 
     fn mount_workshop(&mut self, mtm: MainThreadMarker) {
         if self.workshop.is_none() {
-            let workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            let mut workshop = super::workshop::Workshop::new(mtm, &self.actions);
+            workshop.sync_maturity(
+                self.values.get("workshop_show_mature_results").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            );
             self.pages.workshop.addSubview(&workshop.view);
             widgets::pin(&workshop.view, &self.pages.workshop, 0.0);
             self.workshop = Some(workshop);
@@ -111,11 +133,31 @@ impl Ui {
         if self.library.position(item).is_none() {
             return;
         }
+        if let Place::Playlist(id) = place {
+            super::playlists::drop_item(self, id, item);
+            return;
+        }
         let folder = match place {
             Place::Page(Page::Library) => None,
             Place::Folder(id) => {
                 let Some(index) = folder_position(&self.library.folder_ids, id) else { return };
                 if self.library.sealed(index) {
+                    return;
+                }
+                let private_reference = self.library.locks.get(index).is_some_and(|lock| lock.locked)
+                    && self
+                        .library
+                        .position(item)
+                        .and_then(|index| self.library.items.get(index))
+                        .is_some_and(|item| item.reference);
+                if private_reference {
+                    // The drag callback already borrows Ui. Present the explicit
+                    // copy confirmation after it returns, never within that borrow.
+                    dispatch2::DispatchQueue::main().exec_async(move || {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            super::storage_ui::managed_copy(mtm, item, true);
+                        }
+                    });
                     return;
                 }
                 Some(id.to_string())
@@ -125,9 +167,17 @@ impl Ui {
         submit(move |app| Some(app.dispatch(&Request::LibraryMove { ids: vec![item.to_string()], folder })));
     }
 
-    pub(super) fn lifted(&self, on: bool) {
+    pub(super) fn lifted(&mut self, on: bool) {
+        if self.recovery_required {
+            return;
+        }
+        self.artwork_lifted = on;
         self.pages.shelf.show(on, &self.library, &self.look.colors, &self.actions);
         self.pages.player.view.setHidden(on || self.pages.page == Page::Stage);
+        if !on {
+            self.pages.shelf.release_artwork();
+        }
+        self.update_artwork_demand();
     }
 
     pub(super) fn find_item(&mut self, mtm: MainThreadMarker, index: usize) {
@@ -135,6 +185,7 @@ impl Ui {
             return;
         }
         self.filter.folder = None;
+        self.filter.playlist = None;
         self.filter.kind = None;
         self.filter.query.clear();
         self.toolbar.search.setStringValue(&widgets::raw(""));
@@ -156,39 +207,112 @@ impl Ui {
         }
     }
 
-    pub(super) fn put(&self, item: ItemId, target: Target) {
+    pub(super) fn put(&self, item: ItemId, target: super::desks::DeskIntent) {
         self.change_desk(Some(item), target);
     }
 
-    pub(super) fn change_desk(&self, item: Option<ItemId>, target: Target) {
+    pub(super) fn change_desk(&self, item: Option<ItemId>, target: super::desks::DeskIntent) {
+        if super::staging_denied() {
+            return;
+        }
         if item.is_some_and(|id| self.library.position(id).is_none()) {
             return;
         }
-        if target == Target::Lock {
-            submit(move |app| Some(app.set_lock(item.map(|id| (id, None)))));
+        if target == super::desks::DeskIntent::LockScreen {
+            if item.is_none() {
+                request_follow_desktop();
+                return;
+            }
+            let expected = item
+                .and_then(|id| self.library.position(id))
+                .map(|index| (self.library.items[index].path.clone(), self.library.items[index].changed_at()));
+            if item.is_some() && expected.is_none() {
+                return;
+            }
+            submit(move |app| {
+                let (path, modified) =
+                    expected.as_ref().map_or((None, None), |(path, modified)| (path.to_str(), *modified));
+                Some(app.set_lock_screen(item, None, path, modified))
+            });
             return;
         }
-        let everywhere = target == Target::All;
-        let target = match target {
-            Target::All => ApplyTarget::Default,
-            Target::Desktop(space) => {
-                let Some(space) = self.library.spaces.get(space).cloned() else { return };
-                ApplyTarget::Space { space }
-            }
-            Target::Lock => return,
+        let super::desks::DeskIntent::Desktop(ticket) = target else {
+            return;
         };
-        submit(move |app| Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, everywhere, None)));
+        if ticket.resolve(&self.library.spaces).is_none() {
+            super::report(&desktop_changed());
+            return;
+        }
+        submit(move |app| {
+            let Some((target, _)) = app.validate_scope_ticket(&ticket) else {
+                return Some(desktop_changed());
+            };
+            Some(app.apply(item.map(|id| id.to_string()).as_deref(), &target, false, None))
+        });
     }
 
-    pub(super) fn lock_follow(&self) {
-        if self.library.find(Target::Lock).is_some() {
-            self.change_desk(None, Target::Lock);
-        } else if let Some(index) = self.library.effective(self.library.current) {
-            self.put(self.library.items[index].id, Target::Lock);
+    pub(super) fn lock_follow_displayed(displayed_follows: bool) {
+        if super::staging_denied() {
+            return;
+        }
+        let actual_custom = crate::app::with(|app| app.lock_image_revision().0.is_some());
+        if !actual_custom.is_some_and(|custom| follow_intent_matches(displayed_follows, custom)) {
+            super::report(&proto::Response::err(
+                proto::ErrorCode::Invalid,
+                "Lock screen selection changed; try again.",
+            ));
+            return;
+        }
+        Self::lock_follow();
+    }
+
+    pub(super) fn lock_follow() {
+        if super::staging_denied() {
+            return;
+        }
+        let Some(expected) = crate::app::with(|app| app.lock_image_revision()) else { return };
+        if expected.0.is_some() {
+            dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::confirm_lock_follow(expected));
+        } else {
+            // The Settings window may remain visible while Library art and
+            // mtime are deliberately released. Capture the authorized live desktop source.
+            let source = crate::app::with(|app| {
+                if !app.primary_scope_available() {
+                    return None;
+                }
+                let id = app.primary_visible_item()?;
+                let item = crate::app::visible_items(app.library(), app.is_unlocked())
+                    .into_iter()
+                    .find(|item| item.id == id && item.is_playable())?;
+                if !app.source_path_available(id) {
+                    return None;
+                }
+                Some((id, item.path.clone(), std::fs::metadata(&item.path).and_then(|meta| meta.modified()).ok()))
+            })
+            .flatten();
+            let Some((id, path, modified)) = source else {
+                let message = if crate::app::with(|app| app.primary_scope_available()) == Some(true) {
+                    "Choose a wallpaper first."
+                } else {
+                    "Waiting for a connected display"
+                };
+                dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::updater_notice(message));
+                return;
+            };
+            submit(move |app| {
+                let shown = app.primary_visible_item();
+                if !app.primary_scope_available() || app.lock_image_revision() != expected || shown != Some(id) {
+                    return Some(proto::Response::err(
+                        proto::ErrorCode::Invalid,
+                        "Lock screen selection changed; try again.",
+                    ));
+                }
+                Some(app.set_lock_screen(Some(id), None, Some(&path), modified))
+            });
         }
     }
 
-    pub(super) fn desk_menu(&mut self, mtm: MainThreadMarker, target: Target) -> Retained<NSMenu> {
+    pub(super) fn desk_menu(&mut self, mtm: MainThreadMarker, target: super::desks::DeskIntent) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let mut choices = Vec::new();
@@ -208,5 +332,33 @@ impl Ui {
         }
         self.desk_choices = Some((target, choices));
         menu
+    }
+}
+
+pub(super) fn desktop_changed() -> proto::Response {
+    proto::Response::err(proto::ErrorCode::Invalid, "Desktop selection changed; choose again.")
+}
+
+fn request_follow_desktop() {
+    if let Some(expected) = crate::app::with(|app| app.lock_image_revision())
+        && expected.0.is_some()
+    {
+        dispatch2::DispatchQueue::main().exec_async(move || super::dialogs::confirm_lock_follow(expected));
+    }
+}
+
+fn follow_intent_matches(displayed_follows: bool, actual_custom: bool) -> bool {
+    displayed_follows != actual_custom
+}
+
+#[cfg(test)]
+mod lock_follow_tests {
+    use super::*;
+    #[test]
+    fn displayed_follow_state_never_performs_the_opposite_after_state_change() {
+        assert!(follow_intent_matches(true, false));
+        assert!(follow_intent_matches(false, true));
+        assert!(!follow_intent_matches(true, true));
+        assert!(!follow_intent_matches(false, false));
     }
 }

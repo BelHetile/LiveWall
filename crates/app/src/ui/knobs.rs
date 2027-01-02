@@ -14,8 +14,9 @@ use scene::project::{Control, Project, Property};
 use scene::value;
 use serde_json::Value;
 
+use crate::ui::inspector::slider_value::{number, slider_text, stepped};
 use crate::ui::palette::{Rgb, Theme};
-use crate::ui::widgets::{self, Weight};
+use crate::ui::widgets::{self, TextField, Weight};
 
 const NAME_WIDTH: CGFloat = 134.0;
 const SLIDER_WIDTH: CGFloat = 104.0;
@@ -29,34 +30,13 @@ enum Field {
     Slider(Retained<NSSlider>, Retained<NSTextField>),
     Color(Retained<NSColorWell>),
     Choice(Retained<NSPopUpButton>),
-    Text(Retained<NSTextField>),
+    Text(Retained<TextField>),
     Files { choose: Retained<NSButton>, clear: Retained<NSButton> },
 }
 
 // The settings a scene or a page brings along, as rows of the inspector.
 pub struct Knobs {
     rows: Vec<(Property, Field)>,
-}
-
-fn decimals(step: f64) -> usize {
-    return if step >= 1.0 {
-        0
-    } else if step >= 0.1 {
-        1
-    } else {
-        2
-    };
-}
-
-fn stepped(value: f64, min: f64, max: f64, step: f64) -> f64 {
-    let value = if step > 0.0 { min + ((value - min) / step).round() * step } else { value };
-    return value.clamp(min, max);
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn number(value: f64) -> Value {
-    let whole = value.fract().abs() < 1e-9 && value.abs() < 1e15;
-    return if whole { Value::from(value.round() as i64) } else { Value::from((value * 1e6).round() / 1e6) };
 }
 
 fn title(property: &Property) -> String {
@@ -137,12 +117,9 @@ fn build(
             return (Field::Choice(popup), view);
         }
         Control::Text => {
-            let field = widgets::input(mtm, "", WIDE);
+            let field = TextField::new(mtm, WIDE);
             small(&field);
             wire(&field, tag, target);
-            if let Some(cell) = field.cell() {
-                cell.setSendsActionOnEndEditing(true);
-            }
             field.setContentCompressionResistancePriority_forOrientation(
                 750.0,
                 NSLayoutConstraintOrientation::Horizontal,
@@ -208,9 +185,9 @@ impl Knobs {
                     switch.setState(if data.flag() { NSControlStateValueOn } else { NSControlStateValueOff });
                 }
                 Field::Slider(slider, shown) => {
-                    let value = f64::from(data.number());
+                    let value = value.as_f64().unwrap_or_else(|| f64::from(data.number()));
                     slider.setDoubleValue(value);
-                    show_number(property, shown, value);
+                    show_number(shown, &number(value));
                 }
                 Field::Color(well) => {
                     let color = data.vec3();
@@ -245,6 +222,10 @@ impl Knobs {
             .then_some(property);
     }
 
+    pub fn choosing_color(&self) -> bool {
+        return self.rows.iter().any(|(_, field)| matches!(field, Field::Color(well) if well.isActive()));
+    }
+
     // A tag may be reused after an inspector rebuild. Only accept the actual current control.
     pub fn read(&self, sender: &NSControl) -> Option<(String, Value)> {
         let (property, field) = self.rows.get(usize::try_from(sender.tag()).ok()?)?;
@@ -264,8 +245,9 @@ impl Knobs {
             Field::Slider(slider, shown) => {
                 let Control::Slider { min, max, step } = property.control else { return None };
                 let value = stepped(slider.doubleValue(), min, max, step);
-                show_number(property, shown, value);
-                number(value)
+                let stored = number(value);
+                show_number(shown, &stored);
+                stored
             }
             Field::Color(well) => {
                 let [red, green, blue] = Rgb::from_color(&well.color())?.channels();
@@ -282,9 +264,10 @@ impl Knobs {
     }
 }
 
-fn show_number(property: &Property, label: &NSTextField, value: f64) {
-    let step = if let Control::Slider { step, .. } = property.control { step } else { 1.0 };
-    label.setStringValue(&widgets::raw(&format!("{value:.*}", decimals(step))));
+fn show_number(label: &NSTextField, stored: &Value) {
+    let text = widgets::raw(&slider_text(stored));
+    label.setStringValue(&text);
+    label.setToolTip(Some(&text));
 }
 
 #[cfg(test)]
@@ -299,7 +282,6 @@ mod tests {
         assert!((stepped(7.0, 1.0, 5.0, 2.0) - 5.0).abs() < 1e-9);
         assert!((stepped(0.337, 0.0, 1.0, 0.0) - 0.337).abs() < 1e-9);
         assert_eq!((number(2.0), number(0.35), number(-3.0)), (json!(2), json!(0.35), json!(-3)));
-        assert_eq!((decimals(1.0), decimals(0.1), decimals(0.01)), (0, 1, 2));
     }
 
     #[test]

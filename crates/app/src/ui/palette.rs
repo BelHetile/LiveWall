@@ -191,16 +191,19 @@ impl Look {
         }
     }
 
-    pub fn new(appearance: &Appearance) -> Self {
-        let (themes, selected) = Self::catalog(appearance);
-        let mode = match appearance.mode {
+    pub fn mode(appearance: &Appearance) -> usize {
+        match appearance.mode {
             AppearanceMode::System => 0,
             AppearanceMode::Light => 1,
             AppearanceMode::Dark => 2,
-        };
+        }
+    }
+
+    pub fn new(appearance: &Appearance) -> Self {
+        let (themes, selected) = Self::catalog(appearance);
         let mut colors = Theme::new(themes[selected].1);
         colors.wallpaper_tint = Self::resolve_tint(appearance.wallpaper_tint, || themes[selected].1);
-        return Self { mode, theme: selected, themes, colors };
+        return Self { mode: Self::mode(appearance), theme: selected, themes, colors };
     }
 
     pub fn differs(&self, other: &Self) -> bool {

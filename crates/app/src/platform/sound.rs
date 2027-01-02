@@ -89,10 +89,13 @@ impl Tape {
 }
 
 impl Recorder {
-    fn shared() -> Arc<Self> {
+    fn shared() -> Option<Arc<Self>> {
+        if crate::staging_active() {
+            return None;
+        }
         let mut known = RECORDER.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(recorder) = known.upgrade() {
-            return recorder;
+            return Some(recorder);
         }
         let (stop, stopped) = channel();
         let recorder = Arc::new(Self { tape: Shared::default(), stop });
@@ -102,7 +105,7 @@ impl Recorder {
             tracing::warn!(%error, "cannot listen to the sound of the computer");
         }
         *known = Arc::downgrade(&recorder);
-        return recorder;
+        return Some(recorder);
     }
 }
 
@@ -113,9 +116,10 @@ impl Drop for Recorder {
 }
 
 impl Ear {
-    pub fn open() -> Self {
+    pub fn open() -> Option<Self> {
+        let recorder = Recorder::shared()?;
         let analyzer = Analyzer::new(0.0);
-        return Self { recorder: Recorder::shared(), analyzer, rate: 0.0, frames: Vec::new() };
+        return Some(Self { recorder, analyzer, rate: 0.0, frames: Vec::new() });
     }
 
     pub fn levels(&mut self, seconds: f32) -> &Levels {
@@ -136,6 +140,9 @@ type Preflight = unsafe extern "C" fn(&CFString, Option<&CFDictionary>) -> isize
 
 // Whether the user lets LiveWall record sound. macOS has no public question for it, and none is needed to record.
 fn permission() -> Option<isize> {
+    if crate::staging_active() {
+        return None;
+    }
     unsafe {
         let handle = libc::dlopen(PERMISSIONS.as_ptr(), libc::RTLD_LAZY);
         let ask = if handle.is_null() { handle } else { libc::dlsym(handle, c"TCCAccessPreflight".as_ptr()) };
@@ -150,6 +157,9 @@ pub fn answer() -> ExitCode {
 }
 
 fn is_unanswered() -> bool {
+    if crate::staging_active() {
+        return false;
+    }
     let Ok(program) = std::env::current_exe() else { return false };
     let mut look = Command::new(program);
     look.arg(QUESTION).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -158,6 +168,9 @@ fn is_unanswered() -> bool {
 
 // The recording belongs to the output it was made for, and one begun before the user allowed it may stay silent.
 fn run(tape: &Shared, stopped: &Receiver<()>) {
+    if crate::staging_active() {
+        return;
+    }
     let (mut told, mut looks) = (false, 0u32);
     let mut unanswered = permission() == Some(UNANSWERED as isize);
     loop {
@@ -264,6 +277,9 @@ unsafe extern "C-unwind" fn heard(
 
 impl Session {
     fn open(tape: &Shared) -> Result<Self, String> {
+        if crate::staging_active() {
+            return Err("System sound capture is unavailable in staging.".into());
+        }
         let nobody = NSArray::<NSNumber>::new();
         let tap =
             unsafe { CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &nobody) };
@@ -356,7 +372,7 @@ mod tests {
 
     #[test]
     fn one_recording_serves_every_listener() {
-        let (mut first, second) = (Ear::open(), Ear::open());
+        let (mut first, second) = (Ear::open().expect("native ear"), Ear::open().expect("native ear"));
         assert!(Arc::ptr_eq(&first.recorder, &second.recorder));
         assert!(first.levels(0.1).0.iter().all(|level| level.is_finite()));
         drop((first, second));

@@ -1,12 +1,14 @@
 use std::path::Path;
+use std::ptr::NonNull;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSApplication, NSBackingStoreType, NSImage, NSSplitViewController,
-    NSSplitViewItem, NSTitlebarSeparatorStyle, NSView, NSViewController, NSWindow, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWindowToolbarStyle,
+    NSAppearance, NSAppearanceNameAqua, NSApplication, NSBackingStoreType, NSEvent, NSEventMask, NSImage,
+    NSSplitViewController, NSSplitViewItem, NSTitlebarSeparatorStyle, NSView, NSViewController, NSWindow,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSBundle, NSData};
@@ -72,6 +74,23 @@ pub fn panes(mtm: MainThreadMarker, side: &NSView, pages: &NSView, inspector: &I
     return Panes { split, inspector: inspector_item };
 }
 
+/// A click elsewhere takes over what was typed in a field. Buttons and tabs leave the focus where it is, so they would
+/// work with the old value.
+pub fn end_typing_on_click() {
+    let clicked = RcBlock::new(|event: NonNull<NSEvent>| {
+        let click = unsafe { event.as_ref() };
+        if let Some(window) = MainThreadMarker::new().and_then(|mtm| click.window(mtm))
+            && let Some(field) = widgets::typing_in(&window)
+            && !field.mouse_inRect(field.convertPoint_fromView(click.locationInWindow(), None), field.bounds())
+        {
+            window.makeFirstResponder(None);
+        }
+        return event.as_ptr();
+    });
+    // The system keeps the monitor for as long as the app runs.
+    let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &clicked) };
+}
+
 pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> Retained<NSWindow> {
     let size = crate::ui::env("LW_UI_SIZE")
         .and_then(|value| {
@@ -100,6 +119,7 @@ pub fn main_window(mtm: MainThreadMarker, split: &NSSplitViewController) -> Reta
     window.setTitlebarAppearsTransparent(true);
     window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
     window.setContentMinSize(MIN_SIZE);
+    window.setAutorecalculatesKeyViewLoop(true);
     window.setContentViewController(Some(split));
     window.setContentSize(size);
     return window;

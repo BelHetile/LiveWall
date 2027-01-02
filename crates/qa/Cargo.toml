@@ -10,6 +10,10 @@ autotests = false
 name = "portable_core"
 path = "core.rs"
 
+[[test]]
+name = "portable_scoped_model"
+path = "scoped_core.rs"
+
 [lints]
 workspace = true
 

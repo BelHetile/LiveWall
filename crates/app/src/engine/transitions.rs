@@ -10,7 +10,6 @@ use crate::engine::layer::without_actions;
 use crate::engine::node::Node;
 use crate::engine::timed::{Scheduled, take_current};
 use crate::engine::transition::{self, ResolvedTransition};
-use crate::engine::unload::poll_cover;
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 use crate::platform::{cancel_timer, schedule_timer};
@@ -38,14 +37,20 @@ impl Engine {
         return true;
     }
 
-    pub(super) fn begin_transitions(&mut self, spec: Option<&ResolvedTransition>) {
+    pub(super) fn begin_transitions(
+        &mut self,
+        fallback: Option<&ResolvedTransition>,
+        scoped: &std::collections::HashMap<String, ResolvedTransition>,
+    ) {
         for (key, old) in std::mem::take(&mut self.pending_starts) {
             let node = self.surfaces.get(&key).and_then(|surface| self.nodes.get(&surface.item?));
-            match spec {
+            let space = self.multi_live.place(&key).and_then(|place| place.scope.library_space());
+            match space.and_then(|space| scoped.get(space)).or(fallback) {
                 Some(spec) if node.is_some_and(|node| !node.ready(&key)) => {
                     if let Some(video) = node.and_then(Node::video) {
                         self.veil(&key, true);
-                        poll_cover(video.item);
+                        let item = video.item;
+                        self.poll_cover(item);
                     }
                     self.waiting.push(Waiting { key, old, spec: spec.clone(), since: Instant::now() });
                 }
@@ -109,13 +114,12 @@ impl Engine {
     }
 
     fn show_covers(&self) {
-        let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
         for (key, surface) in &self.surfaces {
             if self.waiting.iter().any(|waiting| waiting.key == *key) {
                 continue;
             }
             if let Some(node) = surface.item.and_then(|item| self.nodes.get(&item)) {
-                node.show_cover(key, max_px);
+                node.show_cover(key, usize::try_from(self.display.max_px()).unwrap_or(0));
             }
         }
     }
@@ -125,6 +129,16 @@ impl Engine {
             self.veil(key, false);
             self.detach(old, key);
             self.prune_orphans();
+        }
+    }
+
+    /// Nobody sees the end of a transition to a wallpaper that gets replaced now.
+    pub(super) fn end_replaced_transitions(&mut self) {
+        let chosen = |key: &SurfaceKey| self.chosen.get(key).copied();
+        let shown = |key: &SurfaceKey| self.surfaces.get(key).and_then(|surface| surface.item);
+        let replaced: Vec<_> = self.transitions.keys().filter(|key| chosen(key) != shown(key)).cloned().collect();
+        for key in replaced {
+            self.finish_transition(&key);
         }
     }
 

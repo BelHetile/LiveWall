@@ -98,6 +98,12 @@ impl Dust {
         }
     }
 
+    pub fn sample_films(&self, library: &Library, seconds: f64) {
+        for stroke in self.brushes.iter().flat_map(|brush| &brush.strokes) {
+            stroke.painter.sample_films(library, seconds);
+        }
+    }
+
     pub fn listens(&self) -> bool {
         return self.brushes.iter().any(|brush| brush.system.listens());
     }

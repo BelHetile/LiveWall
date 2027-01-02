@@ -82,6 +82,11 @@ pub struct Policy {
 }
 
 pub fn av1_hardware() -> bool {
+    if crate::staging_active() {
+        // Staging accepts only fixture PNGs; there is no need to query
+        // physical decoder capabilities or imply real AV1 support.
+        return false;
+    }
     return unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) };
 }
 

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/proto", "crates/ctl", "crates/scene", "crates/workshop", "crates/app", "crates/qa"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/BelHetile/LiveWall"
@@ -58,7 +58,6 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-av-foundation = { version = "0.3.2", default-features = false }
 objc2-image-io = { version = "0.3.2", default-features = false }
-objc2-color-sync = { version = "0.3.2", default-features = false }
 objc2-service-management = { version = "0.3.2", default-features = false }
 objc2-video-toolbox = { version = "0.3.2", default-features = false }
 objc2-local-authentication = { version = "0.3.2", default-features = false }

@@ -284,11 +284,14 @@ mod tests {
         return process;
     }
 
+    // The stubs start their last program before they report: one that is just being started when the group is killed
+    // would outlive it. A dropped child is only collected when another one ends, so there is one in every turn.
     async fn wait_gone(pid: u32) {
-        for _ in 0..100 {
+        for _ in 0..200 {
             if !group_alive(pid) {
                 return;
             }
+            let _ = Command::new("/usr/bin/true").status().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -307,7 +310,7 @@ mod tests {
     async fn cancel_escalates_when_term_is_ignored() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("ready");
-        let script = format!("trap \"\" TERM; : > '{}'; sleep 30", marker.display());
+        let script = format!("trap \"\" TERM; sleep 30 & : > '{}'; wait", marker.display());
         let mut child = stub(&script).spawn_piped().expect("spawn");
         let pid = child.pid();
         assert!(pid > 1);
@@ -346,7 +349,7 @@ mod tests {
     async fn cancelling_output_reaps_its_group_registration_and_descendants() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("pid");
-        let mut process = stub("printf '%s' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; sleep 30 & wait");
+        let mut process = stub("sleep 30 & printf '%s' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; wait");
         process.arg("stub").arg(marker.as_os_str().to_owned());
         let child = tokio::spawn(async move { process.output().await });
         await_marker(&marker).await;
@@ -379,7 +382,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("child-ready");
         let mut process =
-            stub("trap 'exit 0' TERM; /bin/sh -c 'trap \"\" TERM; : > \"$1\"; sleep 30' child \"$1\" & wait");
+            stub("trap 'exit 0' TERM; /bin/sh -c 'trap \"\" TERM; sleep 30 & : > \"$1\"; wait' child \"$1\" & wait");
         process.arg("parent").arg(marker.as_os_str().to_owned());
         let mut child = process.spawn_piped().expect("spawn");
         let pid = child.pid();
