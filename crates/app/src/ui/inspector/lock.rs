@@ -6,7 +6,6 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
@@ -197,8 +196,7 @@ fn queue_gif(job: GifJob) {
             });
             let result = result.filter(|_| job.revision.source_unchanged());
             let delivery = GifDelivery { generation: job.generation, result };
-            DispatchQueue::main()
-                .exec_async(move || crate::ui::update(|ui, _| ui.inspector.gif_frames_ready(delivery)));
+            crate::ui::deliver(move |ui| ui.inspector.gif_frames_ready(delivery));
         }
     });
 }
@@ -755,7 +753,7 @@ impl Panel {
         self.progress.setStringValue(&widgets::ns("Sampling frame…"));
         let generation = self.generation;
         self.debounce = Some(schedule_block(DEBOUNCE, false, move || {
-            crate::ui::update(|ui, _| ui.inspector.request_lock_frame(generation, time));
+            crate::ui::deliver(move |ui| ui.inspector.request_lock_frame(generation, time));
         }));
     }
 
@@ -863,8 +861,7 @@ impl Panel {
         self.scene_pending = Some(time);
         if !crate::engine::still::request_scene_preview(generation, setup, source, time, 768, move |result| {
             let delivery = SceneDelivery { generation, time, result };
-            DispatchQueue::main()
-                .exec_async(move || crate::ui::update(|ui, _| ui.inspector.scene_frame_ready(delivery)));
+            crate::ui::deliver(move |ui| ui.inspector.scene_frame_ready(delivery));
         }) {
             self.scene_pending = None;
             self.scene_generate.setEnabled(true);
@@ -941,8 +938,7 @@ impl Panel {
             let picture = answer.ok().filter(|picture| picture.time.is_finite() && picture.time >= 0.0);
             let result = picture.map(|picture| ResultFrame { time: picture.time, image: Frame(picture.image) });
             let delivery = Delivery { ticket, result };
-            DispatchQueue::main()
-                .exec_async(move || crate::ui::update(|ui, _| ui.inspector.lock_frame_ready(delivery)));
+            crate::ui::deliver(move |ui| ui.inspector.lock_frame_ready(delivery));
         });
         self.generator = Some(generator);
     }
