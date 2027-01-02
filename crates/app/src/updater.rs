@@ -572,6 +572,14 @@ mod tests {
     }
 
     #[test]
+    fn the_updater_expects_what_the_build_packs() {
+        let script = include_str!("../../../scripts/sparkle.sh");
+        for line in [format!("SPARKLE_VERSION={SPARKLE_VERSION}"), format!("SPARKLE_FEED_URL={FEED}")] {
+            assert!(script.lines().any(|one| one == line), "{line}");
+        }
+    }
+
+    #[test]
     fn starts_once_and_termination_does_not_destroy_the_controller() {
         let runtime = Runtime::new();
         assert_eq!(runtime.initialize(|| Ok(42)), Ok(()));
