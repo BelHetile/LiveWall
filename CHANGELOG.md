@@ -50,7 +50,8 @@ All notable changes to LiveWall are listed here. The format is based on
 - Web wallpapers that show a website stayed empty after a moment without network, and a muted one could still be heard.
 - A number typed in the inspector or the settings was lost after a click elsewhere, or overwritten during a download.
 - The first double-click on a wallpaper could set the one next to it.
-- Shortcuts stopped working when another app came to the front while one was being recorded.
+- Shortcuts stopped working when another app came to the front or the private folders locked while one was being
+  recorded.
 - Escape did not close dialogs in Russian.
 - The Dock icon and the menu bar of LiveWall disappeared while only the settings were open.
 

@@ -337,9 +337,7 @@ impl Session {
         checked(unsafe { AudioDeviceStart(session.device, session.process) }, "starting the tap")?;
         return Ok(session);
     }
-}
 
-impl Session {
     /// The sound system forgets every recording when it is started again.
     fn ended(&self) -> bool {
         return read(self.device, kAudioDevicePropertyDeviceIsAlive, 0_u32) != Some(1);
@@ -382,34 +380,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "try"]
-    fn try_restart() {
-        let tape = Shared::default();
-        let session = Session::open(&tape).expect("session");
-        let look = |when: &str| {
-            let heard = tape.lock().unwrap().heard.map(|at| at.elapsed());
-            println!(
-                "{when}: output {:?}, device {}, alive {:?}, ended {}, heard {heard:?}",
-                default_output(),
-                session.device,
-                read(session.device, kAudioDevicePropertyDeviceIsAlive, 0_u32),
-                session.ended()
-            );
-        };
-        look("opened");
-        std::thread::sleep(Duration::from_secs(2));
-        look("after 2 s");
-        if std::env::var_os("TRY_KILL").is_some() {
-            println!("{:?}", Command::new("sudo").args(["-n", "killall", "coreaudiod"]).status());
-            for _ in 0..8 {
-                std::thread::sleep(Duration::from_secs(1));
-                look("killed");
-            }
-            drop(session);
-            let again = Session::open(&tape);
-            println!("again {:?}", again.as_ref().err());
-            std::thread::sleep(Duration::from_secs(2));
-            println!("heard {:?}", tape.lock().unwrap().heard.map(|at| at.elapsed()));
+    fn a_running_recording_is_not_opened_again() {
+        // Without the permission there is none.
+        if let Ok(session) = Session::open(&Shared::default()) {
+            assert!(!session.ended());
         }
     }
 

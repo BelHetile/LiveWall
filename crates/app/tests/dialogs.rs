@@ -1,7 +1,7 @@
 //! Dialogs are as large as what they ask for, and no key deletes anything. Views need the main thread, which ordinary
 //! tests do not get.
 
-use livewall::ui::{add_cancel, add_removal, fill, playlist_editor_room, repaint};
+use livewall::ui::{add_cancel, add_removal, fill, playlist_editor_room, repaint, waits_after_removal};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor};
 use objc2_core_graphics::CGColor;
@@ -14,6 +14,7 @@ fn main() {
     layers_follow_light_and_dark(mtm);
     let room = playlist_editor_room(mtm);
     assert!(room.width >= 520.0 && room.height >= 360.0, "the settings of a playlist are not visible: {room:?}");
+    assert!(!waits_after_removal(mtm), "no shortcut works until the next start");
     println!("dialogs: ok");
 }
 

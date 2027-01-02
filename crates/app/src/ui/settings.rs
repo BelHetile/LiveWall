@@ -273,6 +273,15 @@ define_class!(
             self.equivalent(event)
         }
 
+        // A window takes the keys from a view that goes away without telling it.
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, window: Option<&NSWindow>) {
+            if window.is_none() {
+                self.end();
+            }
+            let () = unsafe { msg_send![super(self), viewWillMoveToWindow: window] };
+        }
+
         // The shortcut does not wait for the window to come back.
         #[unsafe(method(windowLeft:))]
         fn window_left(&self, _notification: &NSNotification) {
@@ -280,6 +289,22 @@ define_class!(
         }
     }
 );
+
+/// Whether a field that goes away while it waits for a shortcut keeps all others switched off.
+#[cfg(feature = "test-support")]
+pub fn waits_after_removal(mtm: MainThreadMarker) -> bool {
+    let window = unsafe { NSWindow::new(mtm) };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let row = NSView::new(mtm);
+    let field = RecorderView::new(mtm, Bind::Playlist(None));
+    row.addSubview(&field);
+    window.contentView().expect("content").addSubview(&row);
+    assert!(window.makeFirstResponder(Some(&field)));
+    field.begin();
+    assert!(field.ivars().recording.get());
+    row.removeFromSuperview();
+    return field.ivars().recording.get();
+}
 
 impl RecorderView {
     pub fn new(mtm: MainThreadMarker, bind: Bind) -> Retained<Self> {
