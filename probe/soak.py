@@ -194,6 +194,14 @@ time.sleep(60); measure("a minute later")
 print("actions:", counts)
 print("slow answers (over 2 s): %d, the longest: %s" % (len(slow), sorted(slow, reverse=True)[:12]))
 for reason, where in sorted(errors.items(), key=lambda one: -len(one[1])): print("%5d x %s  (%s)" % (len(where), reason, ", ".join(sorted(set(where)))[:160]))
-print("leaks:", [line.strip() for line in text("sudo", "-n", "leaks", pid(), limit=180).splitlines() if "leaks for" in line or "total leaked" in line])
+found = text("sudo", "-n", "leaks", pid(), limit=180)
+if "leaks for" not in found: found = text("leaks", pid(), limit=180)
+os.makedirs("out", exist_ok=True)
+with open("out/leaks.txt", "w") as file: file.write(found)
+print("leaks:", [line.strip() for line in found.splitlines() if "leaks for" in line or "total leaked" in line])
+kinds = {}
+for line in found.splitlines():
+    if "ROOT " in line: kind = re.sub(r"0x[0-9a-f]+", "", line.split("ROOT ", 1)[1])[:110]; kinds[kind] = kinds.get(kind, 0) + 1
+for kind, count in sorted(kinds.items(), key=lambda one: -one[1])[:15]: print("%6d x %s" % (count, kind))
 restart(); print("restarted, windows:", [(one["item"][:8] if one["item"] else None, one["ready"]) for one in (ctl("windows") or {}).get("windows", [])])
 ended()

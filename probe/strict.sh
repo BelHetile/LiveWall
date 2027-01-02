@@ -7,6 +7,7 @@ command -v ffmpeg >/dev/null || brew install ffmpeg >/dev/null 2>&1
 bash scripts/fixtures.sh > "$out/fixtures.txt" 2>&1; tail -1 "$out/fixtures.txt"
 checker=$(ls "$(xcode-select -p)/usr/lib/libMainThreadChecker.dylib" /Applications/Xcode*.app/Contents/Developer/usr/lib/libMainThreadChecker.dylib 2>/dev/null | head -1); echo "checker: $checker; $(csrutil status)"
 cargo test --locked -p livewall --features test-support --tests --no-run 2>&1 | grep Executable > "$run/suites.txt"; wc -l < "$run/suites.txt"
+cargo build --locked -p lwctl 2>&1 | tail -1
 reports=~/Library/Logs/DiagnosticReports; ls $reports 2>/dev/null > "$run/known.txt"
 # A call on the wrong thread has to be found at all.
 cat > "$run/wrong.swift" <<'EOF'
