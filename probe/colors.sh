@@ -1,14 +1,8 @@
 #!/bin/bash
 # Whether videos and GIFs look the same on the screen after LiveWall has converted them, and what a writer of macOS takes.
 source probe/common.sh
-prepare
-for one in combos mean tags; do swiftc -O "probe/$one.swift" -o "$run/$one" 2>&1 | grep 'error:'; done
-fine=0
-for codec in hevc h264; do for p in ITU_R_709_2 EBU_3213 SMPTE_C P3_D65 ITU_R_2020; do for t in ITU_R_709_2 SMPTE_240M_1995 SMPTE_ST_2084_PQ ITU_R_2100_HLG IEC_sRGB Linear; do for x in ITU_R_709_2 ITU_R_601_4 SMPTE_240M_1995 ITU_R_2020; do
-  answer=$("$run/combos" $p $t $x $codec 2>&1 | grep -E 'ok|REFUSED|NOT|FAILED|reason' | head -1 | cut -c1-200)
-  if [ "$answer" = "ok $p $t $x" ]; then fine=$((fine + 1)); else echo "$codec $p $t $x: $answer"; fi
-done; done; done; done
-echo "$fine of 240 combinations are taken"
+prepare; n=0
+for one in mean tags onscreen; do swiftc -O "probe/$one.swift" -o "$run/$one" 2>&1 | grep 'error:'; done
 bash probe/make.sh || exit 1
 ff() { ffmpeg -y -loglevel error "$@"; }
 flat="color=c=0x4080C0:size=1280x720:rate=30:duration=3"
@@ -21,6 +15,12 @@ ff -f lavfi -i "$flat" -vf "scale=out_color_matrix=bt709,setparams=color_primari
 ff -f lavfi -i "color=c=0x4080C0:size=640x360:rate=10:duration=1" -filter_complex "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none" "$run/plain.gif"
 press 'set visible of (every process whose visible is true and name is not "Finder") to false' >/dev/null
 use fixed; fresh; start; sleep 3
+echo "=== a GIF behind the library window"
+ctl library add "$run/hd.mp4" "$run/plain.gif" >/dev/null; sleep 2
+for f in hd plain hd plain; do ctl apply --item "$(titled $f)" >/dev/null; sleep 3; echo "$f with the window: $(look), $(now)"; shot "gif-$((n += 1))-$f"; done
+"$run/onscreen" | head -16
+ctl optimize "$(titled plain)" >/dev/null; sleep 6; echo "plain converted, with the window: $(look)"; shot "gif-$((n += 1))-converted"
+ctl library remove "$(titled hd)" >/dev/null; ctl library remove "$(titled plain)" >/dev/null; conceal; echo "=== without the window"
 ctl settings set '{"optimize_on_import":false,"muted":true,"open_library_at_launch":false,"pause_when_maximized":false,"pause_when_focused":false,"stop_after_seconds":0,"transition":{"kind":"none"}}' >/dev/null
 for f in hd silent ntsc pal inside screen plain; do
   file="$run/$f.mp4"; [ -e "$file" ] || file="$run/$f.gif"
