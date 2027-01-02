@@ -1,0 +1,7 @@
+{
+  "general": { "clearcolor": "0.1 0.2 0.3", "orthogonalprojection": { "width": 1600, "height": 900 } },
+  "objects": [{
+    "id": 1, "image": "models/box.json", "size": "320 180", "color": "1 0 0",
+    "origin": { "value": "800 450 0", "script": "export function update(value) { value.x = 800 + 600 * Math.sin(engine.runtime); return value; }" }
+  }]
+}
