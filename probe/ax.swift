@@ -5,7 +5,9 @@ import ApplicationServices
 let args = Array(CommandLine.arguments.dropFirst())
 let name = "io.github.belhetile.livewall"
 guard AXIsProcessTrusted() else { print("no Accessibility permission"); exit(2) }
-guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: name).first else { print("LiveWall is not running"); exit(1) }
+// A program outside of a bundle has no identifier: AX_PID names its process.
+let named = ProcessInfo.processInfo.environment["AX_PID"].flatMap { pid_t($0) }.flatMap { NSRunningApplication(processIdentifier: $0) }
+guard let app = named ?? NSRunningApplication.runningApplications(withBundleIdentifier: name).first else { print("LiveWall is not running"); exit(1) }
 let root = AXUIElementCreateApplication(app.processIdentifier)
 AXUIElementSetMessagingTimeout(root, 5)
 
@@ -107,7 +109,7 @@ func need(_ index: Int) -> AXUIElement {
 }
 // Keys and clicks must never reach anything else on this Mac.
 let any = ProcessInfo.processInfo.environment["AX_ANY"] != nil
-if let session = CGSessionCopyCurrentDictionary() as? [String: Any], session["CGSSessionScreenIsLocked"] as? Bool == true, ["click", "double", "right", "at", "drag", "key", "type"].contains(args.first ?? "") { print("the screen is locked, nothing done"); exit(4) }
+if let session = CGSessionCopyCurrentDictionary() as? [String: Any], session["CGSSessionScreenIsLocked"] as? Bool == true, ["click", "double", "right", "at", "drag", "path", "key", "type"].contains(args.first ?? "") { print("the screen is locked, nothing done"); exit(4) }
 func mine() {
     let front = NSWorkspace.shared.frontmostApplication
     if any || front?.processIdentifier == app.processIdentifier { return }
@@ -157,7 +159,23 @@ case "drag":
     mine(at: from); mine(at: to)
     mouse(.mouseMoved, from); mouse(.leftMouseDown, from); usleep(200_000)
     for step in 1...30 { let t = CGFloat(step) / 30; mouse(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)) }
-    usleep(400_000); mouse(.leftMouseUp, to); print("dragged")
+    usleep(UInt32((args.count > 3 ? Double(args[3])! : 0.4) * 1_000_000)); mouse(.leftMouseUp, to); print("dragged")
+case "path":
+    // path x,y,rest x,y,rest ...: pressed at the first place, moved through the others with a rest in seconds at each, let go at the last.
+    let stops = args.dropFirst().map { $0.split(separator: ",").map { Double($0)! } }
+    var at = CGPoint(x: stops[0][0], y: stops[0][1])
+    mine(at: at); mouse(.mouseMoved, at); mouse(.leftMouseDown, at); usleep(UInt32(stops[0][2] * 1_000_000))
+    for stop in stops.dropFirst() {
+        let from = at; at = CGPoint(x: stop[0], y: stop[1])
+        for step in 1...20 { let t = CGFloat(step) / 20; mouse(.leftMouseDragged, CGPoint(x: from.x + (at.x - from.x) * t, y: from.y + (at.y - from.y) * t)) }
+        usleep(UInt32(stop[2] * 1_000_000)); print("at \(Int(at.x)),\(Int(at.y))")
+    }
+    mouse(.leftMouseUp, at); print("let go")
+case "move":
+    let to = args.count > 2 ? CGPoint(x: Double(args[1])!, y: Double(args[2])!) : center(need(1))
+    mine(at: to)
+    for step in 1...5 { mouse(.mouseMoved, CGPoint(x: to.x + CGFloat(5 - step), y: to.y)) }
+    print("the pointer is at \(Int(to.x)),\(Int(to.y))")
 case "key":
     mine()
     var flags: CGEventFlags = []
