@@ -12,7 +12,7 @@ The pinned official Sparkle **2.11.1** release archive SHA-256 is `d1ab0b72bb041
 
 ```sh
 # Uses the pinned verified Sparkle distribution; offline if this exact artifact is present.
-LIVEWALL_SPARKLE_ARCHIVE=/path/to/verified/Sparkle-2.11.1.tar.xz \
+LIVEWALL_SPARKLE_ARCHIVE=/path/to/verified/Sparkle-2.11.2.tar.xz \
   bash scripts/test-sparkle.sh --fixtures-only
 
 # After building the local production bundle (without --install):

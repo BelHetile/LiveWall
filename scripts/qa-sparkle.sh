@@ -10,7 +10,7 @@ Cases: valid, cancel, current, downgrade, tampered, wrong-key, unsigned,
        bad-feed, wrong-id, offline.
 Build the minimal example first: cargo build --locked --release -p livewall
   --features test-support --example updater_qa_host
-Provide its binary and the official pinned Sparkle 2.11.1 tar.xz. No download.
+Provide its binary and the official pinned Sparkle 2.11.2 tar.xz. No download.
 --serve creates and launches a unique signed QA app from /private/tmp. Only
 that app may update itself; its signed test feed and archive are local loopback.
 Use its actual Check for Updates / native dialog / Quit QA buttons. Return to

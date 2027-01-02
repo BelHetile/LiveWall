@@ -3,8 +3,8 @@
 # signed or copied into the app until its exact release SHA-256 is verified.
 set -euo pipefail
 
-SPARKLE_VERSION=2.11.1
-SPARKLE_SHA256=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
+SPARKLE_VERSION=2.11.2
+SPARKLE_SHA256=5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528
 SPARKLE_URL="https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
 SPARKLE_FEED_URL=https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml
 SPARKLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"

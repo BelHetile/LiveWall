@@ -19,7 +19,7 @@ mod activation;
 mod driver;
 
 pub(crate) use activation::production_install_enabled;
-const SPARKLE_VERSION: &str = "2.11.1";
+const SPARKLE_VERSION: &str = "2.11.2";
 const SPARKLE_ID: &str = "org.sparkle-project.Sparkle";
 pub(crate) const APP_ID: &str = "io.github.belhetile.livewall";
 pub(crate) const APP_PATH: &str = "/Applications/LiveWall.app";
@@ -95,7 +95,7 @@ thread_local! {
 }
 
 extern_protocol!(
-    /// Delegate for the pinned Sparkle 2.11.1 updater.
+    /// Delegate for the pinned Sparkle 2.11.2 updater.
     ///
     /// # Safety
     /// These selectors and return ownership match the optional methods of the

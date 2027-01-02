@@ -429,7 +429,7 @@ PRODUCTION_FILES = {
     "Contents/Resources/ru.lproj/Localizable.stringsdict",
     "Contents/Resources/LICENSES/GPL-3.0-legacy.txt",
     "Contents/Resources/LICENSES/MIT-legacy.txt",
-    "Contents/Resources/LICENSES/Sparkle-2.11.1.txt",
+    "Contents/Resources/LICENSES/Sparkle-2.11.2.txt",
 }
 SOURCE_RESOURCES = {
     "Contents/Resources/LICENSE": "LICENSE",
@@ -440,7 +440,7 @@ SOURCE_RESOURCES = {
     "Contents/Resources/ru.lproj/Localizable.stringsdict": "resources/ru.lproj/Localizable.stringsdict",
     "Contents/Resources/LICENSES/GPL-3.0-legacy.txt": "LICENSES/GPL-3.0-legacy.txt",
     "Contents/Resources/LICENSES/MIT-legacy.txt": "LICENSES/MIT-legacy.txt",
-    "Contents/Resources/LICENSES/Sparkle-2.11.1.txt": "LICENSES/Sparkle-2.11.1.txt",
+    "Contents/Resources/LICENSES/Sparkle-2.11.2.txt": "LICENSES/Sparkle-2.11.2.txt",
 }
 FRAMEWORK_PREFIX = "Contents/Frameworks/Sparkle.framework/"
 PRODUCTION_FEED = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml"

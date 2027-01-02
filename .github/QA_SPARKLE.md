@@ -6,8 +6,8 @@ The test-support example `crates/app/examples/updater_qa_host.rs` invokes the sa
 
 ```sh
 cargo build --locked --release -p livewall --features test-support --example updater_qa_host
-scripts/qa-sparkle.sh --dry-run target/release/examples/updater_qa_host /path/to/Sparkle-2.11.1.tar.xz
-scripts/qa-sparkle.sh --serve valid target/release/examples/updater_qa_host /path/to/Sparkle-2.11.1.tar.xz
+scripts/qa-sparkle.sh --dry-run target/release/examples/updater_qa_host /path/to/Sparkle-2.11.2.tar.xz
+scripts/qa-sparkle.sh --serve valid target/release/examples/updater_qa_host /path/to/Sparkle-2.11.2.tar.xz
 ```
 
 Use the official pinned Sparkle distribution, not a third-party binary. The harness verifies its SHA-256, license, version, architecture and signature, creates a fresh owner-only temporary root, embeds the signed framework, creates ephemeral Ed25519 keys without the login keychain, signs the synthetic ZIP and appcast using official `sign_update`, and serves only these two files by numeric loopback. Private fixture keys are erased before launch. The regular production configuration cannot point to this feed. No system trust, accessibility, power or network settings are changed. Tests require an available unlocked console; do not wake or unlock it. The actual installed app may remain running unchanged. Do not start the full LiveWall test-support app for an updater install/relaunch demonstration: a relaunched full app can lose process-local profile overrides.

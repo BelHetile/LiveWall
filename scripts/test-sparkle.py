@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SPARKLE_VERSION = "2.11.1"
+SPARKLE_VERSION = "2.11.2"
 BUNDLE_ID = "io.github.belhetile.livewall"
 FEED = "https://github.com/BelHetile/LiveWall/releases/latest/download/appcast.xml"
 RELEASE_URL = "https://github.com/BelHetile/LiveWall/releases/download/"

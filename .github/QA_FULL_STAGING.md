@@ -13,7 +13,7 @@ The package is constrained to one canonical `/private/tmp/livewall-updater-qa.<3
 ```sh
 scripts/qa-full-staging.sh --dry-run 49152
 # After the dedicated binary is compiled and verified; no actual launch:
-scripts/qa-full-staging.sh --prepare /absolute/path/LiveWallStaging <expected-sha256> /absolute/path/Sparkle-2.11.1.tar.xz 49152
+scripts/qa-full-staging.sh --prepare /absolute/path/LiveWallStaging <expected-sha256> /absolute/path/Sparkle-2.11.2.tar.xz 49152
 # Exact preparation output path; no listener in verify mode:
 python3 scripts/qa-full-staging-feed.py --verify /private/tmp/livewall-updater-qa.<nonce>
 # Only during a separate authorized native test window; never launches an app:

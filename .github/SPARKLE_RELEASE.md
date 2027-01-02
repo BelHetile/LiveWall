@@ -1,13 +1,13 @@
 # Signed in-app updates (Sparkle 2)
 
-LiveWall packages the official Sparkle **2.11.1** framework, including its
+LiveWall packages the official Sparkle **2.11.2** framework, including its
 upstream license and third-party notices. `scripts/sparkle.sh prepare` obtains
-the fixed [upstream release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1),
-checks the SHA-256 from the [official release assets](https://github.com/sparkle-project/Sparkle/releases/expanded_assets/2.11.1),
+the fixed [upstream release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2),
+checks the SHA-256 from the [official release assets](https://github.com/sparkle-project/Sparkle/releases/expanded_assets/2.11.2),
 and validates the framework and signing tool. The framework's symlinks, original
 nested signatures and universal binary are kept intact in the application.
 The host is signed separately and the complete bundle is verified recursively.
-Use `LIVEWALL_SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.1.tar.xz` for an offline build;
+Use `LIVEWALL_SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.2.tar.xz` for an offline build;
 the same checksum is mandatory. The ordinary build caches the verified archive
 below the ignored `build/` directory, not in Git.
 
@@ -169,4 +169,4 @@ real installed LiveWall or user library.
 References: [Sparkle setup](https://sparkle-project.org/documentation/),
 [security customization](https://sparkle-project.org/documentation/customization/),
 [publishing](https://sparkle-project.org/documentation/publishing/), and the
-[pinned Sparkle source release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1).
+[pinned Sparkle source release](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2).

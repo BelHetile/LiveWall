@@ -115,7 +115,7 @@ def build_number(value):
 def verify_signer(tool):
     require(regular(tool) and os.access(tool, os.X_OK), "sign_update is missing or not a regular executable")
     digest = hashlib.sha256(bounded_read(tool, 8 * 1024 * 1024)).hexdigest()
-    require(digest == SIGN_TOOL_SHA256, "sign_update does not match the pinned official Sparkle 2.11.1 executable")
+    require(digest == SIGN_TOOL_SHA256, "sign_update does not match the pinned official Sparkle 2.11.2 executable")
 
 
 

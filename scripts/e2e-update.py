@@ -140,7 +140,7 @@ def main():
           "--bin", "LiveWallStaging", "--bin", "lwctl", timeout=2400)
     target = Path(json.loads(d.run("cargo", "metadata", "--no-deps", "--format-version", "1").stdout)["target_directory"])
     exe = target / "release/LiveWallStaging"
-    archive = root_repo / "build/.sparkle-2.11.1/Sparkle-2.11.1.tar.xz"
+    archive = root_repo / "build/.sparkle-2.11.2/Sparkle-2.11.2.tar.xz"
     d.need(archive.is_file(), "Build the release bundle first to prepare the pinned (public) Sparkle archive.")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

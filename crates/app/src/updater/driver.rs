@@ -1,4 +1,4 @@
-//! The windows of Sparkle 2.11.1 with a few additions: only a signed offer of a published release is shown, the user
+//! The windows of Sparkle 2.11.2 with a few additions: only a signed offer of a published release is shown, the user
 //! agrees to the restart before the download, and changes are held back while the update is installed. An update found
 //! by itself waits until the user is in `LiveWall`.
 use std::cell::{Cell, RefCell};
@@ -603,7 +603,7 @@ fn ask_to_install(gate: Rc<Gate>, generation: u64, note: &'static str, reply: Rc
 }
 
 extern_protocol!(
-    /// The non-deprecated public selectors from SPUUserDriver.h (2.11.1).
+    /// The non-deprecated public selectors from SPUUserDriver.h (2.11.2).
     /// # Safety
     /// All calls run on the main thread, and block argument and NSInteger/BOOL
     /// encodings match the pinned public interface.
@@ -878,7 +878,7 @@ fn set_unseen(unseen: bool) {
 }
 
 extern_protocol!(
-    /// The optional methods of `SPUStandardUserDriverDelegate` (2.11.1) for updates found by themselves.
+    /// The optional methods of `SPUStandardUserDriverDelegate` (2.11.2) for updates found by themselves.
     /// # Safety
     /// All calls run on the main thread; the types match the pinned public interface.
     #[allow(clippy::missing_safety_doc, reason = "objc2 protocol expansion hides Safety section")]
