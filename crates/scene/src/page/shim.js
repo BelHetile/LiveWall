@@ -85,9 +85,32 @@
   // Loudness: the page sets its own volume, and it is scaled by the one of the wallpaper.
 
   let loudness = 1;
-  const masters = new Set();
+  // Track live objects without making the wallpaper their last owner.
+  function liveObjects() {
+    const refs = new Set();
+    const known = new WeakSet();
+    const retired = new FinalizationRegistry(ref => refs.delete(ref));
+    return {
+      add(object) {
+        if (known.has(object)) return;
+        const ref = new WeakRef(object);
+        refs.add(ref);
+        known.add(object);
+        retired.register(object, ref);
+      },
+      forEach(visit) {
+        for (const ref of refs) {
+          const object = ref.deref();
+          if (object === undefined) refs.delete(ref);
+          else visit(object);
+        }
+      },
+    };
+  }
+
+  const masters = liveObjects();
   const own = new WeakMap();
-  const media = new Set();
+  const media = liveObjects();
   const volume = window.HTMLMediaElement && Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "volume");
 
   function level(element) {
@@ -121,7 +144,7 @@
   }
 
   if (window.AudioNode && window.AudioDestinationNode) {
-    const { connect } = AudioNode.prototype;
+    const { connect, disconnect } = AudioNode.prototype;
     const masterOf = new WeakMap();
     define(AudioNode.prototype, "connect", function (target, ...rest) {
       if (!(target instanceof AudioDestinationNode)) return connect.call(this, target, ...rest);
@@ -135,6 +158,10 @@
       }
       connect.call(this, master, ...rest);
       return target;
+    });
+    define(AudioNode.prototype, "disconnect", function (...args) {
+      if (args[0] instanceof AudioDestinationNode) args[0] = masterOf.get(args[0]) ?? args[0];
+      return disconnect.apply(this, args);
     });
   }
 

@@ -1,3 +1,26 @@
+// Count actual scene rendering commands in tests, rather than timing the machine or estimating from object counts.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    draws: usize,
+    writes: usize,
+    allocations: usize,
+}
+
+#[cfg(test)]
+std::thread_local! { static WORK: std::cell::Cell<Work> = std::cell::Cell::new(Work::default()); }
+
+macro_rules! meter {
+    ($field:ident) => {
+        #[cfg(test)]
+        crate::render::WORK.with(|stamp| {
+            let mut work = stamp.get();
+            work.$field += 1;
+            stamp.set(work);
+        });
+    };
+}
+
 pub mod gpu;
 
 mod dust;
@@ -8,6 +31,7 @@ mod shade;
 mod still;
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -90,7 +114,9 @@ pub struct Renderer {
     scripts: Option<Scripts>,
     started: bool,
     board: Rc<RefCell<Board>>,
-    nodes: Vec<Option<Node>>,
+    nodes: BTreeMap<usize, Option<Node>>,
+    node_order: Vec<usize>,
+    node_revision: Option<u64>,
     targets: Option<Targets>,
     recipe: Option<Recipe>,
     calm: u32,
@@ -178,14 +204,16 @@ fn shake(general: &General, clock: f64) -> Vec3 {
 impl Renderer {
     pub fn new(gpu: Rc<Gpu>, files: Files, document: Document, host: Rc<dyn Host>) -> Self {
         let mut board = Board::new(document);
-        board.names = files.package().names().map(|name| name.replace('\\', "/").to_ascii_lowercase()).collect();
+        board.names = files.names().map(|name| name.replace('\\', "/").to_ascii_lowercase()).collect();
         let library = Library::new(gpu, files, &board.document, host);
         let mut renderer = Self {
             library,
             scripts: None,
             started: false,
             board: Rc::new(RefCell::new(board)),
-            nodes: Vec::new(),
+            nodes: BTreeMap::new(),
+            node_order: Vec::new(),
+            node_revision: None,
             targets: None,
             recipe: None,
             calm: 0,
@@ -220,7 +248,7 @@ impl Renderer {
     // Whether anything in the scene moves to the sound of the computer.
     pub fn listens(&self) -> bool {
         let dust = |node: &Option<Node>| matches!(node, Some(Node::Dust(dust)) if dust.listens());
-        return self.library.listens() || self.board.borrow().listens || self.nodes.iter().any(dust);
+        return self.library.listens() || self.board.borrow().listens || self.nodes.values().any(dust);
     }
 
     pub fn hear(&mut self, levels: &Levels) {
@@ -250,10 +278,28 @@ impl Renderer {
     fn grow(&mut self) {
         let mut board = self.board.borrow_mut();
         let document = &mut board.document;
-        let wanted: Vec<i64> = document.objects.iter().flat_map(|object| object.dependencies.iter().copied()).collect();
-        for index in self.nodes.len()..document.objects.len() {
+        if self.node_revision.replace(document.objects.revision) == Some(document.objects.revision) {
+            return;
+        }
+        let previous = self.nodes.len();
+        self.nodes.retain(|index, _| document.objects.get(*index).is_some());
+        if self.nodes.len() < previous {
+            self.library.release_unused();
+        }
+        let wanted: BTreeSet<i64> =
+            document.objects.iter().flat_map(|object| object.dependencies.iter().copied()).collect();
+        self.node_order = document.objects.entries().map(|(index, _)| index).collect();
+        for &index in &self.node_order {
             let object = &document.objects[index];
             let referenced = wanted.contains(&object.id);
+            if let Some(node) = self.nodes.get_mut(&index) {
+                if let Some(Node::Layer(layer)) = node
+                    && let Err(error) = layer.set_reference(&self.library, object, referenced)
+                {
+                    self.library.report(&error.to_string());
+                }
+                continue;
+            }
             let layer = |layer: Layer| Some(Node::Layer(Box::new(layer)));
             let node = match &object.content {
                 Content::Image(image) => Layer::image(&self.library, object, image, referenced).map(layer),
@@ -274,7 +320,7 @@ impl Renderer {
                     layer.describe(image);
                 }
             }
-            self.nodes.push(node);
+            self.nodes.insert(index, node);
         }
     }
 
@@ -287,7 +333,7 @@ impl Renderer {
             let Some(found) = found else { break };
             let above = &document.objects[found];
             let anchor = below.attachment.as_deref().and_then(|name| {
-                return self.nodes.get(found)?.as_ref().and_then(Node::layer)?.anchor(name);
+                return self.nodes.get(&found)?.as_ref().and_then(Node::layer)?.anchor(name);
             });
             matrix = local(above) * anchor.unwrap_or(Mat4::IDENTITY) * matrix;
             visible &= above.visible;
@@ -310,7 +356,7 @@ impl Renderer {
         let size = board.document.general.size;
         let bounds = |hit: &Hit| {
             let object = board.document.objects.get(hit.object)?;
-            let layer = self.nodes.get(hit.object)?.as_ref().and_then(Node::layer)?;
+            let layer = self.nodes.get(&hit.object)?.as_ref().and_then(Node::layer)?;
             let place = self.world(&board.document, hit.object).0 * layer.place(object);
             let corner = |x: f32, y: f32| place.transform_point3((layer.inner / 2.0 * Vec2::new(x, y)).extend(0.0));
             let corners = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)];
@@ -328,7 +374,7 @@ impl Renderer {
         let pointer = board.pointer_place().extend(0.0);
         let hit = |index: usize| {
             let object = board.document.objects.get(index).filter(|object| object.solid)?;
-            let layer = self.nodes.get(index)?.as_ref().and_then(Node::layer)?;
+            let layer = self.nodes.get(&index)?.as_ref().and_then(Node::layer)?;
             let (world, visible) = self.world(&board.document, index);
             let place = (world * layer.place(object)).inverse().transform_point3(pointer);
             let inside = place.truncate().abs().cmple(layer.inner / 2.0).all();
@@ -355,20 +401,22 @@ impl Renderer {
         board.clock += f64::from(seconds);
         board.step = seconds;
         board.document.advance(seconds);
-        self.library.play(board.clock);
         let hits = self.touch(&board);
         board.hits = hits;
         drop(board);
         self.run_scripts();
         self.grow();
         let mut board = self.board.borrow_mut();
-        let (pointer, levels) = (board.pointer_place().extend(0.0), board.levels);
-        for index in 0..self.nodes.len() {
+        let (pointer, levels, clock) = (board.pointer_place().extend(0.0), board.levels, board.clock);
+        for &index in &self.node_order {
             let (world, visible) = self.world(&board.document, index);
             let object = &mut board.document.objects[index];
-            match (&mut self.nodes[index], &object.content) {
-                (Some(Node::Layer(layer)), _) => {
+            match (self.nodes.get_mut(&index).and_then(Option::as_mut), &object.content) {
+                (Some(Node::Layer(layer)), _) if visible || layer.referenced || layer.hidden_needs_sync(object) => {
                     layer.sync(&self.library, object, world, seconds);
+                    if visible || layer.referenced {
+                        layer.sample_films(&self.library, clock);
+                    }
                     object.size = layer.inner;
                     object.effects.iter_mut().for_each(|effect| effect.changed = false);
                 }
@@ -376,6 +424,7 @@ impl Renderer {
                     let place = world.inverse().transform_point3(pointer);
                     let pointer = if place.is_finite() { place } else { Vec3::ZERO };
                     dust.advance(seconds, particles, &Outside { pointer, levels });
+                    dust.sample_films(&self.library, clock);
                 }
                 _ => {}
             }
@@ -390,7 +439,7 @@ impl Renderer {
             let color = (light.color * strength).extend(light.exponent);
             return Some((world.w_axis.truncate().extend(light.radius), color));
         };
-        return document.objects.iter().enumerate().filter_map(|(index, object)| light(index, object)).collect();
+        return document.objects.entries().filter_map(|(index, object)| light(index, object)).collect();
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -424,7 +473,7 @@ impl Renderer {
             return targets.scene.texture.width() == width && targets.scene.texture.height() == height;
         };
         return self.targets.take().filter(fits).unwrap_or_else(|| {
-            self.nodes.iter_mut().flatten().for_each(Node::release);
+            self.nodes.values_mut().flatten().for_each(Node::release);
             self.recipe = None;
             let target = || self.library.gpu().target(width, height, self.library.format());
             return Targets { scene: target(), backdrop: target() };
@@ -468,10 +517,12 @@ impl Renderer {
             strokes: RefCell::default(),
             painters: RefCell::default(),
             moves: Cell::new(false),
+            film: Cell::new(false),
+            feedback: Cell::new(false),
         };
         self.fresh.set(false);
         for index in document.order.iter().copied() {
-            let Some(mut node) = self.nodes.get_mut(index).and_then(Option::take) else { continue };
+            let Some(mut node) = self.nodes.get_mut(&index).and_then(Option::take) else { continue };
             let (world, visible) = self.world(document, index);
             let needed = visible || node.layer().is_some_and(|layer| layer.referenced);
             if needed && node.reads_frame() && !self.fresh.replace(true) {
@@ -489,7 +540,7 @@ impl Renderer {
                     let color = (object.color * object.brightness).extend(object.alpha);
                     let nodes = &self.nodes;
                     let others = |id: i64| {
-                        let mut layers = nodes.iter().flatten().filter_map(Node::layer);
+                        let mut layers = nodes.values().flatten().filter_map(Node::layer);
                         return layers.find(|layer| layer.id == id).and_then(Layer::result);
                     };
                     layer.paint(&stage, &mut encoder, world, color, visible, &others);
@@ -502,7 +553,7 @@ impl Renderer {
             if visible {
                 self.fresh.set(false);
             }
-            self.nodes[index] = Some(node);
+            self.nodes.insert(index, Some(node));
         }
         let bloom = general.bloom.then(|| Bloom {
             strength: general.bloom_strength,
@@ -513,7 +564,8 @@ impl Renderer {
         let same = !stage.moves.get() && self.recipe.as_ref() == Some(&recipe);
         self.calm = if same { self.calm.saturating_add(1) } else { 0 };
         self.recipe = Some(recipe);
-        let shows = always || self.calm < SETTLED;
+        let settle = if stage.film.get() && !stage.feedback.get() { 1 } else { SETTLED };
+        let shows = always || self.calm < settle;
         if shows {
             stage.flush(&mut encoder);
             let mut post = self.library.post();
@@ -599,6 +651,132 @@ mod tests {
         uniform vec3 u_Tint; // {\"material\":\"tint\",\"type\":\"color\",\"default\":\"1 1 1\"}
         void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_Place).rgb * u_Tint, 1.0); }";
 
+    fn generated_scene(gpu: &Rc<Gpu>, state: &mut u32, moving: bool) -> (Renderer, usize) {
+        use crate::package::Package;
+        let mut next = || {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *state >> 16
+        };
+        let count = 2 + next() as usize % 5;
+        let mut objects = Vec::new();
+        for index in 0..count {
+            let at = format!("{} {} 0", next() % 54 + 5, next() % 26 + 3);
+            let mut item = json!({"id":index+1, "image":"box.json", "size":"8 8", "origin":at});
+            if moving && index == 0 {
+                item["alpha"] = json!({"value":1, "animation":{"c0":[{"frame":0,"value":0.1},{"frame":9,"value":1}],
+                    "options":{"fps":1,"length":10,"mode":"loop"}}});
+                item["brightness"] = json!({"value":1,"script":"export function update(v){return 1;}"});
+                item["effects"] = json!([{"file":"effect.json"}]);
+            }
+            objects.push(item);
+        }
+        if moving {
+            objects.push(json!({"id":91,"particle":"dust.json","origin":"32 16 0"}));
+        }
+        let root = json!({"general":{"orthogonalprojection":{"width":64,"height":32}},"objects":objects});
+        let dust = r#"{"material":"m.json","maxcount":6,"emitter":[{"name":"sphererandom","rate":1}],"initializer":[{"name":"lifetimerandom","min":1,"max":2}]}"#;
+        let doc = Document::parse(&root);
+        let entries = [
+            ("dust.json", dust),
+            ("box.json", r#"{"material":"m.json","solidlayer":true}"#),
+            ("effect.json", r#"{"passes":[{"material":"m.json"}]}"#),
+            ("m.json", r#"{"passes":[{"shader":"box","textures":["$white"],"blending":"normal"}]}"#),
+            ("materials/util/effectpassthrough.json", r#"{"passes":[{"shader":"box"}]}"#),
+            ("shaders/box.vert", VERTEX),
+            ("shaders/box.frag", "uniform vec4 g_Color4; void main(){gl_FragColor=g_Color4;}"),
+        ]
+        .map(|(name, data)| (name, data.as_bytes()));
+        let files = Files::new(Package::parse(pack(&entries).unwrap()).unwrap(), None);
+        (Renderer::new(Rc::clone(gpu), files, doc, Rc::new(Plain)), objects.len())
+    }
+
+    #[test]
+    fn hidden_layer_tracks_a_dependency_created_and_removed_by_script() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else {
+            eprintln!("SKIP: no GPU adapter");
+            return;
+        };
+        let (mut scene, _) = generated_scene(&gpu, &mut 12, false);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.target(64, 32, format);
+        scene.board.borrow_mut().document.objects[0].visible = false;
+        let sample = |scene: &mut Renderer| {
+            scene.advance(1.0 / 30.0);
+            scene.draw(&target.view, format, 64, 32);
+            scene.nodes[&0].as_ref().unwrap().layer().unwrap().result().is_some()
+        };
+        assert!(!sample(&mut scene));
+        let id = scene.board.borrow().document.objects[0].id;
+        let consumer = scene.board.borrow_mut().document.create(&json!({"dependencies":[id]})).unwrap();
+        assert!(sample(&mut scene), "a new consumer needs its hidden source rendered into a picture");
+        assert!(scene.board.borrow_mut().document.remove(consumer));
+        assert!(!sample(&mut scene), "the last consumer left; the hidden source no longer needs a picture");
+        assert!(scene.problems().is_empty(), "{:?}", scene.problems());
+        eprintln!("ran GPU runtime dependency regression");
+    }
+
+    #[test]
+    fn seeded_scenes_spend_only_bounded_work_through_a_simulated_hour() {
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(17_734_u32, |s| s.parse().expect("u32 seed"));
+        eprintln!("LIVEWALL_QA_SEED={seed}");
+        let Ok(gpu) = Gpu::open().map(Rc::new) else {
+            eprintln!("SKIP: no GPU adapter");
+            return;
+        };
+        let mut state = seed;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let targets = [(64, 32), (96, 48)].map(|(w, h)| (gpu.target(w, h, format), w, h));
+        for moving in [false, true] {
+            let (mut scene, count) = generated_scene(&gpu, &mut state, moving);
+            let weak = Rc::downgrade(&scene.board);
+            let mut elapsed = 0;
+            let mut intervals = 0;
+            let mut frames = 0;
+            while elapsed < 3600 {
+                // A suspended player sends no tick; resume must not inject time spent asleep.
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                intervals += 1;
+                if state >> 29 == 0 {
+                    assert_eq!(scene.board.borrow().clock.to_bits(), f64::from(elapsed).to_bits());
+                    continue;
+                }
+                scene.advance(1.0);
+                elapsed += 1;
+                let board = scene.board.borrow();
+                assert_eq!(board.clock.to_bits(), f64::from(elapsed).to_bits());
+                assert!(board.document.objects.iter().all(|obj| obj.origin.is_finite()
+                    && obj.size.is_finite()
+                    && obj.alpha.is_finite()
+                    && obj.brightness.is_finite()));
+                assert_eq!((scene.nodes.len(), scene.node_order.len()), (count, count));
+                drop(board);
+                if elapsed % 97 != 0 {
+                    continue;
+                }
+                let index = usize::from(elapsed >= 1800);
+                let (target, w, h) = &targets[index];
+                WORK.with(|v| v.set(Work::default()));
+                let drawn = scene.redraw(&target.view, format, *w, *h);
+                let work = WORK.with(Cell::get);
+                assert!(
+                    work.draws <= 5 * count + 6 && work.writes <= 4 * count + 8 && work.allocations <= 6 * count + 20,
+                    "seed={seed}, moving={moving}, t={elapsed}, {work:?}"
+                );
+                if !moving && ((600..1800).contains(&elapsed) || elapsed >= 2400) {
+                    assert!(!drawn, "static scene submitted a frame at {elapsed}");
+                    assert_eq!(work, Work::default(), "seed={seed}, idle t={elapsed}");
+                }
+                frames += usize::from(drawn);
+            }
+            assert!(intervals > elapsed && frames >= 2, "seed={seed}, frames={frames}");
+            assert!(scene.problems().is_empty(), "{:?}", scene.problems());
+            drop(scene);
+            assert!(weak.upgrade().is_none(), "scene retained after teardown");
+            gpu.wait().unwrap();
+        }
+        eprintln!("ran GPU scene budgets and two simulated hours");
+    }
+
     #[test]
     fn a_scene_rests_until_something_changes() {
         let Ok(gpu) = Gpu::open().map(Rc::new) else { return };
@@ -655,6 +833,90 @@ mod tests {
         show(Some(("first", Vec3::new(0.0, 1.0, 1.0))), [0, 255, 51]);
         show(Some(("third", Vec3::ONE)), [0, 255, 255]);
         assert_eq!(renderer.problems(), Vec::<String>::new());
+    }
+
+    #[derive(Clone, Default)]
+    struct TestFilm {
+        polls: Rc<Cell<usize>>,
+        supply: Rc<Cell<bool>>,
+    }
+
+    impl Host for TestFilm {
+        fn film(&self, bytes: &[u8]) -> Option<Box<dyn Film>> {
+            (bytes == b"ftyp").then(|| Box::new(self.clone()) as Box<dyn Film>)
+        }
+    }
+
+    impl Film for TestFilm {
+        fn size(&self) -> (u32, u32) {
+            (2, 2)
+        }
+        fn frame(&mut self, _: f64, show: &mut dyn FnMut(&[u8], u32)) {
+            self.polls.set(self.polls.get() + 1);
+            if self.supply.get() {
+                show(&[255; 16], 8);
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_film_demand_coalesces_before_a_still_and_rests_without_new_samples() {
+        let Ok(gpu) = Gpu::open().map(Rc::new) else {
+            eprintln!("no graphics adapter: film rendering was not exercised");
+            return;
+        };
+        let film = TestFilm::default();
+        film.supply.set(true);
+        let scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[
+            {"id":1,"image":"model.json","origin":"32 32 0","size":"64 64","visible":{"user":"shown","value":true}}
+        ]})
+        .to_string();
+        let texture = [
+            b"TEXV0005\0TEXI0001\0".to_vec(),
+            [0_i32, 34, 2, 2, 2, 1, 0].into_iter().flat_map(i32::to_le_bytes).collect(),
+            b"TEXB0003\0".to_vec(),
+            [1_i32, -1, 1, 2, 2, 0, 0, 4].into_iter().flat_map(i32::to_le_bytes).collect(),
+            b"ftyp".to_vec(),
+        ]
+        .concat();
+        let files: [(&str,&[u8]);6] = [
+            ("scene.json",scene.as_bytes()),("model.json", br#"{"material":"material.json"}"#),
+            ("material.json",br#"{"passes":[{"shader":"film","blending":"normal","textures":["movie"]}]}"#),
+            ("shaders/film.vert",VERTEX.as_bytes()),("shaders/film.frag",b"uniform sampler2D g_Texture0; varying vec2 v_Place; void main(){gl_FragColor=texSample2D(g_Texture0,v_Place);}"),
+            ("materials/movie.tex",&texture)];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("film.pkg");
+        std::fs::write(&path, pack(&files).expect("pack")).expect("write");
+        let opened = bundle::load(&path, None).expect("load");
+        let mut renderer = opened.renderer(Rc::clone(&gpu), Rc::new(film.clone()), &BTreeMap::new());
+        for _ in 0..120 {
+            renderer.advance(1.0 / 30.0);
+        }
+        assert_eq!(film.polls.get(), 120, "{:?}", renderer.problems());
+        assert_eq!(renderer.library.pending_frames(), 1);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.target(64, 64, format);
+        assert!(renderer.redraw(&target.view, format, 64, 64));
+        assert_eq!(renderer.library.pending_frames(), 0);
+        film.supply.set(false);
+        renderer.advance(1.0 / 30.0);
+        assert!(!renderer.redraw(&target.view, format, 64, 64), "an unchanged movie needs no GPU submit");
+        film.supply.set(true);
+        renderer.advance(1.0 / 30.0);
+        assert!(renderer.redraw(&target.view, format, 64, 64), "a new decoded sample is shown");
+        renderer.set_property("shown", &Data::Flag(false));
+        let before = film.polls.get();
+        for _ in 0..10 {
+            renderer.advance(1.0 / 30.0);
+        }
+        assert_eq!(film.polls.get(), before, "a hidden movie must not reach the decoder");
+        renderer.set_property("shown", &Data::Flag(true));
+        renderer.advance(1.0 / 30.0);
+        assert_eq!(film.polls.get(), before + 1);
+        assert!(renderer.board.borrow_mut().document.remove(0));
+        renderer.advance(1.0 / 30.0);
+        assert!(renderer.nodes.is_empty());
+        assert_eq!(renderer.library.pending_frames(), 0, "the deleted movie is not retained");
     }
 
     #[test]

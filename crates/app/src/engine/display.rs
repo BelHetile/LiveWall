@@ -1,7 +1,9 @@
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNumber, NSString};
+
+use crate::platform::multi_display::display_uuid;
 
 pub struct Display {
     pub uuid: String,
@@ -12,6 +14,9 @@ pub struct Display {
 
 impl Display {
     pub fn main(mtm: MainThreadMarker) -> Self {
+        if crate::staging_active() {
+            return Self::synthetic();
+        }
         let screens = NSScreen::screens(mtm);
         if screens.count() == 0 {
             return Self { uuid: String::new(), id: 0, frame: CGRect::ZERO, scale: 1.0 };
@@ -25,8 +30,20 @@ impl Display {
         };
     }
 
+    pub(super) fn synthetic() -> Self {
+        Self {
+            uuid: "qa-staging-display".into(),
+            id: 0, // never an actual native display authority
+            frame: CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0)),
+            scale: 1.0,
+        }
+    }
+
     // The menu bar and the Dock can change at any time, so this is read fresh instead of cached.
     pub fn usable(&self, mtm: MainThreadMarker) -> CGRect {
+        if crate::staging_active() || self.id == 0 && self.uuid == "qa-staging-display" {
+            return self.frame;
+        }
         let screens = NSScreen::screens(mtm);
         if screens.count() == 0 {
             return self.frame;
@@ -57,11 +74,19 @@ fn screen_number(screen: &NSScreen) -> Option<u32> {
 }
 
 fn uuid(screen: &NSScreen) -> String {
-    if let Some(identifier) = screen_number(screen) {
-        let uuid = unsafe { objc2_color_sync::CGDisplayCreateUUIDFromDisplayID(identifier) };
-        if let Some(string) = objc2_core_foundation::CFUUID::new_string(None, Some(&uuid)) {
-            return string.to_string();
-        }
+    return screen_number(screen).and_then(display_uuid).unwrap_or_else(|| screen.localizedName().to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_display_geometry_has_no_native_display_authority() {
+        let display = Display::synthetic();
+        assert_eq!(display.id, 0);
+        assert_eq!(display.uuid, "qa-staging-display");
+        assert_eq!(display.max_px(), 1920);
+        assert_eq!(display.frame.size, CGSize::new(1920.0, 1080.0));
     }
-    return screen.localizedName().to_string();
 }

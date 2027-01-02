@@ -1,6 +1,7 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use objc2::MainThreadMarker;
@@ -24,25 +25,41 @@ use crate::hotkey;
 use crate::i18n::{self, Strings};
 use crate::import;
 use crate::media::probe;
-use crate::media::{optimize, plan, thumb};
+use crate::media::{optimize, plan, thumb, transaction};
 use crate::menu::{Menu, MenuAction, MenuState};
 use crate::model::{FolderId, Item, ItemId, ItemKind, Library, LockAssignment, SPEEDS, Settings, apply_patch};
 use crate::paths::{DirKind, Paths, Visibility};
-use crate::platform::hotkeys::{Hotkeys, RegisterError};
+use crate::platform::hotkeys::{DynamicHotkey, Hotkeys, RegisterError};
 use crate::platform::observe::Observers;
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::platform::system::{self, LoginItemStatus};
 use crate::platform::{auth, cancel_timer, detect, schedule_timer};
 use crate::process;
-use crate::random;
 use crate::rules;
 use crate::steam::{self, Work};
 use crate::store;
 use crate::tools;
 
+mod direct_assignment;
+mod direct_assignment_model;
+pub(crate) mod display_inventory;
+pub(crate) use direct_assignment::ScopedDestination;
+mod persistence;
+mod playlists;
 mod privacy;
+mod references;
+#[cfg(any(test, feature = "staging-support"))]
+pub(crate) mod staging_guard;
+mod storage_control;
+mod update_control;
 
+pub use persistence::PersistenceStatus;
+pub use playlists::visible_playlists;
 pub use privacy::{visible_folders, visible_items};
+pub use update_control::settle_update;
+pub(crate) use update_control::{
+    UpdateReadiness, UpdateReservation, production_update_source, release_update, reserve_update, update_readiness,
+};
 
 const GEOMETRY_POLL_SECONDS: f64 = 2.0;
 const ICON_PX: usize = 128;
@@ -55,6 +72,8 @@ const INVALID_ITEM_ID: &str = "invalid item id";
 const INVALID_FOLDER_ID: &str = "invalid folder id";
 const NO_SUCH_ITEM: &str = "no such item";
 const NO_SUCH_FOLDER: &str = "no such folder";
+const NOT_CONVERTED: &str =
+    "This Mac cannot play the file as it is. Optimize the wallpaper first, or check that the file still exists.";
 const NO_OPTIMIZE_JOB: &str = "no optimize job for this item";
 const BEING_CONVERTED: &str = "this wallpaper is being converted";
 const SERIALIZATION_FAILED: &str = "serialization failed";
@@ -64,9 +83,56 @@ const NOT_SHOWABLE: &str = "LiveWall can’t show this wallpaper: it was removed
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
+    StoragePlanReady {
+        request: Uuid,
+        signature: [u8; 32],
+        outcome: Option<Result<crate::storage::MigrationPlan, crate::storage::StorageError>>,
+        reply: oneshot::Sender<Response>,
+    },
+    StorageProgress {
+        id: Uuid,
+    },
+    StorageMigrationDone {
+        id: Uuid,
+        outcome: Option<Result<crate::storage::StagedMigration, crate::storage::StorageError>>,
+    },
+    PersistenceRecovery,
+    ToolsInstallDone {
+        response: Response,
+        reply: oneshot::Sender<Response>,
+    },
+    ReferenceReconcile,
+    ReferenceTick,
+    ReferenceChecked {
+        key: references::ReferenceKey,
+        result: references::Observed,
+    },
+    ReferenceImportDone {
+        staged: Result<import::StagedReferences, import::ImportError>,
+        folder: Option<FolderId>,
+        reply: oneshot::Sender<Response>,
+    },
+    MakeManagedReady {
+        key: references::ReferenceKey,
+        staged: Result<import::StagedUserImport, import::ImportError>,
+        reply: oneshot::Sender<Response>,
+    },
+    RelinkReady {
+        key: references::ReferenceKey,
+        staged: Result<import::StagedReferences, import::ImportError>,
+        reply: oneshot::Sender<Response>,
+    },
+    LockImageReady {
+        token: Uuid,
+        expected: Option<crate::model::LockAssignment>,
+        epoch: u64,
+        staged: Result<import::StagedUserImport, import::ImportError>,
+    },
     Quit,
     DisplayChanged,
     SpacesChanged,
+    /// The displays could not be read completely, or a reading in between found them changed.
+    DisplaysRetry,
     FrontmostChanged,
     DisplayAsleep(bool),
     LowPowerChanged,
@@ -74,6 +140,10 @@ pub enum Event {
     ThermalChanged,
     ScreensaverChanged(bool),
     SystemWake,
+    CalendarClockChanged,
+    PlaylistVideoEnded {
+        token: ItemId,
+    },
     OcclusionChanged,
     OcclusionSettled,
     WakeCheck {
@@ -82,7 +152,9 @@ pub enum Event {
     },
     GeometryTick,
     IdleTick,
-    RotateTick,
+    RotateTick {
+        generation: Uuid,
+    },
     UnlockResult {
         success: bool,
         epoch: u64,
@@ -125,35 +197,35 @@ pub enum Event {
     },
     CoverTick {
         item: ItemId,
+        generation: ItemId,
     },
     TransitionDone {
         key: SurfaceKey,
         generation: ItemId,
     },
     Hotkey(HotkeyAction),
-    ItemHotkey(u32),
+    DynamicHotkey(u32),
     Menu(MenuAction),
     ImportDone {
-        report: import::Report,
+        staged: Result<import::StagedUserImport, import::ImportError>,
         folder: Option<FolderId>,
         visibility: Visibility,
         reply: oneshot::Sender<Response>,
     },
-    ThumbnailReady(thumb::Rendered),
+    ThumbnailReady(thumb::Rendered, thumb::CancelToken),
     OptimizeDone {
         item: ItemId,
-        result: Result<optimize::Optimized, String>,
+        result: Result<transaction::Staged, String>,
     },
     RotateDone {
         item: ItemId,
-        result: Result<(String, probe::Probe), String>,
+        result: Result<transaction::Staged, String>,
         reply: oneshot::Sender<Response>,
     },
     DownloadImported {
         job: String,
-        items: Vec<Item>,
+        staged: import::StagedDownload,
     },
-    DownloadResolved,
     DownloadFailed {
         reason: String,
     },
@@ -170,12 +242,29 @@ pub enum Event {
         item: ItemId,
         name: String,
         folder: PathBuf,
-        result: Result<String, String>,
+        visibility: Visibility,
+        token: Uuid,
+        epoch: u64,
+        result: Result<import::StagedExternalAsset, import::ImportError>,
     },
     SteamAccount {
         name: Option<String>,
     },
     Reply(Request, Response, Option<u64>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicLiveTargetStatus {
+    pub display: String,
+    pub space: Option<String>,
+    pub primary: bool,
+    pub state: crate::engine::LiveTargetState,
+    pub revision: crate::platform::multi_display::TopologyRevision,
+}
+
+pub(crate) struct DisplayLiveProjection {
+    pub capture: Option<crate::platform::multi_display::Capture>,
+    pub live: Option<Vec<PublicLiveTargetStatus>>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -189,6 +278,8 @@ pub struct App {
     screen_locked: bool,
     screensaver: bool,
     displays: usize,
+    display_inventory: Rc<display_inventory::SharedDisplayInventory>,
+    display_retry: display_inventory::Retry,
     low_power: bool,
     limited_power: bool,
     thermal_hot: bool,
@@ -199,11 +290,22 @@ pub struct App {
     unlock_pending: Option<Retained<LAContext>>,
     unlock_epoch: u64,
     idle_timer: Option<Retained<NSTimer>>,
-    rotate_timer: Option<Retained<NSTimer>>,
+    rotation: playlists::Rotation,
+    storage: storage_control::StorageControl,
+    persistence: persistence::Persistence,
+    update_control: update_control::UpdateControl,
+    direct_assignment: direct_assignment::DirectAssignmentState,
+    references: references::ReferenceWork,
+    pending_imports: usize,
+    pending_property_copies: usize,
+    pending_tool_installs: usize,
+    pending_property_assets: std::collections::HashMap<(ItemId, String), Uuid>,
     save_timer: Option<Retained<NSTimer>>,
     engine: Engine,
     nap: system::AppNap,
-    _observers: Observers,
+    _observers: Option<Observers>,
+    #[cfg(feature = "staging-support")]
+    staging_profile: Option<Arc<crate::staging::VerifiedProfile>>,
     hotkeys: Hotkeys,
     hotkey_failures: std::collections::BTreeMap<HotkeyAction, String>,
     strings: Strings,
@@ -212,12 +314,16 @@ pub struct App {
     optimize: Arc<optimize::Queue>,
     downloads: Arc<download::Queue>,
     workshop: Arc<steam::Queue>,
-    preparing_downloads: usize,
-    pending_thumbnails: RefCell<std::collections::HashSet<ItemId>>,
+    pending_downloads: Arc<crate::jobs::PendingDownloads>,
+    pending_thumbnails: RefCell<thumb::Queue>,
+    artwork_counters_enabled: bool,
     shown_status: Option<WallpaperStatus>,
+    shown_live_status: Option<Vec<PublicLiveTargetStatus>>,
     previewing: Option<ItemId>,
     rotating: std::collections::HashSet<ItemId>,
     item_hotkey_failures: std::collections::BTreeMap<ItemId, String>,
+    playlist_hotkey_failures: std::collections::BTreeMap<crate::model::PlaylistId, String>,
+    shortcut_recording: bool,
     stopped: bool,
 }
 
@@ -294,47 +400,178 @@ impl PauseReason {
 }
 
 fn discard_media(paths: &Paths, item: &Item) {
-    let file = std::path::Path::new(&item.path);
-    let managed = [Visibility::Public, Visibility::Private]
+    if let Some(file) = [Visibility::Public, Visibility::Private]
         .into_iter()
-        .any(|visibility| file.parent() == Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path()));
-    if managed && item.kind == ItemKind::Web {
-        if let Err(error) = std::fs::remove_dir_all(file) {
-            tracing::warn!(%error, path = %file.display(), "cannot delete the folder of a removed page");
+        .find_map(|visibility| paths.managed_item_path(item, visibility).ok())
+    {
+        if item.kind == ItemKind::Web {
+            if let Err(error) = std::fs::remove_dir_all(&file) {
+                tracing::warn!(%error,"cannot delete owned page folder");
+            }
+            crate::engine::page::forget(item.id);
+        } else {
+            remove_quietly(&file);
         }
-        crate::engine::page::forget(item.id);
-    } else if managed {
-        remove_quietly(file);
     }
     discard_thumbnails(paths, item.id);
 }
 
-/// Clean only a newly created managed import, never user source files or
-/// shared/existing library items (even in the unlikely event of an ID collision).
-fn discard_new_import(paths: &Paths, library: &Library, item: &Item, visibility: Visibility) {
-    if library.items.iter().any(|existing| existing.id == item.id || existing.path == item.path) {
-        return;
-    }
-    let file = std::path::Path::new(&item.path);
-    let id = item.id.to_string();
-    if file.parent() != Some(paths.dir_for(DirKind::Wallpapers, visibility).as_path())
-        || file.file_stem().and_then(std::ffi::OsStr::to_str) != Some(id.as_str())
-    {
-        return;
-    }
-    if item.kind == ItemKind::Web {
-        if let Err(error) = std::fs::remove_dir_all(file) {
-            tracing::warn!(%error, "cannot discard rejected imported page");
+#[derive(PartialEq, Eq)]
+struct RemovalSource {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    mode: u32,
+}
+fn removal_source_proof(paths: &Paths, item: &Item, visibility: Visibility) -> Option<RemovalSource> {
+    use std::os::unix::fs::MetadataExt;
+    let path = paths.managed_item_path(item, visibility).ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    Some(RemovalSource {
+        path,
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        mode: meta.mode(),
+    })
+}
+
+// Delete only the prior manifest's exact verified managed source. References
+// always retain their external bytes; unavailable/forged rows are removed as
+// metadata only. Never infer ownership from a filename in the other visibility.
+fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> bool {
+    let mut retained_media = false;
+    if !item.is_external() {
+        match paths.managed_item_path(item, visibility) {
+            Ok(file) => {
+                let result = if item.kind == ItemKind::Web {
+                    std::fs::remove_dir_all(&file)
+                } else {
+                    std::fs::remove_file(&file)
+                };
+                if let Err(error) = result
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error,"removed wallpaper bytes retained after manifest commit");
+                    retained_media = true;
+                }
+                if item.kind == ItemKind::Web {
+                    crate::engine::page::forget(item.id);
+                }
+            }
+            Err(_) => {
+                // An absent source needs no cleanup. An unverified path must
+                // never be deleted, including aliases to another owned item.
+                retained_media =
+                    !std::fs::symlink_metadata(&item.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            }
         }
-    } else {
-        remove_quietly(file);
     }
-    remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item.id));
+    retained_media
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct RemoveReport {
+    removed: usize,
+    retained_media: usize,
+    retained_cache: usize,
+}
+
+/// Do not disclose whether the unselectable actual origin is a protected
+/// typed assignment, legacy playlist, or retained surface. The typed
+/// getter is not evaluated when the entire playback projection is sealed.
+fn unavailable_legacy_selection(protected: bool, typed: impl FnOnce() -> bool) -> Response {
+    if protected {
+        return Response::err(ErrorCode::Locked, LOCKED);
+    }
+    let reason = if typed() {
+        "This display has a wallpaper of its own, so there is nothing to switch."
+    } else {
+        "macOS does not name this desktop now. Choose Default Wallpaper."
+    };
+    Response::err(ErrorCode::Busy, reason)
+}
+
+/// The desktops that can be chosen by their name. The first one has an empty name.
+fn unique_primary_spaces(known: &[String]) -> BTreeSet<&str> {
+    let mut keys = BTreeMap::new();
+    for space in known.iter().map(String::as_str).filter(|space| *space != spaces::ALL_SPACES) {
+        keys.entry(space).and_modify(|unique| *unique = false).or_insert(true);
+    }
+    keys.into_iter().filter_map(|(space, unique)| unique.then_some(space)).collect()
+}
+
+fn primary_target_admission(
+    target: &ApplyTarget,
+    everywhere: bool,
+    known: &[String],
+) -> Result<(), (ErrorCode, &'static str)> {
+    match target {
+        ApplyTarget::Default => Ok(()),
+        ApplyTarget::Space { .. } if everywhere => {
+            Err((ErrorCode::Invalid, "Choose Default Wallpaper to change all desktops."))
+        }
+        ApplyTarget::Space { space } if unique_primary_spaces(known).contains(space.as_str()) => Ok(()),
+        ApplyTarget::Space { .. } => Err((ErrorCode::NotFound, "No such desktop.")),
+    }
+}
+
+fn playback_origin(library: &Library, scope: &crate::engine::LiveScope) -> Option<ApplyTarget> {
+    use crate::model::scoped_assignment::BindingOrigin;
+    match scope.binding(library).origin {
+        BindingOrigin::Global => Some(ApplyTarget::Default),
+        BindingOrigin::LegacySpace(space) => Some(ApplyTarget::Space { space: space.to_owned() }),
+        BindingOrigin::Display(_) | BindingOrigin::VerifiedSpace(..) => None,
+    }
+}
+
+/// Where the wallpapers of these desktops are set, each place once. One chosen for a display has no controls here.
+fn active_legacy_targets<'a>(
+    library: &Library,
+    scopes: impl IntoIterator<Item = &'a crate::engine::LiveScope>,
+) -> Vec<ApplyTarget> {
+    let mut targets = Vec::new();
+    for scope in scopes {
+        let Some(target) = playback_origin(library, scope) else { continue };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// A request from outside that names a desktop. One that was added a moment ago is not known yet.
+fn explicit_legacy_space_request(request: &Request) -> Option<&ApplyTarget> {
+    match request {
+        Request::Apply { target: target @ ApplyTarget::Space { .. }, .. }
+        | Request::ApplyBoth { target: target @ ApplyTarget::Space { .. }, everywhere: false, .. }
+        | Request::PlaylistAssign { target: target @ ApplyTarget::Space { .. }, everywhere: false, .. } => Some(target),
+        _ => None,
+    }
+}
+
+fn lock_candidate(library: &Library, assignment: Option<LockAssignment>) -> Library {
+    let mut next = library.clone();
+    next.placement.lock = assignment;
+    next
+}
+
+fn removal_candidate(library: &Library, ids: &[ItemId], unlocked: bool) -> Library {
+    let mut next = library.clone();
+    next.remove_items_from_manifest(ids);
+    playlists::repair_assignments(&mut next, unlocked);
+    next
 }
 
 fn discard_thumbnails(paths: &Paths, item: ItemId) {
     for visibility in [Visibility::Public, Visibility::Private] {
-        remove_quietly(&thumb::file(&paths.dir_for(DirKind::Thumbs, visibility), item));
+        if let Err(error) = thumb::discard_owned(paths, visibility, item) {
+            tracing::warn!(%error,"cannot discard owned thumbnail cache");
+        }
     }
 }
 
@@ -347,6 +584,9 @@ fn remove_quietly(path: &std::path::Path) {
 }
 
 fn app_name(bundle: &str) -> String {
+    if crate::staging_active() {
+        return bundle.to_string();
+    }
     return objc2_app_kit::NSWorkspace::sharedWorkspace()
         .runningApplications()
         .to_vec()
@@ -357,22 +597,153 @@ fn app_name(bundle: &str) -> String {
 }
 
 impl App {
+    #[cfg(feature = "test-support")]
     pub fn new(paths: &Paths, mtm: MainThreadMarker) -> (Self, Vec<store::Warning>) {
         let (library, library_warning) = store::load::<Library>(&paths.library_file());
-        let (mut settings, settings_warning) = store::load::<Settings>(&paths.settings_file());
+        Self::from_parts(
+            paths,
+            mtm,
+            library,
+            library_warning,
+            storage_control::StorageControl::new(None, Uuid::new_v4()),
+            #[cfg(feature = "staging-support")]
+            None,
+        )
+    }
+
+    pub fn from_startup(
+        startup: crate::control::Startup,
+        control: Arc<crate::control::ControlLock>,
+        mtm: MainThreadMarker,
+    ) -> (Self, Vec<store::Warning>) {
+        assert!(!crate::staging_active(), "Staging must use its validated startup constructor.");
+        let crate::control::Startup { paths, library, owner, .. } = startup;
+        Self::from_parts(
+            &paths,
+            mtm,
+            library,
+            None,
+            storage_control::StorageControl::new(Some(control), owner),
+            #[cfg(feature = "staging-support")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "staging-support")]
+    pub fn from_staging(
+        startup: crate::control::Startup,
+        control: Arc<crate::control::ControlLock>,
+        mtm: MainThreadMarker,
+        profile: Arc<crate::staging::VerifiedProfile>,
+    ) -> std::io::Result<(Self, Vec<store::Warning>)> {
+        profile.verify_current()?;
+        let binding = crate::control::StagingBinding::from_profile(&profile)?;
+        if crate::staging::active_profile().is_none_or(|active| !Arc::ptr_eq(active, &profile))
+            || startup.staging != Some(binding)
+            || startup.paths.control_dir() != profile.data()
+            || control.root() != profile.data()
+        {
+            return Err(std::io::Error::other("Missing verified staging startup authority."));
+        }
+        control.verify()?;
+        Ok(Self::from_parts(
+            &startup.paths,
+            mtm,
+            startup.library,
+            None,
+            storage_control::StorageControl::new(Some(control), startup.owner),
+            Some(profile),
+        ))
+    }
+
+    pub fn is_staging(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        {
+            self.staging_profile.is_some()
+        }
+        #[cfg(not(feature = "staging-support"))]
+        {
+            false
+        }
+    }
+
+    fn staging_forbidden(&self) -> Option<Response> {
+        self.is_staging()
+            .then(|| Response::err(ErrorCode::Invalid, "This operation is unavailable in isolated update staging."))
+    }
+
+    fn verify_staging_paths(&self) -> bool {
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            return self.paths.control_dir() == profile.data()
+                && crate::staging::active_profile().is_some_and(|active| Arc::ptr_eq(active, profile))
+                && profile.verify_paths().is_ok();
+        }
+        !self.is_staging()
+    }
+
+    fn staging_request_guard(&self, request: &Request) -> Option<Response> {
+        if !self.is_staging() {
+            return None;
+        }
+        #[cfg(feature = "staging-support")]
+        if let Some(profile) = &self.staging_profile {
+            if profile.verify_paths().is_err() {
+                self.enter_persistence_recovery();
+                if matches!(request, Request::Quit | Request::Lock | Request::PersistenceGet) {
+                    return None;
+                }
+                return Some(Response::err(ErrorCode::Busy, persistence::RECOVERY_REQUIRED));
+            }
+            if !staging_guard::request_allowed(request) {
+                return self.staging_forbidden();
+            }
+            if let Request::LibraryAdd { paths, .. } = request
+                && (!self.settings.copy_added_files
+                    || paths.is_empty()
+                    || paths.iter().any(|path| !staging_guard::source_allowed(std::path::Path::new(path))))
+            {
+                return self.staging_forbidden();
+            }
+        }
+        #[cfg(not(feature = "staging-support"))]
+        let _ = request;
+        None
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one shared ordered startup with explicit native or verified staging adapters"
+    )]
+    fn from_parts(
+        paths: &Paths,
+        mtm: MainThreadMarker,
+        mut library: Library,
+        library_warning: Option<store::Warning>,
+        storage: storage_control::StorageControl,
+        #[cfg(feature = "staging-support")] staging_profile: Option<Arc<crate::staging::VerifiedProfile>>,
+    ) -> (Self, Vec<store::Warning>) {
+        let staging = crate::staging_active();
+        let normalized_playlists = library.normalize_playlists();
+        let (mut settings, settings_warning) = storage.load_settings(&paths.settings_file(), staging);
+        let settings_recovery = settings_warning.as_ref().is_some_and(|warning| warning.backup.is_none());
         settings.normalize();
-        settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        if !staging {
+            settings.launch_at_login = matches!(system::login_item_status(), LoginItemStatus::Enabled);
+        }
         let warnings = library_warning.into_iter().chain(settings_warning).collect();
 
-        let language = i18n::select_language(settings.language, &system::preferred_languages());
+        let language =
+            i18n::select_language(settings.language, &if staging { Vec::new() } else { system::preferred_languages() });
         i18n::set_active(language);
         let strings = Strings::new(language);
-        let (hotkeys, hotkey_failures) = register_all(&settings.hotkeys);
-        let unlocked = test_unlocked();
+        let (hotkeys, hotkey_failures) =
+            if staging { (Hotkeys::disabled(), BTreeMap::new()) } else { register_all(&settings.hotkeys) };
+        let unlocked = !staging && test_unlocked();
         let menu = Menu::install(
             mtm,
             &MenuState {
-                title: current_title(&library, None, unlocked, &settings.privacy),
+                title: None,
                 paused: false,
                 status: None,
                 muted: settings.muted,
@@ -385,16 +756,29 @@ impl App {
         let optimize = Arc::new(optimize::Queue::new(&handle));
         let downloads = Arc::new(download::Queue::new(handle.clone()));
         let workshop = Arc::new(steam::Queue::new(handle.clone(), settings.scenes.steam_account.clone()));
+        let artifact_owner = storage.conversion_owner();
+        // Nothing is read before the settings and the state of the screen are known.
+        let display_inventory = Rc::new(display_inventory::SharedDisplayInventory::new());
+        #[cfg(feature = "staging-support")]
+        let engine = if let Some(profile) = &staging_profile {
+            Engine::staging(mtm, paths, artifact_owner, profile, Rc::clone(&display_inventory))
+        } else {
+            Engine::new(mtm, paths, artifact_owner, Rc::clone(&display_inventory))
+        };
+        #[cfg(not(feature = "staging-support"))]
+        let engine = Engine::new(mtm, paths, artifact_owner, Rc::clone(&display_inventory));
         let mut app = Self {
             mtm,
             paused: false,
             display_asleep: false,
             screen_locked: false,
             screensaver: false,
-            displays: system::online_display_count(),
-            low_power: system::low_power_mode(),
-            limited_power: crate::platform::power::limited(),
-            thermal_hot: system::thermal_hot(),
+            displays: if staging { 0 } else { system::online_display_count() },
+            display_inventory,
+            display_retry: display_inventory::Retry::default(),
+            low_power: !staging && system::low_power_mode(),
+            limited_power: !staging && crate::platform::power::limited(),
+            thermal_hot: !staging && system::thermal_hot(),
             snapshot: rules::Snapshot::default(),
             verdict: rules::Verdict::default(),
             geometry_timer: None,
@@ -402,13 +786,24 @@ impl App {
             unlock_pending: None,
             unlock_epoch: 0,
             idle_timer: None,
-            rotate_timer: None,
+            rotation: playlists::Rotation::default(),
+            storage,
+            persistence: persistence::Persistence::default(),
+            update_control: update_control::UpdateControl::default(),
+            direct_assignment: direct_assignment::DirectAssignmentState::default(),
+            references: references::ReferenceWork::default(),
+            pending_imports: 0,
+            pending_property_copies: 0,
+            pending_tool_installs: 0,
+            pending_property_assets: std::collections::HashMap::new(),
             save_timer: None,
             library,
             settings,
-            engine: Engine::new(mtm, paths),
+            engine,
             nap: system::AppNap::new(),
-            _observers: Observers::install(mtm),
+            _observers: (!staging).then(|| Observers::install(mtm)),
+            #[cfg(feature = "staging-support")]
+            staging_profile,
             hotkeys,
             hotkey_failures,
             strings,
@@ -417,22 +812,39 @@ impl App {
             optimize,
             downloads,
             workshop,
-            preparing_downloads: 0,
+            pending_downloads: Arc::default(),
             pending_thumbnails: RefCell::default(),
+            artwork_counters_enabled: thumb::counter_profile(paths),
             shown_status: None,
+            shown_live_status: None,
             previewing: None,
             rotating: std::collections::HashSet::new(),
             item_hotkey_failures: std::collections::BTreeMap::new(),
+            playlist_hotkey_failures: std::collections::BTreeMap::new(),
+            shortcut_recording: false,
             stopped: false,
             paths: paths.clone(),
         };
+        app.validate_startup_sources();
+        if settings_recovery {
+            app.enter_persistence_recovery();
+            app.freeze_persistence();
+        }
+        if !app.mutation_busy() {
+            let save_needed = app.repair_playlist_assignments() || normalized_playlists;
+            if save_needed {
+                app.persist_library_checked();
+            }
+        }
         app.refresh_wallpaper_tint();
         app.register_item_hotkeys();
+        app.sync_playlist_hotkeys();
         app.refresh_scene_files();
+        app.verdict = rules::evaluate(&app.detect(), &rules::Config::from_settings(&app.settings));
+        app.refresh_display_inventory(false);
         app.sync(false);
         app.refresh_rules();
         app.sync_idle_timer();
-        app.restart_rotation();
         return (app, warnings);
     }
 
@@ -440,20 +852,55 @@ impl App {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Quit => self.shutdown(),
-            Event::Request(request, reply) => self.request(request, reply),
-            Event::Hotkey(action) => self.run_hotkey(action),
-            Event::ItemHotkey(id) => {
-                if let Some(item) = self.hotkeys.item_for(id) {
-                    self.toggle_item(item);
+            Event::Request(request, reply) => self.request(request, reply, true),
+            Event::StoragePlanReady { request, signature, outcome, reply } => {
+                self.finish_storage_plan(request, signature, outcome, reply);
+            }
+            Event::StorageProgress { id } => self.storage_progress(id),
+            Event::StorageMigrationDone { id, outcome } => self.finish_storage_migration(id, outcome),
+            Event::PersistenceRecovery => {
+                self.freeze_persistence();
+                self.refresh_display_inventory(true);
+            }
+            Event::ToolsInstallDone { response, reply } => {
+                self.pending_tool_installs = self.pending_tool_installs.saturating_sub(1);
+                let _ = reply.send(response);
+                crate::ui::changed();
+            }
+            Event::ReferenceReconcile => self.reconcile_reference_changes(),
+            Event::ReferenceTick => self.refresh_active_references(),
+            Event::ReferenceChecked { key, result } => {
+                if !self.reference_checked(&key, result) {
+                    return;
                 }
             }
-            Event::Menu(action) => self.run_menu(action),
-            Event::ImportDone { report, folder, visibility, reply } => {
-                let response = self.finish_import(&report, folder, visibility);
+            Event::ReferenceImportDone { staged, folder, reply } => {
+                self.pending_imports = self.pending_imports.saturating_sub(1);
+                let response = self.finish_reference_import(staged, folder);
                 let _ = reply.send(response);
             }
-            Event::ThumbnailReady(rendered) => {
-                self.finish_thumbnail(rendered);
+            Event::MakeManagedReady { key, staged, reply } => self.finish_make_managed(&key, staged, reply),
+            Event::RelinkReady { key, staged, reply } => self.finish_relink(&key, staged, reply),
+            Event::LockImageReady { token, expected, epoch, staged } => {
+                self.finish_lock_image(token, expected, epoch, staged);
+            }
+            Event::Hotkey(action) => self.run_hotkey(action),
+            Event::DynamicHotkey(id) => match self.hotkeys.dynamic_for(id) {
+                Some(DynamicHotkey::Item(item)) => self.toggle_item(item),
+                Some(DynamicHotkey::Playlist(playlist)) => self.run_playlist_hotkey(playlist),
+                None => {}
+            },
+            Event::Menu(action) => self.run_menu(action),
+            Event::ImportDone { staged, folder, visibility, reply } => {
+                self.pending_imports = self.pending_imports.saturating_sub(1);
+                let response = match staged {
+                    Ok(staged) => self.finish_import(staged, folder, visibility),
+                    Err(error) => error.response(),
+                };
+                let _ = reply.send(response);
+            }
+            Event::ThumbnailReady(rendered, token) => {
+                self.finish_thumbnail(rendered, &token);
                 return;
             }
             Event::OptimizeDone { item, result } => self.finish_optimize(item, result),
@@ -461,11 +908,7 @@ impl App {
                 let response = self.finish_rotate(item, result);
                 let _ = reply.send(response);
             }
-            Event::DownloadImported { job, items } => self.finish_download_import(&job, items),
-            Event::DownloadResolved => {
-                self.preparing_downloads = self.preparing_downloads.saturating_sub(1);
-                crate::ui::changed();
-            }
+            Event::DownloadImported { job, staged } => self.finish_download_import(&job, staged),
             Event::DownloadFailed { reason } => crate::ui::download_failed(&reason),
             Event::WorkshopImported { job, staged } => self.finish_workshop_import(&job, staged),
             Event::WorkshopFailed { reason } => crate::ui::workshop_failed(&reason),
@@ -476,38 +919,94 @@ impl App {
             }
             Event::SaveLibrary => {
                 cancel_timer(self.save_timer.take());
-                self.persist_library();
-                self.engine.refresh_desktop(&self.library, false);
+                if !self.mutation_busy() {
+                    self.persist_library();
+                    self.engine.refresh_desktop(&self.library, false);
+                }
             }
-            Event::FileTaken { item, name, folder, result } => {
-                let home = |entry: &Item| entry.id == item && std::path::Path::new(&entry.path) == folder;
-                match result {
-                    Ok(value) if self.library.items.iter().any(home) => {
-                        let _ = self.set_property(item, &name, Some(value.into()));
+            Event::FileTaken { item, name, folder, visibility, token, epoch, result } => {
+                self.pending_property_copies = self.pending_property_copies.saturating_sub(1);
+                crate::ui::changed();
+                let key = (item, name.clone());
+                if self.pending_property_assets.get(&key) != Some(&token) {
+                    return;
+                }
+                self.pending_property_assets.remove(&key);
+                let response = (|| -> Result<(), Response> {
+                    if self.storage_guard().is_some()
+                        || self.unlock_epoch != epoch
+                        || (visibility == Visibility::Private && !self.unlocked)
+                    {
+                        return Err(Response::err(ErrorCode::Locked, LOCKED));
                     }
-                    // The wallpaper was moved or removed meanwhile, and nobody will look for the copy.
-                    Ok(value) => page::discard(&folder, &value.into()),
-                    Err(reason) => crate::ui::file_failed(&reason),
+                    let entry = self
+                        .library
+                        .items
+                        .iter()
+                        .find(|entry| entry.id == item && self.library.visibility(entry) == visibility)
+                        .ok_or_else(|| Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."))?;
+                    let current = self.paths.managed_item_path(entry, visibility).map_err(|_| {
+                        Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.")
+                    })?;
+                    if current != folder {
+                        return Err(Response::err(ErrorCode::Invalid, "Wallpaper changed; try again."));
+                    }
+                    let (project, _) = self.project(item)?;
+                    if !project.properties.iter().any(|property| property.name == name && property.is_given()) {
+                        return Err(Response::err(ErrorCode::Invalid, "The wallpaper setting changed; try again."));
+                    }
+                    let staged = result.map_err(import::ImportError::response)?;
+                    let value = Value::String(staged.publish(&current).map_err(import::ImportError::response)?);
+                    if let Err(error) = self.set_property(item, &name, Some(value.clone())) {
+                        if !self.persistence_status().library_dirty && !self.persistence.recovery_required() {
+                            page::discard(&current, &value);
+                        }
+                        return Err(error);
+                    }
+                    Ok(())
+                })();
+                if let Err(response) = response
+                    && let proto::ResponseBody::Err(error) = response.body
+                {
+                    crate::ui::file_failed(&error.message);
                 }
             }
             Event::SteamAccount { name } => {
-                self.settings.scenes.steam_account = name;
-                self.persist_settings();
+                if self.update_install_reserved() {
+                    // Readiness checked the queue's account against settings.
+                    // Never let an unexpected queued result write under Install.
+                    return;
+                }
+                if self.settings.scenes.steam_account != name {
+                    self.settings.scenes.steam_account = name;
+                    self.persist_settings();
+                }
             }
             Event::Reply(request, response, serial) => crate::ui::reply(&request, &response, serial),
             Event::UnlockResult { success, epoch } => self.finish_unlock(success, epoch),
             Event::IdleTick => self.idle_tick(),
-            Event::RotateTick => self.rotate_tick(),
+            Event::RotateTick { generation } => self.rotate_tick(generation),
+            Event::PlaylistVideoEnded { token } => self.playlist_video_ended(token),
+            Event::CalendarClockChanged => self.calendar_clock_changed(),
             Event::VideoLoaded { item, generation } => {
                 let playback = self.playback();
                 if !self.engine.on_video_loaded(item, generation, &self.library, &playback) {
                     return;
                 }
                 self.refresh_power();
+                self.publish_status();
+                self.publish_live_projection();
             }
-            // Frames change nothing the menu shows.
+            // Ordinary GIF frames change no status. A terminal generation
+            // failure is a real state change and publishes once.
             Event::GifTick { item, token } => {
-                self.engine.on_gif_tick(item, token);
+                if self.engine.on_gif_tick(item, token) {
+                    let playback = self.playback();
+                    self.engine.refresh_playback(&self.library, &playback);
+                    self.refresh_power();
+                    self.publish_status();
+                    self.publish_live_projection();
+                }
                 return;
             }
             Event::Pressed(down) => self.engine.press(down),
@@ -516,6 +1015,9 @@ impl App {
                 return;
             }
             Event::WallpaperChanged { item } => {
+                if self.persistence.privacy_recovery_required() {
+                    return;
+                }
                 let change = self.engine.on_changed(item);
                 if matches!(change, Change::First | Change::Pictured) {
                     self.engine.refresh_desktop(&self.library, false);
@@ -528,23 +1030,33 @@ impl App {
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
                 self.publish_status();
+                self.publish_live_projection();
                 crate::ui::changed();
             }
             Event::StillReady { item, path, staged } => {
+                if self.persistence.recovery_required() || !self.verify_persistence_owner() {
+                    self.engine.on_still_failed(&path.to_string_lossy());
+                    return;
+                }
                 self.engine.on_still_ready(item, &path, staged, &self.library);
                 self.publish_status();
                 crate::ui::changed();
             }
             Event::StillFailed { path } => self.engine.on_still_failed(&path),
-            Event::DesktopVerify => self.engine.on_desktop_verify(),
-            Event::CoverTick { item } => {
-                if !self.engine.check_cover(item) {
+            Event::DesktopVerify => {
+                if !self.persistence.recovery_required() && self.verify_persistence_owner() {
+                    self.engine.on_desktop_verify();
+                }
+            }
+            Event::CoverTick { item, generation } => {
+                if !self.engine.on_cover_tick(item, generation) {
                     return;
                 }
                 let playback = self.playback();
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
                 self.publish_status();
+                self.publish_live_projection();
             }
             Event::VideoUnloadTick { item, generation } => {
                 let playback = self.playback();
@@ -552,11 +1064,13 @@ impl App {
                     return;
                 }
                 self.publish_status();
+                self.publish_live_projection();
             }
             Event::VideoFreezeReady { item, generation, frame } => {
                 let playback = self.playback();
                 self.engine.on_video_frozen(item, generation, frame, &self.library, &playback);
                 self.publish_status();
+                self.publish_live_projection();
                 crate::ui::changed();
             }
             Event::TransitionDone { key, generation } => {
@@ -566,11 +1080,19 @@ impl App {
                 let playback = self.playback();
                 self.engine.refresh_playback(&self.library, &playback);
                 self.refresh_power();
+                self.publish_status();
+                self.publish_live_projection();
             }
-            Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token),
+            Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token, &self.library),
             Event::DisplayChanged => self.on_display_changed(),
             Event::SpacesChanged => {
+                self.refresh_display_inventory(false);
                 self.sync(true);
+                self.refresh_rules();
+            }
+            Event::DisplaysRetry => {
+                self.read_displays(false);
+                self.sync(false);
                 self.refresh_rules();
             }
             Event::DisplayAsleep(asleep) => self.on_display_asleep(asleep),
@@ -603,9 +1125,15 @@ impl App {
             Event::ScreenLocked => self.on_screen_locked(),
             Event::ScreenUnlocked => self.on_screen_unlocked(),
             Event::SystemWake => {
+                self.engine.suspend_native();
+                self.refresh_display_inventory(true);
+                self.sync_after_session_return();
                 self.limited_power = crate::platform::power::limited();
                 self.refresh_rules();
-                self.engine.on_wake();
+                if !self.persistence.privacy_recovery_required() {
+                    self.calendar_clock_changed();
+                    self.engine.on_wake();
+                }
             }
             Event::FrontmostChanged | Event::GeometryTick => self.refresh_rules(),
         }
@@ -617,49 +1145,117 @@ impl App {
         let displays = system::online_display_count();
         let connected = displays > std::mem::replace(&mut self.displays, displays).max(1);
         if self.settings.privacy.lock_on_display && connected {
+            // First, so that nothing private gets to the new display.
             self.lock();
         }
+        self.refresh_display_inventory(false);
         self.sync(false);
         self.refresh_rules();
     }
 
     fn on_display_asleep(&mut self, asleep: bool) {
         self.display_asleep = asleep;
-        if asleep && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
+        self.refresh_display_inventory(asleep);
+        if asleep {
+            self.engine.suspend_native();
+            self.lock_with_screen();
+        } else {
+            self.sync_after_session_return();
         }
         self.refresh_rules();
-        if !asleep {
+        if !asleep && !self.persistence.privacy_recovery_required() {
+            self.calendar_clock_changed();
             self.engine.on_wake();
         }
     }
 
     fn on_screensaver(&mut self, active: bool) {
         self.screensaver = active;
-        if active && self.settings.privacy.lock_on_screen_lock {
-            self.lock();
+        self.refresh_display_inventory(active);
+        if active {
+            self.engine.suspend_native();
+            self.lock_with_screen();
+        } else {
+            self.sync_after_session_return();
         }
         self.refresh_rules();
     }
 
     fn on_screen_locked(&mut self) {
         self.screen_locked = true;
-        if self.settings.privacy.lock_on_screen_lock {
-            self.lock();
-        }
+        self.refresh_display_inventory(true);
+        self.engine.suspend_native();
+        self.lock_with_screen();
         self.engine.on_lock();
         self.refresh_rules();
     }
 
+    fn lock_with_screen(&mut self) {
+        if self.settings.privacy.lock_on_screen_lock {
+            self.lock();
+        }
+    }
+
     fn on_screen_unlocked(&mut self) {
         self.screen_locked = false;
+        self.refresh_display_inventory(false);
+        if self.persistence.privacy_recovery_required() {
+            return;
+        }
+        self.sync_after_session_return();
         self.engine.on_unlock(&self.library);
         self.refresh_rules();
         self.engine.on_wake();
     }
+    fn sync_after_session_return(&mut self) {
+        if !self.is_staging()
+            && !self.mutation_busy()
+            && !self.stopped
+            && !self.display_asleep
+            && !self.screen_locked
+            && !self.screensaver
+        {
+            self.sync(false);
+        } else {
+            self.publish_live_projection();
+        }
+    }
 
-    fn request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+    fn request(&mut self, request: Request, reply: oneshot::Sender<Response>, wire: bool) {
+        if let Some(error) = self.staging_request_guard(&request) {
+            let _ = reply.send(error);
+            return;
+        }
+        if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
+            let _ = reply.send(Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED));
+            return;
+        }
+        if !storage_control::request_allowed(&request)
+            && let Some(error) = self.storage_guard()
+        {
+            let _ = reply.send(error);
+            return;
+        }
+        if !update_control::request_allowed(&request)
+            && let Some(error) = self.update_mutation_guard()
+        {
+            let _ = reply.send(error);
+            return;
+        }
+        if wire && let Some(target) = explicit_legacy_space_request(&request) {
+            let denied = self.deny(&request).or_else(|| {
+                self.displays_unchanged();
+                self.validate_primary_target(target, false).err()
+            });
+            if let Some(error) = denied {
+                let _ = reply.send(error);
+                return;
+            }
+        }
         match request {
+            Request::StoragePlan { parent } => self.start_storage_plan(parent, reply),
+            Request::LibraryMakeManaged { id, consent } => self.start_make_managed(&id, consent, reply),
+            Request::LibraryRelink { id, path } => self.start_relink(&id, path, reply),
             Request::LibraryAdd { paths, folder } => self.start_import(paths, folder.as_deref(), reply),
             Request::Probe { path } => self.start_probe(path, reply),
             Request::Tools => self.start_tools(reply),
@@ -667,6 +1263,11 @@ impl App {
             Request::Download { url, consent } => self.start_download(url, consent, reply),
             Request::Rotate { id, turns } => self.start_rotate(&id, turns, reply),
             Request::WorkshopSearch { text, kind, category, sort, mature, page } => {
+                if mature && !self.settings.workshop_show_mature_results {
+                    let _ = reply
+                        .send(Response::err(ErrorCode::Invalid, "Enable mature Workshop results in Settings first."));
+                    return;
+                }
                 let query = Query { text, kind, category, sort, mature, page };
                 self.reply_with(reply, async move {
                     return match steam::find(&query).await {
@@ -675,8 +1276,8 @@ impl App {
                     };
                 });
             }
-            Request::WorkshopDownload { item, consent, folder } => {
-                self.start_workshop_download(&item, consent, folder.as_deref(), reply);
+            Request::WorkshopDownload { item, consent, again, folder } => {
+                self.start_workshop_download(&item, consent, again, folder.as_deref(), reply);
             }
             other => {
                 let response = self.dispatch(&other);
@@ -701,17 +1302,34 @@ impl App {
 
     // The local UI attempt is an echo token, not part of the public IPC protocol.
     fn submit_ui(&mut self, request: Request, serial: Option<u64>) {
-        let (reply, receiver) = oneshot::channel();
         let echo = request.clone();
-        self.request(request, reply);
+        self.submit_with_reply(request, move |response| post(Event::Reply(echo, response, serial)));
+    }
+
+    pub(crate) fn submit_with_reply(&mut self, request: Request, done: impl FnOnce(Response) + Send + 'static) {
+        let (reply, receiver) = oneshot::channel();
+        self.request(request, reply, false);
         self.handle.spawn(async move {
             if let Ok(response) = receiver.await {
-                post(Event::Reply(echo, response, serial));
+                done(response);
             }
         });
     }
 
     fn start_import(&mut self, paths: Vec<String>, folder: Option<&str>, reply: oneshot::Sender<Response>) {
+        #[cfg(feature = "staging-support")]
+        if self.is_staging()
+            && (!self.settings.copy_added_files
+                || paths.is_empty()
+                || paths.iter().any(|path| !staging_guard::source_allowed(std::path::Path::new(path))))
+        {
+            let _ = reply.send(self.staging_forbidden().expect("staging"));
+            return;
+        }
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let folder = match folder.map(parse_folder).transpose() {
             Ok(folder) => folder,
             Err(response) => {
@@ -726,38 +1344,77 @@ impl App {
                 return;
             }
         };
-        // A private import must never create public media or thumbnails.
-        let dest = self.paths.dir_for(DirKind::Wallpapers, visibility);
-        let thumbs = self.paths.dir_for(DirKind::Thumbs, visibility);
+        // Capture the copy/reference preference and exact destination now;
+        // neither changes the interpretation of a pending async import.
+        let copy = self.settings.copy_added_files;
+        if !copy && visibility == Visibility::Private {
+            let _ = reply.send(Response::err(
+                ErrorCode::Invalid,
+                "Turn on “Copy Added Files into Library” to add files to a private folder.",
+            ));
+            return;
+        }
+        let storage = self.paths.clone();
         let policy = self.probe_policy();
+        self.pending_imports += 1;
         self.handle.spawn(async move {
-            let report = import::run(&paths, &dest, &thumbs, policy, import::Transfer::Copy).await;
-            post(Event::ImportDone { report, folder, visibility, reply });
+            if copy {
+                let staged = import::StagedUserImport::stage(storage, paths, policy).await;
+                post(Event::ImportDone { staged, folder, visibility, reply });
+            } else {
+                let staged = import::StagedReferences::stage(storage, paths, policy).await;
+                post(Event::ReferenceImportDone { staged, folder, reply });
+            }
         });
     }
 
-    fn finish_import(&mut self, report: &import::Report, folder: Option<FolderId>, visibility: Visibility) -> Response {
+    fn finish_import(
+        &mut self,
+        staged: import::StagedUserImport,
+        folder: Option<FolderId>,
+        visibility: Visibility,
+    ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if self.is_staging() && visibility != Visibility::Public {
+            return self.staging_forbidden().expect("staging");
+        }
         if let Err((code, message)) = finish_import_destination(&self.library, self.unlocked, folder, visibility) {
-            for imported in &report.imported {
-                discard_new_import(&self.paths, &self.library, &imported.item, visibility);
-            }
             return Response::err(code, message);
         }
+        let staged_ids: std::collections::HashSet<_> = staged.item_ids().collect();
+        if self.library.items.iter().any(|item| staged_ids.contains(&item.id)) {
+            return import::ImportError::Staging.response();
+        }
+        let dest = self.paths.dir_for(DirKind::Wallpapers, visibility);
+        let thumbs = self.paths.dir_for(DirKind::Thumbs, visibility);
+        let report = match staged.publish(&dest, &thumbs) {
+            Ok(report) => report,
+            Err(error) => return error.response(),
+        };
         let added = report.imported.len();
         let items = report
             .imported
-            .iter()
+            .into_iter()
             .map(|imported| {
-                let mut item = imported.item.clone();
+                let mut item = imported.item;
                 item.folder = folder;
-                return item;
+                item
             })
             .collect();
+        let epoch = self.persistence_epoch();
         self.add_items(items);
-        return ok(&AddReport { added, skipped: report.skipped, results: &report.results });
+        return self.persistence_reply_since(
+            epoch,
+            ok(&AddReport { added, skipped: report.skipped, results: &report.results }),
+        );
     }
 
     fn add_items(&mut self, mut items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
         let av1: Vec<String> = if probe::av1_hardware() {
             Vec::new()
         } else {
@@ -770,55 +1427,97 @@ impl App {
         for item in &mut items {
             item.volume = self.settings.volume;
             item.speed = self.settings.speed;
-            if item.needs_optimize && self.settings.optimize_on_import {
+            if !self.is_staging() && !item.is_external() && item.needs_optimize && self.settings.optimize_on_import {
                 queue.push(item.id);
             }
         }
         // Import producers have already validated the destination and assigned
         // it before inserting the item. Optimization never races with a move.
         self.library.items.extend(items);
-        self.persist_library();
+        self.repair_playlist_assignments();
+        let saved = self.persist_library_checked();
         self.reapply();
-        for item in queue {
-            let _ = self.on_optimize_requested(item);
+        self.restart_rotation();
+        // Do not transform newly imported media until its row is durable.
+        if saved {
+            for item in queue {
+                let _ = self.on_optimize_requested(item);
+            }
+        } else {
+            self.defer_import_optimization(queue);
         }
     }
 
-    fn finish_download_import(&mut self, job: &str, items: Vec<Item>) {
+    fn finish_download_import(&mut self, job: &str, staged: import::StagedDownload) {
+        if self.downloads.is_cancelled(job) || self.storage_guard().is_some() {
+            self.downloads.complete(job, download::JobState::Cancelled);
+            return;
+        }
+        if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
+            self.downloads.complete(
+                job,
+                download::JobState::Failed { reason: "The folder with the wallpapers is not available.".into() },
+            );
+            return;
+        }
+        if staged.item_ids().any(|id| self.library.items.iter().any(|item| item.id == id)) {
+            self.downloads
+                .complete(job, download::JobState::Failed { reason: "Cannot save the downloaded wallpaper.".into() });
+            return;
+        }
+        let Ok(items) = staged.publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir()) else {
+            self.downloads
+                .complete(job, download::JobState::Failed { reason: "Cannot save the downloaded wallpaper.".into() });
+            return;
+        };
         let done =
             items.first().map(|item| download::JobState::Done { item: item.id.to_string(), path: item.path.clone() });
+        let epoch = self.persistence_epoch();
         self.add_items(items);
+        if self.persistence_epoch() != epoch {
+            self.downloads.complete(job, download::JobState::Failed { reason: persistence::UNSAVED.into() });
+            return;
+        }
         if let Some(state) = done {
             self.downloads.complete(job, state);
+        } else {
+            self.downloads.complete(job, download::JobState::Failed { reason: "No wallpaper was saved.".into() });
         }
     }
 
     fn start_download(&mut self, url: String, consent: bool, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let queue = Arc::clone(&self.downloads);
         let paths = self.paths.clone();
         let settings_consent = self.settings.tools.install_consent;
         let policy = self.probe_policy();
         let height = self.max_display_px();
         let av1_hw = probe::av1_hardware();
-        self.preparing_downloads += 1;
+        let pending = Arc::clone(&self.pending_downloads);
+        let ticket = pending.begin();
         crate::ui::changed();
         self.reply_with(reply, async move {
-            let resolved =
-                resolve_download(&url, consent || settings_consent, &paths, policy, height, av1_hw, &queue).await;
-            post(Event::DownloadResolved);
-            return match resolved {
-                Ok(id) => ok(&serde_json::json!({ "id": id, "state": "queued" })),
+            let resolved = download_spec(&url, consent || settings_consent, &paths, policy, height, av1_hw).await;
+            let response = pending.finish(ticket, || match resolved {
+                Ok(spec) => ok(&serde_json::json!({ "id": queue.enqueue(spec), "state": "queued" })),
                 Err((code, message)) => Response::err(code, message),
-            };
+            });
+            crate::ui::changed();
+            return response.unwrap_or_else(|| ok(&serde_json::json!({ "state": "cancelled" })));
         });
     }
 
     fn workshop_spec(&self, work: Work, title: String) -> steam::Spec {
         return steam::Spec {
             work,
+            again: false,
             title,
             tools: self.paths.tools_dir(),
             incoming: self.paths.incoming_dir(),
+            media_incoming: self.paths.media_incoming_dir(),
             folder: None,
             files: self.paths.engine_dir(),
             policy: self.probe_policy(),
@@ -829,9 +1528,14 @@ impl App {
         &mut self,
         item: &str,
         consent: bool,
+        again: bool,
         folder: Option<&str>,
         reply: oneshot::Sender<Response>,
     ) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let Some(id) = workshop::link::identifier(item) else {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "not a Workshop link or number"));
             return;
@@ -847,37 +1551,57 @@ impl App {
             let _ = reply.send(Response::err(code, message));
             return;
         }
+        if !again && let Some(existing) = self.library.visible_workshop_item(id, self.unlocked) {
+            let _ = reply.send(ok(&serde_json::json!({ "state": "done", "existing": true, "item": existing })));
+            return;
+        }
         let consent = consent || self.settings.tools.install_consent;
         let files = self.scene_files().is_none().then(|| self.workshop_spec(Work::Files, SCENE_FILES.to_string()));
         let mut spec = self.workshop_spec(Work::Item(id), String::new());
         spec.folder = folder;
+        spec.again = again;
         let queue = Arc::clone(&self.workshop);
+        let pending = Arc::clone(&self.pending_downloads);
+        let ticket = pending.begin();
+        crate::ui::changed();
         self.reply_with(reply, async move {
-            let entry = match steam::details(&[id]).await {
-                Ok(entries) => entries.into_iter().next(),
-                Err(message) => return Response::err(ErrorCode::Internal, message),
-            };
-            let Some(entry) = entry else {
-                return Response::err(ErrorCode::NotFound, NOT_SHOWABLE);
-            };
-            if let Err(response) = may_download(&spec, consent) {
-                return response;
-            }
-            spec.title = entry.title;
-            let job = match queue.enqueue(spec) {
-                Ok(job) => job,
-                Err(reason) => return Response::err(ErrorCode::Busy, reason),
-            };
-            let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
-            if let Some(files) = files.filter(|_| drawn) {
-                let _ = queue.enqueue(files);
-            }
+            let lookup = steam::details(&[id]).await;
+            let prepared = lookup.map_err(|reason| Response::err(ErrorCode::Internal, reason)).and_then(|entries| {
+                let entry =
+                    entries.into_iter().next().ok_or_else(|| Response::err(ErrorCode::NotFound, NOT_SHOWABLE))?;
+                may_download(&spec, consent)?;
+                Ok(entry)
+            });
+            let response = pending.finish(ticket, || {
+                let entry = match prepared {
+                    Ok(entry) => entry,
+                    Err(response) => return response,
+                };
+                spec.title = entry.title;
+                let job = match queue.enqueue(spec) {
+                    Ok(job) => job,
+                    Err(reason) => return Response::err(ErrorCode::Busy, reason),
+                };
+                let drawn = matches!(entry.kind, proto::WorkshopKind::Scene | proto::WorkshopKind::Any);
+                if let Some(files) = files.filter(|_| drawn) {
+                    let _ = queue.enqueue(files);
+                }
+                ok(&serde_json::json!({ "id": job, "state": "queued" }))
+            });
             crate::ui::changed();
-            return ok(&serde_json::json!({ "id": job, "state": "queued" }));
+            return response.unwrap_or_else(|| ok(&serde_json::json!({ "state": "cancelled" })));
         });
     }
 
     fn finish_workshop_import(&mut self, job: &str, staged: steam::StagedImport) {
+        if self.storage_guard().is_some() {
+            self.workshop.fail(job, persistence::RECOVERY_REQUIRED.into());
+            return;
+        }
+        if self.paths.media_root().is_some_and(|root| crate::storage::validate_root(root).is_err()) {
+            self.workshop.fail(job, "The folder with the wallpapers is not available.".into());
+            return;
+        }
         if self.workshop.is_cancelled(job) {
             self.workshop.finish_cancelled(job);
             return;
@@ -885,19 +1609,29 @@ impl App {
         // Revalidate the exact originally selected folder. It may have been
         // deleted or made private while Steam was downloading. Never fall back
         // to an unfiled copy or expose media in a public directory on rejection.
-        let items = workshop_destination(&self.library, staged.folder())
-            .map_err(|(_, message)| message.to_string())
-            .and_then(|()| {
-                staged
-                    .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
-                    .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"))
-            });
+        if let Err((_, reason)) = workshop_destination(&self.library, staged.folder()) {
+            self.workshop.fail(job, reason.into());
+            crate::ui::workshop_failed(reason);
+            return;
+        }
+        if let Some(item) = staged.existing_item(&self.library, self.unlocked) {
+            self.workshop.complete(job, Some(item.to_string()));
+            return;
+        }
+        let items = staged
+            .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
+            .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"));
         match items {
             Ok(items) => {
                 let first = items.first().map(|item| item.id.to_string());
                 // The freshly published items already carry their destination.
+                let epoch = self.persistence_epoch();
                 self.add_items(items);
-                self.workshop.complete(job, first);
+                if self.persistence_epoch() == epoch {
+                    self.workshop.complete(job, first);
+                } else {
+                    self.workshop.fail(job, persistence::UNSAVED.into());
+                }
             }
             Err(reason) => {
                 self.workshop.fail(job, reason.clone());
@@ -920,6 +1654,12 @@ impl App {
     }
 
     pub fn choose_scene_files(&mut self, folder: &str) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if engine_root(std::path::Path::new(folder)).is_none() {
             return Response::err(ErrorCode::NotFound, NO_SCENE_FILES);
         }
@@ -932,6 +1672,11 @@ impl App {
         url: String,
         done: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        if self.is_staging() {
+            return self.handle.spawn(async move {
+                done(None);
+            });
+        }
         return self.handle.spawn(async move {
             let bytes =
                 crate::http::preview(&url).await.inspect_err(|error| tracing::info!(%error, "cannot load a preview"));
@@ -950,47 +1695,146 @@ impl App {
         return self.workshop.reports();
     }
 
-    fn finish_optimize(&mut self, item: ItemId, result: Result<optimize::Optimized, String>) {
-        match result {
-            Ok(optimized) => {
-                if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
-                    entry.path = optimized.path;
-                    entry.kind = optimized.probe.kind;
-                    entry.width = optimized.probe.width;
-                    entry.height = optimized.probe.height;
-                    entry.fps = optimized.probe.fps;
-                    entry.codec = optimized.probe.codec;
-                    entry.audio_codec = optimized.probe.audio_codec;
-                    entry.hdr = optimized.probe.hdr;
-                    entry.duration = optimized.probe.duration;
-                    entry.playable = true;
-                    entry.needs_optimize = false;
-                    entry.optimize_reason = None;
-                    entry.optimized = true;
-                } else {
-                    remove_quietly(std::path::Path::new(&optimized.path));
-                    discard_thumbnails(&self.paths, item);
+    // Publication is serialized on the App queue. The worker has only created
+    // a verified private staged output, never touched the original path.
+    fn commit_conversion(&mut self, staged: &transaction::Staged, optimized: bool) -> Result<String, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
+        let id = staged.intent().item();
+        if !staged.intent().authorized(&self.paths, &self.library, self.unlocked, self.unlock_epoch) {
+            return Err(Response::err(
+                ErrorCode::Invalid,
+                "The wallpaper changed during the conversion. The original file was kept.",
+            ));
+        }
+        let Some((control, owner)) = self.storage.conversion_owner() else {
+            return Err(Response::err(ErrorCode::Internal, "The library is in use. Try again."));
+        };
+        // Flush any earlier legitimate debounced metadata edits before binding
+        // the transaction to the exact old authoritative manifest.
+        if self.persistence_status().library_dirty && !self.persist_library_checked() {
+            return Err(Response::err(ErrorCode::Internal, persistence::UNSAVED));
+        }
+        let target = staged.destination().map_err(|_| {
+            Response::err(ErrorCode::Media, "Cannot save the converted wallpaper. The original file was kept.")
+        })?;
+        let path = target
+            .to_str()
+            .ok_or_else(|| {
+                Response::err(ErrorCode::Invalid, "Cannot save the converted wallpaper. The original file was kept.")
+            })?
+            .to_owned();
+        let mut next = self.library.clone();
+        let entry = next
+            .items
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+        let probe = &staged.probe;
+        entry.path.clone_from(&path);
+        entry.media_revision = Some(staged.revision());
+        entry.kind = probe.kind;
+        entry.width = probe.width;
+        entry.height = probe.height;
+        entry.fps = probe.fps;
+        entry.codec.clone_from(&probe.codec);
+        entry.audio_codec.clone_from(&probe.audio_codec);
+        entry.hdr = probe.hdr;
+        entry.duration = probe.duration;
+        entry.playable = true;
+        entry.availability = crate::model::Availability::Available;
+        entry.still_time = references::normalized_sample_time(entry.kind, entry.duration, entry.still_time);
+        if optimized {
+            entry.optimized = true;
+            entry.needs_optimize = false;
+            entry.optimize_reason = None;
+        }
+        references::normalize_assignment_samples(&mut next.placement, entry);
+        playlists::repair_assignments(&mut next, self.unlocked);
+        let published = match staged.publish(&control, owner, &self.library, &next) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error.cause,"conversion publication refused");
+                if error.recovery {
+                    self.enter_persistence_recovery();
+                    return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
                 }
-                self.engine.forget(item);
-                tracing::info!(%item, "optimize complete");
+                return Err(Response::err(
+                    ErrorCode::Media,
+                    "Cannot save the converted wallpaper. The original file was kept.",
+                ));
             }
+        };
+        if let Err(error) = self
+            .commit_candidate_checked(&next, || published.verify(&control, &self.paths, &self.library, &next, owner))
+        {
+            if error.replaced || self.persistence.recovery_required() {
+                return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+            }
+            if transaction::recover(&control, &self.paths, &self.library, owner).is_err() {
+                self.enter_persistence_recovery();
+                return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+            }
+            return Err(Response::err(
+                ErrorCode::Internal,
+                "Cannot save the converted wallpaper. The original file was kept.",
+            ));
+        }
+        self.library = next;
+        self.engine.forget(id);
+        // Old bytes can be removed only when the verified next manifest is
+        // authoritative. A failed cleanup retains the journal and freezes.
+        if transaction::recover(&control, &self.paths, &self.library, owner).is_err() {
+            self.enter_persistence_recovery();
+            return Err(Response::err(ErrorCode::Internal, persistence::RECOVERY_REQUIRED));
+        }
+        self.reapply();
+        self.restart_rotation();
+        if let Some(snapshot) = self.library.items.iter().find(|entry| entry.id == id) {
+            self.ensure_thumbnail(snapshot);
+        }
+        crate::ui::changed();
+        Ok(path)
+    }
+
+    fn finish_optimize(&mut self, item: ItemId, result: Result<transaction::Staged, String>) {
+        if self.optimize.is_cancelled(item) {
+            self.optimize.publication_cancelled(item);
+            self.optimize.reconcile(item);
+            crate::ui::changed();
+            return;
+        }
+        match result {
+            Ok(staged) => match self.commit_conversion(&staged, true) {
+                Ok(path) => self.optimize.publication_done(item, path),
+                Err(response) => {
+                    if let proto::ResponseBody::Err(error) = response.body {
+                        self.optimize.publication_failed(item, &error.message);
+                    }
+                }
+            },
             Err(reason) => {
-                let playable = self.library.items.iter().any(|entry| entry.id == item && entry.playable);
-                if playable {
-                    tracing::warn!(%item, %reason, "optimize failed; keeping original");
-                } else {
-                    tracing::warn!(%item, %reason, "optimize failed; removing unplayable item");
-                    let _ = self.remove_items(&[item.to_string()]);
+                tracing::warn!(%item,%reason,"optimize failed; keeping original");
+                self.optimize.publication_failed(item, &reason);
+                // A failed conversion is not consent to remove an only original.
+                if self.storage_guard().is_none() {
+                    if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) {
+                        entry.optimize_reason = Some(reason);
+                    }
+                    self.persist_library();
                 }
             }
         }
-        self.persist_library();
-        self.reapply();
-        // Release only after the actual optimized path and thumbnail ownership are reconciled.
         self.optimize.reconcile(item);
+        crate::ui::changed();
     }
 
     fn start_rotate(&mut self, id: &str, turns: u8, reply: oneshot::Sender<Response>) {
+        if let Some(error) = self.media_mutation_guard() {
+            let _ = reply.send(error);
+            return;
+        }
         let request = Request::Rotate { id: id.to_string(), turns };
         if let Some(denied) = self.deny(&request) {
             let _ = reply.send(denied);
@@ -1007,6 +1851,17 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
             return;
         };
+        if entry.is_external() {
+            let _ = reply
+                .send(Response::err(ErrorCode::Invalid, "Copy the file into LiveWall before rotating the wallpaper."));
+            return;
+        }
+        let visibility = self.library.visibility(entry);
+        let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
+        let Ok(intent) = transaction::Intent::capture(&self.paths, entry, visibility, epoch) else {
+            let _ = reply.send(Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."));
+            return;
+        };
         if !(1..=3).contains(&turns) {
             let _ = reply.send(Response::err(ErrorCode::Invalid, "turns must be 1, 2 or 3"));
             return;
@@ -1019,46 +1874,27 @@ impl App {
             let _ = reply.send(Response::err(ErrorCode::Busy, BEING_CONVERTED));
             return;
         }
-        let (input, kind) = (PathBuf::from(&entry.path), entry.kind);
         self.handle.spawn(async move {
-            let task = tokio::task::spawn_blocking(move || {
-                let target = crate::media::orient::rotate_file(&input, kind, turns)?;
-                let probed = probe::inspect(&target, kind);
-                return Ok((target.to_string_lossy().into_owned(), probed));
-            });
+            let task = tokio::task::spawn_blocking(move || crate::media::orient::stage_rotate(intent, turns));
             let result = task.await.unwrap_or_else(|_| Err("rotation failed".to_string()));
             post(Event::RotateDone { item, result, reply });
         });
     }
 
-    fn finish_rotate(&mut self, item: ItemId, result: Result<(String, probe::Probe), String>) -> Response {
-        self.rotating.remove(&item);
-        let (path, probed) = match result {
-            Ok(done) => done,
+    fn finish_rotate(&mut self, item: ItemId, result: Result<transaction::Staged, String>) -> Response {
+        let response = match result {
+            Ok(staged) => match self.commit_conversion(&staged, false) {
+                Ok(path) => ok(&serde_json::json!({"item":item,"path":path})),
+                Err(error) => error,
+            },
             Err(reason) => {
-                tracing::warn!(%item, %reason, "rotate failed");
-                return Response::err(ErrorCode::Media, reason);
+                tracing::warn!(%item,%reason,"rotate failed");
+                Response::err(ErrorCode::Media, reason)
             }
         };
-        let thumbs = self.library.items.iter().find(|entry| entry.id == item).map(|entry| {
-            return self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry));
-        });
-        let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == item) else {
-            remove_quietly(std::path::Path::new(&path));
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        };
-        entry.path.clone_from(&path);
-        entry.width = probed.width;
-        entry.height = probed.height;
-        if let Some(thumbs) = thumbs {
-            remove_quietly(&thumb::file(&thumbs, item));
-        }
-        let snapshot = entry.clone();
-        self.engine.forget(item);
-        self.persist_library();
-        self.reapply();
-        self.ensure_thumbnail(&snapshot);
-        return ok(&serde_json::json!({ "item": item.to_string(), "path": path }));
+        self.rotating.remove(&item);
+        crate::ui::changed();
+        response
     }
 
     fn optimizing_item(&self, item: ItemId) -> bool {
@@ -1108,20 +1944,42 @@ impl App {
             return;
         }
         let tools_dir = self.paths.tools_dir();
-        self.reply_with(reply, async move {
-            return match tools::install(kind, &tools_dir).await {
+        self.pending_tool_installs += 1;
+        self.handle.spawn(async move {
+            let response = match tools::install(kind, &tools_dir).await {
                 Ok(path) => ok(&serde_json::json!({ "tool": kind, "path": path.to_string_lossy() })),
                 Err(message) => Response::err(ErrorCode::ToolMissing, message),
             };
+            post(Event::ToolsInstallDone { response, reply });
         });
     }
 
     fn on_optimize_requested(&self, item: ItemId) -> Result<(), (ErrorCode, String)> {
+        if self.is_staging() {
+            return Err((ErrorCode::Invalid, "This operation is unavailable in isolated update staging.".into()));
+        }
+        if let Some(error) = self.media_mutation_guard()
+            && let proto::ResponseBody::Err(error) = error.body
+        {
+            return Err((error.code, error.message));
+        }
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return Err((ErrorCode::NotFound, NO_SUCH_ITEM.to_string()));
         };
+        if entry.is_external() {
+            return Err((ErrorCode::Invalid, "Copy the file into LiveWall before optimizing the wallpaper.".into()));
+        }
+        let visibility = self.library.visibility(entry);
+        if visibility == Visibility::Private && !self.unlocked {
+            return Err((ErrorCode::Locked, LOCKED.into()));
+        }
+        let epoch = (visibility == Visibility::Private).then_some(self.unlock_epoch);
+        let intent = transaction::Intent::capture(&self.paths, entry, visibility, epoch)
+            .map_err(|_| (ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.".into()))?;
+        let input = intent.source().to_path_buf();
+
         if !entry.needs_optimize {
-            return Err((ErrorCode::Media, "item does not need optimization".to_string()));
+            return Err((ErrorCode::Media, "This wallpaper does not need optimizing.".to_string()));
         }
         if self.rotating.contains(&item) {
             return Err((ErrorCode::Busy, BEING_CONVERTED.to_string()));
@@ -1138,7 +1996,7 @@ impl App {
             plan::Route::Apple => None,
             plan::Route::Ffmpeg => match tools::locate(tools::ToolKind::Ffmpeg, &tools_dir) {
                 Some(path) => Some(path),
-                None => return Err((ErrorCode::ToolMissing, "ffmpeg is not installed".to_string())),
+                None => return Err((ErrorCode::ToolMissing, tools::FFMPEG_MISSING.to_string())),
             },
         };
         let fallback = plan::Source {
@@ -1153,8 +2011,8 @@ impl App {
         let job = optimize::Job {
             item,
             kind: entry.kind,
-            input: PathBuf::from(&entry.path),
-            thumbs_dir: self.paths.dir_for(DirKind::Thumbs, self.library.visibility(entry)),
+            input,
+            intent,
             ffmpeg,
             fps_limit: self.settings.optimize_fps_limit,
             max_pixels: self.max_display_px(),
@@ -1162,7 +2020,7 @@ impl App {
             fallback,
         };
         if !self.optimize.enqueue(job) {
-            return Err((ErrorCode::Busy, "optimize is already queued for this item".to_string()));
+            return Err((ErrorCode::Busy, "This wallpaper is already being optimized.".to_string()));
         }
         return Ok(());
     }
@@ -1181,6 +2039,9 @@ impl App {
             return Ok(Response::err(ErrorCode::NotFound, NO_OPTIMIZE_JOB));
         }
         return Ok(match self.optimize.status(uuid) {
+            Some(optimize::JobState::Done { .. }) if self.optimize.busy(uuid) => {
+                ok(&optimize::JobState::Running { percent: 1.0, speed: None }.report(uuid))
+            }
             Some(state) => ok(&state.report(uuid)),
             None => Response::err(ErrorCode::NotFound, NO_OPTIMIZE_JOB),
         });
@@ -1211,6 +2072,12 @@ impl App {
     }
 
     pub fn run_hotkey(&mut self, action: HotkeyAction) {
+        if self.is_staging() && action != HotkeyAction::Lock {
+            return;
+        }
+        if self.mutation_busy() && action != HotkeyAction::Lock {
+            return;
+        }
         match action {
             HotkeyAction::Next => {
                 let _ = self.select(Selection::Next, None);
@@ -1236,7 +2103,7 @@ impl App {
     }
 
     fn nudge_volume(&mut self, delta: f32) {
-        let Some(id) = self.showing_item() else { return };
+        let Some(id) = self.primary_visible_item() else { return };
         let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else { return };
         let base = if entry.muted { 0.0 } else { entry.volume };
         let volume = (base + delta).clamp(0.0, 1.0);
@@ -1244,10 +2111,34 @@ impl App {
     }
 
     fn showing_item(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), self.reveals_desktop());
+        self.engine.primary_live_desired(&self.library, self.reveals_desktop(), self.unlocked)
+    }
+
+    fn current_title(&self) -> Option<String> {
+        if self.playback_redacted() {
+            return Some(i18n::tr("Private wallpaper"));
+        }
+        let id = self.showing_item()?;
+        privacy::title_for_item(&self.library, id, self.unlocked).map(|title| match title {
+            privacy::Title::Name(name) => name,
+            privacy::Title::Private => i18n::tr("Private wallpaper"),
+        })
     }
 
     fn run_menu(&mut self, action: MenuAction) {
+        if self.is_staging()
+            && !matches!(
+                action,
+                MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit | MenuAction::ToggleMute
+            )
+        {
+            return;
+        }
+        if self.mutation_busy()
+            && !matches!(action, MenuAction::OpenLibrary | MenuAction::OpenSettings | MenuAction::Quit)
+        {
+            return;
+        }
         match action {
             MenuAction::TogglePause => {
                 let paused = self.paused;
@@ -1271,6 +2162,7 @@ impl App {
                 let _ = self.set_login_item(enabled);
             }
             MenuAction::OpenLibrary => crate::ui::reopen(),
+            MenuAction::OpenSettings => crate::ui::open_settings(),
             MenuAction::Quit => self.shutdown(),
         }
     }
@@ -1284,27 +2176,411 @@ impl App {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
-        if self.save_timer.take().is_some() {
-            self.persist_library();
+        self.storage.cancel_on_shutdown();
+        self.stop_reference_checks();
+        let pending_save = self.save_timer.take();
+        if !self.mutation_busy() {
+            let status = self.persistence_status();
+            if pending_save.is_some() || status.library_dirty {
+                self.persist_library();
+            }
+            if status.settings_dirty {
+                self.persist_settings();
+            }
+        }
+        cancel_timer(pending_save);
+        self.rotation.stop();
+        for id in self.hotkeys.registered_playlists() {
+            self.hotkeys.unregister_playlist(id);
         }
         self.engine.stop();
-        self.engine.restore_desktop();
-        process::kill_all();
+        // Also when the app ends for an update: the desktop pictures come back before the new version takes over.
+        let ordinary_effects = !self.is_staging();
+        // Never address swap-state through an externally replaced control root.
+        if ordinary_effects && self.storage.verify_owner(self.paths.control_dir()).is_ok() {
+            self.engine.restore_desktop();
+        }
+        // No live windows remain. Ordinary verified restore has finished or
+        // retained uncertain leases. Permanently hide the shared observer.
+        self.hide_display_inventory();
+        if ordinary_effects {
+            process::kill_all();
+        }
         crate::ui::dismiss_sheets();
     }
 
     fn sync_menu(&self) {
-        let space = self.current_space();
+        let recovery = self.persistence.privacy_recovery_required();
         self.menu.update(
             &MenuState {
-                title: current_title(&self.library, space.as_deref(), self.unlocked, &self.settings.privacy),
+                title: if recovery { None } else { self.current_title() },
                 paused: self.paused,
-                status: self.pause_reason().map(|reason| reason.text(&self.strings)),
+                status: if recovery {
+                    Some(self.strings.get(persistence::PRIVACY_RECOVERY_REQUIRED))
+                } else {
+                    self.update_install_warning()
+                        .map(|reason| self.strings.get(reason))
+                        .or_else(|| self.pause_reason().map(|reason| reason.text(&self.strings)))
+                },
                 muted: self.settings.muted,
                 launch_at_login: self.settings.launch_at_login,
             },
             &self.strings,
         );
+        self.menu.update_popover(|| self.status_popover_state(false));
+    }
+
+    fn popover_binding(&self, target: &ApplyTarget) -> Option<crate::ui::status_popover::Binding> {
+        use crate::ui::status_popover::Binding;
+        let raw = match target {
+            ApplyTarget::Default => self.library.placement.default.playlist,
+            ApplyTarget::Space { space } => {
+                self.validate_primary_target(target, false).ok()?;
+                self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
+            }
+        };
+        Some(raw.map_or(Binding::Unbound, |id| {
+            if self.library.playlist(id).is_some() && (self.unlocked || !self.library.playlist_private(id)) {
+                Binding::Visible(id)
+            } else {
+                Binding::Sealed
+            }
+        }))
+    }
+
+    fn popover_inherits_list(&self, target: &ApplyTarget) -> bool {
+        match target {
+            ApplyTarget::Default => false,
+            ApplyTarget::Space { space } => {
+                self.library.placement.default.playlist.is_some()
+                    && self
+                        .library
+                        .placement
+                        .spaces
+                        .get(space)
+                        .is_none_or(|assignment| assignment.item.is_none() && assignment.playlist.is_none())
+            }
+        }
+    }
+
+    fn popover_changed() -> Response {
+        Response::err(ErrorCode::Invalid, "The wallpaper or playlist changed. Choose again.")
+    }
+
+    fn popover_ticket_target(&mut self, ticket: &crate::ui::ScopeTicket) -> Option<ApplyTarget> {
+        // A popover's explicit Default preserves existing overrides, unlike
+        // the library-wide Everywhere action. Recheck the same physical
+        // primary and fresh accepted observation before inspecting a list.
+        let (target, _) = self.validate_scope_ticket(ticket)?;
+        self.validate_primary_target(&target, false).ok()?;
+        Some(target)
+    }
+
+    pub(crate) fn popover_assign(&mut self, choice: &crate::ui::status_popover::AssignChoice) -> Response {
+        use crate::ui::status_popover::Binding;
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        let Some(target) = self.popover_ticket_target(&choice.ticket) else { return Self::popover_changed() };
+        if choice.previous == Binding::Sealed || self.popover_binding(&target) != Some(choice.previous) {
+            return Self::popover_changed();
+        }
+        match choice.playlist {
+            Some(id) => {
+                let Some(list) = self.library.playlist(id) else { return Self::popover_changed() };
+                if choice.revision != Some(list.revision) || (!self.unlocked && self.library.playlist_private(id)) {
+                    return Self::popover_changed();
+                }
+            }
+            None if choice.revision.is_some() => return Self::popover_changed(),
+            None => {}
+        }
+        self.dispatch(&Request::PlaylistAssign {
+            playlist: choice.playlist.map(|id| id.to_string()),
+            target,
+            everywhere: false,
+        })
+    }
+
+    pub(crate) fn popover_shuffle(
+        &mut self,
+        choice: crate::ui::status_popover::ShuffleChoice,
+        desired: bool,
+    ) -> Response {
+        use crate::ui::status_popover::{Binding, ShuffleChoice};
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        match choice {
+            ShuffleChoice::Legacy { ticket, previous } => {
+                let Some(target) = self.popover_ticket_target(&ticket) else { return Self::popover_changed() };
+                if self.popover_binding(&target) != Some(Binding::Unbound)
+                    || self.popover_inherits_list(&target)
+                    || self.settings.shuffle != previous
+                {
+                    return Self::popover_changed();
+                }
+                self.dispatch(&Request::SettingsSet { patch: serde_json::json!({"shuffle":desired}) })
+            }
+            ShuffleChoice::Timer { ticket, id, revision, previous } => {
+                let Some(target) = self.popover_ticket_target(&ticket) else { return Self::popover_changed() };
+                if self.popover_binding(&target) != Some(Binding::Visible(id)) {
+                    return Self::popover_changed();
+                }
+                let Some(list) = self.library.playlist(id) else { return Self::popover_changed() };
+                if list.revision != revision
+                    || list.shuffle != previous
+                    || !matches!(list.schedule, crate::model::PlaylistSchedule::Timer)
+                {
+                    return Self::popover_changed();
+                }
+                self.dispatch(&Request::PlaylistUpdate {
+                    id: id.to_string(),
+                    name: None,
+                    items: None,
+                    interval_minutes: None,
+                    shuffle: Some(desired),
+                    auto_rotate: None,
+                    schedule: None,
+                    wait_video_end: None,
+                    change_while_paused: None,
+                    start_first: None,
+                    transition: None,
+                    clear_transition: false,
+                    hotkey: None,
+                    clear_hotkey: false,
+                    expected_revision: Some(revision),
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn popover_item_volume(&mut self, id: ItemId, percent: f64) -> Response {
+        if !percent.is_finite()
+            || self.primary_visible_item() != Some(id)
+            || !self.source_path_available(id)
+            || !self.library.items.iter().any(|item| {
+                item.id == id
+                    && item.is_playable()
+                    && item.has_sound()
+                    && (self.unlocked || !self.library.is_private(item))
+            })
+        {
+            return Self::popover_changed();
+        }
+        let volume = (percent.clamp(0.0, 100.0) / 100.0) as f32;
+        self.dispatch(&Request::SetItem {
+            item: id.to_string(),
+            volume: Some(volume),
+            speed: None,
+            muted: Some(volume <= 0.0),
+            still_time: None,
+        })
+    }
+
+    pub(crate) fn popover_private_lock(&mut self, expected_unlocked: bool) -> Response {
+        if self.unlocked != expected_unlocked || !self.library.folders.iter().any(|folder| folder.locked) {
+            return Self::popover_changed();
+        }
+        if expected_unlocked {
+            self.lock();
+        } else {
+            if let Some(error) = self.storage_guard() {
+                return error;
+            }
+            self.request_unlock();
+        }
+        ok(&serde_json::json!({"unlocked":self.unlocked}))
+    }
+
+    // Called only on popover open or while it is visible; no hidden artwork read,
+    // no new polling, and never request an image for a private item.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn status_popover_state(&self, request_missing: bool) -> crate::ui::status_popover::State {
+        use crate::ui::status_popover::{
+            Binding, Destination, ItemVolume, PlaylistChoice, SaveWarning, State, Thumbnail, public_art,
+            visible_playlist_name,
+        };
+        let durable = self.persistence_status();
+        if durable.recovery_required {
+            return State::recovery(
+                self.strings.get("Recovery required"),
+                self.strings.get(durable.error.unwrap_or(persistence::RECOVERY_REQUIRED)),
+            );
+        }
+        let protected = self.primary_playback_protected();
+        let target = if protected { None } else { self.current_target() };
+        let (spaces, current_space) = self.desktops();
+        let valid_active =
+            target.as_ref().is_some_and(|target| primary_target_admission(target, false, &spaces).is_ok());
+        let private: std::collections::HashSet<_> =
+            self.library.items.iter().filter(|item| self.library.is_private(item)).map(|item| item.id).collect();
+        let eligible: std::collections::HashSet<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| item.is_playable() && (self.unlocked || !private.contains(&item.id)))
+            .map(|item| item.id)
+            .collect();
+        let choices: Vec<_> =
+            self.library
+                .playlists
+                .iter()
+                .filter_map(|list| {
+                    visible_playlist_name(self.unlocked, list.items.iter().any(|id| private.contains(id)), &list.name)
+                        .map(|title| PlaylistChoice {
+                            id: list.id,
+                            title,
+                            revision: list.revision,
+                            eligible: list.items.iter().any(|id| eligible.contains(id)),
+                            timer: matches!(list.schedule, crate::model::PlaylistSchedule::Timer),
+                            shuffle: list.shuffle,
+                        })
+                })
+                .collect();
+        let project_binding = |raw: Option<crate::model::PlaylistId>| {
+            raw.map_or(Binding::Unbound, |id| {
+                if choices.iter().any(|list| list.id == id) { Binding::Visible(id) } else { Binding::Sealed }
+            })
+        };
+        let binding = target.as_ref().and_then(|target| match target {
+            ApplyTarget::Default => self.library.placement.default.playlist,
+            ApplyTarget::Space { space } => {
+                self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist)
+            }
+        });
+        let default_binding = project_binding(self.library.placement.default.playlist);
+        let mut destinations = Vec::new();
+        let primary = self.primary_scope_ticket();
+        if let Some(ticket) =
+            crate::ui::ScopeTicket::capture_target_bound(&ApplyTarget::Default, &spaces, primary.as_ref())
+        {
+            destinations.push(Destination {
+                target: ApplyTarget::Default,
+                ticket,
+                label: self.strings.get("Default Wallpaper"),
+                binding: default_binding,
+                inherits_playlist: false,
+            });
+        }
+        let unique = unique_primary_spaces(&spaces);
+        for (index, space) in spaces.iter().enumerate().filter(|(_, space)| unique.contains(space.as_str())) {
+            let dest = ApplyTarget::Space { space: space.clone() };
+            if self.validate_primary_target(&dest, false).is_err() {
+                continue;
+            }
+            let Some(ticket) = crate::ui::ScopeTicket::capture_target_bound(&dest, &spaces, primary.as_ref()) else {
+                continue;
+            };
+            let raw = self.library.placement.spaces.get(space).and_then(|assignment| assignment.playlist);
+            let label = self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(index).unwrap_or(0) + 1)]);
+            destinations.push(Destination {
+                inherits_playlist: self.popover_inherits_list(&dest),
+                target: dest,
+                ticket,
+                label,
+                binding: project_binding(raw),
+            });
+        }
+        let destination = if protected {
+            self.strings.get("Private wallpaper")
+        } else if self.primary_direct_assignment() {
+            self.strings.get("Wallpaper of this display")
+        } else {
+            match target.as_ref().filter(|_| valid_active) {
+                Some(ApplyTarget::Default) => self.strings.get("Default Wallpaper"),
+                Some(ApplyTarget::Space { .. }) => {
+                    self.strings.format("Desktop %ld", &[i18n::Arg::Int(i64::try_from(current_space).unwrap_or(0) + 1)])
+                }
+                None => self.strings.get("macOS does not name this desktop now. Choose Default Wallpaper."),
+            }
+        };
+        let active = if protected {
+            Binding::Sealed
+        } else if valid_active {
+            project_binding(binding)
+        } else {
+            Binding::Unbound
+        };
+        let playlist = match active {
+            Binding::Visible(id) => choices.iter().find(|list| list.id == id).map(|list| list.title.clone()),
+            _ => None,
+        };
+        let busy = self.mutation_busy();
+        let transport = !busy
+            && valid_active
+            && !protected
+            && match active {
+                Binding::Sealed => false,
+                Binding::Unbound => !eligible.is_empty(),
+                Binding::Visible(id) => choices.iter().find(|list| list.id == id).is_some_and(|list| list.eligible),
+            };
+        let current = self.primary_visible_item().and_then(|id| self.library.items.iter().find(|item| item.id == id));
+        let status = if protected {
+            None
+        } else if self.paused {
+            Some(self.strings.get("Paused by you"))
+        } else {
+            self.wallpaper_status().map(|status| {
+                status.reason.map_or_else(
+                    || {
+                        self.strings.get(match status.state {
+                            PlayState::Still => "This desktop shows a still image",
+                            PlayState::Playing => "Playing",
+                            PlayState::Paused | PlayState::Unloaded => "Paused",
+                        })
+                    },
+                    |reason| reason.text(&self.strings),
+                )
+            })
+        };
+        let valid_source = current.is_some_and(|item| self.source_path_available(item.id));
+        let thumbnail = current.and_then(|item| {
+            public_art(private.contains(&item.id), || {
+                if !valid_source {
+                    return None;
+                }
+                let directory = self.paths.owned_cache_dir(DirKind::Thumbs, Visibility::Public).ok()?;
+                let path = thumb::item_file(&directory, item);
+                let image = Thumbnail::existing(path);
+                if request_missing && image.is_none() {
+                    self.ensure_thumbnail(item);
+                }
+                image
+            })
+        });
+        let item_volume =
+            current.filter(|item| !protected && item.has_sound() && item.is_playable() && valid_source).map(|item| {
+                ItemVolume { id: item.id, percent: if item.muted { 0.0 } else { f64::from(item.volume) * 100.0 } }
+            });
+        let saving = durable.error.map(|error| SaveWarning {
+            text: self.strings.get(error),
+            retry: (durable.library_dirty || durable.settings_dirty) && !busy,
+        });
+        State {
+            title: self.current_title(),
+            status,
+            destination,
+            playlist,
+            paused: self.paused,
+            muted: self.settings.muted,
+            volume_percent: f64::from(self.settings.volume) * 100.0,
+            item_volume,
+            active_target: target,
+            destinations,
+            playlists: choices,
+            legacy_shuffle: self.settings.shuffle,
+            private_unlocked: self.library.folders.iter().any(|folder| folder.locked).then_some(self.unlocked),
+            busy,
+            saving,
+            transport,
+            pause_allowed: transport || self.primary_typed_pause_allowed(),
+            thumbnail,
+        }
     }
 
     fn playback(&self) -> Playback {
@@ -1314,6 +2590,7 @@ impl App {
             stop_after: self.settings.stop_after_seconds,
             verdict: self.verdict.clone(),
             reveal: self.reveals_desktop(),
+            unlocked: self.unlocked,
             silenced: self.previewing,
             scenes: Manner { fps: self.settings.scene_fps(self.limited_power), listen: self.settings.scenes.listen },
             gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
@@ -1325,6 +2602,12 @@ impl App {
     }
 
     pub fn set_previewing(&mut self, item: Option<ItemId>) {
+        if self.is_staging() {
+            return;
+        }
+        if self.storage_busy() {
+            return;
+        }
         if self.previewing == item {
             return;
         }
@@ -1335,6 +2618,9 @@ impl App {
     }
 
     fn detect(&self) -> rules::Snapshot {
+        if self.is_staging() {
+            return rules::Snapshot::default();
+        }
         let to_rect = |value: objc2_core_foundation::CGRect| {
             return rules::Rect::new(value.origin.x, value.origin.y, value.size.width, value.size.height);
         };
@@ -1352,9 +2638,16 @@ impl App {
     }
 
     fn refresh_rules(&mut self) {
+        if self.is_staging() || self.storage_busy() {
+            return;
+        }
         self.snapshot = self.detect();
         let config = rules::Config::from_settings(&self.settings);
+        let was_running = self.verdict.action.keeps_running();
         self.verdict = rules::evaluate(&self.snapshot, &config);
+        if was_running != self.verdict.action.keeps_running() {
+            self.restart_rotation();
+        }
         let playback = self.playback();
         self.engine.refresh_playback(&self.library, &playback);
         self.refresh_power();
@@ -1362,6 +2655,11 @@ impl App {
     }
 
     fn refresh_power(&mut self) {
+        if self.is_staging() || self.storage_busy() {
+            self.nap.end();
+            cancel_timer(self.geometry_timer.take());
+            return;
+        }
         if self.engine.any_playing() {
             self.nap.begin();
         } else {
@@ -1384,9 +2682,15 @@ impl App {
     }
 
     fn sync(&mut self, force_desktop: bool) {
+        if self.storage_busy() {
+            return;
+        }
         let playback = self.playback();
         self.engine.sync(&self.library, &playback);
         self.engine.refresh_desktop(&self.library, force_desktop);
+        self.restart_rotation();
+        self.refresh_active_references();
+        self.publish_live_projection();
         crate::ui::changed();
     }
 
@@ -1395,19 +2699,21 @@ impl App {
     }
 
     fn reapply_with(&mut self, request: Option<&proto::Transition>) {
+        if self.storage_busy() {
+            return;
+        }
         let playback = self.playback();
         let transition = crate::engine::transition::resolve(&self.settings.transition, request);
         self.engine.reapply(&self.library, &playback, Some(&transition));
         self.engine.refresh_desktop(&self.library, false);
+        self.refresh_active_references();
         self.refresh_power();
         self.publish_status();
+        self.publish_live_projection();
     }
 
     fn persist_library(&self) {
-        if let Err(error) = store::save(&self.paths.library_file(), &self.library) {
-            tracing::warn!(%error, "cannot save library");
-        }
-        crate::ui::changed();
+        self.persist_library_checked();
     }
 
     fn refresh_wallpaper_tint(&mut self) {
@@ -1415,10 +2721,7 @@ impl App {
     }
 
     fn persist_settings(&self) {
-        if let Err(error) = store::save(&self.paths.settings_file(), &self.settings) {
-            tracing::warn!(%error, "cannot save settings");
-        }
-        crate::ui::changed();
+        self.persist_settings_checked();
     }
 
     pub fn library(&self) -> &Library {
@@ -1433,28 +2736,197 @@ impl App {
         return &self.paths;
     }
 
-    pub fn desktops(&self) -> (Vec<String>, usize) {
-        let topology = self.engine.spaces();
-        let spaces: Vec<String> = spaces::plan(topology).into_iter().map(|spec| spec.key.space).collect();
-        let current = spaces.iter().position(|space| *space == topology.current).unwrap_or(0);
-        return (spaces, current);
+    fn display_inventory_facts(&self) -> display_inventory::InventoryFacts {
+        display_inventory::InventoryFacts {
+            staging: self.is_staging(),
+            storage_or_recovery: self.storage_busy(),
+            stopped: self.stopped,
+            display_asleep: self.display_asleep,
+            screen_locked: self.screen_locked,
+            screensaver: self.screensaver,
+        }
     }
 
-    fn current_space(&self) -> Option<String> {
-        let (spaces, current) = self.desktops();
-        return spaces.into_iter().nth(current);
+    /// After an event of the system. Everything in between works with this reading.
+    fn refresh_display_inventory(&mut self, session_lost: bool) {
+        self.display_retry.restart();
+        self.read_displays(session_lost);
+    }
+
+    fn read_displays(&mut self, session_lost: bool) {
+        if self.display_inventory.refresh(self.display_inventory_facts().action(), session_lost, self.mtm) {
+            crate::ui::changed();
+        }
+        self.display_retry.arm(self.display_inventory.wanting());
+    }
+
+    /// Reads the displays again right before a choice for one of their desktops is carried out. Tells whether they are
+    /// still the ones the choice was made for.
+    fn displays_unchanged(&mut self) -> bool {
+        let seen = self.display_inventory().map(|capture| capture.revision);
+        let now = self.display_inventory.capture_current(self.mtm).map(|capture| capture.revision);
+        let same = seen.is_some() && seen == now;
+        if !same {
+            self.sync(false);
+        }
+        same
+    }
+
+    fn hide_display_inventory(&self) {
+        if self.display_inventory.hide() {
+            crate::ui::changed();
+        }
+    }
+
+    pub(crate) fn display_inventory(&self) -> Option<crate::platform::multi_display::Capture> {
+        self.display_inventory.current()
+    }
+
+    /// What every display shows. Nothing while the windows still follow an older reading.
+    pub(crate) fn display_live_projection(&self) -> DisplayLiveProjection {
+        let capture = self.display_inventory();
+        let current = capture.as_ref().filter(|capture| self.engine.live_render_revision() == Some(capture.revision));
+        let live = current.map(|capture| {
+            let reports = self.engine.live_display_reports(&self.library).into_iter();
+            let public = reports.map(|report| PublicLiveTargetStatus {
+                display: report.scope.display_key().as_str().to_owned(),
+                space: report.scope.raw_space().map(str::to_owned),
+                primary: report.scope.primary,
+                state: if report.scope.protected(&self.library, self.unlocked) {
+                    crate::engine::LiveTargetState::Protected
+                } else {
+                    report.state
+                },
+                revision: capture.revision,
+            });
+            public.collect()
+        });
+        DisplayLiveProjection { capture, live }
+    }
+
+    fn publish_live_projection(&mut self) {
+        let live = self.display_live_projection().live;
+        if live != self.shown_live_status {
+            self.shown_live_status = live;
+            crate::ui::changed();
+        }
+    }
+
+    pub(crate) fn primary_scope_available(&self) -> bool {
+        self.engine.primary_live_scope().is_some()
+    }
+
+    /// Which display is the primary one, and in which reading. A menu that was opened before a change cannot choose for
+    /// another display.
+    pub(crate) fn primary_scope_ticket(&self) -> Option<crate::ui::PrimaryScopeTicket> {
+        let capture = self.display_inventory()?;
+        let display = capture.primary()?.physical_uuid.as_str().to_owned();
+        Some(crate::ui::PrimaryScopeTicket { display, observation: capture.revision })
+    }
+
+    pub(crate) fn validate_scope_ticket(&mut self, ticket: &crate::ui::ScopeTicket) -> Option<(ApplyTarget, bool)> {
+        if self.storage_guard().is_some() || self.stopped {
+            return None;
+        }
+        if matches!(ticket, crate::ui::ScopeTicket::Space { .. }) && !self.displays_unchanged() {
+            return None;
+        }
+        let known = self.desktops().0;
+        let primary = self.primary_scope_ticket();
+        let (target, everywhere) = ticket.destination_bound(&known, primary.as_ref())?;
+        self.validate_primary_target(&target, everywhere).ok()?;
+        Some((target, everywhere))
+    }
+
+    /// Where the wallpapers of all desktops are set, those that nobody looks at now included.
+    fn active_live_targets(&self) -> Vec<ApplyTarget> {
+        active_legacy_targets(&self.library, self.engine.live_scopes())
+    }
+
+    /// Where the wallpapers on the screen now are set.
+    fn visible_live_targets(&self) -> Vec<ApplyTarget> {
+        active_legacy_targets(&self.library, self.engine.front_live_scopes())
+    }
+
+    /// Whether a sealed library must keep quiet about what is on the screen, even if it is a public substitute.
+    fn playback_redacted(&self) -> bool {
+        !self.unlocked
+            && (self.engine.has_protected_live_material(&self.library)
+                || self.engine.front_live_scopes().any(|scope| scope.protected(&self.library, self.unlocked)))
+    }
+
+    /// The desktops of the primary display in the order of Mission Control, and which of them is in front.
+    pub fn desktops(&self) -> (Vec<String>, usize) {
+        let (spaces, front) = if self.is_staging() {
+            let topology = self.engine.spaces();
+            (spaces::plan(topology), Some(topology.current.clone()))
+        } else {
+            let Some(capture) = self.display_inventory() else { return (Vec::new(), 0) };
+            let spaces =
+                capture.primary().map(|display| display.desktops().map(|space| space.raw_uuid.clone()).collect());
+            let front = self.engine.primary_live_scope().and_then(|scope| scope.raw_space());
+            (spaces.unwrap_or_default(), front.map(str::to_owned))
+        };
+        let current = spaces.iter().position(|space| front.as_ref() == Some(space)).unwrap_or(spaces.len());
+        (spaces, current)
+    }
+    pub(crate) fn desktop_identity_warning(&self) -> Option<&'static str> {
+        self.engine.desktop_identity_warning()
+    }
+
+    /// Whether the Lock Screen keeps a macOS wallpaper because it could not be brought back.
+    pub(crate) fn keeps_macos_wallpaper(&self) -> bool {
+        self.engine.leaves_desktop_alone()
+    }
+
+    pub(crate) fn replace_macos_wallpaper(&mut self) {
+        if !self.is_staging() && !self.storage_busy() {
+            self.engine.replace_nameless(&self.library);
+            crate::ui::changed();
+        }
+    }
+
+    fn validate_primary_target(&self, target: &ApplyTarget, everywhere: bool) -> Result<(), Response> {
+        primary_target_admission(target, everywhere, &self.desktops().0)
+            .map_err(|(code, message)| Response::err(code, message))?;
+        if let ApplyTarget::Space { space } = target
+            && !self.is_staging()
+            && self.library.legacy_scope_ambiguous(space)
+        {
+            return Err(Response::err(ErrorCode::NotFound, "No such desktop."));
+        }
+        Ok(())
     }
 
     pub fn optimize_progress(&self, item: ItemId) -> Option<f64> {
         return match self.optimize.status(item)? {
             optimize::JobState::Queued => Some(0.0),
             optimize::JobState::Running { percent, .. } => Some(percent),
+            optimize::JobState::Done { .. } if self.optimize.busy(item) => Some(1.0),
             _ => None,
         };
     }
 
+    pub fn optimize_failure(&self, item: ItemId) -> Option<String> {
+        return match self.optimize.status(item)? {
+            optimize::JobState::Failed { reason } => Some(reason),
+            _ => None,
+        };
+    }
+
+    /// Everything that is on its way, from links and from the Workshop.
+    pub fn stop_downloads(&self) {
+        self.pending_downloads.stop(|| {
+            self.downloads.stop();
+            for job in self.workshop_jobs().into_iter().filter(|job| job.state.is_active()) {
+                self.workshop.cancel(&job.id);
+            }
+        });
+        crate::ui::changed();
+    }
+
     pub fn preparing_downloads(&self) -> usize {
-        return self.preparing_downloads;
+        return self.pending_downloads.count();
     }
 
     pub fn download_progress(&self) -> Vec<download::JobReport> {
@@ -1475,39 +2947,125 @@ impl App {
     }
 
     pub fn ensure_thumbnail(&self, item: &Item) {
-        self.queue_thumbnail(item, 0);
+        let _ = self.queue_thumbnail(item, 0, true, None);
     }
 
-    fn queue_thumbnail(&self, item: &Item, retry: u8) {
-        let target = thumb::file(&self.paths.dir_for(DirKind::Thumbs, self.library.visibility(item)), item.id);
-        if target.is_file() || !self.pending_thumbnails.borrow_mut().insert(item.id) {
-            return;
+    pub fn thumbnail_demand(&self, ids: &[ItemId]) {
+        self.pending_thumbnails.borrow_mut().demand(ids);
+    }
+
+    pub(crate) fn request_thumbnail(&self, item: &Item, live_position: usize) -> thumb::Admission {
+        self.queue_thumbnail(item, 0, false, Some(live_position))
+    }
+
+    fn queue_thumbnail(
+        &self,
+        item: &Item,
+        retry: u8,
+        essential: bool,
+        live_position: Option<usize>,
+    ) -> thumb::Admission {
+        use thumb::Admission;
+        if self.mutation_busy()
+            || item.availability == crate::model::Availability::Unavailable
+            || !live_position
+                .map_or_else(|| self.source_path_available(item.id), |at| self.source_path_available_at(at, item))
+        {
+            return Admission::Unavailable;
         }
+        let Ok(directory) = self.paths.owned_cache_dir(DirKind::Thumbs, self.library.visibility(item)) else {
+            return Admission::Unavailable;
+        };
+        let target = thumb::item_file(&directory, item);
+        // Never follow a substituted cache leaf or retry an occupied invalid path.
+        if !std::fs::symlink_metadata(&target).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Admission::Unavailable;
+        }
+        let cancel = match self.pending_thumbnails.borrow_mut().admit(item.id, essential) {
+            Ok(cancel) => cancel,
+            Err(admission) => return admission,
+        };
         let request = thumb::RenderRequest::new(item, retry);
         self.handle.spawn(async move {
-            post(Event::ThumbnailReady(thumb::render(request).await));
+            let rendered = thumb::render(request, cancel.clone()).await;
+            post(Event::ThumbnailReady(rendered, cancel));
         });
+        Admission::Pending
     }
 
-    fn finish_thumbnail(&self, rendered: thumb::Rendered) {
+    fn finish_thumbnail(&self, rendered: thumb::Rendered, token: &thumb::CancelToken) {
         let id = rendered.request.id;
-        self.pending_thumbnails.borrow_mut().remove(&id);
-        match rendered.publish(&self.paths, &self.library) {
-            thumb::Publication::Ready => crate::ui::changed(),
+        let Some((cancelled, essential)) = self.pending_thumbnails.borrow_mut().finish(id, token) else { return };
+        if cancelled {
+            // A departed window request never publishes art. A promoted
+            // essential request can use the newly released queue slot.
+            if essential
+                && let Some(item) = self.library.items.iter().find(|item| item.id == id)
+                && (self.is_unlocked() || !self.library.is_private(item))
+            {
+                let _ = self.queue_thumbnail(item, 0, true, None);
+            }
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Recheck);
+            return;
+        }
+        if !self.verify_persistence_owner() {
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Restricted);
+            return;
+        }
+        if self.mutation_busy() {
+            crate::ui::thumbnail_finished(rendered.request, thumb::Completion::Recheck);
+            return;
+        }
+        let retry = match rendered.publish(&self.paths, &self.library) {
+            thumb::Publication::Ready => {
+                self.menu.update_popover(|| self.status_popover_state(false));
+                true
+            }
             thumb::Publication::Retry => {
-                let retry = rendered.request.next_retry();
-                // Release the media permit before queuing the latest source.
-                drop(rendered);
-                if let (Some(retry), Some(item)) = (retry, self.library.items.iter().find(|item| item.id == id)) {
-                    self.queue_thumbnail(item, retry);
+                let wanted = essential || self.pending_thumbnails.borrow().wants(id);
+                if wanted
+                    && let Some(item) = self.library.items.iter().find(|item| item.id == id)
+                    && (self.is_unlocked() || !self.library.is_private(item))
+                    && let Some(retry) = rendered.request.next_retry(item)
+                {
+                    let _ = self.queue_thumbnail(item, retry, essential, None);
+                    true
+                } else {
+                    false
                 }
             }
-            thumb::Publication::Discard => {}
-        }
+            thumb::Publication::Discard => false,
+        };
+        // Thumbnail completion only affects bounded artwork, not a full
+        // library projection or every unrelated row's metadata.
+        crate::ui::thumbnail_finished(
+            rendered.request,
+            if retry { thumb::Completion::Recheck } else { thumb::Completion::Failed },
+        );
     }
 
     fn current_item(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), self.unlocked);
+        if self.playback_redacted() {
+            return None;
+        }
+        self.showing_item().filter(|id| self.unlocked || !self.library.is_private_id(*id))
+    }
+
+    pub(crate) fn primary_visible_item(&self) -> Option<ItemId> {
+        self.current_item()
+    }
+
+    fn artwork_metrics(&self) -> Option<crate::ui::ArtworkMetrics> {
+        if !self.artwork_counters_enabled {
+            return None;
+        }
+        let mut metrics = crate::ui::artwork_metrics();
+        let queue = self.pending_thumbnails.borrow();
+        metrics.pending = queue.len();
+        metrics.peak_pending = queue.peak;
+        metrics.completed = queue.completed;
+        metrics.cancelled = queue.cancelled;
+        Some(metrics)
     }
 
     fn state(&self) -> StateReport {
@@ -1515,12 +3073,22 @@ impl App {
     }
 
     fn set_paused(&mut self, paused: bool) -> Response {
+        if self.paused == paused {
+            return ok(&self.state());
+        }
         self.paused = paused;
+        self.restart_rotation();
         self.reapply();
+        // A still picture has the same status either way, the buttons do not.
+        self.sync_menu();
+        crate::ui::changed();
         return ok(&self.state());
     }
 
     fn set_muted(&mut self, muted: bool) -> Response {
+        if self.settings.muted == muted && !self.persistence_status().settings_dirty {
+            return ok(&self.state());
+        }
         self.settings.muted = muted;
         self.persist_settings();
         self.reapply();
@@ -1534,30 +3102,90 @@ impl App {
         everywhere: bool,
         transition: Option<&proto::Transition>,
     ) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if let Err(error) = self.validate_primary_target(target, everywhere) {
+            return error;
+        }
         let item = match item.map(parse_item).transpose() {
             Ok(item) => item,
             Err(response) => return response,
         };
         if let Some(id) = item {
+            if !self.unlocked && self.library.is_private_id(id) {
+                return Response::err(ErrorCode::Locked, LOCKED);
+            }
             let Some(entry) = self.library.items.iter().find(|entry| entry.id == id) else {
                 return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
             };
-            if !entry.playable {
-                let reason = entry.optimize_reason.clone();
-                let reason = reason.unwrap_or_else(|| "media is not playable until optimized".to_string());
-                return Response::err(ErrorCode::Media, reason);
+            let external = entry.is_external();
+            if !self.source_ready(id) {
+                if external {
+                    return Response::err(
+                        ErrorCode::Media,
+                        "The original file is missing or has changed. Choose it again with “Relink…”.",
+                    );
+                }
+                return Response::err(ErrorCode::Media, NOT_CONVERTED);
             }
         }
         self.apply_target(item, target);
+        self.replace_own_wallpaper(target, everywhere);
         if everywhere {
             for assignment in self.library.placement.spaces.values_mut() {
                 assignment.item = None;
+                assignment.playlist = None;
             }
         }
         self.persist_library();
         self.reapply_with(transition);
-        self.restart_rotation();
-        return ok(&serde_json::json!({ "applied": item.map(|id| id.to_string()) }));
+        self.restart_rotation_for(target);
+        // Existing v1 "applied" remains the saved logical assignment.
+        // Do not claim an attached renderer from a successful model write.
+        let presented = (!self.playback_redacted() && self.current_target().as_ref() == Some(target)).then(|| {
+            item.is_some_and(|id| self.primary_visible_item() == Some(id) && self.engine.primary_live_attached(id))
+        });
+        return ok(&serde_json::json!({
+            "applied": item.map(|id| id.to_string()),
+            "logical-assignment": true,
+            "presented": presented,
+        }));
+    }
+
+    /// One wallpaper for the desktop and the Lock Screen, saved together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_both_checked(
+        &mut self,
+        id: ItemId,
+        target: &ApplyTarget,
+        everywhere: bool,
+        time: Option<f32>,
+        expected_path: Option<&str>,
+        expected_modified: Option<std::time::SystemTime>,
+        transition: Option<&proto::Transition>,
+    ) -> Response {
+        if let Some(error) = self.staging_forbidden().or_else(|| self.storage_guard()) {
+            return error;
+        }
+        let lock = match self.lock_assignment(id, time, expected_path, expected_modified) {
+            Ok(lock) => lock,
+            Err(response) => return response,
+        };
+        let before = self.library.placement.lock.replace(lock);
+        let mut response = self.apply(Some(&id.to_string()), target, everywhere, transition);
+        let proto::ResponseBody::Ok { data } = &mut response.body else {
+            self.library.placement.lock = before;
+            return response;
+        };
+        data["lock"] = serde_json::json!(lock.item);
+        data["time"] = serde_json::json!(lock.time);
+        self.invalidate_lock_image_intent();
+        self.show_lock_screen();
+        response
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -1565,6 +3193,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
+        self.direct_assignment.invalidate();
         self.unlock_epoch += 1;
         if let Some(context) = self.unlock_pending.take() {
             auth::cancel(&context);
@@ -1573,6 +3202,7 @@ impl App {
             return;
         }
         self.unlocked = false;
+        self.storage_relocked();
         self.refresh_visibility();
         self.sync_idle_timer();
         self.sync_menu();
@@ -1580,19 +3210,28 @@ impl App {
     }
 
     pub fn request_unlock(&mut self) {
+        if self.is_staging() || self.mutation_busy() {
+            return;
+        }
         if self.unlocked || self.unlock_pending.is_some() {
             return;
         }
         self.unlock_epoch += 1;
         let reason = self.strings.get(UNLOCK_REASON);
-        self.unlock_pending = Some(auth::evaluate(&reason, self.unlock_epoch));
+        self.unlock_pending = auth::evaluate(&reason, self.unlock_epoch);
     }
 
     fn finish_unlock(&mut self, success: bool, epoch: u64) {
-        if epoch != self.unlock_epoch || self.unlock_pending.take().is_none() || !success {
+        if epoch != self.unlock_epoch || self.unlock_pending.take().is_none() || !success || self.mutation_busy() {
             return;
         }
         self.unlocked = true;
+        self.direct_assignment.invalidate();
+        self.sync_playlist_hotkeys();
+        if self.repair_playlist_assignments() {
+            self.persist_library();
+        }
+        self.restart_rotation();
         self.reapply();
         self.sync_idle_timer();
         self.sync_menu();
@@ -1600,7 +3239,7 @@ impl App {
     }
 
     fn sync_idle_timer(&mut self) {
-        let needed = self.unlocked && self.settings.privacy.lock_on_idle;
+        let needed = !self.is_staging() && self.unlocked && self.settings.privacy.lock_on_idle;
         match (needed, self.idle_timer.is_some()) {
             (true, false) => self.idle_timer = Some(schedule_timer(IDLE_POLL_SECONDS, true, || Event::IdleTick)),
             (false, true) => cancel_timer(self.idle_timer.take()),
@@ -1619,32 +3258,6 @@ impl App {
         return (self.settings.auto_rotate, self.settings.rotate_minutes, self.settings.shuffle);
     }
 
-    fn restart_rotation(&mut self) {
-        cancel_timer(self.rotate_timer.take());
-        if self.settings.auto_rotate {
-            let interval = f64::from(self.settings.rotate_minutes) * 60.0;
-            self.rotate_timer = Some(schedule_timer(interval, true, || Event::RotateTick));
-        }
-    }
-
-    // Seconds until the wallpaper changes by itself.
-    pub fn next_change(&self) -> Option<f64> {
-        let timer = self.rotate_timer.as_ref().filter(|_| self.settings.auto_rotate)?;
-        return Some(timer.fireDate().timeIntervalSinceNow().max(0.0));
-    }
-
-    fn rotate_tick(&mut self) {
-        let eligible = self.selectable_ids().len();
-        if !rules::should_rotate(self.settings.auto_rotate, self.paused, &self.verdict, eligible) {
-            return;
-        }
-        if privacy::holds_private(&self.library, self.unlocked, &self.settings.privacy) {
-            return;
-        }
-        let selection = if self.settings.shuffle { Selection::Random } else { Selection::Next };
-        let _ = self.select_on(&ApplyTarget::Default, selection, None);
-    }
-
     fn deny(&self, request: &Request) -> Option<Response> {
         if self.unlocked || !privacy::denies(&self.library, request) {
             return None;
@@ -1658,62 +3271,87 @@ impl App {
         item: Option<ItemId>,
         private: Option<bool>,
     ) -> Result<Uuid, Response> {
+        if self.is_staging() && private.is_some() {
+            return Err(self.staging_forbidden().expect("staging"));
+        }
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
         if let Some(item) = item {
             let busy = self.optimizing_item(item) || self.is_rotating(item);
             new_folder_member(&self.library, self.unlocked, item, private.is_some(), busy)
                 .map_err(|(code, message)| Response::err(code, message))?;
         }
-        let id = self.library.create_folder(name);
+        let mut next = self.library.clone();
+        let id = next.create_folder(name);
         if let Some(hidden) = private {
-            self.library.set_folder_flags(id, Some(true), Some(hidden));
+            next.set_folder_flags(id, Some(true), Some(hidden));
         }
-        if let Some(item) = item {
-            // Validate and move before persisting the new folder. put_in_folder either relocates all media
-            // and then updates membership, or rolls back relocation on error.
-            let result = self.put_in_folder(&[item], Some(id));
-            if !matches!(result, Ok(1)) {
-                // Only this newly created, still-empty folder belongs to the failed operation.
-                debug_assert!(self.library.folder_items(id).is_empty());
-                self.library.folders.retain(|folder| folder.id != id);
-                return Err(result.err().unwrap_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM)));
-            }
+        if let Some(item) = item
+            && next.move_items(&[item], Some(id)) != 1
+        {
+            return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
         }
-        self.persist_library();
+        // Folder creation and membership are one durable proposal; a failed
+        // private relocation cannot leave a created folder or a moved source.
+        self.commit_privacy_candidate(next)?;
         if private.is_some() || item.is_some() {
             self.refresh_visibility();
         }
         return Ok(id);
     }
 
-    pub fn set_lock(&mut self, lock: Option<(ItemId, Option<f32>)>) -> Response {
-        let Some((item, time)) = lock else {
-            self.library.placement.lock = None;
-            self.persist_library();
-            self.reapply();
-            return ok(&serde_json::json!({ "lock": null }));
-        };
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
-        };
-        let time = match snapshot_time(entry.kind, time.unwrap_or(entry.still_time)) {
-            Ok(time) => time,
-            Err(message) => return Response::err(ErrorCode::Invalid, message),
-        };
-        self.library.placement.lock = Some(LockAssignment { item, time });
-        self.persist_library();
-        self.reapply();
-        return ok(&serde_json::json!({ "lock": item.to_string(), "time": time }));
+    /// Saves what the Lock Screen shows. Without a wallpaper of its own it follows the desktop.
+    pub(super) fn save_lock_screen(&mut self, lock: Option<LockAssignment>) -> Response {
+        let next = lock_candidate(&self.library, lock);
+        if let Err(error) = self.commit_candidate(&next) {
+            return Response::err(
+                ErrorCode::Internal,
+                if error.replaced || self.persistence.recovery_required() {
+                    persistence::RECOVERY_REQUIRED
+                } else {
+                    "Cannot save the Lock Screen wallpaper; the previous one was kept."
+                },
+            );
+        }
+        self.library = next;
+        self.invalidate_lock_image_intent();
+        self.show_lock_screen();
+        ok(&serde_json::json!({ "lock": lock.map(|lock| lock.item), "time": lock.map(|lock| lock.time) }))
     }
 
-    pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> String {
+    /// Gives macOS the picture for the Lock Screen after the choice has changed.
+    pub(super) fn show_lock_screen(&mut self) {
+        if !self.storage_busy() {
+            self.engine.refresh_desktop(&self.library, false);
+            self.refresh_active_references();
+        }
+        if self.library.lock_screen().is_some() && self.keeps_macos_wallpaper() {
+            crate::ui::offer_replacement();
+        }
+        crate::ui::changed();
+    }
+
+    pub fn save_style(&mut self, style: crate::model::Style, reserved: &[&str]) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let name = self.settings.appearance.add_style(style, reserved);
         self.settings.appearance.theme.clone_from(&name);
         self.refresh_wallpaper_tint();
-        self.persist_settings();
-        return name;
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
+        ok(&serde_json::json!({ "name": name }))
     }
 
     pub fn import_styles(&mut self, text: &str, reserved: &[&str]) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let styles = match crate::model::Style::import(text) {
             Ok(styles) => styles,
             Err(message) => return Response::err(ErrorCode::Invalid, message),
@@ -1724,20 +3362,38 @@ impl App {
             self.settings.appearance.theme.clone_from(last);
         }
         self.refresh_wallpaper_tint();
-        self.persist_settings();
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
         return ok(&serde_json::json!({ "imported": names }));
     }
 
-    pub fn delete_style(&mut self, name: &str, fallback: &str) -> bool {
+    pub fn delete_style(&mut self, name: &str, fallback: &str) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let removed = self.settings.appearance.remove_style(name, fallback);
         if removed {
             self.refresh_wallpaper_tint();
-            self.persist_settings();
+            if !self.persist_settings_checked() {
+                return Response::err(
+                    ErrorCode::Internal,
+                    self.persistence_status().error.unwrap_or(persistence::UNSAVED),
+                );
+            }
         }
-        return removed;
+        ok(&serde_json::json!({ "removed": removed }))
     }
 
     pub fn set_folder_icon(&mut self, id: FolderId, icon: Option<&str>) -> Response {
+        if self.is_staging()
+            && icon.is_some_and(|value| matches!(crate::model::Icon::parse(value), Some(crate::model::Icon::Image(_))))
+        {
+            return self.staging_forbidden().expect("staging");
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         if let Some(value) = icon {
             match crate::model::Icon::parse(value) {
                 None => return Response::err(ErrorCode::Invalid, "icon must be symbol:<name> or image:<file>.png"),
@@ -1755,6 +3411,14 @@ impl App {
     }
 
     pub fn import_icon(&self, path: &std::path::Path) -> Result<String, String> {
+        if self.is_staging() {
+            return Err("This operation is unavailable in isolated update staging.".into());
+        }
+        if let Some(error) = self.storage_guard()
+            && let proto::ResponseBody::Err(error) = error.body
+        {
+            return Err(error.message);
+        }
         let file = format!("{}.png", Uuid::new_v4());
         crate::media::orient::write_png(path, &self.paths.icons_dir().join(&file), ICON_PX)?;
         return Ok(format!("{}{file}", crate::model::IMAGE_PREFIX));
@@ -1777,19 +3441,43 @@ impl App {
         return files.into_iter().map(|(_, value)| value).collect();
     }
 
-    pub fn remove_icon(&mut self, icon: &str) {
+    pub fn remove_icon(&mut self, icon: &str) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let Some(crate::model::Icon::Image(file)) = crate::model::Icon::parse(icon) else {
-            return;
+            return Response::err(ErrorCode::Invalid, "icon must be symbol:<name> or image:<file>.png");
         };
         remove_quietly(&self.paths.icons_dir().join(file));
         if self.library.drop_icon(icon) > 0 {
-            self.persist_library();
+            if !self.persist_library_checked() {
+                return Response::err(
+                    ErrorCode::Internal,
+                    self.persistence_status().error.unwrap_or(persistence::UNSAVED),
+                );
+            }
         } else {
             crate::ui::changed();
         }
+        ok(&serde_json::json!({ "removed": true }))
     }
 
     pub fn reset_item(&mut self, id: ItemId) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if !self.unlocked && self.library.is_private_id(id) {
+            return Response::err(ErrorCode::Locked, LOCKED);
+        }
+        if self.library.items.iter().find(|entry| entry.id == id).is_some_and(|entry| {
+            !entry.properties.is_empty() && self.paths.managed_item_path(entry, self.library.visibility(entry)).is_err()
+        }) {
+            return Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it.");
+        }
+        self.pending_property_assets.retain(|(item, _), _| *item != id);
         let (volume, speed) = (self.settings.volume, self.settings.speed);
         let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) else {
             return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
@@ -1822,7 +3510,14 @@ impl App {
         if !entry.kind.has_settings() {
             return Err(Response::err(ErrorCode::Media, "only scenes and web pages have settings of their own"));
         }
-        let cover = bundle::cover(std::path::Path::new(&entry.path));
+        if !self.unlocked && self.library.is_private(entry) {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
+        }
+        let path = self
+            .paths
+            .managed_item_path(entry, self.library.visibility(entry))
+            .map_err(|_| Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."))?;
+        let cover = bundle::cover(&path);
         let mut project = cover.map_err(|error| Response::err(ErrorCode::Media, error.to_string()))?.project;
         project.translate(i18n::code());
         return Ok((project, entry.properties.clone()));
@@ -1856,43 +3551,115 @@ impl App {
     }
 
     pub fn set_property(&mut self, id: ItemId, name: &str, value: Option<Value>) -> Result<Response, Response> {
+        if let Some(error) = self.staging_forbidden() {
+            return Err(error);
+        }
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
+        }
         let (project, _) = self.project(id)?;
         let Some(property) = project.properties.iter().find(|property| property.name == name) else {
             return Err(Response::err(ErrorCode::NotFound, "no such setting"));
         };
         let value = value.unwrap_or_else(|| property.value.clone());
         let given = property.is_given();
-        if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
-            let folder = PathBuf::from(&entry.path);
-            let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
-            if let Some(source) = source {
-                let name = name.to_string();
-                self.handle.spawn_blocking(move || {
-                    let result = page::take(&folder, &source).map_err(|error| error.to_string());
-                    post(Event::FileTaken { item: id, name, folder, result });
-                });
-                return Ok(ok(&serde_json::json!({ "item": id.to_string(), "copying": true })));
+        let source = value.as_str().map(PathBuf::from).filter(|source| given && source.is_absolute());
+        let entry = self
+            .library
+            .items
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+        let visibility = self.library.visibility(entry);
+        let folder = self
+            .paths
+            .managed_item_path(entry, visibility)
+            .map_err(|_| Response::err(ErrorCode::Invalid, "The wallpaper file is not where LiveWall keeps it."))?;
+        if let Some(source) = source {
+            if let Some(error) = self.media_mutation_guard() {
+                return Err(error);
             }
+            import::validate_external_asset(&self.paths, &source).map_err(import::ImportError::response)?;
+            let name = name.to_string();
+            let token = Uuid::new_v4();
+            let epoch = self.unlock_epoch;
+            self.pending_property_assets.insert((id, name.clone()), token);
+            self.pending_property_copies += 1;
+            let paths = self.paths.clone();
+            self.handle.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || import::StagedExternalAsset::stage(&paths, &source))
+                    .await
+                    .unwrap_or(Err(import::ImportError::Staging));
+                post(Event::FileTaken { item: id, name, folder, visibility, token, epoch, result });
+            });
+            crate::ui::changed();
+            return Ok(ok(&serde_json::json!({"item":id.to_string(),"copying":true})));
+        }
+        self.pending_property_assets.remove(&(id, name.to_string()));
+        let selection = (property.data(&value) != property.data(&property.value)).then_some(&value);
+        if entry.properties.get(name) == selection && !self.persistence_status().library_dirty {
+            return Ok(ok(&serde_json::json!({"item":id,"name":name,"value":value})));
+        }
+        if given {
+            // File/folder author settings own copied bytes. Do not remove the
+            // previous copy until the proposed relative property is durable.
+            let mut next = self.library.clone();
+            let entry = next
+                .items
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
             let old = if property.data(&value) == property.data(&property.value) {
                 entry.properties.remove(name)
             } else {
                 entry.properties.insert(name.to_string(), value.clone())
             };
-            if let Some(old) = old.filter(|old| given && *old != value) {
+            if let Err(error) = self.commit_candidate(&next) {
+                return Err(Response::err(
+                    ErrorCode::Internal,
+                    if error.replaced || self.persistence.recovery_required() {
+                        persistence::RECOVERY_REQUIRED
+                    } else {
+                        "Cannot save the wallpaper setting; the previous setting was retained."
+                    },
+                ));
+            }
+            self.library = next;
+            if let Some(old) = old.filter(|old| *old != value)
+                && self.verify_persistence_owner()
+            {
                 page::discard(&folder, &old);
             }
+            self.engine.set_property(id, name, &value);
+            self.engine.refresh_desktop(&self.library, false);
+            crate::ui::changed();
+            return Ok(ok(&serde_json::json!({"item":id,"name":name,"value":value})));
+        }
+        if let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == id) {
+            let old = if property.data(&value) == property.data(&property.value) {
+                entry.properties.remove(name)
+            } else {
+                entry.properties.insert(name.to_string(), value.clone())
+            };
+            let _ = old;
         }
         self.engine.set_property(id, name, &value);
         // A dragged slider sends many values; the library file and the still follow once it rests.
         cancel_timer(self.save_timer.take());
+        self.mark_library_pending();
         self.save_timer = Some(schedule_timer(SAVE_DELAY, false, || Event::SaveLibrary));
         if !matches!(property.control, Control::Slider { .. } | Control::Color) {
             crate::ui::changed();
         }
-        return Ok(ok(&serde_json::json!({ "item": id.to_string(), "name": name, "value": value })));
+        return Ok(ok(
+            &serde_json::json!({ "item": id.to_string(), "name": name, "value": value,"save-pending":true }),
+        ));
     }
 
     pub fn scene_files(&self) -> Option<PathBuf> {
+        if self.is_staging() {
+            return None;
+        }
         let chosen = self.settings.scenes.engine_folder.as_ref().map(PathBuf::from);
         return chosen.into_iter().chain([self.paths.engine_dir()]).find_map(|folder| engine_root(&folder));
     }
@@ -1907,44 +3674,112 @@ impl App {
     }
 
     pub fn dispatch(&mut self, request: &Request) -> Response {
+        if let Some(error) = self.staging_request_guard(request) {
+            return error;
+        }
+        if self.persistence.privacy_recovery_required() && !request.allowed_during_privacy_recovery() {
+            return Response::err(ErrorCode::Busy, persistence::PRIVACY_RECOVERY_REQUIRED);
+        }
+        if !storage_control::request_allowed(request)
+            && let Some(error) = self.storage_guard()
+        {
+            return error;
+        }
+        if !update_control::request_allowed(request)
+            && let Some(error) = self.update_mutation_guard()
+        {
+            return error;
+        }
         if let Some(denied) = self.deny(request) {
             return denied;
         }
-        return self.route(request).unwrap_or_else(|response| response);
+        let epoch = self.persistence_epoch();
+        let response = self.route(request).unwrap_or_else(|response| response);
+        let response = self.persistence_reply_since(epoch, response);
+        // Direct Settings UI/CLI requests can change volume, title or playlist
+        // without changing wallpaper playback status.
+        if matches!(
+            request,
+            Request::LibraryRename { .. }
+                | Request::LibraryMove { .. }
+                | Request::LibraryRemove { .. }
+                | Request::FolderLock { .. }
+                | Request::FolderDelete { .. }
+                | Request::PlaylistCreate { .. }
+                | Request::PlaylistUpdate { .. }
+                | Request::PlaylistDelete { .. }
+                | Request::PlaylistAssign { .. }
+                | Request::Apply { .. }
+                | Request::Next { .. }
+                | Request::Previous { .. }
+                | Request::Random { .. }
+                | Request::Pause
+                | Request::Resume
+                | Request::TogglePause
+                | Request::Mute
+                | Request::Unmute
+                | Request::SetItem { .. }
+        ) {
+            self.menu.update_popover(|| self.status_popover_state(false));
+        }
+        response
     }
 
     #[allow(clippy::too_many_lines)]
     fn route(&mut self, request: &Request) -> Result<Response, Response> {
         return Ok(match request {
-            Request::Status => ok(&StatusReport {
-                version: env!("CARGO_PKG_VERSION"),
-                paused: self.paused,
-                muted: self.settings.muted,
-                current: self.current_item().map(|id| id.to_string()),
-                surfaces: self.engine.windows().len(),
-                playing: self.engine.playing_count(),
-                max_pixels: self.max_display_px(),
-                app_nap_token: self.nap.active(),
-                paused_by: self.paused_by(),
-                pause_reason: self.pause_reason().map(|reason| reason.english()),
-                locked: !self.unlocked,
-            }),
+            Request::StorageGet => self.storage_status(),
+            Request::PersistenceGet => ok(&self.persistence_status()),
+            Request::PersistenceRetry => self.retry_persistence(),
+            Request::StorageMigrate { plan, consent } => self.begin_storage_migration(plan, *consent),
+            Request::StorageCancel { plan } => self.cancel_storage(plan),
+            Request::Status => {
+                let redacted = self.playback_redacted();
+                ok(&StatusReport {
+                    version: env!("CARGO_PKG_VERSION"),
+                    paused: self.paused,
+                    muted: self.settings.muted,
+                    current: self.current_item().map(|id| id.to_string()),
+                    surfaces: (!redacted).then(|| self.engine.windows().len()),
+                    playing: (!redacted).then(|| self.engine.playing_count()),
+                    max_pixels: self.max_display_px(),
+                    app_nap_token: (!redacted).then(|| self.nap.active()),
+                    paused_by: (!redacted).then(|| self.paused_by()),
+                    pause_reason: if redacted { None } else { self.pause_reason().map(|reason| reason.english()) },
+                    playback_redacted: redacted.then_some(true),
+                    locked: !self.unlocked,
+                    artwork: self.artwork_metrics(),
+                    staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
+                })
+            }
             Request::Pause => self.set_paused(true),
             Request::Resume => self.set_paused(false),
             Request::TogglePause => self.set_paused(!self.paused),
             Request::Mute => self.set_muted(true),
             Request::Unmute => self.set_muted(false),
             Request::Current => ok(&self.current_report()),
-            Request::LibraryList => ok(&self.library_view()),
-            Request::LibraryRemove { ids } => {
-                let removed = self.remove_items(ids);
-                self.persist_library();
-                self.reapply();
-                ok(&serde_json::json!({ "removed": removed }))
+            Request::LibraryList => {
+                if !self.mutation_busy() {
+                    self.check_list_references();
+                }
+                ok(&self.library_view())
             }
+            Request::LibraryRemove { ids } => ok(&self.remove_items(ids)?),
             Request::LibraryRename { id, title } => {
                 let id = parse_item(id)?;
-                if !self.library.rename_item(id, title.clone()) {
+                if !crate::model::valid_wallpaper_title(title) {
+                    return Err(Response::err(
+                        ErrorCode::Invalid,
+                        self.strings.get(crate::model::WALLPAPER_TITLE_HINT),
+                    ));
+                }
+                let title = title.trim();
+                if !self.persistence_status().library_dirty
+                    && self.library.items.iter().any(|item| item.id == id && item.title == title)
+                {
+                    return Ok(ok(&serde_json::json!({ "renamed": false })));
+                }
+                if !self.library.rename_item(id, title.to_string()) {
                     return Err(Response::err(ErrorCode::NotFound, NO_SUCH_ITEM));
                 }
                 self.persist_library();
@@ -1961,8 +3796,7 @@ impl App {
                     }
                     None => None,
                 };
-                let ids: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
-                self.move_to_folder(&ids, folder)
+                self.move_to_folder(ids, folder)
             }
             Request::FolderCreate { name } => {
                 let id = self.create_folder(name.clone(), None, None)?;
@@ -1977,14 +3811,105 @@ impl App {
                 ok(&serde_json::json!({ "id": id.to_string(), "name": name }))
             }
             Request::FolderDelete { id } => self.delete_folder(parse_folder(id)?),
+            Request::PlaylistList => self.playlist_list(),
+            Request::PlaylistCreate {
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule,
+                wait_video_end,
+                change_while_paused,
+                start_first,
+                transition,
+                hotkey,
+            } => {
+                let edit = playlists::playlist_edit_fields(
+                    crate::model::PlaylistEdit {
+                        name: Some(name.clone()),
+                        interval_minutes: Some(*interval_minutes),
+                        shuffle: Some(*shuffle),
+                        auto_rotate: Some(*auto_rotate),
+                        wait_video_end: Some(*wait_video_end),
+                        change_while_paused: Some(*change_while_paused),
+                        start_first: Some(*start_first),
+                        transition: transition.clone(),
+                        hotkey: hotkey.clone(),
+                        ..Default::default()
+                    },
+                    Some(items),
+                    Some(schedule),
+                )?;
+                self.playlist_create(edit)?
+            }
+            Request::PlaylistUpdate {
+                id,
+                name,
+                items,
+                interval_minutes,
+                shuffle,
+                auto_rotate,
+                schedule,
+                wait_video_end,
+                change_while_paused,
+                start_first,
+                transition,
+                hotkey,
+                clear_transition,
+                clear_hotkey,
+                expected_revision,
+            } => {
+                let edit = playlists::playlist_edit_fields(
+                    crate::model::PlaylistEdit {
+                        name: name.clone(),
+                        interval_minutes: *interval_minutes,
+                        shuffle: *shuffle,
+                        auto_rotate: *auto_rotate,
+                        wait_video_end: *wait_video_end,
+                        change_while_paused: *change_while_paused,
+                        start_first: *start_first,
+                        transition: transition.clone(),
+                        hotkey: hotkey.clone(),
+                        clear_transition: *clear_transition,
+                        clear_hotkey: *clear_hotkey,
+                        ..Default::default()
+                    },
+                    items.as_deref(),
+                    schedule.as_ref(),
+                )?;
+                self.playlist_edit(id, *expected_revision, edit)?
+            }
+            Request::PlaylistDelete { id, expected_revision } => self.playlist_delete(id, *expected_revision)?,
+            Request::PlaylistAssign { playlist, target, everywhere } => {
+                self.playlist_assign(playlist.as_deref(), target, *everywhere)?
+            }
             Request::FolderLock { id, locked, hidden } => self.set_folder_lock(parse_folder(id)?, *locked, *hidden),
             Request::Lock => {
                 self.lock();
                 ok(&serde_json::json!({ "locked": true }))
             }
+            Request::DirectAssignmentTargets { item } => self.direct_assignment_targets_wire(item.as_deref()),
+            Request::DirectAssignment { item, ticket, source_revision, replace_all_confirmed } => {
+                let id = item.as_deref().map(parse_item).transpose()?;
+                self.apply_scoped_checked(id, ticket, source_revision.as_deref(), *replace_all_confirmed)
+            }
             Request::Apply { item, target, transition } => {
                 self.apply(item.as_deref(), target, false, transition.as_ref())
             }
+            Request::ApplyBoth { item, target, everywhere, time, transition } => {
+                let id = parse_item(item)?;
+                let path = self
+                    .library
+                    .items
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| entry.path.clone())
+                    .ok_or_else(|| Response::err(ErrorCode::NotFound, NO_SUCH_ITEM))?;
+                let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+                self.apply_both_checked(id, target, *everywhere, *time, Some(&path), modified, transition.as_ref())
+            }
+            Request::LockFollowDesktop => self.set_lock_screen(None, None, None, None),
             Request::Next { transition } => self.select(Selection::Next, transition.as_ref()),
             Request::Previous { transition } => self.select(Selection::Previous, transition.as_ref()),
             Request::Random { transition } => self.select(Selection::Random, transition.as_ref()),
@@ -2002,25 +3927,49 @@ impl App {
             Request::SetItem { item, volume, speed, muted, still_time } => {
                 self.set_item(item, *volume, *speed, *muted, *still_time)
             }
-            Request::Spaces => ok(&serde_json::json!({
-                "separate_spaces": self.engine.separate_spaces(),
-                "topology": self.engine.spaces(),
-            })),
-            Request::Windows => ok(&serde_json::json!({
-                "windows": self.engine.windows(),
-                "nodes": self.engine.node_summary(),
-            })),
-            Request::Desktop => ok(&self.engine.desktop_report()),
-            Request::Rules => ok(&self.rules_report()),
+            Request::Spaces => {
+                let mut data = serde_json::json!({"separate_spaces":self.engine.separate_spaces(),"topology":self.engine.spaces()});
+                if self.is_staging() {
+                    data["staging"] = Value::String("Synthetic staging topology; no system Spaces operation.".into());
+                }
+                ok(&data)
+            }
+            Request::Windows => {
+                if self.playback_redacted() {
+                    ok(&serde_json::json!({"windows":[],"nodes":[],"playback-redacted":true}))
+                } else {
+                    let (windows, nodes) = self.engine.diagnostic_windows(&self.library, self.unlocked);
+                    ok(&serde_json::json!({"windows":windows,"nodes":nodes}))
+                }
+            }
+            Request::Desktop => ok(&self.engine.desktop_report(self.unlocked)),
+            Request::Rules => {
+                if self.playback_redacted() {
+                    ok(&serde_json::json!({
+                        "playback-redacted": true,
+                        "adaptive_fps": self.settings.adaptive_fps,
+                        "limited_power": self.limited_power,
+                        "scene_fps_target": self.settings.scene_fps(self.limited_power),
+                        "gif_fps_limit": self.settings.adaptive_cap(self.limited_power),
+                    }))
+                } else {
+                    ok(&self.rules_report())
+                }
+            }
             Request::SettingsGet => ok(&self.settings),
             Request::SettingsSet { patch } => {
+                let mut candidate = self.settings.clone();
+                if !apply_patch(&mut candidate, patch).map_err(|message| Response::err(ErrorCode::Invalid, message))? {
+                    if self.persistence_status().settings_dirty {
+                        self.persist_settings();
+                    }
+                    return Ok(ok(&self.settings));
+                }
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
                 let rotation = self.rotation_settings();
                 let engine_folder = self.settings.scenes.engine_folder.clone();
                 let revealed = self.reveals_desktop();
-                if let Err(message) = apply_patch(&mut self.settings, patch) {
-                    return Err(Response::err(ErrorCode::Invalid, message));
-                }
+                self.settings = candidate;
                 if patch.get("appearance").is_some() {
                     self.refresh_wallpaper_tint();
                 }
@@ -2044,6 +3993,7 @@ impl App {
                 }
                 self.refresh_rules();
                 self.sync_idle_timer();
+                self.menu.update_popover(|| self.status_popover_state(false));
                 ok(&self.settings)
             }
             Request::HotkeysGet => ok(&self.hotkeys_report()),
@@ -2054,8 +4004,15 @@ impl App {
             Request::Optimize { id } => self.start_optimize(id)?,
             Request::OptimizeStatus { id } => self.optimize_status(id)?,
             Request::OptimizeCancel { id } => {
-                self.optimize.cancel(parse_item(id)?);
-                ok(&serde_json::json!({ "id": id, "state": "cancelled" }))
+                let item = parse_item(id)?;
+                if self.optimize.busy(item) {
+                    self.optimize.cancel(item);
+                    ok(&serde_json::json!({"id":id,"state":if self.optimize.busy(item){"cancelling"}else{"cancelled"}}))
+                } else if let Some(state) = self.optimize.status(item) {
+                    ok(&state.report(item))
+                } else {
+                    ok(&serde_json::json!({"id":id,"state":"cancelled"}))
+                }
             }
             Request::DownloadStatus { id } => self.download_status(id),
             Request::DownloadCancel { id } => {
@@ -2066,6 +4023,9 @@ impl App {
             Request::Downloads => self.download_reports(),
             Request::Quit => ok(&serde_json::json!({})),
             Request::LibraryAdd { .. }
+            | Request::StoragePlan { .. }
+            | Request::LibraryMakeManaged { .. }
+            | Request::LibraryRelink { .. }
             | Request::Tools
             | Request::ToolsInstall { .. }
             | Request::Probe { .. }
@@ -2093,6 +4053,9 @@ impl App {
         muted: Option<bool>,
         still_time: Option<f32>,
     ) -> Response {
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let id = match parse_item(item) {
             Ok(id) => id,
             Err(response) => return response,
@@ -2104,6 +4067,7 @@ impl App {
             Ok(time) => time,
             Err(message) => return Response::err(ErrorCode::Invalid, message),
         };
+        let previous = (entry.volume.to_bits(), entry.speed.to_bits(), entry.muted, entry.still_time.to_bits());
         if let Some(volume) = volume {
             entry.volume = volume.clamp(0.0, 1.0);
         }
@@ -2116,12 +4080,22 @@ impl App {
         if let Some(still_time) = still_time {
             entry.still_time = still_time;
         }
+        let current = (entry.volume.to_bits(), entry.speed.to_bits(), entry.muted, entry.still_time.to_bits());
+        if current == previous && !self.persistence_status().library_dirty {
+            return ok(&serde_json::json!({ "item": id.to_string() }));
+        }
         self.persist_library();
         self.reapply();
         return ok(&serde_json::json!({ "item": id.to_string() }));
     }
 
     pub fn set_hotkey(&mut self, action: HotkeyAction, combo: Option<String>) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let Some(text) = combo else {
             return self.bind_hotkey(action, None);
         };
@@ -2131,7 +4105,13 @@ impl App {
         };
     }
 
-    pub fn restore_hotkeys(&mut self) {
+    pub fn restore_hotkeys(&mut self) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
         let defaults = proto::Hotkeys::default();
         for action in HotkeyAction::ALL {
             let _ = self.apply_binding(action, None);
@@ -2139,10 +4119,20 @@ impl App {
         for action in HotkeyAction::ALL {
             let _ = self.apply_binding(action, defaults.get(action).cloned());
         }
-        self.persist_settings();
+        if !self.persist_settings_checked() {
+            return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
+        }
+        ok(&serde_json::json!({ "restored": true }))
     }
 
     pub fn record_hotkey(&mut self, recording: bool) {
+        if self.is_staging() {
+            return;
+        }
+        if recording && self.mutation_busy() {
+            return;
+        }
+        self.shortcut_recording = recording;
         for action in HotkeyAction::ALL {
             if recording {
                 self.hotkeys.unregister(action);
@@ -2159,9 +4149,13 @@ impl App {
         } else {
             self.register_item_hotkeys();
         }
+        self.sync_playlist_hotkeys();
     }
 
     fn register_item_hotkeys(&mut self) {
+        if self.is_staging() {
+            return;
+        }
         self.item_hotkey_failures.clear();
         let bound: Vec<(ItemId, KeyCombo)> = self
             .library
@@ -2181,8 +4175,14 @@ impl App {
     }
 
     pub fn set_item_hotkey(&mut self, item: ItemId, combo: Option<&str>, scope: proto::HotkeyScope) -> Response {
-        if !self.library.items.iter().any(|entry| entry.id == item) {
-            return Response::err(ErrorCode::NotFound, NO_SUCH_ITEM);
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
+        if let Some(error) = self.storage_guard() {
+            return error;
+        }
+        if let Err((code, message)) = item_shortcut_edit_target(&self.library, self.unlocked, item) {
+            return Response::err(code, message);
         }
         let Some(text) = combo else {
             self.hotkeys.unregister_item(item);
@@ -2200,14 +4200,18 @@ impl App {
         if let Err(error) = hotkey::validate_item(&combo, &self.settings.hotkeys) {
             return Response::err(ErrorCode::Invalid, validation_message(&self.strings, &error, &combo));
         }
-        let previous = self
+        if self
             .library
-            .items
+            .playlists
             .iter()
-            .find(|entry| {
-                entry.id != item && entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo))
-            })
-            .map(|entry| (entry.id, entry.title.clone()));
+            .any(|list| list.hotkey.as_ref().is_some_and(|bound| hotkey::same(bound, &combo)))
+        {
+            return Response::err(ErrorCode::Invalid, "This shortcut is already assigned. Choose another.");
+        }
+        let previous = match conflicting_item_shortcut(&self.library, self.unlocked, Some(item), &combo) {
+            Ok(entry) => entry.map(|entry| (entry.id, entry.title.clone())),
+            Err(message) => return Response::err(ErrorCode::Invalid, message),
+        };
         if let Some((other, _)) = &previous {
             self.hotkeys.unregister_item(*other);
         }
@@ -2220,7 +4224,7 @@ impl App {
                     "%@ is already used by another app. Press another combination.",
                     &[i18n::Arg::Text(hotkey::display(&combo))],
                 ),
-                RegisterError::Failed(_) => register_message(error),
+                RegisterError::Failed(_) | RegisterError::Unavailable => register_message(error),
             };
             return Response::err(ErrorCode::Invalid, message);
         }
@@ -2259,67 +4263,85 @@ impl App {
     }
 
     pub fn toggle_item(&mut self, item: ItemId) {
-        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item && entry.playable) else {
+        if self.is_staging() || self.mutation_busy() {
+            return;
+        }
+        let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else {
             return;
         };
-        let scope = entry.hotkey.as_ref().map_or(proto::HotkeyScope::Desktop, |bound| bound.scope);
-        let back = self.showing_raw() == Some(item);
+        if !self.unlocked && self.library.is_private(entry) {
+            return;
+        }
+        let Some(scope) = entry.hotkey.as_ref().map(|binding| binding.scope) else { return };
+        if !self.source_ready(item) {
+            return;
+        }
+        let placement = &self.library.placement;
         let plan = hotkey_toggle(
             scope,
-            back,
-            self.library.placement.lock.map(|lock| lock.item) == Some(item),
-            self.library.placement.shortcut_back,
-            self.library.placement.shortcut_lock_back,
+            self.showing_raw() == Some(item),
+            self.library.lock_screen().is_some_and(|lock| lock.item == item),
+            placement.shortcut_back,
+            placement.shortcut_lock_back,
         );
-        if let Some(desktop) = plan.desktop {
-            let target = self.current_target();
-            if !back {
-                self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
-            }
-            let next = desktop.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
-            if !back || next.is_some() {
-                self.apply_target(next, &target);
-                self.persist_library();
-                self.reapply();
-                self.restart_rotation();
-            }
+        if let Some(step) = plan.desktop {
+            self.toggle_desktop(item, step);
         }
-        if let Some(lock) = plan.lock {
-            match lock {
-                LockMove::Show => {
-                    if self.library.placement.lock.map(|lock| lock.item) != Some(item) {
-                        self.library.placement.shortcut_lock_back = self.library.placement.lock;
-                    }
-                    let _ = self.set_lock(Some((item, None)));
-                }
-                LockMove::Restore(previous) => {
-                    let previous = previous.filter(|lock| self.library.items.iter().any(|entry| entry.id == lock.item));
-                    self.library.placement.shortcut_lock_back = Some(LockAssignment { item, time: 0.0 });
-                    match previous {
-                        Some(lock) => {
-                            let _ = self.set_lock(Some((lock.item, Some(lock.time))));
-                        }
-                        None => {
-                            let _ = self.set_lock(None);
-                        }
-                    }
-                }
-            }
+        if let Some(step) = plan.lock {
+            self.toggle_lock_screen(item, step);
         }
+    }
+
+    fn toggle_desktop(&mut self, item: ItemId, step: DesktopMove) {
+        // A stale callback or an ambiguous old Space is not an assignment.
+        let Some(target) = self.current_target() else { return };
+        if self.validate_primary_target(&target, false).is_err() {
+            return;
+        }
+        let back = step != DesktopMove::Show;
+        if !back {
+            self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
+        }
+        let next = step.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
+        if next.is_some_and(|id| !self.unlocked && self.library.is_private_id(id)) {
+            return;
+        }
+        if !back || next.is_some() {
+            self.apply_target(next, &target);
+            self.persist_library();
+            self.reapply();
+            self.restart_rotation_for(&target);
+        }
+    }
+
+    fn toggle_lock_screen(&mut self, item: ItemId, step: LockMove) {
+        let next = match step {
+            LockMove::Show => {
+                let Some(entry) = self.library.items.iter().find(|entry| entry.id == item) else { return };
+                if self.library.is_private(entry) {
+                    return;
+                }
+                let time = references::normalized_sample_time(entry.kind, entry.duration, entry.still_time);
+                self.library.placement.shortcut_lock_back =
+                    self.library.placement.lock.filter(|current| current.item != item);
+                Some(LockAssignment { item, time })
+            }
+            LockMove::Back(previous) => {
+                previous.filter(|lock| self.library.items.iter().any(|entry| entry.id == lock.item))
+            }
+        };
+        let _ = self.save_lock_screen(next);
     }
 
     fn showing_raw(&self) -> Option<ItemId> {
-        return self.library.resolve(self.current_space().as_deref(), true);
+        let scope = self.engine.primary_live_scope()?;
+        scope.binding(&self.library).assignment.item
     }
 
-    // The desktop in view when it has a wallpaper of its own, otherwise what all the others share.
-    fn current_target(&self) -> ApplyTarget {
-        return self
-            .current_space()
-            .filter(|space| {
-                self.library.placement.spaces.get(space).is_some_and(|assignment| assignment.item.is_some())
-            })
-            .map_or(ApplyTarget::Default, |space| ApplyTarget::Space { space });
+    // Exact qualified actual primary logical origin, never an old raw
+    // empty/wildcard binding, and never Default as a guess on authority loss.
+    fn current_target(&self) -> Option<ApplyTarget> {
+        playback_origin(&self.library, self.engine.primary_live_scope()?)
     }
 
     fn bind_hotkey(&mut self, action: HotkeyAction, combo: Option<KeyCombo>) -> Response {
@@ -2340,11 +4362,16 @@ impl App {
         if let Err(error) = hotkey::validate(&combo, action, &self.settings.hotkeys) {
             return Err(Response::err(ErrorCode::Invalid, validation_message(&self.strings, &error, &combo)));
         }
-        if let Some(entry) = self
+        if self
             .library
-            .items
+            .playlists
             .iter()
-            .find(|entry| entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, &combo)))
+            .any(|list| list.hotkey.as_ref().is_some_and(|bound| hotkey::same(bound, &combo)))
+        {
+            return Err(Response::err(ErrorCode::Invalid, "This shortcut is already assigned. Choose another."));
+        }
+        if let Some(entry) = conflicting_item_shortcut(&self.library, self.unlocked, None, &combo)
+            .map_err(|message| Response::err(ErrorCode::Invalid, message))?
         {
             let message = self.strings.format(
                 "%@ is already used by %@. Press another combination.",
@@ -2387,6 +4414,9 @@ impl App {
     }
 
     fn set_login_item(&mut self, enabled: bool) -> Response {
+        if let Some(error) = self.staging_forbidden() {
+            return error;
+        }
         let status = match system::set_login_item(enabled) {
             Ok(status) => status,
             Err(message) => return Response::err(ErrorCode::Internal, message),
@@ -2411,10 +4441,13 @@ impl App {
     }
 
     pub fn pause_reason(&self) -> Option<PauseReason> {
+        if self.playback_redacted() {
+            return None;
+        }
         let animated = self
             .showing_item()
             .and_then(|id| self.library.items.iter().find(|item| item.id == id))
-            .is_some_and(|item| item.kind != ItemKind::Image);
+            .is_some_and(|item| item.kind != ItemKind::Image && !self.engine.is_static_gif(item.id));
         if !animated {
             return None;
         }
@@ -2428,10 +4461,19 @@ impl App {
     }
 
     pub fn wallpaper_status(&self) -> Option<WallpaperStatus> {
+        if self.is_staging() {
+            return None;
+        }
+        if self.persistence.privacy_recovery_required() {
+            return None;
+        }
         let id = self.showing_item()?;
+        if self.playback_redacted() || !self.engine.primary_live_attached(id) {
+            return None;
+        }
         let item = self.library.items.iter().find(|item| item.id == id)?;
         let preview = self.previewing.map(|previewing| Sound::Preview { here: previewing == id });
-        if item.kind == ItemKind::Image || self.engine.shows_cover(id) {
+        if item.kind == ItemKind::Image || self.engine.is_static_gif(id) || self.engine.shows_cover(id) {
             return Some(WallpaperStatus { state: PlayState::Still, reason: None, sound: preview });
         }
         let reason = self.pause_reason();
@@ -2472,12 +4514,22 @@ impl App {
             gif_fps_limit: self.settings.adaptive_cap(self.limited_power),
             geometry_polling: self.geometry_timer.is_some(),
             app_nap_token: self.nap.active(),
+            staging: self
+                .is_staging()
+                .then_some("Isolated staging: no physical playback or system power measurements."),
         };
     }
 
     fn current_report(&self) -> CurrentReport {
         let item = self.current_item().and_then(|id| self.library.items.iter().find(|entry| entry.id == id));
-        let (rate, ready) = item.map_or((0.0, false), |entry| self.engine.rate_ready(entry.id));
+        let redacted = self.playback_redacted();
+        let (rate, ready) = item.map_or((0.0, false), |entry| {
+            if self.engine.primary_live_attached(entry.id) {
+                (self.engine.rate_ready(entry.id).0, true)
+            } else {
+                (0.0, false)
+            }
+        });
         return CurrentReport {
             item: item.map(|entry| entry.id.to_string()),
             title: item.map(|entry| entry.title.clone()),
@@ -2485,48 +4537,124 @@ impl App {
             mode: item.map(|entry| entry.mode),
             paused: self.paused,
             muted: self.settings.muted,
-            rate,
-            ready,
-            surfaces: self.engine.windows().len(),
+            rate: (!redacted).then_some(rate),
+            ready: (!redacted).then_some(ready),
+            surfaces: (!redacted).then(|| self.engine.windows().len()),
+            playback_redacted: redacted.then_some(true),
+            staging: self.is_staging().then_some("Isolated staging: system wallpaper rendering unavailable."),
         };
     }
 
-    fn remove_items(&mut self, ids: &[String]) -> usize {
-        let parsed: Vec<Uuid> = ids.iter().filter_map(|value| value.parse::<Uuid>().ok()).collect();
-        for item in &parsed {
-            self.hotkeys.unregister_item(*item);
-            self.item_hotkey_failures.remove(item);
+    fn remove_items(&mut self, ids: &[String]) -> Result<RemoveReport, Response> {
+        if let Some(error) = self.storage_guard() {
+            return Err(error);
         }
-        let before = self.library.items.len();
-        for item in self.library.items.iter().filter(|item| parsed.contains(&item.id)) {
-            self.optimize.cancel(item.id);
-            discard_media(&self.paths, item);
+        let parsed: Vec<ItemId> = ids.iter().map(|value| parse_item(value)).collect::<Result<_, _>>()?;
+        let chosen: std::collections::HashSet<_> = parsed.iter().copied().collect();
+        let removed: Vec<_> = self
+            .library
+            .items
+            .iter()
+            .filter(|item| chosen.contains(&item.id))
+            .map(|item| (item.clone(), self.library.visibility(item)))
+            .collect();
+        if removed.is_empty() {
+            return Ok(RemoveReport::default());
         }
-        self.library.items.retain(|item| !parsed.contains(&item.id));
-        self.library.placement.default.item = clear_if_removed(self.library.placement.default.item, &parsed);
-        for assignment in self.library.placement.spaces.values_mut() {
-            assignment.item = clear_if_removed(assignment.item, &parsed);
+        if !self.unlocked && removed.iter().any(|(_, visibility)| *visibility == Visibility::Private) {
+            return Err(Response::err(ErrorCode::Locked, LOCKED));
         }
-        self.library.placement.lock = self.library.placement.lock.filter(|lock| !parsed.contains(&lock.item));
-        self.library.placement.shortcut_back = clear_if_removed(self.library.placement.shortcut_back, &parsed);
-        self.library.placement.shortcut_lock_back =
-            self.library.placement.shortcut_lock_back.filter(|lock| !parsed.contains(&lock.item));
-        self.library.forget_safe(&parsed);
-        return before - self.library.items.len();
+        // A path-changing worker must not finish into a deleted row. Wait for
+        // its exact result rather than treating a cancellation request as done.
+        if removed.iter().any(|(item, _)| self.optimizing_item(item.id) || self.is_rotating(item.id)) {
+            return Err(Response::err(ErrorCode::Busy, BEING_CONVERTED));
+        }
+        // Unverified/forged rows are still removable as metadata only. They
+        // never authorize a file or artwork deletion.
+        let managed: std::collections::HashMap<_, _> = removed
+            .iter()
+            .filter_map(|(item, visibility)| {
+                removal_source_proof(&self.paths, item, *visibility).map(|proof| (item.id, proof))
+            })
+            .collect();
+        let next = removal_candidate(&self.library, &parsed, self.unlocked);
+        if let Err(error) = self.commit_candidate(&next) {
+            return Err(Response::err(
+                ErrorCode::Internal,
+                if error.replaced || self.persistence.recovery_required() {
+                    persistence::RECOVERY_REQUIRED
+                } else {
+                    "Cannot save the removal; all wallpaper files and library entries were retained."
+                },
+            ));
+        }
+        self.library = next;
+        if self.library.placement.lock.is_none() {
+            self.invalidate_lock_image_intent();
+        }
+        self.pending_property_assets.retain(|(item, _), _| !chosen.contains(item));
+        self.prune_reference_bookkeeping();
+        let mut report = RemoveReport { removed: removed.len(), ..RemoveReport::default() };
+        let mut cache_ids = Vec::with_capacity(removed.len());
+        let mut pictures = Vec::new();
+        for &(ref item, visibility) in &removed {
+            self.hotkeys.unregister_item(item.id);
+            self.item_hotkey_failures.remove(&item.id);
+            self.engine.forget(item.id);
+            // Revalidate control identity again before deleting bytes. An
+            // externally replaced root is never a cleanup destination.
+            if !self.verify_persistence_owner() {
+                report.retained_media += usize::from(!item.is_external());
+                report.retained_cache += 1;
+                continue;
+            }
+            if !item.is_external()
+                && (!managed.contains_key(&item.id)
+                    || removal_source_proof(&self.paths, item, visibility).as_ref() != managed.get(&item.id))
+            {
+                report.retained_media += 1;
+                report.retained_cache += 1;
+                continue;
+            }
+            // macOS shows a picture from its own file, so that one goes only after the desktop has let go of it.
+            if crate::engine::handed_over(item) && !self.is_staging() {
+                pictures.push((item, visibility));
+            } else {
+                report.retained_media += usize::from(cleanup_removed_media(&self.paths, item, visibility));
+            }
+            cache_ids.push(item.id);
+        }
+        if !self.is_staging()
+            && let Err(error) = self.engine.dismiss(&parsed, &pictures)
+        {
+            tracing::warn!(%error, "cannot delete the pictures of removed wallpapers");
+            report.retained_media += pictures.len();
+        }
+        if !cache_ids.is_empty() {
+            let mut retained = std::collections::HashSet::new();
+            for visibility in [Visibility::Public, Visibility::Private] {
+                if !self.verify_persistence_owner() {
+                    retained.extend(cache_ids.iter().copied());
+                    break;
+                }
+                match thumb::discard_removal_batch(&self.paths, visibility, &cache_ids) {
+                    Ok(ids) => retained.extend(ids),
+                    Err(error) => {
+                        tracing::warn!(%error,"removed wallpaper artwork cleanup incomplete");
+                        retained.extend(cache_ids.iter().copied());
+                    }
+                }
+            }
+            report.retained_cache += retained.len();
+        }
+        self.reapply();
+        self.restart_rotation();
+        crate::ui::changed();
+        Ok(report)
     }
 
     fn apply_target(&mut self, item: Option<ItemId>, target: &ApplyTarget) {
-        match target {
-            ApplyTarget::Default => {
-                self.library.placement.default.item = item;
-                self.library.remember(None, item);
-            }
-            ApplyTarget::Space { space } => {
-                let assignment = self.library.placement.spaces.entry(space.clone()).or_default();
-                assignment.item = item;
-                self.library.remember(Some(space), item);
-            }
-        }
+        self.set_rotation_cursor(item, target, true);
     }
 
     fn selectable_ids(&self) -> Vec<ItemId> {
@@ -2534,13 +4662,18 @@ impl App {
             .library
             .items
             .iter()
-            .filter(|item| item.playable && (self.unlocked || !self.library.is_private(item)))
+            .filter(|item| item.is_playable() && (self.unlocked || !self.library.is_private(item)))
             .map(|item| item.id)
             .collect();
     }
 
     fn select(&mut self, selection: Selection, transition: Option<&proto::Transition>) -> Response {
-        return self.select_on(&self.current_target(), selection, transition);
+        let Some(target) = self.current_target() else {
+            return unavailable_legacy_selection(self.primary_playback_protected(), || {
+                self.primary_direct_assignment()
+            });
+        };
+        self.select_on(&target, selection, transition)
     }
 
     fn select_on(
@@ -2549,23 +4682,7 @@ impl App {
         selection: Selection,
         transition: Option<&proto::Transition>,
     ) -> Response {
-        let ids = self.selectable_ids();
-        if ids.is_empty() {
-            return Response::err(ErrorCode::NotFound, "library is empty");
-        }
-        let space = if let ApplyTarget::Space { space } = target { Some(space.as_str()) } else { None };
-        let current = self.library.resolve(space, self.unlocked);
-        let current = current.and_then(|id| ids.iter().position(|existing| *existing == id));
-        let index = match selection {
-            Selection::Next => current.map_or(0, |index| (index + 1) % ids.len()),
-            Selection::Previous => current.map_or(ids.len() - 1, |index| (index + ids.len() - 1) % ids.len()),
-            Selection::Random => random::index_but(ids.len(), current),
-        };
-        self.apply_target(Some(ids[index]), target);
-        self.persist_library();
-        self.reapply_with(transition);
-        self.restart_rotation();
-        return ok(&serde_json::json!({ "item": ids[index].to_string() }));
+        return self.select_on_playlist_or_library(target, selection, transition);
     }
 }
 
@@ -2587,7 +4704,7 @@ impl DesktopMove {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LockMove {
     Show,
-    Restore(Option<LockAssignment>),
+    Back(Option<LockAssignment>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2596,6 +4713,8 @@ struct Toggle {
     lock: Option<LockMove>,
 }
 
+/// What a press of a wallpaper's own shortcut changes. With both screens the desktop decides the direction, and a Lock
+/// Screen that shows something else in the meantime is left alone on the way back.
 fn hotkey_toggle(
     scope: proto::HotkeyScope,
     on_desktop: bool,
@@ -2603,22 +4722,17 @@ fn hotkey_toggle(
     desktop_back: Option<ItemId>,
     lock_back: Option<LockAssignment>,
 ) -> Toggle {
-    let desktop = || if on_desktop { DesktopMove::Back(desktop_back) } else { DesktopMove::Show };
-    let restore = || LockMove::Restore(lock_back);
-    return match scope {
-        proto::HotkeyScope::Desktop => Toggle { desktop: Some(desktop()), lock: None },
-        proto::HotkeyScope::Lock => {
-            Toggle { desktop: None, lock: Some(if on_lock { restore() } else { LockMove::Show }) }
-        }
+    let desktop = if on_desktop { DesktopMove::Back(desktop_back) } else { DesktopMove::Show };
+    let lock = if on_lock { LockMove::Back(lock_back) } else { LockMove::Show };
+    match scope {
+        proto::HotkeyScope::Desktop => Toggle { desktop: Some(desktop), lock: None },
+        proto::HotkeyScope::Lock => Toggle { desktop: None, lock: Some(lock) },
         proto::HotkeyScope::Both => Toggle {
-            desktop: Some(desktop()),
-            lock: match (on_desktop, on_lock) {
-                (false, _) => Some(LockMove::Show),
-                (true, true) => Some(restore()),
-                (true, false) => None,
-            },
+            desktop: Some(desktop),
+            // An unchanged Lock Screen keeps its chosen frame and its return destination.
+            lock: (on_desktop == on_lock).then_some(lock),
         },
-    };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2630,10 +4744,6 @@ enum Selection {
 
 pub fn engine_root(folder: &std::path::Path) -> Option<PathBuf> {
     return [folder.to_path_buf(), folder.join("assets")].into_iter().find(|folder| scene::files::is_engine(folder));
-}
-
-fn clear_if_removed(item: Option<ItemId>, removed: &[Uuid]) -> Option<ItemId> {
-    return item.filter(|id| !removed.contains(id));
 }
 
 fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMap<HotkeyAction, String>) {
@@ -2648,8 +4758,41 @@ fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMa
     return (registry, failures);
 }
 
+// Native shortcut controls can call the editor directly, including a queued
+// action captured before the target became private. Revalidate at mutation.
+fn item_shortcut_edit_target(library: &Library, unlocked: bool, item: ItemId) -> Result<(), (ErrorCode, &'static str)> {
+    if !unlocked && library.is_private_id(item) {
+        return Err((ErrorCode::Locked, LOCKED));
+    }
+    if !library.items.iter().any(|entry| entry.id == item) {
+        return Err((ErrorCode::NotFound, NO_SUCH_ITEM));
+    }
+    Ok(())
+}
+
+// Both shortcut editors must reserve a sealed private item's combination
+// without returning its identity or letting a public reassignment remove it.
+fn conflicting_item_shortcut<'a>(
+    library: &'a Library,
+    unlocked: bool,
+    except: Option<ItemId>,
+    combo: &KeyCombo,
+) -> Result<Option<&'a Item>, &'static str> {
+    let mut visible = None;
+    for entry in library.items.iter().filter(|entry| {
+        Some(entry.id) != except && entry.hotkey.as_ref().is_some_and(|bound| hotkey::same(&bound.combo, combo))
+    }) {
+        if !unlocked && library.is_private(entry) {
+            return Err("This shortcut is already assigned. Choose another.");
+        }
+        visible = visible.or(Some(entry));
+    }
+    Ok(visible)
+}
+
 fn register_message(error: RegisterError) -> String {
     return match error {
+        RegisterError::Unavailable => "System hotkeys are unavailable in staging.".to_string(),
         RegisterError::TakenByOtherApp => "taken by another app".to_string(),
         RegisterError::Failed(code) => format!("registration failed ({code})"),
     };
@@ -2673,18 +4816,6 @@ fn validation_message(strings: &Strings, error: &hotkey::ValidationError, combo:
     };
 }
 
-fn current_title(
-    library: &Library,
-    space: Option<&str>,
-    unlocked: bool,
-    privacy: &crate::model::Privacy,
-) -> Option<String> {
-    return privacy::menu_title(library, space, unlocked, privacy).map(|title| match title {
-        privacy::Title::Name(name) => name,
-        privacy::Title::Private => i18n::tr("Private wallpaper"),
-    });
-}
-
 #[derive(Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 struct StatusReport {
@@ -2692,13 +4823,19 @@ struct StatusReport {
     paused: bool,
     muted: bool,
     current: Option<String>,
-    surfaces: usize,
-    playing: usize,
+    surfaces: Option<usize>,
+    playing: Option<usize>,
     max_pixels: u32,
-    app_nap_token: bool,
-    paused_by: Vec<String>,
+    app_nap_token: Option<bool>,
+    #[serde(rename = "playback-redacted", skip_serializing_if = "Option::is_none")]
+    playback_redacted: Option<bool>,
+    paused_by: Option<Vec<String>>,
     pause_reason: Option<String>,
     locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artwork: Option<crate::ui::ArtworkMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -2713,6 +4850,8 @@ struct RulesReport<'a> {
     gif_fps_limit: Option<u32>,
     geometry_polling: bool,
     app_nap_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -2745,9 +4884,13 @@ struct CurrentReport {
     mode: Option<FillMode>,
     paused: bool,
     muted: bool,
-    rate: f64,
-    ready: bool,
-    surfaces: usize,
+    rate: Option<f64>,
+    ready: Option<bool>,
+    surfaces: Option<usize>,
+    #[serde(rename = "playback-redacted", skip_serializing_if = "Option::is_none")]
+    playback_redacted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staging: Option<&'static str>,
 }
 
 fn ok<T: Serialize>(value: &T) -> Response {
@@ -2759,6 +4902,22 @@ fn ok<T: Serialize>(value: &T) -> Response {
 
 fn parse_id(value: &str, message: &'static str) -> Result<Uuid, Response> {
     return value.parse::<Uuid>().map_err(|_| Response::err(ErrorCode::Invalid, message));
+}
+
+fn checked_lock_time(entry: &Item, time: f32) -> Result<f32, &'static str> {
+    if !time.is_finite()
+        || time < 0.0
+        || (matches!(entry.kind, ItemKind::Video | ItemKind::Gif)
+            && (if entry.duration.is_finite() && entry.duration > 0.0 {
+                f64::from(time) >= entry.duration
+            } else {
+                time > 0.0
+            }))
+    {
+        return Err("Select a valid frame within the wallpaper duration.");
+    }
+    let time = snapshot_time(entry.kind, time)?;
+    Ok(if matches!(entry.kind, ItemKind::Image | ItemKind::Web) { 0.0 } else { time })
 }
 
 fn snapshot_time(kind: ItemKind, seconds: f32) -> Result<f32, &'static str> {
@@ -2846,17 +5005,16 @@ fn test_unlocked() -> bool {
     return false;
 }
 
-async fn resolve_download(
+async fn download_spec(
     url: &str,
     consent: bool,
     paths: &Paths,
     policy: probe::Policy,
     height: u32,
     av1_hw: bool,
-    queue: &download::Queue,
-) -> Result<String, (ErrorCode, String)> {
+) -> Result<download::Spec, (ErrorCode, String)> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err((ErrorCode::Invalid, "invalid url".to_string()));
+        return Err((ErrorCode::Invalid, "Paste a link that begins with http:// or https://.".to_string()));
     }
     let tools_dir = paths.tools_dir();
     let yt_dlp = require_tool(tools::ToolKind::YtDlp, &tools_dir, consent).await?;
@@ -2866,19 +5024,18 @@ async fn resolve_download(
         None if consent => tools::install(tools::ToolKind::Deno, &tools_dir).await.ok(),
         None => None,
     };
-    let spec = download::Spec {
+    return Ok(download::Spec {
         url: url.to_string(),
         yt_dlp,
         ffmpeg,
         deno,
         incoming: paths.incoming_dir(),
-        wallpapers: paths.wallpapers_dir(),
-        thumbs: paths.thumbs_dir(),
+        media_incoming: paths.media_incoming_dir(),
+        thumb_incoming: paths.private_incoming_dir(),
         policy,
         height,
         av1_hw,
-    };
-    return Ok(queue.enqueue(spec));
+    });
 }
 
 fn may_download(spec: &steam::Spec, consent: bool) -> Result<(), Response> {
@@ -2930,6 +5087,206 @@ pub fn post(event: Event) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn concealed_primary_selection_has_generic_locked_denial_without_reading_typed_origin() {
+        assert_eq!(
+            super::unavailable_legacy_selection(true, || panic!("protected origin must not be evaluated")),
+            proto::Response::err(proto::ErrorCode::Locked, super::LOCKED)
+        );
+        assert_eq!(
+            super::unavailable_legacy_selection(false, || true),
+            proto::Response::err(
+                proto::ErrorCode::Busy,
+                "This display has a wallpaper of its own, so there is nothing to switch."
+            )
+        );
+        assert_eq!(
+            super::unavailable_legacy_selection(false, || false),
+            proto::Response::err(
+                proto::ErrorCode::Busy,
+                "macOS does not name this desktop now. Choose Default Wallpaper."
+            )
+        );
+    }
+
+    #[test]
+    fn removal_manifest_candidate_preserves_original_until_commit_and_repairs_all_references() {
+        use crate::model::Assignment;
+        use crate::model::scoped_assignment::{
+            DisplayKey, ScopedTarget, ShortcutBack, VerifiedSpaceKey, VerifiedTarget,
+        };
+        let item = |title: &str| -> Item {
+            serde_json::from_value(serde_json::json!({"id":Uuid::new_v4(),"kind":"image","path":title,"title":title,"playable":true,"added_at":"2026-01-01T00:00:00Z"})).unwrap()
+        };
+        let mut lib = Library { items: vec![item("a"), item("b")], ..Default::default() };
+        let a = lib.items[0].id;
+        let b = lib.items[1].id;
+        let list = lib
+            .create_playlist(crate::model::PlaylistEdit {
+                name: Some("list".into()),
+                items: Some(vec![a, b]),
+                ..Default::default()
+            })
+            .unwrap();
+        lib.placement.default.item = Some(a);
+        lib.placement.default.playlist = Some(list);
+        lib.placement.spaces.entry("s".into()).or_default().item = Some(a);
+        lib.placement.lock = Some(LockAssignment { item: a, time: 0.0 });
+        lib.placement.shortcut_back = Some(a);
+        lib.placement.shortcut_lock_back = lib.placement.lock;
+        lib.remember(None, Some(a));
+        lib.remember(Some("s"), Some(a));
+        let display = |n| DisplayKey::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let scope = VerifiedSpaceKey::parse(&Uuid::from_u128(12).to_string()).unwrap();
+        let bound = ScopedTarget::Space { display: display(11), space: scope.clone() };
+        let removed_static = ScopedTarget::Display(display(21));
+        let retained_display = display(31);
+        let retained = ScopedTarget::Display(retained_display.clone());
+        lib.placement
+            .display_targets
+            .set_assignment(&bound, Assignment { item: Some(a), playlist: Some(list), ..Default::default() })
+            .unwrap();
+        lib.placement
+            .display_targets
+            .set_assignment(&removed_static, Assignment { item: Some(a), ..Default::default() })
+            .unwrap();
+        lib.placement
+            .display_targets
+            .set_assignment(&retained, Assignment { item: Some(b), ..Default::default() })
+            .unwrap();
+        lib.placement.display_targets.remember_public(&retained, a, true);
+        assert!(
+            lib.placement.display_targets.remember_shortcut(&retained, ShortcutBack { shown: b, previous: Some(a) })
+        );
+        let original = lib.clone();
+        let removed = removal_candidate(&lib, &[a], true);
+        assert_eq!(lib, original);
+        assert_eq!(removed.items.len(), 1);
+        assert_eq!(removed.playlist(list).unwrap().items, vec![b]);
+        assert_eq!(removed.placement.default.item, Some(b));
+        assert_eq!(removed.placement.default.playlist, Some(list));
+        assert_eq!(removed.placement.spaces["s"].item, None);
+        assert_eq!(removed.placement.lock, None);
+        assert_eq!(removed.placement.shortcut_back, None);
+        assert_eq!(removed.placement.shortcut_lock_back, None);
+        assert_eq!(removed.placement.safe.get("s"), None);
+        let bound_cursor = removed.placement.display_targets.assignment(&bound).unwrap();
+        assert_eq!(bound_cursor.item, None, "detached bound playlist remains explicitly empty");
+        assert_eq!(bound_cursor.playlist, Some(list));
+        assert!(removed.placement.display_targets.assignment(&removed_static).is_none());
+        let surviving = removed.raw_scoped_binding(Some(VerifiedTarget {
+            display: &retained_display,
+            space: Some(&scope),
+            raw_space: Some(scope.as_str()),
+        }));
+        assert_eq!(surviving.assignment.item, Some(b));
+        assert_eq!(surviving.safe, None);
+        let mut typed = removed.placement.display_targets.clone();
+        assert!(typed.take_shortcut_back(&retained, b).is_none(), "removed previous source cannot regain authority");
+    }
+
+    #[test]
+    fn wire_space_observation_gate_only_admits_explicit_supported_legacy_mutations() {
+        let target = ApplyTarget::Space { space: "00000000-0000-4000-8000-000000000001".into() };
+        let apply = Request::Apply { item: None, target: target.clone(), transition: None };
+        assert_eq!(explicit_legacy_space_request(&apply), Some(&target));
+        let assignment = Request::PlaylistAssign { playlist: None, target: target.clone(), everywhere: false };
+        assert_eq!(explicit_legacy_space_request(&assignment), Some(&target));
+        assert!(
+            explicit_legacy_space_request(&Request::PlaylistAssign { playlist: None, target, everywhere: true })
+                .is_none()
+        );
+        assert!(
+            explicit_legacy_space_request(&Request::Apply {
+                item: None,
+                target: ApplyTarget::Default,
+                transition: None,
+            })
+            .is_none()
+        );
+        assert!(explicit_legacy_space_request(&Request::Next { transition: None }).is_none());
+    }
+
+    #[test]
+    fn the_wallpapers_on_all_displays_have_controls_and_each_place_once() {
+        use crate::engine::LiveScope;
+        use crate::model::Assignment;
+        use crate::model::scoped_assignment::{DisplayKey, ScopedTarget};
+        let here = DisplayKey::parse("00000000-0000-4000-8000-000000000098").unwrap();
+        let there = DisplayKey::parse("00000000-0000-4000-8000-000000000099").unwrap();
+        let [first, second, dormant] = [1, 2, 3].map(|n| format!("00000000-0000-4000-8000-{n:012}"));
+        let mut library = Library::default();
+        let playlist = || Assignment { playlist: Some(ItemId::new_v4()), ..Assignment::default() };
+        for raw in [&first, &second, &dormant] {
+            library.placement.spaces.insert(raw.clone(), playlist());
+        }
+        let scopes = [
+            LiveScope::desktop(&here, &first, true).unwrap(),
+            LiveScope::desktop(&here, "", true).unwrap(),
+            LiveScope::desktop(&there, &second, false).unwrap(),
+            LiveScope::desktop(&there, "", false).unwrap(),
+            LiveScope::display(&there, false),
+        ];
+        let place = |space: &str| ApplyTarget::Space { space: space.into() };
+        assert_eq!(
+            active_legacy_targets(&library, &scopes),
+            [place(&first), ApplyTarget::Default, place(&second)],
+            "a playlist of the second display runs too"
+        );
+        assert_eq!(playback_origin(&library, &scopes[1]), Some(ApplyTarget::Default));
+        library.placement.spaces.insert(String::new(), playlist());
+        assert_eq!(playback_origin(&library, &scopes[1]), Some(place("")));
+        assert_eq!(
+            active_legacy_targets(&library, &scopes),
+            [place(&first), place(""), place(&second), ApplyTarget::Default],
+            "the first desktop of the primary display has one of its own"
+        );
+        library.placement.display_targets.set_assignment(&ScopedTarget::Display(there), playlist()).unwrap();
+        assert_eq!(active_legacy_targets(&library, &scopes), [place(&first), place(""), place(&second)]);
+        assert!(active_legacy_targets(&library, []).is_empty());
+    }
+
+    #[test]
+    fn a_wallpaper_goes_only_to_a_desktop_that_is_there_once() {
+        let known = ["one", "two", "", spaces::ALL_SPACES, "duplicate", "duplicate"].map(String::from);
+        let for_space = |space: &str| ApplyTarget::Space { space: space.into() };
+        for everywhere in [false, true] {
+            assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &known).is_ok());
+            assert!(primary_target_admission(&ApplyTarget::Default, everywhere, &[]).is_ok());
+        }
+        for space in ["one", "two", ""] {
+            assert!(primary_target_admission(&for_space(space), false, &known).is_ok());
+            assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
+        }
+        for space in [spaces::ALL_SPACES, "duplicate", "disconnected", "ONE"] {
+            assert_eq!(primary_target_admission(&for_space(space), false, &known).unwrap_err().0, ErrorCode::NotFound);
+            assert_eq!(primary_target_admission(&for_space(space), true, &known).unwrap_err().0, ErrorCode::Invalid);
+        }
+        assert!(primary_target_admission(&for_space("one"), false, &[]).is_err());
+    }
+    #[test]
+    fn a_choice_for_the_lock_screen_does_not_change_any_desktop() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let list = Uuid::new_v4();
+        let mut lib = Library::default();
+        lib.placement.default.item = Some(a);
+        lib.placement.default.playlist = Some(list);
+        lib.placement.spaces.entry("other".into()).or_default().item = Some(a);
+        lib.placement.lock = Some(LockAssignment { item: a, time: 1.0 });
+        lib.placement.safe_default = Some(a);
+        lib.placement.shortcut_back = Some(a);
+        lib.placement.shortcut_lock_back = Some(LockAssignment { item: a, time: 0.0 });
+        let chosen = Some(LockAssignment { item: b, time: 2.0 });
+        let edited = lock_candidate(&lib, chosen);
+        let mut expected = lib.clone();
+        expected.placement.lock = chosen;
+        assert_eq!(edited, expected);
+        let mut cleared = lib.clone();
+        cleared.placement.lock = None;
+        assert_eq!(lock_candidate(&edited, None), cleared);
+    }
+
+    #[test]
     fn snapshot_time_rejects_unbounded_simulation_but_keeps_normal_media_time() {
         assert_eq!(snapshot_time(ItemKind::Video, 300.0).expect("video time").to_bits(), 300.0_f32.to_bits());
         assert_eq!(snapshot_time(ItemKind::Scene, -1.0).expect("clamped").to_bits(), 0.0_f32.to_bits());
@@ -2951,22 +5308,83 @@ mod tests {
         let first = hotkey_toggle(HotkeyScope::Desktop, false, false, None, None);
         assert_eq!(first, Toggle { desktop: Some(DesktopMove::Show), lock: None });
         assert_eq!(first.desktop.map(|step| step.resolve(item)), Some(Some(item)));
-        let second = hotkey_toggle(HotkeyScope::Desktop, true, false, Some(previous), None);
+        let second = hotkey_toggle(HotkeyScope::Desktop, true, true, Some(previous), None);
         assert_eq!(second.desktop.map(|step| step.resolve(item)), Some(Some(previous)));
+        assert_eq!(second.lock, None);
         let nowhere = hotkey_toggle(HotkeyScope::Desktop, true, false, None, None);
         assert_eq!(nowhere.desktop.map(|step| step.resolve(item)), Some(None));
     }
 
     #[test]
-    fn lock_screen_shortcut_restores_the_previous_lock_screen() {
-        let previous = LockAssignment { item: Uuid::new_v4(), time: 3.0 };
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, false, None, None).lock, Some(LockMove::Show));
+    fn a_lock_screen_shortcut_brings_the_previous_lock_screen_back() {
+        let previous = Some(LockAssignment { item: Uuid::new_v4(), time: 3.0 });
+        for on_desktop in [false, true] {
+            let show = hotkey_toggle(HotkeyScope::Lock, on_desktop, false, None, previous);
+            assert_eq!(show, Toggle { desktop: None, lock: Some(LockMove::Show) });
+            for back in [previous, None] {
+                let second = hotkey_toggle(HotkeyScope::Lock, on_desktop, true, None, back);
+                assert_eq!(second, Toggle { desktop: None, lock: Some(LockMove::Back(back)) });
+            }
+        }
+    }
+
+    #[test]
+    fn with_both_screens_the_desktop_decides_the_direction() {
+        let show = hotkey_toggle(HotkeyScope::Both, false, false, None, None);
+        assert_eq!(show, Toggle { desktop: Some(DesktopMove::Show), lock: Some(LockMove::Show) });
+        // The user changed just the desktop. Catching it up must not reset the existing lock frame or its history.
+        let prior = Some(LockAssignment { item: Uuid::new_v4(), time: 4.5 });
+        let catch_up = hotkey_toggle(HotkeyScope::Both, false, true, None, prior);
+        assert_eq!(catch_up, Toggle { desktop: Some(DesktopMove::Show), lock: None });
+        assert_eq!(hotkey_toggle(HotkeyScope::Both, true, true, None, prior).lock, Some(LockMove::Back(prior)));
+        let back = hotkey_toggle(HotkeyScope::Both, true, true, None, None);
+        assert_eq!(back, Toggle { desktop: Some(DesktopMove::Back(None)), lock: Some(LockMove::Back(None)) });
+        let other = hotkey_toggle(HotkeyScope::Both, true, false, None, None);
+        assert_eq!(other.lock, None, "a Lock Screen that shows something else is left alone");
+    }
+
+    #[test]
+    fn shortcut_conflicts_never_reveal_or_steal_a_sealed_private_binding() {
+        let mut library = Library::default();
+        let make = |name: &str| -> Item {
+            serde_json::from_value(serde_json::json!({"id": Uuid::new_v4(), "kind": "image", "path": name,
+                "title": name, "added_at": "2026-01-01T00:00:00Z"}))
+            .expect("item")
+        };
+        let combo = hotkey::parse("ctrl+opt+F8").expect("shortcut");
+        library.items = vec![make("public"), make("secret")];
+        let public = library.items[0].id;
+        let secret = library.items[1].id;
+        let folder = library.create_folder("private".into());
+        assert!(library.set_folder_flags(folder, Some(true), Some(true)));
+        library.move_items(&[secret], Some(folder));
+        let binding = crate::model::ItemHotkey { combo: combo.clone(), scope: HotkeyScope::Desktop };
+        library.items[1].hotkey = Some(binding.clone());
+        assert_eq!(item_shortcut_edit_target(&library, false, secret), Err((ErrorCode::Locked, LOCKED)));
+        assert_eq!(item_shortcut_edit_target(&library, true, secret), Ok(()));
+        assert_eq!(item_shortcut_edit_target(&library, false, public), Ok(()));
+        assert_eq!(item_shortcut_edit_target(&library, false, Uuid::nil()), Err((ErrorCode::NotFound, NO_SUCH_ITEM)),);
+
+        for except in [None, Some(public)] {
+            let error = conflicting_item_shortcut(&library, false, except, &combo).expect_err("sealed");
+            assert_eq!(error, "This shortcut is already assigned. Choose another.");
+            assert_eq!(
+                conflicting_item_shortcut(&library, true, except, &combo).expect("unlocked").map(|item| item.id),
+                Some(secret),
+            );
+        }
+
+        // Even malformed stored duplicates cannot let a visible first match
+        // hide the sealed conflict later in the library.
+        library.items[0].hotkey = Some(binding);
+        assert!(conflicting_item_shortcut(&library, false, None, &combo).is_err());
+        assert!(library.items.iter().all(|entry| entry.hotkey.is_some()));
+        library.items[1].hotkey = None;
         assert_eq!(
-            hotkey_toggle(HotkeyScope::Lock, false, true, None, Some(previous)).lock,
-            Some(LockMove::Restore(Some(previous)))
+            conflicting_item_shortcut(&library, false, None, &combo).expect("public").map(|item| item.id),
+            Some(public),
         );
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, false, true, None, None).lock, Some(LockMove::Restore(None)));
-        assert_eq!(hotkey_toggle(HotkeyScope::Lock, true, true, None, None).desktop, None);
+        assert!(conflicting_item_shortcut(&library, false, Some(public), &combo).expect("unchanged").is_none());
     }
 
     #[test]
@@ -3027,38 +5445,6 @@ mod tests {
     }
 
     #[test]
-    fn rejected_ordinary_import_cleanup_never_deletes_existing_library_media_or_other_visibility() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(dir.path().to_path_buf());
-        let visibility = Visibility::Private;
-        let media = paths.dir_for(DirKind::Wallpapers, visibility);
-        let thumbs = paths.dir_for(DirKind::Thumbs, visibility);
-        let public_thumbs = paths.thumbs_dir();
-        for path in [&media, &thumbs, &public_thumbs] {
-            std::fs::create_dir_all(path).expect("folder");
-        }
-        let id = Uuid::new_v4();
-        let path = media.join(format!("{id}.png"));
-        let private_thumb = thumb::file(&thumbs, id);
-        let public_thumb = thumb::file(&public_thumbs, id);
-        for file in [&path, &private_thumb, &public_thumb] {
-            std::fs::write(file, "fixture").expect("fixture");
-        }
-        let item: Item = serde_json::from_value(serde_json::json!({
-            "id": id, "kind": "image", "path": path, "title": "test", "added_at": "2026-01-01T00:00:00Z"
-        }))
-        .expect("item");
-        let mut library = Library::default();
-        library.items.push(item.clone());
-        discard_new_import(&paths, &library, &item, visibility);
-        assert!(path.exists() && private_thumb.exists() && public_thumb.exists(), "preserve existing media");
-        library.items.clear();
-        discard_new_import(&paths, &library, &item, visibility);
-        assert!(!path.exists() && !private_thumb.exists());
-        assert!(public_thumb.exists(), "only clean the visibility owned by this import");
-    }
-
-    #[test]
     fn workshop_destination_must_still_exist_and_remain_public() {
         let mut library = Library::default();
         let folder = library.create_folder("destination".into());
@@ -3072,7 +5458,7 @@ mod tests {
     }
 
     #[test]
-    fn the_second_press_goes_back_after_a_restart() {
+    fn a_shortcut_finds_both_earlier_screens_after_a_restart() {
         let (before, shortcut) = (Uuid::new_v4(), Uuid::new_v4());
         let earlier_lock = LockAssignment { item: before, time: 2.0 };
         let mut library = Library::default();
@@ -3080,30 +5466,24 @@ mod tests {
         library.placement.lock = Some(LockAssignment { item: shortcut, time: 0.0 });
         library.placement.shortcut_back = Some(before);
         library.placement.shortcut_lock_back = Some(earlier_lock);
-        let saved = serde_json::to_string(&library).expect("save");
-        let restarted: Library = serde_json::from_str(&saved).expect("load");
-        let toggle = hotkey_toggle(
+        let restarted: Library = serde_json::from_str(&serde_json::to_string(&library).expect("save")).expect("load");
+        assert_eq!(restarted, library);
+        let back = hotkey_toggle(
             HotkeyScope::Both,
             true,
             true,
             restarted.placement.shortcut_back,
             restarted.placement.shortcut_lock_back,
         );
-        assert_eq!(toggle.desktop.map(|step| step.resolve(shortcut)), Some(Some(before)));
-        assert_eq!(toggle.lock, Some(LockMove::Restore(Some(earlier_lock))));
+        assert_eq!(back.desktop.map(|step| step.resolve(shortcut)), Some(Some(before)));
+        assert_eq!(back.lock, Some(LockMove::Back(Some(earlier_lock))));
         let empty = serde_json::to_string(&Library::default()).expect("save");
         assert!(!empty.contains("shortcut"), "{empty}");
         let older: Library = serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("older");
         assert!(older.placement.shortcut_back.is_none() && older.placement.shortcut_lock_back.is_none());
     }
-
-    #[test]
-    fn both_lets_the_desktop_decide_the_direction() {
-        let toggle = hotkey_toggle(HotkeyScope::Both, false, true, None, None);
-        assert_eq!(toggle, Toggle { desktop: Some(DesktopMove::Show), lock: Some(LockMove::Show) });
-        let back = hotkey_toggle(HotkeyScope::Both, true, true, None, None);
-        assert_eq!(back, Toggle { desktop: Some(DesktopMove::Back(None)), lock: Some(LockMove::Restore(None)) });
-        let mixed = hotkey_toggle(HotkeyScope::Both, true, false, None, None);
-        assert_eq!(mixed.lock, None, "a lock screen showing something else is left alone");
-    }
 }
+
+#[cfg(test)]
+#[path = "app/app_lock_stress.rs"]
+mod app_lock_stress;

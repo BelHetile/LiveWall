@@ -6,9 +6,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSButton, NSButtonType,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSApplication, NSButton, NSButtonType,
     NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
-    NSSavePanel, NSTextField, NSView,
+    NSSavePanel, NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSRunLoop, NSString};
@@ -17,7 +17,7 @@ use scene::project::{Control, Property};
 use uuid::Uuid;
 
 use crate::app;
-use crate::i18n::{Arg, text, tr, trf};
+use crate::i18n::{Arg, text, tr, tr_error, trf};
 use crate::model::ItemId;
 use crate::ui::widgets::{self, ns, raw};
 use crate::ui::{UI, Ui, later, submit};
@@ -29,9 +29,13 @@ const QUALITIES: [&str; 5] = ["Best Available", "4K", "1440p", "1080p", "720p"];
 const DEFAULT_QUALITY: isize = 3;
 const STEAM_CONSENT: &str = "LiveWall downloads from Steam with DepotDownloader, a free open-source tool (32 MB, from its GitHub page). You sign in with the Steam app on your phone; LiveWall never sees your password. Your account needs to own Wallpaper Engine.";
 
-fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+pub(super) fn sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    present(alert, UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)), done);
+}
+
+fn present(alert: &NSAlert, window: Option<Retained<NSWindow>>, done: impl Fn(NSModalResponse) + 'static) {
     alert.window().setPreventsApplicationTerminationWhenModal(false);
-    let Some(window) = UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)) else {
+    let Some(window) = window else {
         // Not from a block of the main queue: the whole queue, wallpapers included, would wait for the answer.
         let alert = alert.retain();
         let ask = RcBlock::new(move || done(alert.runModal()));
@@ -48,21 +52,139 @@ fn sentence(text: &str) -> String {
     return letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
 }
 
+fn warning(mtm: MainThreadMarker, message: &str) -> Retained<NSAlert> {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&raw(&sentence(&tr_error(message))));
+    let ok = alert.addButtonWithTitle(&ns("OK"));
+    if let Some(view) = alert.window().contentView() {
+        view.addSubview(&widgets::escape_for(&ok));
+    }
+    return alert;
+}
+
 pub fn notice(message: &str) {
+    super::queue_notice(message.to_owned());
+}
+
+pub(super) fn present_notice(message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&raw(&sentence(&tr(message))));
-    alert.addButtonWithTitle(&ns("OK"));
+    sheet(&warning(mtm, message), |_| {});
+}
+
+pub(super) fn tell(words: &crate::Words) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = warning(mtm, &words.title);
+    alert.setInformativeText(&raw(&words.text));
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     sheet(&alert, |_| {});
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateParent {
+    Settings,
+    Library,
+}
+
+// Some(key) means a visible, non-minimized window that can accept a sheet.
+fn preferred_update_parent(settings: Option<bool>, library: Option<bool>) -> Option<UpdateParent> {
+    match (settings, library) {
+        (Some(true), _) => Some(UpdateParent::Settings),
+        (_, Some(true)) => Some(UpdateParent::Library),
+        (Some(false), _) => Some(UpdateParent::Settings),
+        (_, Some(false)) => Some(UpdateParent::Library),
+        (None, None) => None,
+    }
+}
+
+fn update_candidate(window: &NSWindow) -> Option<bool> {
+    (window.isVisible() && !window.isMiniaturized() && window.attachedSheet().is_none()).then(|| window.isKeyWindow())
+}
+
+// This action can come from the separate Settings window or the menu-bar-only app.
+pub(super) fn updater_notice(message: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let parent = active_dialog_parent();
+    present(&warning(mtm, message), parent, |_| {});
+}
+
+fn active_dialog_parent() -> Option<Retained<NSWindow>> {
+    UI.with_borrow(|ui| {
+        let ui = ui.as_ref()?;
+        let settings = ui.settings.as_ref().map(|settings| &*settings.window);
+        let library = &*ui.window;
+        match preferred_update_parent(settings.and_then(update_candidate), update_candidate(library))? {
+            UpdateParent::Settings => ui.settings.as_ref().map(|settings| settings.window.clone()),
+            UpdateParent::Library => Some(ui.window.clone()),
+        }
+    })
+}
+
+/// A delayed explicit action must not open a stale standalone confirmation
+/// after the user has left the library or Settings.
+pub(super) fn contextual_sheet(alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    if let Some(parent) = active_dialog_parent() {
+        present(alert, Some(parent), done);
+    }
+}
+
+pub(super) fn confirm_lock_follow(
+    expected: (Option<crate::model::LockAssignment>, u64, Option<crate::model::MediaRoot>),
+) {
+    if super::staging_denied() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns("Show the Desktop Wallpaper on the Lock Screen?"));
+    alert.setInformativeText(&ns("The wallpaper chosen for the Lock Screen stays in your library."));
+    alert.addButtonWithTitle(&ns("Follow Desktop"));
+    widgets::add_cancel(&alert);
+    present(&alert, active_dialog_parent(), move |response| {
+        if response != NSAlertFirstButtonReturn {
+            return;
+        }
+        let expected = expected.clone();
+        submit(move |app| {
+            if app.lock_image_revision() != expected {
+                return Some(proto::Response::err(
+                    proto::ErrorCode::Invalid,
+                    "Lock screen selection changed; try again.",
+                ));
+            }
+            Some(app.set_lock_screen(None, None, None, None))
+        });
+    });
+}
+
+pub(super) const KEPT_WALLPAPER: &str = "The Lock Screen keeps the macOS wallpaper: macOS does not say which one it is, so LiveWall could not bring it back. If you replace it, the desktop gets the standard macOS picture when LiveWall quits.";
+
+/// Asked when a wallpaper is chosen for the Lock Screen while that keeps one of macOS.
+pub(super) fn offer_replacement() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns("Replace macOS Wallpaper?"));
+    alert.setInformativeText(&ns(KEPT_WALLPAPER));
+    alert.addButtonWithTitle(&ns("Replace macOS Wallpaper"));
+    widgets::add_cancel(&alert);
+    contextual_sheet(&alert, |response| {
+        if response == NSAlertFirstButtonReturn {
+            crate::app::with(crate::app::App::replace_macos_wallpaper);
+        }
+    });
 }
 
 fn agreed_request(request: &Request) -> Option<Request> {
     return match request.clone() {
-        Request::WorkshopDownload { item, folder, .. } => {
-            Some(Request::WorkshopDownload { item, consent: true, folder })
+        Request::WorkshopDownload { item, folder, again, .. } => {
+            Some(Request::WorkshopDownload { item, consent: true, again, folder })
         }
         Request::WorkshopFiles { folder, .. } => Some(Request::WorkshopFiles { folder, consent: true }),
         Request::Download { url, .. } => Some(Request::Download { url, consent: true }),
@@ -70,22 +192,21 @@ fn agreed_request(request: &Request) -> Option<Request> {
     };
 }
 
-pub fn consent_sheet(request: &Request, message: &str) {
+pub fn consent_sheet(request: &Request) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let Some(agreed) = agreed_request(request) else { return };
     let alert = NSAlert::new(mtm);
     if matches!(agreed, Request::Download { .. }) {
         alert.setMessageText(&ns("Install download tools?"));
-        alert.setInformativeText(&raw(&trf(
-            "%@. LiveWall can download yt-dlp, ffmpeg and deno into its own folder.",
-            &[text(message)],
-        )));
+        alert.setInformativeText(&ns(
+            "Video links need yt-dlp, ffmpeg and deno. LiveWall installs the missing ones with Homebrew.",
+        ));
     } else {
         alert.setMessageText(&ns("Install DepotDownloader?"));
         alert.setInformativeText(&ns(STEAM_CONSENT));
     }
     alert.addButtonWithTitle(&ns("Install and Download"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = agreed.clone();
@@ -105,26 +226,14 @@ pub fn consent_sheet(request: &Request, message: &str) {
 }
 
 pub fn confirm_delete(mtm: MainThreadMarker, index: Option<usize>) {
-    let Some((id, title)) = UI.with_borrow(|ui| {
-        let ui = ui.as_ref()?;
+    let id = UI.with_borrow(|slot| {
+        let ui = slot.as_ref()?;
         let index = ui.visible_selection(index.or(ui.selected))?;
-        return ui.library.items.get(index).map(|item| (item.id, item.title.clone()));
-    }) else {
-        return;
-    };
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&raw(&trf("Remove “%@” from the library?", &[text(title)])));
-    alert.setInformativeText(&ns("LiveWall deletes its copy. Your original file isn’t affected."));
-    let remove = alert.addButtonWithTitle(&ns("Remove"));
-    remove.setHasDestructiveAction(true);
-    alert.addButtonWithTitle(&ns("Cancel"));
-    sheet(&alert, move |response| {
-        if response == NSAlertFirstButtonReturn {
-            let request = Request::LibraryRemove { ids: vec![id.to_string()] };
-            submit(move |app| Some(app.dispatch(&request)));
-        }
+        ui.library.items.get(index).map(|item| item.id)
     });
+    if let Some(id) = id {
+        super::library_actions::confirm_remove(mtm, id);
+    }
 }
 
 pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {
@@ -140,7 +249,7 @@ pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {
     field.setStringValue(&raw(&name));
     alert.setAccessoryView(Some(&field));
     alert.addButtonWithTitle(&ns("Rename"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
         let name = field.stringValue().to_string().trim().to_string();
@@ -181,9 +290,8 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
     };
     let info = if locked && count > 0 { format!("{moved} {}", tr("They become public.")) } else { moved };
     alert.setInformativeText(&raw(&info));
-    let delete = alert.addButtonWithTitle(&ns("Delete"));
-    delete.setHasDestructiveAction(true);
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_removal(&alert, "Delete");
+    widgets::add_cancel(&alert);
     sheet(&alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = Request::FolderDelete { id: id.to_string() };
@@ -248,7 +356,7 @@ pub fn new_folder(mtm: MainThreadMarker, item: Option<ItemId>) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Create"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
         let name = field.stringValue().to_string().trim().to_string();
@@ -447,7 +555,7 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Choose Image…"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     if current.is_some() {
         alert.addButtonWithTitle(&ns("Reset"));
     }
@@ -473,6 +581,9 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
 }
 
 fn choose_icon_image(mtm: MainThreadMarker) -> Option<Result<String, String>> {
+    if super::staging_denied() {
+        return None;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
@@ -492,7 +603,7 @@ pub fn save_style(mtm: MainThreadMarker) {
     field.setStringValue(&ns("My Style"));
     alert.setAccessoryView(Some(&field));
     alert.addButtonWithTitle(&ns("Save"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     let response = alert.runModal();
     let name = field.stringValue().to_string();
@@ -503,7 +614,9 @@ pub fn save_style(mtm: MainThreadMarker) {
         let palette = ui.look.palette();
         match crate::model::Style::new(&name, &palette.accent.to_hex(), &palette.canvas.to_hex()) {
             Ok(style) => {
-                app::with(|app| app.save_style(style, &crate::ui::palette::reserved_names()));
+                if let Some(response) = app::with(|app| app.save_style(style, &crate::ui::palette::reserved_names())) {
+                    super::report(&response);
+                }
             }
             // Once the window is free again: a notice looks for it.
             Err(message) => DispatchQueue::main().exec_async(move || notice(&message)),
@@ -512,6 +625,9 @@ pub fn save_style(mtm: MainThreadMarker) {
 }
 
 pub fn import_style(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
@@ -540,6 +656,9 @@ pub fn import_style(mtm: MainThreadMarker) {
 }
 
 pub fn export_style(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let Some((name, palette)) = UI.with_borrow(|ui| {
         let ui = ui.as_ref()?;
         return ui.look.themes.get(ui.look.theme).map(|(name, palette)| (name.clone(), *palette));
@@ -573,11 +692,16 @@ pub fn delete_style() {
             return;
         };
         let fallback = crate::ui::palette::reserved_names()[0];
-        app::with(|app| app.delete_style(&name, fallback));
+        if let Some(response) = app::with(|app| app.delete_style(&name, fallback)) {
+            super::report(&response);
+        }
     });
 }
 
 pub fn add_files(mtm: MainThreadMarker, directories: bool) {
+    if super::staging_denied() {
+        return;
+    }
     let Some((window, target)) = UI.with_borrow(|slot| {
         let ui = slot.as_ref()?;
         Some((ui.window.clone(), ui.import_target()?))
@@ -608,6 +732,9 @@ pub fn add_files(mtm: MainThreadMarker, directories: bool) {
 }
 
 pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
+    if super::staging_denied() {
+        return;
+    }
     let folder = property.control == Control::Folder;
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(!folder);
@@ -625,6 +752,9 @@ pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
 }
 
 pub fn choose_scene_files(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(false);
     panel.setCanChooseDirectories(true);
@@ -642,7 +772,21 @@ pub fn choose_scene_files(mtm: MainThreadMarker) {
     submit(move |app| Some(app.choose_scene_files(&folder)));
 }
 
+/// Browsers show an address without its beginning, and that is also how people type it.
+fn link(text: &str) -> String {
+    let text = text.trim();
+    let whole = text.contains("://") || !text.contains('.') || text.contains(char::is_whitespace);
+    return if whole { text.to_string() } else { format!("https://{text}") };
+}
+
 pub fn download_sheet(mtm: MainThreadMarker) {
+    if super::staging_denied() {
+        return;
+    }
+    if super::playlists::active() {
+        notice(super::playlists::IMPORT_FIRST);
+        return;
+    }
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&ns("Add from Video Link"));
     alert.setInformativeText(&ns(
@@ -661,10 +805,10 @@ pub fn download_sheet(mtm: MainThreadMarker) {
     accessory.setFrameSize(accessory.fittingSize());
     alert.setAccessoryView(Some(&accessory));
     alert.addButtonWithTitle(&ns("Download"));
-    alert.addButtonWithTitle(&ns("Cancel"));
+    widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
     sheet(&alert, move |response| {
-        let url = field.stringValue().to_string().trim().to_string();
+        let url = link(&field.stringValue().to_string());
         if response != NSAlertFirstButtonReturn || url.is_empty() {
             return;
         }
@@ -678,6 +822,17 @@ pub fn download_sheet(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_warning_prefers_the_key_window_and_uses_standalone_when_neither_can_host_a_sheet() {
+        use UpdateParent::{Library, Settings};
+        assert_eq!(preferred_update_parent(Some(true), Some(false)), Some(Settings));
+        assert_eq!(preferred_update_parent(Some(false), Some(true)), Some(Library));
+        assert_eq!(preferred_update_parent(Some(false), Some(false)), Some(Settings));
+        assert_eq!(preferred_update_parent(Some(false), None), Some(Settings));
+        assert_eq!(preferred_update_parent(None, Some(false)), Some(Library));
+        assert_eq!(preferred_update_parent(None, None), None);
+    }
 
     #[test]
     fn folder_deletion_confirmation_tracks_members_and_privacy_not_their_order() {
@@ -702,10 +857,20 @@ mod tests {
     }
 
     #[test]
+    fn a_link_may_be_typed_without_its_beginning() {
+        assert_eq!(link(" youtu.be/abc \n"), "https://youtu.be/abc");
+        assert_eq!(link("http://example.com/a.mp4"), "http://example.com/a.mp4");
+        assert_eq!(link("not a link."), "not a link.");
+        assert_eq!(link(""), "");
+    }
+
+    #[test]
     fn workshop_consent_preserves_the_original_download_destination() {
         let folder = Some(Uuid::nil().to_string());
-        let request = Request::WorkshopDownload { item: "42".into(), consent: false, folder: folder.clone() };
-        let Some(Request::WorkshopDownload { item, consent, folder: actual }) = agreed_request(&request) else {
+        let request =
+            Request::WorkshopDownload { item: "42".into(), consent: false, again: true, folder: folder.clone() };
+        let Some(Request::WorkshopDownload { item, consent, again: true, folder: actual }) = agreed_request(&request)
+        else {
             panic!("Workshop retry");
         };
         assert_eq!(item, "42");

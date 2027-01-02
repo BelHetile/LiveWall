@@ -17,8 +17,11 @@ use objc2_quartz_core::CALayer;
 use crate::app::{Event, post};
 use crate::tint::{Tint, TintView};
 
-pub fn desktop_icon_level() -> i64 {
-    return i64::from(CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey)) - 1;
+pub fn desktop_icon_level() -> Option<i64> {
+    if crate::staging_active() {
+        return None;
+    }
+    Some(i64::from(CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey)) - 1)
 }
 
 pub struct WallpaperWindow {
@@ -30,7 +33,10 @@ pub struct WallpaperWindow {
 }
 
 impl WallpaperWindow {
-    pub fn create(mtm: MainThreadMarker, frame: CGRect, can_join_all: bool) -> Self {
+    pub fn create(mtm: MainThreadMarker, frame: CGRect, can_join_all: bool) -> Option<Self> {
+        // Defense in depth: no allocation/ordering/desktop-level window in
+        // a validated staging process even if a future caller bypasses Engine.
+        let level = desktop_icon_level()?;
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -40,7 +46,7 @@ impl WallpaperWindow {
                 false,
             )
         };
-        window.setLevel(isize::try_from(desktop_icon_level()).unwrap_or(0));
+        window.setLevel(isize::try_from(level).unwrap_or(0));
         let mut behavior = NSWindowCollectionBehavior::Stationary
             | NSWindowCollectionBehavior::IgnoresCycle
             | NSWindowCollectionBehavior::FullScreenAuxiliary;
@@ -54,6 +60,8 @@ impl WallpaperWindow {
         window.setBackgroundColor(Some(&NSColor::blackColor()));
         window.setCanHide(false);
         window.setExcludedFromWindowsMenu(true);
+        // Until its wallpaper has something to show.
+        window.setAlphaValue(0.0);
         unsafe { window.setReleasedWhenClosed(false) };
 
         let view = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
@@ -70,7 +78,6 @@ impl WallpaperWindow {
         container.addSubview(&view);
         let tint = TintView::attach(mtm, &container);
         window.setContentView(Some(&container));
-        window.orderFrontRegardless();
 
         let block = RcBlock::new(|_notification: NonNull<NSNotification>| {
             post(Event::OcclusionChanged);
@@ -84,7 +91,16 @@ impl WallpaperWindow {
             )
         };
 
-        return Self { window, view, root, tint, occlusion };
+        return Some(Self { window, view, root, tint, occlusion });
+    }
+
+    /// Puts the window in its place. It draws there, but cannot be seen before `reveal`.
+    pub fn show(&self) {
+        self.window.orderFrontRegardless();
+    }
+
+    pub fn reveal(&self) {
+        self.window.setAlphaValue(1.0);
     }
 
     pub fn set_tint(&self, style: Tint) {

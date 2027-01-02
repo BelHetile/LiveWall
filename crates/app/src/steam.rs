@@ -16,7 +16,7 @@ use workshop::{account, link};
 use crate::app::{self, Event, engine_root};
 use crate::http;
 use crate::import::{self, Transfer};
-use crate::jobs::{ESCALATION, Lifecycle, Registry};
+use crate::jobs::{ESCALATION, Flights, Lifecycle, Registry};
 use crate::media::{probe, thumb};
 use crate::model::{FolderId, Item};
 use crate::process::Process;
@@ -91,9 +91,11 @@ pub struct JobReport {
 
 pub struct Spec {
     pub work: Work,
+    pub again: bool,
     pub title: String,
     pub tools: PathBuf,
     pub incoming: PathBuf,
+    pub media_incoming: PathBuf,
     pub folder: Option<FolderId>,
     pub files: PathBuf,
     pub policy: probe::Policy,
@@ -118,30 +120,39 @@ pub struct Queue {
     shared: Shared,
     handle: Handle,
     enqueue_lock: Mutex<()>,
+    flights: Flights,
 }
 
 /// Job-owned import scratch space. Dropping this value (including a cancelled or
 /// discarded completion event) removes the unpublished media and previews.
 pub struct StagedImport {
-    directory: tempfile::TempDir,
+    again: bool,
+    media_directory: tempfile::TempDir,
+    thumb_directory: tempfile::TempDir,
     folder: Option<FolderId>,
     items: Vec<Item>,
 }
 
 impl StagedImport {
-    fn new(incoming: &Path, folder: Option<FolderId>) -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix("workshop-import-").tempdir_in(incoming)?;
-        fs::create_dir(directory.path().join("media"))?;
-        fs::create_dir(directory.path().join("thumbs"))?;
-        return Ok(Self { directory, folder, items: Vec::new() });
+    fn new(media_incoming: &Path, thumb_incoming: &Path, folder: Option<FolderId>) -> io::Result<Self> {
+        let media_directory = tempfile::Builder::new().prefix("workshop-media-").tempdir_in(media_incoming)?;
+        let thumb_directory = tempfile::Builder::new().prefix("workshop-thumbs-").tempdir_in(thumb_incoming)?;
+        return Ok(Self { again: false, media_directory, thumb_directory, folder, items: Vec::new() });
     }
 
     fn media(&self) -> PathBuf {
-        return self.directory.path().join("media");
+        return self.media_directory.path().to_path_buf();
     }
 
     fn thumbs(&self) -> PathBuf {
-        return self.directory.path().join("thumbs");
+        return self.thumb_directory.path().to_path_buf();
+    }
+
+    pub fn existing_item(&self, library: &crate::model::Library, unlocked: bool) -> Option<crate::model::ItemId> {
+        if self.again {
+            return None;
+        }
+        library.visible_workshop_item(self.items.first()?.workshop?, unlocked)
     }
 
     pub fn folder(&self) -> Option<FolderId> {
@@ -178,17 +189,14 @@ impl StagedImport {
             }
         }
         for (index, (from, to)) in moves.iter().enumerate() {
-            if let Err(error) = fs::rename(from, to) {
+            if let Err(error) = crate::import::rename_exclusive(from, to) {
                 // All earlier moves belong to this job; roll them back to its
                 // scratch directory before it is deleted. Nothing was added to the library.
                 for (source, published) in moves[..index].iter().rev() {
-                    if let Err(rollback) = fs::rename(published, source) {
+                    if let Err(rollback) = crate::import::rename_exclusive(published, source) {
+                        // Never delete an unknown/replaced destination to
+                        // recover the job. Leave it unreferenced on uncertainty.
                         tracing::warn!(%rollback, "cannot roll back staged Workshop file");
-                        let cleaned =
-                            if published.is_dir() { fs::remove_dir_all(published) } else { fs::remove_file(published) };
-                        if let Err(cleanup) = cleaned {
-                            tracing::warn!(%cleanup, "cannot clean up unpublished Workshop file");
-                        }
                     }
                 }
                 return Err(error);
@@ -268,7 +276,7 @@ impl Queue {
             account: Arc::new(Mutex::new(account)),
             turn: Arc::new(tokio::sync::Mutex::new(())),
         };
-        return Self { shared, handle, enqueue_lock: Mutex::new(()) };
+        return Self { shared, handle, enqueue_lock: Mutex::new(()), flights: Flights::default() };
     }
 
     pub fn enqueue(&self, spec: Spec) -> Result<String, &'static str> {
@@ -283,7 +291,11 @@ impl Queue {
         let (title, work, folder) = (spec.title.clone(), spec.work.clone(), spec.folder);
         self.shared.jobs.update(&id, |record| (record.title, record.work, record.folder) = (title, work, folder));
         let (shared, task) = (self.shared.clone(), id.clone());
-        self.handle.spawn(async move { run_job(&task, &spec, &shared).await });
+        let flight = self.flights.begin();
+        self.handle.spawn(async move {
+            let _flight = flight;
+            run_job(&task, &spec, &shared).await;
+        });
         return Ok(id);
     }
 
@@ -300,6 +312,14 @@ impl Queue {
 
     pub fn status(&self, id: &str) -> Option<JobReport> {
         return self.shared.jobs.status(&id.to_string()).map(|record| record.report(id));
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.flights.idle() && self.shared.jobs.is_idle()
+    }
+
+    pub(crate) fn account_matches(&self, expected: Option<&str>) -> bool {
+        self.shared.account.lock().is_ok_and(|stored| stored.as_deref() == expected)
     }
 
     pub fn reports(&self) -> Vec<JobReport> {
@@ -532,7 +552,9 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     }
     shared.set(id, JobState::Importing);
     let inputs = [own.to_string_lossy().into_owned()];
-    let mut staged = StagedImport::new(&spec.incoming, spec.folder).map_err(|error| error.to_string())?;
+    let mut staged =
+        StagedImport::new(&spec.media_incoming, &spec.incoming, spec.folder).map_err(|error| error.to_string())?;
+    staged.again = spec.again;
     let report = import::run(&inputs, &staged.media(), &staged.thumbs(), spec.policy, Transfer::Move).await;
     staged.items = report.imported.into_iter().map(|imported| imported.item).collect();
     if staged.items.is_empty() {
@@ -746,12 +768,27 @@ mod tests {
     }
 
     #[test]
+    fn an_item_added_during_download_is_reused_unless_another_copy_was_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = StagedImport::new(dir.path(), dir.path(), None).unwrap();
+        let mut prior = staged_item(&mut staged);
+        prior.id = uuid::Uuid::new_v4();
+        let id = prior.id;
+        let mut library = crate::model::Library::default();
+        assert_eq!(staged.existing_item(&library, false), None);
+        library.items.push(prior);
+        assert_eq!(staged.existing_item(&library, false), Some(id));
+        staged.again = true;
+        assert_eq!(staged.existing_item(&library, false), None);
+    }
+
+    #[test]
     fn staged_workshop_item_carries_destination_before_publication() {
         let dir = tempfile::tempdir().expect("tempdir");
         let folder = uuid::Uuid::new_v4();
-        let mut staged = StagedImport::new(dir.path(), Some(folder)).expect("stage");
+        let mut staged = StagedImport::new(dir.path(), dir.path(), Some(folder)).expect("stage");
         let item = staged_item(&mut staged);
-        let stage = staged.directory.path().to_path_buf();
+        let (media_stage, thumb_stage) = (staged.media(), staged.thumbs());
         let (media, previews) = (dir.path().join("public-media"), dir.path().join("public-thumbs"));
         fs::create_dir(&media).expect("media dir");
         fs::create_dir(&previews).expect("thumb dir");
@@ -763,24 +800,26 @@ mod tests {
         assert!(published[0].needs_optimize);
         assert_eq!(fs::read(&published[0].path).expect("media"), b"media");
         assert_eq!(fs::read(thumb::file(&previews, item.id)).expect("thumb"), b"preview");
-        assert!(!stage.exists());
+        assert!(!media_stage.exists());
+        assert!(!thumb_stage.exists());
     }
 
     #[test]
     fn dropping_cancelled_or_rejected_work_never_publishes_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut staged = StagedImport::new(dir.path(), Some(uuid::Uuid::new_v4())).expect("stage");
+        let mut staged = StagedImport::new(dir.path(), dir.path(), Some(uuid::Uuid::new_v4())).expect("stage");
         let _ = staged_item(&mut staged);
-        let stage = staged.directory.path().to_path_buf();
+        let (media_stage, thumb_stage) = (staged.media(), staged.thumbs());
         drop(staged);
-        assert!(!stage.exists());
+        assert!(!media_stage.exists());
+        assert!(!thumb_stage.exists());
         assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
     }
 
     #[test]
     fn failed_staged_publication_rolls_back_without_overwriting_other_items() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut staged = StagedImport::new(dir.path(), None).expect("stage");
+        let mut staged = StagedImport::new(dir.path(), dir.path(), None).expect("stage");
         let _ = staged_item(&mut staged);
         let media = dir.path().join("public-media");
         fs::create_dir(&media).expect("media dir");

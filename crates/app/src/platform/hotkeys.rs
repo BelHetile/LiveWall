@@ -6,7 +6,7 @@ use proto::{HotkeyAction, KeyCombo};
 
 use crate::app::{Event, post};
 use crate::hotkey;
-use crate::model::ItemId;
+use crate::model::{ItemId, PlaylistId};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -86,6 +86,7 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
+    Unavailable,
     TakenByOtherApp,
     Failed(i32),
 }
@@ -111,29 +112,58 @@ unsafe extern "C" fn event_handler(_call: *mut c_void, event: *mut c_void, _user
             ptr::null_mut(),
             ptr::from_mut(&mut id).cast(),
         );
-        if status != 0 {
+        if status != 0 || id.signature != SIGNATURE {
             return EVENT_NOT_HANDLED_ERR;
         }
         if let Some(action) = hotkey::action_from_id(id.id) {
             post(Event::Hotkey(action));
         } else if id.id >= hotkey::ITEM_BASE {
-            post(Event::ItemHotkey(id.id));
+            post(Event::DynamicHotkey(id.id));
         }
         0
     };
 }
 
+/// Item and playlist UUIDs occupy distinct namespaces even if their bytes match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DynamicHotkey {
+    Item(ItemId),
+    Playlist(PlaylistId),
+}
+
+fn take_registration(next: &mut u32) -> Option<u32> {
+    let id = *next;
+    *next = id.checked_add(1)?;
+    Some(id)
+}
+
 pub struct Hotkeys {
+    disabled: bool,
     target: *mut c_void,
     handler: *mut c_void,
     refs: BTreeMap<HotkeyAction, *mut c_void>,
     combos: BTreeMap<HotkeyAction, KeyCombo>,
-    items: BTreeMap<ItemId, (u32, *mut c_void, KeyCombo)>,
-    next_item: u32,
+    dynamic: BTreeMap<DynamicHotkey, (u32, *mut c_void, KeyCombo)>,
+    next_dynamic: u32,
 }
 
 impl Hotkeys {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            disabled: true,
+            target: ptr::null_mut(),
+            handler: ptr::null_mut(),
+            refs: BTreeMap::new(),
+            combos: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            next_dynamic: hotkey::ITEM_BASE,
+        }
+    }
+
     pub fn install() -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         let target = unsafe { GetApplicationEventTarget() };
         let mut handler: *mut c_void = ptr::null_mut();
         if !target.is_null() {
@@ -153,16 +183,20 @@ impl Hotkeys {
             }
         }
         return Self {
+            disabled: false,
             target,
             handler,
             refs: BTreeMap::new(),
             combos: BTreeMap::new(),
-            items: BTreeMap::new(),
-            next_item: hotkey::ITEM_BASE,
+            dynamic: BTreeMap::new(),
+            next_dynamic: hotkey::ITEM_BASE,
         };
     }
 
     pub fn register(&mut self, action: HotkeyAction, combo: &KeyCombo) -> Result<(), RegisterError> {
+        if self.disabled || crate::staging_active() {
+            return Err(RegisterError::Unavailable);
+        }
         if let Some(current) = self.combos.get(&action)
             && hotkey::same(current, combo)
         {
@@ -188,6 +222,9 @@ impl Hotkeys {
     }
 
     pub fn unregister(&mut self, action: HotkeyAction) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
         self.combos.remove(&action);
         if let Some(reference) = self.refs.remove(&action) {
             unsafe { UnregisterEventHotKey(reference) };
@@ -199,22 +236,26 @@ impl Hotkeys {
     }
 
     pub fn register_item(&mut self, item: ItemId, combo: &KeyCombo) -> Result<(), RegisterError> {
-        if let Some((_, _, current)) = self.items.get(&item)
-            && hotkey::same(current, combo)
-        {
+        self.register_dynamic(DynamicHotkey::Item(item), combo)
+    }
+
+    pub fn register_playlist(&mut self, id: PlaylistId, combo: &KeyCombo) -> Result<(), RegisterError> {
+        self.register_dynamic(DynamicHotkey::Playlist(id), combo)
+    }
+
+    fn register_dynamic(&mut self, target: DynamicHotkey, combo: &KeyCombo) -> Result<(), RegisterError> {
+        if self.disabled || crate::staging_active() {
+            return Err(RegisterError::Unavailable);
+        }
+        if self.dynamic.get(&target).is_some_and(|(_, _, current)| hotkey::same(current, combo)) {
             return Ok(());
         }
         let Some(code) = hotkey::keycode(&combo.key) else {
             return Err(RegisterError::Failed(PARAM_ERR));
         };
-        let number = self.items.get(&item).map_or_else(
-            || {
-                let number = self.next_item;
-                self.next_item += 1;
-                number
-            },
-            |(number, _, _)| *number,
-        );
+        // Never reuse a registration ID: late queued events for a deleted/rebound target
+        // must not invoke its replacement, even if the UUID is identical.
+        let number = take_registration(&mut self.next_dynamic).ok_or(RegisterError::Failed(PARAM_ERR))?;
         let id = EventHotKeyId { signature: SIGNATURE, id: number };
         let mut reference: *mut c_void = ptr::null_mut();
         let mask = hotkey::modifier_mask(&combo.modifiers);
@@ -224,33 +265,63 @@ impl Hotkeys {
         if status != 0 {
             return Err(RegisterError::from_status(status));
         }
-        if let Some((_, old, _)) = self.items.insert(item, (number, reference, combo.clone())) {
+        if let Some((_, old, _)) = self.dynamic.insert(target, (number, reference, combo.clone())) {
             unsafe { UnregisterEventHotKey(old) };
         }
-        return Ok(());
+        Ok(())
     }
 
     pub fn unregister_item(&mut self, item: ItemId) {
-        if let Some((_, reference, _)) = self.items.remove(&item) {
+        self.unregister_dynamic(DynamicHotkey::Item(item));
+    }
+
+    pub fn unregister_playlist(&mut self, id: PlaylistId) {
+        self.unregister_dynamic(DynamicHotkey::Playlist(id));
+    }
+
+    fn unregister_dynamic(&mut self, target: DynamicHotkey) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
+        if let Some((_, reference, _)) = self.dynamic.remove(&target) {
             unsafe { UnregisterEventHotKey(reference) };
         }
     }
 
-    pub fn item_for(&self, id: u32) -> Option<ItemId> {
-        return self.items.iter().find(|(_, (number, _, _))| *number == id).map(|(item, _)| *item);
+    pub fn dynamic_for(&self, id: u32) -> Option<DynamicHotkey> {
+        self.dynamic.iter().find(|(_, (number, _, _))| *number == id).map(|(target, _)| *target)
     }
 
     pub fn registered_items(&self) -> Vec<ItemId> {
-        return self.items.keys().copied().collect();
+        self.dynamic
+            .keys()
+            .filter_map(|target| match target {
+                DynamicHotkey::Item(item) => Some(*item),
+                DynamicHotkey::Playlist(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn registered_playlists(&self) -> Vec<PlaylistId> {
+        self.dynamic
+            .keys()
+            .filter_map(|target| match target {
+                DynamicHotkey::Playlist(id) => Some(*id),
+                DynamicHotkey::Item(_) => None,
+            })
+            .collect()
     }
 }
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        if self.disabled || crate::staging_active() {
+            return;
+        }
         for reference in std::mem::take(&mut self.refs).into_values() {
             unsafe { UnregisterEventHotKey(reference) };
         }
-        for (_, reference, _) in std::mem::take(&mut self.items).into_values() {
+        for (_, reference, _) in std::mem::take(&mut self.dynamic).into_values() {
             unsafe { UnregisterEventHotKey(reference) };
         }
         if !self.handler.is_null() {
@@ -261,6 +332,9 @@ impl Drop for Hotkeys {
 
 #[cfg(feature = "test-support")]
 pub fn synthesize_press(action: HotkeyAction) -> bool {
+    if crate::staging_active() {
+        return false;
+    }
     return unsafe {
         let target = GetApplicationEventTarget();
         if target.is_null() {
@@ -286,3 +360,45 @@ pub fn synthesize_press(action: HotkeyAction) -> bool {
         status == 0
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_hotkeys_deny_every_registration_without_native_refs_or_fake_success() {
+        let mut keys = Hotkeys::disabled();
+        let combo = KeyCombo::new("x", vec![proto::Modifier::Command]);
+        let id = ItemId::from_u128(42);
+        for action in HotkeyAction::ALL {
+            assert_eq!(keys.register(action, &combo), Err(RegisterError::Unavailable));
+            assert!(!keys.is_registered(action));
+            keys.unregister(action);
+        }
+        assert_eq!(keys.register_item(id, &combo), Err(RegisterError::Unavailable));
+        assert_eq!(keys.register_playlist(id, &combo), Err(RegisterError::Unavailable));
+        keys.unregister_item(id);
+        keys.unregister_playlist(id);
+        assert!(keys.registered_items().is_empty() && keys.registered_playlists().is_empty());
+        assert!(keys.target.is_null() && keys.handler.is_null());
+        assert!(keys.refs.is_empty() && keys.combos.is_empty() && keys.dynamic.is_empty());
+    }
+
+    #[test]
+    fn dynamic_shortcuts_keep_typed_identity_and_never_reuse_registration() {
+        let id = ItemId::from_u128(42);
+        assert_ne!(DynamicHotkey::Item(id), DynamicHotkey::Playlist(id));
+        let mut next = hotkey::ITEM_BASE;
+        let first = take_registration(&mut next).unwrap();
+        let second = take_registration(&mut next).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, first + 1);
+        let mut exhausted = u32::MAX;
+        assert_eq!(take_registration(&mut exhausted), None);
+        assert_eq!(exhausted, u32::MAX);
+    }
+}
+
+#[cfg(test)]
+#[path = "staging_hotkey_stress.rs"]
+mod staging_hotkey_stress;

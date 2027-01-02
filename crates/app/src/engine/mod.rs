@@ -1,3 +1,4 @@
+pub(crate) mod artifacts;
 pub mod catcher;
 pub mod desktop;
 pub mod gif;
@@ -11,17 +12,24 @@ pub mod video;
 pub mod window;
 
 mod display;
+mod multi_live;
 mod node;
 mod occlusion;
+mod old_stills;
 mod report;
+mod restore_readback;
+mod retired_lease;
+pub(crate) mod scoped_live;
+pub(crate) mod source;
 mod stills;
 mod timed;
 mod transitions;
 mod unload;
 mod wake;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
@@ -32,14 +40,16 @@ use crate::engine::desktop::{Desktop, Mode};
 use crate::engine::display::Display;
 use crate::engine::gif::GifNode;
 use crate::engine::image::ImageNode;
+use crate::engine::multi_live::{MultiLive, Place};
 use crate::engine::node::Node;
 use crate::engine::occlusion::Occlusion;
 use crate::engine::page::PageNode;
 use crate::engine::scene::{Change, Manner, Pace, SceneNode};
+use crate::engine::scoped_live::Selection;
 use crate::engine::stills::Stills;
 use crate::engine::timed::Scheduled;
 use crate::engine::transitions::{ActiveTransition, Waiting};
-use crate::engine::unload::Unload;
+use crate::engine::unload::{COVER_LIMIT, Unload};
 use crate::engine::video::VideoNode;
 use crate::engine::wake::Wake;
 use crate::engine::window::WallpaperWindow;
@@ -50,20 +60,46 @@ use crate::platform::pointer::{self, Watch};
 use crate::platform::spaces::{self, SurfaceKey};
 use crate::rules;
 use crate::tint::Tint;
+pub(crate) use multi_live::LiveTargetState;
+use multi_live::LiveTargetStatus;
+pub(crate) use stills::handed_over;
+pub(crate) use video::{VideoEndState, VideoEndWatch};
+
+pub(crate) use scoped_live::LiveScope;
 
 struct Surface {
     window: WallpaperWindow,
-    spec: spaces::SurfaceSpec,
     frame: CGRect,
+    scale: f64,
+    /// The desktop the window is pinned to. Without one it is on all of them.
+    space_number: Option<u64>,
+    /// Since when it is transparent, because its wallpaper has nothing to show yet.
+    hidden: Option<Instant>,
+    /// On the screen now.
     active: bool,
     item: Option<ItemId>,
 }
+const STAGING_RENDER_WARNING: &str = "Live wallpaper rendering is unavailable in staging.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effects {
+    Native,
+    Staging,
+}
+
+// Independent effect/recovery, window lifetime and privacy flags can co-exist.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Engine {
     mtm: MainThreadMarker,
+    effects: Effects,
     cgs: spaces::Cgs,
     topology: spaces::Topology,
     display: Display,
+    multi_live: MultiLive,
+    /// The wallpaper of every desktop that has one, even if its file cannot be loaded.
+    chosen: BTreeMap<SurfaceKey, ItemId>,
+    /// The longest side every picture was decoded for.
+    picture_sizes: HashMap<ItemId, u32>,
     surfaces: HashMap<SurfaceKey, Surface>,
     tint: Tint,
     nodes: HashMap<ItemId, Node>,
@@ -77,46 +113,109 @@ pub struct Engine {
     occlusion: Occlusion,
     wake: Wake,
     reveal: bool,
+    unlocked: bool,
     scene_files: Option<PathBuf>,
     catcher: Option<Catcher>,
     watch: Option<Watch>,
     held: bool,
 }
 
+// These independent playback and privacy flags can co-exist; none form a state enum.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Playback {
     pub paused: bool,
     pub muted: bool,
     pub stop_after: u32,
     pub verdict: rules::Verdict,
     pub reveal: bool,
+    pub unlocked: bool,
     pub silenced: Option<ItemId>,
     pub scenes: Manner,
     pub gif_fps_limit: Option<u32>,
 }
 
 impl Engine {
-    pub fn new(mtm: MainThreadMarker, paths: &Paths) -> Self {
-        let cgs = spaces::Cgs::load();
-        let display = Display::main(mtm);
-        let topology = cgs.topology(&display.uuid);
-        let api = crate::platform::desktop::DesktopApi::load();
-        let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
-        let owned = vec![
+    pub fn new(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
+    ) -> Self {
+        let effects = if crate::staging_active() { Effects::Staging } else { Effects::Native };
+        Self::with_effects(mtm, paths, owner, effects, shared)
+    }
+
+    /// The caller can construct this only after the staging bundle/fixture
+    /// identity was validated. Even a direct call cannot load native effects.
+    #[cfg(feature = "staging-support")]
+    pub(crate) fn staging(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        _profile: &crate::staging::VerifiedProfile,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
+    ) -> Self {
+        Self::with_effects(mtm, paths, owner, Effects::Staging, shared)
+    }
+
+    fn with_effects(
+        mtm: MainThreadMarker,
+        paths: &Paths,
+        owner: Option<(std::sync::Arc<crate::control::ControlLock>, uuid::Uuid)>,
+        effects: Effects,
+        shared: std::rc::Rc<crate::app::display_inventory::SharedDisplayInventory>,
+    ) -> Self {
+        let inert = effects != Effects::Native;
+        let (cgs, display, topology) = if inert {
+            (spaces::Cgs::disabled(), Display::synthetic(), spaces::staging_topology())
+        } else {
+            let cgs = spaces::Cgs::load();
+            let display = Display::main(mtm);
+            let topology = cgs.topology(&display.uuid);
+            (cgs, display, topology)
+        };
+        let linked = |visibility| {
+            [DirKind::Stills, DirKind::Wallpapers]
+                .into_iter()
+                .filter_map(move |kind| paths.linked_dir(kind, visibility))
+        };
+        let mut private =
+            vec![paths.control_dir().join("private"), paths.dir_for(DirKind::Wallpapers, Visibility::Private)];
+        private.extend(linked(Visibility::Private));
+        let mut owned_paths = private.clone();
+        owned_paths.extend(linked(Visibility::Public));
+        owned_paths.extend([
             paths.dir_for(DirKind::Stills, Visibility::Public),
-            paths.dir_for(DirKind::Stills, Visibility::Private),
-        ];
-        let mut desktop = Desktop::new(paths.swap_state_file(), mode, owned);
-        desktop.recover(mtm);
+            paths.dir_for(DirKind::Wallpapers, Visibility::Public),
+            paths.control_dir().join("Wallpapers"),
+        ]);
+        let artifacts = owner.map(|(control, owner)| artifacts::Store::new(control, paths, owner));
+        let desktop = if inert {
+            Desktop::staging()
+        } else {
+            let api = crate::platform::desktop::DesktopApi::load();
+            let mode = if topology.fallback || !api.per_space() { Mode::Screen } else { Mode::PerSpace };
+            let mut desktop = Desktop::new(mode, owned_paths, private, artifacts.clone());
+            // Only reads the old records. The pictures themselves have to wait for the first sync.
+            desktop.recover();
+            desktop
+        };
+        let mut stills = Stills::new(paths);
+        stills.set_artifacts(artifacts);
         return Self {
             mtm,
+            effects,
             cgs,
             topology,
             display,
+            multi_live: MultiLive::new(shared),
+            chosen: BTreeMap::new(),
+            picture_sizes: HashMap::new(),
             surfaces: HashMap::new(),
             tint: Tint::Original,
             nodes: HashMap::new(),
             desktop,
-            stills: Stills::new(paths),
+            stills,
             unload: Unload::default(),
             pending_starts: Vec::new(),
             transitions: HashMap::new(),
@@ -125,11 +224,16 @@ impl Engine {
             occlusion: Occlusion::default(),
             wake: Wake::default(),
             reveal: true,
+            unlocked: false,
             scene_files: None,
             catcher: None,
             watch: None,
             held: false,
         };
+    }
+
+    pub(crate) fn staging_unsupported(&self) -> bool {
+        self.effects != Effects::Native || crate::staging_active()
     }
 
     pub(crate) fn set_tint(&mut self, tint: Tint) {
@@ -141,15 +245,39 @@ impl Engine {
         }
     }
 
+    /// After a change of the displays or desktops.
     pub fn sync(&mut self, library: &Library, playback: &Playback) {
-        self.refresh();
-        let plan = spaces::plan(&self.topology);
-        for action in spaces::diff(&self.existing(), &plan) {
-            self.apply_action(action);
+        if self.staging_unsupported() {
+            self.reveal = playback.reveal;
+            self.unlocked = playback.unlocked;
+            return;
         }
-        self.reposition();
-        self.refresh_active();
+        self.display = Display::main(self.mtm);
+        self.topology = self.cgs.topology(&self.display.uuid);
+        self.multi_live.refresh(self.cgs.can_pin());
+        self.desktop.set_native_gate(self.multi_live.native_gate());
         self.reapply(library, playback, None);
+        self.desktop.restore_others(self.mtm, || self.multi_live.look(self.mtm));
+    }
+
+    /// The picture of macOS stays as it is until the next `sync`.
+    pub(crate) fn suspend_native(&mut self) {
+        self.desktop.set_native_gate(None);
+    }
+
+    fn close_all(&mut self) {
+        let keys: Vec<_> = self.surfaces.keys().cloned().collect();
+        for key in keys {
+            self.remove_surface(&key);
+        }
+        self.prune_orphans();
+        self.multi_live.clear();
+        self.chosen.clear();
+        self.catcher.take();
+        self.watch.take();
+        self.held = false;
+        self.playing = 0;
+        self.occlusion.clear();
     }
 
     pub fn reapply(
@@ -158,17 +286,49 @@ impl Engine {
         playback: &Playback,
         transition: Option<&transition::ResolvedTransition>,
     ) {
+        self.reapply_scoped(library, playback, transition, &HashMap::new());
+    }
+
+    pub(crate) fn reapply_scoped(
+        &mut self,
+        library: &Library,
+        playback: &Playback,
+        transition: Option<&transition::ResolvedTransition>,
+        scoped: &HashMap<String, transition::ResolvedTransition>,
+    ) {
         self.reveal = playback.reveal;
+        self.unlocked = playback.unlocked;
+        if self.staging_unsupported() {
+            return;
+        }
         // In one piece: a new wallpaper that reached the screen before its transition would flash.
         layer::without_actions(|| {
-            self.apply_assignments(library, transition.is_some(), playback.reveal);
+            self.choose(library);
+            self.enlarge_pictures(library);
+            self.end_replaced_transitions();
+            // A file that was missing may be back, so every pass tries once more.
+            for item in self.chosen.values().copied().collect::<BTreeSet<_>>() {
+                self.ensure_node(item, library);
+            }
+            let mut ready = self.chosen.clone();
+            ready.retain(|_, item| self.nodes.contains_key(item));
+            // New windows get their wallpaper before old ones lose it, so a video that moves to another display goes on.
+            self.open_windows(&ready);
+            self.apply_assignments(&ready, transition.is_some() || !scoped.is_empty());
+            self.close_windows_without(|key, _| ready.contains_key(key));
             self.apply_frames(library);
-            self.begin_transitions(transition);
+            self.begin_transitions(transition, scoped);
+            self.show_windows();
         });
         self.update_playback(library, playback);
     }
 
     pub fn hide_private(&mut self, library: &Library, playback: &Playback) {
+        if self.staging_unsupported() {
+            self.reveal = playback.reveal;
+            self.unlocked = playback.unlocked;
+            return;
+        }
         if !playback.reveal {
             self.finish_transitions_over(|old| library.is_private_id(old));
         }
@@ -179,8 +339,29 @@ impl Engine {
         self.update_playback(library, playback);
     }
 
+    /// Only the currently visible desktop video is eligible for a loop-end wait.
+    /// A preview, invisible Space or the outgoing transition player cannot delay it.
+    pub(crate) fn watch_video_end(&self, item: ItemId, token: ItemId) -> Option<video::VideoEndWatch> {
+        let (key, _) = self.surfaces.iter().find(|(_, surface)| surface.active && surface.item == Some(item))?;
+        let node = self.nodes.get(&item)?.video()?;
+        if !node.shows_frame(key) {
+            return None;
+        }
+        node.watch_end(token)
+    }
+
+    pub(crate) fn video_end_state(&self, watch: &video::VideoEndWatch) -> video::VideoEndState {
+        if !self.surfaces.values().any(|surface| surface.active && surface.item == Some(watch.item)) {
+            return video::VideoEndState::Invalid;
+        }
+        self.nodes
+            .get(&watch.item)
+            .and_then(Node::video)
+            .map_or(video::VideoEndState::Invalid, |node| node.end_state(watch))
+    }
+
     pub fn any_playing(&self) -> bool {
-        return self.playing > 0;
+        self.playing > 0
     }
 
     pub fn unloaded(&self, item: ItemId) -> bool {
@@ -188,10 +369,17 @@ impl Engine {
     }
 
     pub fn problem(&self, item: ItemId) -> Option<&str> {
+        if self.staging_unsupported() {
+            return Some(STAGING_RENDER_WARNING);
+        }
         return self.nodes.get(&item).and_then(Node::problem).or_else(|| {
-            (!self.nodes.contains_key(&item) && self.surfaces.values().any(|surface| surface.item == Some(item)))
+            (!self.nodes.contains_key(&item) && self.chosen.values().any(|chosen| *chosen == item))
                 .then_some("The wallpaper media could not be loaded.")
         });
+    }
+
+    pub fn is_static_gif(&self, item: ItemId) -> bool {
+        matches!(self.nodes.get(&item), Some(Node::Gif(gif)) if gif.is_static())
     }
 
     pub fn shows_cover(&self, item: ItemId) -> bool {
@@ -200,6 +388,9 @@ impl Engine {
     }
 
     pub fn set_scene_files(&mut self, folder: Option<PathBuf>) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.stills.set_scene_files(folder.clone());
         for scene in self.nodes.values_mut().filter_map(Node::scene_mut) {
             scene.set_engine(folder.as_deref());
@@ -207,15 +398,58 @@ impl Engine {
         self.scene_files = folder;
     }
 
+    /// Refuse a media-root switch while a persistent still job can still
+    /// read old media. The caller also checks import/conversion/preview jobs.
+    pub fn storage_idle(&self) -> bool {
+        self.stills.idle() && !still::scene_preview_busy()
+    }
+
+    /// Unlike storage relocation, an update must not suspend an issued
+    /// ordinary native desktop setter before its exact readback settles.
+    pub(crate) fn update_install_idle(&self) -> bool {
+        self.desktop.update_install_idle(self.storage_idle())
+    }
+
+    /// Release all live wallpaper windows, decoders, and path-bound timers
+    /// while preserving the system desktop's already-applied owned stills.
+    /// The caller can rebuild via `sync()` on a failed migration, or restart
+    /// after a successful manifest switch (old media is retained for rollback).
+    pub fn quiesce_storage(&mut self) -> bool {
+        if !self.storage_idle() {
+            return false;
+        }
+        self.freeze_for_recovery();
+        true
+    }
+
+    /// Ownership/persistence loss is not a request to wait for media work.
+    /// Drop every live decoder and timer even if a stale worker must still
+    /// settle. Retain the system desktop's already-applied still bookkeeping.
+    pub fn freeze_for_recovery(&mut self) {
+        self.desktop.set_native_gate(None);
+        self.stop();
+    }
+
+    /// Ordinary shutdown closes our actual live overlays and decoders first.
+    /// Keep a separately verified native restore gate intact until the caller
+    /// attempts the old desktop restore (or refuses/retains its durable debt).
     pub fn stop(&mut self) {
         self.stills.cancel_scene_queue();
+        self.finish_transitions_over(|_| true);
         for node in self.nodes.values_mut() {
             match node {
+                Node::Video(video) => video.release(),
                 Node::Scene(scene) => scene.release(),
                 Node::Page(page) => page.close(),
                 _ => {}
             }
         }
+        self.close_all();
+        self.pending_starts.clear();
+        self.nodes.clear();
+        self.picture_sizes.clear();
+        self.unload.clear();
+        self.wake.clear();
     }
 
     pub fn set_property(&mut self, item: ItemId, name: &str, value: &serde_json::Value) {
@@ -227,11 +461,15 @@ impl Engine {
     }
 
     pub fn on_changed(&mut self, item: ItemId) -> Change {
+        if self.staging_unsupported() {
+            return Change::Nothing;
+        }
         // The first frame and the start of the transition that brings it reach the screen together.
         let change = layer::without_actions(|| {
             let change = self.nodes.get_mut(&item).map_or(Change::Nothing, |node| node.update(self.mtm));
             if matches!(change, Change::First | Change::Failed) {
                 self.begin_waiting(item);
+                self.show_windows();
             }
             return change;
         });
@@ -252,6 +490,9 @@ impl Engine {
     }
 
     fn catch_clicks(&mut self) {
+        if self.staging_unsupported() {
+            return;
+        }
         if self.held {
             // The window that got a press gets its release too, so the catcher waits for it, but not forever.
             if !pointer::is_down() {
@@ -261,7 +502,7 @@ impl Engine {
         }
         let grip = self.answering().find_map(|node| node.grip(self.display.frame));
         if grip.is_some() && self.catcher.is_none() {
-            self.catcher = Some(Catcher::new(self.mtm));
+            self.catcher = Catcher::new(self.mtm);
         }
         if let Some(catcher) = &self.catcher {
             catcher.cover(grip);
@@ -269,6 +510,9 @@ impl Engine {
     }
 
     pub fn press(&mut self, down: bool) {
+        if self.staging_unsupported() {
+            return;
+        }
         self.held = down;
         self.answering().for_each(|node| node.press(down));
         if !down {
@@ -277,7 +521,7 @@ impl Engine {
     }
 
     pub fn playing_count(&self) -> usize {
-        return self.playing;
+        self.playing
     }
 
     pub fn forget(&mut self, item: ItemId) {
@@ -292,6 +536,14 @@ impl Engine {
             node.layers_mut().clear();
         }
         self.prune_orphans();
+        self.unload.forget(item);
+        self.wake.forget(item);
+    }
+
+    /// The file is gone or was replaced, so nothing of it stays on the screen.
+    pub(super) fn lose(&mut self, item: ItemId) {
+        self.forget(item);
+        self.close_windows_without(|_, surface| surface.item.is_some());
     }
 
     pub fn on_video_loaded(
@@ -301,6 +553,13 @@ impl Engine {
         library: &Library,
         playback: &Playback,
     ) -> bool {
+        if self.staging_unsupported() {
+            return false;
+        }
+        if self.media_source(library, item).is_none() {
+            self.lose(item);
+            return false;
+        }
         if !self
             .nodes
             .get_mut(&item)
@@ -309,7 +568,8 @@ impl Engine {
         {
             return false;
         }
-        self.reapply(library, playback, None);
+        layer::without_actions(|| self.apply_frames(library));
+        self.update_playback(library, playback);
         let failed = self.problem(item).is_some() && self.begin_waiting(item);
         // An instant transition may have detached the old node after reapply counted it.
         if self.check_cover(item) || failed {
@@ -318,10 +578,8 @@ impl Engine {
         return true;
     }
 
-    pub fn on_gif_tick(&mut self, item: ItemId, token: u64) {
-        if let Some(gif) = self.nodes.get_mut(&item).and_then(Node::gif_mut) {
-            gif.tick(token);
-        }
+    pub fn on_gif_tick(&mut self, item: ItemId, token: u64) -> bool {
+        self.nodes.get_mut(&item).and_then(Node::gif_mut).is_some_and(|gif| gif.tick(token))
     }
 
     pub fn spaces(&self) -> &spaces::Topology {
@@ -329,6 +587,9 @@ impl Engine {
     }
 
     pub fn separate_spaces(&self) -> bool {
+        if self.staging_unsupported() {
+            return false;
+        }
         return NSScreen::screensHaveSeparateSpaces(self.mtm);
     }
 
@@ -337,6 +598,9 @@ impl Engine {
     }
 
     pub fn usable_frame(&self) -> CGRect {
+        if self.staging_unsupported() {
+            return self.display.frame;
+        }
         return self.display.usable(self.mtm);
     }
 
@@ -344,81 +608,197 @@ impl Engine {
         return self.display.max_px();
     }
 
-    fn refresh(&mut self) {
-        self.display = Display::main(self.mtm);
-        self.topology = self.cgs.topology(&self.display.uuid);
+    /// What the desktops show, and what they would show if its file could be loaded.
+    pub(crate) fn live_items(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.chosen.values().copied().collect::<BTreeSet<_>>().into_iter()
     }
 
-    fn reposition(&mut self) {
-        let frame = self.display.frame;
-        for surface in self.surfaces.values_mut() {
-            if surface.frame != frame {
-                surface.window.set_frame(frame);
-                surface.frame = frame;
+    /// Whether something on the screen now may be from a locked folder, a wallpaper that is fading out included.
+    pub(crate) fn has_protected_live_material(&self, library: &Library) -> bool {
+        let seen = |key: &SurfaceKey| self.surfaces.get(key).is_some_and(|surface| surface.active);
+        let shown = self.nodes.iter().filter(|(_, node)| node.layers().keys().any(seen)).map(|(item, _)| *item);
+        contains_protected_material(library, shown)
+    }
+
+    /// The desktop in front of the primary display.
+    pub(crate) fn primary_live_scope(&self) -> Option<&LiveScope> {
+        self.multi_live.primary().map(|place| &place.scope)
+    }
+
+    /// The desktop in front of every display.
+    pub(crate) fn front_live_scopes(&self) -> impl Iterator<Item = &LiveScope> {
+        self.multi_live.fronts().map(|place| &place.scope)
+    }
+
+    /// Every desktop of every display.
+    pub(crate) fn live_scopes(&self) -> impl Iterator<Item = &LiveScope> {
+        self.multi_live.places().map(|place| &place.scope)
+    }
+
+    pub(crate) fn typed_reference_items(&self, library: &Library) -> BTreeSet<ItemId> {
+        self.live_scopes().filter_map(|scope| scope.typed_reference_item(library)).collect()
+    }
+
+    /// What the desktop in front of the primary display shows, or would show if its file could be loaded.
+    pub(crate) fn primary_live_desired(&self, library: &Library, reveal: bool, unlocked: bool) -> Option<ItemId> {
+        self.primary_live_scope()?.select(library, reveal, unlocked).item()
+    }
+
+    pub(crate) fn primary_live_attached(&self, item: ItemId) -> bool {
+        self.multi_live.primary().is_some_and(|place| self.attached(&place.key, item))
+    }
+
+    /// Whether the wallpaper can be seen on this desktop.
+    fn attached(&self, key: &SurfaceKey, item: ItemId) -> bool {
+        self.surfaces.get(key).is_some_and(|surface| surface.hidden.is_none() && surface.item == Some(item))
+            && self
+                .nodes
+                .get(&item)
+                .is_some_and(|node| node.layers().layer(key).is_some() && node.problem().is_none() && node.ready(key))
+    }
+
+    pub(crate) fn live_render_revision(&self) -> Option<crate::platform::multi_display::TopologyRevision> {
+        self.multi_live.revision()
+    }
+
+    pub(crate) fn live_display_reports(&self, library: &Library) -> Vec<LiveTargetStatus> {
+        let state = |place: &Place| match place.scope.select(library, self.reveal, self.unlocked) {
+            Selection::Empty => LiveTargetState::Empty,
+            Selection::UnsupportedMaterial => LiveTargetState::UnsupportedMaterial,
+            Selection::Item(item) if self.attached(&place.key, item) => LiveTargetState::Attached,
+            Selection::Item(item) if self.nodes.get(&item).is_some_and(|node| node.problem().is_none()) => {
+                LiveTargetState::Waiting
             }
-        }
+            Selection::Unavailable | Selection::Item(_) => LiveTargetState::Unavailable,
+        };
+        let report = |place: &Place| LiveTargetStatus { scope: place.scope.clone(), state: state(place) };
+        self.multi_live.fronts().map(report).collect()
     }
 
-    fn refresh_active(&mut self) {
-        let active: Vec<(SurfaceKey, bool)> =
-            self.surfaces.keys().map(|key| (key.clone(), self.topology.is_active(&key.space))).collect();
-        for (key, is_active) in active {
-            if let Some(surface) = self.surfaces.get_mut(&key) {
-                surface.active = is_active;
+    fn choose(&mut self, library: &Library) {
+        let chosen =
+            |place: &Place| Some((place.key.clone(), place.scope.select(library, self.reveal, self.unlocked).item()?));
+        self.chosen = self.multi_live.places().filter_map(chosen).collect();
+    }
+
+    /// The longest side in pixels of the largest display that shows the item.
+    fn shown_px(&self, item: ItemId) -> Option<u32> {
+        let shows = |place: &&Place| self.chosen.get(&place.key) == Some(&item);
+        let sizes = self.multi_live.places().filter(shows).filter_map(|place| place.geometry.pixels());
+        sizes.map(|(width, height)| width.max(height)).max()
+    }
+
+    /// A picture that was decoded for a smaller display than it is shown on now is decoded again.
+    fn enlarge_pictures(&mut self, library: &Library) {
+        let grown = |(item, made): &(&ItemId, &u32)| self.shown_px(**item).is_some_and(|needed| needed > **made);
+        let small: Vec<ItemId> = self.picture_sizes.iter().filter(grown).map(|(item, _)| *item).collect();
+        if small.is_empty() {
+            return;
+        }
+        self.finish_transitions_over(|_| true);
+        for item in small {
+            let Some(max_px) = self.shown_px(item) else { continue };
+            // The old one stays if the file cannot be read any more.
+            self.picture_sizes.insert(item, max_px);
+            let Some(node) = self.build_node(item, library, max_px) else { continue };
+            let Some(mut old) = self.nodes.insert(item, node) else { continue };
+            let keys: Vec<_> = old.layers().keys().cloned().collect();
+            for key in keys {
+                self.attach(item, &key);
             }
+            old.layers_mut().clear();
         }
     }
 
-    fn existing(&self) -> Vec<spaces::Existing> {
-        let mut existing = Vec::new();
-        for surface in self.surfaces.values() {
-            existing.push(spaces::Existing {
-                key: surface.spec.key.clone(),
-                space_id: surface.spec.space_id,
-                can_join_all: surface.spec.can_join_all,
-            });
-        }
-        return existing;
-    }
-
-    fn apply_action(&mut self, action: spaces::Action) {
-        match action {
-            spaces::Action::Create(spec) => self.create_surface(spec),
-            spaces::Action::Remove(key) => self.remove_surface(&key),
-            spaces::Action::Repin(key, space_id) => {
-                if let Some(surface) = self.surfaces.get_mut(&key) {
+    /// Every desktop with a wallpaper gets its window, and the ones that are there follow their display.
+    fn open_windows(&mut self, ready: &BTreeMap<SurfaceKey, ItemId>) {
+        for place in self.multi_live.places().filter(|place| ready.contains_key(&place.key)) {
+            let g = place.geometry;
+            let frame = CGRect::new(CGPoint::new(g.x, g.y), CGSize::new(g.width, g.height));
+            if let Some(surface) = self.surfaces.get_mut(&place.key) {
+                if surface.frame != frame {
+                    surface.window.set_frame(frame);
+                    surface.frame = frame;
+                }
+                if surface.space_number != place.space_number {
                     let number = surface.window.window_number();
-                    if let Some(old) = surface.spec.space_id {
-                        self.cgs.unpin_window(number, old);
-                    }
-                    if let Some(new) = space_id {
+                    if let Some(new) = place.space_number {
                         self.cgs.pin_window(number, new);
                     }
-                    surface.spec.space_id = space_id;
+                    if let Some(old) = surface.space_number {
+                        self.cgs.unpin_window(number, old);
+                    }
+                    surface.space_number = place.space_number;
                 }
+                surface.scale = g.scale;
+                surface.active = place.active;
+                continue;
             }
+            let Some(window) = WallpaperWindow::create(self.mtm, frame, place.space_number.is_none()) else {
+                continue;
+            };
+            // Before it is shown, so it never appears on the desktop in front.
+            if let Some(space) = place.space_number {
+                self.cgs.pin_window(window.window_number(), space);
+            }
+            window.show();
+            let surface = Surface {
+                window,
+                frame,
+                scale: g.scale,
+                space_number: place.space_number,
+                hidden: Some(Instant::now()),
+                active: place.active,
+                item: None,
+            };
+            self.surfaces.insert(place.key.clone(), surface);
         }
     }
 
-    fn create_surface(&mut self, spec: spaces::SurfaceSpec) {
-        let frame = self.display.frame;
-        let window = WallpaperWindow::create(self.mtm, frame, spec.can_join_all);
-        if let Some(space_id) = spec.space_id {
-            self.cgs.pin_window(window.window_number(), space_id);
+    fn close_windows_without(&mut self, keep: impl Fn(&SurfaceKey, &Surface) -> bool) {
+        let stale: Vec<_> =
+            self.surfaces.iter().filter(|(key, surface)| !keep(key, surface)).map(|(key, _)| key.clone()).collect();
+        for key in stale {
+            self.remove_surface(&key);
         }
-        let active = self.topology.is_active(&spec.key.space);
-        self.surfaces.insert(spec.key.clone(), Surface { window, spec, frame, active, item: None });
+        self.prune_orphans();
+    }
+
+    /// A new window can be seen as soon as its wallpaper has something to show. Until then there is the picture of macOS
+    /// and not a black one.
+    pub(super) fn show_windows(&mut self) -> bool {
+        let mut shown = false;
+        let mut blank = Vec::new();
+        for (key, surface) in &mut self.surfaces {
+            let (Some(since), Some(item)) = (surface.hidden, surface.item) else { continue };
+            let node = self.nodes.get(&item);
+            if since.elapsed() >= COVER_LIMIT || node.is_some_and(|node| node.problem().is_some() || node.ready(key)) {
+                surface.window.reveal();
+                surface.hidden = None;
+                shown = true;
+            } else {
+                blank.push(item);
+            }
+        }
+        for item in blank {
+            self.poll_cover(item);
+        }
+        shown
     }
 
     fn remove_surface(&mut self, key: &SurfaceKey) {
+        let pending: Vec<_> =
+            self.pending_starts.extract_if(.., |(pending, _)| pending == key).map(|(_, old)| old).collect();
+        for old in pending {
+            self.detach(old, key);
+        }
         self.stop_waiting(key);
         self.finish_transition(key);
-        let Some(surface) = self.surfaces.remove(key) else { return };
+        let Some(surface) = self.surfaces.remove(key) else {
+            return;
+        };
         if let Some(item) = surface.item {
             self.detach(item, key);
-        }
-        if let Some(space_id) = surface.spec.space_id {
-            self.cgs.unpin_window(surface.window.window_number(), space_id);
         }
         surface.window.close();
     }
@@ -435,75 +815,50 @@ impl Engine {
         if let Some(node) = self.nodes.get_mut(&item) {
             node.layers_mut().detach(key);
         }
+        self.unload.detach_cover(item, key);
     }
 
-    fn apply_assignments(&mut self, library: &Library, animate: bool, reveal: bool) {
-        let assignments: Vec<(SurfaceKey, Option<ItemId>)> = self
-            .surfaces
-            .keys()
-            .map(|key| (key.clone(), library.playable_item(library.resolve(Some(&key.space), reveal))))
-            .collect();
-        let mut attempted = std::collections::HashSet::new();
-        for (key, item) in assignments {
-            let current = self.surfaces.get(&key).and_then(|surface| surface.item);
-            if current == item {
-                if let Some(item) = item {
-                    // A missing/corrupt source may have been restored; retry once per
-                    // actual assignment refresh, never in the per-frame playback loop.
-                    if attempted.insert(item) {
-                        self.ensure_node(item, library);
-                    }
-                    if self.nodes.get(&item).is_some_and(|node| node.layers().layer(&key).is_none()) {
-                        self.attach(item, &key);
-                    }
+    fn apply_assignments(&mut self, ready: &BTreeMap<SurfaceKey, ItemId>, animate: bool) {
+        for (key, item) in ready {
+            let Some(surface) = self.surfaces.get(key) else { continue };
+            let (current, active) = (surface.item, surface.active);
+            if current != Some(*item) {
+                surface.window.set_tint(self.tint);
+                let covered = self.take_waiting(key);
+                if let Some(unseen) = current.filter(|_| covered.is_some()) {
+                    self.detach(unseen, key);
                 }
-                continue;
-            }
-            if let Some(surface) = self.surfaces.get(&key) {
-                surface.window.set_tint(if item.is_some() { self.tint } else { Tint::Original });
-            }
-            let covered = self.take_waiting(&key);
-            self.finish_transition(&key);
-            if let Some(unseen) = current.filter(|_| covered.is_some()) {
-                self.detach(unseen, &key);
-            }
-            let old = covered.or(current).filter(|old| Some(*old) != item);
-            if let Some(item) = item
-                && attempted.insert(item)
-            {
-                self.ensure_node(item, library);
-            }
-            let keep_old = animate && old.is_some() && item.is_some_and(|item| self.nodes.contains_key(&item));
-            if !keep_old {
-                if let Some(old) = old {
-                    self.detach(old, &key);
+                match covered.or(current).filter(|old| old != item) {
+                    // Nobody sees what happens on the other desktops.
+                    Some(old) if animate && active => self.pending_starts.push((key.clone(), old)),
+                    Some(old) => self.detach(old, key),
+                    None => {}
                 }
-                if let Some(surface) = self.surfaces.get_mut(&key) {
-                    surface.item = None;
+                if let Some(surface) = self.surfaces.get_mut(key) {
+                    surface.item = Some(*item);
                 }
             }
-            if let Some(item) = item {
-                if self.nodes.get(&item).is_some_and(|node| node.layers().layer(&key).is_none()) {
-                    self.attach(item, &key);
-                }
-                if let Some(surface) = self.surfaces.get_mut(&key) {
-                    surface.item = Some(item);
-                }
-                if let Some(old) = old
-                    && keep_old
-                {
-                    self.pending_starts.push((key.clone(), old));
-                }
+            if self.nodes.get(item).is_some_and(|node| node.layers().layer(key).is_none()) {
+                self.attach(*item, key);
             }
         }
         self.prune_orphans();
     }
 
+    /// Forgets every wallpaper without a window, so never between making one and attaching it.
     fn prune_orphans(&mut self) {
         let orphans: Vec<ItemId> =
             self.nodes.iter().filter(|(_, node)| node.layers().is_empty()).map(|(item, _)| *item).collect();
         for item in orphans {
-            self.nodes.remove(&item);
+            if let Some(mut node) = self.nodes.remove(&item) {
+                match &mut node {
+                    Node::Video(video) => video.release(),
+                    Node::Scene(scene) => scene.release(),
+                    Node::Page(page) => page.close(),
+                    _ => {}
+                }
+            }
+            self.picture_sizes.remove(&item);
             self.unload.forget(item);
             self.wake.forget(item);
         }
@@ -512,8 +867,12 @@ impl Engine {
     pub(super) fn apply_frames(&self, library: &Library) {
         for (key, surface) in &self.surfaces {
             let Some(item) = surface.item else { continue };
-            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else { continue };
-            let Some(node) = self.nodes.get(&item) else { continue };
+            let Some(entry) = library.items.iter().find(|entry| entry.id == item) else {
+                continue;
+            };
+            let Some(node) = self.nodes.get(&item) else {
+                continue;
+            };
             let placement = geometry::resolve(
                 entry.mode,
                 entry.geometry(),
@@ -522,18 +881,26 @@ impl Engine {
             );
             let rect = placement.rect;
             let frame = CGRect::new(CGPoint::new(rect.x, rect.y), CGSize::new(rect.w, rect.h));
-            node.layers().set_frame(key, frame);
+            node.layers().set_frame(key, frame, surface.scale);
             if let Node::Scene(scene) = node {
-                scene.look(frame, surface.frame.size, self.display.scale);
+                scene.look(frame, surface.frame.size, surface.scale);
             }
         }
     }
 
+    // Keep per-node playback, resume and idle accounting in a single pass so
+    // the decoder-specific states are reconciled consistently.
+    #[allow(clippy::too_many_lines)]
     fn update_playback(&mut self, library: &Library, playback: &Playback) {
+        if self.staging_unsupported() {
+            return;
+        }
         let states: HashMap<SurfaceKey, bool> =
             self.surfaces.iter().map(|(key, surface)| (key.clone(), surface.active)).collect();
         let should = |key: &SurfaceKey| -> bool {
-            let Some(active) = states.get(key) else { return false };
+            let Some(active) = states.get(key) else {
+                return false;
+            };
             return should_play(playback.paused, playback.verdict.action, *active);
         };
         let mut playing_count = 0usize;
@@ -541,7 +908,9 @@ impl Engine {
         let mut idle: Vec<ItemId> = Vec::new();
         for (item, node) in &mut self.nodes {
             let playing = node.layers().keys().any(&should);
-            if playing && !matches!(node, Node::Image(_)) && node.problem().is_none() {
+            // Video and Web startup can still be preparing their first frame.
+            // GIF/Scene count only after their actual resume/start below.
+            if playing && matches!(node, Node::Video(_) | Node::Page(_)) && node.problem().is_none() {
                 playing_count += 1;
             }
             match node {
@@ -568,9 +937,16 @@ impl Engine {
                         gif.pause();
                     }
                     if gif.playing {
+                        playing_count += 1;
                         if !was {
                             resumed.push(*item);
                         }
+                    } else if playing && gif.is_static() && gif.problem().is_none() {
+                        // A single-frame GIF stays static even on the active desktop.
+                        resumed.push(*item);
+                    } else if gif.problem().is_some() {
+                        gif.release_frames();
+                        idle.push(*item);
                     } else if gif.cached_bytes() > 0 {
                         idle.push(*item);
                     }
@@ -581,6 +957,7 @@ impl Engine {
                     let volume = if muted { 0.0 } else { volume };
                     scene.apply(Pace { playing, speed, volume, manner: playback.scenes });
                     if scene.is_playing() {
+                        playing_count += 1;
                         if !was {
                             resumed.push(*item);
                         }
@@ -635,56 +1012,48 @@ impl Engine {
         if self.nodes.contains_key(&item) {
             return;
         }
-        if let Some(node) = self.build_node(item, library) {
+        let max_px = self.shown_px(item).unwrap_or_else(|| self.display.max_px());
+        if let Some(node) = self.build_node(item, library, max_px) {
+            if matches!(node, Node::Image(_) | Node::Gif(_)) {
+                self.picture_sizes.insert(item, max_px);
+            }
             self.nodes.insert(item, node);
         }
     }
 
-    fn build_node(&self, item: ItemId, library: &Library) -> Option<Node> {
+    /// Only actual decoder/reload/still opens need ownership checks;
+    /// never stat the source as part of the frame/playback loop.
+    fn media_source(&self, library: &Library, item: ItemId) -> Option<source::Source> {
         let entry = library.items.iter().find(|entry| entry.id == item)?;
-        let max_px = usize::try_from(self.display.max_px()).unwrap_or(0);
-        return match entry.kind {
-            ItemKind::Video => Some(Node::Video(VideoNode::new(self.mtm, item, &entry.path))),
-            ItemKind::Gif => GifNode::new(item, &entry.path, max_px).map(Node::Gif),
-            ItemKind::Image => ImageNode::new(&entry.path, self.display.max_px()).map(Node::Image),
-            ItemKind::Scene => Some(Node::Scene(Box::new(SceneNode::new(entry, self.scene_files.as_deref())))),
-            ItemKind::Web => Some(Node::Page(Box::new(PageNode::new(entry)))),
-        };
+        self.stills.source(entry, library.visibility(entry))
     }
 
-    pub fn rehome(&mut self, item: ItemId, library: &Library) {
-        self.unload.cancel(item);
-        if let Some(time) = self.unload.unloaded.get(&item).map(|unloaded| unloaded.time) {
-            self.reload_video(item, time, library);
-            return;
+    fn build_node(&self, item: ItemId, library: &Library, max_px: u32) -> Option<Node> {
+        if self.staging_unsupported() {
+            return None;
         }
-        let Some(node) = self.nodes.get_mut(&item) else { return };
-        if let Some(video) = node.video_mut() {
-            let time = video.current_time();
-            video.apply_playback(false, true, 0.0, 1.0);
-            self.reload_video(item, time, library);
-            return;
-        }
-        if matches!(node, Node::Scene(_) | Node::Page(_)) {
-            let entry = library.items.iter().find(|entry| entry.id == item);
-            match (node, entry) {
-                (Node::Scene(scene), Some(entry)) => scene.set_path(&entry.path),
-                (Node::Page(page), Some(entry)) => page.set_path(&entry.path),
-                _ => {}
+        let entry = library.items.iter().find(|entry| entry.id == item)?;
+        let source = self.media_source(library, item)?;
+        let path = source.path_str()?;
+        match entry.kind {
+            ItemKind::Video => VideoNode::new(self.mtm, item, path).map(Node::Video),
+            ItemKind::Gif => GifNode::new(item, path, usize::try_from(max_px).unwrap_or(0)).map(Node::Gif),
+            ItemKind::Image => ImageNode::new(path, max_px).map(Node::Image),
+            ItemKind::Scene | ItemKind::Web => {
+                let mut canonical = entry.clone();
+                path.clone_into(&mut canonical.path);
+                if entry.kind == ItemKind::Scene {
+                    Some(Node::Scene(Box::new(SceneNode::new(&canonical, self.scene_files.as_deref(), source))))
+                } else {
+                    Some(Node::Page(Box::new(PageNode::new(&canonical, source))))
+                }
             }
-            return;
         }
-        let keys: Vec<SurfaceKey> = node.layers().keys().cloned().collect();
-        let Some(fresh) = self.build_node(item, library) else { return };
-        layer::without_actions(|| {
-            let Some(mut old) = self.nodes.insert(item, fresh) else { return };
-            for key in &keys {
-                self.attach(item, key);
-            }
-            self.apply_frames(library);
-            old.layers_mut().clear();
-        });
     }
+}
+
+fn contains_protected_material(library: &Library, mut retained: impl Iterator<Item = ItemId>) -> bool {
+    retained.any(|id| library.items.iter().find(|item| item.id == id).is_none_or(|item| library.is_private(item)))
 }
 
 fn levels(library: &Library, playback: &Playback, item: ItemId) -> (f32, f32, bool) {
@@ -713,11 +1082,38 @@ mod tests {
     }
 
     #[test]
+    fn cached_protected_material_includes_outgoing_and_unknown_items() {
+        let mut library = Library::default();
+        let public = ItemId::new_v4();
+        let hidden = ItemId::new_v4();
+        let unknown = ItemId::new_v4();
+        let vault = library.create_folder("Vault".into());
+        library.set_folder_flags(vault, Some(true), None);
+        for (id, folder) in [(public, None), (hidden, Some(vault))] {
+            let item: Item = serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "image", "path": "/fixture.png", "title": "fixture",
+                "added_at": "1970-01-01T00:00:00Z", "folder": folder
+            }))
+            .expect("fixture item");
+            library.items.push(item);
+        }
+        assert!(!contains_protected_material(&library, std::iter::empty()));
+        assert!(!contains_protected_material(&library, [public].into_iter()));
+        assert!(contains_protected_material(&library, [public, hidden].into_iter()));
+        assert!(contains_protected_material(&library, [public, unknown].into_iter()));
+        library.items.retain(|item| item.id != hidden);
+        assert!(contains_protected_material(&library, [public, hidden].into_iter()));
+    }
+
+    #[test]
     fn item_geometry_reads_mode_map() {
         let mut item = Item {
             id: ItemId::nil(),
             kind: ItemKind::Video,
             path: "/a.mp4".into(),
+            storage: crate::model::MediaStorage::Managed,
+            media_revision: None,
+            availability: crate::model::Availability::Unknown,
             title: "a".into(),
             added_at: jiff::Timestamp::UNIX_EPOCH,
             folder: None,

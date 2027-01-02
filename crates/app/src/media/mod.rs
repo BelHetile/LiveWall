@@ -4,8 +4,10 @@ pub mod ffmpeg;
 pub mod optimize;
 pub mod orient;
 pub mod plan;
+pub(crate) mod privacy_transaction;
 pub mod probe;
 pub mod thumb;
+pub(crate) mod transaction;
 
 use std::sync::OnceLock;
 

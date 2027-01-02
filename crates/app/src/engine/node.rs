@@ -127,9 +127,10 @@ impl Node {
     pub fn problem(&self) -> Option<&str> {
         return match self {
             Self::Video(node) => node.problem(),
+            Self::Gif(node) => node.problem(),
             Self::Scene(node) => node.problem(),
             Self::Page(node) => node.problem(),
-            _ => None,
+            Self::Image(_) => None,
         };
     }
 

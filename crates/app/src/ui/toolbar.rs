@@ -13,7 +13,7 @@ use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
 
 use crate::ui::palette::Look;
-use crate::ui::state::{Filter, KINDS, Scope, Sort, desktop_name};
+use crate::ui::state::{Filter, KINDS, Scope, ScopeTicket, Sort, desktop_name};
 use crate::ui::view::Library;
 use crate::ui::widgets;
 
@@ -62,6 +62,7 @@ pub struct Toolbar {
     pub layout: Retained<NSToolbarItemGroup>,
     pub search: Retained<NSSearchField>,
     sort: Retained<NSMenuToolbarItem>,
+    menu_revision: super::revisions::Revision<(Sort, Option<crate::model::ItemKind>, crate::model::Language)>,
     add: Retained<NSButton>,
     add_menu: Retained<NSMenu>,
     _delegate: Retained<ToolbarDelegate>,
@@ -126,20 +127,35 @@ impl Toolbar {
         toolbar.setAllowsUserCustomization(false);
         toolbar.setAllowsDisplayModeCustomization(false);
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
-        return Self { bar: toolbar, layout, search, sort, add, add_menu: add_menu(mtm, target), _delegate: delegate };
+        return Self {
+            bar: toolbar,
+            layout,
+            search,
+            sort,
+            menu_revision: super::revisions::Revision::default(),
+            add,
+            add_menu: add_menu(mtm, target),
+            _delegate: delegate,
+        };
     }
 
     pub fn sync(&self, mtm: MainThreadMarker, filter: &Filter, look: &Look, target: &AnyObject) {
-        self.sort.setMenu(&sort_menu(mtm, filter, target));
-        self.layout.setSelectedIndex(isize::from(filter.list));
+        self.menu_revision.changed((filter.sort, filter.kind, crate::i18n::active()), || {
+            self.sort.setMenu(&sort_menu(mtm, filter, target));
+        });
+        self.layout.setSelectedIndex(isize::from(filter.list || filter.playlist.is_some()));
         widgets::prominent(&self.add, &look.colors);
     }
 
     // Sorting, the layout and the search are about the library; other pages have nothing to sort.
-    pub fn enable(&self, library: bool) {
-        self.sort.setEnabled(library);
-        self.layout.setEnabled(library);
+    pub fn enable(&self, library: bool, playlist: bool) {
+        self.sort.setEnabled(library && !playlist);
+        self.layout.setEnabled(library && !playlist);
         self.search.setEnabled(library);
+    }
+
+    pub fn set_add_enabled(&self, enabled: bool) {
+        self.add.setEnabled(enabled);
     }
 
     pub fn keep_toggles_visible(&self) {
@@ -230,6 +246,33 @@ fn menu(mtm: MainThreadMarker, items: &[Retained<NSMenuItem>]) -> Retained<NSMen
     return menu;
 }
 
+fn bind_scope(item: &NSMenuItem, scope: Scope, library: &Library) {
+    if let Some(ticket) = library.scope_ticket(scope).and_then(|ticket| serde_json::to_string(&ticket).ok()) {
+        unsafe { item.setRepresentedObject(Some(&widgets::raw(&ticket))) };
+    } else {
+        item.setEnabled(false);
+        item.setToolTip(Some(&widgets::ns("macOS does not name this desktop now. Choose Default Wallpaper.")));
+    }
+}
+
+pub(super) fn scope_ticket_choice(item: &NSMenuItem, library: &Library) -> Option<ScopeTicket> {
+    let payload = item.representedObject()?.downcast::<NSString>().ok()?;
+    let ticket = serde_json::from_str::<ScopeTicket>(&payload.to_string()).ok()?;
+    library.resolve_scope_ticket(&ticket)?;
+    Some(ticket)
+}
+
+pub(super) fn scope_choice(item: &NSMenuItem, library: &Library) -> Option<Scope> {
+    let ticket = scope_ticket_choice(item, library)?;
+    library.resolve_scope_ticket(&ticket)
+}
+
+pub(super) type ScopeKey =
+    (Scope, usize, Vec<String>, Option<super::state::PrimaryScopeTicket>, crate::model::Language);
+pub(super) fn scope_key(library: &Library, scope: Scope) -> ScopeKey {
+    (scope, library.desktops, library.spaces.clone(), library.primary_ticket.clone(), crate::i18n::active())
+}
+
 pub fn scope_menu(
     mtm: MainThreadMarker,
     library: &Library,
@@ -238,14 +281,14 @@ pub fn scope_menu(
     action: Sel,
     target: &AnyObject,
 ) -> Retained<NSMenu> {
-    let mut items = vec![
-        title_entry(mtm, title, "display"),
-        entry(mtm, "All Desktops", action, Scope::All.tag(), current == Scope::All, target),
-        separator(mtm),
-    ];
+    let all = entry(mtm, "Default Wallpaper", action, Scope::All.tag(), current == Scope::All, target);
+    bind_scope(&all, Scope::All, library);
+    let mut items = vec![title_entry(mtm, title, "display"), all, separator(mtm)];
     for space in 0..library.desktops {
         let scope = Scope::Space(space);
-        items.push(entry(mtm, &desktop_name(space), action, scope.tag(), current == scope, target));
+        let item = entry(mtm, &desktop_name(space), action, scope.tag(), current == scope, target);
+        bind_scope(&item, scope, library);
+        items.push(item);
     }
     return menu(mtm, &items);
 }

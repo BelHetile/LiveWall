@@ -32,6 +32,8 @@ pub struct Slot {
 #[derive(Debug, Clone, Default)]
 pub struct Module {
     pub code: String,
+    pub(crate) projected_quad: bool,
+    pub(crate) uniform_pixels: bool,
     pub uniforms: Vec<Uniform>,
     pub uniform_size: usize,
     pub textures: Vec<String>,
@@ -83,12 +85,19 @@ struct Local {
     constant: Option<i64>,
 }
 
+struct Argument {
+    value: Value,
+    target: Option<Target>,
+    lines: Vec<String>,
+}
+
 pub struct Emitter<'a> {
     unit: &'a Unit,
     stage: Stage,
     scopes: Vec<HashMap<String, Local>>,
     lines: Vec<String>,
     counter: usize,
+    reads_position: bool,
     result: Type,
     wanted: Vec<usize>,
     done: BTreeMap<usize, String>,
@@ -109,6 +118,7 @@ pub fn run(unit: &Unit, stage: Stage, inputs: Option<&[Slot]>) -> Result<Module,
         scopes: Vec::new(),
         lines: Vec::new(),
         counter: 0,
+        reads_position: false,
         result: Type::Void,
         wanted: Vec::new(),
         done: BTreeMap::new(),
@@ -122,6 +132,79 @@ pub fn run(unit: &Unit, stage: Stage, inputs: Option<&[Slot]>) -> Result<Module,
         helpers: BTreeSet::new(),
     };
     return emitter.module(inputs);
+}
+
+#[cfg(test)]
+std::thread_local! { pub(super) static OVERLOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// Only certify the ordinary, unmodified projection. Custom vertex displacement must keep its full bounds.
+fn projected_quad(unit: &Unit, main: usize) -> bool {
+    fn named(node: &Node, name: &str) -> bool {
+        matches!(&node.expr, Expr::Name(found) if found == name)
+    }
+    fn position(node: &Node) -> bool {
+        let Expr::Construct(kind, items) = &node.expr else { return false };
+        let [attribute, w] = items.as_slice() else { return false };
+        kind.name == "vec4"
+            && kind.sizes.is_empty()
+            && named(attribute, "a_Position")
+            && matches!(w.expr, Expr::Integer(1) | Expr::Number(1.0))
+    }
+    fn root(node: &Node) -> Option<&str> {
+        match &node.expr {
+            Expr::Name(name) => Some(name),
+            Expr::Member(base, _) => root(base),
+            _ => None,
+        }
+    }
+    fn pure(node: &Node) -> bool {
+        match &node.expr {
+            Expr::Name(_) | Expr::Integer(_) | Expr::Number(_) | Expr::Bool(_) => true,
+            Expr::Unary(_, base) | Expr::Member(base, _) => pure(base),
+            Expr::Binary(_, left, right) | Expr::Index(left, right) => pure(left) && pure(right),
+            Expr::Construct(_, args) => args.iter().all(pure),
+            _ => false,
+        }
+    }
+    let declared = |name, storage, kind| {
+        let mut matches = unit.variables.iter().filter(|(_, variable)| variable.name == name);
+        matches.next().is_some_and(|(s, v)| *s == storage && v.kind.name == kind && v.kind.sizes.is_empty())
+            && matches.next().is_none()
+    };
+    if !unit.functions[main].parameters.is_empty()
+        || !declared("a_Position", Storage::Attribute, "vec3")
+        || !declared("g_ModelViewProjectionMatrix", Storage::Uniform, "mat4")
+        || unit.functions.iter().any(|function| function.name == "mul")
+    {
+        return false;
+    }
+    let mut placed = false;
+    for line in &unit.functions[main].body {
+        let Statement::Express(Node { expr: Expr::Assign(None, left, right), .. }) = line else { return false };
+        if named(left, "gl_Position") {
+            if placed {
+                return false;
+            }
+            placed = match &right.expr {
+                Expr::Call(name, args) if name == "mul" => {
+                    matches!(args.as_slice(), [p, m] if position(p) && named(m, "g_ModelViewProjectionMatrix"))
+                }
+                Expr::Binary("*", m, p) => named(m, "g_ModelViewProjectionMatrix") && position(p),
+                _ => false,
+            };
+            if !placed {
+                return false;
+            }
+        } else if !unit
+            .variables
+            .iter()
+            .any(|(storage, var)| *storage == Storage::Varying && root(left) == Some(var.name.as_str()))
+            || !pure(right)
+        {
+            return false;
+        }
+    }
+    placed
 }
 
 fn swizzle_letters(places: &[usize]) -> String {
@@ -191,7 +274,11 @@ impl Emitter<'_> {
             let code = self.function(index)?;
             functions.push_str(&code);
         }
-        let mut module = Module::default();
+        let mut module = Module {
+            projected_quad: self.stage == Stage::Vertex && projected_quad(self.unit, main),
+            uniform_pixels: self.stage == Stage::Fragment && self.varyings.is_empty() && !self.reads_position,
+            ..Module::default()
+        };
         let mut code = String::new();
         self.structures_code(&mut code)?;
         self.uniforms_code(&mut module, &mut code)?;
@@ -245,6 +332,9 @@ impl Emitter<'_> {
             let size = kind.uniform_size();
             module.uniforms.push(Uniform { name, kind, offset });
             offset = (offset + size).next_multiple_of(UNIFORM_ALIGNMENT);
+            if offset > 65_536 {
+                return Err(Error::Shader("the shader uniforms exceed 64 KiB".into()));
+            }
         }
         code.push_str("}\n@group(0) @binding(");
         code.push(if self.stage == Stage::Vertex { '0' } else { '1' });
@@ -458,6 +548,7 @@ impl Emitter<'_> {
             Some(kind) => kind,
             None => Type::Struct(name.name.clone()),
         };
+        let mut elements = 1_usize;
         for size in name.sizes.iter().rev() {
             let count = match size {
                 Some(size) => self.constant(size).ok_or_else(|| size.place.error("the array size is not constant"))?,
@@ -467,19 +558,32 @@ impl Emitter<'_> {
                 },
             };
             let count = usize::try_from(count).ok().filter(|count| (1..=4096).contains(count));
-            kind = Type::Array(Box::new(kind), count.ok_or_else(|| Error::Shader("a bad array size".to_string()))?);
+            let count = count.ok_or_else(|| Error::Shader("a bad array size".to_string()))?;
+            elements = elements
+                .checked_mul(count)
+                .filter(|n| *n <= 16_384)
+                .ok_or_else(|| Error::Shader("the shader array is too large".into()))?;
+            kind = Type::Array(Box::new(kind), count);
         }
         return Ok(kind);
     }
 
     fn constant(&self, node: &Node) -> Option<i64> {
+        return self.constant_at(node, 0, &mut HashMap::new());
+    }
+
+    fn constant_at(&self, node: &Node, depth: usize, known: &mut HashMap<String, Option<i64>>) -> Option<i64> {
+        if depth >= 64 {
+            return None;
+        }
+        let mut child = |node: &Node| self.constant_at(node, depth + 1, known);
         return match &node.expr {
             Expr::Integer(value) => Some(*value),
             #[allow(clippy::cast_possible_truncation)]
             Expr::Number(value) => Some(*value as i64),
-            Expr::Unary("-", value) => self.constant(value)?.checked_neg(),
+            Expr::Unary("-", value) => child(value)?.checked_neg(),
             Expr::Binary(symbol, left, right) => {
-                let (left, right) = (self.constant(left)?, self.constant(right)?);
+                let (left, right) = (child(left)?, child(right)?);
                 match *symbol {
                     "+" => left.checked_add(right),
                     "-" => left.checked_sub(right),
@@ -489,7 +593,7 @@ impl Emitter<'_> {
                     _ => None,
                 }
             }
-            Expr::Construct(_, items) if items.len() == 1 => self.constant(&items[0]),
+            Expr::Construct(_, items) if items.len() == 1 => child(&items[0]),
             Expr::Name(name) => {
                 if let Some(local) = self.local(name) {
                     return local.constant;
@@ -497,7 +601,15 @@ impl Emitter<'_> {
                 let found = self.unit.variables.iter().find(|(storage, variable)| {
                     return *storage == Storage::Global && variable.name == *name;
                 });
-                found.and_then(|(_, variable)| variable.value.as_ref()).and_then(|value| self.constant(value))
+                if let Some(value) = known.get(name) {
+                    return *value;
+                }
+                known.insert(name.clone(), None);
+                let result = found
+                    .and_then(|(_, variable)| variable.value.as_ref())
+                    .and_then(|value| self.constant_at(value, depth + 1, known));
+                known.insert(name.clone(), result);
+                result
             }
             _ => None,
         };
@@ -691,6 +803,10 @@ impl Emitter<'_> {
             let value = self.value(node)?;
             return convert(value, kind, &node.place);
         };
+        return self.initial_list(items, kind, &node.place);
+    }
+
+    fn initial_list(&mut self, items: &[Node], kind: &Type, place: &Place) -> Result<Value, Error> {
         if let Type::Array(item, count) = kind {
             let mut list = Vec::new();
             for index in 0..*count {
@@ -715,7 +831,7 @@ impl Emitter<'_> {
         for node in items {
             values.push(self.value(node)?);
         }
-        return construct(kind, values, &node.place);
+        return construct(kind, values, place);
     }
 
     fn effect(&mut self, node: &Node) -> Result<(), Error> {
@@ -896,7 +1012,10 @@ impl Emitter<'_> {
             return Ok(Value::new(local.code.clone(), local.kind.clone()));
         }
         match name {
-            "gl_Position" | "gl_FragCoord" => return Ok(Value::new("V_position".to_string(), vector(4))),
+            "gl_Position" | "gl_FragCoord" => {
+                self.reads_position = true;
+                return Ok(Value::new("V_position".to_string(), vector(4)));
+            }
             "gl_FragColor" => return Ok(Value::new("V_color".to_string(), vector(4))),
             _ => {}
         }
@@ -990,11 +1109,10 @@ impl Emitter<'_> {
                 return Ok(value);
             }
             Expr::Construct(name, arguments) => {
-                let list = Node { expr: Expr::List(arguments.clone()), place: place.clone() };
-                let kind = self.resolve(name, Some(&list))?;
+                let kind = self.resolve(name, Some(node))?;
                 self.note(&kind);
                 if matches!(kind, Type::Array(..) | Type::Struct(_)) {
-                    return self.initial(&list, &kind);
+                    return self.initial_list(arguments, &kind, place);
                 }
                 let mut values = Vec::new();
                 for argument in arguments {
@@ -1107,8 +1225,8 @@ impl Emitter<'_> {
     }
 
     fn call(&mut self, name: &str, arguments: &[Node], place: &Place) -> Result<Value, Error> {
-        if let Some(index) = self.overload(name, arguments)? {
-            return self.invoke(index, arguments, place);
+        if let Some((index, prepared)) = self.overload(name, arguments)? {
+            return self.invoke(index, prepared, place);
         }
         let mut values = Vec::new();
         for argument in arguments {
@@ -1126,7 +1244,7 @@ impl Emitter<'_> {
         return builtin::call(self, name, values, place);
     }
 
-    fn overload(&mut self, name: &str, arguments: &[Node]) -> Result<Option<usize>, Error> {
+    fn overload(&mut self, name: &str, arguments: &[Node]) -> Result<Option<(usize, Vec<Argument>)>, Error> {
         let candidates: Vec<usize> = self
             .unit
             .functions
@@ -1135,35 +1253,42 @@ impl Emitter<'_> {
             .filter(|(_, function)| function.name == name && function.parameters.len() == arguments.len())
             .map(|(index, _)| index)
             .collect();
-        if candidates.len() < 2 {
-            return Ok(candidates.first().copied());
+        if candidates.is_empty() {
+            return Ok(None);
         }
-        let mut kinds = Vec::new();
-        for argument in arguments {
-            let counter = self.counter;
-            let mut kind = Type::Void;
-            self.captured(|emitter| {
-                kind = emitter.value(argument)?.kind;
-                return Ok(());
-            })?;
-            self.counter = counter;
-            kinds.push(kind);
+        let mut prepared = Vec::new();
+        for (slot, node) in arguments.iter().enumerate() {
+            let writes = candidates.iter().any(|index| self.unit.functions[*index].parameters[slot].writes);
+            let outer = std::mem::take(&mut self.lines);
+            let result = if writes {
+                self.target(node).map(|target| (target.load(), Some(target)))
+            } else {
+                self.value(node).map(|value| (value, None))
+            };
+            let lines = std::mem::replace(&mut self.lines, outer);
+            let (value, target) = result?;
+            prepared.push(Argument { value, target, lines });
         }
+        if candidates.len() == 1 {
+            return Ok(Some((candidates[0], prepared)));
+        }
+        #[cfg(test)]
+        OVERLOAD_CALLS.with(|count| count.set(count.get() + 1));
         let mut best: Option<(usize, usize)> = None;
         for index in candidates {
             let mut distance = 0;
-            for (parameter, given) in self.unit.functions[index].parameters.iter().zip(&kinds) {
+            for (parameter, argument) in self.unit.functions[index].parameters.iter().zip(&prepared) {
                 let wanted = self.resolve(&parameter.kind, None)?;
-                distance += mismatch(given, &wanted);
+                distance += mismatch(&argument.value.kind, &wanted);
             }
             if best.is_none_or(|(_, lowest)| distance <= lowest) {
                 best = Some((index, distance));
             }
         }
-        return Ok(best.map(|(index, _)| index));
+        return Ok(best.map(|(index, _)| (index, prepared)));
     }
 
-    fn invoke(&mut self, index: usize, arguments: &[Node], place: &Place) -> Result<Value, Error> {
+    fn invoke(&mut self, index: usize, arguments: Vec<Argument>, place: &Place) -> Result<Value, Error> {
         let unit = self.unit;
         let function = &unit.functions[index];
         let name = self.want(index);
@@ -1172,17 +1297,16 @@ impl Emitter<'_> {
         let mut list = Vec::new();
         let mut returned: Vec<(Target, String, Type)> = Vec::new();
         for (parameter, argument) in function.parameters.iter().zip(arguments) {
+            self.lines.extend(argument.lines);
             let kind = self.resolve(&parameter.kind, None)?;
             if !parameter.writes {
-                let value = self.value(argument)?;
-                let value = convert(value, &kind, place)?;
+                let value = convert(argument.value, &kind, place)?;
                 list.push(if kind == Type::Texture { format!("T_{0}, P_{0}", value.code) } else { value.code });
                 continue;
             }
-            let target = self.target(argument)?;
+            let target = argument.target.ok_or_else(|| place.error("a writable argument is needed"))?;
             let holder = self.fresh("r");
-            let current = target.load();
-            let current = convert(current, &kind, place)?;
+            let current = convert(argument.value, &kind, place)?;
             self.lines.push(format!("var {holder}: {kind} = {};", current.code));
             list.push(format!("&{holder}"));
             returned.push((target, holder, kind));

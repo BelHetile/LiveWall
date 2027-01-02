@@ -22,6 +22,9 @@ pub struct Signals {
 }
 
 pub fn snapshot(frame: rules::Rect, usable: rules::Rect, signals: Signals) -> rules::Snapshot {
+    if crate::staging_active() {
+        return synthetic_snapshot(frame, usable, signals);
+    }
     let windows = on_screen_windows();
     let own = own_pid();
     let candidates: Vec<rules::Rect> =
@@ -43,6 +46,25 @@ pub fn snapshot(frame: rules::Rect, usable: rules::Rect, signals: Signals) -> ru
         thermal_hot: signals.thermal_hot,
         low_power: signals.low_power,
     };
+}
+
+// Local rule model inputs only. No real window, foreground application,
+// running bundle, power or display information is inferred from this.
+fn synthetic_snapshot(frame: rules::Rect, usable: rules::Rect, signals: Signals) -> rules::Snapshot {
+    rules::Snapshot {
+        frame,
+        usable: coverage_area(frame, usable),
+        fullscreen: false,
+        coverage: 0.0,
+        frontmost: None,
+        running_apps: Vec::new(),
+        display_asleep: signals.display_asleep,
+        screen_locked: signals.screen_locked,
+        screensaver: signals.screensaver,
+        occluded: signals.occluded,
+        thermal_hot: signals.thermal_hot,
+        low_power: signals.low_power,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +109,9 @@ fn on_screen_windows() -> Vec<Window> {
 }
 
 pub fn layer(window: u32) -> Option<i64> {
+    if crate::staging_active() {
+        return None;
+    }
     let raw = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
     if raw.count() == 0 {
         return None;
@@ -209,6 +234,27 @@ mod tests {
 
     fn approx(a: f64, b: f64) -> bool {
         return (a - b).abs() < 1e-6;
+    }
+
+    #[test]
+    fn synthetic_rule_snapshot_uses_only_fixture_inputs_and_no_app_inventory() {
+        let frame = rect(0.0, 0.0, 100.0, 100.0);
+        let usable = rect(0.0, 10.0, 100.0, 90.0);
+        let signals = Signals {
+            display_asleep: false,
+            screen_locked: false,
+            screensaver: false,
+            occluded: true,
+            thermal_hot: false,
+            low_power: true,
+        };
+        let snapshot = synthetic_snapshot(frame, usable, signals);
+        assert_eq!(snapshot.frame, frame);
+        assert_eq!(snapshot.usable, usable);
+        assert!(!snapshot.fullscreen);
+        assert_eq!(snapshot.coverage.to_bits(), 0.0_f64.to_bits());
+        assert!(snapshot.frontmost.is_none() && snapshot.running_apps.is_empty());
+        assert!(snapshot.occluded && snapshot.low_power);
     }
 
     #[test]

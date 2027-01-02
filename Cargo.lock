@@ -701,10 +701,11 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "livewall"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "cc",
  "dispatch2",
  "jiff",
  "libc",
@@ -716,7 +717,6 @@ dependencies = [
  "objc2-app-kit",
  "objc2-av-foundation",
  "objc2-avf-audio",
- "objc2-color-sync",
  "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -729,6 +729,7 @@ dependencies = [
  "objc2-local-authentication",
  "objc2-metal",
  "objc2-quartz-core",
+ "objc2-security",
  "objc2-service-management",
  "objc2-video-toolbox",
  "objc2-web-kit",
@@ -748,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-core-tests"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "jiff",
  "livewall-proto",
@@ -762,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-proto"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "clap",
  "serde",
@@ -772,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-scene"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -791,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "livewall-workshop"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "flate2",
  "livewall-proto",
@@ -817,11 +818,13 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lwctl"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "clap",
+ "libc",
  "livewall-proto",
  "serde_json",
+ "socket2",
  "tempfile",
 ]
 
@@ -1010,15 +1013,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-color-sync"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465c2f4a492208698dd4c31aa47ca7947c2520f84051b19d1cdfc70263a55c41"
-dependencies = [
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "objc2-core-audio"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,6 +1054,7 @@ checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags 2.13.2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-io-surface",

@@ -67,6 +67,7 @@ pub struct Script {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
+    Retired,
     User(UserBinding),
     Script(Script),
     Animation(Track),
@@ -254,10 +255,61 @@ pub struct General {
     pub wind: Vec3,
 }
 
+// Script handles can outlive a layer. Store only live objects, and never recycle a handle for another layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Objects {
+    live: BTreeMap<usize, Object>,
+    next: usize,
+    last_id: i64,
+    pub(crate) revision: u64,
+}
+
+impl Objects {
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+    pub fn get(&self, index: usize) -> Option<&Object> {
+        self.live.get(&index)
+    }
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Object> {
+        self.live.get_mut(&index)
+    }
+    pub fn iter(&self) -> std::collections::btree_map::Values<'_, usize, Object> {
+        self.live.values()
+    }
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, &Object)> {
+        self.live.iter().map(|(index, object)| (*index, object))
+    }
+}
+
+impl<'a> IntoIterator for &'a Objects {
+    type Item = &'a Object;
+    type IntoIter = std::collections::btree_map::Values<'a, usize, Object>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl std::ops::Index<usize> for Objects {
+    type Output = Object;
+    fn index(&self, index: usize) -> &Object {
+        &self.live[&index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Objects {
+    fn index_mut(&mut self, index: usize) -> &mut Object {
+        self.live.get_mut(&index).expect("live layer")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub general: General,
-    pub objects: Vec<Object>,
+    pub objects: Objects,
     pub order: Vec<usize>,
     pub drivers: Vec<Driver>,
 }
@@ -854,42 +906,56 @@ impl Document {
             let object = reader.object(index, object);
             objects.push(object);
         }
-        let order = (0..objects.len()).collect();
+        let next = objects.len();
+        let order = (0..next).collect();
+        let last_id = objects.iter().map(|object| object.id).max().unwrap_or(0).max(0);
+        let objects = Objects { live: objects.into_iter().enumerate().collect(), next, last_id, revision: 0 };
         return Self { general, objects, order, drivers: reader.drivers };
     }
 
     pub fn position(&self, id: i64) -> Option<usize> {
-        return self.objects.iter().position(|object| object.id == id);
+        return self.objects.entries().find(|(_, object)| object.id == id).map(|(index, _)| index);
     }
 
     pub fn create(&mut self, note: &Value) -> Option<usize> {
-        let object = Reader { drivers: Vec::new() }.object(self.objects.len(), note);
+        let object = Reader { drivers: Vec::new() }.object(self.objects.next, note);
         return self.add(object);
     }
 
     pub fn add(&mut self, mut object: Object) -> Option<usize> {
-        if self.objects.len() >= MAX_OBJECTS {
+        if self.objects.len() >= MAX_OBJECTS || i32::try_from(self.objects.next).is_err() {
             return None;
         }
-        let index = self.objects.len();
-        object.id = self.objects.iter().map(|object| object.id).max().unwrap_or(0).max(0) + 1;
-        self.objects.push(object);
+        let index = self.objects.next;
+        object.id = self.objects.last_id.checked_add(1)?;
+        self.objects.last_id = object.id;
+        self.objects.next += 1;
+        self.objects.revision += 1;
+        self.objects.live.insert(index, object);
         self.order.push(index);
         return Some(index);
     }
 
     pub fn remove(&mut self, index: usize) -> bool {
-        let count = self.order.len();
+        if self.objects.live.remove(&index).is_none() {
+            return false;
+        }
+        // Driver indices are script handles. Drop their payloads without shifting other handles.
+        for driver in self.drivers.iter_mut().filter(|driver| driver.object == Some(index)) {
+            driver.source = Source::Retired;
+            driver.field = Field::Visible;
+            driver.start = Data::Flag(false);
+        }
+        self.objects.revision += 1;
         self.order.retain(|known| *known != index);
-        return self.order.len() < count;
+        return true;
     }
 
     pub fn sort(&mut self, index: usize, place: usize) -> bool {
-        let known = self.remove(index);
-        if known {
-            self.order.insert(place.min(self.order.len()), index);
-        }
-        return known;
+        let Some(old) = self.order.iter().position(|known| *known == index) else { return false };
+        self.order.remove(old);
+        self.order.insert(place.min(self.order.len()), index);
+        return true;
     }
 
     pub fn get(&self, object: Option<usize>, field: &Field) -> Option<Data> {
@@ -943,7 +1009,7 @@ impl Document {
         for (object, field, data) in moved {
             self.set(object, &field, &data);
         }
-        for object in &mut self.objects {
+        for object in self.objects.live.values_mut() {
             if let Content::Image(image) = &mut object.content {
                 image.film.advance(seconds);
                 image.layers.iter_mut().for_each(|layer| layer.clock.advance(seconds));
@@ -1090,6 +1156,11 @@ mod tests {
         assert_eq!(document.order, [0, 6, 1, 2, 3, 4, 5]);
         assert!(document.remove(added) && !document.remove(added));
         assert_eq!(document.order.len(), 6);
+        assert!(document.objects.get(added).is_none());
+        let next = document.create(&json!({"name":"replacement"})).unwrap();
+        assert_ne!(added, next);
+        assert!(document.get(Some(added), &Field::Name).is_none());
+        assert_eq!(document.objects.len(), 7);
     }
 
     #[test]

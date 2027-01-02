@@ -336,7 +336,13 @@ pub fn object<'js>(ctx: &Ctx<'js>, shared: &Shared) -> rquickjs::Result<Object<'
             let place = place.clamp(0.0, 1e6) as usize;
             at(index).is_some_and(|index| board.document.sort(index, place))
         };
-        destroy(board, index: i32) at(index).is_some_and(|index| board.document.remove(index));
+        destroy(board, index: i32) {
+            at(index).is_some_and(|index| {
+                board.watched.remove(&index);
+                board.hits.retain(|hit| hit.object != index);
+                board.document.remove(index)
+            })
+        };
         create(board, note: String, workshop: String) create(&mut board, &note, &workshop);
         duplicate(board, index: i32) duplicate(&mut board.document, index);
         canvas(board) {
@@ -351,11 +357,11 @@ pub fn object<'js>(ctx: &Ctx<'js>, shared: &Shared) -> rquickjs::Result<Object<'
             known
         };
         watch(board, index: i32) {
-            if let Some(index) = at(index) {
+            if let Some(index) = at(index).filter(|index| board.document.objects.get(*index).is_some()) {
                 board.watched.insert(index);
             }
         };
-        listen(board) board.listens = true;
+        listen(board, on: bool) board.listens = on;
         heard(board) board.levels.0.to_vec();
         note(board, text: String) board.note(text);
     }

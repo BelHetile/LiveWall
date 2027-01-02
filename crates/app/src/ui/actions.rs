@@ -1,9 +1,10 @@
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenuItem, NSMenuItemValidation,
-    NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow, NSWindowDelegate,
+    NSApplication, NSBeep, NSButton, NSControl, NSControlStateValueOn, NSEventType, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSPopUpButton, NSSearchField, NSSegmentedControl, NSSlider, NSSwitch, NSWindow,
+    NSWindowDelegate,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 use proto::{ApplyTarget, Geometry, HotkeyAction, Request};
@@ -11,6 +12,7 @@ use serde_json::json;
 
 use crate::app::{self, Event, post};
 use crate::model::ItemId;
+use crate::ui::inspector::input::same_inspector_target;
 use crate::ui::settings::{self, Change, Input};
 use crate::ui::state::{
     FolderChoice, FolderDestination, KINDS, Scope, Sort, TAG_DELETE_FOLDER, TAG_ICON_FOLDER, TAG_LOCK_FOLDER,
@@ -18,11 +20,10 @@ use crate::ui::state::{
 };
 use crate::ui::widgets::{self, NumberField, ns};
 use crate::ui::{
-    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, selected_id, selected_index, send, submit,
-    sync_inspector, toolbar, update, view,
+    UI, Ui, busy, commit, dialogs, inspector, later, patch, report, reveal, send, submit, sync_inspector, toolbar,
+    update, view,
 };
 
-const VOLUME_ON: f64 = 0.6;
 const MODE_NAMES: [&str; 3] = ["system", "light", "dark"];
 pub const PRIVACY_KEY: &str = "x";
 
@@ -36,8 +37,13 @@ define_class!(
     impl Actions {
         #[unsafe(method(scope:))]
         fn scope(&self, sender: &NSMenuItem) {
-            let scope = Scope::from_tag(sender.tag());
-            commit(|ui| ui.filter.scope = scope);
+            commit(|ui| {
+                if let Some(scope) = toolbar::scope_choice(sender, &ui.library) {
+                    ui.filter.scope = scope;
+                } else {
+                    report(&super::navigation::desktop_changed());
+                }
+            });
         }
 
         #[unsafe(method(folder:))]
@@ -50,6 +56,7 @@ define_class!(
         #[unsafe(method(folderLock:))]
         fn folder_lock(&self, sender: &NSMenuItem) {
             let tag = sender.tag();
+            if matches!(tag, TAG_LOCK_FOLDER | TAG_UNLOCK_FOLDER | super::state::TAG_HIDE_FOLDER) && super::staging_denied() { return; }
             let Some((id, lock)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
                 let index = ui.filter.folder?;
@@ -70,6 +77,7 @@ define_class!(
 
         #[unsafe(method(togglePrivacy:))]
         fn toggle_privacy(&self, _sender: Option<&AnyObject>) {
+    if super::staging_denied() { return; }
             submit(|app| {
                 if app.is_unlocked() {
                     app.lock();
@@ -84,6 +92,44 @@ define_class!(
         fn sort(&self, sender: &NSMenuItem) {
             let sort = Sort::ALL.get(tag_index(sender)).map_or(Sort::NameAscending, |(sort, _)| *sort);
             commit(|ui| ui.filter.sort = sort);
+        }
+
+        #[unsafe(method(tableHeader:))]
+        fn table_header(&self, sender: &NSButton) {
+            let command = UI.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let ui = slot.as_ref()?;
+                if !ui.seen || ui.pages.page != super::state::Page::Library { return None }
+                let column = ui.wall.header_column(sender)?;
+                match column {
+                    1 | 2 => Some(HeaderAction::Menu(table_filter_menu(self.mtm(), ui, column))),
+                    _ if ui.filter.playlist.is_some() => None,
+                    0 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::NameAscending { Sort::NameDescending } else { Sort::NameAscending })),
+                    3 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::Largest { Sort::Smallest } else { Sort::Largest })),
+                    4 => Some(HeaderAction::Sort(if ui.filter.sort == Sort::Newest { Sort::Oldest } else { Sort::Newest })),
+                    _ => None,
+                }
+            });
+            match command {
+                Some(HeaderAction::Sort(sort)) => commit(|ui| ui.filter.sort = sort),
+                Some(HeaderAction::Menu(menu)) => toolbar::drop_down(sender, &menu),
+                None => {}
+            }
+        }
+
+        #[unsafe(method(tableFolder:))]
+        fn table_folder(&self, sender: &NSMenuItem) {
+            let choice = widgets::menu_id(sender);
+            commit(|ui| {
+                if ui.pages.page != super::state::Page::Library || ui.filter.playlist.is_some() { return }
+                if sender.tag() == 0 && choice.is_none() {
+                    ui.filter.folder = None;
+                } else if let Some(index) = choice.and_then(|id| folder_position(&ui.library.folder_ids, id))
+                    && !ui.library.sealed(index)
+                {
+                    ui.filter.folder = Some(index);
+                }
+            });
         }
 
         #[unsafe(method(kind:))]
@@ -145,6 +191,7 @@ define_class!(
 
         #[unsafe(method(command:))]
         fn player_command(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
             if let Some(action) = usize::try_from(sender.tag()).ok().and_then(|i| HotkeyAction::ALL.get(i)).copied() {
                 post(Event::Hotkey(action));
             }
@@ -152,7 +199,25 @@ define_class!(
 
         #[unsafe(method(lockFollow:))]
         fn lock_follow(&self, _sender: Option<&AnyObject>) {
-            update(|ui, _| ui.lock_follow());
+            update(|ui, _| Ui::lock_follow_displayed(!ui.library.lock_explicit));
+        }
+
+        #[unsafe(method(lockFollowSetting:))]
+        fn lock_follow_setting(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let expected = match sender.tag() { 1 => true, 0 => false, _ => return };
+                if app::with(|app| app.lock_image_revision().0.is_none()) != Some(expected) {
+                    ui.sync_settings();
+                    report(&proto::Response::err(proto::ErrorCode::Invalid, "Lock screen selection changed; try again."));
+                    return;
+                }
+                Ui::lock_follow();
+            });
+        }
+
+        #[unsafe(method(retrySave:))]
+        fn retry_save(&self, _sender: Option<&AnyObject>) {
+            submit(|app| Some(app.dispatch(&Request::PersistenceRetry)));
         }
 
         #[unsafe(method(leaveStage:))]
@@ -169,10 +234,12 @@ define_class!(
 
         #[unsafe(method(deskChange:))]
         fn desk_change(&self, sender: &NSButton) {
-            use super::view::Target;
-            let target = Target::from_tag(sender.tag());
             let mut menu = None;
-            update(|ui, mtm| menu = Some(ui.desk_menu(mtm, target)));
+            update(|ui, mtm| {
+                if let Some(intent) = ui.pages.desks.intent_for(sender, false) {
+                    menu = Some(ui.desk_menu(mtm, intent));
+                }
+            });
             if let Some(menu) = menu {
                 toolbar::drop_down(sender, &menu);
                 update(|ui, _| ui.desk_choices = None);
@@ -184,19 +251,23 @@ define_class!(
             let Ok(index) = usize::try_from(sender.tag()) else { return };
             update(|ui, _| {
                 if let Some((target, choices)) = &ui.desk_choices && let Some(id) = choices.get(index) {
-                    ui.put(*id, *target);
+                    ui.put(*id, target.clone());
                 }
             });
         }
 
         #[unsafe(method(deskReset:))]
         fn desk_reset(&self, sender: &NSButton) {
-            let target = view::Target::from_tag(sender.tag());
-            update(|ui, _| ui.change_desk(None, target));
+            update(|ui, _| {
+                if let Some(intent) = ui.pages.desks.intent_for(sender, true) {
+                    ui.change_desk(None, intent);
+                }
+            });
         }
 
         #[unsafe(method(folderAt:))]
         fn folder_at(&self, sender: &NSMenuItem) {
+            if matches!(sender.tag(), TAG_LOCK_FOLDER | TAG_UNLOCK_FOLDER | super::state::TAG_HIDE_FOLDER) && super::staging_denied() { return; }
             let Some(id) = widgets::menu_id(sender) else { return };
             let Some((lock, sealed)) = UI.with_borrow(|slot| {
                 let ui = slot.as_ref()?;
@@ -241,9 +312,19 @@ define_class!(
                 let slot = slot.try_borrow().ok()?;
                 let ui = slot.as_ref()?;
                 let id = ui.inspector.folder_control_item(sender)?;
-                (inspector_target(ui) == Some(id)).then_some(id)
+                if inspector_target(ui) != Some(id) { return None }
+                let item = ui.library.items.get(ui.library.position(id)?)?;
+                FolderChoice::current(id, item.folder, &ui.library.folder_ids)
             });
-            if current == Some(choice.item) {
+            let Some(current) = current.filter(|current| current.item == choice.item) else { return };
+            // NSPopUpButton changes its selection before sending the action.
+            // Restore the actual membership until a checked operation commits.
+            let Some(actual) = sender.itemArray().iter().find(|entry| widgets::folder_choice(entry) == Some(current)) else {
+                super::changed();
+                return;
+            };
+            sender.selectItem(Some(&actual));
+            if choice != current {
                 move_choice(self.mtm(), choice);
             }
         }
@@ -270,15 +351,23 @@ define_class!(
         }
 
         #[unsafe(method(delete:))]
-        fn delete(&self, _sender: Option<&AnyObject>) {
-            dialogs::confirm_delete(self.mtm(), None);
+        fn delete(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
+                super::library_actions::confirm_remove(self.mtm(), id);
+            }
         }
     }
 
     impl Actions {
         #[unsafe(method(showWorkshop:))]
         fn show_workshop(&self, _sender: Option<&AnyObject>) {
-            later(Ui::show_workshop);
+            super::opening(Ui::show_workshop);
+        }
+
+        #[unsafe(method(workshopMature:))]
+        fn workshop_mature(&self, sender: &NSButton) {
+            let mature = sender.state() == NSControlStateValueOn;
+            patch(json!({ "workshop_show_mature_results": mature }));
         }
 
         #[unsafe(method(workshopSearch:))]
@@ -320,6 +409,14 @@ define_class!(
             });
         }
 
+        #[unsafe(method(stopDownloads:))]
+        fn stop_downloads(&self, _sender: Option<&AnyObject>) {
+            submit(|app| {
+                app.stop_downloads();
+                return None;
+            });
+        }
+
         #[unsafe(method(sceneFiles:))]
         fn scene_files(&self, _sender: Option<&AnyObject>) {
             submit(|app| {
@@ -347,11 +444,10 @@ define_class!(
                 same_inspector_target(inspector_target(ui), item).then_some((item, name, value))
             });
             if let Some((item, name, value)) = captured {
-                later(move |ui, _| {
-                    if same_inspector_target(inspector_target(ui), item) {
-                        let answer = app::with(|app| app.set_property(item, &name, Some(value)));
-                        if let Some(Err(response)) = answer { report(&response); }
-                    }
+                // The click that ends the typing may have chosen another wallpaper by then.
+                later(move |_, _| {
+                    let answer = app::with(|app| app.set_property(item, &name, Some(value)));
+                    if let Some(Err(response)) = answer { report(&response); }
                 });
             }
         }
@@ -389,13 +485,105 @@ define_class!(
             }
         }
 
+        #[unsafe(method(newPlaylist:))]
+        fn new_playlist(&self, _sender: Option<&AnyObject>) {
+            super::playlists::create(self.mtm(), None);
+        }
+
+        #[unsafe(method(newPlaylistWithItem:))]
+        fn new_playlist_with_item(&self, sender: &NSMenuItem) {
+            if let Some(id) = widgets::menu_id(sender) {
+                super::playlists::create(self.mtm(), Some(id));
+            }
+        }
+
+        #[unsafe(method(libraryItemAction:))]
+        fn library_item_action(&self, sender: &NSMenuItem) {
+            super::library_actions::handle(self.mtm(), sender);
+        }
+
+        #[unsafe(method(showScopedReset:))]
+        fn show_scoped_reset(&self, sender: &NSButton) {
+            super::direct_assignment::show_reset_menu(sender);
+        }
+
+        #[unsafe(method(resetScopedWallpaper:))]
+        fn reset_scoped_wallpaper(&self, sender: &NSMenuItem) {
+            super::direct_assignment::reset(self.mtm(), sender);
+        }
+
+        #[unsafe(method(copyAddedFiles:))]
+        fn copy_added_files(&self, sender: &NSSwitch) { super::storage_ui::copy_mode(self.mtm(), sender); }
+
+        #[unsafe(method(chooseStorage:))]
+        fn choose_storage(&self, _sender: &NSButton) { super::storage_ui::choose_storage(self.mtm()); }
+        #[unsafe(method(reviewStorage:))]
+        fn review_storage(&self, _sender: &NSButton) { super::storage_ui::review_storage(self.mtm()); }
+        #[unsafe(method(cancelStorage:))]
+        fn cancel_storage(&self, _sender: &NSButton) { super::storage_ui::cancel_storage(); }
+        #[unsafe(method(finishStorage:))]
+        fn finish_storage(&self, _sender: &NSButton) { super::storage_ui::finish_storage(self.mtm()); }
+        #[unsafe(method(storageReferenceAction:))]
+        fn storage_reference(&self, sender: &NSButton) { super::storage_ui::reference_button(self.mtm(), sender); }
+
+        #[unsafe(method(playlistAction:))]
+        fn playlist_action(&self, sender: &NSMenuItem) {
+            super::playlists::handle(self.mtm(), sender);
+        }
+
+        #[unsafe(method(addPlaylistMember:))]
+        fn add_playlist_member(&self, _sender: &NSButton) {
+            super::playlists::add_wallpaper(self.mtm());
+        }
+
+        #[unsafe(method(assignPlaylistMenu:))]
+        fn assign_playlist_menu(&self, sender: &NSButton) {
+            super::playlists::show_assignments(sender);
+        }
+
+        #[unsafe(method(stopPlaylist:))]
+        fn stop_playlist(&self, _sender: &NSButton) {
+            super::playlists::stop_selected();
+        }
+
+        #[unsafe(method(calendarDay:))]
+        fn calendar_day(&self, sender: &NSButton) {
+            super::calendar::day_menu(sender);
+        }
+
+        #[unsafe(method(calendarDayChoice:))]
+        fn calendar_day_choice(&self, sender: &NSMenuItem) {
+            super::calendar::day_choice(sender);
+        }
+
+        #[unsafe(method(editPlaylist:))]
+        fn edit_playlist(&self, _sender: &NSButton) {
+            super::playlists::edit_selected(self.mtm());
+        }
+
+        #[unsafe(method(showPlaylistActions:))]
+        fn show_playlist_actions(&self, button: &NSButton) {
+            super::playlists::show_menu(button);
+        }
+
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: Option<&AnyObject>) {
-            update(|ui, mtm| ui.show_settings(mtm, None));
+            super::open_settings();
+        }
+
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            super::updates::check(self.mtm());
+        }
+
+        #[unsafe(method(automaticUpdateChecks:))]
+        fn automatic_update_checks(&self, sender: &NSSwitch) {
+            super::updates::toggle(self.mtm(), sender);
         }
 
         #[unsafe(method(listen:))]
         fn listen(&self, _sender: Option<&AnyObject>) {
+    if super::staging_denied() { return; }
             update(|ui, _| {
                 if let Some(item) = ui.selected.and_then(|index| ui.library.items.get(index)) {
                     ui.inspector.toggle_listen(item);
@@ -427,20 +615,22 @@ define_class!(
         #[unsafe(method(settingTyped:))]
         fn setting_typed(&self, sender: &NumberField) {
             let tag = sender.tag();
-            if let Some(value) = sender.value().filter(|_| !busy()) {
-                later(move |ui, mtm| {
-                    let value = ui.settings(mtm).typed(tag, value);
-                    configure(tag, &Input::Number(value));
+            let value = sender.value();
+            if !busy() {
+                later(move |ui, mtm| match value {
+                    Some(value) => {
+                        let value = ui.settings(mtm).typed(tag, value);
+                        configure(tag, &Input::Number(value));
+                    }
+                    None => ui.sync_settings(),
                 });
             }
         }
 
         #[unsafe(method(restoreShortcuts:))]
         fn restore_shortcuts(&self, _sender: Option<&AnyObject>) {
-            submit(|app| {
-                app.restore_hotkeys();
-                return None;
-            });
+    if super::staging_denied() { return; }
+            submit(|app| Some(app.restore_hotkeys()));
         }
 
         #[unsafe(method(mode:))]
@@ -462,6 +652,7 @@ define_class!(
 
         #[unsafe(method(hotkeyScope:))]
         fn hotkey_scope(&self, sender: &NSPopUpButton) {
+    if super::staging_denied() { return; }
             let scope = inspector::scope_at(sender.indexOfSelectedItem());
             let Some((id, combo)) = UI.with_borrow(|ui| {
                 let ui = ui.as_ref()?;
@@ -484,8 +675,10 @@ define_class!(
 
         #[unsafe(method(removeIcon:))]
         fn remove_icon(&self, sender: &NSMenuItem) {
-            if let Some(icon) = dialogs::picked(sender.tag()) {
-                app::with(|app| app.remove_icon(&icon));
+            if let Some(icon) = dialogs::picked(sender.tag())
+                && let Some(response) = app::with(|app| app.remove_icon(&icon))
+            {
+                super::report(&response);
             }
             NSApplication::sharedApplication(self.mtm()).stopModalWithCode(dialogs::REOPEN_RESPONSE);
         }
@@ -529,7 +722,16 @@ define_class!(
 
         #[unsafe(method(applyTo:))]
         fn apply_to(&self, sender: &NSMenuItem) {
-            place(selected_index(), Scope::from_tag(sender.tag()));
+            if super::staging_denied() { return; }
+            update(|ui, _| {
+                let Some(ticket) = toolbar::scope_ticket_choice(sender, &ui.library) else {
+                    report(&super::navigation::desktop_changed()); return;
+                };
+                let Some(scope) = ui.library.resolve_scope_ticket(&ticket) else { return; };
+                let Some(index) = ui.selected else { return; };
+                ui.filter.scope = scope;
+                assign_ticket(ui, &ticket, index);
+            });
         }
 
         #[unsafe(method(reveal:))]
@@ -537,6 +739,25 @@ define_class!(
             if let Ok(index) = usize::try_from(sender.tag()) {
                 reveal(index);
             }
+        }
+
+        #[unsafe(method(setBoth:))]
+        fn set_both(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
+            update(|ui, _| {
+                let Some(id) = ui.inspector.both_item(sender) else { return };
+                if inspector_target(ui) != Some(id) { return }
+                let Some(item) = ui.library.position(id).and_then(|index| ui.library.items.get(index)) else { return };
+                let (target, everywhere) = match ui.inspector.target.unwrap_or(ui.filter.scope) {
+                    Scope::All => (ApplyTarget::Default, true),
+                    Scope::Space(index) => {
+                        let Some(space) = ui.library.spaces.get(index).cloned() else { return };
+                        (ApplyTarget::Space { space }, false)
+                    }
+                };
+                if let Some(response) = app::with(|app| app.apply_both_checked(id, &target, everywhere, None,
+                    item.path.to_str(), item.changed_at(), None)) { report(&response); }
+            });
         }
 
         #[unsafe(method(setLock:))]
@@ -549,8 +770,101 @@ define_class!(
             lock(true);
         }
 
+        #[unsafe(method(inspectorTab:))]
+        fn inspector_tab(&self, sender: &NSSegmentedControl) {
+            update(|ui, _| {
+                let Some(id) = inspector_target(ui) else { return };
+                let Some(item) = ui.library.position(id).and_then(|index| ui.library.items.get(index)) else { return };
+                ui.inspector.switch_tab(sender, &ui.library, item);
+            });
+        }
+
+        #[unsafe(method(lockScrub:))]
+        fn lock_scrub(&self, sender: &NSSlider) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scrub(sender); } });
+        }
+
+        #[unsafe(method(lockSample:))]
+        fn lock_sample(&self, sender: &NSButton) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_sample(sender); } });
+        }
+
+        #[unsafe(method(lockSceneTime:))]
+        fn lock_scene_time(&self, sender: &objc2_app_kit::NSTextField) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scene_time(sender); } });
+        }
+
+        #[unsafe(method(lockSceneGenerate:))]
+        fn lock_scene_generate(&self, sender: &NSButton) {
+            update(|ui, _| { if inspector_target(ui).is_some() { ui.inspector.lock_scene_generate(sender); } });
+        }
+
+        #[unsafe(method(lockApply:))]
+        fn lock_apply(&self, sender: &NSButton) {
+    if super::staging_denied() { return; }
+            update(|ui, _| {
+                let Some(choice) = ui.inspector.lock_choice(sender) else {
+                    if ui.inspector.lock_is_apply(sender) { dialogs::notice("Generate a still for this time first."); }
+                    return
+                };
+                if inspector_target(ui) != Some(choice.revision.id) { return }
+                if let Some(response) = app::with(|app| {
+                    if !choice.revision.still_visible(app) {
+                        return proto::Response::err(proto::ErrorCode::Invalid, "The wallpaper changed or is no longer available. Try again.");
+                    }
+                    app.set_lock_screen(Some(choice.revision.id), choice.time,
+                        choice.revision.path.to_str(), choice.revision.modified)
+                }) { report(&response); }
+            });
+        }
+
+        #[unsafe(method(lockOther:))]
+        fn lock_other(&self, sender: &NSButton) {
+            update(|ui, _| {
+                if inspector_target(ui).is_some() {
+                    ui.inspector.choose_lock_other(sender, &ui.window);
+                }
+            });
+        }
+
+        #[unsafe(method(replaceSystemWallpaper:))]
+        fn replace_system_wallpaper(&self, _sender: &NSButton) {
+            if !super::staging_denied() {
+                app::with(app::App::replace_macos_wallpaper);
+            }
+        }
+
+        #[unsafe(method(lockFollowSelected:))]
+        fn lock_follow_selected(&self, sender: &NSButton) {
+            update(|ui, _| {
+                if inspector_target(ui).is_none() || !ui.inspector.lock_follows(sender) { return }
+                Ui::lock_follow_displayed(false);
+            });
+        }
+
+        #[unsafe(method(resetAuthor:))]
+        fn reset_author(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(id) = ui.inspector.author_reset_item(sender) else { return };
+                if inspector_target(ui) == Some(id)
+                    && let Some(response) = app::with(|app| app.reset_author_properties(id))
+                { report(&response); }
+            });
+        }
+
+        #[unsafe(method(resetView:))]
+        fn reset_view(&self, sender: &NSButton) {
+            update(|ui, _| {
+                let Some(id) = ui.inspector.view_reset_item(sender) else { return };
+                if inspector_target(ui) == Some(id)
+                    && let Some(response) = app::with(|app| app.reset_view_properties(id))
+                { report(&response); }
+            });
+        }
+
         #[unsafe(method(run:))]
         fn run_command(&self, sender: &NSMenuItem) {
+    if super::staging_denied() { return; }
             if let Some(action) = HotkeyAction::ALL.get(tag_index(sender)) {
                 let action = *action;
                 submit(move |app| {
@@ -561,8 +875,8 @@ define_class!(
         }
 
         #[unsafe(method(resetSettings:))]
-        fn reset_settings(&self, _sender: Option<&AnyObject>) {
-            if let Some(id) = selected_id() {
+        fn reset_settings(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
                 submit(move |app| Some(app.reset_item(id)));
             }
         }
@@ -572,7 +886,7 @@ define_class!(
             let back = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>().map(NSMenuItem::tag).or_else(|| {
                 sender.downcast_ref::<NSButton>().map(|button| button.tag())
             })) == Some(inspector::ROTATE_LEFT);
-            if let Some(id) = selected_id() {
+            if let Some(id) = operation_item(sender) {
                 let request = Request::Rotate { id: id.to_string(), turns: if back { 3 } else { 1 } };
                 submit(move |app| {
                     app.submit(request);
@@ -582,8 +896,8 @@ define_class!(
         }
 
         #[unsafe(method(optimize:))]
-        fn optimize(&self, _sender: Option<&AnyObject>) {
-            if let Some(id) = selected_id() {
+        fn optimize(&self, sender: Option<&AnyObject>) {
+            if let Some(id) = operation_item(sender) {
                 let request = Request::Optimize { id: id.to_string() };
                 submit(move |app| Some(app.dispatch(&request)));
             }
@@ -606,7 +920,13 @@ define_class!(
         fn target(&self, sender: &NSMenuItem) {
             let tag = sender.tag();
             commit(|ui| {
-                ui.inspector.target = (tag != TAG_RESET).then(|| Scope::from_tag(tag));
+                if tag == TAG_RESET {
+                    ui.inspector.target = None;
+                } else if let Some(scope) = toolbar::scope_choice(sender, &ui.library) {
+                    ui.inspector.target = Some(scope);
+                } else {
+                    report(&super::navigation::desktop_changed());
+                }
             });
         }
 
@@ -616,16 +936,16 @@ define_class!(
         }
 
         #[unsafe(method(mute:))]
-        fn mute(&self, _sender: Option<&AnyObject>) {
+        fn mute(&self, sender: &NSButton) {
             update(|ui, _| {
-                let Some(item) = selected_item(ui) else {
-                    return;
-                };
+                let selected = inspector_target(ui);
+                let from = ui.inspector.view_button_item(sender);
+                let Some(item) = selected_item(ui) else { return };
                 let settings = &mut item.settings;
-                settings.muted = !settings.muted;
-                if !settings.muted && settings.volume <= 0.0 {
-                    settings.volume = VOLUME_ON;
-                }
+                let Some((muted, volume)) = inspector::input::toggle_mute(selected, from, settings.muted, settings.volume)
+                    else { return };
+                settings.muted = muted;
+                settings.volume = volume;
                 commit_item(item.id, Some(settings.volume), None, Some(settings.muted));
                 sync_inspector(ui);
             });
@@ -638,6 +958,8 @@ define_class!(
                 return;
             };
             update(|ui, _| {
+                let Some(id) = ui.inspector.fill_item(sender) else { return };
+                if inspector_target(ui) != Some(id) { return }
                 let Some(item) = selected_item(ui) else {
                     return;
                 };
@@ -659,7 +981,18 @@ define_class!(
     unsafe impl NSMenuItemValidation for Actions {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            validate(item)
+            if item.action() == Some(sel!(checkForUpdates:)) {
+                super::updates::menu_enabled(self.mtm(), item)
+            } else {
+                validate(item)
+            }
+        }
+    }
+
+    impl Actions {
+        #[unsafe(method(panesMoved:))]
+        fn panes_moved(&self, _notification: &NSNotification) {
+            later(Ui::inspector_moved);
         }
     }
 
@@ -674,8 +1007,9 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            widgets::close_color_panel(self.mtm());
             later(|ui, mtm| {
-                if ui.window.isVisible() {
+                if ui.window.isVisible() || ui.window.isMiniaturized() {
                     ui.watch(mtm);
                 } else {
                     ui.closed(mtm);
@@ -699,12 +1033,15 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResignKey:))]
-        fn window_did_resign_key(&self, _notification: &NSNotification) {
-            later(|ui, _| {
-                if let Some(settings) = &ui.settings {
-                    settings.window.makeFirstResponder(None);
-                }
-            });
+        fn window_did_resign_key(&self, notification: &NSNotification) {
+            let window = notification.object().and_then(|object| object.downcast::<NSWindow>().ok());
+            // A typed value does not wait for the window to come back.
+            if let Some(window) = window
+                && !busy()
+                && widgets::typing_in(&window).is_some()
+            {
+                window.makeFirstResponder(None);
+            }
         }
     }
 );
@@ -716,8 +1053,82 @@ impl Actions {
     }
 }
 
+enum HeaderAction {
+    Sort(Sort),
+    Menu(Retained<NSMenu>),
+}
+
+fn table_filter_menu(mtm: MainThreadMarker, ui: &Ui, column: isize) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let target: &AnyObject = &ui.actions;
+    if column == 1 {
+        for (index, (kind, title)) in KINDS.iter().enumerate() {
+            let entry = widgets::menu_item(
+                mtm,
+                title,
+                sel!(kind:),
+                Some(target),
+                isize::try_from(index).unwrap_or_default(),
+                None,
+            );
+            entry.setState(isize::from(ui.filter.kind == *kind));
+            menu.addItem(&entry);
+        }
+    } else {
+        let all = widgets::menu_item(mtm, "All Folders", sel!(tableFolder:), Some(target), 0, None);
+        all.setState(isize::from(ui.filter.folder.is_none()));
+        menu.addItem(&all);
+        for (index, id) in
+            ui.library.folder_ids.iter().copied().enumerate().filter(|(index, _)| !ui.library.sealed(*index))
+        {
+            let Some(title) = ui.library.folders.get(index) else { continue };
+            let entry = widgets::menu_item(mtm, "", sel!(tableFolder:), Some(target), 1, None);
+            entry.setTitle(&widgets::raw(title));
+            entry.setState(isize::from(ui.filter.folder == Some(index)));
+            widgets::bind_menu_id(&entry, id);
+            menu.addItem(&entry);
+        }
+    }
+    menu
+}
+
+/// Commands of the menu bar that do not need the library window. Their keys work while it has never been opened too.
+fn works_alone(action: Sel) -> bool {
+    [sel!(showSettings:), sel!(showWorkshop:), sel!(togglePrivacy:), sel!(download:), sel!(run:), sel!(quit:)]
+        .contains(&action)
+}
+
+/// Commands for the library itself, which may be closed while the settings are still open.
+fn needs_library(action: Sel) -> bool {
+    [
+        sel!(addFiles:),
+        sel!(folder:),
+        sel!(folderLock:),
+        sel!(newPlaylist:),
+        sel!(find:),
+        sel!(deselect:),
+        sel!(showGrid:),
+        sel!(showList:),
+        sel!(previewWallpaper:),
+        sel!(setWallpaper:),
+        sel!(setLock:),
+        sel!(lockFrame:),
+        sel!(resetSettings:),
+        sel!(rotate:),
+        sel!(delete:),
+    ]
+    .contains(&action)
+}
+
 fn validate(item: &NSMenuItem) -> bool {
     let action = item.action();
+    if !super::built() && !action.is_some_and(works_alone) {
+        return false;
+    }
+    if action.is_some_and(needs_library) && !super::library_open() {
+        return false;
+    }
     if action == Some(sel!(folderLock:)) && item.tag() == TAG_ICON_FOLDER {
         return UI.with(|ui| {
             ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.filter.folder.is_some()))
@@ -739,8 +1150,30 @@ fn validate(item: &NSMenuItem) -> bool {
         ]
         .contains(&action)
     }) {
-        let selected =
-            UI.with(|ui| ui.try_borrow().ok().is_some_and(|ui| ui.as_ref().is_some_and(|ui| ui.selected.is_some())));
+        let selected = UI.with(|slot| {
+            let Ok(slot) = slot.try_borrow() else { return false };
+            let Some(ui) = slot.as_ref() else { return false };
+            let Some(source) = ui.visible_selection(ui.selected).and_then(|index| ui.library.items.get(index)) else {
+                return false;
+            };
+            let available = || super::preview_geometry::source_matches(source);
+            match action {
+                Some(action) if [sel!(setWallpaper:), sel!(setLock:), sel!(applyTo:)].contains(&action) => {
+                    source.playable && available()
+                }
+                Some(action) if action == sel!(lockFrame:) => {
+                    source.kind == crate::model::ItemKind::Video && source.playable && available()
+                }
+                Some(action) if action == sel!(rotate:) => {
+                    !source.reference && source.kind.turns() && source.playable && available()
+                }
+                Some(action) if action == sel!(optimize:) => {
+                    !source.reference && source.optimizable && source.progress.is_none() && available()
+                }
+                Some(action) if [sel!(resetSettings:), sel!(previewWallpaper:)].contains(&action) => available(),
+                _ => true,
+            }
+        });
         if !selected {
             return false;
         }
@@ -767,11 +1200,14 @@ fn validate(item: &NSMenuItem) -> bool {
     if action != Some(sel!(togglePrivacy:)) {
         return true;
     }
-    if let Some((unlocked, guarded)) = UI.with(|slot| {
+    let shown = UI.with(|slot| {
         let slot = slot.try_borrow().ok()?;
         let library = &slot.as_ref()?.library;
         Some((library.unlocked, library.has_locked))
-    }) {
+    });
+    if let Some((unlocked, guarded)) =
+        shown.or_else(|| app::with(|app| (app.is_unlocked(), app.library().folders.iter().any(|folder| folder.locked))))
+    {
         item.setTitle(&ns(privacy_title(unlocked)));
         item.setKeyEquivalent(&ns(if unlocked { PRIVACY_KEY } else { "" }));
         item.setHidden(!guarded);
@@ -780,6 +1216,9 @@ fn validate(item: &NSMenuItem) -> bool {
 }
 
 fn unlock() {
+    if super::staging_denied() {
+        return;
+    }
     submit(|app| {
         app.request_unlock();
         return None;
@@ -799,7 +1238,13 @@ fn dragging(mtm: MainThreadMarker) -> bool {
 fn configure(tag: isize, input: &Input) {
     let request = match settings::change(tag, input) {
         Some(Change::Patch(patch)) => Request::SettingsSet { patch },
-        Some(Change::Login(enabled)) => Request::LoginItemSet { enabled },
+        Some(Change::Login(enabled)) => {
+            if super::staging_denied() {
+                later(|ui, _| ui.sync_settings());
+                return;
+            }
+            Request::LoginItemSet { enabled }
+        }
         None => return,
     };
     submit(move |app| Some(app.dispatch(&request)));
@@ -820,6 +1265,19 @@ fn commit_item(id: ItemId, volume: Option<f64>, speed: Option<f64>, muted: Optio
     });
 }
 
+fn operation_item(sender: Option<&AnyObject>) -> Option<ItemId> {
+    UI.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let ui = slot.as_ref()?;
+        if let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) {
+            inspector::input::bound_item(inspector_target(ui), ui.inspector.view_button_item(button))
+        } else {
+            let at = ui.visible_selection(ui.selected)?;
+            ui.library.items.get(at).map(|item| item.id)
+        }
+    })
+}
+
 fn inspector_target(ui: &Ui) -> Option<ItemId> {
     if !ui.seen || ui.pages.page != super::state::Page::Library {
         return None;
@@ -827,10 +1285,6 @@ fn inspector_target(ui: &Ui) -> Option<ItemId> {
     let index = ui.visible_selection(ui.selected)?;
     let selected = ui.library.items.get(index)?.id;
     return same_inspector_target(ui.inspector.displayed_item(), selected).then_some(selected);
-}
-
-fn same_inspector_target(current: Option<ItemId>, captured: ItemId) -> bool {
-    return current == Some(captured);
 }
 
 fn adjust(sender: &NSControl, value: f64, live: bool) {
@@ -842,7 +1296,7 @@ fn adjust(sender: &NSControl, value: f64, live: bool) {
     });
     let Some(captured) = captured else { return };
     let tag = sender.tag();
-    later(move |ui, _| {
+    update(move |ui, _| {
         if !same_inspector_target(inspector_target(ui), captured) {
             return;
         }
@@ -882,33 +1336,53 @@ fn adjust(sender: &NSControl, value: f64, live: bool) {
 }
 
 fn assign(ui: &Ui, scope: Scope, index: usize) {
+    let Some(ticket) = ui.library.scope_ticket(scope) else {
+        report(&super::navigation::desktop_changed());
+        return;
+    };
+    assign_ticket(ui, &ticket, index);
+}
+
+fn assign_ticket(ui: &Ui, ticket: &super::state::ScopeTicket, index: usize) {
     let Some(index) = ui.visible_selection(Some(index)) else {
         return;
     };
     let id = ui.library.items[index].id.to_string();
-    let response = match scope {
-        Scope::All => app::with(|app| app.apply(Some(&id), &ApplyTarget::Default, true, None)),
-        Scope::Space(space) => {
-            let Some(space) = ui.library.spaces.get(space).cloned() else {
-                return;
-            };
-            app::with(|app| app.apply(Some(&id), &ApplyTarget::Space { space }, false, None))
-        }
-    };
+    let response = app::with(|app| {
+        let epoch = app.persistence_epoch();
+        let Some((target, _)) = app.validate_scope_ticket(ticket) else {
+            return super::navigation::desktop_changed();
+        };
+        let response = app.apply(Some(&id), &target, false, None);
+        app.persistence_reply_since(epoch, response)
+    });
     if let Some(response) = response {
         report(&response);
     }
 }
 
 fn lock(frame: bool) {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| {
-        let Some(item) = ui.selected.and_then(|index| ui.library.items.get(index)) else {
+        let Some(item) = ui.visible_selection(ui.selected).and_then(|index| ui.library.items.get(index)) else {
             return;
         };
         let id = item.id;
         #[allow(clippy::cast_possible_truncation)]
-        let time = frame.then(|| ui.inspector.time()).flatten().map(|time| time as f32);
-        if let Some(response) = app::with(|app| app.set_lock(Some((id, time)))) {
+        let time = if frame {
+            if inspector_target(ui) != Some(id) {
+                return;
+            }
+            let Some(time) = ui.inspector.time() else { return };
+            Some(time as f32)
+        } else {
+            None
+        };
+        if let Some(response) =
+            app::with(|app| app.set_lock_screen(Some(id), time, item.path.to_str(), item.changed_at()))
+        {
             report(&response);
         }
     });
@@ -917,6 +1391,19 @@ fn lock(frame: bool) {
 fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
     if choice.destination == FolderDestination::NewFolder {
         dialogs::new_folder(mtm, Some(choice.item));
+        return;
+    }
+    let private_reference = UI.with_borrow(|slot| {
+        let Some(ui) = slot.as_ref() else { return false };
+        let Some(index) = ui.visible_selection(ui.library.position(choice.item)) else { return false };
+        let FolderDestination::Folder(id) = choice.destination else { return false };
+        let Some(folder) = folder_position(&ui.library.folder_ids, id) else { return false };
+        ui.library.items.get(index).is_some_and(|item| item.reference)
+            && ui.library.locks.get(folder).is_some_and(|lock| lock.locked)
+            && !ui.library.sealed(folder)
+    });
+    if private_reference {
+        super::storage_ui::managed_copy(mtm, choice.item, true);
         return;
     }
     update(|ui, _| {
@@ -934,11 +1421,15 @@ fn move_choice(mtm: MainThreadMarker, choice: FolderChoice) {
             }
             FolderDestination::NewFolder => return,
         };
-        send(&Request::LibraryMove { ids: vec![choice.item.to_string()], folder });
+        let request = Request::LibraryMove { ids: vec![choice.item.to_string()], folder };
+        submit(move |app| Some(app.dispatch(&request)));
     });
 }
 
 pub fn apply_selection() {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| {
         if let Some(index) = ui.selected {
             assign(ui, ui.inspector.target.unwrap_or(ui.filter.scope), index);
@@ -947,14 +1438,14 @@ pub fn apply_selection() {
 }
 
 pub fn place(item: Option<usize>, scope: Scope) {
+    if super::staging_denied() {
+        return;
+    }
     let valid = UI.with_borrow(|ui| {
         let Some(ui) = ui.as_ref() else {
             return false;
         };
-        return match scope {
-            Scope::All => true,
-            Scope::Space(space) => space < ui.library.desktops,
-        };
+        return ui.library.scope_ticket(scope).is_some();
     });
     let Some(item) = item.filter(|_| valid) else {
         NSBeep();
@@ -967,12 +1458,28 @@ pub fn place(item: Option<usize>, scope: Scope) {
 }
 
 pub fn apply(index: usize) {
+    if super::staging_denied() {
+        return;
+    }
     update(|ui, _| assign(ui, ui.filter.scope, index));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_layout_shortcuts_do_not_change_settings_behind_a_closed_window() {
+        for layout in [sel!(showGrid:), sel!(showList:)] {
+            assert!(needs_library(layout));
+            assert!(!works_alone(layout));
+        }
+        // Opening Settings or the Workshop is different from changing an unseen library view.
+        for open in [sel!(showSettings:), sel!(showWorkshop:)] {
+            assert!(!needs_library(open));
+            assert!(works_alone(open));
+        }
+    }
 
     #[test]
     fn queued_control_cannot_mutate_a_replacement_or_hidden_selection() {

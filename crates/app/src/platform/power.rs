@@ -18,6 +18,9 @@ unsafe extern "C" {
 }
 
 pub fn limited() -> bool {
+    if crate::staging_active() {
+        return true; // conservative synthetic fixture, not physical telemetry
+    }
     // UPS, a battery, or an unavailable reading all use the conservative target.
     let Some(snapshot) = (unsafe { IOPSCopyPowerSourcesInfo().map(|ptr| CFRetained::from_raw(ptr)) }) else {
         return true;
@@ -34,7 +37,14 @@ extern "C" fn changed(_context: *mut c_void) {
 pub struct PowerObserver(Option<CFRetained<CFRunLoopSource>>);
 
 impl PowerObserver {
+    pub(crate) const fn disabled() -> Self {
+        Self(None)
+    }
+
     pub fn install(_mtm: MainThreadMarker) -> Self {
+        if crate::staging_active() {
+            return Self::disabled();
+        }
         // Specifically subscribe to limited/unlimited changes, not periodic battery percentage updates.
         let source = unsafe {
             IOPSCreateLimitedPowerNotification(changed, std::ptr::null_mut()).map(|ptr| CFRetained::from_raw(ptr))

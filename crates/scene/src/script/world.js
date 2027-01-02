@@ -282,7 +282,21 @@ function world(host) {
     enumerateLayers: () => Array.from({ length: host.count() }, (_, index) => layerAt(host.nth(index))),
     getLayerIndex: layer => host.place(find(layer)),
     sortLayer: (layer, index) => host.sort(find(layer), index),
-    destroyLayer: layer => host.destroy(find(layer)),
+    destroyLayer(layer) {
+      const index = find(layer);
+      if (!host.destroy(index)) return false;
+      layers.delete(index);
+      moves = moves.filter(move => move.unit?.layer?.index !== index);
+      for (let i = buffers.length - 1; i >= 0; i--) {
+        if (buffers[i].unit?.layer?.index === index) buffers.splice(i, 1);
+      }
+      host.listen(buffers.length > 0);
+      inside.delete(index);
+      held?.delete(index);
+      for (const timer of timers) if (timer.unit?.layer?.index === index) timers.delete(timer);
+      for (const unit of units) if (unit.layer?.index === index) unit.retired = true;
+      return true;
+    },
     getInitialLayerConfig: layer => find(layer) < 0 ? null : JSON.parse(JSON.stringify(layerAt(find(layer)))),
     getActiveCamera: () => null,
     setActiveCamera: () => false,
@@ -367,8 +381,8 @@ function world(host) {
     registerAudioBuffers(resolution = 16) {
       const size = [16, 32, 64].includes(resolution) ? resolution : 16;
       const made = { left: new Float32Array(size), right: new Float32Array(size), average: new Float32Array(size) };
-      buffers.push(made);
-      host.listen();
+      buffers.push({ ...made, unit: current });
+      host.listen(true);
       return made;
     },
 
@@ -469,6 +483,7 @@ function world(host) {
   }
 
   function call(unit, name, ...values) {
+    if (unit.retired) return undefined;
     const work = unit.exports[name];
     return typeof work === "function" ? run(unit, name, work, ...values) : undefined;
   }
@@ -604,6 +619,7 @@ function world(host) {
   }
 
   function frame([step, clock, day, x, y, width, height, spotX, spotY, pressed], hits) {
+    for (let i = units.length - 1; i >= 0; i--) if (units[i].retired) units.splice(i, 1);
     const moved = state.place.x !== x || state.place.y !== y;
     Object.assign(state, { step, clock, day, place: new Vec3(x, y, 0), spot: new Vec2(spotX, spotY) });
     if (state.screen.x !== width || state.screen.y !== height) {

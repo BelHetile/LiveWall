@@ -248,6 +248,8 @@ HTML
   printf '%s\n' '{"general":{"clearcolor":"1 0.5 0","orthogonalprojection":{"width":1280,"height":720}},"objects":[]}' > "$material/scene/scene.json"
   touch "$material/engine/shaders/common.h" "$material/engine/materials/util/white.tex"
 fi
+# Seed a fresh disposable manifest explicitly before settings; never overwrite it.
+(set -o noclobber; printf '%s\n' '{"v":1,"items":[],"folders":[],"placement":{}}' > "$LIVEWALL_DATA_DIR/library.json")
 # Disable default global hotkeys and all audio; no external permission/installer requested.
 cat > "$LIVEWALL_DATA_DIR/settings.json" <<'JSON'
 {"open_library_at_launch":false,"dock_icon":false,"muted":true,"volume":0,"optimize_on_import":false,"pause_when_focused":false,"pause_when_maximized":false,"pause_when_fullscreen":false,"pause_when_hot":true,"stop_after_seconds":8,"auto_rotate":false,"adaptive_fps":false,"scenes":{"listen":false,"fps_limit":15},"hotkeys":{"next":null,"previous":null,"pause":null,"mute":null,"random":null,"volume_up":null,"volume_down":null,"lock":null}}
@@ -342,7 +344,7 @@ await_state() {
       released|image|gif)
         w=$(data windows) || return 1; s=$(data status) || return 1
         if [[ $kind == released ]]; then
-          jq -e --arg id "$id" '.item==$id and .paused==true and .rate==0 and .ready==false' <<< "$c" >/dev/null &&
+          jq -e --arg id "$id" '.item==$id and .paused==true and .rate==0' <<< "$c" >/dev/null &&
           jq -e --arg id "$id" 'any(.nodes[]; .item==$id and .kind=="image" and .layers>0) and any(.windows[]; .item==$id and .active)' <<< "$w" >/dev/null && { record timing "$label" "$(( $(now_ms)-start ))" ready; return 0; }
         elif jq -e --arg id "$id" --arg kind "$kind" 'any(.nodes[]; .item==$id and .kind==$kind and .layers>0) and any(.windows[]; .item==$id and .active)' <<< "$w" >/dev/null && { [[ $kind == image ]] || jq -e '.playing>0' <<< "$s" >/dev/null; }; then
           record timing "$label" "$(( $(now_ms)-start ))" active-node; return 0

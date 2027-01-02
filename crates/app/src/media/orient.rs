@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
 use objc2_core_graphics::{
@@ -8,8 +8,8 @@ use objc2_image_io::{CGImageDestination, CGImageSource, kCGImagePropertyOrientat
 
 use crate::cf::{cf_file_url, cf_i64};
 use crate::media::av::thumbnail_options;
+use crate::media::transaction::{Intent, Staged};
 use crate::model::ItemKind;
-use crate::paths::TURNING;
 
 const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
@@ -125,32 +125,33 @@ pub fn rotate_image(input: &Path, output: &Path, turns: u8) -> Result<(), String
     return Ok(());
 }
 
-pub fn rotate_file(input: &Path, kind: ItemKind, turns: u8) -> Result<PathBuf, String> {
-    let dir = input.parent().ok_or("the wallpaper has no folder")?;
-    let stem = input.file_stem().and_then(|stem| stem.to_str()).ok_or("the wallpaper has no file name")?;
-    let extension = input.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
-    let (temp, target) = match kind {
-        ItemKind::Video => (dir.join(format!("{stem}{TURNING}mov")), dir.join(format!("{stem}.mov"))),
-        ItemKind::Image => (dir.join(format!("{stem}{TURNING}{extension}")), input.to_path_buf()),
+pub(crate) fn stage_rotate(intent: Intent, turns: u8) -> Result<Staged, String> {
+    let input = intent.source().to_path_buf();
+    let kind = intent.kind();
+    let ext = match kind {
+        ItemKind::Video => "mov",
+        ItemKind::Image => {
+            input.extension().and_then(|ext| ext.to_str()).ok_or("the wallpaper has no file extension")?
+        }
         ItemKind::Gif | ItemKind::Scene | ItemKind::Web => return Err(NOT_TURNED.to_string()),
     };
-    let written = match kind {
-        ItemKind::Video => crate::media::apple::reorient_video(input, &temp, turns).map_err(|error| error.to_string()),
-        _ => rotate_image(input, &temp, turns),
-    };
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
+    if !(1..=3).contains(&turns) {
+        return Err(NOT_TURNED.to_string());
     }
-    std::fs::rename(&temp, &target).map_err(|error| format!("cannot replace the wallpaper: {error}"))?;
-    if target != input {
-        let _ = std::fs::remove_file(input);
+    let stage = intent.stage(ext, kind).map_err(|error| error.to_string())?;
+    match kind {
+        ItemKind::Video => {
+            crate::media::apple::reorient_video(&input, stage.output(), turns).map_err(|error| error.to_string())?;
+        }
+        _ => rotate_image(&input, stage.output(), turns)?,
     }
-    return Ok(target);
+    stage.finish(crate::media::probe::inspect).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn quarter_turns(transform: CGAffineTransform) -> Option<u8> {
@@ -310,22 +311,37 @@ mod tests {
         return (probed.width, probed.height);
     }
 
+    fn owned_input(paths: &crate::paths::Paths, source: &Path, kind: ItemKind) -> Intent {
+        let id = uuid::Uuid::new_v4();
+        let ext = source.extension().unwrap().to_str().unwrap();
+        let path = paths.wallpapers_dir().join(format!("{id}.{ext}"));
+        std::fs::copy(source, &path).unwrap();
+        let item: crate::model::Item = serde_json::from_value(
+            serde_json::json!({"id":id,"kind":kind,"path":path,"title":"fixture","added_at":"1970-01-01T00:00:00Z"}),
+        )
+        .unwrap();
+        Intent::capture(paths, &item, crate::paths::Visibility::Public, None).unwrap()
+    }
+
     #[test]
     fn rotating_a_video_turns_its_picture_without_reencoding() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
         let video = clip(dir.path());
-        assert_eq!(displayed(&video), (64, 32));
-        let before = std::fs::metadata(&video).expect("clip").len();
-        let turned = rotate_file(&video, ItemKind::Video, 1).expect("rotate");
-        assert_eq!(turned, dir.path().join("clip.mov"));
-        assert!(!video.exists(), "the original is replaced");
-        assert_eq!(displayed(&turned), (32, 64));
-        let after = std::fs::metadata(&turned).expect("turned").len();
-        assert!(after < before * 2 + 4096, "samples are copied, not re-encoded ({before} → {after})");
-        let back = rotate_file(&turned, ItemKind::Video, 3).expect("rotate back");
-        assert_eq!(back, turned);
-        assert_eq!(displayed(&back), (64, 32));
-        assert!(!dir.path().join("clip.rotating.mov").exists());
+        let intent = owned_input(&paths, &video, ItemKind::Video);
+        let original = intent.source().to_path_buf();
+        let bytes = std::fs::read(&original).unwrap();
+        assert_eq!(displayed(&original), (64, 32));
+        let turned = stage_rotate(intent, 1).expect("stage rotate");
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert_eq!(displayed(turned.output()), (32, 64));
+        assert!(!turned.destination().unwrap().exists());
+        let after = std::fs::metadata(turned.output()).unwrap().len();
+        assert!(after < u64::try_from(bytes.len()).unwrap() * 2 + 4096, "samples are copied, not re-encoded");
+        let back = stage_rotate(owned_input(&paths, turned.output(), ItemKind::Video), 3).expect("stage rotate back");
+        assert_eq!(displayed(back.output()), (64, 32));
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
     }
 
     #[test]
@@ -339,14 +355,19 @@ mod tests {
     }
 
     #[test]
-    fn rotate_file_keeps_an_image_in_place_and_refuses_gifs() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn staged_rotation_preserves_original_image_and_refuses_gifs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
         let input = png(dir.path());
-        let target = rotate_file(&input, ItemKind::Image, 1).expect("rotate");
-        assert_eq!(target, input);
-        assert_eq!(upright_size(&input), (1, 2));
-        assert!(!dir.path().join("wide.rotating.png").exists());
-        assert!(rotate_file(&input, ItemKind::Gif, 1).is_err());
-        assert!(input.exists(), "a refused rotation leaves the file alone");
+        let intent = owned_input(&paths, &input, ItemKind::Image);
+        let original = intent.source().to_path_buf();
+        let bytes = std::fs::read(&original).unwrap();
+        let staged = stage_rotate(intent, 1).expect("stage rotate");
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert_eq!(upright_size(staged.output()), (1, 2));
+        assert!(!staged.destination().unwrap().exists());
+        assert!(stage_rotate(owned_input(&paths, &input, ItemKind::Gif), 1).is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
     }
 }

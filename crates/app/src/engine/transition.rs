@@ -3,8 +3,8 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, kCAFillRuleEvenOdd,
-    kCAFillRuleNonZero, kCAMediaTimingFunctionLinear,
+    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, kCAFillModeBackwards,
+    kCAFillRuleEvenOdd, kCAFillRuleNonZero, kCAMediaTimingFunctionLinear,
 };
 use proto::{Axis, Pos, Transition, TransitionKind};
 
@@ -175,6 +175,8 @@ fn reveal_circle(layer: &CALayer, spec: &ResolvedTransition, size: CGSize, cente
 fn basic(key: &str, spec: &ResolvedTransition, linear: bool) -> Retained<CABasicAnimation> {
     let animation = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
     animation.setDuration(spec.duration);
+    // A frame that is older than the start of the animation would show the new wallpaper as a whole.
+    animation.setFillMode(unsafe { kCAFillModeBackwards });
     animation.setTimingFunction(Some(&timing_function(spec, linear)));
     return animation;
 }

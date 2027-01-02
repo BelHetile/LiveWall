@@ -79,6 +79,53 @@ mod tests {
     }
 
     #[test]
+    fn each_nested_overload_is_selected_once() {
+        emit::OVERLOAD_CALLS.with(|count| count.set(0));
+        fragment(
+            "float pick(float x){return x;} vec2 pick(vec2 x){return x;} void main(){float v=1.0;gl_FragColor=vec4(pick(pick(pick(v++))));}",
+        );
+        emit::OVERLOAD_CALLS.with(|count| assert_eq!(count.get(), 3));
+    }
+
+    #[test]
+    fn seeded_valid_shader_sequences_translate_deterministically_with_linear_dispatch() {
+        use std::fmt::Write as _;
+        let seed = std::env::var("LIVEWALL_QA_SEED").map_or(478_273_u32, |s| s.parse().expect("u32 seed"));
+        eprintln!("LIVEWALL_QA_SEED={seed}");
+        let mut state = seed;
+        for count in [8, 32, 96] {
+            let mut source =
+                String::from("float pick(float x){return x;} vec2 pick(vec2 x){return x;} void main(){float v=0.1;");
+            for _ in 0..count {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                writeln!(source, "v=pick(v*0.{}+0.{});", (state >> 8) % 9 + 1, state % 9 + 1).unwrap();
+            }
+            source.push_str("gl_FragColor=vec4(v,v,v,1.0);}");
+            let once = || {
+                emit::OVERLOAD_CALLS.with(|n| n.set(0));
+                let module = fragment(&source);
+                emit::OVERLOAD_CALLS.with(|n| assert_eq!(n.get(), count, "seed={seed}, calls={count}"));
+                assert!(module.code.len() <= 8192 + 96 * count, "seed={seed}, bytes={}", module.code.len());
+                module.code
+            };
+            assert_eq!(once(), once(), "seed={seed}, calls={count}");
+        }
+    }
+
+    #[test]
+    fn projected_bounds_need_an_unmodified_quad_and_density_needs_uniform_pixels() {
+        let flat = "uniform mat4 g_ModelViewProjectionMatrix; attribute vec3 a_Position; varying vec2 uv; void main(){gl_Position=mul(vec4(a_Position,1),g_ModelViewProjectionMatrix);uv=a_Position.xy;}";
+        let color = "varying vec2 uv; void main(){gl_FragColor=vec4(1);}";
+        let fixed = program(flat, color, &[]).expect("constant");
+        assert!(fixed.vertex.projected_quad && fixed.fragment.uniform_pixels);
+        let moved = flat.replace("vec4(a_Position,1)", "vec4(a_Position*2,1)");
+        assert!(!program(&moved, color, &[]).expect("displaced").vertex.projected_quad);
+        assert!(
+            !program(flat, &color.replace("vec4(1)", "vec4(uv,0,1)"), &[]).expect("varying").fragment.uniform_pixels
+        );
+    }
+
+    #[test]
     fn both_stages_agree_on_what_travels_between_them() {
         let module = fragment("void main() { gl_FragColor = vec4(v_TexCoord.xy, v_Steps[1]); }");
         let places: Vec<(u32, &str)> = module.varyings.iter().map(|slot| (slot.location, slot.name.as_str())).collect();
