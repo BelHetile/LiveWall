@@ -5,7 +5,9 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{AVAssetReader, AVAssetReaderTrackOutput, AVAssetTrack, AVMediaTypeVideo, AVURLAsset};
-use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeRange, kCMTimePositiveInfinity};
+use objc2_core_media::{
+    CMSampleBuffer, CMTime, CMTimeRange, CMVideoFormatDescriptionGetDimensions, kCMTimePositiveInfinity,
+};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
@@ -15,7 +17,7 @@ use scene::render::{Film, Host};
 use tempfile::NamedTempFile;
 
 use crate::cf::file_url;
-use crate::media::av::{CM_TIMESCALE, load_track};
+use crate::media::av::{CM_TIMESCALE, format_description, load_track};
 
 const FONT_FOLDERS: [&str; 3] = ["/System/Library/Fonts/Supplemental", "/System/Library/Fonts", "/Library/Fonts"];
 const FONT_KINDS: [&str; 3] = ["ttf", "ttc", "otf"];
@@ -117,16 +119,16 @@ fn deliver(sample: &CMSampleBuffer, size: (u32, u32), show: &mut dyn FnMut(&[u8]
 }
 
 impl Reel {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn open(bytes: &[u8]) -> Option<Self> {
         let mut file = tempfile::Builder::new().suffix(".mp4").tempfile().ok()?;
         file.write_all(bytes).ok()?;
         file.flush().ok()?;
         let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(file.path()), None) };
         let track = load_track(&asset, unsafe { AVMediaTypeVideo }?).ok().flatten()?;
-        let natural = unsafe { track.naturalSize() };
+        // As its pictures are stored: a film can ask to be shown wider or narrower than that.
+        let stored = unsafe { CMVideoFormatDescriptionGetDimensions(&*format_description(&track)?) };
+        let size = (u32::try_from(stored.width).ok()?, u32::try_from(stored.height).ok()?);
         let duration = unsafe { track.timeRange().duration.seconds() };
-        let size = (natural.width.round() as u32, natural.height.round() as u32);
         let usable = duration.is_finite() && duration > 0.0 && size.0 > 0 && size.1 > 0;
         return usable.then_some(Self { asset, track, size, duration, run: None, _file: file });
     }
@@ -195,6 +197,20 @@ impl Film for Reel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::orient::tests::clip;
+
+    #[test]
+    fn a_film_with_oblong_pixels_is_shown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bytes = std::fs::read(clip(dir.path())).expect("read");
+        let width = bytes.windows(4).position(|part| part == b"tkhd").expect("track") + 80;
+        assert_eq!(bytes[width..width + 8], [0, 64, 0, 0, 0, 32, 0, 0]);
+        bytes[width + 1] = 128;
+        let mut film = System.film(&bytes).expect("film");
+        let mut shown = 0;
+        film.frame(0.0, &mut |pixels, row| shown += pixels.len() / row as usize);
+        assert_eq!((film.size(), shown), ((64, 32), 32));
+    }
 
     #[test]
     fn fonts_are_found_by_their_family() {

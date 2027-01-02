@@ -163,7 +163,7 @@ pub(crate) fn stage_rotate(intent: Intent, turns: u8) -> Result<Staged, String> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::path::PathBuf;
 
     use super::*;
@@ -299,7 +299,7 @@ mod tests {
         return path;
     }
 
-    fn clip(dir: &Path) -> PathBuf {
+    pub fn clip(dir: &Path) -> PathBuf {
         let frame = wide_png(dir);
         let gif = dir.join("clip.gif");
         let source_url = cf_file_url(&frame).expect("url");

@@ -19,8 +19,9 @@ use objc2_av_foundation::{
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreate, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo};
 use objc2_core_media::{
-    CMTime, kCMFormatDescriptionExtension_ContentLightLevelInfo,
-    kCMFormatDescriptionExtension_MasteringDisplayColorVolume, kCMVideoCodecType_VP9,
+    CMFormatDescription, CMTime, kCMFormatDescriptionExtension_ColorPrimaries,
+    kCMFormatDescriptionExtension_ContentLightLevelInfo, kCMFormatDescriptionExtension_MasteringDisplayColorVolume,
+    kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionExtension_YCbCrMatrix, kCMVideoCodecType_VP9,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -36,7 +37,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_MasteringDisplayColorVolume, kVTProfileLevel_HEVC_Main10_AutoLevel,
 };
 
-use crate::cf::{cf_file_url, file_url, ns_string, object};
+use crate::cf::{cf_file_url, cf_string, file_url, ns_string, object};
 use crate::engine::gif::frame_delays;
 use crate::media::av::{CM_TIMESCALE, format_description, image_size, load_track, thumbnail_options};
 use crate::media::plan::{
@@ -49,6 +50,11 @@ const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const POLL: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(2);
 const UNDRAWN: &str = "cannot draw the frames of the video";
+const HD: &str = "ITU_R_709_2";
+const SD: &str = "ITU_R_601_4";
+const PRIMARIES: [&str; 5] = [HD, "EBU_3213", "SMPTE_C", "P3_D65", "ITU_R_2020"];
+const TRANSFERS: [&str; 6] = [HD, "SMPTE_240M_1995", "SMPTE_ST_2084_PQ", "ITU_R_2100_HLG", "IEC_sRGB", "Linear"];
+const MATRICES: [&str; 4] = [HD, SD, "SMPTE_240M_1995", "ITU_R_2020"];
 
 pub type Progress = Arc<dyn Fn(f64) + Send + Sync>;
 type Extra = Vec<(&'static CFString, CFRetained<CFType>)>;
@@ -57,6 +63,46 @@ type Extra = Vec<(&'static CFString, CFRetained<CFType>)>;
 enum Codec {
     Hevc,
     H264,
+}
+
+/// The names of the colors in a file. A writer leaves the values of the pictures as they are, so the new file has to
+/// call them what the old one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Colors {
+    primaries: &'static str,
+    transfer: &'static str,
+    matrix: &'static str,
+}
+
+impl Colors {
+    /// Pictures made on a computer.
+    const SCREEN: Self = Self { primaries: HD, transfer: "IEC_sRGB", matrix: HD };
+
+    fn of(description: Option<&CMFormatDescription>) -> Self {
+        let name = |key: &CFString| cf_string(unsafe { description?.extension(key) }.as_deref());
+        let (primaries, transfer, matrix) = unsafe {
+            (
+                name(kCMFormatDescriptionExtension_ColorPrimaries),
+                name(kCMFormatDescriptionExtension_TransferFunction),
+                name(kCMFormatDescriptionExtension_YCbCrMatrix),
+            )
+        };
+        return Self::named(primaries.as_deref(), transfer.as_deref(), matrix.as_deref());
+    }
+
+    /// What a file leaves out is what macOS takes for it.
+    fn named(primaries: Option<&str>, transfer: Option<&str>, matrix: Option<&str>) -> Self {
+        let known =
+            |names: &[&'static str], name: Option<&str>| names.iter().copied().find(|known| name == Some(known));
+        let spare = if matrix == Some(SD) { "SMPTE_C" } else { HD };
+        // The European number of the same matrix has no name of its own.
+        let matrix = if matrix == Some("YCbCrMatrix#5") { Some(SD) } else { matrix };
+        return Self {
+            primaries: known(&PRIMARIES, primaries).unwrap_or(spare),
+            transfer: known(&TRANSFERS, transfer).unwrap_or(HD),
+            matrix: known(&MATRICES, matrix).unwrap_or(HD),
+        };
+    }
 }
 
 pub enum Task {
@@ -276,7 +322,8 @@ impl Pipeline {
         let writer = new_writer(&plan.output)?;
         let transform = unsafe { track.preferredTransform() };
         let (width, height) = stored_dims(plan.width, plan.height, transform);
-        let video_in = video_input(plan, codec, (width, height), &hdr_metadata(&track));
+        let colors = Colors::of(format_description(&track).as_deref());
+        let video_in = video_input(plan, codec, (width, height), colors, &hdr_metadata(&track));
         unsafe { video_in.setTransform(orient::fit(transform, f64::from(width), f64::from(height))) };
         if !unsafe { writer.canAddInput(&video_in) } {
             return Err(TranscodeError::Failed("the video encoder is not available".to_string()));
@@ -466,11 +513,17 @@ fn new_writer(output: &Path) -> Result<Retained<AVAssetWriter>, TranscodeError> 
     return Ok(writer);
 }
 
-fn video_input(plan: &VideoPlan, codec: Codec, size: (u32, u32), extra: &Extra) -> Retained<AVAssetWriterInput> {
+fn video_input(
+    plan: &VideoPlan,
+    codec: Codec,
+    size: (u32, u32),
+    colors: Colors,
+    extra: &Extra,
+) -> Retained<AVAssetWriterInput> {
     let input = unsafe {
         AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
             AVMediaTypeVideo.expect("video media type"),
-            Some(&writer_video_settings(plan, codec, size, extra)),
+            Some(&writer_video_settings(plan, codec, size, colors, extra)),
         )
     };
     unsafe { input.setExpectsMediaDataInRealTime(false) };
@@ -537,6 +590,7 @@ fn writer_video_settings(
     plan: &VideoPlan,
     codec: Codec,
     (width, height): (u32, u32),
+    colors: Colors,
     extra: &Extra,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
     let width = NSNumber::numberWithUnsignedInt(width);
@@ -547,7 +601,7 @@ fn writer_video_settings(
         unsafe { objc2_av_foundation::AVVideoCodecTypeH264 }.expect("h264 codec")
     };
     let scaling = unsafe { objc2_av_foundation::AVVideoScalingModeResizeAspectFill }.expect("scaling mode");
-    let colors = color_properties(plan);
+    let colors = color_properties(colors);
     let compression = compression_settings(plan, codec, extra);
     let keys: [&NSString; 6] = [
         unsafe { objc2_av_foundation::AVVideoCodecKey }.expect("codec key"),
@@ -561,36 +615,14 @@ fn writer_video_settings(
     return NSDictionary::from_slices(&keys, &values);
 }
 
-fn color_properties(plan: &VideoPlan) -> Retained<NSDictionary<NSString, AnyObject>> {
-    let wide = plan.hdr || plan.primaries.as_deref() == Some("ITU_R_2020");
-    let primaries = if wide {
-        unsafe { objc2_av_foundation::AVVideoColorPrimaries_ITU_R_2020 }
-    } else if plan.primaries.as_deref() == Some("P3_D65") {
-        unsafe { objc2_av_foundation::AVVideoColorPrimaries_P3_D65 }
-    } else {
-        unsafe { objc2_av_foundation::AVVideoColorPrimaries_ITU_R_709_2 }
-    }
-    .expect("primaries");
-    let transfer = if plan.transfer.as_deref().is_some_and(|value| value.contains("HLG")) {
-        unsafe { objc2_av_foundation::AVVideoTransferFunction_ITU_R_2100_HLG }
-    } else if plan.hdr {
-        unsafe { objc2_av_foundation::AVVideoTransferFunction_SMPTE_ST_2084_PQ }
-    } else {
-        unsafe { objc2_av_foundation::AVVideoTransferFunction_ITU_R_709_2 }
-    }
-    .expect("transfer");
-    let matrix = if wide {
-        unsafe { objc2_av_foundation::AVVideoYCbCrMatrix_ITU_R_2020 }
-    } else {
-        unsafe { objc2_av_foundation::AVVideoYCbCrMatrix_ITU_R_709_2 }
-    }
-    .expect("matrix");
+fn color_properties(colors: Colors) -> Retained<NSDictionary<NSString, AnyObject>> {
     let keys: [&NSString; 3] = [
         unsafe { objc2_av_foundation::AVVideoColorPrimariesKey }.expect("primaries key"),
         unsafe { objc2_av_foundation::AVVideoTransferFunctionKey }.expect("transfer key"),
         unsafe { objc2_av_foundation::AVVideoYCbCrMatrixKey }.expect("matrix key"),
     ];
-    let values: [&AnyObject; 3] = [primaries, transfer, matrix];
+    let [primaries, transfer, matrix] = [colors.primaries, colors.transfer, colors.matrix].map(NSString::from_str);
+    let values: [&AnyObject; 3] = [&primaries, &transfer, &matrix];
     return NSDictionary::from_slices(&keys, &values);
 }
 
@@ -728,8 +760,6 @@ impl Gif {
             hevc: true,
             ten_bit: false,
             hdr: false,
-            primaries: None,
-            transfer: None,
             audio: Audio::Drop,
             duration,
         };
@@ -782,7 +812,7 @@ fn encode_gif(
     let _ = std::fs::remove_file(&plan.output);
     let gif = Gif::open(plan)?;
     let writer = new_writer(&plan.output)?;
-    let input = video_input(&gif.plan, codec, (gif.plan.width, gif.plan.height), &Vec::new());
+    let input = video_input(&gif.plan, codec, (gif.plan.width, gif.plan.height), Colors::SCREEN, &Vec::new());
     if !unsafe { writer.canAddInput(&input) } {
         return Err(TranscodeError::Failed("the video encoder is not available".to_string()));
     }
@@ -895,6 +925,7 @@ fn fps_integer(fps: f64) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::orient::tests::clip;
     use crate::media::plan::{Source, Target, build_args, video_plan};
     use crate::media::probe;
     use crate::model::ItemKind;
@@ -1002,6 +1033,44 @@ mod tests {
         assert_eq!(kept(30, &lively), lively);
         assert_eq!(kept(60, &lively), lively);
         assert_eq!(kept(0, &[0.0, 0.0, 0.5, 0.4, 0.6]), [0.0, 0.5, 0.6]);
+    }
+
+    fn colors_of(path: &Path) -> Colors {
+        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+        let track = load_track(&asset, unsafe { AVMediaTypeVideo }.expect("media type")).expect("tracks");
+        return Colors::of(format_description(&track.expect("video")).as_deref());
+    }
+
+    #[test]
+    fn a_converted_video_names_the_colors_of_its_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, new) = (clip(dir.path()), dir.path().join("new.mp4"));
+        assert_eq!(colors_of(&source), Colors::SCREEN, "a GIF looks the same as a video");
+        // The numbers a file has for its primaries, gamma and matrix: a phone, two kinds of television, and HDR.
+        for (numbers, primaries, transfer, matrix) in [
+            ([12, 1, 1], "P3_D65", HD, HD),
+            ([6, 6, 6], "SMPTE_C", HD, SD),
+            ([5, 6, 5], "EBU_3213", HD, SD),
+            ([9, 16, 9], "ITU_R_2020", "SMPTE_ST_2084_PQ", "ITU_R_2020"),
+            ([9, 18, 9], "ITU_R_2020", "ITU_R_2100_HLG", "ITU_R_2020"),
+        ] {
+            let mut bytes = std::fs::read(&source).expect("read");
+            let at = bytes.windows(4).position(|part| part == b"nclx").expect("names of colors") + 4;
+            bytes[at..at + 6].copy_from_slice(&numbers.map(|number| [0, number]).concat());
+            std::fs::write(&source, bytes).expect("write");
+            let colors = Colors { primaries, transfer, matrix };
+            assert_eq!(colors_of(&source), colors);
+            transcode_video(&source, &new, 2560, 30);
+            assert_eq!(colors_of(&new), colors);
+        }
+    }
+
+    #[test]
+    fn colors_a_file_leaves_out_are_those_macos_takes() {
+        assert_eq!(Colors::named(None, None, None), Colors { primaries: HD, transfer: HD, matrix: HD });
+        assert_eq!(Colors::named(None, None, Some(SD)), Colors { primaries: "SMPTE_C", transfer: HD, matrix: SD });
+        let european = Colors { primaries: HD, transfer: HD, matrix: SD };
+        assert_eq!(Colors::named(None, Some("UseGamma"), Some("YCbCrMatrix#5")), european);
     }
 
     #[test]

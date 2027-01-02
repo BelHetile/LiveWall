@@ -14,8 +14,8 @@ use objc2_core_audio::{
     AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectPropertySelector, CATapDescription, kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey,
     kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
-    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
+    kAudioDevicePropertyDeviceIsAlive, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
 };
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
 use objc2_core_foundation::{CFDictionary, CFString};
@@ -185,7 +185,11 @@ fn run(tape: &Shared, stopped: &Receiver<()>) {
         loop {
             match stopped.recv_timeout(CHECK) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if default_output() != output => break,
+                Err(RecvTimeoutError::Timeout)
+                    if default_output() != output || session.as_ref().is_ok_and(Session::ended) =>
+                {
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) if unanswered => {
                     looks += 1;
                     if looks > QUICK_LOOKS && !looks.is_multiple_of(SLOWER) {
@@ -335,6 +339,13 @@ impl Session {
     }
 }
 
+impl Session {
+    /// The sound system forgets every recording when it is started again.
+    fn ended(&self) -> bool {
+        return read(self.device, kAudioDevicePropertyDeviceIsAlive, 0_u32) != Some(1);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
@@ -368,6 +379,38 @@ mod tests {
         tape.heard = Instant::now().checked_sub(FRESH * 2);
         tape.copy(3, &mut out);
         assert!(out.is_empty(), "the music has stopped");
+    }
+
+    #[test]
+    #[ignore = "try"]
+    fn try_restart() {
+        let tape = Shared::default();
+        let session = Session::open(&tape).expect("session");
+        let look = |when: &str| {
+            let heard = tape.lock().unwrap().heard.map(|at| at.elapsed());
+            println!(
+                "{when}: output {:?}, device {}, alive {:?}, ended {}, heard {heard:?}",
+                default_output(),
+                session.device,
+                read(session.device, kAudioDevicePropertyDeviceIsAlive, 0_u32),
+                session.ended()
+            );
+        };
+        look("opened");
+        std::thread::sleep(Duration::from_secs(2));
+        look("after 2 s");
+        if std::env::var_os("TRY_KILL").is_some() {
+            println!("{:?}", Command::new("sudo").args(["-n", "killall", "coreaudiod"]).status());
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_secs(1));
+                look("killed");
+            }
+            drop(session);
+            let again = Session::open(&tape);
+            println!("again {:?}", again.as_ref().err());
+            std::thread::sleep(Duration::from_secs(2));
+            println!("heard {:?}", tape.lock().unwrap().heard.map(|at| at.elapsed()));
+        }
     }
 
     #[test]

@@ -43,8 +43,9 @@ All notable changes to LiveWall are listed here. The format is based on
 - Some damaged scenes from the Workshop crashed or froze LiveWall.
 - Sounds a scene had ended went on, one sound that could not be played stopped the others, some music visualizers
   stopped with an error, and web wallpapers kept every sound they had played in memory.
-- The still of a scene with a video inside needed up to 1 GB of memory.
-- Converted WebM and MKV videos looked much worse than the original, and WebP pictures could not be turned.
+- The still of a scene with a video inside needed up to 1 GB of memory, and some of these videos were not shown.
+- Converted WebM and MKV videos looked much worse than the original, converted GIFs were lighter, and the colors of
+  some videos changed. WebP pictures could not be turned.
 - A link to a playlist or a channel downloaded all of its videos, although only one was kept.
 - Web wallpapers that show a website stayed empty after a moment without network, and a muted one could still be heard.
 - A number typed in the inspector or the settings was lost after a click elsewhere, or overwritten during a download.

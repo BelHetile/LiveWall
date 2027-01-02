@@ -91,8 +91,6 @@ pub struct VideoPlan {
     pub hevc: bool,
     pub ten_bit: bool,
     pub hdr: bool,
-    pub primaries: Option<String>,
-    pub transfer: Option<String>,
     pub audio: Audio,
     pub duration: f64,
 }
@@ -217,7 +215,6 @@ pub fn video_plan(
     let source_fps = probed.map_or(fallback.fps, |probe| probe.fps);
     let bit_depth = probed.and_then(|probe| probe.bit_depth).or(fallback.bit_depth).unwrap_or(8);
     let hdr = probed.map_or(fallback.hdr, |probe| probe.hdr);
-    let transfer = probed.and_then(|probe| probe.transfer.clone()).or_else(|| fallback.transfer.clone());
     let audio = probed.map_or(fallback.audio, |probe| audio_plan(probe.audio_codec.as_deref(), true));
     let (width, height) = output_dims(width, height, target.max_pixels);
     let fps = capped_fps(source_fps, target.fps_limit);
@@ -233,8 +230,6 @@ pub fn video_plan(
         hevc: target.hevc,
         ten_bit,
         hdr,
-        primaries: probed.and_then(|probe| probe.color_primaries.clone()),
-        transfer,
         audio,
         duration,
     };

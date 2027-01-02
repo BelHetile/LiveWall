@@ -12,8 +12,9 @@ use crate::engine::video::VideoNode;
 use crate::model::{ItemId, Library};
 use crate::platform::{cancel_timer, schedule_timer};
 
-const SETTLE_SECONDS: f64 = 3.0;
-const RECHECK_SECONDS: f64 = 2.0;
+// Not whole seconds: a loop of one second would be at the same place again and look like a video that stands still.
+const SETTLE_SECONDS: f64 = 3.15;
+const RECHECK_SECONDS: f64 = 2.35;
 const PROGRESS_EPSILON: f64 = 0.1;
 const REBUILD_LIMIT: usize = 2;
 const REBUILD_WINDOW: Duration = Duration::from_mins(10);
@@ -152,6 +153,15 @@ mod tests {
     #[test]
     fn advanced_treats_a_loop_wrap_as_progress() {
         assert!(advanced(4.9, 0.2, PROGRESS_EPSILON));
+    }
+
+    #[test]
+    fn a_short_loop_does_not_look_like_a_video_that_stands_still() {
+        for length in [0.5, 0.6, 0.75, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0] {
+            let seen =
+                [SETTLE_SECONDS, RECHECK_SECONDS].map(|seconds| advanced(0.0, seconds % length, PROGRESS_EPSILON));
+            assert!(seen.contains(&true), "a loop of {length} s");
+        }
     }
 
     #[test]
