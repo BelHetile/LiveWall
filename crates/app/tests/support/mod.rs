@@ -158,8 +158,14 @@ impl Sandbox {
     }
 
     pub fn reap(&self) {
-        if let Some(child) = self.child.borrow_mut().take() {
-            await_end(child);
+        if let Some(mut child) = self.child.borrow_mut().take() {
+            let quit = ends(&mut child);
+            if !quit {
+                self.explain(child.id());
+                let _ = child.kill();
+                await_end(child);
+            }
+            assert!(quit, "LiveWall did not quit in {} s", REAP_TIMEOUT.as_secs());
         }
     }
 
@@ -222,18 +228,29 @@ impl Drop for Sandbox {
     }
 }
 
-// A process that hangs in a driver of the system outlives even SIGKILL. It must not hold the whole run.
+// After SIGKILL. A process that hangs in a driver of macOS outlives even that, and it must not hold the whole run.
 fn await_end(mut child: Child) {
+    if ends(&mut child) {
+        return;
+    }
+    let message = format!(
+        "LiveWall {} cannot even be killed, so it hangs in a driver of macOS. The one for videos does that now and then \
+         on the virtual Macs of GitHub: start the job again.",
+        child.id()
+    );
+    assert!(std::thread::panicking(), "{message}");
+    eprintln!("{message}");
+}
+
+fn ends(child: &mut Child) -> bool {
     let deadline = Instant::now() + REAP_TIMEOUT;
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
-            let message = format!("LiveWall {} did not end in {} s", child.id(), REAP_TIMEOUT.as_secs());
-            assert!(std::thread::panicking(), "{message}");
-            eprintln!("{message}");
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    return true;
 }
 
 pub struct Guard {

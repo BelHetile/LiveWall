@@ -16,8 +16,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use scene::render::{Film, Host};
 use tempfile::NamedTempFile;
 
-use crate::cf::file_url;
-use crate::media::av::{CM_TIMESCALE, format_description, load_track};
+use crate::media::av::{CM_TIMESCALE, asset, format_description, load_track};
 
 const FONT_FOLDERS: [&str; 3] = ["/System/Library/Fonts/Supplemental", "/System/Library/Fonts", "/Library/Fonts"];
 const FONT_KINDS: [&str; 3] = ["ttf", "ttc", "otf"];
@@ -123,7 +122,7 @@ impl Reel {
         let mut file = tempfile::Builder::new().suffix(".mp4").tempfile().ok()?;
         file.write_all(bytes).ok()?;
         file.flush().ok()?;
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(file.path()), None) };
+        let asset = asset(file.path());
         let track = load_track(&asset, unsafe { AVMediaTypeVideo }?).ok().flatten()?;
         // As its pictures are stored: a film can ask to be shown wider or narrower than that.
         let stored = unsafe { CMVideoFormatDescriptionGetDimensions(&*format_description(&track)?) };

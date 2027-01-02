@@ -8,7 +8,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::display_snapshot;
-use super::spaces::SpaceKind;
+use super::spaces::{SpaceKind, shared};
 use crate::model::scoped_assignment::DisplayKey;
 
 #[link(name = "ColorSync", kind = "framework")]
@@ -122,14 +122,15 @@ impl Capture {
     }
 
     /// Looks for a desktop that was written down earlier. The first one of a display has no name, so it is found by the
-    /// display, and 2.3.0 wrote down only the number of that.
+    /// display, and 2.3.0 wrote down only the number of that. Any other one can have moved to another display, unless all
+    /// displays show the same desktops: then it has a picture on every one of them.
     pub fn whereabouts(&self, space: &str, display: Option<&DisplayKey>, number: u32) -> Whereabouts {
         let holds = |one: &&DisplayObservation| one.desktops().any(|desktop| desktop.raw_uuid == space);
         let home = self.displays.iter().find(|one| match display {
             Some(key) => one.physical_uuid == *key,
             None => one.display_number == number,
         });
-        let moved = || self.displays.iter().filter(|_| !space.is_empty()).find(holds);
+        let moved = || self.displays.iter().filter(|_| !space.is_empty() && !shared()).find(holds);
         match (home.filter(holds).or_else(moved), home) {
             (Some(holder), _) => Whereabouts::Here(holder.display_number),
             (None, Some(home)) if home.desktops().next().is_some() => Whereabouts::Removed,

@@ -14,7 +14,7 @@ use crate::model::ItemId;
 use crate::model::scoped_assignment::DisplayKey;
 use crate::platform::desktop::{self as ffi, MAC_PICTURE};
 use crate::platform::multi_display::{Capture, DisplayObservation, SpaceObservation, Whereabouts};
-use crate::platform::{cancel_timer, schedule_timer};
+use crate::platform::{cancel_timer, schedule_timer, spaces};
 
 const SWAP_VERSION: u32 = 1;
 const VERIFY_INTERVAL: f64 = 0.5;
@@ -72,11 +72,13 @@ impl Target {
         }
     }
 
-    /// The name of a desktop is its own, but the empty one and the whole screen can be there on every display. What was
-    /// written down for one display must never be taken for that of another one.
+    /// The name of a desktop is its own, but the empty one and the whole screen can be there on every display, like all of
+    /// them while the displays share their desktops. What was written down for one display must never be taken for that of
+    /// another one.
     fn key(&self, mode: Mode) -> String {
         match mode {
             Mode::PerSpace if self.space.is_empty() => format!("first:{}", self.display_uuid),
+            Mode::PerSpace if spaces::shared() => format!("{}:{}", self.space, self.display_uuid),
             Mode::PerSpace => self.space.clone(),
             Mode::Screen => format!("screen:{}:{}", self.display_id, self.space),
         }

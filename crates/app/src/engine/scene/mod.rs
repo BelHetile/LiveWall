@@ -158,6 +158,10 @@ impl SceneNode {
         }
     }
 
+    pub(super) fn set_source(&mut self, source: Source) {
+        self.source = source;
+    }
+
     pub fn set_engine(&mut self, engine: Option<&Path>) {
         if self.setup.engine.as_deref() == engine {
             return;

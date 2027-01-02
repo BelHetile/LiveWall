@@ -10,13 +10,13 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSAppearanceCustomization, NSButton, NSClipView, NSColor, NSEvent, NSImage, NSScrollView, NSTextField, NSView,
 };
-use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
+use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
 use objc2_core_foundation::{CFDictionary, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSArray;
 use objc2_image_io::CGImageSource;
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransaction, kCAGravityResize, kCAGravityResizeAspectFill};
 
-use crate::engine::video::preview_asset;
+use crate::engine::video::{preview_asset, repeat};
 use crate::model::{ItemId, ItemKind};
 use crate::tint::TintView;
 use crate::ui::later;
@@ -478,8 +478,7 @@ impl Stage {
             return;
         };
         let player = unsafe { AVQueuePlayer::new(mtm) };
-        let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
-        let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
+        let looper = repeat(&player, &asset, mtm);
         let layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
         if let Some(gravity) = unsafe { AVLayerVideoGravityResize } {
             unsafe { layer.setVideoGravity(gravity) };

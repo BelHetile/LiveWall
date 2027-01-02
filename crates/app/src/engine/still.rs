@@ -3,25 +3,23 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+use objc2_av_foundation::AVAssetImageGenerator;
 use objc2_core_foundation::{CFDictionary, CFMutableData, CFRetained, CFString};
 use objc2_core_graphics::CGImage;
-use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::NSError;
+use objc2_core_media::kCMTimeZero;
 use objc2_image_io::{CGImageDestination, CGImageSource};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::app::{Event, post};
-use crate::cf::{cf_file_url, file_url};
+use crate::cf::cf_file_url;
 use crate::engine::scene::{self, Setup};
 use crate::engine::source::Source;
-use crate::media::av::{CM_TIMESCALE, thumbnail_options};
+use crate::media::av::{Picture, asset, picture_at, thumbnail_options};
 use crate::media::orient;
 use crate::model::{Item, ItemId, ItemKind};
 use crate::paths::{DirKind, Paths, Visibility};
@@ -329,11 +327,10 @@ fn generate_video(item: ItemId, still_time: f64, dest: Destination) {
         failed(&dest.path);
         return;
     };
-    let _generator = video_frame(&path, still_time, move |image| {
-        if let Some(image) = image {
-            finish(item, &image, &dest);
-        } else {
-            tracing::warn!(item = %item, "still generation failed");
+    let _generator = video_frame(&path, still_time, move |answer| match answer {
+        Ok(picture) => finish(item, &picture.image, &dest),
+        Err(error) => {
+            tracing::warn!(item = %item, %error, "still generation failed");
             failed(&dest.path);
         }
     });
@@ -351,34 +348,25 @@ pub(super) fn freeze_video(
         return None;
     }
     let path = source.path_str()?.to_owned();
-    Some(video_frame(&path, time, move |image| {
-        post(Event::VideoFreezeReady { item, generation, frame: image.filter(|_| source.current()).map(Frame) });
+    Some(video_frame(&path, time, move |answer| {
+        let frame = answer.ok().filter(|_| source.current()).map(|picture| Frame(picture.image));
+        post(Event::VideoFreezeReady { item, generation, frame });
     }))
 }
 
 fn video_frame(
     path: &str,
     time: f64,
-    done: impl Fn(Option<CFRetained<CGImage>>) + Send + 'static,
+    done: impl Fn(Result<Picture, String>) + Send + Sync + 'static,
 ) -> Retained<AVAssetImageGenerator> {
     return autoreleasepool(|_| {
-        let url = file_url(path);
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
-        let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset) };
+        let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset(path)) };
         unsafe {
             generator.setAppliesPreferredTrackTransform(true);
             generator.setRequestedTimeToleranceBefore(kCMTimeZero);
             generator.setRequestedTimeToleranceAfter(kCMTimeZero);
         }
-        let block = block2::RcBlock::new(move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
-            autoreleasepool(|_| {
-                let image =
-                    NonNull::new(image).filter(|_| error.is_null()).map(|image| unsafe { CFRetained::retain(image) });
-                done(image);
-            });
-        });
-        let requested = unsafe { CMTime::with_seconds(time.max(0.0), CM_TIMESCALE) };
-        unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
+        picture_at(&generator, time, done);
         return generator;
     });
 }

@@ -59,6 +59,17 @@ impl Wake {
         self.timers.insert(item, timer);
     }
 
+    /// Whether a wallpaper may be built once more. One that always fails again is left alone for a while.
+    pub(super) fn may_rebuild(&mut self, item: ItemId) -> bool {
+        let now = Instant::now();
+        let times = self.rebuilds.entry(item).or_default();
+        let allowed = rebuild_allowed(times, now, REBUILD_WINDOW, REBUILD_LIMIT);
+        if allowed {
+            times.push(now);
+        }
+        return allowed;
+    }
+
     fn take_check(&mut self, item: ItemId, token: ItemId) -> Option<Check> {
         if self.checks.get(&item).is_none_or(|check| check.token != token) {
             return None;
@@ -103,14 +114,8 @@ impl Engine {
                 let baseline = video.current_time();
                 self.wake.schedule(item, RECHECK_SECONDS, baseline, 1);
             }
-            1 => {
-                let now = Instant::now();
-                let times = self.wake.rebuilds.entry(item).or_default();
-                if !rebuild_allowed(times, now, REBUILD_WINDOW, REBUILD_LIMIT) {
-                    return;
-                }
+            1 if self.wake.may_rebuild(item) => {
                 video.rebuild(self.mtm);
-                times.push(now);
                 tracing::info!(%item, "rebuilt a stalled video after wake");
             }
             _ => {}
@@ -173,6 +178,15 @@ mod tests {
         assert!(rebuild_allowed(&mut times, now, REBUILD_WINDOW, REBUILD_LIMIT));
         times.push(now);
         assert!(!rebuild_allowed(&mut times, now, REBUILD_WINDOW, REBUILD_LIMIT));
+    }
+
+    #[test]
+    fn a_wallpaper_that_always_fails_again_is_left_alone() {
+        let (mut wake, item) = (Wake::default(), ItemId::new_v4());
+        assert_eq!([(); 4].map(|()| wake.may_rebuild(item)), [true, true, false, false]);
+        assert!(wake.may_rebuild(ItemId::new_v4()), "another one may still be built");
+        wake.forget(item);
+        assert!(wake.may_rebuild(item));
     }
 
     #[test]

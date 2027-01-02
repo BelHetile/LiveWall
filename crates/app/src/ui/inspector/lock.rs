@@ -2,7 +2,6 @@
 //! The displayed exact candidate is the only video timestamp that can be saved.
 
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -15,15 +14,15 @@ use objc2_app_kit::{
     NSButton, NSColor, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSModalResponse, NSModalResponseCancel,
     NSModalResponseOK, NSOpenPanel, NSSlider, NSStackView, NSTextAlignment, NSTextField, NSView, NSWindow,
 };
-use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+use objc2_av_foundation::AVAssetImageGenerator;
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{NSError, NSTimer};
+use objc2_core_media::kCMTimeZero;
+use objc2_foundation::NSTimer;
 
 use crate::app::{self, App};
 use crate::i18n::{text, trf};
-use crate::media::av::CM_TIMESCALE;
+use crate::media::av::{CM_TIMESCALE, asset, picture_at};
 use crate::model::{ItemId, ItemKind};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::inspector::input;
@@ -94,7 +93,7 @@ fn timed(kind: ItemKind, playable: bool, length: f64) -> bool {
     kind == ItemKind::Video && playable && length.is_finite() && length > 0.0
 }
 
-fn valid_time(time: f64, length: f64) -> Option<f64> {
+pub(super) fn valid_time(time: f64, length: f64) -> Option<f64> {
     if !time.is_finite() || !length.is_finite() || length <= 0.0 {
         return None;
     }
@@ -930,9 +929,7 @@ impl Panel {
         }
         let ticket = Ticket { generation: self.generation, slot };
         self.pending = Some(ticket);
-        let url = crate::cf::file_url(&revision.path);
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
-        let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset) };
+        let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset(&revision.path)) };
         let pixels = if slot == Slot::Candidate { MAX_CANDIDATE_PIXELS } else { MAX_THUMB_PIXELS };
         unsafe {
             generator.setAppliesPreferredTrackTransform(true);
@@ -940,19 +937,13 @@ impl Panel {
             generator.setRequestedTimeToleranceBefore(kCMTimeZero);
             generator.setRequestedTimeToleranceAfter(kCMTimeZero);
         }
-        let block = RcBlock::new(move |image: *mut CGImage, actual: CMTime, error: *mut NSError| {
-            autoreleasepool(|_| {
-                let seconds = unsafe { actual.seconds() };
-                let result = NonNull::new(image)
-                    .filter(|_| error.is_null() && seconds.is_finite() && seconds >= 0.0)
-                    .map(|image| ResultFrame { time: seconds, image: Frame(unsafe { CFRetained::retain(image) }) });
-                let delivery = Delivery { ticket, result };
-                DispatchQueue::main()
-                    .exec_async(move || crate::ui::update(|ui, _| ui.inspector.lock_frame_ready(delivery)));
-            });
+        picture_at(&generator, time, move |answer| {
+            let picture = answer.ok().filter(|picture| picture.time.is_finite() && picture.time >= 0.0);
+            let result = picture.map(|picture| ResultFrame { time: picture.time, image: Frame(picture.image) });
+            let delivery = Delivery { ticket, result };
+            DispatchQueue::main()
+                .exec_async(move || crate::ui::update(|ui, _| ui.inspector.lock_frame_ready(delivery)));
         });
-        let requested = unsafe { CMTime::with_seconds(time, CM_TIMESCALE) };
-        unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
         self.generator = Some(generator);
     }
 

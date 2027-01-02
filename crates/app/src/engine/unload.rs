@@ -96,6 +96,9 @@ impl Unload {
 
     pub fn uncover(&mut self, item: ItemId) {
         if let Some((mut cover, _)) = self.covers.remove(&item) {
+            if let Some(video) = cover.video_mut() {
+                video.release();
+            }
             cover.layers_mut().clear();
         }
     }
@@ -244,9 +247,12 @@ impl Engine {
         let Some(video) = VideoNode::new(self.mtm, item, path) else {
             return;
         };
-        let Some(old) = self.nodes.insert(item, Node::Video(video)) else {
+        let Some(mut old) = self.nodes.insert(item, Node::Video(video)) else {
             return;
         };
+        if let Some(video) = old.video_mut() {
+            video.set_playing(false);
+        }
         let keys: Vec<SurfaceKey> = old.layers().keys().cloned().collect();
         self.unload.uncover(item);
         self.unload.covers.insert(item, (old, Instant::now()));

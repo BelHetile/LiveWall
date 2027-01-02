@@ -4,18 +4,20 @@ pub(super) mod slider_value;
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSButton, NSColor, NSControl, NSControlSize, NSEvent, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
     NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
     NSStackViewGravity, NSTextAlignment, NSView,
 };
-use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
+use objc2_av_foundation::{AVLayerVideoGravityResize, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer};
 use objc2_core_foundation::{CGFloat, CGRect};
-use objc2_core_media::CMTime;
+use objc2_core_media::kCMTimeZero;
 use objc2_foundation::{NSArray, NSString, NSTimer};
 use objc2_quartz_core::{CALayer, kCAGravityResize};
 
@@ -23,10 +25,9 @@ use proto::{FillMode, Geometry};
 use scene::project::{Project, Property};
 use serde_json::Value;
 
-use crate::engine::video::preview_asset;
+use crate::engine::video::{moment, preview_asset, repeat};
 use crate::geometry::{self, Size};
 use crate::i18n::{text, tr, tr_error, trf};
-use crate::media::av::CM_TIMESCALE;
 use crate::model::{ItemId, ItemKind, SPEEDS};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::drop::DropView;
@@ -120,6 +121,9 @@ fn shown_key(library: &Library, selected: Option<usize>) -> Option<Shown> {
 
 type Offset = (Retained<NSSlider>, Retained<NumberField>);
 type Clock = (Retained<NSSlider>, Retained<NumberField>, f64);
+
+// A seek that takes longer has been lost.
+const SEEK_LIMIT: Duration = Duration::from_secs(1);
 
 struct PreviewIvars {
     media: Retained<CALayer>,
@@ -266,6 +270,8 @@ pub struct Inspector {
     player: Option<(Retained<AVQueuePlayer>, Retained<AVPlayerLooper>)>,
     timer: Option<Retained<NSTimer>>,
     clock: Option<Clock>,
+    seeking: Cell<Option<Instant>>,
+    wanted: Cell<Option<f64>>,
     playing: bool,
     seen: bool,
     listening: Option<ItemId>,
@@ -325,6 +331,8 @@ impl Inspector {
             player: None,
             timer: None,
             clock: None,
+            seeking: Cell::new(None),
+            wanted: Cell::new(None),
             playing: true,
             seen: false,
             listening: None,
@@ -530,6 +538,8 @@ impl Inspector {
         }
         cancel_timer(self.timer.take());
         self.clock = None;
+        self.seeking.take();
+        self.wanted.take();
         if let Some((player, _)) = self.player.take() {
             unsafe { player.pause() };
         }
@@ -1005,9 +1015,9 @@ impl Inspector {
         let player = player.clone();
         self.timer = Some(schedule_block(0.25, true, move || {
             let seconds = unsafe { player.currentTime().seconds() };
-            if seconds.is_finite() && length > 0.0 && !time.editing() {
-                scrub.setDoubleValue(seconds % length);
-                time.show(seconds % length);
+            if let Some(seconds) = lock::valid_time(seconds, length).filter(|_| !time.editing()) {
+                scrub.setDoubleValue(seconds);
+                time.show(seconds);
             }
         }));
     }
@@ -1144,19 +1154,36 @@ impl Inspector {
         let item = unsafe { player.currentItem() }?;
         let seconds = unsafe { item.currentTime().seconds() };
         let length = unsafe { item.duration().seconds() };
-        let time = if length.is_finite() && length > 0.0 { seconds % length } else { seconds };
-        return time.is_finite().then_some(time);
+        return lock::valid_time(seconds, length).or_else(|| seconds.is_finite().then_some(seconds));
     }
 
     pub fn seek(&self, seconds: f64) {
         if !local_playback_allowed() {
             return;
         }
-        if let Some((player, _)) = &self.player {
-            unsafe { player.seekToTime(CMTime::with_seconds(seconds, CM_TIMESCALE)) };
-        }
+        let length = self.clock.as_ref().map_or(0.0, |(_, _, length)| *length);
+        let seconds = lock::valid_time(seconds, length).unwrap_or(0.0);
         if let Some(controls) = &self.controls {
             controls.time.show(seconds);
+        }
+        self.wanted.set(Some(seconds));
+        if self.seeking.get().is_none_or(|since| since.elapsed() > SEEK_LIMIT) {
+            self.seek_on();
+        }
+    }
+
+    /// The player finishes one seek before the next one begins. A new one would cancel it, and while the slider is moved
+    /// no picture would come at all.
+    fn seek_on(&self) {
+        let next = self.player.as_ref().zip(self.wanted.take()).and_then(|((player, _), seconds)| {
+            let asset = unsafe { player.currentItem()?.asset() };
+            return Some((player, moment(&asset, seconds)));
+        });
+        self.seeking.set(next.is_some().then(Instant::now));
+        let Some((player, moment)) = next else { return };
+        let done = RcBlock::new(|_finished: Bool| crate::ui::deliver(|ui| ui.inspector.seek_on()));
+        unsafe {
+            player.seekToTime_toleranceBefore_toleranceAfter_completionHandler(moment, kCMTimeZero, kCMTimeZero, &done);
         }
     }
 
@@ -1188,8 +1215,7 @@ impl Inspector {
             && let Some(asset) = preview_asset(&item.path)
         {
             let player = unsafe { AVQueuePlayer::new(mtm) };
-            let template = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
-            let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &template) };
+            let looper = repeat(&player, &asset, mtm);
             unsafe { player.setMuted(true) };
             if self.seen && self.tab != Tab::Lock {
                 unsafe { player.play() };

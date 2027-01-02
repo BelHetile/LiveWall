@@ -6,20 +6,20 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_av_foundation::{
-    AVAsynchronousKeyValueLoading, AVKeyValueStatus, AVLayerVideoGravityResize, AVPlayerItem,
-    AVPlayerItemDidPlayToEndTimeNotification, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVAsset, AVAssetTrack, AVAsynchronousKeyValueLoading, AVKeyValueStatus, AVLayerVideoGravityResize, AVPlayerItem,
+    AVPlayerItemDidPlayToEndTimeNotification, AVPlayerLayer, AVPlayerLooper, AVPlayerLooperStatus, AVQueuePlayer,
+    AVURLAsset,
 };
-use objc2_core_media::{CMTime, kCMTimeZero};
+use objc2_core_media::{CMTime, CMTimeRange, kCMTimeZero};
 use objc2_foundation::{
     NSArray, NSError, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
 };
 use objc2_quartz_core::CALayer;
 
 use crate::app::{Event, post};
-use crate::cf::file_url;
 use crate::engine::layer::LayerSet;
 use crate::geometry::Size;
-use crate::media::av::CM_TIMESCALE;
+use crate::media::av::{CM_TIMESCALE, asset, first_picture};
 use crate::model::ItemId;
 use crate::platform::spaces::SurfaceKey;
 
@@ -91,8 +91,7 @@ impl VideoNode {
         if crate::staging_active() {
             return None;
         }
-        let url = file_url(path);
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
+        let asset = asset(path);
         let player = unsafe { AVQueuePlayer::new(mtm) };
         unsafe {
             player.setAutomaticallyWaitsToMinimizeStalling(false);
@@ -139,18 +138,9 @@ impl VideoNode {
             return true;
         };
         self.size = size;
-        let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
-        let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) };
-        self.looper = Some(looper);
+        self.looper = Some(repeat(&self.player, &self.asset, mtm));
         if let Some(seconds) = self.pending_seek.take() {
-            let zero = unsafe { kCMTimeZero };
-            unsafe {
-                self.player.seekToTime_toleranceBefore_toleranceAfter(
-                    CMTime::with_seconds(seconds.max(0.0), CM_TIMESCALE),
-                    zero,
-                    zero,
-                );
-            }
+            self.seek(seconds);
         }
         return true;
     }
@@ -161,6 +151,11 @@ impl VideoNode {
 
     pub fn problem(&self) -> Option<&str> {
         return self.problem;
+    }
+
+    /// What is loaded already still plays, then the screen gets black.
+    pub(super) fn failed(&self) -> bool {
+        return self.looper.as_ref().is_some_and(|looper| unsafe { looper.status() } == AVPlayerLooperStatus::Failed);
     }
 
     pub fn attach(&mut self, key: &SurfaceKey, root: &CALayer) {
@@ -186,7 +181,7 @@ impl VideoNode {
         self.set_playing(playing);
     }
 
-    fn set_playing(&mut self, playing: bool) {
+    pub(super) fn set_playing(&mut self, playing: bool) {
         if playing == self.playing {
             return;
         }
@@ -215,16 +210,15 @@ impl VideoNode {
         return unsafe { self.player.currentTime().seconds() };
     }
 
-    pub fn nudge(&mut self) {
-        let time = self.current_time();
+    fn seek(&self, seconds: f64) {
         let zero = unsafe { kCMTimeZero };
-        unsafe {
-            self.player.seekToTime_toleranceBefore_toleranceAfter(
-                CMTime::with_seconds(time.max(0.0), CM_TIMESCALE),
-                zero,
-                zero,
-            );
-            if self.playing {
+        unsafe { self.player.seekToTime_toleranceBefore_toleranceAfter(moment(&self.asset, seconds), zero, zero) };
+    }
+
+    pub fn nudge(&mut self) {
+        self.seek(self.current_time());
+        if self.playing {
+            unsafe {
                 self.player.play();
                 self.player.setRate(self.speed);
             }
@@ -253,11 +247,10 @@ impl VideoNode {
         }
         self.player = player;
         self.player_generation = ItemId::new_v4();
-        let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
-        self.looper = Some(unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) });
-        unsafe {
-            self.player.seekToTime(CMTime::with_seconds(time.max(0.0), CM_TIMESCALE));
-            if self.playing {
+        self.looper = Some(repeat(&self.player, &self.asset, mtm));
+        self.seek(time);
+        if self.playing {
+            unsafe {
                 self.player.play();
                 self.player.setRate(self.speed);
             }
@@ -404,18 +397,44 @@ pub fn preview_asset(path: &Path) -> Option<Retained<AVURLAsset>> {
     if !path.is_file() {
         return None;
     }
-    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+    let asset = asset(path);
     valid_video_size(&asset)?;
     Some(asset)
 }
 
-#[allow(deprecated)]
-fn video_size(asset: &AVURLAsset) -> Size {
-    let Some(media_type) = (unsafe { objc2_av_foundation::AVMediaTypeVideo }) else {
-        return Size::new(0.0, 0.0);
+/// Repeats a video. A cut one starts again with its first picture: before that a player shows nothing, and the
+/// wallpaper would be black for a moment at every repetition.
+pub fn repeat(player: &AVQueuePlayer, asset: &AVAsset, mtm: MainThreadMarker) -> Retained<AVPlayerLooper> {
+    let template = unsafe { AVPlayerItem::playerItemWithAsset(asset, mtm) };
+    return match with_pictures(asset) {
+        Some(part) => unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem_timeRange(player, &template, part) },
+        None => unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(player, &template) },
     };
-    let tracks = unsafe { asset.tracksWithMediaType(media_type) };
-    let Some(track) = tracks.firstObject() else {
+}
+
+/// Where to go for a second of a video: in a cut one not further back than its first picture.
+pub fn moment(asset: &AVAsset, seconds: f64) -> CMTime {
+    let begins = with_pictures(asset).map_or(0.0, |part| unsafe { part.start.seconds() });
+    return unsafe { CMTime::with_seconds(seconds.max(begins), CM_TIMESCALE) };
+}
+
+// The part of a cut video from its first picture to its end.
+fn with_pictures(asset: &AVAsset) -> Option<CMTimeRange> {
+    let begins = first_picture(&*video_track(asset)?)?;
+    let (start, end) = unsafe { (CMTime::with_seconds(begins, CM_TIMESCALE), asset.duration()) };
+    let part = unsafe { CMTimeRange::from_time_to_time(start, end) };
+    // AVPlayerLooper raises an exception for a part that is empty or goes beyond the video.
+    return unsafe { start.compare(end) < 0 && part.end().compare(end) <= 0 }.then_some(part);
+}
+
+#[allow(deprecated)]
+fn video_track(asset: &AVAsset) -> Option<Retained<AVAssetTrack>> {
+    let media_type = unsafe { objc2_av_foundation::AVMediaTypeVideo }?;
+    return unsafe { asset.tracksWithMediaType(media_type) }.firstObject();
+}
+
+fn video_size(asset: &AVAsset) -> Size {
+    let Some(track) = video_track(asset) else {
         return Size::new(0.0, 0.0);
     };
     let size = unsafe { track.naturalSize() };
@@ -439,7 +458,7 @@ mod tests {
         std::fs::write(&corrupt, b"not a video").expect("corrupt fixture");
         for path in [&missing, &corrupt] {
             assert!(preview_asset(path).is_none(), "bad preview asset");
-            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+            let asset = asset(path);
             let (send, receive) = std::sync::mpsc::channel();
             let block = block2::RcBlock::new(move || {
                 let _ = send.send(());
@@ -466,6 +485,26 @@ mod tests {
         receive.recv_timeout(std::time::Duration::from_secs(10)).expect("native asset completion");
         let size = loaded_video(&asset).expect("valid native video should not be rejected");
         assert!(size.w > 0.0 && size.h > 0.0);
+    }
+
+    #[test]
+    fn a_cut_video_starts_again_with_its_first_picture() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("cut.mp4");
+        // Two seconds of sound, and pictures from 0.5 to 1.5 s.
+        std::fs::write(&path, include_bytes!("../media/cut.mp4")).expect("cut video");
+        let cut = preview_asset(&path).expect("playable");
+        let part = with_pictures(&cut).expect("a part with pictures");
+        let (start, end, length) = unsafe { (part.start.seconds(), part.end().seconds(), cut.duration().seconds()) };
+        assert!(start > 0.5 && start < 0.51, "starts at {start}");
+        assert!((end - length).abs() < 1e-6, "ends at {end} of {length}");
+        for (asked, expected) in [(-1.0, start), (0.0, start), (f64::NAN, start), (1.2, 1.2), (1.9, 1.9)] {
+            let seconds = unsafe { moment(&cut, asked).seconds() };
+            assert!((seconds - expected).abs() < 0.001, "{asked} leads to {seconds}");
+        }
+        let whole = preview_asset(&crate::media::orient::tests::clip(directory.path())).expect("playable");
+        assert!(with_pictures(&whole).is_none());
+        assert!(unsafe { moment(&whole, 0.0).seconds() }.abs() < 1e-9);
     }
 
     #[test]

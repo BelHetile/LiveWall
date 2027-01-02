@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -7,14 +8,15 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceDidMountNotification, NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification, NSWorkspaceVolumeURLKey,
 };
+use objc2_av_foundation::AVPlayerItemFailedToPlayToEndTimeNotification;
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationSuspensionBehavior, NSObject,
     NSObjectProtocol, NSOperationQueue, NSProcessInfoPowerStateDidChangeNotification,
     NSProcessInfoThermalStateDidChangeNotification, NSString, NSSystemClockDidChangeNotification,
-    NSSystemTimeZoneDidChangeNotification,
+    NSSystemTimeZoneDidChangeNotification, NSURL,
 };
 
 use crate::app::{Event, post};
@@ -205,7 +207,34 @@ impl Observers {
                 &wake_system_block,
             )
         };
-        subscriptions.push((workspace_center, wake_system));
+        subscriptions.push((workspace_center.clone(), wake_system));
+
+        let mount_block = RcBlock::new(|notification: NonNull<NSNotification>| {
+            if let Some(volume) = mounted(unsafe { notification.as_ref() }) {
+                post(Event::DiskMounted(volume));
+            }
+        });
+        let mount = unsafe {
+            workspace_center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidMountNotification),
+                None,
+                Some(&queue),
+                &mount_block,
+            )
+        };
+        subscriptions.push((workspace_center, mount));
+
+        let failure_block = RcBlock::new(|_notification: NonNull<NSNotification>| post(Event::VideoFailed));
+        let center = NSNotificationCenter::defaultCenter();
+        let failure = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(AVPlayerItemFailedToPlayToEndTimeNotification),
+                None,
+                Some(&queue),
+                &failure_block,
+            )
+        };
+        subscriptions.push((center, failure));
 
         let lock_center = NSDistributedNotificationCenter::defaultCenter();
         let lock_observer = LockObserver::new(mtm);
@@ -249,6 +278,13 @@ impl Observers {
     }
 }
 
+/// Where the disk of a notification is.
+fn mounted(notification: &NSNotification) -> Option<PathBuf> {
+    let about = notification.userInfo()?;
+    let url = about.objectForKey(unsafe { NSWorkspaceVolumeURLKey })?.downcast::<NSURL>().ok()?;
+    return Some(PathBuf::from(url.path()?.to_string()));
+}
+
 impl Drop for Observers {
     fn drop(&mut self) {
         for (center, token) in &self.subscriptions {
@@ -262,6 +298,8 @@ impl Drop for Observers {
 
 #[cfg(test)]
 mod tests {
+    use objc2_foundation::NSDictionary;
+
     use super::*;
 
     #[test]
@@ -269,5 +307,20 @@ mod tests {
         let observers = Observers::disabled();
         assert!(observers.subscriptions.is_empty());
         assert!(observers.lock_center.is_none() && observers.lock_observer.is_none());
+    }
+
+    #[test]
+    fn macos_tells_where_a_disk_was_mounted() {
+        let told = |about: Option<&NSDictionary>| {
+            let name = unsafe { NSWorkspaceDidMountNotification };
+            let notification = unsafe { NSNotification::notificationWithName_object_userInfo(name, None, about) };
+            return mounted(&notification);
+        };
+        let url = NSURL::fileURLWithPath(&NSString::from_str("/Volumes/My Films"));
+        let about =
+            NSDictionary::from_slices(&[unsafe { NSWorkspaceVolumeURLKey }], &[AsRef::<AnyObject>::as_ref(&*url)]);
+        let about = unsafe { about.cast_unchecked() };
+        assert_eq!(told(Some(about)), Some(PathBuf::from("/Volumes/My Films")));
+        assert_eq!(told(None), None);
     }
 }

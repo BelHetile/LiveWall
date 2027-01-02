@@ -2,24 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+use objc2_av_foundation::AVAssetImageGenerator;
 use objc2_core_foundation::{CFDictionary, CFMutableData, CFRetained, CFString, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_core_media::{CMTime, kCMTimePositiveInfinity};
-use objc2_foundation::NSError;
+use objc2_core_media::kCMTimePositiveInfinity;
 use objc2_image_io::{CGImageDestination, CGImageSource};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
-use crate::cf::{cf_file_url, file_url};
-use crate::media::av::{CM_TIMESCALE, thumbnail_options};
+use crate::cf::cf_file_url;
+use crate::media::av::{asset, picture_at, thumbnail_options};
 use crate::media::limiter;
 use crate::model::{Availability, Item, ItemKind, Library, SourceFingerprint};
 use crate::paths::{DirKind, Paths, Visibility};
@@ -524,8 +522,7 @@ fn image(kind: ItemKind, path: &Path, duration: f64) -> io::Result<CFRetained<CG
 }
 
 fn video_frame(path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
-    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
-    let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset) };
+    let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset(path)) };
     let maximum = CGSize::new(f64::from(MAX_PX), f64::from(MAX_PX));
     unsafe {
         generator.setAppliesPreferredTrackTransform(true);
@@ -534,21 +531,13 @@ fn video_frame(path: &Path, duration: f64) -> io::Result<CFRetained<CGImage>> {
         generator.setRequestedTimeToleranceAfter(kCMTimePositiveInfinity);
     }
     let (sender, receiver) = std::sync::mpsc::channel();
-    let block = block2::RcBlock::new(move |image: *mut CGImage, _time: CMTime, error: *mut NSError| {
-        let result = if error.is_null() {
-            NonNull::new(image)
-                .map(|image| unsafe { CFRetained::retain(image) })
-                .ok_or_else(|| "no image produced".to_string())
-        } else {
-            Err(unsafe { error.as_ref() }
-                .map_or_else(|| "unknown error".to_string(), |error| error.localizedDescription().to_string()))
-        };
-        let _ = sender.send(result);
+    picture_at(&generator, duration * VIDEO_FRACTION, move |answer| {
+        let _ = sender.send(answer);
     });
-    let requested = unsafe { CMTime::with_seconds((duration * VIDEO_FRACTION).max(0.0), CM_TIMESCALE) };
-    unsafe { generator.generateCGImageAsynchronouslyForTime_completionHandler(requested, &block) };
-    let result = receiver.recv().map_err(|_| io::Error::other("video thumbnail task dropped"))?;
-    return result.map_err(|message| io::Error::other(format!("cannot generate video thumbnail: {message}")));
+    let answer = receiver.recv().map_err(|_| io::Error::other("video thumbnail task dropped"))?;
+    return answer
+        .map(|picture| picture.image)
+        .map_err(|message| io::Error::other(format!("cannot generate video thumbnail: {message}")));
 }
 
 fn image_frame(path: &Path) -> io::Result<CFRetained<CGImage>> {
@@ -590,6 +579,16 @@ fn write_jpeg(image: &CFRetained<CGImage>, dest: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_video_has_a_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.mp4");
+        std::fs::write(&path, include_bytes!("cut.mp4")).unwrap();
+        // A tenth of its length is before its first picture.
+        let image = video_frame(&path, 2.0).expect("a thumbnail");
+        assert_eq!((CGImage::width(Some(&image)), CGImage::height(Some(&image))), (64, 32));
+    }
 
     #[test]
     fn file_is_named_by_item_id() {

@@ -18,8 +18,8 @@ use objc2_video_toolbox::VTIsHardwareDecodeSupported;
 use scene::bundle::{self, Bundle};
 use serde::{Deserialize, Serialize};
 
-use crate::cf::{cf_file_url, cf_i64, cf_string, file_url};
-use crate::media::av::{format_description, image_size, load_track};
+use crate::cf::{cf_file_url, cf_i64, cf_string};
+use crate::media::av::{asset, format_description, image_size, load_track};
 use crate::model::ItemKind;
 
 const SAMPLE_LIMIT: usize = 4;
@@ -239,7 +239,7 @@ struct VideoFacts {
 }
 
 fn video_probe(path: &Path) -> Probe {
-    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
+    let asset = asset(path);
     let facts = load_video(&asset);
     let audio_codec = load_audio(&asset);
     let (facts, decode_error) = match facts {

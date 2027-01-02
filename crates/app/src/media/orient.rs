@@ -361,6 +361,8 @@ pub mod tests {
         let paths = crate::paths::Paths::at(dir.path().join("control"));
         paths.ensure().unwrap();
         let video = clip(dir.path());
+        // From here on the addresses have a mark.
+        crate::media::av::open_anew();
         let intent = owned_input(&paths, &video, ItemKind::Video);
         let original = intent.source().to_path_buf();
         let bytes = std::fs::read(&original).unwrap();

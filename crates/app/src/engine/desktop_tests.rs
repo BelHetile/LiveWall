@@ -14,6 +14,7 @@ use crate::paths::{Paths, Visibility};
 use crate::platform::desktop::fake;
 use crate::platform::multi_display::DisplayObservation;
 use crate::platform::multi_display::tests::{screen, topology, uuid};
+use crate::platform::spaces::tests::Sharing;
 
 struct Fixture {
     _folder: tempfile::TempDir,
@@ -674,6 +675,53 @@ fn the_first_desktop_gets_its_picture_back_after_the_lid_was_closed_for_a_while(
     assert_eq!((fake::shown(1, ""), shown(12), shown(21)), (Some(two.clone()), two, "/c.jpg".into()));
     test.quit();
     assert_eq!((fake::shown(1, ""), shown(12), shown(21)), (Some("/a.jpg".into()), "/b.jpg".into(), "/c.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+/// What the two desktops that displays share show on one of them.
+fn there(display: u32) -> [String; 2] {
+    [11, 12].map(|desktop| fake::shown(display, &uuid(desktop)).unwrap())
+}
+
+#[test]
+fn displays_that_share_their_desktops_keep_their_own_pictures() {
+    let _shared = Sharing::begin();
+    let (first, second) = (uuid(11), uuid(12));
+    let pictures = [(1, &first, "/a.jpg"), (1, &second, "/b.jpg"), (2, &first, "/c.jpg"), (2, &second, "/d.jpg")];
+    let pictures = pictures.map(|(display, space, picture)| (display, space.as_str(), Some(picture)));
+    let [lid, other, closed] =
+        [(1, true), (2, false), (2, true)].map(|(one, primary)| screen(one.into(), one, primary, &[11, 12]));
+    let mut test = Fixture::new(&[lid.clone(), other.clone()], &pictures);
+    let (one, two) = (test.still(), test.still());
+    test.cover(&one);
+    assert_eq!((there(1), there(2)), ([one.clone(), one.clone()], ["/c.jpg", "/d.jpg"].map(String::from)));
+    test.connect(&[closed]);
+    test.cover(&two);
+    assert_eq!((there(1), there(2)), ([one.clone(), one], [two.clone(), two.clone()]));
+    test.connect(&[lid, other]);
+    test.cover(&two);
+    assert_eq!((there(1), there(2)), ([two.clone(), two], ["/c.jpg", "/d.jpg"].map(String::from)));
+    test.quit();
+    assert_eq!((there(1), there(2)), (["/a.jpg", "/b.jpg"].map(String::from), ["/c.jpg", "/d.jpg"].map(String::from)));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
+fn a_new_display_that_shares_the_desktops_keeps_no_picture_of_ours() {
+    let _shared = Sharing::begin();
+    let mut test = alone();
+    let (one, two) = (test.still(), test.still());
+    test.show(&[(11, &one), (12, &two)], false);
+    test.settle();
+    fake::choose(2, &uuid(11), Some(&one));
+    fake::choose(2, &uuid(12), Some(&two));
+    let both = [screen(1, 1, true, &[11, 12]), screen(2, 2, false, &[11, 12])];
+    test.connect(&both);
+    assert_eq!((there(1), there(2)), ([one, two.clone()], ["/a.jpg", "/b.jpg"].map(String::from)));
+    // One more desktop, and macOS copies again. This time LiveWall hears of it at the end only.
+    fake::choose(2, &uuid(12), Some(&two));
+    test.quit();
+    assert_eq!((there(1), there(2)), (["/a.jpg", "/b.jpg"].map(String::from), ["/a.jpg", "/b.jpg"].map(String::from)));
     assert_eq!((test.written(), test.held()), (0, 0));
 }
 

@@ -104,6 +104,11 @@ release notes; JavaScript and package installers are disabled.
   reuse a version tag. Sparkle compares that build number, not just the display
   version. The signing job requires the new version and build to increase over
   the prior stable release and verifies the previous signed appcast when present.
+* Two failures on GitHub only need another start of the job, which brings another
+  machine: "The job was not acquired by Runner", and a desktop check that says
+  LiveWall "cannot even be killed" or stands still until the limit. There the
+  video driver of the virtual Mac hangs, and it does so for
+  [every program](https://github.com/tonimelisma/Otos/pull/39).
 * The native build and regression job has read-only repository permissions,
   does not persist checkout credentials, and uploads `LiveWall-macOS.zip`,
   `LiveWall.dmg`, `SHA256SUMS.txt` and notes. Only separate publication jobs

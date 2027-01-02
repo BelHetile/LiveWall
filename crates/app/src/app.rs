@@ -163,6 +163,9 @@ pub enum Event {
         item: ItemId,
         generation: ItemId,
     },
+    /// macOS could not play a video to its end.
+    VideoFailed,
+    DiskMounted(PathBuf),
     GifTick {
         item: ItemId,
         token: u64,
@@ -994,15 +997,19 @@ impl App {
                 self.publish_status();
                 self.publish_live_projection();
             }
+            Event::VideoFailed => {
+                if !self.engine.on_video_failed(&self.library) {
+                    return;
+                }
+                self.playback_changed();
+            }
+            Event::DiskMounted(volume) => self.disk_mounted(&volume),
             // Ordinary GIF frames change no status. A terminal generation
             // failure is a real state change and publishes once.
             Event::GifTick { item, token } => {
                 if self.engine.on_gif_tick(item, token) {
-                    let playback = self.playback();
-                    self.engine.refresh_playback(&self.library, &playback);
-                    self.refresh_power();
-                    self.publish_status();
-                    self.publish_live_projection();
+                    self.engine.on_broken(item, &self.library);
+                    self.playback_changed();
                 }
                 return;
             }
@@ -1023,11 +1030,7 @@ impl App {
                     return;
                 }
                 // An instant scene/web transition retires its previous node without a timer.
-                let playback = self.playback();
-                self.engine.refresh_playback(&self.library, &playback);
-                self.refresh_power();
-                self.publish_status();
-                self.publish_live_projection();
+                self.playback_changed();
                 crate::ui::changed();
             }
             Event::StillReady { item, path, staged } => {
@@ -1049,11 +1052,7 @@ impl App {
                 if !self.engine.on_cover_tick(item, generation) {
                     return;
                 }
-                let playback = self.playback();
-                self.engine.refresh_playback(&self.library, &playback);
-                self.refresh_power();
-                self.publish_status();
-                self.publish_live_projection();
+                self.playback_changed();
             }
             Event::VideoUnloadTick { item, generation } => {
                 let playback = self.playback();
@@ -1074,11 +1073,7 @@ impl App {
                 if !self.engine.on_transition_done(&key, generation) {
                     return;
                 }
-                let playback = self.playback();
-                self.engine.refresh_playback(&self.library, &playback);
-                self.refresh_power();
-                self.publish_status();
-                self.publish_live_projection();
+                self.playback_changed();
             }
             Event::WakeCheck { item, token } => self.engine.on_wake_check(item, token, &self.library),
             Event::DisplayChanged => self.on_display_changed(),
@@ -2693,6 +2688,14 @@ impl App {
         self.refresh_active_references();
         self.publish_live_projection();
         crate::ui::changed();
+    }
+
+    fn playback_changed(&mut self) {
+        let playback = self.playback();
+        self.engine.refresh_playback(&self.library, &playback);
+        self.refresh_power();
+        self.publish_status();
+        self.publish_live_projection();
     }
 
     fn reapply(&mut self) {

@@ -516,13 +516,15 @@ fn every_verb() {
     err(&socket, &["folder", "delete", MISSING]);
     err(&socket, &["library", "move", &id, "--folder", MISSING]);
 
-    ok_json(&socket, &["settings", "set", r#"{"hotkeys":{"random":{"key":"x","modifiers":["control"]}}}"#]);
+    // macOS has to know a shortcut too, so it has a command of its own.
+    err(&socket, &["settings", "set", r#"{"hotkeys":{"random":{"key":"x","modifiers":["control"]}}}"#]);
+    ok_json(&socket, &["hotkeys", "set", "random", "ctrl+opt+shift+f16"]);
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert_eq!(patched["data"]["hotkeys"]["random"]["key"], serde_json::json!("x"), "nested merge: {patched}");
+    assert_eq!(patched["data"]["hotkeys"]["random"]["key"], serde_json::json!("f16"), "shortcut not saved: {patched}");
     assert!(patched["data"]["hotkeys"]["next"].is_object(), "sibling hotkey clobbered: {patched}");
-    ok_json(&socket, &["settings", "set", r#"{"hotkeys":{"random":null}}"#]);
+    ok_json(&socket, &["hotkeys", "set", "random"]);
     let patched = ok_json(&socket, &["settings", "get"]);
-    assert!(patched["data"]["hotkeys"]["random"].is_null(), "nested delete failed: {patched}");
+    assert!(patched["data"]["hotkeys"]["random"].is_null(), "shortcut not removed: {patched}");
     ok_json(&socket, &["settings", "set", r#"{"tools":{"install_consent":true}}"#]);
     let patched = ok_json(&socket, &["settings", "get"]);
     assert_eq!(patched["data"]["tools"]["install_consent"], serde_json::json!(true), "nested merge: {patched}");

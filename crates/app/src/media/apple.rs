@@ -39,7 +39,7 @@ use objc2_video_toolbox::{
 
 use crate::cf::{cf_file_url, cf_string, file_url, ns_string, object};
 use crate::engine::gif::frame_delays;
-use crate::media::av::{CM_TIMESCALE, format_description, image_size, load_track, thumbnail_options};
+use crate::media::av::{CM_TIMESCALE, asset, format_description, image_size, load_track, thumbnail_options};
 use crate::media::plan::{
     AAC_BITRATE, AAC_CHANNELS, AAC_SAMPLE_RATE, Audio, GifPlan, VideoPlan, bitrate, even, scale_dims,
 };
@@ -123,7 +123,7 @@ pub fn run(task: &Task, progress: &Progress, cancel: &Arc<AtomicBool>) -> Result
 
 pub fn reorient_video(input: &Path, output: &Path, turns: u8) -> Result<(), TranscodeError> {
     let _ = std::fs::remove_file(output);
-    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(input), None) };
+    let asset = asset(input);
     let media = unsafe { AVMediaTypeVideo }.expect("video media type");
     let track = load_track(&asset, media).ok().flatten().ok_or(TranscodeError::NoVideo)?;
     let reader = unsafe { AVAssetReader::initWithAsset_error(AVAssetReader::alloc(), &asset) }
@@ -299,7 +299,7 @@ struct Pipeline {
 
 impl Pipeline {
     fn open(plan: &VideoPlan, codec: Codec, audio: Audio) -> Result<Self, TranscodeError> {
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(&plan.input), None) };
+        let asset = asset(&plan.input);
         let track = load_track(&asset, unsafe { AVMediaTypeVideo }.expect("video media type"))
             .ok()
             .flatten()
@@ -1036,8 +1036,7 @@ mod tests {
     }
 
     fn colors_of(path: &Path) -> Colors {
-        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&file_url(path), None) };
-        let track = load_track(&asset, unsafe { AVMediaTypeVideo }.expect("media type")).expect("tracks");
+        let track = load_track(&asset(path), unsafe { AVMediaTypeVideo }.expect("media type")).expect("tracks");
         return Colors::of(format_description(&track.expect("video")).as_deref());
     }
 
@@ -1045,6 +1044,8 @@ mod tests {
     fn a_converted_video_names_the_colors_of_its_source() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (source, new) = (clip(dir.path()), dir.path().join("new.mp4"));
+        // From here on the addresses have a mark.
+        crate::media::av::open_anew();
         assert_eq!(colors_of(&source), Colors::SCREEN, "a GIF looks the same as a video");
         // The numbers a file has for its primaries, gamma and matrix: a phone, two kinds of television, and HDR.
         for (numbers, primaries, transfer, matrix) in [

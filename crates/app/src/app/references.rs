@@ -386,6 +386,16 @@ fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
         })
 }
 
+/// The wallpapers of the library that could not be found when they were needed, and whose place is on this disk.
+fn missing_on(library: &Library, volume: &Path) -> Vec<ItemId> {
+    let missing = |item: &&Item| {
+        return !item.is_external()
+            && item.availability == Availability::Unavailable
+            && Path::new(&item.path).starts_with(volume);
+    };
+    return library.items.iter().filter(missing).map(|item| item.id).collect();
+}
+
 /// Before 2.4.0 a copy could be locked like its original, and nobody could turn, move or delete it.
 fn owned_availability(paths: &Paths, item: &Item, visibility: Visibility) -> Availability {
     let Ok(file) = paths.managed_item_path(item, visibility) else { return Availability::Unavailable };
@@ -550,6 +560,21 @@ impl App {
             self.engine.live_items().chain(self.engine.typed_reference_items(&self.library)),
             |id| self.scheduled_playlist_member(id),
         )
+    }
+
+    /// A disk is there, maybe again. Nothing else tells that the files of the library and the linked ones are back.
+    pub(super) fn disk_mounted(&mut self, volume: &Path) {
+        crate::media::av::open_anew();
+        if self.is_staging() || self.mutation_busy() || self.stopped {
+            return;
+        }
+        for item in missing_on(&self.library, volume) {
+            self.source_ready(item);
+        }
+        self.engine.on_mounted(volume, &self.library);
+        self.references.checked.borrow_mut().clear();
+        crate::ui::reference_slot_available();
+        self.reapply();
     }
 
     pub(super) fn refresh_active_references(&mut self) {
@@ -1354,6 +1379,30 @@ mod tests {
         assert_eq!(owned_availability(&paths, &item, Visibility::Public), Availability::Available);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(owned_availability(&paths, &item, Visibility::Public), Availability::Unavailable);
+    }
+
+    #[test]
+    fn a_disk_that_is_back_brings_only_its_own_missing_wallpapers() {
+        let mut library = Library::default();
+        let mut add = |path: &str, availability: Availability, linked: bool| {
+            let mut item: Item = serde_json::from_value(json!({
+                "id": Uuid::new_v4(), "kind": "image", "path": path, "title": "fixture", "added_at": "2024-01-01T00:00:00Z"
+            }))
+            .unwrap();
+            if linked {
+                let fingerprint = test_key(item.id).fingerprint;
+                item.storage = crate::model::MediaStorage::ExternalReference { fingerprint };
+            }
+            item.availability = availability;
+            library.items.push(item);
+            return library.items.last().map(|item| item.id).unwrap();
+        };
+        let lost = add("/Volumes/Films/LiveWall Media/Wallpapers/1.png", Availability::Unavailable, false);
+        add("/Volumes/Films/LiveWall Media/Wallpapers/2.png", Availability::Available, false);
+        add("/Volumes/Films 2/LiveWall Media/Wallpapers/3.png", Availability::Unavailable, false);
+        add("/Volumes/Films/linked.png", Availability::Unavailable, true);
+        assert_eq!(missing_on(&library, Path::new("/Volumes/Films")), [lost]);
+        assert!(missing_on(&library, Path::new("/Volumes/Backup")).is_empty());
     }
 
     #[test]

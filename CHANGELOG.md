@@ -47,11 +47,15 @@ All notable changes to LiveWall are listed here. The format is based on
 - The still of a scene with a video inside needed up to 1 GB of memory, and some of these videos were not shown.
 - Converted WebM and MKV videos looked much worse than the original, converted GIFs were lighter, and the colors of
   some videos changed. WebP pictures could not be turned, and every turn cost JPEG and HEIC pictures some quality.
+- Videos that were cut without converting them often had no still for the Lock Screen and were black for a moment at
+  every repetition.
+- A wallpaper from an external disk turned black or stood still after the disk was pulled out, also once it was back.
 - A link to a playlist or a channel downloaded all of its videos, although only one was kept.
 - Web wallpapers that show a website stayed empty after a moment without network, and a muted one could still be heard.
 - A wallpaper added from a locked or read-only file could not be made private, and its file stayed behind when it was
   deleted.
 - A number typed in the inspector or the settings was lost after a click elsewhere, or overwritten during a download.
+- The slider under the preview could stop seconds away from the moment it was moved to.
 - The first double-click on a wallpaper could set the one next to it.
 - Shortcuts stopped working when another app came to the front or the private folders locked while one was being
   recorded.

@@ -2,6 +2,10 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
+#[cfg(not(test))]
+use objc2::MainThreadMarker;
+#[cfg(not(test))]
+use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 
 use crate::cf::{cf_i64, cf_ref, cf_string, cf_u64, downcast_array, downcast_dict};
@@ -66,6 +70,18 @@ impl SurfaceKey {
         Self { display, space: space.into() }
     }
 }
+
+/// Whether all displays show the same desktops, as the user has turned off that they have separate ones. macOS takes that
+/// over at the next login only.
+#[cfg(not(test))]
+pub(crate) fn shared() -> bool {
+    static SHARED: OnceLock<bool> = OnceLock::new();
+    let ask = |mtm| *SHARED.get_or_init(|| !NSScreen::screensHaveSeparateSpaces(mtm));
+    return MainThreadMarker::new().is_some_and(ask);
+}
+
+#[cfg(test)]
+pub(crate) use tests::shared;
 
 /// The names of the desktops that can have a wallpaper of their own.
 pub fn plan(topology: &Topology) -> Vec<String> {
@@ -260,8 +276,34 @@ fn parse_space(dict: &CFDictionary<CFString, CFType>) -> Option<Space> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        static SHARED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn shared() -> bool {
+        SHARED.get()
+    }
+
+    /// As long as this is there, all displays have the same desktops.
+    pub(crate) struct Sharing;
+
+    impl Sharing {
+        pub(crate) fn begin() -> Self {
+            SHARED.set(true);
+            Self
+        }
+    }
+
+    impl Drop for Sharing {
+        fn drop(&mut self) {
+            SHARED.set(false);
+        }
+    }
 
     fn space(uuid: &str, id: u64, kind: i64) -> Space {
         return Space {

@@ -890,7 +890,7 @@ pub fn keeps_its_button(mtm: MainThreadMarker) -> bool {
     use objc2_foundation::{NSDate, NSRunLoop};
 
     let mut library = Library::recovery_projection();
-    library.items.push(Item::sample("One", ItemKind::Video));
+    library.items.push(Item::sample("video", ItemKind::Video));
     let theme = Theme::new(crate::ui::palette::Palette::BUILT_IN[0].1);
     let tile = TileView::new(mtm, 0, &library, Scope::All, &theme);
     let bottom = |width: CGFloat, list: bool| {

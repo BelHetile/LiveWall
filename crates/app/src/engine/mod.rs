@@ -16,6 +16,7 @@ mod multi_live;
 mod node;
 mod occlusion;
 mod old_stills;
+mod renew;
 mod report;
 mod restore_readback;
 mod retired_lease;
@@ -699,16 +700,20 @@ impl Engine {
         self.finish_transitions_over(|_| true);
         for item in small {
             let Some(max_px) = self.shown_px(item) else { continue };
-            // The old one stays if the file cannot be read any more.
             self.picture_sizes.insert(item, max_px);
-            let Some(node) = self.build_node(item, library, max_px) else { continue };
-            let Some(mut old) = self.nodes.insert(item, node) else { continue };
-            let keys: Vec<_> = old.layers().keys().cloned().collect();
-            for key in keys {
-                self.attach(item, &key);
-            }
-            old.layers_mut().clear();
+            self.draw_again(item, max_px, library);
         }
+    }
+
+    /// The old one stays if the file cannot be read any more.
+    fn draw_again(&mut self, item: ItemId, max_px: u32, library: &Library) {
+        let Some(node) = self.build_node(item, library, max_px) else { return };
+        let Some(mut old) = self.nodes.insert(item, node) else { return };
+        let keys: Vec<_> = old.layers().keys().cloned().collect();
+        for key in keys {
+            self.attach(item, &key);
+        }
+        old.layers_mut().clear();
     }
 
     /// Every desktop with a wallpaper gets its window, and the ones that are there follow their display.
