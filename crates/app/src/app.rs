@@ -405,7 +405,7 @@ fn discard_media(paths: &Paths, item: &Item) {
         .find_map(|visibility| paths.managed_item_path(item, visibility).ok())
     {
         if item.kind == ItemKind::Web {
-            if let Err(error) = std::fs::remove_dir_all(&file) {
+            if let Err(error) = bundle::remove(&file) {
                 tracing::warn!(%error,"cannot delete owned page folder");
             }
             crate::engine::page::forget(item.id);
@@ -447,11 +447,8 @@ fn cleanup_removed_media(paths: &Paths, item: &Item, visibility: Visibility) -> 
     if !item.is_external() {
         match paths.managed_item_path(item, visibility) {
             Ok(file) => {
-                let result = if item.kind == ItemKind::Web {
-                    std::fs::remove_dir_all(&file)
-                } else {
-                    std::fs::remove_file(&file)
-                };
+                let result =
+                    if item.kind == ItemKind::Web { bundle::remove(&file) } else { std::fs::remove_file(&file) };
                 if let Err(error) = result
                     && error.kind() != std::io::ErrorKind::NotFound
                 {

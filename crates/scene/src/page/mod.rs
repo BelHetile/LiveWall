@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::bundle::PROJECT;
-use crate::files::{Files, MAX_DOCUMENT_BYTES, contained_existing, inside, inside_existing, read_regular};
+use crate::bundle::{self, PROJECT};
+use crate::files::{self, Files, MAX_DOCUMENT_BYTES, contained_existing, inside, inside_existing, read_regular};
 use crate::spectrum::{BANDS, Levels};
 use crate::value;
 
@@ -112,7 +112,7 @@ pub fn take(folder: &Path, source: &Path) -> io::Result<String> {
         (chosen_sources(source), place.clone())
     };
     for file in files {
-        if let Err(error) = std::fs::copy(&file, target.join(file.file_name().unwrap_or_default())) {
+        if let Err(error) = files::copy(&file, &target.join(file.file_name().unwrap_or_default())) {
             let _ = std::fs::remove_dir_all(place);
             return Err(error);
         }
@@ -125,7 +125,7 @@ pub fn discard(folder: &Path, value: &Value) {
     let own = value.as_str().and_then(|value| value.strip_prefix(CHOSEN)?.strip_prefix('/')?.split('/').next());
     let place = own.filter(|own| !own.is_empty()).and_then(|own| inside(&chosen_root(folder)?, own));
     if let Some(place) = place {
-        let _ = std::fs::remove_dir_all(place);
+        let _ = bundle::remove(&place);
         // These go only if nothing else is in them.
         let _ = std::fs::remove_dir(folder.join(CHOSEN));
         let _ = std::fs::remove_dir(folder);

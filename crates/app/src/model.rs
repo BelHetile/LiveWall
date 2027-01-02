@@ -990,6 +990,23 @@ impl Library {
         changed | self.reconcile_playlist_assignments()
     }
 
+    /// Version 2.3.0 drops the revision of a converted file when it saves the library. The name of the file still has it.
+    pub fn recall_revisions(&mut self) -> bool {
+        let mut recalled = false;
+        for item in &mut self.items {
+            if item.is_external() || item.media_revision.is_some() || !item.kind.supports_reference() {
+                continue;
+            }
+            let id = item.id.to_string();
+            let stem = std::path::Path::new(&item.path).file_stem().and_then(std::ffi::OsStr::to_str);
+            let named = stem.and_then(|stem| stem.strip_prefix(&id)?.strip_prefix("--"));
+            let revision = named.and_then(|text| Uuid::parse_str(text).ok().filter(|found| found.to_string() == text));
+            item.media_revision = revision.filter(|revision| !revision.is_nil());
+            recalled |= item.media_revision.is_some();
+        }
+        return recalled;
+    }
+
     /// Repair only playlist-specific data loaded from disk. Legacy assignments
     /// are unchanged, and private members/cursors are preserved through a lock.
     pub fn normalize_playlists(&mut self) -> bool {
@@ -1643,6 +1660,35 @@ mod tests {
         assert_eq!(restored.source_fingerprint(), Some(&fingerprint()));
         assert_eq!(restored.availability, Availability::Unknown);
         assert!(restored.playable && !restored.is_playable());
+    }
+
+    #[test]
+    fn only_the_own_name_of_a_converted_file_tells_its_revision() {
+        let (id, other, revision) = (Uuid::from_u128(0xa1), Uuid::from_u128(0xa2), Uuid::from_u128(0xb1));
+        let recalled = |name: String, kind: &str| {
+            let mut library: Library = serde_json::from_value(serde_json::json!({"v": 1, "items": [{
+                "id": id, "kind": kind, "path": format!("/library/Wallpapers/{name}"), "title": "A",
+                "added_at": "1970-01-01T00:00:00Z"
+            }]}))
+            .unwrap();
+            let changed = library.recall_revisions();
+            assert_eq!(changed, library.items[0].media_revision.is_some());
+            assert!(!library.recall_revisions(), "once");
+            return library.items[0].media_revision;
+        };
+        assert_eq!(recalled(format!("{id}--{revision}.mov"), "video"), Some(revision));
+        for name in [
+            format!("{id}.mov"),
+            format!("{other}--{revision}.mov"),
+            format!("{id}--{}.mov", Uuid::nil()),
+            format!("{id}--{}.mov", revision.to_string().to_uppercase()),
+            format!("{id}--{revision}--{revision}.mov"),
+            format!("{id}-{revision}.mov"),
+            format!("{id}--{revision}.optimize.mov"),
+        ] {
+            assert_eq!(recalled(name.clone(), "video"), None, "{name}");
+        }
+        assert_eq!(recalled(format!("{id}--{revision}.pkg"), "scene"), None);
     }
 
     #[test]

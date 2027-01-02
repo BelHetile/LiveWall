@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -163,6 +163,32 @@ pub(crate) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, Error> 
     return read_limited(file, limit);
 }
 
+/// A copy that can be moved and deleted. The lock of the Finder, which a read-only file on a Windows disk has as well, stays
+/// with the original.
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::copy(from, to)?;
+    return unlock(to);
+}
+
+pub fn unlock(path: &Path) -> io::Result<()> {
+    let note = std::fs::symlink_metadata(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::darwin::fs::MetadataExt;
+        use std::os::unix::ffi::OsStrExt;
+        const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
+        if note.st_flags() & LOCKS != 0 {
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: the name stays alive for the whole call.
+            if unsafe { libc::lchflags(name.as_ptr(), note.st_flags() & !LOCKS) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    let _ = note;
+    return Ok(());
+}
+
 pub fn is_engine(folder: &Path) -> bool {
     return folder.join("shaders/common.h").is_file() && folder.join("materials/util/white.tex").is_file();
 }
@@ -273,6 +299,23 @@ mod tests {
             let _ = send.send(read_regular(&path, 4).is_err());
         });
         assert!(receive.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_of_a_locked_file_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, own) = (dir.path().join("a.png"), dir.path().join("own.png"));
+        std::fs::write(&file, "picture").unwrap();
+        for lock in ["uchg", "uappnd"] {
+            assert!(std::process::Command::new("/usr/bin/chflags").arg(lock).arg(&file).status().unwrap().success());
+            copy(&file, &own).unwrap();
+            std::fs::remove_file(&own).unwrap();
+            assert!(std::fs::remove_file(&file).is_err(), "the original stays as it was: {lock}");
+            unlock(&file).unwrap();
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(unlock(&file).is_err());
     }
 
     #[test]

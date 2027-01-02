@@ -509,7 +509,13 @@ impl ControlLock {
         {
             return Err(invalid("LiveWall configured media belongs to a different storage owner."));
         }
-        let (library, notice) = if let Some(library) = library {
+        let (library, notice) = if let Some(mut library) = library {
+            if repair
+                && library.recall_revisions()
+                && let Err(error) = self.commit(&manifest, &library)
+            {
+                tracing::warn!(error = %error.cause, "the revisions of converted files are not saved yet");
+            }
             (library, None)
         } else {
             // A start that stopped between the two steps leaves no library, only the copy.
@@ -1180,6 +1186,26 @@ mod tests {
         assert_eq!(guard.root(), root);
         let place = startup.paths.managed_item_path(&startup.library.items[0], crate::paths::Visibility::Public);
         assert_eq!(place.unwrap(), root.join(format!("Wallpapers/{name}.png")));
+    }
+
+    #[test]
+    fn converted_files_are_found_again_after_an_older_release_saved_the_library() {
+        let (id, revision) = (Uuid::new_v4(), Uuid::new_v4());
+        let name = format!("Wallpapers/{id}--{revision}.mov");
+        let (_temp, paths, guard) = profile(&[(&name, b"media")]);
+        let older = serde_json::json!({"v": 1, "items": [{
+            "id": id, "kind": "video", "path": guard.root().join(&name), "title": "Fixture",
+            "added_at": "1970-01-01T00:00:00Z", "optimized": true
+        }]});
+        fs::write(guard.root().join(MANIFEST), serde_json::to_vec(&older).unwrap()).unwrap();
+        for _ in 0..2 {
+            let startup = guard.bootstrap(&paths).unwrap();
+            let item = &startup.library.items[0];
+            assert_eq!(item.media_revision, Some(revision));
+            let place = startup.paths.managed_item_path(item, crate::paths::Visibility::Public);
+            assert_eq!(place.unwrap(), guard.root().join(&name));
+            assert_eq!(guard.transaction_manifest().unwrap(), startup.library);
+        }
     }
 
     #[test]

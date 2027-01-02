@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -7,7 +8,7 @@ use serde_json::Value;
 use crate::Error;
 use crate::document::{Content, Document};
 use crate::files::{
-    Files, MAX_DOCUMENT_BYTES, MAX_PREVIEW_BYTES, contained_existing, inside, inside_existing, read_regular,
+    self, Files, MAX_DOCUMENT_BYTES, MAX_PREVIEW_BYTES, contained_existing, inside, inside_existing, read_regular,
 };
 use crate::package::{self, MAX_PACKAGE_BYTES, Package};
 use crate::project::{Kind, Project};
@@ -194,15 +195,27 @@ pub fn keep(page: &Page, target: &Path) -> Result<(), Error> {
     for (name, source) in walk(&page.folder)? {
         let copy = target.join(name);
         std::fs::create_dir_all(copy.parent().unwrap_or(target))?;
-        std::fs::copy(source, copy)?;
+        files::copy(&source, &copy)?;
     }
     let shown = page.project.preview.as_deref().and_then(|name| inside(target, name));
     if let (Some(preview), Some(shown)) = (&page.preview, shown)
         && preview.metadata().is_ok_and(|note| note.is_file() && note.len() <= MAX_PREVIEW_BYTES as u64)
     {
-        std::fs::copy(preview, shown)?;
+        files::copy(preview, &shown)?;
     }
     return Ok(());
+}
+
+/// Deletes the folder of a page. Before 2.4.0 its files could be locked like their originals.
+pub fn remove(folder: &Path) -> io::Result<()> {
+    let removed = std::fs::remove_dir_all(folder);
+    if !removed.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
+        return removed;
+    }
+    for (_, file) in walk(folder).map_err(io::Error::other)? {
+        files::unlock(&file)?;
+    }
+    return std::fs::remove_dir_all(folder);
 }
 
 pub fn cover(path: &Path) -> Result<Cover, Error> {
@@ -513,6 +526,33 @@ mod tests {
             assert!(weight(&kept) > 7, "every file counts");
             assert_eq!(cover(&kept).expect("cover").preview.as_deref(), Some(picture.as_bytes()));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_page_from_a_locked_folder_can_be_deleted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (folder, kept) = (dir.path().join("page"), dir.path().join("kept"));
+        let lock = |flag: &str, folder: &Path| {
+            let done = std::process::Command::new("/usr/bin/chflags").args(["-R", flag]).arg(folder).status();
+            assert!(done.expect("chflags").success());
+        };
+        write(&folder, PROJECT, json!({ "type": "web", "file": "index.html", "preview": "p.jpg" }).to_string());
+        write(&folder, "index.html", "<p>");
+        write(&folder, "p.jpg", "day");
+        write(&folder, "js/a.js", "1");
+        lock("uchg", &folder);
+        let Ok(Bundle::Page(page)) = open(&folder) else { panic!("a page") };
+        keep(&page, &kept).expect("the preview is written twice");
+        std::fs::remove_dir_all(&kept).expect("the copies are free");
+        for name in [PROJECT, "index.html", "js/a.js"] {
+            write(&kept, name, "older");
+            lock("uchg", &kept.join(name));
+        }
+        assert!(std::fs::remove_dir_all(&kept).is_err());
+        remove(&kept).expect("an older copy goes as well");
+        assert!(!kept.exists() && folder.join("js/a.js").is_file());
+        lock("nouchg", &folder);
     }
 
     #[test]

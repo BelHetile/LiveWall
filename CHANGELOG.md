@@ -48,6 +48,8 @@ All notable changes to LiveWall are listed here. The format is based on
   some videos changed. WebP pictures could not be turned.
 - A link to a playlist or a channel downloaded all of its videos, although only one was kept.
 - Web wallpapers that show a website stayed empty after a moment without network, and a muted one could still be heard.
+- A wallpaper added from a locked or read-only file could not be made private, and its file stayed behind when it was
+  deleted.
 - A number typed in the inspector or the settings was lost after a click elsewhere, or overwritten during a download.
 - The first double-click on a wallpaper could set the one next to it.
 - Shortcuts stopped working when another app came to the front or the private folders locked while one was being
@@ -60,7 +62,7 @@ All notable changes to LiveWall are listed here. The format is based on
   cannot update themselves and forget your own desktop pictures when they quit; the command remembers them. The DMG is
   for a first installation. Your library and settings stay where they are.
 - **Before you go back to 2.3.0 or older**, copy all linked files into LiveWall. Older versions do not know linked files
-  and a moved library and could change your original files.
+  and a moved library and could change your original files. They also forget your playlists.
 
 ## [2.3.0] - 2026-12-28
 

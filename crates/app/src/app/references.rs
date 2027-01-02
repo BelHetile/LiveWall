@@ -17,7 +17,7 @@ use crate::media::thumb;
 use crate::model::{
     Availability, FolderId, Item, ItemId, ItemKind, Library, LockAssignment, PlaylistId, SourceFingerprint,
 };
-use crate::paths::Visibility;
+use crate::paths::{Paths, Visibility};
 use crate::platform::{cancel_timer, schedule_timer};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -386,6 +386,15 @@ fn reference_source_valid(paths: &crate::paths::Paths, item: &Item) -> bool {
         })
 }
 
+/// Before 2.4.0 a copy could be locked like its original, and nobody could turn, move or delete it.
+fn owned_availability(paths: &Paths, item: &Item, visibility: Visibility) -> Availability {
+    let Ok(file) = paths.managed_item_path(item, visibility) else { return Availability::Unavailable };
+    if let Err(error) = scene::files::unlock(&file) {
+        tracing::warn!(%error, "cannot unlock a wallpaper of the library");
+    }
+    return Availability::Available;
+}
+
 impl App {
     pub(super) fn validate_startup_sources(&mut self) {
         let private: HashSet<_> =
@@ -401,11 +410,7 @@ impl App {
                 };
             } else {
                 let visibility = Visibility::from(item.folder.is_some_and(|id| private.contains(&id)));
-                item.availability = if self.paths.managed_item_path(item, visibility).is_ok() {
-                    Availability::Available
-                } else {
-                    Availability::Unavailable
-                };
+                item.availability = owned_availability(&self.paths, item, visibility);
             }
         }
     }
@@ -1328,6 +1333,27 @@ mod tests {
         assert!(import::reference_matches(Path::new(&forged.path), forged.source_fingerprint().unwrap()));
         assert!(!reference_source_valid(&paths, &forged));
         assert_eq!(std::fs::read(protected).unwrap(), b"synthetic bytes");
+    }
+
+    #[test]
+    fn a_copy_that_was_locked_like_its_original_is_freed_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("data"));
+        paths.ensure().unwrap();
+        let id = Uuid::new_v4();
+        let file = paths.wallpapers_dir().join(format!("{id}.png"));
+        std::fs::write(&file, b"picture").unwrap();
+        let item: Item = serde_json::from_value(json!({
+            "id": id, "kind": "image", "path": file, "title": "fixture", "added_at": "2024-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(std::process::Command::new("/usr/bin/chflags").arg("uchg").arg(&file).status().unwrap().success());
+        assert!(std::fs::remove_file(&file).is_err());
+        assert_eq!(owned_availability(&paths, &item, Visibility::Private), Availability::Unavailable);
+        assert!(std::fs::remove_file(&file).is_err(), "a file in another place is not touched");
+        assert_eq!(owned_availability(&paths, &item, Visibility::Public), Availability::Available);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(owned_availability(&paths, &item, Visibility::Public), Availability::Unavailable);
     }
 
     #[test]

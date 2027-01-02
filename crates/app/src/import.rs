@@ -357,8 +357,7 @@ fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()>
             if !std::fs::metadata(input)?.is_file() {
                 return Err(std::io::Error::other("not a regular imported file"));
             }
-            std::fs::copy(input, target)?;
-            Ok(())
+            scene::files::copy(input, target)
         }
         Transfer::Move => {
             use std::os::unix::fs::MetadataExt;
@@ -525,6 +524,20 @@ mod tests {
         place(&copy, &moved, Transfer::Move).expect("move");
         assert!(!copy.exists(), "move must remove the original");
         assert!(moved.exists());
+    }
+
+    #[test]
+    fn a_locked_file_gives_a_copy_that_can_move_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let [source, copy, library] = ["a.bin", "copy.bin", "library.bin"].map(|name| dir.path().join(name));
+        std::fs::write(&source, b"data").expect("write");
+        let locked = std::process::Command::new("/usr/bin/chflags").arg("uchg").arg(&source).status();
+        assert!(locked.expect("chflags").success());
+        place(&source, &copy, Transfer::Copy).expect("copy");
+        rename_exclusive(&copy, &library).expect("into the library");
+        std::fs::remove_file(&library).expect("and out of it");
+        assert!(std::fs::remove_file(&source).is_err(), "the lock of the original stays");
+        scene::files::unlock(&source).expect("unlock");
     }
 
     #[test]
