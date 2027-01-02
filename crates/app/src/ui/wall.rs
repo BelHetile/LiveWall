@@ -9,8 +9,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSButton, NSClipView, NSColor, NSDragOperation,
-    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAppearanceCustomization, NSButton, NSClipView, NSColor,
+    NSDragOperation, NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
     NSEventModifierFlags, NSImage, NSImageView, NSLayoutAttribute, NSMenu, NSPasteboardItem, NSScrollView,
     NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSTextAlignment, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
@@ -416,16 +416,6 @@ define_class!(
                 .and_then(|index| tile_target::after(id, || crate::ui::select(Some(index)), super::library_actions::visible_index))
                 .and_then(|index| menus::context_menu(self.mtm(), index))
         }
-
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.hover(true);
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            self.hover(false);
-        }
     }
 
     unsafe impl NSObjectProtocol for TileView {}
@@ -509,19 +499,18 @@ impl TileView {
 
     fn new(mtm: MainThreadMarker, index: usize, library: &Library, scope: Scope, theme: &Theme) -> Retained<Self> {
         let item = &library.items[index];
-        let dark = is_dark(&objc2_app_kit::NSApplication::sharedApplication(mtm).effectiveAppearance());
 
         let plate = CALayer::new();
         plate.setShadowColor(Some(&widgets::cg(mtm, &NSColor::blackColor())));
-        plate.setShadowOpacity(if dark { 0.4 } else { 0.14 });
+        plate.setShadowOpacity(shadow(mtm));
         plate.setShadowRadius(8.0);
         plate.setShadowOffset(CGSize::new(0.0, 3.0));
-        plate.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::windowBackgroundColor())));
+        widgets::fill(mtm, &plate, &NSColor::windowBackgroundColor());
         let clip = CALayer::new();
         clip.setMasksToBounds(true);
         clip.setBorderWidth(0.5);
-        clip.setBorderColor(Some(&widgets::cg(mtm, &theme.hairline)));
-        clip.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+        widgets::border(mtm, &clip, &theme.hairline);
+        widgets::fill(mtm, &clip, &NSColor::quaternaryLabelColor());
         let image = CALayer::new();
         image.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         if let Some(thumb) = &item.image {
@@ -529,16 +518,16 @@ impl TileView {
         }
         clip.addSublayer(&image);
         let bar = CALayer::new();
-        bar.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::fill(mtm, &bar, &theme.accent);
         bar.setHidden(true);
         clip.addSublayer(&bar);
         plate.addSublayer(&clip);
 
         let ring = CALayer::new();
-        ring.setBorderColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::border(mtm, &ring, &theme.accent);
         ring.setOpacity(0.0);
         let highlight = CALayer::new();
-        highlight.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent_soft)));
+        widgets::fill(mtm, &highlight, &theme.accent_soft);
         highlight.setCornerRadius(12.0);
         highlight.setOpacity(0.0);
 
@@ -592,19 +581,6 @@ impl TileView {
         this.addSubview(&ivars.chips);
         this.addSubview(&ivars.name);
         this.addSubview(&ivars.meta);
-        let options = NSTrackingAreaOptions::MouseEnteredAndExited
-            | NSTrackingAreaOptions::ActiveInKeyWindow
-            | NSTrackingAreaOptions::InVisibleRect;
-        let area = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                CGRect::ZERO,
-                options,
-                Some(&this),
-                None,
-            )
-        };
-        this.addTrackingArea(&area);
         return this;
     }
 
@@ -634,11 +610,7 @@ impl TileView {
         let folder =
             item.folder.and_then(|folder| library.folders.get(folder)).cloned().unwrap_or_else(|| tr("Unfiled"));
         let size = if item.bytes > 0 { super::state::size_text(item.bytes) } else { "—".into() };
-        let added = if calendar {
-            schedule.unwrap_or("—").to_owned()
-        } else {
-            item.added.to_zoned(jiff::tz::TimeZone::system()).strftime("%-d.%m.%Y").to_string()
-        };
+        let added = if calendar { schedule.unwrap_or("—").to_owned() } else { crate::i18n::date(item.added) };
         let kind = super::storage_ui::storage_badge(item)
             .map_or_else(|| tr(kind_name(item.kind)), |badge| format!("{} · {}", tr(kind_name(item.kind)), tr(badge)));
         for (label, value) in details.columns.iter().zip([kind, folder, size, added]) {
@@ -821,10 +793,11 @@ impl TileView {
         }
         *ivars.chips_key.borrow_mut() = key;
         *ivars.accent.borrow_mut() = theme.accent.clone();
-        ivars.bar.setBackgroundColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
-        ivars.clip.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.hairline)));
-        ivars.ring.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
-        ivars.highlight.setBackgroundColor(Some(&widgets::cg(self.mtm(), &theme.accent_soft)));
+        ivars.plate.setShadowOpacity(shadow(self.mtm()));
+        widgets::fill(self.mtm(), &ivars.bar, &theme.accent);
+        widgets::border(self.mtm(), &ivars.clip, &theme.hairline);
+        widgets::border(self.mtm(), &ivars.ring, &theme.accent);
+        widgets::fill(self.mtm(), &ivars.highlight, &theme.accent_soft);
         if let Some(layer) = ivars.chips.layer() {
             let fade = CATransition::animation();
             fade.setType(unsafe { kCATransitionFade });
@@ -893,6 +866,14 @@ impl TileView {
         let color = if selected { ivars.accent.borrow().clone() } else { NSColor::labelColor() };
         ivars.name.setTextColor(Some(&color));
     }
+}
+
+fn dark_now(mtm: MainThreadMarker) -> bool {
+    return is_dark(&objc2_app_kit::NSApplication::sharedApplication(mtm).effectiveAppearance());
+}
+
+fn shadow(mtm: MainThreadMarker) -> f32 {
+    return if dark_now(mtm) { 0.4 } else { 0.14 };
 }
 
 fn put(layer: &CALayer, frame: CGRect) {
@@ -1020,6 +1001,7 @@ pub struct WallIvars {
     calendar: Cell<bool>,
     columns: Cell<usize>,
     keyboard: Cell<bool>,
+    dark: Cell<bool>,
     last_width: Cell<CGFloat>,
     last_height: Cell<CGFloat>,
     reference_cursor: Cell<usize>,
@@ -1059,8 +1041,20 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, _event: &NSEvent) {
-            if self.ivars().keyboard.replace(false) {
-                self.rehover();
+            self.ivars().keyboard.set(false);
+            self.rehover();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.hover(None);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            let () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            if is_dark(&self.effectiveAppearance()) != self.ivars().dark.get() {
+                later(super::Ui::recolor);
             }
         }
     }
@@ -1135,10 +1129,10 @@ fn download_pill(
     status_track.widthAnchor().constraintEqualToConstant(STATUS_WIDTH).setActive(true);
     status_track.heightAnchor().constraintEqualToConstant(STATUS_BAR).setActive(true);
     let status_fill = CALayer::new();
-    status_fill.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent)));
+    widgets::fill(mtm, &status_fill, &theme.accent);
     status_fill.setCornerRadius(STATUS_BAR / 2.0);
     if let Some(layer) = status_track.layer() {
-        layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+        widgets::fill(mtm, &layer, &NSColor::quaternaryLabelColor());
         layer.setCornerRadius(STATUS_BAR / 2.0);
         layer.setMasksToBounds(true);
         layer.addSublayer(&status_fill);
@@ -1225,7 +1219,7 @@ fn drop_target(mtm: MainThreadMarker, theme: &Theme) -> Retained<Passive> {
     if let Some(layer) = target.layer() {
         layer.setCornerRadius(RADIUS);
         layer.setBorderWidth(TARGET_BORDER);
-        layer.setBorderColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::border(mtm, &layer, &theme.accent);
     }
     let icon = widgets::symbol_view(mtm, "plus.rectangle.on.rectangle", 18.0, &NSColor::labelColor());
     let text = widgets::label(mtm, "Drop to add to the library", 14.0, &Weight::Semibold, &NSColor::labelColor());
@@ -1313,6 +1307,7 @@ impl WallView {
             calendar: Cell::new(false),
             columns: Cell::new(1),
             keyboard: Cell::new(false),
+            dark: Cell::new(false),
             last_width: Cell::new(0.0),
             last_height: Cell::new(0.0),
             reference_cursor: Cell::new(0),
@@ -1341,6 +1336,7 @@ impl WallView {
             note.centerYAnchor().constraintEqualToAnchor(&this.centerYAnchor()).setActive(true);
         }
         let options = NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::ActiveInKeyWindow
             | NSTrackingAreaOptions::InVisibleRect;
         let area = unsafe {
@@ -1403,9 +1399,7 @@ impl WallView {
     fn step(&self, delta: isize) {
         let ivars = self.ivars();
         ivars.keyboard.set(true);
-        for tile in ivars.tiles.borrow().iter().filter(|tile| tile.ivars().hovered.get()) {
-            tile.hover(false);
-        }
+        self.hover(None);
         let next = wall_layout::step(&ivars.logical.borrow().rows, ivars.selected.get(), delta);
         if let Some(index) = next.and_then(|row| super::library_actions::visible_index(row.id)) {
             crate::ui::reveal(index);
@@ -1415,11 +1409,12 @@ impl WallView {
     pub fn paint(&self, theme: &Theme) {
         let ivars = self.ivars();
         ivars.kinds.setSelectedSegmentBezelColor(Some(&theme.accent));
-        ivars.status_fill.setBackgroundColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
+        widgets::fill(self.mtm(), &ivars.status_fill, &theme.accent);
         if let Some(layer) = ivars.target.layer() {
-            layer.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
+            widgets::border(self.mtm(), &layer, &theme.accent);
         }
-        let dark = is_dark(&objc2_app_kit::NSApplication::sharedApplication(self.mtm()).effectiveAppearance());
+        let dark = dark_now(self.mtm());
+        ivars.dark.set(dark);
         let (base, alpha) = if dark { (NSColor::blackColor(), 0.4) } else { (theme.canvas.clone(), 0.4) };
         let colors: Vec<Retained<CGColor>> = [alpha, alpha * 0.85, 0.0]
             .iter()
@@ -1889,6 +1884,7 @@ impl WallView {
         NSAnimationContext::runAnimationGroup_completionHandler(&fade, Some(&done));
     }
 
+    /// The tile a click would reach. The player and the toolbar lie above the tiles, in full screen even as a window.
     fn rehover(&self) {
         if self.ivars().keyboard.get() {
             return;
@@ -1897,9 +1893,14 @@ impl WallView {
             return;
         };
         let point = window.mouseLocationOutsideOfEventStream();
+        let free = objc2_foundation::NSPointInRect(self.convertPoint_fromView(point, None), self.safeAreaRect());
+        let frame = window.contentView().and_then(|content| unsafe { content.superview() });
+        self.hover(frame.filter(|_| free).and_then(|frame| frame.hitTest(point)).as_deref());
+    }
+
+    fn hover(&self, view: Option<&NSView>) {
         for tile in self.ivars().tiles.borrow().iter() {
-            let local = tile.convertPoint_fromView(point, None);
-            let under = tile.visibleRect().size.width > 0.0 && objc2_foundation::NSPointInRect(local, tile.bounds());
+            let under = view.is_some_and(|view| view.isDescendantOf(tile));
             if under != tile.ivars().hovered.get() {
                 tile.hover(under);
             }
@@ -1918,30 +1919,19 @@ impl WallView {
 
     pub fn reveal(&self, index: usize) {
         let ivars = self.ivars();
-        let frame = ivars
-            .logical
-            .borrow()
-            .rows
-            .iter()
-            .position(|row| row.index == index)
-            .and_then(|position| ivars.layout.get().frame(position));
-        if let Some(frame) = frame {
+        let layout = ivars.layout.get();
+        let position = ivars.logical.borrow().rows.iter().position(|row| row.index == index);
+        if let Some(frame) = position.and_then(|position| layout.frame(position)) {
             let clip = ivars.scroll.contentView();
             let visible = clip.bounds();
-            let rect = CGRect::new(
-                CGPoint::new(frame.origin.x, frame.origin.y - PADDING),
-                CGSize::new(frame.size.width, frame.size.height + PADDING * 2.0 + player::ROOM),
-            );
-            if rect.origin.y < visible.origin.y
-                || rect.origin.y + rect.size.height > visible.origin.y + visible.size.height
-            {
-                let limit = (ivars.document.frame().size.height - visible.size.height).max(0.0);
-                let origin = if rect.origin.y < visible.origin.y {
-                    rect.origin.y
-                } else {
-                    rect.origin.y + rect.size.height - visible.size.height
-                }
-                .clamp(0.0, limit);
+            let row = wall_layout::Wanted {
+                top: frame.origin.y - PADDING,
+                bottom: frame.origin.y + frame.size.height + PADDING + player::ROOM,
+                first: layout.frame(0).is_some_and(|first| frame.origin.y <= first.origin.y),
+            };
+            let (top, height) = (visible.origin.y, visible.size.height);
+            let covered = ivars.scroll.contentInsets().top;
+            if let Some(origin) = row.scroll(top, height, covered, ivars.document.frame().size.height) {
                 let span = visible.size.height.max(1.0);
                 let duration =
                     SCROLL_MIN + ((origin - visible.origin.y).abs() / span).min(1.0) * (SCROLL_MAX - SCROLL_MIN);

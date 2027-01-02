@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use livewall::proto::{ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, Request, Response, ResponseBody};
+use livewall::proto::{
+    ApplyTarget, ErrorCode, HotkeyAction, HotkeyScope, PlaylistSchedule, Request, Response, ResponseBody,
+};
 use livewall::{App, BindOutcome, Paths, install, prepare, serve, synthesize_press};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -180,32 +182,9 @@ fn shortcut_survives_restart(
             scope: HotkeyScope::Desktop,
         },
     );
-    let current = |socket: &Path| ok(socket, Request::Current)["item"].as_str().map(ToString::to_string);
-    let press = |item: &str| {
-        let item = item.parse().expect("uuid");
-        livewall::with(|app| app.toggle_item(item)).expect("app installed");
-        pump(0.3);
-    };
-
-    let await_item = |expected: &str| {
-        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-        loop {
-            let item = current(socket);
-            let report = ok(socket, Request::Windows);
-            if item.as_deref() == Some(expected)
-                && report["windows"].as_array().is_some_and(|windows| {
-                    windows.iter().any(|w| w["item"] == expected && w["ready"] == true && w["active"] == true)
-                })
-            {
-                return;
-            }
-            assert!(Instant::now() < deadline, "shortcut did not show {expected}: item={item:?}, windows={report}");
-            pump(PUMP.as_secs_f64());
-        }
-    };
-    await_item(&before);
+    await_item(socket, &before);
     press(&shortcut);
-    await_item(&shortcut);
+    await_item(socket, &shortcut);
 
     {
         let _guard = runtime.enter();
@@ -214,15 +193,85 @@ fn shortcut_survives_restart(
         let (app, _warnings) = App::from_startup(startup, std::sync::Arc::clone(control), mtm);
         install(app);
     }
-    await_item(&shortcut);
+    await_item(socket, &shortcut);
     press(&shortcut);
-    await_item(&before);
+    await_item(socket, &before);
     press(&shortcut);
-    await_item(&shortcut);
+    await_item(socket, &shortcut);
     // Pressed again while the wallpaper still changes.
     press(&shortcut);
     press(&shortcut);
-    await_item(&shortcut);
+    await_item(socket, &shortcut);
+    shortcut_interrupts_playlist(socket, &before, &shortcut);
+}
+
+fn press(item: &str) {
+    let item = item.parse().expect("uuid");
+    livewall::with(|app| app.toggle_item(item)).expect("app installed");
+    pump(0.3);
+}
+
+fn await_item(socket: &Path, expected: &str) {
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    loop {
+        let item = ok(socket, Request::Current)["item"].as_str().map(ToString::to_string);
+        let report = ok(socket, Request::Windows);
+        if item.as_deref() == Some(expected)
+            && report["windows"].as_array().is_some_and(|windows| {
+                windows.iter().any(|w| w["item"] == expected && w["ready"] == true && w["active"] == true)
+            })
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "shortcut did not show {expected}: item={item:?}, windows={report}");
+        pump(PUMP.as_secs_f64());
+    }
+}
+
+fn shortcut_interrupts_playlist(socket: &Path, before: &str, shortcut: &str) {
+    println!("e2e_hotkeys: a wallpaper shortcut interrupts a playlist and brings it back");
+    let list = ok(
+        socket,
+        Request::PlaylistCreate {
+            name: "Both".into(),
+            items: vec![before.to_string(), shortcut.to_string()],
+            interval_minutes: 30,
+            shuffle: false,
+            auto_rotate: true,
+            schedule: PlaylistSchedule::Timer,
+            wait_video_end: false,
+            change_while_paused: false,
+            start_first: true,
+            transition: None,
+            hotkey: None,
+        },
+    );
+    let list = list["id"].as_str().expect("playlist id").to_string();
+    let assigned = || {
+        let report = ok(socket, Request::PlaylistList);
+        return report["assignments"].as_array().is_some_and(|all| all.iter().any(|one| one["playlist"] == list));
+    };
+    let assign =
+        Request::PlaylistAssign { playlist: Some(list.clone()), target: ApplyTarget::Default, everywhere: false };
+    ok(socket, assign);
+    await_item(socket, before);
+    assert!(assigned());
+    press(shortcut);
+    await_item(socket, shortcut);
+    assert!(!assigned(), "the playlist would change the chosen wallpaper");
+    press(shortcut);
+    await_item(socket, before);
+    assert!(assigned(), "the second press brings the playlist back");
+    // At the very wallpaper of the shortcut the first press stops the playlist, and the second starts it again.
+    ok(socket, Request::Next { transition: None });
+    await_item(socket, shortcut);
+    assert!(assigned());
+    press(shortcut);
+    await_item(socket, shortcut);
+    assert!(!assigned());
+    press(shortcut);
+    await_item(socket, shortcut);
+    assert!(assigned());
 }
 
 fn cross_process() {

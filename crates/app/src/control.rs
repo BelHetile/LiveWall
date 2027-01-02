@@ -22,7 +22,7 @@ const MANIFEST: &str = "library.json";
 const MEDIA_JOURNAL: &str = "media-conversion.json";
 const MEDIA_JOURNAL_LIMIT: u64 = 128 * 1024;
 const PRIVACY_JOURNAL: &str = "privacy-relocation.json";
-const PRIVACY_JOURNAL_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const PRIVACY_JOURNAL_LIMIT: u64 = 64 * 1024 * 1024;
 const ARTIFACT_LEDGER: &str = "artifacts.json";
 const ARTIFACT_LEDGER_LIMIT: u64 = 16 * 1024 * 1024;
 const ARTIFACT_MARKER: &str = "artifacts.initialized";
@@ -223,8 +223,15 @@ impl ControlLock {
             return Err(invalid("Privacy relocation artwork authority is missing. Media has been retained."));
         }
         crate::engine::artifacts::initialize(self, &library, owner, repair)?;
-        crate::media::transaction::recover(self, &paths, &library, owner)?;
-        crate::media::privacy_transaction::recover(self, &paths, &library, owner)?;
+        if let Err(error) = crate::media::transaction::recover(self, &paths, &library, owner) {
+            self.give_up(MEDIA_JOURNAL, repair, error)?;
+        }
+        if let Err(error) = crate::media::privacy_transaction::recover(self, &paths, &library, owner) {
+            if repair {
+                crate::media::privacy_transaction::hand_back(self, &paths, &library)?;
+            }
+            self.give_up(PRIVACY_JOURNAL, repair, error)?;
+        }
         self.verify()?;
         Ok(Startup {
             paths,
@@ -431,6 +438,19 @@ impl ControlLock {
             return Err(invalid("library.json is missing or damaged, and a change of the library was not finished"));
         }
         Ok(())
+    }
+
+    // A change that cannot be proven any more must not keep the library closed for good. It is put aside, no file is
+    // deleted for it, and the library counts.
+    fn give_up(&self, journal: &str, repair: bool, error: io::Error) -> io::Result<()> {
+        if !repair {
+            return Err(error);
+        }
+        self.verify()?;
+        let copy = crate::store::damaged_backup(&self.root.join(journal))?;
+        self.dir.sync_all()?;
+        tracing::error!(%error, copy = %copy.display(), "an interrupted change of the library cannot be finished");
+        self.verify()
     }
 
     fn has_media(&self) -> bool {

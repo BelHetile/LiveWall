@@ -28,7 +28,7 @@ impl UpdateReadiness {
         match self {
             Self::Ready => "Ready to update.",
             Self::Unsaved => "Save your changes before installing an update.",
-            Self::Recovery => "Resolve storage recovery before installing an update.",
+            Self::Recovery => "Quit and reopen LiveWall before installing an update.",
             Self::Busy => "Finish active operations before installing an update.",
         }
     }

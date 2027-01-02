@@ -1149,7 +1149,7 @@ impl App {
         self.references.lock_intent = None;
         let result = (|| -> Result<(), Response> {
             if self.storage_guard().is_some() || self.library.placement.lock != expected || self.unlock_epoch != epoch {
-                return Err(Response::err(ErrorCode::Invalid, "Lock screen selection changed; import cancelled."));
+                return Err(Response::err(ErrorCode::Invalid, "Lock Screen selection changed; import canceled."));
             }
             let staged = staged.map_err(ImportError::response)?;
             if !staged.is_single_kind(ItemKind::Image) {

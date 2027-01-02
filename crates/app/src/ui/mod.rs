@@ -71,8 +71,9 @@ use crate::ui::wall::WallView;
 use crate::ui::widgets::ns;
 #[cfg(feature = "test-support")]
 pub use playlist_editor::room as playlist_editor_room;
+pub use widgets::ask;
 #[cfg(feature = "test-support")]
-pub use widgets::{add_cancel, add_removal};
+pub use widgets::{add_cancel, add_removal, fill, repaint};
 
 const PROGRESS_TICK: f64 = 0.5;
 
@@ -185,7 +186,8 @@ impl Ui {
                 folder.locked.then_some(item.title.as_str())
             });
             let displayed = self.toolbar.search.stringValue().to_string();
-            if private_presentation::protected_query(&self.filter.query, &displayed, protected_titles) {
+            let query = &self.filter.query;
+            if private_presentation::protected_query(query, &displayed, protected_titles, state::folded) {
                 self.filter.query.clear();
                 self.toolbar.search.abortEditing();
                 self.toolbar.search.setStringValue(&widgets::raw(""));
@@ -323,7 +325,7 @@ impl Ui {
         let known: Option<HashSet<ItemId>> =
             self.awaiting.then(|| self.library.items.iter().map(|item| item.id).collect());
         let (locked_now, playlist_lost) = self.prepare_privacy_projection(&library);
-        library_actions::cancel_hidden_sheet(self, &library);
+        dialogs::cancel_hidden(&library);
         storage_ui::cancel_hidden_sheets(&library);
         cancel_timer(self.countdown_ticker.take());
         self.prepare_artwork_projection(&library, &artwork_projection);
@@ -1077,6 +1079,15 @@ impl Ui {
         self.refresh(mtm);
     }
 
+    /// The system has changed between light and dark while a window is open.
+    fn recolor(&mut self, mtm: MainThreadMarker) {
+        widgets::repaint(mtm);
+        self.pages.paint(&self.look.colors);
+        if self.seen {
+            self.refresh(mtm);
+        }
+    }
+
     fn watch(&mut self, mtm: MainThreadMarker) {
         self.set_seen(mtm, window_seen(&self.window));
     }
@@ -1304,7 +1315,7 @@ pub fn av1_notice(titles: &[String], converting: bool) {
     if !visible {
         return;
     }
-    let names = titles.iter().map(|title| format!("“{title}”")).collect::<Vec<_>>().join(", ");
+    let names = titles.iter().map(|title| trf("“%@”", &[text(title)])).collect::<Vec<_>>().join(", ");
     let next = if converting {
         "LiveWall converts it to HEVC; it plays once the conversion finishes."
     } else {
@@ -1803,7 +1814,8 @@ fn refusal(report: &Value) -> Option<String> {
         .map(|(path, reason)| {
             let name =
                 std::path::Path::new(path).file_name().map_or_else(|| (*path).into(), std::ffi::OsStr::to_string_lossy);
-            trf("Couldn’t add “%@”: %@.", &[text(name), text(tr_error(reason))])
+            // A reason may be a sentence of its own.
+            trf("Couldn’t add “%@”: %@.", &[text(name), text(tr_error(reason).trim_end_matches('.'))])
         })
         .collect();
     if let Some(others) = refused.len().checked_sub(SHOWN).filter(|others| *others > 0) {

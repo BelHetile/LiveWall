@@ -225,15 +225,21 @@ target_to_quit() {
 }
 
 preflight_install() (
-    local parent="$1" app="$1/LiveWall.app" work="$1/.LiveWall.install.lock" live old_id new_id phase
+    local parent="$1" app="$1/LiveWall.app" work="$1/.LiveWall.install.lock" live old_id new_id phase owner
     exec 9<"$parent" && lock_parent || fail "Another installer is working in $parent."
     drop_empty_stage "$work"
     if exists "$work"; then owned_stage "$work" && read_state "$work" || fail "Check the unrecognized installer stage at $work."; fi
-    if exists "$app"; then is_livewall "$app" || fail "$app is not LiveWall. Move it away and try again."; fi
+    if exists "$app"; then
+        is_livewall "$app" || fail "$app is not LiveWall. Move it away and try again."
+        # macOS does not let one account replace the app of another one.
+        owner="$(bundle_owner "$app")" && [[ "${owner%% *}" == "$UID" ]] \
+            || fail "$app belongs to the account ${owner#* }. Update it there, or move it to the Trash and run this again."
+    fi
     live="$(target_to_quit "$parent" "$(running_image)")" && check_running_target "$live" \
         || fail "LiveWall is open from another folder or for another user. Quit it there and try again."
 )
 
+bundle_owner() { checked_tool stat -f '%u %Su' "$1"; }
 stage_copy() { (umask 022; checked_tool ditto "$1" "$2"); }
 # The installer of 2.3 used an empty folder as its lock and could leave it behind.
 drop_empty_stage() { [[ -L "$1" ]] || /bin/rmdir -- "$1" 2>/dev/null || :; }
@@ -583,6 +589,9 @@ main() (
     /bin/rm -rf -- "$tmp" || fail "Cannot remove the verified download folder."
     trap - EXIT
     say "LiveWall is open. Command line: $apps/LiveWall.app/Contents/MacOS/lwctl --help"
+    if [[ "$apps" != /Applications ]] && exists /Applications/LiveWall.app; then
+        say "Another copy of LiveWall is still in /Applications. Move it to the Trash."
+    fi
 )
 # `curl | bash` has no BASH_SOURCE; sourcing from build.sh only defines helpers.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then

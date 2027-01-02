@@ -30,7 +30,7 @@ impl CheckAvailability {
 
     fn note(self) -> Option<&'static str> {
         match self {
-            Self::Unavailable => Some("Updates are not configured for this build."),
+            Self::Unavailable => Some(updater::unavailable()),
             Self::Busy => Some("The updater is busy."),
             Self::Ready => None,
         }

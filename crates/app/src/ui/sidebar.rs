@@ -45,11 +45,18 @@ pub struct Entry {
     pub note: String,
     custom_image: Option<(std::path::PathBuf, String)>,
     image_key: String,
+    sealed: bool,
 }
 
 impl Entry {
     pub fn new(place: Place, title: String, note: String, icon: &str) -> Self {
-        return Self { place, title, note, custom_image: None, image_key: icon.to_owned() };
+        return Self { place, title, note, custom_image: None, image_key: icon.to_owned(), sealed: false };
+    }
+
+    /// Where a wallpaper can be dropped.
+    fn takes(&self) -> bool {
+        return !self.sealed
+            && matches!(self.place, Place::Folder(_) | Place::Playlist(_) | Place::Page(Page::Library));
     }
 
     fn heading(&self) -> bool {
@@ -61,7 +68,8 @@ impl Entry {
             && self.title == other.title
             && self.note == other.note
             && self.image_key == other.image_key
-            && self.custom_image == other.custom_image;
+            && self.custom_image == other.custom_image
+            && self.sealed == other.sealed;
     }
 }
 
@@ -198,10 +206,9 @@ impl ListSource {
     }
 
     fn taker(&self, row: NSInteger) -> Option<(AcceptDrop, Place)> {
-        let place = self
-            .place(row)
-            .filter(|place| matches!(place, Place::Folder(_) | Place::Playlist(_) | Place::Page(Page::Library)))?;
-        return Some((self.ivars().manners.take?, place));
+        let entries = self.ivars().entries.borrow();
+        let entry = usize::try_from(row).ok().and_then(|row| entries.get(row)).filter(|entry| entry.takes())?;
+        return Some((self.ivars().manners.take?, entry.place));
     }
 
     fn draw(&self, entry: &Entry) -> Retained<NSView> {
@@ -455,7 +462,8 @@ fn entries(library: &Library) -> Vec<Entry> {
         let glyph = folder_glyph(library, index).unwrap_or("folder");
         let Some(id) = library.folder_ids.get(index).copied() else { continue };
         let mut entry = Entry::new(Place::Folder(id), name.clone(), count(inside), glyph);
-        if !library.sealed(index)
+        entry.sealed = library.sealed(index);
+        if !entry.sealed
             && let Some(Some(icon)) = library.icons.get(index)
         {
             entry.custom_image = Some((library.icons_dir.clone(), icon.clone()));
@@ -535,6 +543,17 @@ fn folder_menu(mtm: MainThreadMarker, place: Place) -> Vec<Retained<NSMenuItem>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_folder_takes_no_wallpaper() {
+        let entry = |place| Entry::new(place, String::new(), String::new(), "folder");
+        let mut folder = entry(Place::Folder(uuid::Uuid::new_v4()));
+        let open = Entry { sealed: false, ..entry(folder.place) };
+        assert!(folder.takes() && folder.same(&open));
+        folder.sealed = true;
+        assert!(!folder.takes() && !folder.same(&open));
+        assert!(entry(Place::Page(Page::Library)).takes() && !entry(Place::Page(Page::Desks)).takes());
+    }
 
     #[test]
     fn deferred_folder_target_survives_reorder_and_rejects_removal() {

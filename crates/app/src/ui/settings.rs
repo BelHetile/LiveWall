@@ -20,7 +20,7 @@ use proto::{HotkeyAction, KeyCombo};
 use serde_json::{Value, json};
 
 use crate::hotkey;
-use crate::i18n::{Arg, tr, trf};
+use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{ItemId, PlaylistId, SCENE_FPS};
 use crate::ui::palette::{Look, Rgb, Theme};
 use crate::ui::state::frame_rate;
@@ -295,7 +295,7 @@ impl RecorderView {
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
             layer.setCornerRadius(CORNER);
-            layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternarySystemFillColor())));
+            widgets::fill(mtm, &layer, &NSColor::quaternarySystemFillColor());
         }
         let label = &this.ivars().label;
         this.addSubview(label);
@@ -345,7 +345,7 @@ impl RecorderView {
         if let Some(layer) = self.layer() {
             layer.setBorderWidth(if border.is_some() { 1.5 } else { 0.0 });
             if let Some(border) = border {
-                layer.setBorderColor(Some(&widgets::cg(self.mtm(), border)));
+                widgets::border(self.mtm(), &layer, border);
             }
         }
     }
@@ -607,7 +607,7 @@ impl LockFollowRows {
         self.action.setTag(isize::from(follow));
         self.action.setEnabled(!busy && (!follow || pin));
         self.action.setToolTip(Some(&widgets::ns(if busy {
-            "Storage migration is in progress."
+            "The library is being moved."
         } else if follow && !primary {
             "Waiting for a connected display"
         } else if follow && !pin {
@@ -982,6 +982,9 @@ impl Settings {
         for recorder in &self.recorders {
             if let Bind::Action(action) = recorder.ivars().bind.get() {
                 recorder.show(hotkeys.get(action));
+                let problem = crate::app::with(|app| app.hotkey_failure(action).map(tr)).flatten();
+                let tip = problem.map_or_else(|| tr(RECORDER_HINT), |problem| trf("Not active: %@", &[text(problem)]));
+                recorder.setToolTip(Some(&widgets::raw(&tip)));
             }
         }
     }
@@ -1209,11 +1212,8 @@ fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>,
         automatic.setAction(Some(sel!(automaticUpdateChecks:)));
     }
     preferences.apply(&automatic);
-    let note = if preferences.available {
-        "Install updates only after confirmation."
-    } else {
-        "Updates are not configured for this build."
-    };
+    let note =
+        if preferences.available { "Install updates only after confirmation." } else { crate::updater::unavailable() };
     let rows = [
         line(mtm, "Check for Updates", Some(note), &check),
         line(mtm, "Automatically Check for Updates", Some("Check in the background without installing."), &automatic),
@@ -1617,15 +1617,15 @@ fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Ret
     if let Some(layer) = ring.layer() {
         layer.setCornerRadius(size / 2.0 + 4.0);
         layer.setBorderWidth(2.5);
-        layer.setBorderColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::border(mtm, &layer, &theme.accent);
     }
     let dot = NSView::new(mtm);
     dot.setWantsLayer(true);
     if let Some(layer) = dot.layer() {
         layer.setCornerRadius(size / 2.0);
-        layer.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::fill(mtm, &layer, &theme.accent);
         layer.setBorderWidth(4.0);
-        layer.setBorderColor(Some(&widgets::cg(mtm, &theme.canvas)));
+        widgets::border(mtm, &layer, &theme.canvas);
     }
     let caption = widgets::label(mtm, name, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
     caption.setAlignment(NSTextAlignment::Center);

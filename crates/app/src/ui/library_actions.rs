@@ -1,17 +1,12 @@
 //! Deferred context commands use the original visible wallpaper UUID and real
 //! Space key. They do not consume the selection or a reused tile's row index.
 
-use std::cell::RefCell;
-
-use block2::RcBlock;
-
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::sel;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseCancel,
-    NSWindow, NSWorkspace,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSMenu, NSMenuItem, NSModalResponse, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use proto::{ErrorCode, Request, Response};
@@ -45,10 +40,6 @@ pub enum Action {
 struct Choice {
     id: ItemId,
     action: Action,
-}
-
-thread_local! {
-    static SHEET: RefCell<Option<(ItemId, Retained<NSWindow>)>> = const { RefCell::new(None) };
 }
 
 fn visible(app: &App, id: ItemId) -> Option<&crate::model::Item> {
@@ -239,32 +230,9 @@ fn sheet(alert: &NSAlert, id: ItemId, done: impl Fn(NSModalResponse) + 'static) 
         (ui.window.isVisible() && !ui.window.isMiniaturized() && ui.window.attachedSheet().is_none())
             .then(|| ui.window.clone())
     });
-    let Some(parent) = parent else { return };
-    let window = alert.window();
-    window.setPreventsApplicationTerminationWhenModal(false);
-    SHEET.with_borrow_mut(|slot| *slot = Some((id, window.clone())));
-    // Bind the sheet to the same parent that owns its privacy guard, even
-    // when Settings happens to be the active window.
-    let block = RcBlock::new(move |response| {
-        SHEET.with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|(_, open)| *open == window) {
-                slot.take();
-            }
-        });
-        done(response);
-    });
-    alert.beginSheetModalForWindow_completionHandler(&parent, Some(&block));
-}
-
-// A retained rename/delete sheet must not show a newly hidden private title.
-pub fn cancel_hidden_sheet(ui: &Ui, library: &super::view::Library) {
-    let sheet = SHEET.with_borrow_mut(|slot| {
-        if slot.as_ref().is_some_and(|(id, _)| library.position(*id).is_none()) { slot.take() } else { None }
-    });
-    if let Some((_, window)) = sheet
-        && ui.window.attachedSheet().is_some_and(|open| open == window)
-    {
-        ui.window.endSheet_returnCode(&window, NSModalResponseCancel);
+    // On the library even when the settings are in front: what it asks about is there.
+    if parent.is_some() {
+        dialogs::present_about(dialogs::Subject::Item(id), alert, parent, done);
     }
 }
 

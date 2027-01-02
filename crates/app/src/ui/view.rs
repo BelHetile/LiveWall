@@ -953,10 +953,9 @@ pub fn build(app: &App, thumbs: &mut Thumbs, artwork: bool) -> Library {
         let index = items.iter().position(|item| item.id == lock.item)?;
         assignments.push((Target::Lock, index));
         let entry = model.items.iter().find(|entry| entry.id == lock.item)?;
-        let image = artwork
-            .then(|| thumbs.still(app, entry, lock.time))
-            .flatten()
-            .or_else(|| (entry.kind == ItemKind::Image).then(|| items[index].image.clone()).flatten());
+        // Nothing is drawn while the Lock Screen keeps a picture of macOS.
+        let image =
+            artwork.then(|| thumbs.still(app, entry, lock.time)).flatten().or_else(|| items[index].image.clone());
         return Some(Lock { time: f64::from(lock.time), image });
     });
     if lock.is_none() || !artwork {

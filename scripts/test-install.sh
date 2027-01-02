@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source ./install.sh
+# The weekly run names a seed for the other tests, and the installer refuses every variable like that.
+unset LIVEWALL_QA_SEED
 root="$(mktemp -d)"
 root="$(cd -P -- "$root" && pwd -P)"
 trap 'rm -rf -- "$root"' EXIT
@@ -44,6 +46,7 @@ fi
 
 file_id() { [[ -e "$1" && ! -L "$1" ]] && ls -id -- "$1" | awk '{print "1:"$1}'; }
 account_home() { printf '%s\n' "$HOME"; }
+bundle_owner() { if [[ "$MODE" == otheraccount ]]; then echo "$((UID + 1)) anna"; else echo "$UID me"; fi; }
 lock_parent() { [[ "$MODE" != lockbusy ]]; }
 running_image() {
     [[ "$MODE" != queryfail ]] || return 2
@@ -171,6 +174,12 @@ for interrupt in quietquit quit_interrupted; do
 done
 echo 'PASS: lost Quit reply and abrupt exit preserve the exact legacy pictures record'
 
+reset_case; make_app "$dest" 2.3.0; start_app "$dest"; MODE=otheraccount
+if (preflight_install "$root/apps") 2> "$root/refusal"; then exit 1; fi
+grep -q 'belongs to the account anna' "$root/refusal"
+[[ ! -e "$root/quit" && "$(cat "$dest/Contents/Info.plist")" == 2.3.0 ]]
+MODE=good; preflight_install "$root/apps"
+echo 'PASS: the app of another account is refused before anything is downloaded'
 reset_case; make_app "$dest" 2.3.0; rm "$dest/Contents/MacOS/lwctl"; MODE=brokenold
 test_install
 [[ ! -e "$work" && "$(cat "$dest/Contents/Info.plist")" == 2.4.0 && -x "$dest/Contents/MacOS/lwctl" ]]

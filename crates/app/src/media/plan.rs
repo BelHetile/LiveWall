@@ -16,6 +16,9 @@ pub const AAC_SAMPLE_RATE: u32 = 48_000;
 pub const AAC_CHANNELS: u32 = 2;
 pub const AAC_BITRATE: u32 = 176_000;
 const SOURCE_SCALE_EXPONENT: f64 = 0.75;
+// Recordings with a changing rate name a clock of 1000 frames a second.
+const MAX_BITRATE_FPS: f64 = 120.0;
+const UNKNOWN_SIZE_QUALITY: &str = "60";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SourceRate {
@@ -41,6 +44,12 @@ pub struct Source {
     pub hdr: bool,
     pub transfer: Option<String>,
     pub audio: Audio,
+}
+
+impl Source {
+    fn known(&self) -> bool {
+        return self.width > 0 && self.height > 0;
+    }
 }
 
 impl From<&Probe> for Source {
@@ -77,6 +86,7 @@ pub struct VideoPlan {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    pub fps_limit: u32,
     pub bitrate: u64,
     pub hevc: bool,
     pub ten_bit: bool,
@@ -218,6 +228,7 @@ pub fn video_plan(
         width,
         height,
         fps,
+        fps_limit: target.fps_limit,
         bitrate: bitrate(width, height, fps, ten_bit, source_rate(probed)),
         hevc: target.hevc,
         ten_bit,
@@ -233,6 +244,11 @@ fn filters(source: &Source, target: &Target) -> Vec<String> {
     let mut filters = Vec::new();
     if let Some((width, height)) = scale_dims(source.width, source.height, target.max_pixels) {
         filters.push(format!("scale={width}:{height}"));
+    } else if !source.known() && target.max_pixels > 0 {
+        let most = target.max_pixels;
+        filters.push(format!(
+            "scale=w='min(iw,{most})':h='min(ih,{most})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        ));
     }
     if target.fps_limit > 0 && source.fps > f64::from(target.fps_limit) {
         filters.push(format!("fps={}", target.fps_limit));
@@ -285,10 +301,16 @@ pub fn build_args(input: &Path, output: &Path, source: &Source, target: &Target)
         push(&mut args, "-colorspace");
         push(&mut args, "bt709");
     }
-    let (width, height) = output_dims(source.width, source.height, target.max_pixels);
-    let ten_bit = source.bit_depth.is_some_and(|depth| depth > 8);
-    push(&mut args, "-b:v");
-    push(&mut args, bitrate(width, height, capped_fps(source.fps, target.fps_limit), ten_bit, None).to_string());
+    if source.known() {
+        let (width, height) = output_dims(source.width, source.height, target.max_pixels);
+        let ten_bit = source.bit_depth.is_some_and(|depth| depth > 8);
+        let fps = capped_fps(source.fps, target.fps_limit).min(MAX_BITRATE_FPS);
+        push(&mut args, "-b:v");
+        push(&mut args, bitrate(width, height, fps, ten_bit, None).to_string());
+    } else {
+        push(&mut args, "-q:v");
+        push(&mut args, UNKNOWN_SIZE_QUALITY);
+    }
     let chain = filters(source, target);
     if !chain.is_empty() {
         push(&mut args, "-vf");
@@ -376,6 +398,25 @@ mod tests {
         assert!(joined.windows(2).any(|pair| pair == ["-pix_fmt", "p010le"]));
         assert!(joined.windows(2).any(|pair| pair == ["-color_trc", "smpte2084"]));
         assert!(joined.windows(2).any(|pair| pair == ["-color_primaries", "bt2020"]));
+    }
+
+    #[test]
+    fn a_video_of_unknown_size_is_never_squeezed_into_the_smallest_rate() {
+        let arguments = |source: &Source, max_pixels: u32| {
+            let target = Target { fps_limit: 30, max_pixels, hevc: true };
+            let args = build_args(Path::new("/in.webm"), Path::new("/out.mp4"), source, &target);
+            args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let unknown = Source { width: 0, height: 0, fps: 0.0, bit_depth: None, ..source() };
+        let args = arguments(&unknown, 2560);
+        assert!(!args.contains(&"-b:v".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-q:v", "60"]));
+        let scale = "scale=w='min(iw,2560)':h='min(ih,2560)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+        assert!(args.windows(2).any(|pair| pair == ["-vf", scale]));
+        assert!(!arguments(&unknown, 0).contains(&"-vf".to_string()));
+        let clock = arguments(&Source { fps: 1000.0, ..source() }, 2560);
+        assert!(clock.windows(2).any(|pair| pair == ["-vf", "fps=30"]));
+        assert!(clock.windows(2).any(|pair| pair == ["-b:v", "4354560"]));
     }
 
     #[test]
@@ -480,6 +521,7 @@ mod tests {
         let plan = video_plan(Path::new("/in.mp4"), Path::new("/out.mp4"), Some(&probe), &source(), &target, 5.0);
         assert_eq!((plan.width, plan.height), (2560, 1440));
         assert!((plan.fps - 30.0).abs() < 1e-9);
+        assert_eq!(plan.fps_limit, 30);
         assert!(plan.ten_bit);
         assert!(plan.hdr);
         assert_eq!(plan.audio, Audio::Copy);

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,10 @@ use crate::paths::Paths;
 pub enum ImportError {
     Protected,
     Changed,
+    /// A file on a network drive, which an item cannot refer to.
+    Remote,
+    /// The library is on a disk that is not connected.
+    Away,
     Staging,
 }
 
@@ -37,11 +42,13 @@ impl ImportError {
 
     pub fn response(self) -> Response {
         return match self {
-            Self::Protected => Response::err(
-                ErrorCode::Locked,
-                "LiveWall storage cannot be imported again. Use the existing wallpaper instead.",
+            Self::Protected => Response::err(ErrorCode::Locked, "This file is already in the library of LiveWall."),
+            Self::Changed => Response::err(ErrorCode::Invalid, "The file changed while it was being added. Try again."),
+            Self::Remote => Response::err(
+                ErrorCode::Invalid,
+                "Files on network drives can’t be linked. Turn on “Copy Added Files into Library”.",
             ),
-            Self::Changed => Response::err(ErrorCode::Invalid, "Import source changed; try again."),
+            Self::Away => Response::err(ErrorCode::Internal, "The folder with the wallpapers is not available."),
             Self::Staging => Response::err(ErrorCode::Internal, "Cannot save imported wallpaper files."),
         };
     }
@@ -163,7 +170,7 @@ pub(super) struct Guard {
 impl Guard {
     pub(super) fn capture(paths: &Paths, inputs: &[String]) -> Result<Self, ImportError> {
         if let Some(root) = paths.media_root() {
-            crate::storage::validate_root(root).map_err(|_| ImportError::Changed)?;
+            crate::storage::validate_root(root).map_err(|_| ImportError::Away)?;
         }
         let roots = paths.protected_roots().into_iter().map(Root::capture).collect::<Result<Vec<_>, _>>()?;
         let sources =
@@ -173,7 +180,7 @@ impl Guard {
 
     fn validate_roots(&self) -> Result<(), ImportError> {
         if let Some(root) = &self.media_root {
-            crate::storage::validate_root(root).map_err(|_| ImportError::Changed)?;
+            crate::storage::validate_root(root).map_err(|_| ImportError::Away)?;
         }
         for root in &self.roots {
             if Root::capture(root.original.clone())? != *root {
@@ -465,8 +472,13 @@ impl StagedDownload {
                 .into_iter()
                 .next()
                 .and_then(|result| result.reason)
-                .unwrap_or_else(|| "import failed".into()));
+                .unwrap_or_else(|| super::FAILED.into()));
         }
+        let folder = media.path().to_owned();
+        tokio::task::spawn_blocking(move || flush(&folder))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         return Ok(Self { media, thumbs, report });
     }
     pub fn item_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
@@ -476,6 +488,27 @@ impl StagedDownload {
         let report = publish_report(self.report, self.media.path(), self.thumbs.path(), wallpapers, thumbs)?;
         return Ok(report.imported.into_iter().map(|entry| entry.item).collect());
     }
+}
+
+/// Nobody else has a copy of a download, so it must be on the disk before the library names it.
+fn flush(path: &Path) -> io::Result<()> {
+    fn hand_over(path: &Path) -> io::Result<()> {
+        let kind = fs::symlink_metadata(path)?.file_type();
+        if kind.is_symlink() {
+            return Ok(());
+        }
+        if kind.is_dir() {
+            fs::read_dir(path)?.try_for_each(|entry| hand_over(&entry?.path()))?;
+        }
+        // SAFETY: the file stays open for the whole call.
+        match unsafe { libc::fsync(fs::File::open(path)?.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    hand_over(path)?;
+    // The disk empties its own cache once, not for every file of a web page.
+    fs::File::open(path)?.sync_all()
 }
 
 fn publish_report(
@@ -665,6 +698,19 @@ mod tests {
     }
 
     #[test]
+    fn a_download_is_flushed_with_everything_in_its_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let page = temp.path().join("page.web/pictures");
+        fs::create_dir_all(&page).unwrap();
+        fs::write(page.join("one.png"), b"picture").unwrap();
+        fs::write(temp.path().join("film.mp4"), b"film").unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", page.join("link")).unwrap();
+        flush(temp.path()).unwrap();
+        assert!(flush(&temp.path().join("gone.mp4")).is_err());
+        assert_eq!(fs::read(page.join("one.png")).unwrap(), b"picture");
+    }
+
+    #[test]
     fn protected_and_changed_inputs_are_rejected_individually() {
         let (temp, paths) = fixture();
         let private = paths.dir_for(DirKind::Wallpapers, Visibility::Private).join("private.png");
@@ -691,7 +737,7 @@ mod tests {
         assert_eq!(report.skipped, 1);
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].item.id, expected[0]);
-        assert_eq!(report.results[1].reason.as_deref(), Some("Import source changed; try again."));
+        assert_eq!(report.results[1].reason.as_deref(), Some("The file changed while it was being added. Try again."));
         assert!(!paths.wallpapers_dir().join(format!("{}.png", expected[1])).exists());
         assert_eq!(fs::read(private).unwrap(), b"before");
     }

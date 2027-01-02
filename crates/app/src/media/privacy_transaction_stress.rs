@@ -362,11 +362,11 @@ fn adversary(f: &Fixture, stage: &Path, expected: &Library, pending: &[Uuid], co
             fs::rename(parked, stage).unwrap();
         }
         _ => {
-            // A *third durable manifest*, neither old nor new, must not be
-            // guessed from which files happen to exist. Restore only our
-            // fixture authority after proving the refusal.
+            // A *third durable manifest* without one of the moved wallpapers
+            // must not be guessed from which files happen to exist. Restore
+            // only our fixture authority after proving the refusal.
             let mut third = expected.clone();
-            third.items[0].title.push_str(" changed authority");
+            third.items.retain(|item| item.id != pending[0]);
             f.control.commit(&f.paths.library_file(), &third).unwrap();
             assert_refusal_without_moving(f, stage, &third);
             f.control.commit(&f.paths.library_file(), expected).unwrap();

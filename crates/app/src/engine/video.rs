@@ -134,7 +134,7 @@ impl VideoNode {
         // Completion also runs for failed or cancelled key loads. AVPlayerLooper
         // raises NSInvalidArgumentException for a zero-duration template.
         let Some(size) = loaded_video(&self.asset) else {
-            self.problem = Some("The video is missing, damaged, or has no playable duration.");
+            self.problem = Some("the video is missing or damaged");
             tracing::warn!(item = %self.item, "video asset could not be loaded");
             return true;
         };

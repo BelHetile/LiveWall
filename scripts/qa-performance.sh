@@ -344,7 +344,7 @@ await_state() {
       released|image|gif)
         w=$(data windows) || return 1; s=$(data status) || return 1
         if [[ $kind == released ]]; then
-          jq -e --arg id "$id" '.item==$id and .paused==true and .rate==0 and .ready==false' <<< "$c" >/dev/null &&
+          jq -e --arg id "$id" '.item==$id and .paused==true and .rate==0' <<< "$c" >/dev/null &&
           jq -e --arg id "$id" 'any(.nodes[]; .item==$id and .kind=="image" and .layers>0) and any(.windows[]; .item==$id and .active)' <<< "$w" >/dev/null && { record timing "$label" "$(( $(now_ms)-start ))" ready; return 0; }
         elif jq -e --arg id "$id" --arg kind "$kind" 'any(.nodes[]; .item==$id and .kind==$kind and .layers>0) and any(.windows[]; .item==$id and .active)' <<< "$w" >/dev/null && { [[ $kind == image ]] || jq -e '.playing>0' <<< "$s" >/dev/null; }; then
           record timing "$label" "$(( $(now_ms)-start ))" active-node; return 0

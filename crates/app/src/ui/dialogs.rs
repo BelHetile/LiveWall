@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::Path;
 
 use block2::RcBlock;
@@ -7,8 +8,8 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn, NSApplication, NSButton, NSButtonType,
-    NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
-    NSSavePanel, NSTextField, NSView, NSWindow,
+    NSControlStateValueOn, NSLayoutAttribute, NSMenu, NSModalResponse, NSModalResponseCancel, NSModalResponseOK,
+    NSOpenPanel, NSPopUpButton, NSSavePanel, NSTextField, NSView, NSWindow,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSRunLoop, NSString};
@@ -38,7 +39,7 @@ fn present(alert: &NSAlert, window: Option<Retained<NSWindow>>, done: impl Fn(NS
     let Some(window) = window else {
         // Not from a block of the main queue: the whole queue, wallpapers included, would wait for the answer.
         let alert = alert.retain();
-        let ask = RcBlock::new(move || done(alert.runModal()));
+        let ask = RcBlock::new(move || done(widgets::ask(&alert)));
         unsafe { NSRunLoop::mainRunLoop().performBlock(&ask) };
         return;
     };
@@ -46,8 +47,65 @@ fn present(alert: &NSAlert, window: Option<Retained<NSWindow>>, done: impl Fn(NS
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
 }
 
+/// What a dialog names. When the private folders lock, a dialog that names something private has to go.
+#[derive(Clone, Copy)]
+pub(super) enum Subject {
+    Item(ItemId),
+    Folder(Uuid),
+}
+
+impl Subject {
+    fn shown(self, library: &super::view::Library) -> bool {
+        return match self {
+            Self::Item(id) => library.position(id).is_some(),
+            Self::Folder(id) => {
+                library.folder_ids.iter().position(|other| *other == id).is_some_and(|index| !library.sealed(index))
+            }
+        };
+    }
+}
+
+thread_local! {
+    static NAMING: RefCell<Vec<(Subject, Retained<NSWindow>)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn present_about(
+    subject: Subject,
+    alert: &NSAlert,
+    parent: Option<Retained<NSWindow>>,
+    done: impl Fn(NSModalResponse) + 'static,
+) {
+    let window = alert.window();
+    NAMING.with_borrow_mut(|open| open.push((subject, window.clone())));
+    present(alert, parent, move |response| {
+        NAMING.with_borrow_mut(|open| open.retain(|(_, other)| *other != window));
+        done(response);
+    });
+}
+
+fn sheet_about(subject: Subject, alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    present_about(subject, alert, UI.with_borrow(|ui| ui.as_ref().and_then(Ui::front)), done);
+}
+
+pub(super) fn cancel_hidden(library: &super::view::Library) {
+    let hidden: Vec<Retained<NSWindow>> = NAMING.with_borrow(|open| {
+        open.iter().filter(|(subject, _)| !subject.shown(library)).map(|(_, window)| window.clone()).collect()
+    });
+    for window in hidden {
+        if let Some(parent) = window.sheetParent() {
+            parent.endSheet_returnCode(&window, NSModalResponseCancel);
+        } else {
+            let app = NSApplication::sharedApplication(window.mtm());
+            if app.modalWindow().is_some_and(|open| open == window) {
+                app.stopModalWithCode(NSModalResponseCancel);
+                window.orderOut(None);
+            }
+        }
+    }
+}
+
 // Errors are worded for the command line, where they follow a colon.
-fn sentence(text: &str) -> String {
+pub(super) fn sentence(text: &str) -> String {
     let mut letters = text.chars();
     return letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
 }
@@ -251,7 +309,7 @@ pub fn rename_folder(mtm: MainThreadMarker, id: Uuid) {
     alert.addButtonWithTitle(&ns("Rename"));
     widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
-    sheet(&alert, move |response| {
+    sheet_about(Subject::Folder(id), &alert, move |response| {
         let name = field.stringValue().to_string().trim().to_string();
         if response != NSAlertFirstButtonReturn || name.is_empty() {
             return;
@@ -288,11 +346,12 @@ pub fn delete_folder(mtm: MainThreadMarker, id: Uuid) {
         1 => tr("The wallpaper inside moves to Unfiled."),
         count => trf("The %ld wallpapers inside move to Unfiled.", &[Arg::Int(i64::try_from(count).unwrap_or(0))]),
     };
-    let info = if locked && count > 0 { format!("{moved} {}", tr("They become public.")) } else { moved };
+    let public = if count == 1 { "It becomes public." } else { "They become public." };
+    let info = if locked && count > 0 { format!("{moved} {}", tr(public)) } else { moved };
     alert.setInformativeText(&raw(&info));
     widgets::add_removal(&alert, "Delete");
     widgets::add_cancel(&alert);
-    sheet(&alert, move |response| {
+    sheet_about(Subject::Folder(id), &alert, move |response| {
         if response == NSAlertFirstButtonReturn {
             let request = Request::FolderDelete { id: id.to_string() };
             let snapshot = FolderDeletion {
@@ -358,7 +417,7 @@ pub fn new_folder(mtm: MainThreadMarker, item: Option<ItemId>) {
     alert.addButtonWithTitle(&ns("Create"));
     widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
-    sheet(&alert, move |response| {
+    let create = move |response| {
         let name = field.stringValue().to_string().trim().to_string();
         if response != NSAlertFirstButtonReturn || name.is_empty() {
             return;
@@ -385,7 +444,11 @@ pub fn new_folder(mtm: MainThreadMarker, item: Option<ItemId>) {
                 ui.refresh(mtm);
             }
         });
-    });
+    };
+    match item {
+        Some(item) => sheet_about(Subject::Item(item), &alert, create),
+        None => sheet(&alert, create),
+    }
 }
 
 pub const STYLE_EXTENSION: &str = "livewall-style";
@@ -559,7 +622,7 @@ pub fn icon_picker(mtm: MainThreadMarker, folder: Uuid) {
     if current.is_some() {
         alert.addButtonWithTitle(&ns("Reset"));
     }
-    let response = alert.runModal();
+    let response = widgets::ask(&alert);
     let choice = match response {
         code if code >= PICK_RESPONSE => PICKING.with_borrow(|icons| {
             usize::try_from(code - PICK_RESPONSE).ok().and_then(|index| icons.get(index).cloned())
@@ -589,7 +652,7 @@ fn choose_icon_image(mtm: MainThreadMarker) -> Option<Result<String, String>> {
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
     panel.setPrompt(Some(&ns("Choose")));
-    if panel.runModal() != NSModalResponseOK {
+    if !widgets::choose(&panel) {
         return None;
     }
     let path = panel.URL().and_then(|url| url.path())?.to_string();
@@ -605,7 +668,7 @@ pub fn save_style(mtm: MainThreadMarker) {
     alert.addButtonWithTitle(&ns("Save"));
     widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&field));
-    let response = alert.runModal();
+    let response = widgets::ask(&alert);
     let name = field.stringValue().to_string();
     if response != NSAlertFirstButtonReturn {
         return;
@@ -634,7 +697,7 @@ pub fn import_style(mtm: MainThreadMarker) {
     panel.setAllowsMultipleSelection(true);
     panel.setPrompt(Some(&ns("Import")));
     panel.setMessage(Some(&ns("Choose .livewall-style or .json files")));
-    if panel.runModal() != NSModalResponseOK {
+    if !widgets::choose(&panel) {
         return;
     }
     let urls = panel.URLs();
@@ -672,7 +735,7 @@ pub fn export_style(mtm: MainThreadMarker) {
     let panel = NSSavePanel::savePanel(mtm);
     panel.setNameFieldStringValue(&raw(&format!("{shown}.{STYLE_EXTENSION}")));
     panel.setPrompt(Some(&ns("Export")));
-    if panel.runModal() != NSModalResponseOK {
+    if !widgets::choose(&panel) {
         return;
     }
     let Some(path) = panel.URL().and_then(|url| url.path()) else {
@@ -742,7 +805,7 @@ pub fn choose_file(mtm: MainThreadMarker, item: ItemId, property: &Property) {
     panel.setAllowsMultipleSelection(false);
     panel.setPrompt(Some(&ns("Choose")));
     panel.setMessage(Some(&raw(&property.title)));
-    if panel.runModal() != NSModalResponseOK {
+    if !widgets::choose(&panel) {
         return;
     }
     if let Some(path) = panel.URL().and_then(|url| url.path()).map(|path| path.to_string()) {
@@ -763,7 +826,7 @@ pub fn choose_scene_files(mtm: MainThreadMarker) {
     panel.setMessage(Some(&ns(
         "Choose the “wallpaper_engine” folder of a Steam library, or a copy of its “assets” folder.",
     )));
-    if panel.runModal() != NSModalResponseOK {
+    if !widgets::choose(&panel) {
         return;
     }
     let Some(folder) = panel.URL().and_then(|url| url.path()).map(|path| path.to_string()) else {

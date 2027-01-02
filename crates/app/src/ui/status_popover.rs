@@ -435,7 +435,7 @@ impl Content {
         self.updates.setEnabled(available && crate::updater::can_check(mtm));
         let title = crate::ui::updates::check_title(mtm, "Check for Updates…");
         self.updates.setTitle(&widgets::ns(title));
-        let note = if available { title } else { "Updates are not configured for this build." };
+        let note = if available { title } else { crate::updater::unavailable() };
         self.updates.setToolTip(Some(&widgets::ns(note)));
         if self.last.borrow().as_ref() == Some(state) {
             return;
@@ -685,7 +685,6 @@ impl Content {
         self.library.setTitle(&widgets::ns("Open library"));
         self.settings.setTitle(&widgets::ns("Settings…"));
         self.menu.setTitle(&widgets::ns("Menu…"));
-        self.updates.setTitle(&widgets::ns("Check for Updates…"));
     }
 
     fn clear(&self) {

@@ -517,10 +517,9 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
     if signature(&control.transaction_manifest()?)? != current {
         return Err(invalid("media recovery manifest changed"));
     }
-    let committed = current == journal.after;
-    if !committed && current != journal.before {
-        return Err(invalid("media conversion journal does not match the authoritative manifest"));
-    }
+    // Another version may write the same library differently. Then the wallpaper itself tells which file it has.
+    let committed = current == journal.after
+        || (current != journal.before && journal.validate_authority(paths, library, &journal.new).is_ok());
     let (winner, loser) = if committed { (&journal.new, &journal.old) } else { (&journal.old, &journal.new) };
     let won = journal.validate_authority(paths, library, winner)?;
     let root = paths.owned_media_dir(journal.visibility())?;
@@ -740,6 +739,68 @@ mod tests {
         // Startup uses the same logic before scratch reset; another reopen is idempotent.
         let startup = f.lock.bootstrap(&f.paths).unwrap();
         assert_eq!(startup.library, next);
+    }
+    #[test]
+    fn every_length_of_a_video_is_read_back_exactly_as_it_was_saved() {
+        for rate in [24_000.0 / 1001.0, 24.0, 25.0, 30_000.0 / 1001.0, 30.0, 50.0, 60.0, 600.0, 90_000.0, 44_100.0] {
+            let lengths: Vec<f64> = (1..20_000).map(|frames| f64::from(frames) / rate).collect();
+            let read: Vec<f64> = serde_json::from_slice(&serde_json::to_vec(&lengths).unwrap()).unwrap();
+            let changed = lengths.iter().zip(&read).filter(|(one, other)| one.to_bits() != other.to_bits()).count();
+            assert_eq!(changed, 0, "{rate}");
+        }
+    }
+    #[test]
+    fn a_converted_video_of_any_length_opens_again() {
+        // These lengths change in their last digit when a number is only read back almost exactly.
+        for frames in 260..300 {
+            let mut f = fixture();
+            f.library.items[0].duration = f64::from(frames) / 30.0;
+            f.lock.commit(&f.paths.library_file(), &f.library).unwrap();
+            let (staged, mut next, target) = stage(&f);
+            next.items[0].duration = f64::from(frames) * 1001.0 / 30_000.0;
+            next.items[0].fps = 30_000.0 / 1001.0;
+            let published = staged.publish(&f.lock, f.owner, &f.library, &next).ok().expect("published");
+            f.lock
+                .commit_checked(&f.paths.library_file(), &next, || {
+                    published.verify(&f.lock, &f.paths, &f.library, &next, f.owner)
+                })
+                .unwrap();
+            if frames % 2 == 0 {
+                recover(&f.lock, &f.paths, &next, f.owner).unwrap();
+            }
+            assert_eq!(f.lock.bootstrap(&f.paths).unwrap().library, next, "{frames} frames");
+            assert!(target.exists() && !f.original.exists() && f.lock.media_journal::<Journal>().unwrap().is_none());
+        }
+    }
+    #[test]
+    fn a_library_written_differently_still_tells_which_file_won() {
+        for committed in [false, true] {
+            let f = fixture();
+            let (staged, next, target) = stage(&f);
+            assert!(staged.publish(&f.lock, f.owner, &f.library, &next).is_ok());
+            let mut library = if committed { next } else { f.library.clone() };
+            library.items[0].title = "a name only another version writes".into();
+            f.lock.commit(&f.paths.library_file(), &library).unwrap();
+            assert_eq!(f.lock.bootstrap(&f.paths).unwrap().library, library);
+            assert_eq!((f.original.exists(), target.exists()), (!committed, committed));
+            assert!(f.lock.media_journal::<Journal>().unwrap().is_none());
+        }
+    }
+    #[test]
+    fn a_conversion_nobody_can_check_any_more_never_stops_the_start() {
+        let f = fixture();
+        let (staged, next, target) = stage(&f);
+        assert!(staged.publish(&f.lock, f.owner, &f.library, &next).is_ok());
+        // As after a restored backup: the same bytes, but another file.
+        fs::copy(&f.original, f.original.with_extension("copy")).unwrap();
+        fs::rename(f.original.with_extension("copy"), &f.original).unwrap();
+        assert!(recover(&f.lock, &f.paths, &f.library, f.owner).is_err());
+        assert_eq!(f.lock.bootstrap(&f.paths).unwrap().library, f.library);
+        assert_eq!(fs::read(&f.original).unwrap(), b"old original bytes");
+        assert_eq!(fs::read(&target).unwrap(), b"new candidate bytes");
+        assert!(f.lock.media_journal::<Journal>().unwrap().is_none());
+        assert!(crate::store::last_damaged(&f.lock.root().join("media-conversion.json")).is_some());
+        assert_eq!(f.lock.bootstrap(&f.paths).unwrap().library, f.library);
     }
     #[test]
     fn an_interrupted_conversion_is_finished_when_the_volume_has_another_number() {

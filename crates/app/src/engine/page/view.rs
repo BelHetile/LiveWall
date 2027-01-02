@@ -10,7 +10,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSImage, NSView, NSWorkspace};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSError, NSNumber, NSString, NSURL, NSUUID};
+use objc2_foundation::{NSError, NSInteger, NSNumber, NSString, NSURL, NSURLErrorDomain, NSUUID};
 use objc2_web_kit::{
     WKAudiovisualMediaTypes, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController,
@@ -30,6 +30,8 @@ const MAX_SIDE: f64 = 4096.0;
 const CLICK: Duration = Duration::from_secs(1);
 // A newer load replaced this one, or the page was not let go where it wanted to.
 const INTERRUPTED: [isize; 2] = [-999, 102];
+// What a page that leads to a website gets without a network: nothing in time, nobody there, connection lost, offline.
+const OFFLINE: [isize; 8] = [-1001, -1003, -1004, -1005, -1006, -1009, -1018, -1020];
 // WebKit lets go of the memory of a page some time after the page is gone.
 const FORGET_AFTER: [f64; 4] = [3.0, 10.0, 30.0, 120.0];
 const MAX_UNANSWERED: u32 = 4;
@@ -40,7 +42,7 @@ pub enum News {
     Listens(bool),
     Grip(Option<[f32; 4]>),
     Died,
-    Failed(String),
+    Failed { problem: String, offline: bool },
 }
 
 // What a page has told since it was last asked.
@@ -124,7 +126,8 @@ impl Listener {
 
     fn failed(&self, error: &NSError) {
         if !INTERRUPTED.contains(&error.code()) {
-            self.ivars().tell(News::Failed(error.localizedDescription().to_string()));
+            let offline = *error.domain() == *unsafe { NSURLErrorDomain } && OFFLINE.contains(&error.code());
+            self.ivars().tell(News::Failed { problem: error.localizedDescription().to_string(), offline });
         }
     }
 
@@ -299,6 +302,13 @@ impl PageView {
 
     pub fn hush(&self, on: bool) {
         unsafe { self.web.setAllMediaPlaybackSuspended_completionHandler(on, None) };
+    }
+
+    // A page sets the volume of its own sound, and nobody sets that of a website inside it.
+    pub fn mute(&self, on: bool) {
+        if self.web.respondsToSelector(sel!(_setPageMuted:)) {
+            let () = unsafe { msg_send![&*self.web, _setPageMuted: NSInteger::from(on)] };
+        }
     }
 
     pub fn clicked(&self) {

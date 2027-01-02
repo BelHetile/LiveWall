@@ -23,6 +23,15 @@ pub(crate) fn product_location(app: &Path) -> bool {
         || crate::paths::account_home().is_ok_and(|home| app == home.join("Applications/LiveWall.app"))
 }
 
+/// What keeps a released copy from updating itself where it is.
+pub(crate) fn wrong_place(app: &Path) -> Option<&'static str> {
+    if !product_location(app) {
+        return Some("Move LiveWall to the Applications folder to get updates.");
+    }
+    let owner = fs::symlink_metadata(app).ok()?.uid();
+    return (owner != uid()).then_some("Update LiveWall from the account that installed it.");
+}
+
 /// Whether Sparkle is still busy with this app.
 pub(crate) fn helper_running() -> bool {
     let bundle = NSBundle::mainBundle();

@@ -278,11 +278,11 @@ impl DailyView {
         let track = CALayer::new();
         track.setMasksToBounds(true);
         track.setCornerRadius(10.0);
-        track.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+        widgets::fill(mtm, &track, &NSColor::quaternaryLabelColor());
         let marker = CALayer::new();
-        marker.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::labelColor())));
+        widgets::fill(mtm, &marker, &NSColor::labelColor());
         marker.setBorderWidth(0.5);
-        marker.setBorderColor(Some(&widgets::cg(mtm, &NSColor::windowBackgroundColor())));
+        widgets::border(mtm, &marker, &NSColor::windowBackgroundColor());
         let message = widgets::raw_label(mtm, "", 12.0, &Weight::Medium, &NSColor::secondaryLabelColor());
         let ticks = ["00:00", "06:00", "12:00", "18:00", "24:00"]
             .map(|value| widgets::raw_label(mtm, value, 10.0, &Weight::Regular, &NSColor::secondaryLabelColor()));
@@ -386,10 +386,7 @@ impl DailyView {
                 }
             }
             let alpha = if index % 2 == 0 { 0.48 } else { 0.25 };
-            layer.setBackgroundColor(Some(&widgets::cg(
-                mtm,
-                &NSColor::controlAccentColor().colorWithAlphaComponent(alpha),
-            )));
+            widgets::fill(mtm, layer, &NSColor::controlAccentColor().colorWithAlphaComponent(alpha));
             let span = (f64::from(end - start) * scale - if slots.len() <= MAX_IMAGES { 1.0 } else { 0.0 }).max(0.4);
             layer.setFrame(CGRect::new(CGPoint::new(f64::from(start) * scale, 0.0), CGSize::new(span, TRACK_HEIGHT)));
         }

@@ -159,6 +159,34 @@ def check_bundle(dist):
     print("PASS: exact official Sparkle license, bounded bundle configuration and native loader layout")
 
 
+def check_disk_image(dist):
+    """Package the built app like a release and check the real disk image the way a release does."""
+    app = ROOT / "build" / "LiveWall.app"
+    build = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())["CFBundleVersion"]
+    with tempfile.TemporaryDirectory(prefix="livewall-dmg-fixture-") as name:
+        temp = Path(name).resolve(strict=True)
+        archive, image, contents = temp / "LiveWall-macOS.zip", temp / "LiveWall.dmg", temp / "dmg"
+        contents.mkdir()
+        run("package the built app as an archive",
+            ["ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", app, archive])
+        run("copy the built app for the disk image", ["ditto", app, contents / "LiveWall.app"])
+        (contents / "Applications").symlink_to("/Applications")
+        run("package the built app as a disk image",
+            ["hdiutil", "create", "-volname", "LiveWall", "-srcfolder", contents, "-ov", "-format", "UDZO", image])
+        check = [sys.executable, ROOT / "scripts" / "sparkle_target_digest.py", "--app", app, "--archive", archive,
+                 "--bundle-id", BUNDLE_ID, "--executable", "LiveWall", "--build", build,
+                 "--manual-install-dmg", image, "--official-framework", dist / "Sparkle.framework",
+                 "--source-root", ROOT]
+        proof = json.loads(run("real disk image of the built app", check, timeout=600))
+        require(proof["dmgSHA256"] == hashlib.sha256(image.read_bytes()).hexdigest(), "disk image proof SHA mismatch")
+        damaged = bytearray(image.read_bytes())
+        middle = len(damaged) // 2
+        damaged[middle:middle + 16] = bytes(byte ^ 0xFF for byte in damaged[middle:middle + 16])
+        image.write_bytes(damaged)
+        run("damaged disk image rejected", check, success=False, timeout=600,
+            expected_error="manual-install DMG is damaged")
+
+
 def synthetic_plist(index=0, version="2.4.0", build="108"):
     return {
         "CFBundleIdentifier": BUNDLE_ID,
@@ -570,6 +598,7 @@ def main():
     try:
         if not args.fixtures_only:
             check_bundle(dist)
+            check_disk_image(dist)
         verified_fixture(dist)
     finally:
         run("remove only the private extracted distribution",

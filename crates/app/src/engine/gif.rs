@@ -219,7 +219,7 @@ impl GifNode {
         let options = thumbnail_options(self.max_px);
         let options_ref: &CFDictionary = unsafe { (*options).cast_unchecked() };
         let Some(image) = (unsafe { self.source.thumbnail_at_index(index, Some(options_ref)) }) else {
-            self.problem = Some("A GIF frame could not be decoded.");
+            self.problem = Some("cannot decode a GIF frame");
             return None;
         };
         let width = u32::try_from(CGImage::width(Some(&image))).map_or(0.0, f64::from);

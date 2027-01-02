@@ -5,11 +5,10 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSButton, NSColor, NSColorWell, NSColorWellStyle, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSSlider, NSStackView,
-    NSSwitch, NSTextAlignment, NSTextField, NSView,
+    NSControlStateValueOn, NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton, NSSlider,
+    NSStackView, NSSwitch, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::{CGFloat, CGRect};
-use objc2_foundation::{NSArray, NSString};
 use scene::project::{Control, Project, Property};
 use scene::value;
 use serde_json::Value;
@@ -108,8 +107,15 @@ fn build(
         }
         Control::Choice(options) => {
             let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
-            let titles: Vec<Retained<NSString>> = options.iter().map(|(label, _)| widgets::raw(label)).collect();
-            popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+            // Added by its title, an option would replace an earlier one with the same words, and the rest would move up.
+            if let Some(menu) = popup.menu() {
+                menu.setAutoenablesItems(false);
+                for (label, _) in options {
+                    let item = NSMenuItem::new(mtm);
+                    item.setTitle(&widgets::raw(label));
+                    menu.addItem(&item);
+                }
+            }
             small(&popup);
             popup.widthAnchor().constraintLessThanOrEqualToConstant(WIDE).setActive(true);
             wire(&popup, tag, target);

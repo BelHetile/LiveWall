@@ -75,7 +75,7 @@ fn local_volume_id(path: &Path, device: u64) -> Result<Option<Uuid>, ImportError
     }
     let stat = unsafe { stat.assume_init() };
     if stat.f_flags & u32::try_from(libc::MNT_LOCAL).unwrap_or_default() == 0 {
-        return Err(ImportError::Changed);
+        return Err(ImportError::Remote);
     }
     // statfs supplies a NUL-terminated mountpoint. Ask that mounted filesystem,
     // not the synthesized path of the selected file, for its persistent UUID.
@@ -141,6 +141,15 @@ pub fn validate_reference(paths: &Paths, item: &Item) -> Result<ReferenceSnapsho
     return Ok(observed);
 }
 
+fn unlinked(input: &Path) -> &'static str {
+    let kind = extension_of(input).and_then(|extension| kind_for(&extension));
+    return if kind.is_some_and(crate::model::ItemKind::supports_reference) {
+        "This file can’t be linked. Turn on “Copy Added Files into Library”."
+    } else {
+        "Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else."
+    };
+}
+
 fn rejected(input: &str, reason: &str) -> PathResult {
     return PathResult {
         path: input.into(),
@@ -166,7 +175,7 @@ fn inspect_reference(
         Box::new(rejected(input, "Turn on “Copy Added Files into Library” to add files of this kind."))
     })?;
     if !reference_matches(path, &source.fingerprint) {
-        return Err(Box::new(rejected(input, "Import source changed; try again.")));
+        return Err(Box::new(rejected(input, "The file changed while it was being added. Try again.")));
     }
     let found = probe::inspect(path, kind);
     let verdict = probe::verdict(&found, policy);
@@ -174,7 +183,7 @@ fn inspect_reference(
         return Err(Box::new(rejected(input, reason)));
     }
     if !reference_matches(path, &source.fingerprint) {
-        return Err(Box::new(rejected(input, "Import source changed; try again.")));
+        return Err(Box::new(rejected(input, "The file changed while it was being added. Try again.")));
     }
     let id = Uuid::new_v4();
     let title = title_of(Path::new(input));
@@ -236,16 +245,24 @@ impl StagedReferences {
                 let result = match access.and_then(|()| capture_reference(&paths, Path::new(input))) {
                     Ok(source) => objc2::rc::autoreleasepool(|_| inspect_reference(source, input, policy)),
                     Err(ImportError::Protected) if guard.single() => return Err(ImportError::Protected),
-                    Err(ImportError::Protected) => Err(Box::new(ImportError::Protected.refusal(input))),
-                    Err(_) => Err(Box::new(rejected(input, "Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else."))),
+                    Err(error @ (ImportError::Protected | ImportError::Remote)) => Err(Box::new(error.refusal(input))),
+                    Err(_) => Err(Box::new(rejected(input, unlinked(Path::new(input))))),
                 };
                 match result {
-                    Ok(imported) => { report.results.push(imported.result.clone()); report.imported.push(imported); }
-                    Err(result) => { report.skipped += 1; report.results.push(*result); }
+                    Ok(imported) => {
+                        report.results.push(imported.result.clone());
+                        report.imported.push(imported);
+                    }
+                    Err(result) => {
+                        report.skipped += 1;
+                        report.results.push(*result);
+                    }
                 }
             }
             Ok(Self { guard, report })
-        }).await.map_err(|_| ImportError::Staging)?
+        })
+        .await
+        .map_err(|_| ImportError::Staging)?
     }
     pub fn item_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         return self.report.imported.iter().map(|entry| entry.item.id);

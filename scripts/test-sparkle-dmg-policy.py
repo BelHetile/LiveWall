@@ -268,7 +268,7 @@ class CandidateProofTests(unittest.TestCase):
 class ReadOnlyMountMocks(unittest.TestCase):
     def exercise(self, *, bad_mount=False, read_only=True, bad_target=False,
                  wrong_tree=False, detach_fails=False, attach_fails=False, mutate=False,
-                 extra_root=False, bad_link=False, aliased_app=False):
+                 extra_root=False, bad_link=False, aliased_app=False, damaged=False):
         with tempfile.TemporaryDirectory(prefix="livewall-dmg-mock-") as directory:
             root = Path(directory).resolve()
             scratch = root / "scratch"
@@ -282,6 +282,12 @@ class ReadOnlyMountMocks(unittest.TestCase):
             def run(args, **kwargs):
                 state["commands"].append(args)
                 self.assertEqual(args[0], "/usr/bin/hdiutil")
+                if args[1] == "verify" or args[1] == "attach" and "-noverify" not in args:
+                    # After a check hdiutil writes an attribute, and the file has another change time.
+                    os.utime(dmg, ns=(dmg.stat().st_atime_ns, dmg.stat().st_mtime_ns))
+                if args[1] == "verify":
+                    self.assertEqual(args, ["/usr/bin/hdiutil", "verify", str(dmg)])
+                    return subprocess.CompletedProcess(args, 1 if damaged else 0)
                 if args[1] == "attach":
                     self.assertIn("-readonly", args)
                     self.assertIn("-nobrowse", args)
@@ -322,7 +328,7 @@ class ReadOnlyMountMocks(unittest.TestCase):
                     dmg.write_bytes(b"!" + dmg.read_bytes()[1:])
 
             expected_error = (bad_mount or not read_only or bad_target or wrong_tree or detach_fails
-                              or attach_fails or mutate or extra_root or bad_link or aliased_app)
+                              or attach_fails or mutate or extra_root or bad_link or aliased_app or damaged)
             actual = target.TargetProof({"bundleCDHash": "4" * 40, "executableSHA256": "2" * 64},
                                         "3" * 64, 42) if bad_target else proof
             with patch.object(target.tempfile, "mkdtemp", return_value=str(scratch)), \
@@ -337,8 +343,9 @@ class ReadOnlyMountMocks(unittest.TestCase):
                 else:
                     self.assertEqual(target.verify_manual_install_dmg(dmg, app, archive, "io.github.belhetile.livewall", "LiveWall", "116", proof),
                                      sha(dmg.read_bytes()))
-                self.assertEqual(len(state["commands"]), 2)
-                if bad_mount or not read_only or attach_fails or extra_root or bad_link or aliased_app:
+                self.assertEqual([args[1] for args in state["commands"]],
+                                 ["verify"] if damaged else ["verify", "attach", "detach"])
+                if bad_mount or not read_only or attach_fails or extra_root or bad_link or aliased_app or damaged:
                     compute.assert_not_called()
                     compare_call.assert_not_called()
                 else:
@@ -367,6 +374,9 @@ class ReadOnlyMountMocks(unittest.TestCase):
 
     def test_image_changes_during_mount_refused(self):
         self.exercise(mutate=True)
+
+    def test_damaged_image_is_never_mounted(self):
+        self.exercise(damaged=True)
 
     def test_volume_rejects_extra_payload_wrong_link_and_aliased_app(self):
         self.exercise(extra_root=True)

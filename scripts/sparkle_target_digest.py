@@ -583,6 +583,9 @@ def verify_manual_install_dmg(dmg, app, archive, bundle_id, executable, build, e
     mount = scratch / "mounted"
     mount.mkdir(mode=0o700)
     try:
+        # hdiutil notes a successful check of an image in an attribute of its file, which is a change of the file. So it
+        # checks the image before the file is watched, and the mount does not check it again.
+        _tool(["/usr/bin/hdiutil", "verify", str(dmg.resolve(strict=True))], "manual-install DMG is damaged")
         # Keep the exact regular image open; compare its bytes again after the
         # mount has been checked and detached. Fail closed if read-only status
         # or the specific mount cannot be proven.
@@ -592,7 +595,7 @@ def verify_manual_install_dmg(dmg, app, archive, bundle_id, executable, build, e
             _unchanged(dmg, image, metadata)
             try:
                 result = subprocess.run(
-                    ["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+                    ["/usr/bin/hdiutil", "attach", "-readonly", "-noverify", "-nobrowse", "-noautoopen",
                      "-plist", "-mountpoint", str(mount), str(dmg.resolve(strict=True))],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, check=False)
                 require(result.returncode == 0 and len(result.stdout) <= MAX_PLIST,

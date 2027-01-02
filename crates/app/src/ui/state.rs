@@ -1,3 +1,5 @@
+use objc2_foundation::NSString;
+
 use crate::i18n::{Arg, text, tr, trf};
 use crate::model::{FolderId, ItemId, ItemKind, PlaylistId};
 use crate::ui::view::{Item, Library, Target};
@@ -467,10 +469,20 @@ pub struct Filter {
     pub list: bool,
 }
 
+/// How names are compared. In the name of a file some letters have two parts, like й and ü, from a keyboard they come
+/// as one.
+pub(super) fn folded(text: &str) -> String {
+    let text = text.to_lowercase();
+    if text.is_ascii() {
+        return text;
+    }
+    return NSString::from_str(&text).precomposedStringWithCanonicalMapping().to_string();
+}
+
 impl Filter {
     fn admits(&self, item: &Item, query: &str) -> bool {
         return self.folder.is_none_or(|folder| item.folder == Some(folder))
-            && (query.is_empty() || item.title.to_lowercase().contains(query));
+            && (query.is_empty() || folded(&item.title).contains(query));
     }
 
     fn matches(&self, item: &Item, query: &str) -> bool {
@@ -481,7 +493,7 @@ impl Filter {
     pub fn visible_selection(&self, items: &[Item], selected: Option<usize>) -> Option<usize> {
         let index = selected?;
         let item = items.get(index)?;
-        return self.matches(item, &self.query.trim().to_lowercase()).then_some(index);
+        return self.matches(item, &folded(self.query.trim())).then_some(index);
     }
 
     pub fn admits_playlist(&self, library: &Library, item: ItemId) -> bool {
@@ -490,7 +502,7 @@ impl Filter {
 
     // How many wallpapers of every kind the folder and the search leave, whatever kind is chosen now.
     pub fn counts(&self, library: &Library) -> Vec<(Option<ItemKind>, usize)> {
-        let query = self.query.trim().to_lowercase();
+        let query = folded(self.query.trim());
         let members = self.playlist.map(|id| {
             library
                 .playlist(id)
@@ -509,7 +521,7 @@ impl Filter {
     }
 
     pub fn visible(&self, library: &Library) -> Vec<usize> {
-        let query = self.query.trim().to_lowercase();
+        let query = folded(self.query.trim());
         if let Some(id) = self.playlist {
             let Some(list) = library.playlist(id) else { return Vec::new() };
             return playlist_positions(&list.items, &library.items)
@@ -560,11 +572,11 @@ pub(super) fn viewport_reference_candidates(
 
 fn sort_items(indices: &mut [usize], items: &[Item], sort: Sort) {
     use std::cmp::Reverse;
-    let title = |index: &usize| (items[*index].title.to_lowercase(), items[*index].id);
+    let title = |index: &usize| (folded(&items[*index].title), items[*index].id);
     match sort {
         Sort::NameAscending => indices.sort_by_cached_key(title),
         Sort::NameDescending => {
-            indices.sort_by_cached_key(|index| (Reverse(items[*index].title.to_lowercase()), items[*index].id));
+            indices.sort_by_cached_key(|index| (Reverse(folded(&items[*index].title)), items[*index].id));
         }
         Sort::Newest => indices.sort_by_key(|index| (Reverse(items[*index].added), items[*index].id)),
         Sort::Oldest => indices.sort_by_key(|index| (items[*index].added, items[*index].id)),
@@ -947,6 +959,30 @@ mod tests {
         // A selected item can be moved by an external library operation while the folder stays selected.
         let moved = [item("Video fixture", ItemKind::Video, Some(1))];
         assert_eq!(filter.visible_selection(&moved, Some(0)), None);
+    }
+
+    #[test]
+    fn letters_of_two_parts_are_found_and_sorted_like_those_of_one() {
+        // "Йод", "Игра" and "Über" as the Finder writes them.
+        let items = ["\u{418}\u{306}од", "Игра", "U\u{308}ber"].map(|title| item(title, ItemKind::Image, None));
+        let mut filter = Filter {
+            scope: Scope::All,
+            folder: None,
+            playlist: None,
+            sort: Sort::NameAscending,
+            kind: None,
+            query: "йо".into(),
+            list: false,
+        };
+        assert_eq!(filter.visible_selection(&items, Some(0)), Some(0));
+        assert_eq!(filter.visible_selection(&items, Some(1)), None);
+        filter.query = "\u{418}\u{306}ОД".into();
+        assert_eq!(filter.visible_selection(&items, Some(0)), Some(0), "also when the search is pasted from there");
+        filter.query = "über".into();
+        assert_eq!(filter.visible_selection(&items, Some(2)), Some(2));
+        let mut order = [0, 1, 2];
+        sort_items(&mut order, &items, Sort::NameAscending);
+        assert_eq!(order, [2, 1, 0]);
     }
 
     #[test]

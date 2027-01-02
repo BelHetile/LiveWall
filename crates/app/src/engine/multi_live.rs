@@ -222,7 +222,7 @@ impl NativeGate {
         display
             .desktops()
             .filter(|space| addressed(display, space) && (mode == Mode::PerSpace || display.shows(space)))
-            .map(|space| Target { display_id: display.display_number, space: space.raw_uuid.clone() })
+            .map(|space| Target::on(display, space))
             .collect()
     }
 
@@ -231,7 +231,7 @@ impl NativeGate {
         let others = self.expected.displays.iter().filter(|display| !display.primary);
         others.flat_map(move |display| {
             let desktops = display.desktops().filter(move |space| mode == Mode::PerSpace || display.shows(space));
-            desktops.map(|space| Target { display_id: display.display_number, space: space.raw_uuid.clone() })
+            desktops.map(|space| Target::on(display, space))
         })
     }
 

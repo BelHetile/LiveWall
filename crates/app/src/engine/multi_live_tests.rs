@@ -27,6 +27,11 @@ fn live(displays: &[DisplayObservation]) -> (Rc<SharedDisplayInventory>, MultiLi
     (shared, live)
 }
 
+/// A desktop of the display whose identity is `uuid(1)`.
+fn target(display_id: u32, space: impl Into<String>) -> Target {
+    Target { display_id, space: space.into(), display_uuid: uuid(1) }
+}
+
 fn app(number: u64) -> SpaceObservation {
     SpaceObservation { raw_uuid: uuid(number), space_number: number, kind: SpaceKind::Fullscreen }
 }
@@ -140,15 +145,15 @@ fn the_system_picture_is_set_on_every_desktop_of_the_primary_display() {
     assert_eq!(spaces(&both, Mode::PerSpace), [uuid(11), uuid(12)]);
     assert_eq!(spaces(&both, Mode::Screen), [uuid(11)], "only the one in front");
     assert!(both.reaches_every_desktop());
-    assert!(both.target(&Target { display_id: 10, space: uuid(12) }, Mode::PerSpace));
-    assert!(!both.target(&Target { display_id: 11, space: uuid(12) }, Mode::PerSpace));
-    assert!(!both.target(&Target { display_id: 10, space: String::new() }, Mode::PerSpace));
+    assert!(both.target(&target(10, uuid(12)), Mode::PerSpace));
+    assert!(!both.target(&target(11, uuid(12)), Mode::PerSpace));
+    assert!(!both.target(&target(10, ""), Mode::PerSpace));
     assert!(both.physical_matches(10, &uuid(1).to_ascii_uppercase()));
     assert!(!both.physical_matches(10, &uuid(2)) && !both.physical_matches(11, &uuid(1)));
     topology(&mut display).spaces[0].raw_uuid.clear();
     let first = gate(std::slice::from_ref(&display)).unwrap();
     assert_eq!(spaces(&first, Mode::PerSpace), [String::new(), uuid(12)], "the first one has an empty name");
-    assert!(first.target(&Target { display_id: 10, space: String::new() }, Mode::PerSpace));
+    assert!(first.target(&target(10, ""), Mode::PerSpace));
     assert!(first.reaches_every_desktop());
     topology(&mut display).spaces[1].raw_uuid.clear();
     let unclear = gate(std::slice::from_ref(&display)).unwrap();
@@ -160,9 +165,9 @@ fn the_system_picture_is_set_on_every_desktop_of_the_primary_display() {
     let others = |gate: &NativeGate, mode| gate.others(mode).map(|target| target.space).collect::<Vec<_>>();
     assert_eq!(others(&with_other, Mode::PerSpace), [uuid(21), uuid(22)]);
     assert_eq!(others(&with_other, Mode::Screen), [uuid(21)], "only the one in front");
-    let there = Target { display_id: 20, space: uuid(21) };
+    let there = Target { display_uuid: uuid(2), ..target(20, uuid(21)) };
     assert!(!with_other.target(&there, Mode::PerSpace) && with_other.scope(&there).is_none());
-    assert!(with_other.scope(&Target { display_id: 10, space: uuid(12) }).unwrap().primary);
+    assert!(with_other.scope(&target(10, uuid(12))).unwrap().primary);
     (display.primary, other.primary) = (false, true);
     assert_eq!(spaces(&gate(&[display.clone(), other]).unwrap(), Mode::PerSpace), [uuid(21), uuid(22)]);
     display.primary = true;
@@ -234,7 +239,7 @@ fn checking_one_target_never_rebuilds_the_list_of_a_hundred_desktops() {
         let names = ids.iter().copied().map(uuid).chain([String::new(), "*".into(), "unrecognized".into()]);
         for space in names {
             for number in [1, 2] {
-                let target = Target { display_id: number, space: space.clone() };
+                let target = target(number, space.as_str());
                 assert_eq!(gate.target(&target, mode), expected.contains(&target));
             }
         }

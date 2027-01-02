@@ -505,8 +505,19 @@ pub fn can_check(_mtm: MainThreadMarker) -> bool {
     UPDATER.with(|runtime| runtime.current().is_some_and(Controller::can_check))
 }
 
+/// Why this copy gets no updates, and what the user can do about it.
+pub(crate) fn unavailable() -> &'static str {
+    let bundle = NSBundle::mainBundle();
+    let id = bundle.bundleIdentifier().map(|id| id.to_string()).unwrap_or_default();
+    let released = production_allowed(&id, crate::update_identity::production_overrides())
+        && string(&bundle, "SUFeedURL").as_deref() == Some(FEED)
+        && string(&bundle, "SUPublicEDKey").is_some_and(|key| valid_key(&key));
+    let app = PathBuf::from(bundle.bundlePath().to_string());
+    return released.then(|| crate::update_identity::wrong_place(&app)).flatten().unwrap_or(UNAVAILABLE);
+}
+
 pub fn check(_mtm: MainThreadMarker) -> Result<(), &'static str> {
-    UPDATER.with(|runtime| runtime.current().ok_or(UNAVAILABLE)?.check())
+    UPDATER.with(|runtime| runtime.current().ok_or_else(unavailable)?.check())
 }
 
 pub fn automatically_checks(_mtm: MainThreadMarker) -> bool {

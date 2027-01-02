@@ -7,6 +7,7 @@ use objc2_foundation::NSTimer;
 use crate::app::Event;
 use crate::engine::Engine;
 use crate::engine::node::Node;
+use crate::engine::page::PageNode;
 use crate::engine::video::VideoNode;
 use crate::model::{ItemId, Library};
 use crate::platform::{cancel_timer, schedule_timer};
@@ -69,6 +70,7 @@ impl Wake {
 
 impl Engine {
     pub fn on_wake(&mut self) {
+        self.nodes.values_mut().filter_map(Node::page_mut).for_each(PageNode::on_wake);
         let playing: Vec<ItemId> = self
             .nodes
             .iter()

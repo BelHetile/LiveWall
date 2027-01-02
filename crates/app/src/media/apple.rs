@@ -48,6 +48,7 @@ const AAC: u32 = u32::from_be_bytes(*b"aac ");
 const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const POLL: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(2);
+const UNDRAWN: &str = "cannot draw the frames of the video";
 
 pub type Progress = Arc<dyn Fn(f64) + Send + Sync>;
 type Extra = Vec<(&'static CFString, CFRetained<CFType>)>;
@@ -141,32 +142,51 @@ pub fn reorient_video(input: &Path, output: &Path, turns: u8) -> Result<(), Tran
         pending += 1;
     }
     drop(done_tx);
-    while pending > 0 {
-        match done_rx.recv_timeout(POLL) {
-            Ok(()) => pending -= 1,
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {
-                if unsafe { reader.status() } == AVAssetReaderStatus::Failed
-                    || unsafe { writer.status() } == AVAssetWriterStatus::Failed
-                {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-    }
-    let failed = unsafe { reader.status() } == AVAssetReaderStatus::Failed
-        || unsafe { writer.status() } == AVAssetWriterStatus::Failed;
-    if failed || !finish_writing(&writer) {
-        let error = if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
-            reader_error(&reader)
-        } else {
-            writer_error(&writer)
-        };
+    await_tracks(&reader, &writer, &cancel, &done_rx, pending);
+    let failure = copy_failure(&reader, &writer)
+        .or_else(|| if finish_writing(&writer) { None } else { Some(writer_error(&writer)) });
+    if let Some(error) = failure {
         unsafe { writer.cancelWriting() };
         let _ = std::fs::remove_file(output);
         return Err(error);
     }
     return Ok(());
+}
+
+// A writer that failed, for example on a full disk, does not ask for more samples, and its tracks never end.
+fn await_tracks(
+    reader: &AVAssetReader,
+    writer: &AVAssetWriter,
+    cancel: &AtomicBool,
+    done: &mpsc::Receiver<()>,
+    mut pending: usize,
+) {
+    let mut deadline: Option<Instant> = None;
+    while pending > 0 {
+        match done.recv_timeout(POLL) {
+            Ok(()) => pending -= 1,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    return;
+                }
+                if deadline.is_none() && (cancel.load(Ordering::SeqCst) || copy_failure(reader, writer).is_some()) {
+                    unsafe { reader.cancelReading() };
+                    deadline = Some(Instant::now() + GRACE);
+                }
+            }
+        }
+    }
+}
+
+fn copy_failure(reader: &AVAssetReader, writer: &AVAssetWriter) -> Option<TranscodeError> {
+    if unsafe { writer.status() } == AVAssetWriterStatus::Failed {
+        return Some(writer_error(writer));
+    }
+    if matches!(unsafe { reader.status() }, AVAssetReaderStatus::Failed | AVAssetReaderStatus::Cancelled) {
+        return Some(reader_error(reader));
+    }
+    return None;
 }
 
 fn with_fallback(
@@ -266,7 +286,7 @@ impl Pipeline {
         let audio = if audio == Audio::Drop { None } else { audio_setup(&asset, audio) };
         if let Some((audio_out, audio_in)) = &audio {
             if !unsafe { writer.canAddInput(audio_in) } || !unsafe { reader.canAddOutput(audio_out) } {
-                return Err(TranscodeError::Failed("cannot transfer the audio track".to_string()));
+                return Err(TranscodeError::Failed("cannot copy the sound of this video".to_string()));
             }
             unsafe {
                 audio_in.setExpectsMediaDataInRealTime(false);
@@ -302,39 +322,14 @@ impl Pipeline {
             pending += 1;
         }
         drop(done_tx);
-        let mut deadline: Option<Instant> = None;
-        while pending > 0 {
-            match done_rx.recv_timeout(POLL) {
-                Ok(()) => pending -= 1,
-                Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        return;
-                    }
-                    if deadline.is_none() && self.stalled(cancel) {
-                        unsafe { self.reader.cancelReading() };
-                        deadline = Some(Instant::now() + GRACE);
-                    }
-                }
-            }
-        }
-    }
-
-    fn stalled(&self, cancel: &AtomicBool) -> bool {
-        return cancel.load(Ordering::SeqCst)
-            || unsafe { self.reader.status() } == AVAssetReaderStatus::Failed
-            || unsafe { self.writer.status() } == AVAssetWriterStatus::Failed;
+        await_tracks(&self.reader, &self.writer, cancel, &done_rx, pending);
     }
 
     fn close(&self, plan: &VideoPlan, progress: &Progress, cancel: &AtomicBool) -> Result<(), TranscodeError> {
         let failure = if cancel.load(Ordering::SeqCst) {
             Some(TranscodeError::Cancelled)
-        } else if unsafe { self.reader.status() } == AVAssetReaderStatus::Failed {
-            Some(reader_error(&self.reader))
-        } else if unsafe { self.writer.status() } == AVAssetWriterStatus::Failed {
-            Some(writer_error(&self.writer))
         } else {
-            None
+            copy_failure(&self.reader, &self.writer)
         };
         if let Some(error) = failure {
             unsafe { self.writer.cancelWriting() };
@@ -352,6 +347,30 @@ impl Pipeline {
     }
 }
 
+/// Lets only as many frames pass as the limit allows. The rate of a file says nothing here: it is an
+/// average, and a recording of a screen has lively seconds with far more frames than that.
+struct Pace {
+    step: f64,
+    next: Cell<f64>,
+}
+
+impl Pace {
+    const SLACK: f64 = 0.002;
+
+    fn new(limit: u32) -> Self {
+        let step = if limit == 0 { 0.0 } else { 1.0 / f64::from(limit) - Self::SLACK };
+        return Self { step: step.max(Self::SLACK), next: Cell::new(f64::NEG_INFINITY) };
+    }
+
+    fn keeps(&self, time: f64) -> bool {
+        if time + 0.0001 < self.next.get() {
+            return false;
+        }
+        self.next.set(time + self.step);
+        return true;
+    }
+}
+
 fn pump_video(
     plan: &VideoPlan,
     pipeline: &Pipeline,
@@ -365,8 +384,7 @@ fn pump_video(
     let progress = Arc::clone(progress);
     let cancel = Arc::clone(cancel);
     let duration = plan.duration;
-    let min_step = (1.0 / plan.fps) - 0.002;
-    let next_keep = Cell::new(f64::NEG_INFINITY);
+    let pace = Pace::new(plan.fps_limit);
     let pass = move || {
         while unsafe { input.isReadyForMoreMediaData() } {
             if cancel.load(Ordering::SeqCst) {
@@ -379,7 +397,7 @@ fn pump_video(
                 return;
             };
             let time = unsafe { sample.presentation_time_stamp().seconds() };
-            if time + 0.0001 < next_keep.get() {
+            if !pace.keeps(time) {
                 continue;
             }
             if !unsafe { input.appendSampleBuffer(&sample) } {
@@ -387,7 +405,6 @@ fn pump_video(
                 finish(&input, &done);
                 return;
             }
-            next_keep.set(time + min_step);
             if duration > 0.0 {
                 progress((time / duration).clamp(0.0, 1.0));
             }
@@ -693,7 +710,7 @@ impl Gif {
         }
         let (source_width, source_height) = image_size(&source);
         if source_width == 0 || source_height == 0 {
-            return Err(TranscodeError::Failed("cannot read the GIF size".to_string()));
+            return Err(TranscodeError::Failed("cannot open the GIF".to_string()));
         }
         let (width, height) = scale_dims(source_width, source_height, plan.max_pixels)
             .unwrap_or_else(|| (even(f64::from(source_width)), even(f64::from(source_height))));
@@ -706,6 +723,7 @@ impl Gif {
             width,
             height,
             fps,
+            fps_limit: 0,
             bitrate: bitrate(width, height, fps, false, None),
             hevc: true,
             ten_bit: false,
@@ -727,7 +745,7 @@ impl Gif {
         cancel: &AtomicBool,
     ) -> Result<(), TranscodeError> {
         let Some(pool) = (unsafe { adaptor.pixelBufferPool() }) else {
-            return Err(TranscodeError::Failed("cannot allocate video frames".to_string()));
+            return Err(TranscodeError::Failed(UNDRAWN.to_string()));
         };
         let (width, height) = (self.plan.width, self.plan.height);
         let mut elapsed = 0.0f64;
@@ -809,10 +827,8 @@ fn wait_ready(writer: &AVAssetWriter, input: &AVAssetWriterInput, cancel: &Atomi
 }
 
 fn open_image(path: &Path) -> Result<CFRetained<CGImageSource>, TranscodeError> {
-    let Some(url) = cf_file_url(path) else {
-        return Err(TranscodeError::Failed("invalid GIF path".to_string()));
-    };
-    return unsafe { CGImageSource::with_url(&url, None) }
+    return cf_file_url(path)
+        .and_then(|url| unsafe { CGImageSource::with_url(&url, None) })
         .ok_or_else(|| TranscodeError::Failed("cannot open the GIF".to_string()));
 }
 
@@ -837,7 +853,7 @@ fn pooled_buffer(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer>, 
     let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
     let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut out)) };
     let Some(buffer) = NonNull::new(out).filter(|_| status == 0) else {
-        return Err(TranscodeError::Failed("cannot allocate a video frame".to_string()));
+        return Err(TranscodeError::Failed(UNDRAWN.to_string()));
     };
     return Ok(unsafe { CFRetained::from_raw(buffer) });
 }
@@ -851,12 +867,12 @@ fn draw(buffer: &CVPixelBuffer, image: &CGImage) -> Result<(), TranscodeError> {
         let bytes = CVPixelBufferGetBytesPerRow(buffer);
         let base = CVPixelBufferGetBaseAddress(buffer);
         let Some(space) = objc2_core_graphics::CGColorSpace::new_device_rgb() else {
-            return Err(TranscodeError::Failed("cannot create a color space".to_string()));
+            return Err(TranscodeError::Failed(UNDRAWN.to_string()));
         };
         let info = CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
         let Some(context) = (unsafe { CGBitmapContextCreate(base, width, height, 8, bytes, Some(&space), info) })
         else {
-            return Err(TranscodeError::Failed("cannot create a drawing context".to_string()));
+            return Err(TranscodeError::Failed(UNDRAWN.to_string()));
         };
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
         CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 0.0, 1.0);
@@ -966,6 +982,26 @@ mod tests {
         let progress: Arc<dyn Fn(f64) + Send + Sync> = Arc::new(|_| {});
         let cancel = Arc::new(AtomicBool::new(false));
         run(&Task::Video(plan), &progress, &cancel).expect("transcode");
+    }
+
+    fn kept(limit: u32, times: &[f64]) -> Vec<f64> {
+        let pace = Pace::new(limit);
+        return times.iter().copied().filter(|time| pace.keeps(*time)).collect();
+    }
+
+    #[test]
+    fn only_the_limit_takes_frames_away() {
+        let steady =
+            |rate: u32, count: u32| (0..count).map(|index| f64::from(index) / f64::from(rate)).collect::<Vec<_>>();
+        assert_eq!(kept(30, &steady(60, 60)).len(), 30);
+        assert_eq!(kept(30, &steady(30, 30)).len(), 30);
+        assert_eq!(kept(24, &steady(60, 120)).len(), 40);
+        assert_eq!(kept(0, &steady(240, 240)).len(), 240);
+        // Ten frames a second on average, but thirty while something moves.
+        let lively = [0.0, 0.0333, 0.0667, 0.1, 0.1333, 1.0, 1.0333, 1.0667, 2.0];
+        assert_eq!(kept(30, &lively), lively);
+        assert_eq!(kept(60, &lively), lively);
+        assert_eq!(kept(0, &[0.0, 0.0, 0.5, 0.4, 0.6]), [0.0, 0.5, 0.6]);
     }
 
     #[test]

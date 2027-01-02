@@ -46,7 +46,18 @@ const CRASHING: &str = "the page keeps crashing";
 const NO_FILE: &str = "its page is missing";
 const SOURCE_CHANGED: &str = "the files of this wallpaper have changed or cannot be read";
 const MAX_SNAPSHOT_FAILURES: u8 = 2;
+// Seconds until a page that found no network is opened again.
+const RETRY_AFTER: [f64; 4] = [5.0, 15.0, 60.0, 120.0];
 static NEXT_TICK: AtomicU64 = AtomicU64::new(1);
+
+/// What the next `update` has to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Next {
+    #[default]
+    Nothing,
+    Open,
+    TellProblem,
+}
 
 pub struct PageNode {
     pub layers: LayerSet,
@@ -56,7 +67,7 @@ pub struct PageNode {
     note: Value,
     properties: BTreeMap<String, Value>,
     view: Option<PageView>,
-    waiting: bool,
+    next: Next,
     place: Option<SurfaceKey>,
     shown: bool,
     problem: Option<String>,
@@ -74,6 +85,8 @@ pub struct PageNode {
     tick_token: Option<u64>,
     settle: Option<Retained<NSTimer>>,
     settle_token: Option<u64>,
+    retry: Option<(u64, Retained<NSTimer>)>,
+    retries: usize,
     listens: bool,
     ear: Option<Ear>,
     heard: Instant,
@@ -109,7 +122,7 @@ impl PageNode {
             source,
             properties: item.properties.clone(),
             view: None,
-            waiting: false,
+            next: Next::Nothing,
             place: None,
             shown: false,
             problem: (!verified).then(|| SOURCE_CHANGED.to_owned()),
@@ -126,6 +139,8 @@ impl PageNode {
             tick_token: None,
             settle: None,
             settle_token: None,
+            retry: None,
+            retries: 0,
             listens: false,
             ear: None,
             heard: Instant::now(),
@@ -155,7 +170,13 @@ impl PageNode {
     fn open(&mut self, mtm: MainThreadMarker) {
         if NSApplication::sharedApplication(mtm).isRunning() {
             self.start(mtm);
-        } else if !std::mem::replace(&mut self.waiting, true) {
+        } else {
+            self.next_is(Next::Open);
+        }
+    }
+
+    fn next_is(&mut self, next: Next) {
+        if std::mem::replace(&mut self.next, next) != next {
             post(Event::WallpaperChanged { item: self.item });
         }
     }
@@ -173,7 +194,19 @@ impl PageNode {
     }
 
     fn start(&mut self, mtm: MainThreadMarker) {
-        if self.view.is_some() || !self.verify_open_source() || self.problem.is_some() {
+        if self.view.is_some() {
+            return;
+        }
+        let known = self.problem.is_some();
+        self.create(mtm);
+        if !known && self.problem.is_some() {
+            // The wallpaper it replaces may still wait for it.
+            self.next_is(Next::TellProblem);
+        }
+    }
+
+    fn create(&mut self, mtm: MainThreadMarker) {
+        if !self.verify_open_source() || self.problem.is_some() {
             return;
         }
         let Some(location) = Location::resolve(&self.folder, &self.note) else {
@@ -190,6 +223,7 @@ impl PageNode {
             self.problem = Some("Web wallpaper rendering is unavailable in staging.".into());
             return;
         };
+        view.mute(self.pace.volume <= 0.0);
         self.view = Some(view);
         self.born = Instant::now();
         self.snapshot_failures = None;
@@ -234,6 +268,7 @@ impl PageNode {
         let Some(view) = &self.view else { return };
         if pace.volume.to_bits() != old.volume.to_bits() {
             view.run(&page::volume(pace.volume));
+            view.mute(pace.volume <= 0.0);
         }
         if pace.manner.fps != old.manner.fps {
             view.run(&page::rate(pace.manner.fps));
@@ -318,7 +353,37 @@ impl PageNode {
         cancel_timer(self.settle.take());
     }
 
+    fn retry_later(&mut self) {
+        let item = self.item;
+        let token = NEXT_TICK.fetch_add(1, Ordering::Relaxed);
+        let pause = RETRY_AFTER[self.retries.min(RETRY_AFTER.len() - 1)];
+        self.retries += 1;
+        self.cancel_retry();
+        self.retry = Some((token, schedule_timer(pause, false, move || Event::PageTick { item, token })));
+    }
+
+    fn cancel_retry(&mut self) {
+        cancel_timer(self.retry.take().map(|(_, timer)| timer));
+    }
+
+    /// The network often comes back a moment after the Mac does.
+    pub fn on_wake(&mut self) {
+        if self.retry.is_some() {
+            self.retries = 0;
+            self.retry_later();
+        }
+    }
+
     pub fn tick(&mut self, token: u64) {
+        if self.retry.as_ref().is_some_and(|(known, _)| *known == token) {
+            self.cancel_retry();
+            self.problem = None;
+            // A paused one with a picture is opened when it plays again.
+            if self.pace.playing || self.picture.is_none() {
+                self.next_is(Next::Open);
+            }
+            return;
+        }
         if self.settle_token == Some(token) {
             self.cancel_settle();
             if !self.shown {
@@ -390,8 +455,12 @@ impl PageNode {
     }
 
     pub fn update(&mut self, mtm: MainThreadMarker) -> Change {
-        if std::mem::take(&mut self.waiting) {
+        if self.next == Next::Open {
+            self.next = Next::Nothing;
             self.start(mtm);
+        }
+        if std::mem::take(&mut self.next) == Next::TellProblem {
+            return Change::Failed;
         }
         let mut change = Change::Nothing;
         for news in self.view.as_ref().map(PageView::news).unwrap_or_default() {
@@ -419,7 +488,13 @@ impl PageNode {
                     self.open(mtm);
                     break;
                 }
-                News::Failed(problem) => return self.fail(problem),
+                News::Failed { problem, offline } => {
+                    let change = self.fail(problem);
+                    if offline {
+                        self.retry_later();
+                    }
+                    return change;
+                }
             }
         }
         return change;
@@ -464,6 +539,7 @@ impl PageNode {
         if opened && !self.pace.playing {
             self.rest(true);
         }
+        self.retries = 0;
         self.wind();
         return if opened && first { Change::First } else { Change::Pictured };
     }
@@ -520,7 +596,7 @@ impl PageNode {
     pub fn close(&mut self) {
         self.view = None;
         self.shown = false;
-        self.waiting = false;
+        self.next = Next::Nothing;
         self.asked = None;
         self.snapshot_failures = None;
         self.listens = false;
@@ -538,6 +614,7 @@ impl PageNode {
 impl Drop for PageNode {
     fn drop(&mut self) {
         self.cancel_settle();
+        self.cancel_retry();
         cancel_timer(self.timer.take());
     }
 }
@@ -617,12 +694,43 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_found_no_network_is_opened_again() {
+        let (_dir, mut page) = fixture();
+        page.problem = Some("offline".into());
+        page.retry_later();
+        let first = page.retry.as_ref().expect("timer").0;
+        page.retry_later();
+        assert_eq!(page.retries, 2);
+        page.on_wake();
+        assert_eq!(page.retries, 1, "soon after the Mac wakes up");
+        let last = page.retry.as_ref().expect("timer").0;
+        page.tick(first);
+        assert!(page.problem().is_some(), "an old timer does nothing");
+        page.tick(last);
+        assert!(page.problem().is_none() && page.next == Next::Open && page.retry.is_none());
+        page.on_wake();
+        assert!(page.retry.is_none(), "a page without a problem is left alone");
+    }
+
+    #[test]
+    fn a_page_without_its_file_lets_go_of_what_waits_for_it() {
+        let (_dir, mut page) = fixture();
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        std::fs::remove_file(page.folder.join("index.html")).unwrap();
+        page.start(mtm);
+        assert_eq!(page.problem(), Some(NO_FILE));
+        assert!(matches!(page.update(mtm), Change::Failed));
+        page.start(mtm);
+        assert!(matches!(page.update(mtm), Change::Nothing), "told once");
+    }
+
+    #[test]
     fn closing_a_page_invalidates_old_ticks_and_snapshot_request_but_keeps_picture() {
         let (_dir, mut page) = fixture();
         page.picture = crate::media::orient::image_from_pixels(1, 1, &[10, 20, 30, 255]);
         let original = page.picture.clone().expect("picture");
         page.shown = true;
-        page.waiting = true;
+        page.next = Next::Open;
         page.asked = Some(2);
         page.version = 2;
         page.pictured = 1;
@@ -636,7 +744,7 @@ mod tests {
         page.tick(42);
         page.tick(43);
         assert!(page.asked.is_none() && page.settle_token.is_none() && page.tick_token.is_none());
-        assert!(!page.shown && !page.waiting && !page.listens);
+        assert!(!page.shown && page.next == Next::Nothing && !page.listens);
         assert!(page.pointer.is_none() && page.grip.is_none());
         assert_eq!(page.pictured, 1);
         assert_eq!(page.version, 2);

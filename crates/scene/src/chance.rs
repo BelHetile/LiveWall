@@ -1,5 +1,8 @@
 use glam::Vec3;
 
+/// Noise repeats after so many cells, so a clock that leads through it may start again there without a jump.
+const REPEAT: i32 = 4096;
+
 #[derive(Debug, Clone)]
 pub struct Chance(u64);
 
@@ -39,6 +42,12 @@ fn mix(value: u64) -> u64 {
     return value ^ (value >> 31);
 }
 
+/// How far a clock has come through the noise. As `f32` a clock of some days would go in steps.
+#[allow(clippy::cast_possible_truncation)]
+pub fn passed(clock: f64, pace: f32) -> f32 {
+    return (clock * f64::from(pace)).rem_euclid(f64::from(REPEAT)) as f32;
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn lattice(x: i32, y: i32, z: i32, channel: u64) -> f32 {
     let joined = u64::from(x.cast_unsigned())
@@ -58,7 +67,7 @@ pub fn noise(place: Vec3, channel: u64) -> f32 {
     for corner in 0..8 {
         let step = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1];
         let weight: f32 = (0..3).map(|axis| if step[axis] == 1 { ease[axis] } else { 1.0 - ease[axis] }).product();
-        let [x, y, z] = [0, 1, 2].map(|axis| base[axis].wrapping_add(step[axis]));
+        let [x, y, z] = [0, 1, 2].map(|axis| base[axis].wrapping_add(step[axis]) & (REPEAT - 1));
         total += weight * lattice(x, y, z, channel);
     }
     return total;
@@ -74,6 +83,7 @@ pub fn drift(place: Vec3) -> Vec3 {
     let ease = part * part * (Vec3::splat(3.0) - 2.0 * part);
     let (x, y, z) = (floor.x as i32, floor.y as i32, floor.z as i32);
     let corner = |x: i32, y: i32, z: i32| {
+        let [x, y, z] = [x, y, z].map(|cell| cell & (REPEAT - 1));
         let mixed = mix(u64::from(x.cast_unsigned())
             ^ (u64::from(y.cast_unsigned()) << BITS)
             ^ (u64::from(z.cast_unsigned()) << (2 * BITS)));
@@ -112,6 +122,24 @@ mod tests {
             assert!(here.abs() <= 1.0 && (here - near).abs() < 0.02);
         }
         assert_ne!(drift(Vec3::splat(0.4)), drift(Vec3::splat(5.4)));
+    }
+
+    #[test]
+    fn a_clock_leads_smoothly_through_noise_for_ever() {
+        let turn = f64::from(REPEAT);
+        let (noise_at, drift_at) = (
+            |clock| noise(Vec3::new(passed(clock, 1.0), 0.5, 0.5), 11),
+            |clock| drift(Vec3::new(0.3, 0.7, passed(clock, 1.0))),
+        );
+        for start in [0.0, turn, 250.0 * turn] {
+            for step in [-0.002, 0.0, 0.002] {
+                let (here, next) = (start + step, start + step + 0.002);
+                assert!((noise_at(here) - noise_at(next)).abs() < 0.02, "{here}");
+                assert!(drift_at(here).distance(drift_at(next)) < 0.02, "{here}");
+            }
+        }
+        assert!((noise_at(turn + 0.4) - noise_at(0.4)).abs() < 0.001);
+        assert!((passed(1e7 + 1.0 / 60.0, 0.5) - passed(1e7, 0.5) - 1.0 / 120.0).abs() < 1e-3);
     }
 
     #[test]

@@ -62,7 +62,9 @@ def ui(bundle, action, label=""):
                 return "quit sent"
             else
                 repeat with w in (windows of p)
-                    repeat with e in (entire contents of w)
+                    -- A loop over "entire contents" itself is empty, only its result is a list.
+                    set parts to entire contents of w
+                    repeat with e in parts
                         try
                             if verb is "observe" and role of e is "AXStaticText" then
                                 if (value of e as text) contains labelText then return "observed"
@@ -177,9 +179,10 @@ def main():
         d.until("native Check for Updates menu", lambda: ui(bundle, "check"))
         d.need(requested.wait(25), "No real appcast request.")
         d.until("native Install Update button", lambda: ui(bundle, "button", "Install Update"))
+        d.need(not downloading.wait(3), "Downloaded the archive before the consent.")
+        d.until("native install consent", lambda: ui(bundle, "button", "Install & Restart Now"))
         d.need(downloading.wait(30), "No real archive download.")
         if args.case == "valid":
-            d.until("native final install consent", lambda: ui(bundle, "button", "Install & Restart Now"), 45)
             d.until("new process after replacement", lambda: stage_pid(app) and stage_pid(app) != old_pid, 90)
         elif args.case in ("quit", "kill"):
             d.need(stage_pid(app) == old_pid, "Original staging process changed before interruption.")
@@ -205,7 +208,7 @@ def main():
         d.need({x["id"] for x in ctl("library", "list")["items"]} == ids and assets() == before,
                "Update did not preserve the synthetic library.")
         renamed = sorted(ids)[0]
-        ctl("library", "rename", renamed, "After update")
+        ctl("library", "rename", renamed, "--title", "After update")
         d.need(any(x["id"] == renamed and x["title"] == "After update" for x in ctl("library", "list")["items"]),
                "Post-update mutation did not persist.")
         ctl("quit")

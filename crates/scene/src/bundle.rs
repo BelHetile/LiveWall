@@ -65,7 +65,7 @@ pub fn is_project(folder: &Path) -> bool {
 
 pub fn read_project(folder: &Path) -> Result<Project, Error> {
     let file = inside_existing(folder, PROJECT).ok_or_else(|| Error::Missing(PROJECT.to_string()))?;
-    return Project::parse(&read_regular(&file, MAX_DOCUMENT_BYTES)?).ok_or(Error::Format("project.json is damaged"));
+    return Project::parse(&read_regular(&file, MAX_DOCUMENT_BYTES)?).ok_or(Error::Format("“project.json” is damaged"));
 }
 
 pub fn accepts(path: &Path) -> bool {

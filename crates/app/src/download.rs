@@ -54,11 +54,12 @@ struct RawProgress {
     #[serde(default)]
     filename: Option<String>,
     #[serde(default)]
-    downloaded_bytes: Option<u64>,
+    downloaded_bytes: Option<f64>,
     #[serde(default)]
-    total_bytes: Option<u64>,
+    total_bytes: Option<f64>,
+    // Of a video that comes in pieces yt-dlp knows only a guess, and that is a fraction.
     #[serde(default)]
-    total_bytes_estimate: Option<u64>,
+    total_bytes_estimate: Option<f64>,
     #[serde(default)]
     speed: Option<f64>,
     #[serde(default)]
@@ -72,13 +73,12 @@ pub struct ProgressTracker {
 }
 
 impl ProgressTracker {
-    #[allow(clippy::cast_precision_loss)]
     fn update(&mut self, raw: &RawProgress) -> f64 {
         let Some(downloaded) = raw.downloaded_bytes else {
             return self.percent;
         };
-        let total = raw.total_bytes.or(raw.total_bytes_estimate).filter(|total| *total > 0);
-        let fraction = total.map_or(0.0, |total| (downloaded as f64 / total as f64).clamp(0.0, 1.0));
+        let total = raw.total_bytes.or(raw.total_bytes_estimate).filter(|total| *total > 0.0);
+        let fraction = total.map_or(0.0, |total| (downloaded / total).clamp(0.0, 1.0));
         // Only the first stage differs from subsequent stages. Do not retain
         // every filename emitted by a helper serving arbitrary remote titles.
         let key = raw.filename.as_deref().unwrap_or_default();
@@ -203,6 +203,8 @@ pub struct Spec {
 
 fn yt_args(spec: &Spec, job_dir: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--no-playlist".into(), "--newline".into(), "--no-mtime".into()];
+    // The link of a whole playlist or channel means its first video, not hundreds of them.
+    args.extend(["--playlist-items".into(), "1".into()]);
     args.push("--ffmpeg-location".into());
     args.push(spec.ffmpeg.as_os_str().to_owned());
     if let Some(deno) = &spec.deno {
@@ -287,7 +289,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     }
     let job_dir = spec.incoming.join(&id);
     if let Err(error) = std::fs::create_dir(&job_dir) {
-        fail(&jobs, &id, format!("cannot create download dir: {error}"));
+        fail(&jobs, &id, format!("cannot create a folder for the download: {error}"));
         return;
     }
 
@@ -336,13 +338,13 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     let success = matches!(status, Some(Ok(exit)) if exit.success());
     if !success {
         let _ = std::fs::remove_dir_all(&job_dir);
-        fail(&jobs, &id, jobs::failure_reason(&stderr_text, "yt-dlp"));
+        fail(&jobs, &id, jobs::failure_reason(&stderr_text, "yt-dlp failed"));
         return;
     }
 
     let Some(file) = find_output(&job_dir) else {
         let _ = std::fs::remove_dir_all(&job_dir);
-        fail(&jobs, &id, "yt-dlp produced no output file");
+        fail(&jobs, &id, "yt-dlp downloaded no video");
         return;
     };
 
@@ -493,6 +495,13 @@ mod tests {
     }
 
     #[test]
+    fn a_video_in_pieces_shows_its_progress() {
+        let line = r#"{"status": "downloading", "downloaded_bytes": 2048, "total_bytes": null, "total_bytes_estimate": 8192.75, "speed": null, "eta": null, "fragment_index": 3, "fragment_count": 12, "filename": "a.mp4"}"#;
+        let percent = ProgressTracker::default().update(&serde_json::from_str(line).expect("progress"));
+        assert!((percent - 0.9 * 2048.0 / 8192.75).abs() < 1e-9, "{percent}");
+    }
+
+    #[test]
     fn height_is_clamped_to_the_spec_range() {
         assert_eq!(clamp_height(100), 720);
         assert_eq!(clamp_height(1440), 1440);
@@ -524,32 +533,16 @@ mod tests {
     #[test]
     fn progress_maps_two_stages_monotonically() {
         let mut tracker = ProgressTracker::default();
-        let first = tracker.update(&RawProgress {
-            filename: Some("video.f137.mp4".into()),
-            downloaded_bytes: Some(50),
-            total_bytes: Some(100),
-            total_bytes_estimate: None,
-            speed: Some(1000.0),
-            eta: Some(1.0),
-        });
+        let mut update = |line: &str| tracker.update(&serde_json::from_str(line).expect("progress"));
+        let first = update(
+            r#"{"filename": "video.f137.mp4", "downloaded_bytes": 50, "total_bytes": 100, "speed": 1000.0, "eta": 1}"#,
+        );
         assert!((first - 0.45).abs() < 1e-9, "{first}");
-        let second = tracker.update(&RawProgress {
-            filename: Some("audio.f140.m4a".into()),
-            downloaded_bytes: Some(50),
-            total_bytes: Some(100),
-            total_bytes_estimate: None,
-            speed: None,
-            eta: None,
-        });
+        let second = update(
+            r#"{"filename": "audio.f140.m4a", "downloaded_bytes": 50, "total_bytes": null, "total_bytes_estimate": 100.0}"#,
+        );
         assert!((second - 0.95).abs() < 1e-9, "{second}");
-        let regressed = tracker.update(&RawProgress {
-            filename: Some("audio.f140.m4a".into()),
-            downloaded_bytes: Some(10),
-            total_bytes: Some(100),
-            total_bytes_estimate: None,
-            speed: None,
-            eta: None,
-        });
+        let regressed = update(r#"{"filename": "audio.f140.m4a", "downloaded_bytes": 10, "total_bytes": 100}"#);
         assert!((regressed - 0.95).abs() < 1e-9, "progress regressed: {regressed}");
     }
 }

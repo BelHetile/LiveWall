@@ -256,14 +256,9 @@ pub async fn join_stderr(task: Option<JoinHandle<String>>) -> String {
     };
 }
 
-pub fn failure_reason(stderr: &str, tool: &str) -> String {
-    for line in stderr.lines().rev() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    return format!("{tool} failed");
+pub fn failure_reason(stderr: &str, otherwise: &str) -> String {
+    let last = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
+    return last.unwrap_or(otherwise).to_string();
 }
 
 #[cfg(test)]
@@ -374,7 +369,8 @@ mod tests {
         bytes.extend_from_slice(b"\nprogress\xff\nlast error\n");
         let text = stderr_tail(bytes.as_slice()).await;
         assert!(text.len() <= STDERR_TAIL + 2, "one invalid byte expands to a replacement character");
-        assert_eq!(failure_reason(&text, "helper"), "last error");
+        assert_eq!(failure_reason(&text, "helper failed"), "last error");
+        assert_eq!(failure_reason("\n  \n", "helper failed"), "helper failed");
         assert!(text.contains("progress\u{fffd}"));
     }
 }

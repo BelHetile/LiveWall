@@ -21,9 +21,9 @@ use crate::storage::{self, MigrationPlan, StagedMigration, StorageError};
 use crate::update_plan::{InstallMarker, LastUpdate};
 
 const PLAN_LIFETIME: Duration = Duration::from_mins(10);
-const BUSY: &str = "Wait for imports, downloads, conversion, and previews to finish before moving storage.";
-const FROZEN: &str = "Storage migration is in progress or requires restarting LiveWall.";
-const STALE: &str = "The storage plan expired or the library changed. Review a new plan.";
+const BUSY: &str = "Wait until imports, downloads, conversions and previews are finished, then move the library.";
+const FROZEN: &str = "The library cannot be changed now. Wait until it has been moved, or quit and reopen LiveWall.";
+const STALE: &str = "The library has changed in the meantime, or the plan is too old. Choose the folder again.";
 const RECOVERY: &str =
     "The move could not be finished. Quit and reopen LiveWall. Both folders with the files are still there.";
 
@@ -199,7 +199,7 @@ fn signature(library: &Library) -> Result<[u8; 32], Response> {
 fn response_error(response: &Response) -> String {
     match &response.body {
         ResponseBody::Err(error) => error.message.clone(),
-        ResponseBody::Ok { .. } => "Storage migration failed.".into(),
+        ResponseBody::Ok { .. } => "The library could not be moved.".into(),
     }
 }
 
@@ -293,7 +293,7 @@ impl App {
         ok(&json!({"phase":self.storage.phase,"media-root":media,
             "control-root":self.paths.control_dir(), "media-base": self.storage.committed_root.as_ref().map_or_else(||self.paths.media_base().to_string_lossy().into_owned(), |root|root.path.clone()),
             "plan":if private {None} else {self.storage.report.as_ref()}, "progress":if private {None}else{progress},
-            "cancel-id":cancel_id,"media-jobs-idle":self.storage_jobs_idle(),"error":if private&&self.storage.error.is_some(){Some("Storage operation is unavailable while private folders are locked.")}else{self.storage.error.as_deref()},"restart-required":matches!(self.storage.phase,Phase::RestartRequired|Phase::RecoveryRequired),
+            "cancel-id":cancel_id,"media-jobs-idle":self.storage_jobs_idle(),"error":if private&&self.storage.error.is_some(){Some("Unlock private folders before moving the library.")}else{self.storage.error.as_deref()},"restart-required":matches!(self.storage.phase,Phase::RestartRequired|Phase::RecoveryRequired),
         }))
     }
 
@@ -369,7 +369,7 @@ impl App {
             }
             Some(Ok(_)) => Response::err(ErrorCode::Invalid, STALE),
             Some(Err(error)) => error.response(),
-            None => Response::err(ErrorCode::Internal, "Storage planning was interrupted."),
+            None => Response::err(ErrorCode::Internal, "The check was interrupted. Try again."),
         };
         if matches!(result.body, ResponseBody::Err(_)) {
             self.storage.fail(Phase::Failed, response_error(&result));
@@ -380,7 +380,7 @@ impl App {
 
     pub(super) fn begin_storage_migration(&mut self, token: &str, consent: bool) -> Response {
         if !consent {
-            return Response::err(ErrorCode::ConsentRequired, "Review the storage plan and confirm the move.");
+            return Response::err(ErrorCode::ConsentRequired, "Check the plan and confirm the move.");
         }
         let Ok(id) = Uuid::parse_str(token) else { return Response::err(ErrorCode::Invalid, STALE) };
         if self.mutation_busy() || !self.storage_jobs_idle() {
@@ -418,7 +418,7 @@ impl App {
         let worker_control = Arc::clone(control);
         // Flush the old authoritative manifest with explicit error handling.
         if !self.persist_library_checked() {
-            return Response::err(ErrorCode::Internal, "Cannot save the current library; no migration started.");
+            return Response::err(ErrorCode::Internal, "The library could not be saved, so it was not moved.");
         }
         // No new live target/native observation during storage quiescence.
         self.hide_display_inventory();
@@ -488,11 +488,8 @@ impl App {
         if self.private_storage_locked() {
             self.storage.cancel_on_shutdown();
             if self.storage.phase == Phase::Ready || self.storage.phase == Phase::Planning {
-                self.storage.fail(Phase::Cancelled, "Storage plan closed because private folders locked.");
+                self.storage.fail(Phase::Cancelled, "The plan was closed because the private folders were locked.");
                 self.storage.report = None;
-            }
-            if self.storage_busy() {
-                self.engine.restore_desktop();
             }
         }
     }
@@ -514,7 +511,7 @@ impl App {
         let Some(job) = self.storage.job.take() else { return };
         let cancelled = job.cancel.load(Ordering::Acquire);
         if cancelled || self.private_storage_locked() {
-            self.storage.fail(Phase::Cancelled, "Storage migration cancelled; the original library was retained.");
+            self.storage.fail(Phase::Cancelled, "The move was canceled. The library stays where it was.");
             self.resume_storage();
             return;
         }
@@ -526,7 +523,7 @@ impl App {
                 return;
             }
             None => {
-                self.storage.fail(Phase::Failed, "Storage copying was interrupted; the original library was retained.");
+                self.storage.fail(Phase::Failed, "Copying was interrupted. The library stays where it was.");
                 self.resume_storage();
                 return;
             }
@@ -588,7 +585,8 @@ impl App {
             }
             Err(error) => {
                 tracing::warn!(%error.cause,"storage manifest commit failed before replacement");
-                self.storage.fail(Phase::Failed, "Cannot save the new library. The original library remains intact.");
+                self.storage
+                    .fail(Phase::Failed, "The library could not be saved in its new place. It stays where it was.");
                 self.resume_storage();
                 return;
             }

@@ -1,10 +1,13 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
-use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBox,
@@ -12,9 +15,10 @@ use objc2_app_kit::{
     NSControlStateValueMixed, NSControlTextEditingDelegate, NSEventModifierFlags, NSFocusRingType, NSFont,
     NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSScrollView, NSScrollerStyle, NSStackView,
-    NSStackViewDistribution, NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSTintProminence,
-    NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSModalResponse, NSModalResponseOK, NSSavePanel,
+    NSScrollView, NSScrollerStyle, NSStackView, NSStackViewDistribution, NSText, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSTintProminence, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView,
+    NSWindow,
 };
 use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::CGColor;
@@ -22,10 +26,11 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSObjectProtocol, NSSize, NSString,
 };
 use objc2_quartz_core::{
-    CAMediaTiming, CAMediaTimingFunction, CATransition, kCAMediaTimingFunctionEaseInEaseOut,
+    CALayer, CAMediaTiming, CAMediaTimingFunction, CATransition, kCAMediaTimingFunctionEaseInEaseOut,
     kCAMediaTimingFunctionEaseOut, kCATransitionFade,
 };
 
+use crate::engine::layer::without_actions;
 use crate::ui::palette::Theme;
 use crate::ui::state::Marker;
 
@@ -99,6 +104,19 @@ impl Passive {
 /// `AppKit` gives Escape only to a button with its own word for "Cancel", and in Russian that is another one.
 pub fn add_cancel(alert: &NSAlert) {
     alert.addButtonWithTitle(&ns("Cancel")).setKeyEquivalent(&raw(ESCAPE));
+}
+
+/// Asks and waits for the answer. Usually an app does not end while it asks, and `LiveWall` has already taken its
+/// wallpapers away by then.
+pub fn ask(alert: &NSAlert) -> NSModalResponse {
+    alert.window().setPreventsApplicationTerminationWhenModal(false);
+    return alert.runModal();
+}
+
+/// The same for a file panel. Whether something was chosen.
+pub fn choose(panel: &NSSavePanel) -> bool {
+    panel.setPreventsApplicationTerminationWhenModal(false);
+    return panel.runModal() == NSModalResponseOK;
 }
 
 /// A button that deletes something. `AppKit` does not give it Return, so it has to be clicked.
@@ -536,6 +554,70 @@ pub fn cg(mtm: MainThreadMarker, color: &NSColor) -> Retained<CGColor> {
         *out.borrow_mut() = Some(color.CGColor());
     }));
     return out.into_inner().unwrap_or_else(|| NSColor::clearColor().CGColor());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Fill,
+    Border,
+}
+
+struct Coat {
+    layer: Weak<CALayer>,
+    part: Part,
+    color: Retained<NSColor>,
+}
+
+/// The layers whose colors are not the same in light and dark.
+#[derive(Default)]
+struct Painted {
+    coats: HashMap<(*const CALayer, Part), Coat>,
+    crowded: usize,
+}
+
+thread_local! {
+    static PAINTED: RefCell<Painted> = RefCell::default();
+}
+
+/// A view takes the color for light or dark by itself, a layer keeps the one it got until `repaint`.
+pub fn fill(mtm: MainThreadMarker, layer: &CALayer, color: &NSColor) {
+    paint(mtm, layer, Part::Fill, color);
+}
+
+/// The same for the border of a layer.
+pub fn border(mtm: MainThreadMarker, layer: &CALayer, color: &NSColor) {
+    paint(mtm, layer, Part::Border, color);
+}
+
+fn paint(mtm: MainThreadMarker, layer: &CALayer, part: Part, color: &NSColor) {
+    lay(mtm, layer, part, color);
+    let coat = Coat { layer: Weak::new(layer), part, color: color.retain() };
+    PAINTED.with_borrow_mut(|painted| {
+        if painted.coats.len() >= painted.crowded {
+            painted.coats.retain(|_, coat| coat.layer.load().is_some());
+            painted.crowded = (painted.coats.len() * 2).max(256);
+        }
+        painted.coats.insert((std::ptr::from_ref(layer), part), coat);
+    });
+}
+
+fn lay(mtm: MainThreadMarker, layer: &CALayer, part: Part, color: &NSColor) {
+    let color = cg(mtm, color);
+    match part {
+        Part::Fill => layer.setBackgroundColor(Some(&color)),
+        Part::Border => layer.setBorderColor(Some(&color)),
+    }
+}
+
+/// After a change between light and dark.
+pub fn repaint(mtm: MainThreadMarker) {
+    let alive = |coat: &Coat| Some((coat.layer.load()?, coat.part, coat.color.clone()));
+    let painted: Vec<_> = PAINTED.with_borrow(|painted| painted.coats.values().filter_map(alive).collect());
+    without_actions(|| {
+        for (layer, part, color) in &painted {
+            lay(mtm, layer, *part, color);
+        }
+    });
 }
 
 pub fn card(mtm: MainThreadMarker, fill: &NSColor, radius: CGFloat) -> Retained<NSBox> {

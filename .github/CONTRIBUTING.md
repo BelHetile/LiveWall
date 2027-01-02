@@ -133,9 +133,14 @@ states are not used to invent energy deltas. For manual, privacy and system-stat
 
 ## Releasing (maintainers)
 
-1. Bump `version` in `Cargo.toml` and move the *Unreleased* notes in `CHANGELOG.md` under a new heading, e.g.
-   `## [2.1.0] - 2026-11-01`.
-2. Tag and push (`git tag v2.1.0 && git push origin v2.1.0`), or run **Actions → Release → Run workflow** with
-   the version.
-3. GitHub Actions builds the app and publishes `LiveWall-macOS.zip`, `LiveWall.dmg` and `SHA256SUMS.txt`. The
-   one-line installer always picks up the newest release.
+1. Bump `version` in `Cargo.toml` and `Cargo.lock`, and move the *Unreleased* notes in `CHANGELOG.md` under a new
+   heading, e.g. `## [2.1.0] - 2026-11-01`.
+2. Push that to `main` and wait for the **Build** checks. A release tag can never be moved or deleted, so nothing may be
+   left to fix. **Actions → Release → Run workflow** without a version makes a test build of any branch.
+3. Tag that commit and push the tag: `git tag v2.1.0 && git push origin v2.1.0`.
+4. Approve the job that signs the update (environment `sparkle-release`). GitHub Actions then publishes
+   `LiveWall-macOS.zip`, `LiveWall.dmg`, `SHA256SUMS.txt` and `appcast.xml`, where the app looks for updates. If GitHub
+   had no Mac for one of the jobs, use **Re-run all jobs**: files of an earlier attempt are not accepted.
+
+The one-line installer always picks up the newest release. Keys, protections and checks are described in
+[Signed in-app updates](SPARKLE_RELEASE.md).

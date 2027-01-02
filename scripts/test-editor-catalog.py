@@ -77,6 +77,19 @@ def strings(source):
     return all_literals, translated
 
 
+def calls(source):
+    """The literals of production code, each with the name of the call it stands in."""
+    ws = list(production_words(source))
+    around = []
+    for i, word in enumerate(ws):
+        if word in {'(', '[', '{'}:
+            around.append(ws[i - 2] if i > 1 and ws[i - 1] == '!' else ws[i - 1] if i else '')
+        elif word in {')', ']', '}'}:
+            around = around[:-1]
+        elif literal(word) is not None:
+            yield around[-1] if around else '', literal(word)
+
+
 def inventory():
     sources = {}
     possible = set()
@@ -114,14 +127,15 @@ def resource(name):
     return plistlib.loads(data)
 
 
-def no_producer(catalog, plurals, literals):
-    remaining = set(catalog) - set(plurals) - literals
+def no_producer(catalog, literals):
+    remaining = set(catalog) - literals
     # The scene error enum formats these import reasons instead of storing complete literals.
     if '{0} is not supported' in literals:
         remaining -= {name + ' is not supported' for name in literals if name in {
             'a web wallpaper', 'an application wallpaper'}}
-    # tr_error translates what stands before a detail: "cannot import file: {error}".
-    return remaining - {text.split(': ')[0] for text in literals if ': ' in text}
+    # tr_error translates what stands before a detail, and around a name: "cannot import file: {error}".
+    heads = {text.split(': ')[0] for text in literals}
+    return remaining - heads - {re.sub(r'\{\w*\}', '%@', text) for text in heads}
 
 
 class CatalogTest(unittest.TestCase):
@@ -151,9 +165,24 @@ class CatalogTest(unittest.TestCase):
 
     def test_catalog_entries_have_a_production_source_or_plural_resource(self):
         plural_keys = self.plural.keys() | resource('en.lproj/Localizable.stringsdict').keys()
-        unused = sorted(no_producer(self.ru, plural_keys, self.possible))
-        self.assertEqual(unused, [], 'No production or plural resource reference:\n' + '\n'.join(unused))
-        self.assertEqual(no_producer({'obsolete', 'cannot copy'}, {}, {'active', 'cannot copy: {error}'}), {'obsolete'})
+        unused = sorted(no_producer(self.ru.keys() | plural_keys, self.possible))
+        self.assertEqual(unused, [], 'No production reference:\n' + '\n'.join(unused))
+        made = {'active', 'cannot copy: {error}', '<{0}> is damaged: {1}'}
+        self.assertEqual(no_producer({'obsolete', 'cannot copy', '<%@> is damaged'}, made), {'obsolete'})
+
+    def test_texts_handed_to_the_windows_are_translated(self):
+        # Not for people: the log, the compiler and errors nobody sees.
+        inside = {'allow', 'debug', 'debug_assert', 'error', 'expect', 'format', 'info', 'other', 'trace', 'unreachable', 'warn'}
+        known = self.ru.keys() | self.plural.keys()
+
+        def unknown(source):
+            return [text for call, text in calls(source)
+                    if call not in inside and ' ' in text.strip() and re.search('[A-Za-z]{2}', text) and text not in known]
+
+        self.assertEqual(unknown('menu_item(mtm, "as Columns", &[a]); warn!("no icon"); ns("Pause");'), ['as Columns'])
+        missing = {path.relative_to(ROOT).as_posix(): unknown(path.read_text(encoding='utf-8'))
+                   for path in sorted((ROOT / 'crates/app/src/ui').rglob('*.rs')) if not path.stem.endswith('stress')}
+        self.assertEqual({path: texts for path, texts in missing.items() if texts}, {})
 
     def test_positional_placeholders_and_plural_branches(self):
         self.assertEqual(signature('%@ %ld %%'), signature('%2$ld %1$@ %%'))

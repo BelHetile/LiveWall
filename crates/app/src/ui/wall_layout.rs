@@ -181,6 +181,34 @@ pub(super) fn row_range(count: usize, columns: usize, top: f64, stride: f64, ori
     first.saturating_mul(columns).min(count)..last.max(first).saturating_mul(columns).min(count)
 }
 
+/// A row that has to come into sight, with some room around it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Wanted {
+    pub top: f64,
+    pub bottom: f64,
+    pub first: bool,
+}
+
+impl Wanted {
+    /// Where the visible part of the document has to begin, or nothing if the row is in sight. The upper `covered`
+    /// points of that part lie under the toolbar.
+    pub fn scroll(self, top: f64, height: f64, covered: f64, document: f64) -> Option<f64> {
+        let above = self.top < top + covered;
+        if !above && self.bottom <= top + height {
+            return None;
+        }
+        // What stands over the first row comes into sight with it.
+        let origin = if self.first && self.bottom + covered <= height {
+            -covered
+        } else if above {
+            self.top - covered
+        } else {
+            self.bottom - height
+        };
+        Some(origin.clamp(-covered, (document - height).max(-covered)))
+    }
+}
+
 pub(super) fn step(rows: &[LogicalRow], selected: Option<ItemId>, delta: isize) -> Option<LogicalRow> {
     let next = match selected.and_then(|id| rows.iter().position(|row| row.id == id)) {
         Some(position) => position.checked_add_signed(delta).filter(|next| *next < rows.len()).unwrap_or(position),
@@ -217,6 +245,21 @@ mod tests {
         assert_eq!(invalid.mount_range(50.0, 620.0), 0..0);
         assert!(invalid.rect(0).is_none());
         assert_eq!(grid_columns(850.0, 700.0, 240.0, 16.0, 0.625, 42.0, 22.0), 3);
+    }
+
+    #[test]
+    fn a_row_that_comes_into_sight_is_not_under_the_toolbar() {
+        let row = |top, first| Wanted { top, bottom: top + 250.0, first };
+        // 800 points of a document are visible, 52 of them under the toolbar.
+        let scroll = |row: Wanted, top| row.scroll(top, 800.0, 52.0, 5000.0);
+        assert_eq!(scroll(row(100.0, true), -52.0), None);
+        assert_eq!(scroll(row(700.0, false), -52.0), Some(150.0));
+        assert_eq!(scroll(row(700.0, false), 670.0), Some(648.0));
+        assert_eq!(scroll(row(700.0, false), 648.0), None);
+        assert_eq!(scroll(row(100.0, true), 670.0), Some(-52.0), "with what stands over the first row");
+        assert_eq!(scroll(row(600.0, true), 670.0), Some(548.0), "unless that is too much");
+        assert_eq!(scroll(row(4800.0, false), 0.0), Some(4200.0), "not past the end");
+        assert_eq!(row(10.0, false).scroll(100.0, 800.0, 52.0, 300.0), Some(-52.0), "a short document");
     }
 
     #[test]

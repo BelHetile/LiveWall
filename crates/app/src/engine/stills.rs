@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(test)]
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -18,8 +16,6 @@ use crate::engine::{Engine, scene, still};
 use crate::model::{Item, ItemId, ItemKind, Library};
 use crate::paths::{DirKind, Paths, Visibility};
 
-#[cfg(test)]
-const STILL_EXTENSION: &str = "png";
 // A neutral dark 64x64 PNG. Used only when privacy requires an immediate safe image and no foreign original is known.
 pub(super) const PRIVACY_HOLD_PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0, 37, 11, 230,
@@ -71,8 +67,12 @@ impl Stills {
         };
     }
 
+    /// With the store the app owns the folders of the pictures, and no picture is being made yet.
     pub(super) fn set_artifacts(&mut self, artifacts: Option<artifacts::Store>) {
         self.artifacts = artifacts;
+        if let Some(staging) = self.artifacts.as_ref().and_then(|_| self.directory(Visibility::Private)) {
+            still::remove_unfinished(&staging);
+        }
     }
 
     pub(super) fn clear_known_legacy(&self, ids: &[ItemId], observed: &HashSet<String>) -> io::Result<()> {
@@ -380,23 +380,6 @@ pub(crate) fn handed_over(item: &Item) -> bool {
 
 fn direct_image_path(item: &Item, source: &Source) -> Option<String> {
     (!source.external && handed_over(item)).then(|| source.path_str().map(str::to_owned)).flatten()
-}
-
-#[cfg(test)]
-fn sweep_dir(dir: &Path, keep: &HashSet<OsString>) {
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if keep.contains(&entry.file_name()) || path.extension().is_none_or(|extension| extension != STILL_EXTENSION) {
-            continue;
-        }
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::warn!(%error, path = %path.display(), "cannot remove unused still");
-        }
-    }
 }
 
 impl Engine {
@@ -966,22 +949,13 @@ mod tests {
     }
 
     #[test]
-    fn sweep_removes_only_unused_stills() {
+    fn a_picture_that_was_being_written_when_the_app_ended_is_removed() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let unused = still(dir.path(), "unused.png");
-        let shown = still(dir.path(), "shown.png");
-        let foreign = still(dir.path(), "notes.txt");
-        let keep = HashSet::from([OsString::from("shown.png")]);
-        sweep_dir(dir.path(), &keep);
-        assert!(!unused.exists());
-        assert!(shown.exists());
-        assert!(foreign.exists());
-    }
-
-    #[test]
-    fn sweep_ignores_a_missing_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        sweep_dir(&dir.path().join("absent"), &HashSet::new());
+        let unfinished = still(dir.path(), ".pending-still-Ab12");
+        let finished = still(dir.path(), "shown.png");
+        still::remove_unfinished(dir.path());
+        assert!(!unfinished.exists() && finished.exists());
+        still::remove_unfinished(&dir.path().join("absent"));
     }
 }
 

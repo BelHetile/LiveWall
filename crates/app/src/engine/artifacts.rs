@@ -829,7 +829,8 @@ impl Store {
             .items
             .iter()
             .filter(|item| ids.contains(&item.id) && !item.is_external())
-            .map(|item| self.paths.managed_item_path(item, library.visibility(item)))
+            // A file that is gone must not keep the others where they are.
+            .map(|item| self.paths.managed_item_location(item, library.visibility(item)))
             .collect::<io::Result<_>>()?;
         for visibility in [Visibility::Public, Visibility::Private] {
             for entry in fs::read_dir(self.paths.owned_media_dir(visibility)?)? {
@@ -1305,6 +1306,20 @@ mod tests {
         store.prepare_privacy(&[active.id], None).unwrap();
         assert_eq!(fs::read(&active.path).unwrap(), b"owned media fixture");
         assert_eq!(fs::read(foreign).unwrap(), b"foreign sentinel");
+    }
+
+    #[test]
+    fn a_missing_file_never_holds_up_the_privacy_of_the_others() {
+        let (_temp, control, paths, owner) = fixture();
+        let (here, gone) = (media(&paths), media(&paths));
+        fs::remove_file(&gone.path).unwrap();
+        let library = Library { items: vec![here.clone(), gone.clone()], ..Library::default() };
+        control.commit(&paths.library_file(), &library).unwrap();
+        let store = Store::new(control, &paths, owner);
+        store.prepare_privacy(&[here.id, gone.id], None).unwrap();
+        show(&store, &here);
+        assert_eq!(store.prepare_privacy(&[here.id, gone.id], None).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(Path::new(&here.path).exists() && !Path::new(&gone.path).exists());
     }
 
     /// A profile with wallpapers of a release that kept no ledger.

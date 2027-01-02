@@ -35,7 +35,7 @@ use crate::ui::player;
 use crate::ui::view::{FolderLock, Library, Steam};
 use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
-use crate::ui::{later, submit};
+use crate::ui::{dialogs, later, submit};
 
 pub(super) mod preview;
 use preview::{Cache, Key};
@@ -216,6 +216,7 @@ pub struct Workshop {
     browser: Retained<BrowserView>,
     query: Query,
     search_attempt: Option<u64>,
+    shown: Query,
     restore_query: bool,
     restore_scroll: Option<CGPoint>,
     page: Page,
@@ -273,7 +274,7 @@ fn clipped(value: &str, max: usize) -> String {
 
 fn date(seconds: Option<u64>) -> Option<String> {
     let stamp = jiff::Timestamp::from_second(i64::try_from(seconds?).ok()?).ok()?;
-    return Some(stamp.to_zoned(jiff::tz::TimeZone::system()).strftime("%-d.%m.%Y").to_string());
+    return Some(crate::i18n::date(stamp));
 }
 
 fn detail_text(entry: &Entry) -> String {
@@ -324,10 +325,10 @@ fn layers(card: &CardIvars, theme: &Theme, mtm: MainThreadMarker) {
     card.clip.setMasksToBounds(true);
     card.clip.setCornerRadius(RADIUS);
     card.clip.setBorderWidth(0.5);
-    card.clip.setBorderColor(Some(&widgets::cg(mtm, &theme.hairline)));
-    card.clip.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+    widgets::border(mtm, &card.clip, &theme.hairline);
+    widgets::fill(mtm, &card.clip, &NSColor::quaternaryLabelColor());
     card.image.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-    card.bar.setBackgroundColor(Some(&widgets::cg(mtm, &theme.accent)));
+    widgets::fill(mtm, &card.bar, &theme.accent);
     card.bar.setHidden(true);
     card.clip.addSublayer(&card.image);
     card.clip.addSublayer(&card.bar);
@@ -626,6 +627,11 @@ fn latest_search(pending: Option<u64>, serial: Option<u64>, query: &Query, reque
     return pending.is_some() && pending == serial && requested(query, request);
 }
 
+// Whether two searches differ in nothing but the page.
+fn same_search(one: &Query, other: &Query) -> bool {
+    return Query { page: other.page, ..one.clone() } == *other;
+}
+
 fn public_destination(lock: Option<&FolderLock>) -> bool {
     // Private imports must not pass through the public Workshop staging/import path, even when unlocked.
     return lock.is_some_and(|lock| !lock.locked);
@@ -760,6 +766,7 @@ impl Workshop {
             browser,
             query: Query { page: 1, ..Query::default() },
             search_attempt: None,
+            shown: Query::default(),
             restore_query: false,
             restore_scroll: None,
             page: Page::default(),
@@ -977,7 +984,15 @@ impl Workshop {
             Ok(_) => String::new(),
             Err(error) => trf("Couldn’t load the Workshop: %@", &[text(crate::i18n::tr_error(error))]),
         };
+        if answer.is_err() && !self.page.entries.is_empty() && same_search(&self.shown, &self.query) {
+            // Only turning the page failed: the one that is shown stays, and turning can be tried again.
+            self.query.page = self.page.page;
+            self.show_pages();
+            dialogs::notice(&message);
+            return;
+        }
         self.note.setStringValue(&widgets::raw(&message));
+        self.shown = self.query.clone();
         self.page = answer.unwrap_or_default();
         let cards: Vec<_> = self.page.entries.iter().map(|entry| CardView::new(mtm, entry, theme, target)).collect();
         // A new result set invalidates queued or in-flight previews, even if an item ID is repeated.
@@ -1439,6 +1454,14 @@ mod tests {
         assert!(!requested(&Query { category: String::new(), ..q.clone() }, &request));
         assert!(!requested(&Query { page: 1, ..q.clone() }, &request));
         assert!(!requested(&Query { sort: Sort::Newest, ..q }, &request));
+    }
+
+    #[test]
+    fn only_turning_the_page_keeps_what_is_shown() {
+        let shown = Query { text: "rain".into(), page: 2, ..Query::default() };
+        assert!(same_search(&shown, &Query { page: 3, ..shown.clone() }));
+        assert!(!same_search(&shown, &Query { text: "snow".into(), page: 3, ..shown.clone() }));
+        assert!(!same_search(&shown, &Query { mature: true, ..shown.clone() }));
     }
 
     #[test]

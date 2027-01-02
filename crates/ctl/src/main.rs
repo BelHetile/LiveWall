@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use proto::{
-    ApplyTarget, FillMode, Geometry, HotkeyAction, HotkeyScope, KeyCombo, Modifier, PlaylistSchedule, Request,
-    RequestEnvelope, Response, ResponseBody, TransitionKind, WorkshopKind, WorkshopSort,
+    ApplyTarget, ErrorBody, ErrorCode, FillMode, Geometry, HotkeyAction, HotkeyScope, KeyCombo, Modifier,
+    PlaylistSchedule, Request, RequestEnvelope, Response, ResponseBody, TransitionKind, WorkshopKind, WorkshopSort,
 };
 use serde_json::Value;
 
@@ -23,7 +23,11 @@ const FRAME_CHUNK: usize = 8192;
 #[derive(Parser)]
 #[command(name = "lwctl", version, about = "Control the running LiveWall app")]
 struct Cli {
-    #[arg(long, global = true, help = "Print the raw JSON response line")]
+    #[arg(
+        long,
+        global = true,
+        help = "Print the answer as one line of JSON; errors and the progress of a download stay plain text"
+    )]
     json: bool,
 
     #[command(subcommand)]
@@ -111,9 +115,9 @@ enum Command {
         item: String,
         #[arg(long, value_enum)]
         mode: FillMode,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         x: f64,
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         y: f64,
         #[arg(long, default_value_t = 1.0)]
         zoom: f64,
@@ -121,9 +125,9 @@ enum Command {
     #[command(about = "Change the volume, speed and still frame of a wallpaper")]
     SetItem {
         item: String,
-        #[arg(long)]
+        #[arg(long, help = "0 to 1")]
         volume: Option<f32>,
-        #[arg(long)]
+        #[arg(long, help = "0.25 to 4")]
         speed: Option<f32>,
         #[arg(long)]
         muted: Option<bool>,
@@ -148,7 +152,7 @@ enum Command {
         consent: bool,
     },
     #[command(about = "Show whether this Mac can play a file")]
-    Probe { path: String },
+    Probe { path: std::path::PathBuf },
     #[command(about = "Download a video from a link")]
     Download {
         url: String,
@@ -446,7 +450,7 @@ enum FolderCommand {
     #[command(about = "Choose the icon of a folder, or the usual one without an icon")]
     Icon {
         id: String,
-        #[arg(help = "Name of an SF Symbol, such as symbol:leaf")]
+        #[arg(help = "symbol:NAME for an SF Symbol, such as symbol:leaf; image:FILE for an image added in the app")]
         icon: Option<String>,
     },
 }
@@ -497,7 +501,7 @@ struct TransitionArgs {
     duration: Option<f64>,
     #[arg(long, help = "Bezier control points as a,b,c,d")]
     bezier: Option<String>,
-    #[arg(long, help = "Wipe and wave angle in degrees")]
+    #[arg(long, help = "Wipe and wave angle in degrees", allow_negative_numbers = true)]
     angle: Option<f64>,
     #[arg(long, help = "Circle origin: x,y or an alias such as center")]
     pos: Option<String>,
@@ -557,15 +561,18 @@ enum TargetKind {
 
 #[derive(clap::Args)]
 struct TargetArgs {
-    #[arg(long, value_enum, default_value_t = TargetKind::Default)]
+    #[arg(long, value_enum, default_value_t = TargetKind::Default, help = "All desktops, or a single one")]
     target: TargetKind,
-    #[arg(long)]
+    #[arg(long, help = "ID of the desktop from `lwctl spaces`; needs --target space")]
     target_id: Option<String>,
 }
 
 impl TargetArgs {
     fn build(self) -> Result<ApplyTarget, String> {
         return match self.target {
+            TargetKind::Default if self.target_id.is_some() => {
+                Err("--target-id is only valid for --target space".into())
+            }
             TargetKind::Default => Ok(ApplyTarget::Default),
             TargetKind::Space => {
                 Ok(ApplyTarget::Space { space: self.target_id.ok_or("--target-id is required for --target space")? })
@@ -658,9 +665,6 @@ fn connect_until(path: &std::path::Path, timeout: Duration) -> io::Result<UnixSt
 }
 
 fn checked_assignment_target(target: TargetArgs, everywhere: bool) -> Result<ApplyTarget, String> {
-    if matches!(target.target, TargetKind::Default) && target.target_id.is_some() {
-        return Err("--target-id is only valid for --target space".into());
-    }
     let target = target.build()?;
     if everywhere && target != ApplyTarget::Default {
         return Err("--everywhere requires --target default".into());
@@ -854,7 +858,7 @@ fn build_request(command: Command) -> Result<Request, String> {
         Command::Menu => Request::Menu,
         Command::Tools => Request::Tools,
         Command::ToolsInstall { tool, consent } => Request::ToolsInstall { tool, consent },
-        Command::Probe { path } => Request::Probe { path },
+        Command::Probe { path } => Request::Probe { path: absolute_path(path)? },
         Command::Download { url, consent, .. } => Request::Download { url, consent },
         Command::DownloadStatus { id } => Request::DownloadStatus { id },
         Command::DownloadCancel { id } => Request::DownloadCancel { id },
@@ -1009,25 +1013,34 @@ fn read_response(stream: &mut UnixStream) -> Result<(Response, String), String> 
 fn print_response(response: &Response, raw: &str, json: bool) -> u8 {
     match &response.body {
         ResponseBody::Ok { data } => {
-            let mut out = io::stdout().lock();
-            let result = if json {
-                writeln!(out, "{raw}")
-            } else {
-                serde_json::to_writer_pretty(&mut out, data)
-                    .map_err(io::Error::other)
-                    .and_then(|()| out.write_all(b"\n"))
-            };
-            if let Err(error) = result {
-                eprintln!("lwctl: cannot write response: {error}");
-                return EXIT_ERROR;
-            }
-            return EXIT_OK;
+            return print_answer(|out| {
+                if json {
+                    return writeln!(out, "{raw}");
+                }
+                serde_json::to_writer_pretty(&mut *out, data).map_err(io::Error::other)?;
+                return out.write_all(b"\n");
+            });
         }
-        ResponseBody::Err(body) => {
-            eprintln!("lwctl: {:?}: {}", body.code, body.message);
-            return EXIT_ERROR;
-        }
+        ResponseBody::Err(body) => return refused(body),
     }
+}
+
+fn print_answer(write: impl FnOnce(&mut io::StdoutLock) -> io::Result<()>) -> u8 {
+    if let Err(error) = write(&mut io::stdout().lock()) {
+        eprintln!("lwctl: cannot write response: {error}");
+        return EXIT_ERROR;
+    }
+    return EXIT_OK;
+}
+
+fn refused(body: &ErrorBody) -> u8 {
+    eprintln!("lwctl: {}: {}", code_name(body.code), body.message);
+    return EXIT_ERROR;
+}
+
+// The same name as in the JSON response and in the README.
+fn code_name(code: ErrorCode) -> String {
+    return serde_json::to_value(code).ok().and_then(|name| name.as_str().map(str::to_string)).unwrap_or_default();
 }
 
 fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
@@ -1040,22 +1053,19 @@ fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
     };
     let data = match &response.body {
         ResponseBody::Ok { data } => data,
-        ResponseBody::Err(body) => {
-            eprintln!("lwctl: {:?}: {}", body.code, body.message);
-            return EXIT_ERROR;
-        }
+        ResponseBody::Err(body) => return refused(body),
     };
     let Some(id) = data.get("id").and_then(Value::as_str) else {
         return print_response(&response, &raw, json);
     };
     let id = id.to_string();
     if is_terminal(data) {
-        return finish_download(data);
+        return finish_download(data, json.then_some(&raw));
     }
     let mut shown = None;
     loop {
         std::thread::sleep(POLL_INTERVAL);
-        let (status, _raw) = match exchange(stream, Request::DownloadStatus { id: id.clone() }) {
+        let (status, raw) = match exchange(stream, Request::DownloadStatus { id: id.clone() }) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("lwctl: {error}");
@@ -1064,10 +1074,7 @@ fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
         };
         let data = match &status.body {
             ResponseBody::Ok { data } => data,
-            ResponseBody::Err(body) => {
-                eprintln!("lwctl: {:?}: {}", body.code, body.message);
-                return EXIT_ERROR;
-            }
+            ResponseBody::Err(body) => return refused(body),
         };
         if let Some(code) = data.get("code") {
             if shown.as_ref() != Some(code) {
@@ -1081,7 +1088,7 @@ fn run_download(stream: &mut UnixStream, frame: &[u8], json: bool) -> u8 {
             eprintln!("{:.1}%", progress * 100.0);
         }
         if is_terminal(data) {
-            return finish_download(data);
+            return finish_download(data, json.then_some(&raw));
         }
     }
 }
@@ -1113,7 +1120,7 @@ fn is_terminal(data: &Value) -> bool {
     );
 }
 
-fn finish_download(data: &Value) -> u8 {
+fn finish_download(data: &Value, raw: Option<&String>) -> u8 {
     match data.get("state").and_then(Value::as_str) {
         Some("error" | "failed") => {
             eprintln!(
@@ -1123,17 +1130,16 @@ fn finish_download(data: &Value) -> u8 {
             return EXIT_ERROR;
         }
         Some("cancelled" | "canceled") => {
-            eprintln!("lwctl: download cancelled");
+            eprintln!("lwctl: download canceled");
             return EXIT_ERROR;
         }
-        _ => {
-            match data.get("path").and_then(Value::as_str) {
-                Some(path) => println!("{path}"),
-                None => println!("{data}"),
-            }
-            return EXIT_OK;
-        }
+        _ => return print_answer(|out| writeln!(out, "{}", download_answer(data, raw))),
     }
+}
+
+fn download_answer(data: &Value, raw: Option<&String>) -> String {
+    let path = data.get("path").and_then(Value::as_str);
+    return raw.cloned().or_else(|| path.map(str::to_string)).unwrap_or_else(|| data.to_string());
 }
 
 #[cfg(test)]
@@ -1390,6 +1396,49 @@ mod tests {
             request(&["apply", "--item", "i"]),
             Request::Apply { item: Some("i".into()), target: ApplyTarget::Default, transition: None }
         );
+    }
+
+    #[test]
+    fn a_desktop_without_its_kind_of_target_never_changes_all_desktops() {
+        for command in [vec!["apply", "--item", "i"], vec!["apply-both", "i"], vec!["playlist", "assign", "p"]] {
+            let words = [vec!["lwctl"], command, vec!["--target-id", "s"]].concat();
+            let error = build_request(Cli::try_parse_from(&words).expect("parse").command).expect_err("refused");
+            assert!(error.contains("--target space"), "{words:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn negative_numbers_and_relative_files_are_values() {
+        assert_eq!(
+            request(&["set-geometry", "i", "--mode", "custom", "--x", "-0.5", "--y", "-1", "--zoom", "2"]),
+            Request::SetGeometry {
+                item: "i".into(),
+                mode: FillMode::Custom,
+                geometry: Geometry { x: -0.5, y: -1.0, zoom: 2.0 }
+            }
+        );
+        assert!(matches!(
+            request(&["next", "-t", "wipe", "--angle", "-45"]),
+            Request::Next { transition: Some(transition) } if transition.angle == Some(-45.0)
+        ));
+        let here = std::env::current_dir().expect("folder").join("clip.mp4").to_string_lossy().into_owned();
+        assert_eq!(request(&["probe", "clip.mp4"]), Request::Probe { path: here });
+        assert_eq!(request(&["probe", "/a/clip.mp4"]), Request::Probe { path: "/a/clip.mp4".into() });
+    }
+
+    #[test]
+    fn errors_have_the_names_of_the_protocol() {
+        assert_eq!(code_name(ErrorCode::Busy), "BUSY");
+        assert_eq!(code_name(ErrorCode::ConsentRequired), "CONSENT_REQUIRED");
+    }
+
+    #[test]
+    fn a_finished_download_answers_with_its_path_or_as_json() {
+        let data = json!({ "id": "1", "state": "done", "path": "/a/b.mp4" });
+        let raw = r#"{"v":1,"ok":true}"#.to_string();
+        assert_eq!(download_answer(&data, None), "/a/b.mp4");
+        assert_eq!(download_answer(&data, Some(&raw)), raw);
+        assert_eq!(download_answer(&json!({ "state": "done" }), None), r#"{"state":"done"}"#);
     }
 
     #[test]

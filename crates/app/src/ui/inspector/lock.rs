@@ -515,7 +515,7 @@ impl Panel {
             self.sync_identity_warning();
             let busy = app::with(|app| app.storage_busy()).unwrap_or(false);
             self.help.setStringValue(&widgets::ns(if busy {
-                "Storage migration is in progress."
+                "The library is being moved."
             } else {
                 "Wallpaper media is unavailable."
             }));
@@ -716,7 +716,7 @@ impl Panel {
                     {
                         return proto::Response::err(
                             proto::ErrorCode::Invalid,
-                            "Lock screen selection changed; import cancelled.",
+                            "Lock Screen selection changed; import canceled.",
                         );
                     }
                     app.import_lock_image(path)

@@ -6,7 +6,7 @@ use glam::{Mat3, Quat, Vec3};
 use serde_json::Value;
 
 use crate::Error;
-use crate::chance::{Chance, drift, noise};
+use crate::chance::{Chance, drift, noise, passed};
 use crate::files::Files;
 use crate::spectrum::Levels;
 use crate::value::{Data, flag, identifier, number, vec3};
@@ -602,7 +602,7 @@ pub struct Swarm {
     chance: Chance,
     debts: Vec<f32>,
     cycles: Vec<(bool, f32)>,
-    clock: f32,
+    clock: f64,
     serial: u64,
     started: bool,
     trail_wait: f32,
@@ -683,7 +683,7 @@ impl Swarm {
 
     fn step(&mut self, seconds: f32, tuning: &Tuning, outside: &Outside) {
         let system = Rc::clone(&self.system);
-        self.clock += seconds;
+        self.clock += f64::from(seconds);
         self.place_points(tuning, outside.pointer);
         self.emit(&system, seconds, tuning, &outside.levels);
         let speed = seconds * tuning.speed;
@@ -776,9 +776,9 @@ impl Swarm {
     fn emit(&mut self, system: &System, seconds: f32, tuning: &Tuning, levels: &Levels) {
         let limit = ((system.limit as f32 * tuning.count).ceil() as usize).min(MAX_PARTICLES);
         for (index, emitter) in system.emitters.iter().enumerate() {
-            let first = self.clock <= seconds + 1e-5;
+            let first = self.clock <= f64::from(seconds) + 1e-5;
             let burst = if first && tuning.rate > 0.0 { emitter.burst } else { 0 };
-            let lasting = emitter.duration <= 0.0 || self.clock <= emitter.duration;
+            let lasting = emitter.duration <= 0.0 || self.clock <= f64::from(emitter.duration);
             let mut active = lasting;
             if emitter.period.1 > 0.0 {
                 let cycle = &mut self.cycles[index];
@@ -848,7 +848,7 @@ impl Swarm {
             Start::Rotation(low, high) => particle.rotation = chance.vector(*low, *high),
             Start::Spin(low, high) => particle.spin = chance.vector(*low, *high),
             Start::Wander { speed, scale, pace, offset, phase, forward, right, ear } => {
-                let place = Vec3::new(self.clock * pace, chance.between(0.0, *phase) * 10.0, 0.5);
+                let place = Vec3::new(passed(self.clock, *pace), chance.between(0.0, *phase) * 10.0, 0.5);
                 let angle = noise(place, 9) * PI * scale + offset;
                 let turn = Quat::from_axis_angle(right.normalize_or(Vec3::Z), angle);
                 let push = chance.between(speed.0, speed.1) * heard(ear.as_ref(), levels);
@@ -895,7 +895,7 @@ fn change(
     changes: &[(Change, Option<Ear>)],
     forces: &[f32],
     points: &[Vec3; POINTS],
-    clock: f32,
+    clock: f64,
     seconds: f32,
 ) {
     let part = particle.part();
@@ -942,7 +942,7 @@ fn change(
                 let start = phase.0 + (phase.1 - phase.0) * particle.own(salt);
                 let push = speed.0 + (speed.1 - speed.0) * particle.own(salt + 1);
                 let place =
-                    particle.place * *scale * 2.0 + Vec3::new(start, start * 1.7, clock * pace * scale.max(0.1));
+                    particle.place * *scale * 2.0 + Vec3::new(start, start * 1.7, passed(clock, pace * scale.max(0.1)));
                 particle.velocity += drift(place) * push * *mask * *force * seconds;
             }
             Change::Attract { point, origin, strength, reach } => {

@@ -122,6 +122,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
           key: cargo-source-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # The hosted Macs come without it.
+      - name: FFmpeg for the test media
+        run: command -v ffmpeg || HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
       - name: Obtain and verify the published release archive
         working-directory: ${{ runner.temp }}
         run: |

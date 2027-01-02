@@ -2,7 +2,6 @@
 //! binds the original playlist UUID, member UUID, and revision, never a row index.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -17,13 +16,14 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use proto::{ApplyTarget, ErrorCode, Request, Response, ResponseBody};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{Arg, text, tr, trf};
+use crate::app;
+use crate::i18n::{Arg, text, tr, tr_error, trf};
 use crate::model::{ItemId, Playlist, PlaylistId};
 use crate::ui::playlist_editor::Values;
 use crate::ui::state::{Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, PlaylistBinding, Target};
 use crate::ui::widgets::Weight;
-use crate::ui::{UI, Ui, dialogs, later, submit, toolbar, widgets};
+use crate::ui::{UI, Ui, dialogs, later, report, submit, toolbar, widgets};
 
 pub const IMPORT_FIRST: &str = "Add files to the library first, then add them to a playlist.";
 const CHANGED: &str = "The playlist changed. Try again.";
@@ -216,15 +216,15 @@ fn imported_ids(data: &serde_json::Value) -> Vec<ItemId> {
         .collect()
 }
 
-pub(super) fn append_imported(id: PlaylistId, revision: u64, data: &serde_json::Value) {
+// An import can take minutes. What changed in the playlist meanwhile stays, and the files join it as it is now.
+pub(super) fn append_imported(id: PlaylistId, data: &serde_json::Value) {
     let imported = imported_ids(data);
     if imported.is_empty() {
         return;
     }
     submit(move |app| {
         let model = app.library();
-        let Some(list) = model.playlist(id).filter(|list| list.revision == revision && !model.playlist_private(id))
-        else {
+        let Some(list) = model.playlist(id).filter(|_| !model.playlist_private(id)) else {
             return Some(Response::err(ErrorCode::Invalid, "Files were added to the library. The playlist changed."));
         };
         let mut items = list.items.clone();
@@ -651,6 +651,43 @@ fn saved(list: Option<&Playlist>, wallpaper: Option<ItemId>, name: String, value
     };
 }
 
+/// Saves while the dialog is still open, so that refused settings are not lost. The error is the reason.
+fn save_settings(
+    list: &RefCell<Option<Playlist>>,
+    wallpaper: Option<ItemId>,
+    name: String,
+    values: Values,
+) -> Result<(), String> {
+    let request = saved(list.borrow().as_ref(), wallpaper, name, values);
+    let answer = app::with(|app| {
+        let epoch = app.persistence_epoch();
+        let response = app.dispatch(&request);
+        let ResponseBody::Ok { data } = &response.body else {
+            // Changed by something else in the meantime: saving once more puts these settings over it.
+            let mut list = list.borrow_mut();
+            if let Some(current) = list.as_ref().and_then(|list| app.library().playlist(list.id)).cloned() {
+                *list = Some(current);
+            }
+            return Err(response);
+        };
+        let created = data.get("id").and_then(serde_json::Value::as_str).and_then(|id| id.parse().ok());
+        return Ok((created, app.persistence_reply_since(epoch, response)));
+    });
+    return match answer {
+        Some(Ok((created, response))) => {
+            report(&response);
+            if list.borrow().is_none()
+                && let Some(id) = created
+            {
+                later(move |ui, mtm| ui.go(mtm, super::sidebar::Place::Playlist(id)));
+            }
+            Ok(())
+        }
+        Some(Err(Response { body: ResponseBody::Err(refused), .. })) => Err(refused.message),
+        _ => Err(CHANGED.to_string()),
+    };
+}
+
 fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Option<ItemId>) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns(if list.is_some() { "Edit Playlist" } else { "New Playlist" }));
@@ -670,31 +707,34 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
     let save = alert.addButtonWithTitle(&widgets::ns(if list.is_some() { "Save" } else { "Create" }));
     widgets::add_cancel(&alert);
     alert.window().setInitialFirstResponder(Some(&name));
-    let draft = Rc::new(RefCell::new(None));
-    let validated = draft.clone();
+    let list = RefCell::new(list);
+    let recorder = shortcut.clone();
     let validator: ValidateSave = Box::new(move |button| {
         let Some(window) = button.window() else { return };
         let Some(parent) = window.sheetParent() else { return };
         if !window.makeFirstResponder(None) {
             return;
         }
+        recorder.end();
         let title = name.stringValue().to_string().trim().to_owned();
         let result = if title.is_empty() || title.chars().count() > 128 {
             Err((widgets::view(&name), "Enter a playlist name of 1 to 128 characters."))
         } else {
             editor.values()
         };
-        match result {
-            Ok(values) => {
-                *validated.borrow_mut() = Some((title, values));
-                parent.endSheet_returnCode(&window, NSAlertFirstButtonReturn);
-            }
+        let message = match result {
+            Ok(values) => match save_settings(&list, wallpaper, title, values) {
+                Ok(()) => return parent.endSheet_returnCode(&window, NSAlertFirstButtonReturn),
+                Err(message) => dialogs::sentence(&tr_error(&message)),
+            },
             Err((field, message)) => {
-                error.setStringValue(&widgets::ns(message));
                 field.scrollRectToVisible(field.bounds());
                 window.makeFirstResponder(Some(&field));
+                tr(message)
             }
-        }
+        };
+        error.setStringValue(&widgets::raw(&message));
+        error.setToolTip(Some(&widgets::raw(&message)));
     });
     let validator = SaveTarget::alloc(mtm).set_ivars(validator);
     let validator: Retained<SaveTarget> = unsafe { msg_send![super(validator), init] };
@@ -702,25 +742,9 @@ fn settings_sheet(mtm: MainThreadMarker, list: Option<Playlist>, wallpaper: Opti
         save.setTarget(Some(&validator));
         save.setAction(Some(sel!(validateSave:)));
     }
-    sheet(&alert, move |response| {
+    sheet(&alert, move |_| {
         let _keep_target = &validator;
         shortcut.end();
-        if response != NSAlertFirstButtonReturn {
-            return;
-        }
-        let Some((name, values)) = draft.borrow_mut().take() else { return };
-        let request = saved(list.as_ref(), wallpaper, name, values);
-        let creating = list.is_none();
-        submit(move |app| {
-            let response = app.dispatch(&request);
-            if creating
-                && let ResponseBody::Ok { data } = &response.body
-                && let Some(id) = data.get("id").and_then(serde_json::Value::as_str).and_then(|id| id.parse().ok())
-            {
-                later(move |ui, mtm| ui.go(mtm, super::sidebar::Place::Playlist(id)));
-            }
-            Some(response)
-        });
     });
 }
 

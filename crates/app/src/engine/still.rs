@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -624,6 +625,19 @@ fn failed(dest: &Path) {
     post(Event::StillFailed { path: dest.to_string_lossy().into_owned() });
 }
 
+const UNFINISHED: &str = ".pending-still-";
+
+/// Nobody finishes a picture that was being written when the app ended.
+pub fn remove_unfinished(staging: &Path) {
+    for entry in fs::read_dir(staging).into_iter().flatten().flatten() {
+        if entry.file_name().as_encoded_bytes().starts_with(UNFINISHED.as_bytes())
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, "cannot remove an unfinished still");
+        }
+    }
+}
+
 fn write_png(image: &CFRetained<CGImage>, staging: &Path) -> io::Result<NamedTempFile> {
     let data = CFMutableData::new(None, 0).ok_or_else(|| io::Error::other("cannot allocate still data"))?;
     let kind = CFString::from_str(PNG_TYPE);
@@ -634,7 +648,7 @@ fn write_png(image: &CFRetained<CGImage>, staging: &Path) -> io::Result<NamedTem
         return Err(io::Error::other("cannot finalize still"));
     }
     let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap_or(0)) };
-    let mut file = tempfile::Builder::new().prefix(".pending-still-").tempfile_in(staging)?;
+    let mut file = tempfile::Builder::new().prefix(UNFINISHED).tempfile_in(staging)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     return Ok(file);

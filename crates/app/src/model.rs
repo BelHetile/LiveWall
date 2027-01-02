@@ -714,7 +714,17 @@ pub struct Placement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_back: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_back_playlist: Option<PlaylistId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_lock_back: Option<LockAssignment>,
+}
+
+impl Placement {
+    /// Remembers what a wallpaper's shortcut takes the place of. Its next press brings that back.
+    pub fn interrupt(&mut self, shown: &Assignment, by: ItemId) {
+        self.shortcut_back = shown.item.filter(|item| *item != by);
+        self.shortcut_back_playlist = shown.playlist;
+    }
 }
 
 /// Authoritative managed-media location (only media, not the bootstrap
@@ -954,6 +964,10 @@ impl Library {
                 assignment.playlist = None;
                 changed = true;
             }
+        }
+        if self.placement.shortcut_back_playlist == Some(id) {
+            self.placement.shortcut_back_playlist = None;
+            changed = true;
         }
         changed
     }

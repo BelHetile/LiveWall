@@ -300,7 +300,7 @@ fn ask_again(mtm: MainThreadMarker, failure: &Failure) -> bool {
     ui::show_in_dock(mtm, true);
     #[allow(deprecated, reason = "the way the rest of the app comes to the front")]
     application.activateIgnoringOtherApps(true);
-    let answer = alert.runModal();
+    let answer = ui::ask(&alert);
     failure.again && answer == NSAlertFirstButtonReturn
 }
 // Preserve the existing second launch behavior without ever binding/unlinking

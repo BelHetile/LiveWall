@@ -374,7 +374,7 @@ impl Engine {
         }
         return self.nodes.get(&item).and_then(Node::problem).or_else(|| {
             (!self.nodes.contains_key(&item) && self.chosen.values().any(|chosen| *chosen == item))
-                .then_some("The wallpaper media could not be loaded.")
+                .then_some("its file could not be loaded")
         });
     }
 
@@ -510,7 +510,8 @@ impl Engine {
     }
 
     pub fn press(&mut self, down: bool) {
-        if self.staging_unsupported() {
+        // Every release is told, also that of a click in another app.
+        if self.staging_unsupported() || !(down || self.held) {
             return;
         }
         self.held = down;

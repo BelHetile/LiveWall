@@ -66,8 +66,8 @@ const ICON_PX: usize = 128;
 const VOLUME_STEP: f32 = 0.1;
 const IDLE_POLL_SECONDS: f64 = 10.0;
 const SAVE_DELAY: f64 = 0.5;
-const UNLOCK_REASON: &str = "Unlock private wallpaper folders";
-const LOCKED: &str = "locked";
+const UNLOCK_REASON: &str = "unlock private wallpaper folders";
+const LOCKED: &str = "Unlock the private folders in LiveWall first.";
 const INVALID_ITEM_ID: &str = "invalid item id";
 const INVALID_FOLDER_ID: &str = "invalid folder id";
 const NO_SUCH_ITEM: &str = "no such item";
@@ -1620,7 +1620,7 @@ impl App {
         }
         let items = staged
             .publish(&self.paths.wallpapers_dir(), &self.paths.thumbs_dir())
-            .map_err(|error| format!("Cannot save Workshop wallpaper: {error}"));
+            .map_err(|error| format!("cannot save the wallpaper: {error}"));
         match items {
             Ok(items) => {
                 let first = items.first().map(|item| item.id.to_string());
@@ -2198,6 +2198,10 @@ impl App {
         let ordinary_effects = !self.is_staging();
         // Never address swap-state through an externally replaced control root.
         if ordinary_effects && self.storage.verify_owner(self.paths.control_dir()).is_ok() {
+            // After a move of the library nobody has looked at the displays any more.
+            let mut facts = self.display_inventory_facts();
+            (facts.storage_or_recovery, facts.stopped) = (false, false);
+            self.display_inventory.refresh(facts.action(), false, self.mtm);
             self.engine.restore_desktop();
         }
         // No live windows remain. Ordinary verified restore has finished or
@@ -3134,6 +3138,9 @@ impl App {
             }
         }
         self.apply_target(item, target);
+        if self.current_target().as_ref() == Some(target) {
+            self.library.placement.shortcut_back_playlist = None;
+        }
         self.replace_own_wallpaper(target, everywhere);
         if everywhere {
             for assignment in self.library.placement.spaces.values_mut() {
@@ -3965,6 +3972,9 @@ impl App {
                     }
                     return Ok(ok(&self.settings));
                 }
+                if let Some(command) = applied_elsewhere(&self.settings, &candidate) {
+                    return Err(Response::err(ErrorCode::Invalid, format!("change this with `lwctl {command}`")));
+                }
                 let previous = i18n::select_language(self.settings.language, &system::preferred_languages());
                 let rotation = self.rotation_settings();
                 let engine_folder = self.settings.scenes.engine_folder.clone();
@@ -4116,13 +4126,39 @@ impl App {
         for action in HotkeyAction::ALL {
             let _ = self.apply_binding(action, None);
         }
+        let mut without = Vec::new();
         for action in HotkeyAction::ALL {
-            let _ = self.apply_binding(action, defaults.get(action).cloned());
+            if self.apply_binding(action, defaults.get(action).cloned()).is_err() {
+                without.push(self.strings.get(hotkey::title(action)));
+            }
         }
         if !self.persist_settings_checked() {
             return Response::err(ErrorCode::Internal, self.persistence_status().error.unwrap_or(persistence::UNSAVED));
         }
+        if !without.is_empty() {
+            let message = self.strings.format(
+                "These actions have no shortcut now, because something else uses the usual one: %@.",
+                &[i18n::Arg::Text(without.join(", "))],
+            );
+            return Response::err(ErrorCode::Invalid, message);
+        }
         ok(&serde_json::json!({ "restored": true }))
+    }
+
+    pub fn hotkey_failure(&self, action: HotkeyAction) -> Option<&str> {
+        return self.hotkey_failures.get(&action).map(String::as_str);
+    }
+
+    /// Why macOS did not take a shortcut, for somebody who has just chosen it.
+    fn refused_shortcut(&self, error: RegisterError, combo: &KeyCombo) -> Response {
+        let message = match error {
+            RegisterError::TakenByOtherApp => self.strings.format(
+                "%@ is already used by another app. Press another combination.",
+                &[i18n::Arg::Text(hotkey::display(combo))],
+            ),
+            RegisterError::Failed(_) | RegisterError::Unavailable => register_message(error).to_string(),
+        };
+        return Response::err(ErrorCode::Invalid, message);
     }
 
     pub fn record_hotkey(&mut self, recording: bool) {
@@ -4139,7 +4175,7 @@ impl App {
             } else if let Some(combo) = self.settings.hotkeys.get(action)
                 && let Err(error) = self.hotkeys.register(action, combo)
             {
-                self.hotkey_failures.insert(action, register_message(error));
+                self.hotkey_failures.insert(action, register_message(error).to_string());
             }
         }
         if recording {
@@ -4165,7 +4201,7 @@ impl App {
             .collect();
         for (item, combo) in bound {
             if let Err(error) = self.hotkeys.register_item(item, &combo) {
-                self.item_hotkey_failures.insert(item, register_message(error));
+                self.item_hotkey_failures.insert(item, register_message(error).to_string());
             }
         }
     }
@@ -4219,14 +4255,7 @@ impl App {
             if let Some((other, _)) = &previous {
                 self.register_item_hotkeys_for(*other);
             }
-            let message = match error {
-                RegisterError::TakenByOtherApp => self.strings.format(
-                    "%@ is already used by another app. Press another combination.",
-                    &[i18n::Arg::Text(hotkey::display(&combo))],
-                ),
-                RegisterError::Failed(_) | RegisterError::Unavailable => register_message(error),
-            };
-            return Response::err(ErrorCode::Invalid, message);
+            return self.refused_shortcut(error, &combo);
         }
         if let Some((other, _)) = &previous
             && let Some(entry) = self.library.items.iter_mut().find(|entry| entry.id == *other)
@@ -4258,7 +4287,7 @@ impl App {
         if let Some(bound) = combo
             && let Err(error) = self.hotkeys.register_item(item, &bound.combo)
         {
-            self.item_hotkey_failures.insert(item, register_message(error));
+            self.item_hotkey_failures.insert(item, register_message(error).to_string());
         }
     }
 
@@ -4277,9 +4306,11 @@ impl App {
             return;
         }
         let placement = &self.library.placement;
+        // A playlist goes on to the next wallpaper. The first press stops it here, as it does with any other wallpaper.
+        let shown = self.shown_assignment();
         let plan = hotkey_toggle(
             scope,
-            self.showing_raw() == Some(item),
+            shown.is_some_and(|shown| shown.item == Some(item) && shown.playlist.is_none()),
             self.library.lock_screen().is_some_and(|lock| lock.item == item),
             placement.shortcut_back,
             placement.shortcut_lock_back,
@@ -4300,14 +4331,23 @@ impl App {
         }
         let back = step != DesktopMove::Show;
         if !back {
-            self.library.placement.shortcut_back = self.showing_raw().filter(|current| *current != item);
+            let shown = self.shown_assignment().cloned().unwrap_or_default();
+            self.library.placement.interrupt(&shown, item);
         }
+        let list = self.library.placement.shortcut_back_playlist.filter(|id| {
+            back && self.library.playlist(*id).is_some() && (self.unlocked || !self.library.playlist_private(*id))
+        });
         let next = step.resolve(item).filter(|id| self.library.items.iter().any(|entry| entry.id == *id));
+        // The playlist may have been at this very wallpaper.
+        let next = next.or(list.and(Some(item)));
         if next.is_some_and(|id| !self.unlocked && self.library.is_private_id(id)) {
             return;
         }
         if !back || next.is_some() {
             self.apply_target(next, &target);
+            if let Some(list) = list {
+                self.resume_playlist(list, &target);
+            }
             self.persist_library();
             self.reapply();
             self.restart_rotation_for(&target);
@@ -4333,9 +4373,8 @@ impl App {
         let _ = self.save_lock_screen(next);
     }
 
-    fn showing_raw(&self) -> Option<ItemId> {
-        let scope = self.engine.primary_live_scope()?;
-        scope.binding(&self.library).assignment.item
+    fn shown_assignment(&self) -> Option<&crate::model::Assignment> {
+        Some(self.engine.primary_live_scope()?.binding(&self.library).assignment)
     }
 
     // Exact qualified actual primary logical origin, never an old raw
@@ -4373,9 +4412,10 @@ impl App {
         if let Some(entry) = conflicting_item_shortcut(&self.library, self.unlocked, None, &combo)
             .map_err(|message| Response::err(ErrorCode::Invalid, message))?
         {
+            let name = self.strings.format("“%@”", &[i18n::Arg::Text(entry.title.clone())]);
             let message = self.strings.format(
                 "%@ is already used by %@. Press another combination.",
-                &[i18n::Arg::Text(hotkey::display(&combo)), i18n::Arg::Text(format!("“{}”", entry.title))],
+                &[i18n::Arg::Text(hotkey::display(&combo)), i18n::Arg::Text(name)],
             );
             return Err(Response::err(ErrorCode::Invalid, message));
         }
@@ -4385,15 +4425,7 @@ impl App {
                 self.hotkey_failures.remove(&action);
                 return Ok(());
             }
-            Err(RegisterError::TakenByOtherApp) => {
-                let display = hotkey::display(&combo);
-                let message = self.strings.format(
-                    "%@ is already used by another app. Press another combination.",
-                    &[crate::i18n::Arg::Text(display)],
-                );
-                return Err(Response::err(ErrorCode::Invalid, message));
-            }
-            Err(error) => return Err(Response::err(ErrorCode::Invalid, register_message(error))),
+            Err(error) => return Err(self.refused_shortcut(error, &combo)),
         }
     }
 
@@ -4752,7 +4784,7 @@ fn register_all(hotkeys: &proto::Hotkeys) -> (Hotkeys, std::collections::BTreeMa
     for action in HotkeyAction::ALL {
         let Some(combo) = hotkeys.get(action) else { continue };
         if let Err(error) = registry.register(action, combo) {
-            failures.insert(action, register_message(error));
+            failures.insert(action, register_message(error).to_string());
         }
     }
     return (registry, failures);
@@ -4790,12 +4822,23 @@ fn conflicting_item_shortcut<'a>(
     Ok(visible)
 }
 
-fn register_message(error: RegisterError) -> String {
+fn register_message(error: RegisterError) -> &'static str {
     return match error {
-        RegisterError::Unavailable => "System hotkeys are unavailable in staging.".to_string(),
-        RegisterError::TakenByOtherApp => "taken by another app".to_string(),
-        RegisterError::Failed(code) => format!("registration failed ({code})"),
+        RegisterError::Unavailable => "System hotkeys are unavailable in staging.",
+        RegisterError::TakenByOtherApp => "taken by another app",
+        RegisterError::Failed(code) => {
+            tracing::warn!(code, "macOS refused a shortcut");
+            "macOS refused this shortcut"
+        }
     };
+}
+
+/// The command for a setting that has to be told to macOS as well. Saved alone it would change nothing.
+fn applied_elsewhere(now: &Settings, next: &Settings) -> Option<&'static str> {
+    if now.launch_at_login != next.launch_at_login {
+        return Some("login-item set");
+    }
+    return (now.hotkeys != next.hotkeys).then_some("hotkeys set");
 }
 
 fn validation_message(strings: &Strings, error: &hotkey::ValidationError, combo: &KeyCombo) -> String {
@@ -5481,6 +5524,39 @@ mod tests {
         assert!(!empty.contains("shortcut"), "{empty}");
         let older: Library = serde_json::from_str(r#"{"placement":{"default":{"item":null}}}"#).expect("older");
         assert!(older.placement.shortcut_back.is_none() && older.placement.shortcut_lock_back.is_none());
+    }
+
+    #[test]
+    fn settings_that_macos_has_to_know_have_commands_of_their_own() {
+        let now = Settings::default();
+        assert_eq!(applied_elsewhere(&now, &Settings { volume: 0.5, ..now.clone() }), None);
+        let login = Settings { launch_at_login: !now.launch_at_login, ..now.clone() };
+        assert_eq!(applied_elsewhere(&now, &login), Some("login-item set"));
+        let mut keys = now.clone();
+        keys.hotkeys.set(HotkeyAction::Next, None);
+        assert_eq!(applied_elsewhere(&now, &keys), Some("hotkeys set"));
+    }
+
+    #[test]
+    fn a_shortcut_remembers_the_playlist_it_interrupts() {
+        let [shown, by] = [(); 2].map(|()| Uuid::new_v4());
+        let mut library = Library::default();
+        let list = library
+            .create_playlist(crate::model::PlaylistEdit { name: Some("Rain".into()), ..Default::default() })
+            .expect("playlist");
+        let playing = crate::model::Assignment { item: Some(shown), playlist: Some(list), ..Default::default() };
+        library.placement.interrupt(&playing, by);
+        assert_eq!(library.placement.shortcut_back, Some(shown));
+        assert_eq!(library.placement.shortcut_back_playlist, Some(list));
+        let restarted: Library = serde_json::from_str(&serde_json::to_string(&library).expect("save")).expect("load");
+        assert_eq!(restarted, library);
+        library.placement.interrupt(&crate::model::Assignment { item: Some(by), ..playing }, by);
+        assert_eq!(library.placement.shortcut_back, None, "the playlist was at this very wallpaper");
+        assert_eq!(library.placement.shortcut_back_playlist, Some(list));
+        library.delete_playlist(list, None).expect("delete");
+        assert_eq!(library.placement.shortcut_back_playlist, None);
+        library.placement.interrupt(&crate::model::Assignment { item: Some(shown), ..Default::default() }, by);
+        assert_eq!((library.placement.shortcut_back, library.placement.shortcut_back_playlist), (Some(shown), None));
     }
 }
 

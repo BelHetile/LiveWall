@@ -152,6 +152,12 @@ fn run(fixtures: &Fixtures) {
     let vp9_probe = probe_path(&sandbox, vp9_item["path"].as_str().expect("path"));
     assert_eq!(vp9_probe["probe"]["codec"].as_str(), Some("hvc1"), "VP9 output codec: {vp9_probe}");
     assert_eq!(vp9_probe["probe"]["decodable"].as_bool(), Some(true), "VP9 output not playable: {vp9_probe}");
+    let (width, height) = (vp9_probe["probe"]["width"].as_f64(), vp9_probe["probe"]["height"].as_f64());
+    let pixels = width.zip(height).map_or(0.0, |(width, height)| width * height);
+    let (fps, rate) = (vp9_probe["probe"]["fps"].as_f64(), vp9_probe["probe"]["bit_rate"].as_f64());
+    assert!(pixels > 0.0 && fps.is_some_and(|fps| fps <= 30.5), "VP9 output facts: {vp9_probe}");
+    // macOS cannot tell the size of a WebM file. Without it the conversion used the lowest rate there is.
+    assert!(rate.is_some_and(|rate| rate > pixels * 0.3), "VP9 output is blocky: {vp9_probe}");
     wait_for_thumbnail(&sandbox, &vp9_id);
 
     if let Some(av1_id) = &av1_id {

@@ -19,7 +19,7 @@ use crate::model::{Item, ItemId, ItemKind, Library, MediaRoot};
 use crate::paths::{Paths, Visibility};
 
 const VERSION: u8 = 1;
-const MAX_MOVES: usize = 4096;
+pub(crate) const MAX_MOVES: usize = 65_536;
 fn invalid(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
@@ -617,16 +617,17 @@ fn verify_staged(journal: &Journal, dirs: &Directories, stage: &Directory) -> io
 /// missing/replaced evidence fail before moving any row.
 pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, owner: Uuid) -> io::Result<()> {
     let Some(written) = control.privacy_journal::<Journal>()? else { return Ok(()) };
-    let plan = &written.plan;
     let current = signature(library)?;
-    if signature(&control.transaction_manifest()?)? != current || (current != plan.before && current != plan.after) {
+    if signature(&control.transaction_manifest()?)? != current {
         return Err(invalid("privacy relocation journal does not match authoritative manifest"));
     }
-    let committed = current == plan.after;
     let dirs = Directories::open(paths)?;
     let journal = written.on_volume(dirs.public.id.device);
     let plan = &journal.plan;
     plan.validate(paths, owner, &dirs)?;
+    // Another version may write the same library differently. Then the wallpapers themselves tell where they belong.
+    let committed =
+        current == plan.after || (current != plan.before && plan.validate_manifest(library, true, &dirs).is_ok());
     plan.validate_manifest(library, committed, &dirs)?;
     let stage = dirs.open_stage(plan.operation, journal.stage)?;
     if let Some(stage) = &stage {
@@ -674,6 +675,33 @@ pub(crate) fn recover(control: &ControlLock, paths: &Paths, library: &Library, o
         dirs.remove_stage(plan.operation, stage)?;
     }
     control.clear_privacy_journal(&written)
+}
+
+/// The way out when `recover` cannot prove the move any more: every file goes to the place the library names. Nothing is
+/// deleted or written over, and what the library does not know stays in the staging folder.
+pub(crate) fn hand_back(control: &ControlLock, paths: &Paths, library: &Library) -> io::Result<()> {
+    let Some(written) = control.privacy_journal::<Journal>()? else { return Ok(()) };
+    let dirs = Directories::open(paths)?;
+    let stage = dirs.stage_path(written.plan.operation);
+    let staged = Directory::open(stage.clone()).ok();
+    for entry in &written.plan.moves {
+        let Some(item) = library.items.iter().find(|item| item.id == entry.id) else { continue };
+        let private = library.visibility(item) == Visibility::Private;
+        let (wanted, other) = (dirs.side(private), dirs.side(!private));
+        let Ok(name) = entry.name() else { continue };
+        if entry.validate_entry(item, private, &dirs).is_err() || !wanted.absent(&name, entry.kind).unwrap_or(false) {
+            continue;
+        }
+        for from in [staged.as_ref(), Some(other)].into_iter().flatten() {
+            let Ok(stamp @ Some(_)) = from.child(&name, entry.kind) else { continue };
+            move_exact(from, wanted, &Move { stamp, ..entry.clone() })?;
+            break;
+        }
+    }
+    drop(staged);
+    // Only an empty one goes.
+    let _ = fs::remove_dir(&stage);
+    dirs.sync(None)
 }
 
 #[cfg(test)]
@@ -860,6 +888,81 @@ mod tests {
             assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, if committed { next } else { f.library });
             assert_eq!((f.source.exists(), hidden.exists()), (!committed, committed));
             assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn the_journal_has_room_for_the_largest_move() {
+        let most = u64::MAX;
+        let stamp = Stamp {
+            identity: Identity { device: most, inode: most },
+            size: most,
+            modified: i64::MIN,
+            nanos: 999_999_999,
+            birth: Some((most, 999_999_999)),
+            mode: 0o777,
+        };
+        let one = Move {
+            id: Uuid::max(),
+            revision: Some(Uuid::max()),
+            kind: ItemKind::Image,
+            leaf: format!("{}--{}.{}", Uuid::max(), Uuid::max(), "w".repeat(16)),
+            from_private: false,
+            stamp: Some(stamp),
+        };
+        let size =
+            |moves: Vec<Move>| serde_json::to_vec_pretty(&serde_json::json!({"plan": {"moves": moves}})).unwrap().len();
+        let each = size(vec![one.clone(), one.clone()]) - size(vec![one]);
+        assert!(
+            (each as u64 + 1) * MAX_MOVES as u64 <= crate::control::PRIVACY_JOURNAL_LIMIT - 4096,
+            "{each} bytes each"
+        );
+    }
+
+    #[test]
+    fn a_library_written_differently_still_tells_where_the_files_belong() {
+        for committed in [false, true] {
+            let f = fixture(false);
+            let mut next = f.library.clone();
+            let folder = next.create_folder("Vault".into());
+            next.set_folder_flags(folder, Some(true), Some(true));
+            next.move_items(&[f.id], Some(folder));
+            let plan = Plan::prepare(&f.paths, &f.library, &mut next, f.owner).unwrap().unwrap();
+            plan.begin(&f.control, &f.paths, &f.library, &next, f.owner).ok().unwrap();
+            let hidden = PathBuf::from(&next.items[0].path);
+            let mut library = if committed { next } else { f.library.clone() };
+            library.items[0].title = "a name only another version writes".into();
+            f.control.commit(&f.paths.library_file(), &library).unwrap();
+            assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, library);
+            assert_eq!((f.source.exists(), hidden.exists()), (!committed, committed));
+            assert!(f.control.privacy_journal::<Journal>().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_move_nobody_can_check_any_more_never_stops_the_start() {
+        for committed in [false, true] {
+            let f = fixture(false);
+            let mut next = f.library.clone();
+            let folder = next.create_folder("Vault".into());
+            next.set_folder_flags(folder, Some(true), Some(true));
+            next.move_items(&[f.id], Some(folder));
+            let plan = Plan::prepare(&f.paths, &f.library, &mut next, f.owner).unwrap().unwrap();
+            plan.begin(&f.control, &f.paths, &f.library, &next, f.owner).ok().unwrap();
+            let stage = Directories::open(&f.paths).unwrap().stage_path(plan.operation);
+            let foreign = stage.join("unrelated.txt");
+            fs::write(&foreign, b"of somebody else").unwrap();
+            let hidden = PathBuf::from(&next.items[0].path);
+            let library = if committed { next } else { f.library.clone() };
+            f.control.commit(&f.paths.library_file(), &library).unwrap();
+            assert!(recover(&f.control, &f.paths, &library, f.owner).is_err());
+            assert!(!f.source.exists() && !hidden.exists());
+            assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, library);
+            let (here, gone) = if committed { (&hidden, &f.source) } else { (&f.source, &hidden) };
+            assert_eq!(fs::read(here).unwrap(), b"owned source bytes");
+            assert!(!gone.exists() && f.control.privacy_journal::<Journal>().unwrap().is_none());
+            assert_eq!(fs::read(&foreign).unwrap(), b"of somebody else");
+            assert_eq!(f.control.bootstrap(&f.paths).unwrap().library, library);
         }
     }
 

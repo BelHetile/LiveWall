@@ -490,7 +490,7 @@ async fn run_job(id: &str, spec: &Spec, shared: &Shared) {
     // clean a directory that we failed to create.
     let folder = spec.incoming.join(id);
     if let Err(error) = fs::create_dir(&folder) {
-        let reason = format!("cannot create download dir: {error}");
+        let reason = format!("cannot create a folder for the download: {error}");
         shared.set(id, JobState::Failed { reason: reason.clone() });
         app::post(Event::WorkshopFailed { reason });
         shared.jobs.evict(&key);
@@ -559,7 +559,7 @@ async fn work(id: &str, spec: &Spec, shared: &Shared) -> Result<Option<StagedImp
     staged.items = report.imported.into_iter().map(|imported| imported.item).collect();
     if staged.items.is_empty() {
         let reason = report.results.into_iter().find_map(|result| result.reason);
-        return Err(reason.unwrap_or_else(|| "import failed".to_string()));
+        return Err(reason.unwrap_or_else(|| import::FAILED.to_string()));
     }
     for entry in &mut staged.items {
         entry.workshop = Some(item);

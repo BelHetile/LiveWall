@@ -582,6 +582,12 @@ impl App {
         self.sync_rotations(&[Target::from_apply(target)]);
     }
 
+    /// Puts an interrupted playlist back on a desktop, at the wallpaper it was at.
+    pub(super) fn resume_playlist(&mut self, id: PlaylistId, target: &ApplyTarget) {
+        Target::from_apply(target).assignment_mut(&mut self.library).playlist = Some(id);
+        self.repair_playlist_assignments();
+    }
+
     pub(super) fn scheduled_playlist_member(&self, id: PlaylistId) -> Option<ItemId> {
         let list = self.library.playlist(id)?;
         CivilNow::current().occurrence(&list.schedule).and_then(|(_, item)| item)
@@ -1094,9 +1100,7 @@ impl App {
                 return Err(Response::err(ErrorCode::Busy, "Finish recording the shortcut before saving."));
             }
             if self.unlocked || !self.library.playlist_private(id) {
-                self.hotkeys
-                    .register_playlist(id, &combo)
-                    .map_err(|error| Response::err(ErrorCode::Invalid, super::register_message(error)))?;
+                self.hotkeys.register_playlist(id, &combo).map_err(|error| self.refused_shortcut(error, &combo))?;
             } else {
                 self.hotkeys.unregister_playlist(id);
             }

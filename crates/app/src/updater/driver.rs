@@ -12,11 +12,12 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, extern_protocol, msg_send, sel,
 };
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSURL};
+use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSRunLoop, NSString, NSURL};
 
 use super::{Mode, UNAVAILABLE};
 use crate::app::{self, UpdateReadiness, UpdateReservation};
 use crate::i18n::{text, tr, trf};
+use crate::ui::ask;
 use crate::update_plan::{Flow, OfferConsent, UpdateIdentity};
 
 #[path = "fresh_offer.rs"]
@@ -31,7 +32,7 @@ const SKIP: isize = 0;
 const INSTALL: isize = 1;
 const DISMISS: isize = 2;
 const OFFERED: isize = 0;
-const RESUMED: &str = "An earlier update was cancelled. Check for updates again to install it.";
+const RESUMED: &str = "An earlier update was canceled. Check for updates again to install it.";
 const READY_TITLE: &str = "Ready to Install";
 const READY_NOTE: &str = "The update is downloaded and checked. LiveWall will reopen by itself.";
 const CANCEL_TITLE: &str = "Cancel Update";
@@ -496,7 +497,7 @@ impl Gate {
         alert.addButtonWithTitle(&NSString::from_str(&tr(CONFIRM_INSTALL)));
         let cancel = alert.addButtonWithTitle(&NSString::from_str(&tr("Cancel")));
         cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-        Ok(alert.runModal() == NSAlertFirstButtonReturn)
+        Ok(ask(&alert) == NSAlertFirstButtonReturn)
     }
 
     /// Holds back changes for the last step.
@@ -554,14 +555,50 @@ pub(super) fn set_error(error: *mut *mut NSError, reason: &str) {
     unsafe { error.write(Retained::autorelease_ptr(value)) };
 }
 
+/// Sparkle calls from a block of the main queue. While a question runs inside of such a block, the rest of the queue
+/// stands still, also what the update waits for. So every question is asked from the run loop.
+fn soon(ask: impl Fn(MainThreadMarker) + 'static) {
+    let ask = RcBlock::new(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            ask(mtm);
+        }
+    });
+    unsafe { NSRunLoop::mainRunLoop().performBlock(&ask) };
+}
+
 fn warning(reason: &'static str) {
-    dispatch2::DispatchQueue::main().exec_async(move || {
-        let Some(mtm) = MainThreadMarker::new() else { return };
+    soon(move |mtm| {
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(&tr(BLOCKED_TITLE)));
         alert.setInformativeText(&NSString::from_str(&tr(reason)));
         alert.addButtonWithTitle(&NSString::from_str(&tr("OK")));
-        let _ = alert.runModal();
+        let _ = ask(&alert);
+    });
+}
+
+/// The last question before the restart. It comes again with the reason as long as something is still going on.
+fn ask_to_install(gate: Rc<Gate>, generation: u64, note: &'static str, reply: RcBlock<dyn Fn(isize)>) {
+    soon(move |mtm| {
+        if !gate.flow.borrow().current(generation) {
+            return;
+        }
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&tr(READY_TITLE)));
+        alert.setInformativeText(&NSString::from_str(&tr(note)));
+        alert.addButtonWithTitle(&NSString::from_str(&tr(INSTALL_TITLE)));
+        let cancel = alert.addButtonWithTitle(&NSString::from_str(&tr(CANCEL_TITLE)));
+        cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        let install = ask(&alert) == NSAlertFirstButtonReturn;
+        if !gate.flow.borrow().current(generation) {
+            return;
+        }
+        if !install {
+            return reply.call((SKIP,));
+        }
+        match gate.reserve() {
+            Ok(()) => reply.call((INSTALL,)),
+            Err(reason) => ask_to_install(Rc::clone(&gate), generation, reason, reply.clone()),
+        }
     });
 }
 
@@ -820,25 +857,7 @@ impl UserDriver {
         }
         // The window of Sparkle has no way to cancel at this step.
         let () = unsafe { msg_send![&*self.ivars().standard, dismissUpdateInstallation] };
-        loop {
-            let alert = NSAlert::new(self.mtm());
-            alert.setMessageText(&NSString::from_str(&tr(READY_TITLE)));
-            alert.setInformativeText(&NSString::from_str(&tr(note)));
-            alert.addButtonWithTitle(&NSString::from_str(&tr(INSTALL_TITLE)));
-            let cancel = alert.addButtonWithTitle(&NSString::from_str(&tr(CANCEL_TITLE)));
-            cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-            let install = alert.runModal() == NSAlertFirstButtonReturn;
-            if !gate.flow.borrow().current(generation) {
-                return;
-            }
-            if !install {
-                return reply.call((SKIP,));
-            }
-            match gate.reserve() {
-                Ok(()) => return reply.call((INSTALL,)),
-                Err(reason) => note = reason,
-            }
-        }
+        ask_to_install(Rc::clone(gate), generation, note, reply.copy());
     }
 }
 

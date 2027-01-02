@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
+use objc2_core_foundation::{CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
 };
@@ -14,6 +14,7 @@ use crate::model::ItemKind;
 const TURNS: [u32; 4] = [1, 6, 3, 8];
 const MIRRORED_TURNS: [u32; 4] = [2, 7, 4, 5];
 const MIN_PX: usize = 64;
+const PNG: &str = "public.png";
 
 pub const NOT_TURNED: &str = "Only videos and images can be rotated.";
 
@@ -88,30 +89,41 @@ pub fn image_from_pixels(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetai
     };
 }
 
+fn open(path: &Path) -> Result<CFRetained<CGImageSource>, String> {
+    let source = cf_file_url(path).and_then(|url| unsafe { CGImageSource::with_url(&url, None) });
+    return source.ok_or_else(|| "cannot open the image".to_string());
+}
+
 pub fn write_png(input: &Path, output: &Path, max_px: usize) -> Result<(), String> {
-    let source_url = cf_file_url(input).ok_or("invalid image path")?;
-    let source = unsafe { CGImageSource::with_url(&source_url, None) }.ok_or("cannot open the image")?;
+    const UNSAVED: &str = "cannot save the icon";
+    let source = open(input)?;
     let options = thumbnail_options(max_px);
     let options: &CFDictionary = unsafe { (*options).cast_unchecked() };
     let image = unsafe { source.thumbnail_at_index(0, Some(options)) }.ok_or("cannot read the image")?;
-    let target_url = cf_file_url(output).ok_or("invalid output path")?;
-    let kind = CFString::from_static_str("public.png");
-    let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or("cannot write PNG")?;
+    let target_url = cf_file_url(output).ok_or(UNSAVED)?;
+    let kind = CFString::from_static_str(PNG);
+    let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or(UNSAVED)?;
     unsafe { destination.add_image(&image, None) };
     if !unsafe { destination.finalize() } {
         let _ = std::fs::remove_file(output);
-        return Err("cannot save the icon".to_string());
+        return Err(UNSAVED.to_string());
     }
     return Ok(());
 }
 
+/// The kind of a picture, if macOS can also write it. WebP for one it only reads.
+fn writable(source: &CGImageSource) -> Option<CFRetained<CFString>> {
+    let kinds = unsafe { CGImageDestination::type_identifiers() };
+    let kinds: &CFArray<CFString> = unsafe { (*kinds).cast_unchecked() };
+    return unsafe { source.r#type() }.filter(|own| kinds.iter().any(|kind| kind == *own));
+}
+
 pub fn rotate_image(input: &Path, output: &Path, turns: u8) -> Result<(), String> {
-    let source_url = cf_file_url(input).ok_or("invalid image path")?;
-    let source = unsafe { CGImageSource::with_url(&source_url, None) }.ok_or("cannot open the image")?;
-    let kind = unsafe { source.r#type() }.ok_or("unknown image type")?;
-    let target_url = cf_file_url(output).ok_or("invalid output path")?;
-    let destination =
-        unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or("cannot write this image type")?;
+    const UNSAVED: &str = "cannot save the rotated image";
+    let source = open(input)?;
+    let kind = writable(&source).unwrap_or_else(|| CFString::from_static_str(PNG));
+    let target_url = cf_file_url(output).ok_or(UNSAVED)?;
+    let destination = unsafe { CGImageDestination::with_url(&target_url, &kind, 1, None) }.ok_or(UNSAVED)?;
     let value = CFNumber::new_i64(i64::from(turn_exif(orientation(&source), turns)));
     let keys: [&CFString; 1] = [unsafe { kCGImagePropertyOrientation }];
     let values: [&CFType; 1] = [value.as_ref()];
@@ -120,7 +132,7 @@ pub fn rotate_image(input: &Path, output: &Path, turns: u8) -> Result<(), String
     unsafe { destination.add_image_from_source(&source, 0, Some(properties)) };
     if !unsafe { destination.finalize() } {
         let _ = std::fs::remove_file(output);
-        return Err("cannot save the rotated image".to_string());
+        return Err(UNSAVED.to_string());
     }
     return Ok(());
 }
@@ -131,7 +143,9 @@ pub(crate) fn stage_rotate(intent: Intent, turns: u8) -> Result<Staged, String> 
     let ext = match kind {
         ItemKind::Video => "mov",
         ItemKind::Image => {
-            input.extension().and_then(|ext| ext.to_str()).ok_or("the wallpaper has no file extension")?
+            let source = open(&input)?;
+            let own = input.extension().and_then(|ext| ext.to_str()).filter(|_| writable(&source).is_some());
+            own.unwrap_or("png")
         }
         ItemKind::Gif | ItemKind::Scene | ItemKind::Web => return Err(NOT_TURNED.to_string()),
     };
@@ -352,6 +366,28 @@ mod tests {
         write_png(&input, &icon, 16).expect("icon");
         assert_eq!(upright_size(&icon), (16, 8));
         assert!(write_png(&dir.path().join("missing.png"), &icon, 16).is_err());
+    }
+
+    #[test]
+    fn a_picture_macos_cannot_write_is_turned_into_a_png() {
+        // Two points of one color: the size stands in the sixth byte after "VP8L" and the length.
+        const WEBP: [u8; 34] = [
+            0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x0d, 0x00,
+            0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
+        // Pictures of the web often have the name of another kind.
+        for name in ["wide.webp", "wide.jpg"] {
+            let input = dir.path().join(name);
+            std::fs::write(&input, WEBP).unwrap();
+            assert_eq!(upright_size(&input), (2, 1));
+            let staged = stage_rotate(owned_input(&paths, &input, ItemKind::Image), 1).expect("stage rotate");
+            assert_eq!(staged.output().extension().unwrap(), "png");
+            assert!(std::fs::read(staged.output()).unwrap().starts_with(b"\x89PNG"));
+            assert_eq!(upright_size(staged.output()), (1, 2));
+        }
     }
 
     #[test]

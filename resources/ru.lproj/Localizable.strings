@@ -10,6 +10,12 @@
 	<string>%1$@ уже занято: %2$@. Нажмите другое сочетание.</string>
 	<key>%@ is already used by another app. Press another combination.</key>
 	<string>%@ уже занято другим приложением. Нажмите другое сочетание.</string>
+	<key>taken by another app</key>
+	<string>занято другим приложением</string>
+	<key>macOS refused this shortcut</key>
+	<string>macOS не приняла это сочетание</string>
+	<key>These actions have no shortcut now, because something else uses the usual one: %@.</key>
+	<string>Эти действия остались без клавиш, потому что их обычные сочетания заняты: %@.</string>
 	<key>%@ left</key>
 	<string>осталось %@</string>
 	<key>%@ subscribers</key>
@@ -24,14 +30,8 @@
 	<string>Для ссылок на видео нужны yt-dlp, ffmpeg и deno. Недостающие LiveWall установит через Homebrew.</string>
 	<key>%ld Minutes</key>
 	<string>%ld мин</string>
-	<key>%ld file(s) skipped: unsupported format. Use mp4/mov/m4v/webm/mkv, png/jpg/heic/webp or gif.</key>
-	<string>Пропущено файлов: %ld — формат не поддерживается. Подойдут mp4/mov/m4v/webm/mkv, png/jpg/heic/webp или gif.</string>
 	<key>%ld icon(s) · right-click to remove</key>
 	<string>Иконок: %ld · удалить — правый клик</string>
-	<key>%ld image(s) could not be added to My Icons.</key>
-	<string>Не удалось добавить в «Мои иконки» картинок: %ld.</string>
-	<key>%ld wallpaper(s) will move out of the folder and become visible to everyone.</key>
-	<string>Обои (%ld) выйдут из папки и станут видны всем.</string>
 	<key>About LiveWall</key>
 	<string>О LiveWall</string>
 	<key>Accent</key>
@@ -127,7 +127,7 @@
 	<key>The Lock Screen has its own wallpaper. Click to follow the desktop again.</key>
 	<string>На экране блокировки отдельные обои. Нажмите, чтобы он снова повторял рабочий стол.</string>
 	<key>Set on All Desktops of the Primary Display</key>
-	<string>Установить на все рабочие столы основного экрана</string>
+	<string>Поставить на все рабочие столы основного экрана</string>
 	<key>All Kinds</key>
 	<string>Все типы</string>
 	<key>All Wallpapers</key>
@@ -296,8 +296,6 @@
 	<string>Перейти в полноэкранный режим</string>
 	<key>Every</key>
 	<string>Каждые</string>
-	<key>Every %ld min</key>
-	<string>Каждые %ld мин</string>
 	<key>Export</key>
 	<string>Экспортировать</string>
 	<key>Export…</key>
@@ -404,14 +402,76 @@
 	<string>не удалось прочитать картинку</string>
 	<key>cannot open the image</key>
 	<string>не удалось открыть картинку</string>
+	<key>cannot save the rotated image</key>
+	<string>не удалось сохранить повёрнутую картинку</string>
 	<key>no such folder</key>
 	<string>этой папки уже нет</string>
+	<key>library is empty</key>
+	<string>библиотека пуста</string>
+	<key>Unlock the private folders in LiveWall first.</key>
+	<string>Сначала разблокируйте приватные папки в LiveWall.</string>
 	<key>no such item</key>
 	<string>этих обоев уже нет в библиотеке</string>
+	<key>“%@”</key>
+	<string>«%@»</string>
 	<key>cannot import file</key>
 	<string>не удалось скопировать файл</string>
+	<key>cannot decode media</key>
+	<string>файл не удалось прочитать</string>
+	<key>the import was interrupted</key>
+	<string>импорт прервался</string>
+	<key>the file ends too early</key>
+	<string>файл неполный</string>
+	<key>“%@” is missing</key>
+	<string>нет файла «%@»</string>
+	<key>“%@” is damaged</key>
+	<string>файл «%@» повреждён</string>
+	<key>cannot decode an image</key>
+	<string>одну из картинок не удалось прочитать</string>
+	<key>the graphics device failed</key>
+	<string>сбой видеокарты</string>
+	<key>not a Wallpaper Engine package</key>
+	<string>это не пакет Wallpaper Engine</string>
+	<key>Device not configured</key>
+	<string>диск отключён</string>
+	<key>Input/output error</key>
+	<string>ошибка чтения или записи</string>
+	<key>No space left on device</key>
+	<string>на диске нет места</string>
+	<key>No such file or directory</key>
+	<string>файл не найден</string>
+	<key>Operation not permitted</key>
+	<string>macOS этого не разрешает</string>
+	<key>Operation timed out</key>
+	<string>время ожидания вышло</string>
+	<key>Permission denied</key>
+	<string>нет доступа</string>
+	<key>Read-only file system</key>
+	<string>диск доступен только для чтения</string>
 	<key>the server answered with an error</key>
 	<string>сервер ответил ошибкой</string>
+	<key>cannot create a folder for the download</key>
+	<string>не удалось создать папку для загрузки</string>
+	<key>cannot start yt-dlp</key>
+	<string>не удалось запустить yt-dlp</string>
+	<key>yt-dlp failed</key>
+	<string>yt-dlp завершился с ошибкой</string>
+	<key>yt-dlp downloaded no video</key>
+	<string>yt-dlp не скачал видео</string>
+	<key>the tool download redirected to an untrusted address</key>
+	<string>сервер отправил на ненадёжный адрес</string>
+	<key>the tool server sent an unexpected file type</key>
+	<string>сервер прислал файл неожиданного типа</string>
+	<key>the tool archive exceeds the 64 MiB limit</key>
+	<string>архив больше 64 МБ</string>
+	<key>the tool download timed out</key>
+	<string>загрузка длилась слишком долго</string>
+	<key>the tool download connection was dropped</key>
+	<string>соединение прервалось</string>
+	<key>the tool server sent an empty archive</key>
+	<string>сервер прислал пустой архив</string>
+	<key>Steam sent a page LiveWall can’t read</key>
+	<string>Steam прислал страницу, которую LiveWall не может прочитать</string>
 	<key>the files of this wallpaper have changed or cannot be read</key>
 	<string>файлы этих обоев изменились или не читаются</string>
 	<key>Paste a link that begins with http:// or https://.</key>
@@ -422,6 +482,8 @@
 	<string>Сначала оптимизируйте эти обои.</string>
 	<key>cannot start ffmpeg</key>
 	<string>не удалось запустить ffmpeg</string>
+	<key>ffmpeg failed</key>
+	<string>ffmpeg завершился с ошибкой</string>
 	<key>cannot decode a GIF frame</key>
 	<string>не удалось прочитать кадр GIF</string>
 	<key>cannot open the GIF</key>
@@ -440,6 +502,14 @@
 	<string>это видео не удалось преобразовать</string>
 	<key>cannot copy this video</key>
 	<string>это видео не удалось скопировать</string>
+	<key>cannot copy the sound of this video</key>
+	<string>звук этого видео не удалось скопировать</string>
+	<key>cannot draw the frames of the video</key>
+	<string>кадры видео не удалось нарисовать</string>
+	<key>the video encoder is not available</key>
+	<string>кодировщик видео недоступен</string>
+	<key>the conversion was interrupted</key>
+	<string>преобразование прервалось</string>
 	<key>This Mac cannot play the file as it is. Optimize the wallpaper first, or check that the file still exists.</key>
 	<string>Этот Mac не может показать файл как есть. Сначала оптимизируйте обои или проверьте, на месте ли файл.</string>
 	<key>Couldn’t optimize this wallpaper: %@</key>
@@ -464,6 +534,10 @@
 	<string>это набор настроек — добавьте его вместе с обоями, к которым он относится</string>
 	<key>its page is missing</key>
 	<string>в них нет самой страницы</string>
+	<key>its file could not be loaded</key>
+	<string>их файл не удалось загрузить</string>
+	<key>the video is missing or damaged</key>
+	<string>видео не найдено или повреждено</string>
 	<key>Keys</key>
 	<string>Клавиши</string>
 	<key>LiveWall can’t show this wallpaper: it was removed, or it is a Windows app.</key>
@@ -527,7 +601,7 @@
 	<key>Match Toolbar</key>
 	<string>Как в панели</string>
 	<key>Mature Content</key>
-	<string>Контент для взрослых</string>
+	<string>Материалы для взрослых</string>
 	<key>Merging video and audio…</key>
 	<string>Соединяю видео и звук…</string>
 	<key>Minimize</key>
@@ -835,7 +909,9 @@
 	<key>Theme</key>
 	<string>Тема</string>
 	<key>They become public.</key>
-	<string>Они станут общедоступными.</string>
+	<string>Они перестанут быть приватными.</string>
+	<key>It becomes public.</key>
+	<string>Они перестанут быть приватными.</string>
 	<key>This folder has no Wallpaper Engine files. Choose the “wallpaper_engine” folder.</key>
 	<string>В этой папке нет файлов Wallpaper Engine. Выберите папку «wallpaper_engine».</string>
 	<key>This Mac’s chip can’t decode AV1 video: %@.</key>
@@ -870,7 +946,7 @@
 	<string>Разблокировать приватные папки…</string>
 	<key>Unlock private folders to move a wallpaper into a private folder</key>
 	<string>Разблокируйте приватные папки, чтобы перенести в них обои</string>
-	<key>Unlock private wallpaper folders</key>
+	<key>unlock private wallpaper folders</key>
 	<string>разблокировать приватные папки с обоями</string>
 	<key>Unmute</key>
 	<string>Включить звук</string>
@@ -894,6 +970,10 @@
 	<string>Видео</string>
 	<key>View</key>
 	<string>Вид</string>
+	<key>as Grid</key>
+	<string>Сеткой</string>
+	<key>as List</key>
+	<string>Списком</string>
 	<key>Violet</key>
 	<string>Фиолетовый</string>
 	<key>Volume</key>
@@ -968,6 +1048,8 @@
 	<string>в файле нет стилей</string>
 	<key>the file is not a LiveWall style</key>
 	<string>это не файл стиля LiveWall</string>
+	<key>“%@” is not a #RRGGBB color</key>
+	<string>«%@» — это не цвет вида #RRGGBB</string>
 	<key>this wallpaper is being converted</key>
 	<string>эти обои сейчас конвертируются</string>
 	<key>turns must be 1, 2 or 3</key>
@@ -1056,7 +1138,7 @@
 	<string>Загрузка предпросмотра…</string>
 	<key>Preview unavailable</key>
 	<string>Предпросмотр недоступен</string>
-	<key>Steam couldn't complete this Workshop request. Try again.</key>
+	<key>Steam couldn’t complete this Workshop request. Try again.</key>
 	<string>Steam не удалось выполнить запрос к Мастерской. Попробуйте ещё раз.</string>
 	<key>No wallpapers</key>
 	<string>Нет обоев</string>
@@ -1093,15 +1175,15 @@
 	<key>Nothing found. Try different words or filters.</key>
 	<string>Ничего не найдено. Попробуйте другие слова или фильтры.</string>
 	<key>Public download folder</key>
-	<string>Общая папка для загрузки</string>
+	<string>Неприватная папка для загрузки</string>
 	<key>Workshop downloads can only be saved to public folders.</key>
-	<string>Обои из Мастерской можно загружать только в общие папки.</string>
+	<string>Обои из Мастерской можно загружать только в неприватные папки.</string>
 	<key>Workshop downloads can only go into public folders.</key>
-	<string>Обои из Мастерской можно загружать только в общие папки.</string>
+	<string>Обои из Мастерской можно загружать только в неприватные папки.</string>
 	<key>Workshop download already queued for a different folder.</key>
 	<string>Эти обои уже поставлены в очередь загрузки в другую папку.</string>
-	<key>Cannot save Workshop wallpaper: {error}</key>
-	<string>Не удалось сохранить обои из Мастерской: {error}</string>
+	<key>cannot save the wallpaper</key>
+	<string>не удалось сохранить обои</string>
 	<key>Import destination changed; try again.</key>
 	<string>Место импорта изменилось. Повторите попытку.</string>
 	<key>15 Minutes</key>
@@ -1146,6 +1228,10 @@
 	<string>Обновления приложения</string>
 	<key>Updates are not configured for this build.</key>
 	<string>В этой сборке обновления не настроены.</string>
+	<key>Move LiveWall to the Applications folder to get updates.</key>
+	<string>Чтобы получать обновления, переместите LiveWall в папку «Программы».</string>
+	<key>Update LiveWall from the account that installed it.</key>
+	<string>Обновлять LiveWall нужно из учётной записи, в которой он установлен.</string>
 	<key>The updater is busy.</key>
 	<string>Уже выполняется проверка или обновление.</string>
 	<key>Install updates only after confirmation.</key>
@@ -1257,7 +1343,7 @@
 	<key>Screen lock and display sleep still stop playback.</key>
 	<string>Блокировка экрана и сон дисплея всегда останавливают воспроизведение.</string>
 	<key>Show Mature Workshop Results</key>
-	<string>Показывать материалы 18+ в Мастерской</string>
+	<string>Показывать материалы для взрослых в Мастерской</string>
 	<key>Simple Fade</key>
 	<string>Простое растворение</string>
 	<key>Steam Workshop</key>
@@ -1359,7 +1445,7 @@
 	<key>Each part lasts until the next one starts, the last one until midnight.</key>
 	<string>Каждая часть длится до начала следующей, последняя до полуночи.</string>
 	<key>Enable mature Workshop results in Settings first.</key>
-	<string>Сначала разрешите материалы для взрослых в настройках Мастерской.</string>
+	<string>Сначала включите показ материалов для взрослых в настройках Мастерской.</string>
 	<key>Enter a transition duration from 0 to 3600000 milliseconds.</key>
 	<string>Введите длительность перехода от 0 до 3600000 миллисекунд.</string>
 	<key>Enter a time between the starts of the parts before and after, for example 07:30.</key>
@@ -1376,16 +1462,16 @@
 	<string>Пт</string>
 	<key>Friday</key>
 	<string>Пятница</string>
-	<key>Import source changed; try again.</key>
-	<string>Источник импорта изменился. Повторите попытку.</string>
+	<key>The file changed while it was being added. Try again.</key>
+	<string>Файл изменился во время добавления. Попробуйте ещё раз.</string>
 	<key>Invalid playlist shortcut.</key>
 	<string>Недопустимое сочетание клавиш плейлиста.</string>
 	<key>Invalid schedule slot ID.</key>
 	<string>Недопустимый идентификатор сегмента расписания.</string>
 	<key>Left</key>
 	<string>Слева</string>
-	<key>LiveWall storage cannot be imported again. Use the existing wallpaper instead.</key>
-	<string>Данные хранилища LiveWall нельзя импортировать повторно. Используйте существующие обои.</string>
+	<key>This file is already in the library of LiveWall.</key>
+	<string>Этот файл уже лежит в библиотеке LiveWall.</string>
 	<key>Milliseconds</key>
 	<string>Миллисекунды</string>
 	<key>Mon</key>
@@ -1476,56 +1562,52 @@
 	<string>Ср</string>
 	<key>Wednesday</key>
 	<string>Среда</string>
-	<key>Storage state changed. Review the current plan again.</key>
-	<string>Состояние хранилища изменилось. Проверьте текущий план снова.</string>
-	<key>Unlock private folders before moving storage.</key>
-	<string>Перед переносом хранилища разблокируйте приватные папки.</string>
-	<key>%@ bytes</key>
-	<string>%@ байт</string>
-	<key>New storage: %@</key>
-	<string>Новое хранилище: %@</string>
+	<key>The library has changed in the meantime. Choose the folder again.</key>
+	<string>Библиотека за это время изменилась. Выберите папку заново.</string>
+	<key>New folder: %@</key>
+	<string>Новая папка: %@</string>
 	<key>Files to move: %@</key>
 	<string>Объём файлов: %@</string>
 	<key>Available space: %@</key>
 	<string>Свободное место: %@</string>
-	<key>Old storage retained as a backup: %@</key>
-	<string>Старое хранилище останется резервной копией: %@</string>
-	<key>Choose a destination to review the move. No files change until confirmation.</key>
-	<string>Выберите назначение, чтобы проверить план переноса. Без подтверждения файлы не изменятся.</string>
-	<key>Checking storage and available space…</key>
-	<string>Проверка хранилища и свободного места…</string>
+	<key>The old folder stays as a backup: %@</key>
+	<string>Старая папка останется резервной копией: %@</string>
+	<key>Choose a folder or a disk. LiveWall shows its plan first and moves nothing until you confirm.</key>
+	<string>Выберите папку или диск. LiveWall сначала покажет план и ничего не перенесёт без вашего согласия.</string>
+	<key>Checking the files and the free space…</key>
+	<string>Проверка файлов и свободного места…</string>
 	<key>Moving files…</key>
 	<string>Перенос файлов…</string>
 	<key>Moving files: %@ of %@</key>
 	<string>Перенос файлов: %@ из %@</string>
-	<key>Storage move cancelled. Original storage is unchanged.</key>
-	<string>Перенос отменён. Исходное хранилище не изменилось.</string>
-	<key>Storage move failed. Original storage is retained.</key>
-	<string>Не удалось перенести хранилище. Исходное хранилище сохранено.</string>
-	<key>Storage move failed: %@</key>
-	<string>Не удалось перенести хранилище: %@</string>
-	<key>Storage move completed. Quit and reopen LiveWall to finish. Old storage is retained as a backup.</key>
-	<string>Перенос завершён. Закройте и снова откройте LiveWall. Старое хранилище сохранено как резервная копия.</string>
-	<key>Storage needs recovery. Reconnect the storage volume if disconnected and reopen LiveWall. Do not delete the old storage.</key>
-	<string>Хранилище требует восстановления. Если том отключён, подключите его и снова откройте LiveWall. Не удаляйте старое хранилище.</string>
-	<key>Storage status is unavailable.</key>
-	<string>Состояние хранилища недоступно.</string>
+	<key>The move was canceled. The library stays where it was.</key>
+	<string>Перенос отменён. Библиотека осталась на прежнем месте.</string>
+	<key>The library could not be moved. It stays where it was.</key>
+	<string>Не удалось перенести библиотеку. Она осталась на прежнем месте.</string>
+	<key>The library was not moved. %@</key>
+	<string>Библиотека не перенесена. %@</string>
+	<key>The library is in its new folder. Quit and reopen LiveWall to finish. The old folder stays as a backup.</key>
+	<string>Библиотека уже в новой папке. Закройте и снова откройте LiveWall, чтобы завершить перенос. Старая папка останется резервной копией.</string>
+	<key>LiveWall cannot use the library now. Connect its disk if it is missing, then quit and reopen LiveWall. Do not delete the old folder.</key>
+	<string>LiveWall сейчас не может работать с библиотекой. Если её диск отключён, подключите его, затем закройте и снова откройте LiveWall. Старую папку не удаляйте.</string>
+	<key>The state of the library is unknown.</key>
+	<string>Состояние библиотеки неизвестно.</string>
 	<key>Review &amp; Move…</key>
 	<string>Проверить и перенести…</string>
 	<key>Cancel Move</key>
 	<string>Отменить перенос</string>
-	<key>Choose the parent folder. LiveWall creates a new dedicated storage folder only after confirmation.</key>
-	<string>Выберите родительскую папку. LiveWall создаст отдельную папку хранилища только после подтверждения.</string>
+	<key>Choose where to keep the library. After you confirm, LiveWall makes a folder of its own there.</key>
+	<string>Выберите, где хранить библиотеку. После подтверждения LiveWall создаст там свою папку.</string>
 	<key>Move LiveWall Library?</key>
 	<string>Перенести библиотеку LiveWall?</string>
-	<key>Keep the old storage as a backup. LiveWall must be reopened after the move.</key>
-	<string>Сохраните старое хранилище как резервную копию. После переноса потребуется снова открыть LiveWall.</string>
+	<key>After the move, quit and reopen LiveWall.</key>
+	<string>После переноса закройте и снова откройте LiveWall.</string>
 	<key>Move Library</key>
 	<string>Перенести библиотеку</string>
 	<key>Quit and reopen LiveWall?</key>
 	<string>Закрыть и снова открыть LiveWall?</string>
-	<key>Open LiveWall again to finish moving storage. Keep the old storage as a backup.</key>
-	<string>Снова откройте LiveWall, чтобы завершить перенос. Сохраните старое хранилище как резервную копию.</string>
+	<key>Open LiveWall again to finish the move. The old folder stays as a backup.</key>
+	<string>Снова откройте LiveWall, чтобы завершить перенос. Старая папка останется резервной копией.</string>
 	<key>Linked file</key>
 	<string>Файл по ссылке</string>
 	<key>Checking original…</key>
@@ -1556,10 +1638,10 @@
 	<string>Файл обоев пропал, или его нельзя безопасно перенести.</string>
 	<key>This is the preview of the author. Enter a time from 0 to 116 seconds and generate a picture of the scene itself.</key>
 	<string>Пока показана картинка автора. Введите время от 0 до 116 секунд и создайте кадр самой сцены.</string>
-	<key>Cannot prepare or verify the new library storage. The original library remains intact.</key>
-	<string>Не удалось подготовить или проверить новое хранилище. Исходная библиотека не изменена.</string>
-	<key>Choose an existing folder outside LiveWall storage.</key>
-	<string>Выберите существующую папку вне хранилища LiveWall.</string>
+	<key>The new folder could not be prepared or checked. The library stays where it was.</key>
+	<string>Не удалось подготовить или проверить новую папку. Библиотека осталась на прежнем месте.</string>
+	<key>Choose an existing folder outside the library of LiveWall.</key>
+	<string>Выберите существующую папку вне библиотеки LiveWall.</string>
 	<key>Could not generate the scene still. Try again.</key>
 	<string>Не удалось создать кадр сцены. Повторите попытку.</string>
 	<key>Could not sample GIF frames. The first frame can still be used.</key>
@@ -1575,13 +1657,11 @@
 	<key>Enter a scene time from 0 to 116 seconds.</key>
 	<string>Введите время сцены от 0 до 116 секунд.</string>
 	<key>Frame at %@</key>
-	<string>Кадр в %@</string>
+	<string>Кадр на %@</string>
 	<key>Generate Still</key>
 	<string>Создать кадр</string>
 	<key>Generating scene still…</key>
 	<string>Создание кадра сцены…</string>
-	<key>Library storage changed; plan the move again.</key>
-	<string>Хранилище библиотеки изменилось. Составьте план переноса заново.</string>
 	<key>Copy the file into LiveWall before optimizing the wallpaper.</key>
 	<string>Перед оптимизацией обоев скопируйте файл в LiveWall.</string>
 	<key>Copy the file into LiveWall before rotating the wallpaper.</key>
@@ -1590,8 +1670,14 @@
 	<string>Перед переносом обоев в приватную папку скопируйте файл в LiveWall.</string>
 	<key>This wallpaper has no settings of its own</key>
 	<string>У этих обоев нет своих настроек</string>
-	<key>Not enough free space to copy the library and retain the original.</key>
-	<string>Недостаточно места для копии библиотеки с сохранением оригинала.</string>
+	<key>There is not enough free space for a copy of the library.</key>
+	<string>Там не хватает свободного места для копии библиотеки.</string>
+	<key>LiveWall cannot write to this folder. Choose another one.</key>
+	<string>LiveWall не может записывать в эту папку. Выберите другую.</string>
+	<key>The library can only be on a disk formatted as APFS or Mac OS Extended, not on a network drive. Choose another folder.</key>
+	<string>Библиотека может лежать только на диске в формате APFS или Mac OS Extended, но не на сетевом. Выберите другую папку.</string>
+	<key>The library is already in this folder.</key>
+	<string>Библиотека уже лежит в этой папке.</string>
 	<key>Preview frame</key>
 	<string>Предпросмотр кадра</string>
 	<key>Preview image</key>
@@ -1600,6 +1686,10 @@
 	<string>Исходный файл пропал или изменился. Выберите его заново: «Указать файл…».</string>
 	<key>Only images, GIFs and videos can be linked. Turn on “Copy Added Files into Library” for everything else.</key>
 	<string>По ссылке можно добавить только картинки, GIF и видео. Для остального включите «Копировать файлы в библиотеку».</string>
+	<key>This file can’t be linked. Turn on “Copy Added Files into Library”.</key>
+	<string>Этот файл нельзя добавить по ссылке. Включите «Копировать файлы в библиотеку».</string>
+	<key>Files on network drives can’t be linked. Turn on “Copy Added Files into Library”.</key>
+	<string>Файлы с сетевых дисков нельзя добавить по ссылке. Включите «Копировать файлы в библиотеку».</string>
 	<key>Reset Wallpaper Settings</key>
 	<string>Сбросить настройки обоев</string>
 	<key>Sampling GIF frames…</key>
@@ -1613,13 +1703,11 @@
 	<key>Click a part of the day to change it</key>
 	<string>Нажмите на часть дня, чтобы изменить её</string>
 	<key>Still at %@</key>
-	<string>Кадр в %@</string>
+	<string>Кадр на %@</string>
 	<key>Still ready</key>
 	<string>Кадр готов</string>
-	<key>Storage migration cancelled. The original library remains intact.</key>
-	<string>Перенос хранилища отменён. Исходная библиотека не изменена.</string>
-	<key>Storage migration is in progress.</key>
-	<string>Перенос хранилища уже выполняется.</string>
+	<key>The library is being moved.</key>
+	<string>Библиотека переносится.</string>
 	<key>The library is too large to be moved.</key>
 	<string>Библиотека слишком велика для переноса.</string>
 	<key>Video frame selection is unavailable for this wallpaper.</key>
@@ -1644,8 +1732,8 @@
 	<string>Не удалось прочитать авторские параметры.</string>
 	<key>Cannot save imported image.</key>
 	<string>Не удалось сохранить импортированное изображение.</string>
-	<key>Cannot save the current library; no migration started.</key>
-	<string>Не удалось сохранить текущую библиотеку. Перенос не начат.</string>
+	<key>The library could not be saved, so it was not moved.</key>
+	<string>Не удалось сохранить библиотеку, поэтому она не перенесена.</string>
 	<key>Cannot save the imported image.</key>
 	<string>Не удалось сохранить импортированное изображение.</string>
 	<key>Cannot save the updated library.</key>
@@ -1668,7 +1756,7 @@
 	<string>Импорт изображения…</string>
 	<key>Another copy of LiveWall has taken over the library. Quit and reopen LiveWall.</key>
 	<string>Библиотеку заняла другая копия LiveWall. Закройте и снова откройте LiveWall.</string>
-	<key>Lock screen selection changed; import cancelled.</key>
+	<key>Lock Screen selection changed; import canceled.</key>
 	<string>Обои экрана блокировки изменились. Импорт отменён.</string>
 	<key>Copy the file into LiveWall before changing the wallpaper or moving it into a private folder.</key>
 	<string>Перед изменением обоев или переносом в приватную папку скопируйте файл в LiveWall.</string>
@@ -1676,44 +1764,40 @@
 	<string>Отменять нечего: перенос не идёт.</string>
 	<key>No wallpaper was saved.</key>
 	<string>Обои не были сохранены.</string>
-	<key>Review the storage plan and confirm the move.</key>
-	<string>Проверьте план переноса хранилища и подтвердите перемещение.</string>
+	<key>Check the plan and confirm the move.</key>
+	<string>Проверьте план и подтвердите перенос.</string>
 	<key>Select a valid frame within the wallpaper duration.</key>
 	<string>Выберите допустимый кадр в пределах длительности обоев.</string>
 	<key>Select one file of the same wallpaper type.</key>
 	<string>Выберите один файл того же типа обоев.</string>
 	<key>The move could not be finished. Quit and reopen LiveWall. Both folders with the files are still there.</key>
 	<string>Не удалось завершить перенос. Закройте и снова откройте LiveWall. Обе папки с файлами на месте.</string>
-	<key>Storage copying was interrupted; the original library was retained.</key>
-	<string>Копирование хранилища прервано. Исходная библиотека сохранена.</string>
-	<key>Storage migration cancelled; the original library was retained.</key>
-	<string>Перенос хранилища отменён. Исходная библиотека сохранена.</string>
-	<key>Storage migration failed.</key>
-	<string>Не удалось перенести хранилище.</string>
-	<key>Storage migration is in progress or requires restarting LiveWall.</key>
-	<string>Перенос хранилища выполняется или требует перезапуска LiveWall.</string>
-	<key>Storage operation is unavailable while private folders are locked.</key>
-	<string>Операция с хранилищем недоступна, пока приватные папки заблокированы.</string>
+	<key>Copying was interrupted. The library stays where it was.</key>
+	<string>Копирование прервано. Библиотека осталась на прежнем месте.</string>
+	<key>The library could not be moved.</key>
+	<string>Не удалось перенести библиотеку.</string>
+	<key>The library cannot be changed now. Wait until it has been moved, or quit and reopen LiveWall.</key>
+	<string>Сейчас библиотеку нельзя менять. Дождитесь конца переноса или закройте и снова откройте LiveWall.</string>
 	<key>The library is in use. Try again.</key>
 	<string>Библиотека занята. Попробуйте ещё раз.</string>
-	<key>Storage plan closed because private folders locked.</key>
-	<string>План переноса закрыт из-за блокировки приватных папок.</string>
-	<key>Storage planning was interrupted.</key>
-	<string>Подготовка плана переноса прервана.</string>
+	<key>The plan was closed because the private folders were locked.</key>
+	<string>План переноса закрыт: приватные папки заблокировались.</string>
+	<key>The check was interrupted. Try again.</key>
+	<string>Проверка прервана. Попробуйте ещё раз.</string>
 	<key>The new folder could not be checked. The library stays where it was.</key>
 	<string>Не удалось проверить новую папку. Библиотека осталась на прежнем месте.</string>
 	<key>The selected file is not a supported playable source.</key>
 	<string>Выбранный файл не поддерживается для воспроизведения.</string>
-	<key>The storage plan expired or the library changed. Review a new plan.</key>
-	<string>Срок плана переноса истёк или библиотека изменилась. Проверьте новый план.</string>
+	<key>The library has changed in the meantime, or the plan is too old. Choose the folder again.</key>
+	<string>Библиотека за это время изменилась, или план устарел. Выберите папку заново.</string>
 	<key>The file of this wallpaper is already in LiveWall.</key>
 	<string>Файл этих обоев уже в LiveWall.</string>
 	<key>Unavailable</key>
 	<string>Недоступно</string>
 	<key>Unlock private folders before moving the library.</key>
 	<string>Разблокируйте приватные папки перед переносом библиотеки.</string>
-	<key>Wait for imports, downloads, conversion, and previews to finish before moving storage.</key>
-	<string>Перед переносом хранилища дождитесь завершения импорта, загрузок, преобразования и предпросмотра.</string>
+	<key>Wait until imports, downloads, conversions and previews are finished, then move the library.</key>
+	<string>Дождитесь окончания импорта, загрузок, преобразования и предпросмотра, затем перенесите библиотеку.</string>
 	<key>Wallpaper changed; choose the frame again.</key>
 	<string>Обои изменились. Выберите кадр заново.</string>
 	<key>Wallpaper changed; try again.</key>
@@ -1838,8 +1922,8 @@
 	<string>Готово к обновлению.</string>
 	<key>Save your changes before installing an update.</key>
 	<string>Сохраните изменения перед установкой обновления.</string>
-	<key>Resolve storage recovery before installing an update.</key>
-	<string>Завершите восстановление хранилища перед установкой обновления.</string>
+	<key>Quit and reopen LiveWall before installing an update.</key>
+	<string>Перед установкой обновления закройте и снова откройте LiveWall.</string>
 	<key>Finish active operations before installing an update.</key>
 	<string>Дождитесь завершения активных операций перед установкой обновления.</string>
 	<key>LiveWall is installing an update and will reopen by itself. If this takes longer than a minute, quit and reopen LiveWall.</key>
@@ -1850,7 +1934,7 @@
 	<string>Готово к установке</string>
 	<key>The update is downloaded and checked. LiveWall will reopen by itself.</key>
 	<string>Обновление скачано и проверено. LiveWall сам откроется снова.</string>
-	<key>An earlier update was cancelled. Check for updates again to install it.</key>
+	<key>An earlier update was canceled. Check for updates again to install it.</key>
 	<string>Прошлое обновление отменено. Чтобы установить его, проверьте обновления ещё раз.</string>
 	<key>The update could not be verified. Try again later.</key>
 	<string>Не удалось проверить обновление. Попробуйте позже.</string>
@@ -2028,8 +2112,8 @@
 	<string>LiveWall запущен с настройками по умолчанию. Повреждённый файл сохранён как «%@».</string>
 	<key>Missing files will not be copied. Their library entries will be kept: %@</key>
 	<string>Эти файлы не найдены и не будут скопированы. Записи в библиотеке сохранятся: %@</string>
-	<key>Cannot save the new library. The original library remains intact.</key>
-	<string>Не удалось сохранить новую библиотеку. Исходная библиотека осталась без изменений.</string>
+	<key>The library could not be saved in its new place. It stays where it was.</key>
+	<string>Не удалось сохранить библиотеку на новом месте. Она осталась на прежнем.</string>
 	<key>Files not found. Library entries were moved without their files: %@</key>
 	<string>Файлы не найдены. Записи в библиотеке перемещены без файлов: %@</string>
 	<key>Waiting for a connected display</key>
@@ -2045,7 +2129,7 @@
 	<key>1 Hour</key>
 	<string>1 час</string>
 	<key>Choose a public playlist or import into a folder first.</key>
-	<string>Выберите открытый плейлист или сначала добавьте файлы в папку.</string>
+	<string>Выберите неприватный плейлист или сначала добавьте файлы в папку.</string>
 	<key>Download the wallpaper to the library first, then add it to the playlist.</key>
 	<string>Сначала скачайте обои в библиотеку, затем добавьте их в плейлист.</string>
 	<key>Files were added to the library. The playlist changed.</key>

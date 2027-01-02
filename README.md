@@ -102,10 +102,10 @@ cd LiveWall
   and why not. A video that stays paused is replaced by its last frame and frees its memory. On battery the wallpaper
   keeps playing.
 - **Private folders:** their wallpapers disappear from the library and the menu bar until you unlock them with Touch ID
-  or your password. They lock again when the screen locks, the display sleeps, after some time without input, or with
-  ⌃⌥⌘X, and can be hidden entirely while locked. A private wallpaper that is on the desktop stays there, unless **Settings →
-  Privacy → Take Private Wallpapers off the Desktop** is on. This is against casual glances: the files are not
-  encrypted.
+  or your password. They lock again when the screen locks, the display sleeps, another display connects, or with ⌃⌥⌘X,
+  and if you like after some time without input. They can be hidden entirely while locked. A private wallpaper that is
+  on the desktop stays there, unless **Settings → Privacy → Take Private Wallpapers off the Desktop** is on. This is
+  against casual glances: the files are not encrypted.
 - **Menu bar and Dock:** a menu bar item, and LiveWall can open at login. The Dock icon shows only while a window of
   LiveWall is open; turn off **Settings → General → Show in Dock** to keep LiveWall in the menu bar only.
 - **Appearance:** light, dark or system, six color themes and your own accent color. Save your own styles, and import
@@ -218,10 +218,11 @@ the inspector and choose it again. Rotating, optimizing and private folders need
 one, and the original stays where it is. Scenes and web wallpapers are always copied, and downloads are always kept by
 LiveWall. Removing a linked wallpaper removes it from the library only.
 
-**Another folder or disk.** **Settings → General → Library → Location → Change…** moves the library. Choose a folder;
-LiveWall makes a new folder in it, shows how much will be copied and how much space there is, and starts after you
-confirm. Unlock private folders first. Quit and reopen LiveWall when it is done. The old files stay as a backup until
-you delete them yourself. If the disk is missing later, connect it and open LiveWall again.
+**Another folder or disk.** **Settings → General → Library → Location → Change…** moves the library. Choose a folder on
+a disk formatted as APFS or Mac OS Extended; exFAT, FAT and network drives are not suitable. LiveWall makes a new folder
+in it, shows how much will be copied and how much space there is, and starts after you confirm. Unlock private folders
+first. Quit and reopen LiveWall when it is done. The old files stay as a backup until you delete them yourself. If the
+disk is missing later, connect it and open LiveWall again.
 
 **Going back to an older version.** LiveWall 2.3.0 and older do not know linked files, a moved library and wallpapers of
 single displays. They could change your original files and lose these choices. Copy all linked files into LiveWall and
@@ -229,7 +230,7 @@ make a backup of the data folder before you open such a version.
 
 ## Command line
 
-`lwctl` is inside the app. Link it somewhere on your `PATH` if you like:
+`lwctl` is inside the app. Link it somewhere on your `PATH` if you like (the app may also be in `~/Applications`):
 
 ```bash
 ln -s /Applications/LiveWall.app/Contents/MacOS/lwctl /usr/local/bin/lwctl
@@ -267,6 +268,8 @@ download URL [--consent] [--no-wait]  download-status ID  download-cancel ID  do
 optimize ID  optimize-status ID  optimize-cancel ID
 ```
 
+`--mature` needs **Settings → Playback → Show Mature Workshop Results**.
+
 `apply`, `apply-both`, `next`, `previous`, `random` and `playlist create|update` take a transition:
 
 ```
@@ -285,10 +288,11 @@ lwctl settings set '{"transition":{"kind":"grow","pos":"bottom-left"}}'
 ```
 
 **Playlists.** `playlist create NAME` and `playlist update ID` take `--item ID` (again for every wallpaper, in their
-order), `--schedule timer|manual|JSON`, `--interval-minutes N`, `--shuffle`, `--auto-rotate BOOL`,
-`--wait-video-end BOOL`, `--change-while-paused BOOL`, `--start-first BOOL` and `--hotkey ctrl+opt+1`. `update` also has
-`--clear-items`, `--clear-hotkey`, `--clear-transition`, and `--expected-revision N`, which changes nothing if the
-playlist was changed in the meantime. The IDs are in `library list` and `playlist list`. Schedules as JSON:
+order), `--schedule timer|manual|JSON`, `--interval-minutes N`, `--shuffle` (`--shuffle BOOL` for `update`),
+`--auto-rotate BOOL`, `--wait-video-end BOOL`, `--change-while-paused BOOL`, `--start-first BOOL` and
+`--hotkey ctrl+opt+1`. `update` also has `--name NAME`, `--clear-items`, `--clear-hotkey`, `--clear-transition`, and
+`--expected-revision N`, which changes nothing if the playlist was changed in the meantime. The IDs are in
+`library list` and `playlist list`. Schedules as JSON:
 
 - a day: `{"kind":"daily","slots":[{"id":"SLOT_UUID","start-minute":0,"item":"ITEM_UUID"}]}`, with a different UUID for
   every part and rising start minutes from 0 to 1439,
@@ -328,9 +332,10 @@ and goes when you remove the wallpaper.
 
 ## Uninstall
 
-Quit LiveWall from the menu bar: your own desktop pictures come back. Then move `/Applications/LiveWall.app` to the
-Trash. To remove your wallpapers and settings too, delete `~/Library/Application Support/LiveWall` and
-`~/Library/WebKit/io.github.belhetile.livewall`, and the folder named `LiveWall Library-…` if you have moved the library.
+Quit LiveWall from the menu bar: your own desktop pictures come back. Then move `LiveWall.app` from `/Applications` (or
+`~/Applications`) to the Trash. To remove your wallpapers and settings too, delete
+`~/Library/Application Support/LiveWall` and `~/Library/WebKit/io.github.belhetile.livewall`, and the folder named
+`LiveWall Library-…` if you have moved the library.
 
 ## License
 

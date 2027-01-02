@@ -201,13 +201,13 @@ impl DeskView {
         art.setCornerRadius(radius);
         art.setMasksToBounds(true);
         art.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-        art.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+        widgets::fill(mtm, &art, &NSColor::quaternaryLabelColor());
         art.setBorderWidth(0.5);
-        art.setBorderColor(Some(&widgets::cg(mtm, &theme.hairline)));
+        widgets::border(mtm, &art, &theme.hairline);
         let ring = CALayer::new();
         ring.setCornerRadius(radius + 4.0);
         ring.setBorderWidth(3.0);
-        ring.setBorderColor(Some(&widgets::cg(mtm, &theme.accent)));
+        widgets::border(mtm, &ring, &theme.accent);
         ring.setOpacity(0.0);
         let size = if large { 14.0 } else { 11.0 };
         let name = widgets::raw_label(mtm, &title(target), size, &Weight::Semibold, &NSColor::labelColor());
@@ -337,7 +337,7 @@ impl DeskView {
     }
 
     fn paint(&self, theme: &Theme) {
-        self.ivars().ring.setBorderColor(Some(&widgets::cg(self.mtm(), &theme.accent)));
+        widgets::border(self.mtm(), &self.ivars().ring, &theme.accent);
     }
 }
 

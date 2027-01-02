@@ -16,14 +16,15 @@ use objc2_app_kit::{
 use proto::{Request, ResponseBody};
 use serde::Deserialize;
 
+use super::state::size_text;
 use super::{UI, dialogs, view, widgets};
 use crate::app::{self, App};
 use crate::i18n::{text, tr, trf};
 use crate::model::{Availability, ItemId, MediaStorage};
 
-const CHANGED: &str = "Storage state changed. Review the current plan again.";
+const CHANGED: &str = "The library has changed in the meantime. Choose the folder again.";
 const REFERENCE_CHANGED: &str = "The wallpaper changed or is no longer available. Try again.";
-const PRIVATE_LOCKED: &str = "Unlock private folders before moving storage.";
+const PRIVATE_LOCKED: &str = "Unlock private folders before moving the library.";
 const DOWNGRADE: &str = "LiveWall 2.3.0 and older do not know linked files or a moved library, and could change your original files. Before you go back to such a version, copy all linked files into LiveWall.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -104,16 +105,12 @@ fn cancellable(status: &Status) -> Option<&str> {
         .flatten()
 }
 
-fn bytes(value: u64) -> String {
-    trf("%@ bytes", &[text(value.to_string())])
-}
-
 fn plan_summary(plan: &Plan) -> String {
     let mut lines = vec![
-        trf("New storage: %@", &[text(&plan.target)]),
-        trf("Files to move: %@", &[text(bytes(plan.bytes))]),
-        trf("Available space: %@", &[text(bytes(plan.free_bytes))]),
-        trf("Old storage retained as a backup: %@", &[text(&plan.old_root)]),
+        trf("New folder: %@", &[text(&plan.target)]),
+        trf("Files to move: %@", &[text(size_text(plan.bytes))]),
+        trf("Available space: %@", &[text(size_text(plan.free_bytes))]),
+        trf("The old folder stays as a backup: %@", &[text(&plan.old_root)]),
     ];
     if !plan.missing.is_empty() {
         lines.push(trf(
@@ -127,30 +124,33 @@ fn plan_summary(plan: &Plan) -> String {
 fn status_text(state: &Status, allowed: bool) -> String {
     match state.phase {
         Phase::Idle => tr(if allowed {
-            "Choose a destination to review the move. No files change until confirmation."
+            "Choose a folder or a disk. LiveWall shows its plan first and moves nothing until you confirm."
         } else {
             PRIVATE_LOCKED
         }),
-        Phase::Planning => tr("Checking storage and available space…"),
+        Phase::Planning => tr("Checking the files and the free space…"),
         Phase::Ready => {
             ready(state, allowed).map_or_else(|| tr(if allowed { CHANGED } else { PRIVATE_LOCKED }), plan_summary)
         }
         Phase::Copying => state.progress.as_ref().filter(|_| allowed).map_or_else(
             || tr("Moving files…"),
-            |progress| trf("Moving files: %@ of %@", &[text(bytes(progress.bytes)), text(bytes(progress.bytes_total))]),
+            |progress| {
+                let (moved, total) = (size_text(progress.bytes), size_text(progress.bytes_total));
+                trf("Moving files: %@ of %@", &[text(moved), text(total)])
+            },
         ),
-        Phase::Cancelled => tr("Storage move cancelled. Original storage is unchanged."),
+        Phase::Cancelled => tr("The move was canceled. The library stays where it was."),
         Phase::Failed => state.error.as_deref().filter(|_| allowed).map_or_else(
-            || tr("Storage move failed. Original storage is retained."),
-            |error| trf("Storage move failed: %@", &[text(crate::i18n::tr_error(error))]),
+            || tr("The library could not be moved. It stays where it was."),
+            |error| trf("The library was not moved. %@", &[text(crate::i18n::tr_error(error))]),
         ),
-        Phase::RestartRequired => {
-            tr("Storage move completed. Quit and reopen LiveWall to finish. Old storage is retained as a backup.")
-        }
+        Phase::RestartRequired => tr(
+            "The library is in its new folder. Quit and reopen LiveWall to finish. The old folder stays as a backup.",
+        ),
         Phase::RecoveryRequired => tr(
-            "Storage needs recovery. Reconnect the storage volume if disconnected and reopen LiveWall. Do not delete the old storage.",
+            "LiveWall cannot use the library now. Connect its disk if it is missing, then quit and reopen LiveWall. Do not delete the old folder.",
         ),
-        Phase::Unknown => tr("Storage status is unavailable."),
+        Phase::Unknown => tr("The state of the library is unknown."),
     }
 }
 
@@ -199,7 +199,7 @@ impl Rows {
         location.widthAnchor().constraintLessThanOrEqualToConstant(220.0).setActive(true);
         let message = widgets::label(
             mtm,
-            "Choose a destination to review the move. No files change until confirmation.",
+            "Choose a folder or a disk. LiveWall shows its plan first and moves nothing until you confirm.",
             11.0,
             &widgets::Weight::Regular,
             &NSColor::secondaryLabelColor(),
@@ -505,7 +505,7 @@ pub fn choose_storage(mtm: MainThreadMarker) {
         &parent,
         SheetScope::Plan,
         true,
-        "Choose the parent folder. LiveWall creates a new dedicated storage folder only after confirmation.",
+        "Choose where to keep the library. After you confirm, LiveWall makes a folder of its own there.",
         move |parent| {
             let (current, allowed) = status();
             if same_visible_settings(&original)
@@ -530,12 +530,8 @@ pub fn review_storage(mtm: MainThreadMarker) {
     let Some(parent) = settings_window() else { return };
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns("Move LiveWall Library?"));
-    let explanation = format!(
-        "{}\n\n{}\n\n{}",
-        plan_summary(&plan),
-        tr("Keep the old storage as a backup. LiveWall must be reopened after the move."),
-        tr(DOWNGRADE)
-    );
+    let explanation =
+        format!("{}\n\n{}\n\n{}", plan_summary(&plan), tr("After the move, quit and reopen LiveWall."), tr(DOWNGRADE));
     alert.setInformativeText(&widgets::raw(&explanation));
     alert.addButtonWithTitle(&widgets::ns("Move Library"));
     widgets::add_cancel(&alert);
@@ -573,9 +569,9 @@ pub fn finish_storage(mtm: MainThreadMarker) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&widgets::ns("Quit and reopen LiveWall?"));
     alert.setInformativeText(&widgets::ns(if phase == Phase::RecoveryRequired {
-        "Storage needs recovery. Reconnect the storage volume if disconnected and reopen LiveWall. Do not delete the old storage."
+        "LiveWall cannot use the library now. Connect its disk if it is missing, then quit and reopen LiveWall. Do not delete the old folder."
     } else {
-        "Open LiveWall again to finish moving storage. Keep the old storage as a backup."
+        "Open LiveWall again to finish the move. The old folder stays as a backup."
     }));
     alert.addButtonWithTitle(&widgets::ns("Quit LiveWall"));
     widgets::add_cancel(&alert);
@@ -765,10 +761,11 @@ mod tests {
     fn locked_storage_does_not_render_plan_progress_or_error_details() {
         let state: Status = serde_json::from_value(serde_json::json!({"phase":"ready","plan":{"id":"a","parent":"/hidden-parent","target":"/hidden-target","old-root":"/hidden-old","files":4,"bytes":654_321,"free-bytes":765_432},"progress":{"bytes":654_321,"bytes-total":765_432},"error":"hidden error detail","cancel-id":"opaque"})).unwrap();
         let visible = status_text(&state, true);
-        assert!(visible.contains("/hidden-target") && visible.contains("654321"));
+        assert!(visible.contains("/hidden-target") && visible.contains("0.6 MB") && visible.contains("0.7 MB"));
         assert!(!status_text(&state, false).contains("/hidden-target"));
         let copying = Status { phase: Phase::Copying, ..state };
-        assert!(!status_text(&copying, false).contains("654321"));
+        assert_eq!(status_text(&copying, true), "Moving files: 0.6 MB of 0.7 MB");
+        assert!(!status_text(&copying, false).contains("MB"));
         assert_eq!(cancellable(&copying), Some("opaque"));
         let failed = Status { phase: Phase::Failed, ..copying };
         assert!(!status_text(&failed, false).contains("hidden error detail"));

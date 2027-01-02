@@ -98,6 +98,14 @@ impl Fixture {
         self.desktop.update(self.mtm, &targets, &stills, force);
     }
 
+    /// Every desktop of the primary display gets this picture.
+    fn cover(&mut self, path: &str) {
+        let targets = self.desktop.native_targets();
+        let stills = targets.iter().map(|target| (target.space.clone(), path.to_owned())).collect();
+        self.desktop.update(self.mtm, &targets, &stills, false);
+        self.settle();
+    }
+
     fn settle(&mut self) {
         let start = Instant::now();
         while !self.desktop.settled() {
@@ -122,7 +130,8 @@ impl Fixture {
 }
 
 fn target(desktop: u64) -> Target {
-    Target { space: uuid(desktop), display_id: u32::try_from(desktop / 10).unwrap() }
+    let display = desktop / 10;
+    Target { space: uuid(desktop), display_id: u32::try_from(display).unwrap(), display_uuid: uuid(display) }
 }
 
 fn shown(desktop: u64) -> String {
@@ -158,9 +167,7 @@ fn the_first_desktop_has_an_empty_name_and_is_treated_like_the_others() {
     let second = uuid(12);
     let mut test = Fixture::new(&[display], &[(1, "", Some("/a.jpg")), (1, &second, Some("/b.jpg"))]);
     let one = test.still();
-    let stills = BTreeMap::from([(String::new(), one.clone()), (second, one.clone())]);
-    test.desktop.update(test.mtm, &test.desktop.native_targets(), &stills, false);
-    test.settle();
+    test.cover(&one);
     assert_eq!((fake::shown(1, "").unwrap(), shown(12)), (one.clone(), one));
     assert_eq!((test.written(), test.held()), (2, 2));
     assert!(test.desktop.identity_warning(&test.desktop.native_targets()).is_none());
@@ -643,6 +650,34 @@ fn a_desktop_that_comes_from_a_display_that_is_gone_starts_anew() {
 }
 
 #[test]
+fn the_first_desktop_gets_its_picture_back_after_the_lid_was_closed_for_a_while() {
+    let mut lid = screen(1, 1, true, &[11, 12]);
+    topology(&mut lid).spaces[0].raw_uuid.clear();
+    let mut closed = screen(2, 2, true, &[21, 11, 12]);
+    topology(&mut closed).spaces[1].raw_uuid.clear();
+    let other = screen(2, 2, false, &[21]);
+    let (second, third) = (uuid(12), uuid(21));
+    let pictures = [(1, "", Some("/a.jpg")), (1, &*second, Some("/b.jpg")), (2, &*third, Some("/c.jpg"))];
+    let mut test = Fixture::new(&[lid.clone(), other.clone()], &pictures);
+    let (one, two) = (test.still(), test.still());
+    test.cover(&one);
+    // The desktops of the closed display move to the other one, where macOS shows something else on the first of them.
+    fake::choose(2, "", Some("/d.jpg"));
+    fake::choose(2, &second, Some(&one));
+    test.connect(&[closed]);
+    test.cover(&two);
+    let there = ["", &second, &third].map(|space| fake::shown(2, space).unwrap());
+    assert_eq!(there, [&two, &two, &two].map(Clone::clone));
+    assert_eq!(fake::shown(1, ""), Some(one));
+    test.connect(&[lid, other]);
+    test.cover(&two);
+    assert_eq!((fake::shown(1, ""), shown(12), shown(21)), (Some(two.clone()), two, "/c.jpg".into()));
+    test.quit();
+    assert_eq!((fake::shown(1, ""), shown(12), shown(21)), (Some("/a.jpg".into()), "/b.jpg".into(), "/c.jpg".into()));
+    assert_eq!((test.written(), test.held()), (0, 0));
+}
+
+#[test]
 fn a_display_that_does_not_take_its_picture_back_is_not_asked_again_and_again() {
     let mut test = alone();
     let one = test.still();
@@ -713,6 +748,33 @@ fn what_a_crash_of_the_last_version_left_is_put_right() {
     assert_eq!(fake::shown(1, "").as_deref(), Some("/a.jpg"), "the first desktop has no name");
     assert_eq!((shown(12), shown(13)), ("/b.jpg".into(), "/a.jpg".into()), "the third one was never written down");
     assert_eq!(test.written(), 0);
+}
+
+#[test]
+fn what_the_last_version_left_on_desktops_the_displays_shared_is_put_right() {
+    let mut test = alone();
+    let old = test.paths.stills_dir().join("old.png").to_string_lossy().into_owned();
+    // It knew only the desktop in front and gave it no name.
+    test.store
+        .save_swap(&serde_json::json!({"v":1,"mode":"screen","surfaces":{
+            "*": {"space":"*","display_id":7,"config":null,"url":"/a.jpg","taken_at":"2026-01-01T00:00:00Z"}
+        }}))
+        .unwrap();
+    for desktop in [11, 12] {
+        fake::choose(1, &uuid(desktop), Some(&old));
+    }
+    fake::choose(1, &uuid(13), Some("/own.jpg"));
+    test.desktop.recover();
+    test.connect(&[screen(1, 1, true, &[11, 12, 13])]);
+    assert_eq!((shown(11), shown(12), shown(13)), ("/a.jpg".into(), "/a.jpg".into(), "/own.jpg".into()));
+    assert_eq!(test.written(), 0);
+    // From now on every desktop has a picture of its own.
+    let one = test.still();
+    test.show(&[(12, &one)], false);
+    test.settle();
+    assert_eq!((shown(11), shown(12), shown(13)), ("/a.jpg".into(), one, "/own.jpg".into()));
+    test.quit();
+    assert_eq!((shown(12), test.written(), test.held()), ("/a.jpg".into(), 0, 0));
 }
 
 #[test]

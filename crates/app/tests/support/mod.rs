@@ -16,6 +16,7 @@ pub const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
 const SETTLE: Duration = Duration::from_secs(4);
+const REAP_TIMEOUT: Duration = Duration::from_mins(1);
 
 pub fn send(socket: &Path, request: Request, timeout: Duration) -> Option<Response> {
     let mut stream = UnixStream::connect(socket).ok()?;
@@ -145,24 +146,46 @@ impl Sandbox {
             .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::options().create(true).append(true).open(self.log()).expect("log"))
             .spawn()
             .expect("spawn LiveWall");
         *self.child.borrow_mut() = Some(child);
         wait_for_socket(&self.socket(), LAUNCH_TIMEOUT);
     }
 
+    fn log(&self) -> PathBuf {
+        return self.path().join("stderr.txt");
+    }
+
     pub fn reap(&self) {
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            let _ = child.wait();
+        if let Some(child) = self.child.borrow_mut().take() {
+            await_end(child);
         }
     }
 
     pub fn kill9(&self) {
-        if let Some(mut child) = self.child.borrow_mut().take() {
+        if let Some(child) = self.child.borrow_mut().take() {
             unsafe { libc::kill(child.id().cast_signed(), libc::SIGKILL) };
-            let _ = child.wait();
+            await_end(child);
         }
+    }
+
+    /// What a failed suite leaves behind for the log on GitHub.
+    fn explain(&self, pid: u32) {
+        let pid = pid.to_string();
+        let text = |program: &str, args: &[&str]| {
+            let output = Command::new(program).args(args).output();
+            output.map_or_else(|error| error.to_string(), |output| String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let end = |text: &str, count: usize| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(count)..].join("\n")
+        };
+        eprintln!("--- {}", text("ps", &["-o", "pid,stat,wchan,etime,time,command", "-p", &pid]).trim());
+        let calls = text("sample", &[&pid, "1", "-mayDie"]);
+        eprintln!("--- {}", calls.lines().take(150).collect::<Vec<_>>().join("\n"));
+        let log = std::fs::read_to_string(self.log()).unwrap_or_default();
+        eprintln!("--- the end of its messages:\n{}", end(&log, 40));
     }
 
     pub fn quit(&self) {
@@ -190,9 +213,26 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.get_mut().take() {
+            if std::thread::panicking() {
+                self.explain(child.id());
+            }
             let _ = child.kill();
-            let _ = child.wait();
+            await_end(child);
         }
+    }
+}
+
+// A process that hangs in a driver of the system outlives even SIGKILL. It must not hold the whole run.
+fn await_end(mut child: Child) {
+    let deadline = Instant::now() + REAP_TIMEOUT;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let message = format!("LiveWall {} did not end in {} s", child.id(), REAP_TIMEOUT.as_secs());
+            assert!(std::thread::panicking(), "{message}");
+            eprintln!("{message}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

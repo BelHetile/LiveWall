@@ -112,7 +112,7 @@ impl ThumbView {
             layer.setCornerRadius(10.0);
             layer.setMasksToBounds(true);
             layer.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
-            layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+            widgets::fill(mtm, &layer, &NSColor::quaternaryLabelColor());
             layer.setBorderColor(Some(&widgets::cg(mtm, &NSColor::whiteColor())));
         }
         this.content(item);

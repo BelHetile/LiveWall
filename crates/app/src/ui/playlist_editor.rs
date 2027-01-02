@@ -267,7 +267,7 @@ impl Timeline {
         if let Some(layer) = this.layer() {
             layer.setMasksToBounds(true);
             layer.setCornerRadius(7.0);
-            layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+            widgets::fill(mtm, &layer, &NSColor::quaternaryLabelColor());
         }
         this
     }
@@ -289,10 +289,7 @@ impl Timeline {
             } else {
                 0.25
             };
-            tile.setBackgroundColor(Some(&widgets::cg(
-                mtm,
-                &NSColor::controlAccentColor().colorWithAlphaComponent(opacity),
-            )));
+            widgets::fill(mtm, &tile, &NSColor::controlAccentColor().colorWithAlphaComponent(opacity));
             tile.setFrame(CGRect::new(
                 CGPoint::new(index(start) * scale, 0.0),
                 CGSize::new((index(end - start) * scale - 0.8).max(1.0), TIMELINE_HEIGHT),
@@ -303,7 +300,7 @@ impl Timeline {
             let end = slots.get(selected + 1).map_or(1440, |next| next.start_minute);
             let unit = TIMELINE_WIDTH / 1440.0;
             let outline = CALayer::new();
-            outline.setBorderColor(Some(&widgets::cg(mtm, &NSColor::labelColor())));
+            widgets::border(mtm, &outline, &NSColor::labelColor());
             outline.setBorderWidth(1.5);
             outline.setFrame(CGRect::new(
                 CGPoint::new(f64::from(slot.start_minute) * unit, 0.0),

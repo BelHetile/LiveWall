@@ -23,6 +23,7 @@ use crate::media::av::{format_description, image_size, load_track};
 use crate::model::ItemKind;
 
 const SAMPLE_LIMIT: usize = 4;
+const UNREADABLE: &str = "cannot decode media";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -162,7 +163,7 @@ pub fn verdict(probe: &Probe, policy: Policy) -> Verdict {
         if probe.kind == ItemKind::Video && supported_container(probe.container.as_deref()) {
             return Verdict::NeedsOptimize { reasons: vec![Reason::ContainerUnsupported] };
         }
-        let reason = probe.decode_error.clone().unwrap_or_else(|| "cannot decode media".to_string());
+        let reason = probe.decode_error.clone().unwrap_or_else(|| UNREADABLE.to_string());
         return Verdict::Unsupported { reason };
     }
     if probe.kind == ItemKind::Gif {
@@ -270,11 +271,11 @@ fn video_probe(path: &Path) -> Probe {
 
 fn load_video(asset: &AVURLAsset) -> Result<VideoFacts, String> {
     let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
-        return Err("no video media type".to_string());
+        return Err(UNREADABLE.to_string());
     };
     return match load_track(asset, media_type)? {
         Some(track) => read_video_facts(asset, &track),
-        None => Err("no video track".to_string()),
+        None => Err(super::TranscodeError::NoVideo.to_string()),
     };
 }
 
@@ -285,7 +286,7 @@ fn read_video_facts(asset: &AVAsset, track: &AVAssetTrack) -> Result<VideoFacts,
     let height = size.height.abs() * transform.d.abs() + size.width.abs() * transform.b.abs();
     let fps = f64::from(unsafe { track.nominalFrameRate() });
     let duration = unsafe { track.timeRange().duration.seconds() };
-    let description = format_description(track).ok_or_else(|| "no format description".to_string())?;
+    let description = format_description(track).ok_or_else(|| UNREADABLE.to_string())?;
     let codec = fourcc(unsafe { description.media_sub_type() });
     let (bit_depth, color_primaries, transfer) = color_info(&description);
     let (decodable, decode_error) = decode_check(asset, track);
@@ -321,7 +322,7 @@ fn decode_check(asset: &AVAsset, track: &AVAssetTrack) -> (bool, Option<String>)
         AVAssetReaderTrackOutput::initWithTrack_outputSettings(AVAssetReaderTrackOutput::alloc(), track, None)
     };
     if !unsafe { reader.canAddOutput(&output) } {
-        return (false, Some("cannot add video output".to_string()));
+        return (false, Some(UNREADABLE.to_string()));
     }
     unsafe { reader.addOutput(&output) };
     if !unsafe { reader.startReading() } {
@@ -346,17 +347,14 @@ fn reader_error(reader: &AVAssetReader) -> Option<String> {
 
 fn image_probe(path: &Path, kind: ItemKind) -> Probe {
     let mut probe = empty(kind, container_of(path));
-    let Some(url) = cf_file_url(path) else {
-        probe.decode_error = Some("invalid path".to_string());
-        return probe;
-    };
-    let Some(source) = (unsafe { CGImageSource::with_url(&url, None) }) else {
-        probe.decode_error = Some("cannot open image".to_string());
+    let source = cf_file_url(path).and_then(|url| unsafe { CGImageSource::with_url(&url, None) });
+    let Some(source) = source else {
+        probe.decode_error = Some("cannot open the image".to_string());
         return probe;
     };
     let count = unsafe { source.count() };
     if count == 0 {
-        probe.decode_error = Some("image has no frames".to_string());
+        probe.decode_error = Some("cannot read the image".to_string());
         return probe;
     }
     (probe.width, probe.height) = image_size(&source);

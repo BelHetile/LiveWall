@@ -309,7 +309,10 @@ impl App {
             return Response::err(ErrorCode::Busy, self.persistence_status().error.unwrap_or(RECOVERY_REQUIRED));
         }
         if self.storage_busy() {
-            return Response::err(ErrorCode::Busy, "Storage migration is in progress or requires restarting LiveWall.");
+            return Response::err(
+                ErrorCode::Busy,
+                "The library cannot be changed now. Wait until it has been moved, or quit and reopen LiveWall.",
+            );
         }
         let status = self.persistence_status();
         let library = !status.library_dirty || self.persist_library_checked();

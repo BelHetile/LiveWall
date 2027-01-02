@@ -37,7 +37,7 @@ use std::rc::Rc;
 use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::board::{Board, Hit};
-use crate::chance::noise;
+use crate::chance::{noise, passed};
 use crate::document::{Content, Document, General, Object, Playlist};
 use crate::files::Files;
 use crate::particles::Outside;
@@ -58,6 +58,9 @@ const DEPTH: f32 = 20_000.0;
 const MAX_PARENTS: usize = 64;
 const SHAKE_REACH: f32 = 0.01;
 const SPARE_DETAIL: u32 = 5;
+/// The clock of the shaders starts again after these seconds: as `f32` it would go in steps after a few days. Almost
+/// nothing jumps then: they are 2260 turns of a circle, and a whole number of times any pace in steps of 0.005.
+const CLOCK_TURN: f64 = 14_200.0;
 // A layer may show what another one has drawn in the frame before, so changes take a few frames to come through.
 const SETTLED: u32 = 3;
 
@@ -188,14 +191,18 @@ fn parallax(general: &General, top: &Object, camera: Vec2) -> Vec3 {
 }
 
 #[allow(clippy::cast_possible_truncation)]
+fn shader_time(clock: f64) -> f32 {
+    return (clock % CLOCK_TURN) as f32;
+}
+
 fn shake(general: &General, clock: f64) -> Vec3 {
     if !general.shake {
         return Vec3::ZERO;
     }
-    let time = (clock * f64::from(general.shake_speed) * 0.5) as f32;
+    let pace = general.shake_speed * 0.5;
     let wave = |channel: u64| {
-        let slow = noise(Vec3::new(time, 0.5, 0.5), channel);
-        let quick = noise(Vec3::new(time * 3.0, 0.5, 0.5), channel + 2);
+        let slow = noise(Vec3::new(passed(clock, pace), 0.5, 0.5), channel);
+        let quick = noise(Vec3::new(passed(clock, pace * 3.0), 0.5, 0.5), channel + 2);
         return slow + quick * 0.3 * general.shake_roughness;
     };
     return Vec3::new(wave(11), wave(12), 0.0) * general.shake_amplitude * general.size.y * SHAKE_REACH;
@@ -442,12 +449,11 @@ impl Renderer {
         return document.objects.entries().filter_map(|(index, object)| light(index, object)).collect();
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn frame(&self, board: &Board, screen: Vec2) -> Frame {
         let general = &board.document.general;
         let moved = Mat4::from_translation(shake(general, board.clock));
         return Frame {
-            time: board.clock as f32,
+            time: shader_time(board.clock),
             step: board.step,
             daytime: self.library.daytime(),
             pointer: board.pointer,
@@ -599,6 +605,18 @@ mod tests {
         export function cursorDown(event) { held = true; offset = thisLayer.origin.subtract(event.worldPosition); }
         export function cursorUp() { held = false; }
         export function cursorMove(event) { if (held) thisLayer.origin = event.worldPosition.add(offset); }";
+
+    #[test]
+    fn the_clock_of_the_shaders_stays_fine_after_weeks() {
+        assert_eq!(shader_time(3.5).to_bits(), 3.5_f32.to_bits());
+        let (late, frame) = (2_000_000.0, 1.0 / 120.0);
+        assert!((shader_time(late + frame) - shader_time(late) - 1.0 / 120.0).abs() < 0.001);
+        for pace in [0.05, 0.35, 1.0, 2.5] {
+            let (before, after) = (CLOCK_TURN * pace, 0.0_f64);
+            assert!((before.sin() - after.sin()).abs() < 0.01 && (before.cos() - after.cos()).abs() < 0.01, "{pace}");
+            assert!((before - before.round()).abs() < 1e-6, "{pace}");
+        }
+    }
 
     #[test]
     fn a_pressed_layer_follows_the_pointer() {

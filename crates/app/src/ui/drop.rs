@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::Path;
 
 use objc2::rc::Retained;
@@ -7,7 +8,7 @@ use objc2_app_kit::{
     NSDragOperation, NSDraggingInfo, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
     NSPasteboardTypeURL, NSView,
 };
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSInteger, NSString, NSURL};
 use proto::{ErrorCode, Request, Response};
 
 use crate::app;
@@ -190,14 +191,26 @@ fn read_board(board: &NSPasteboard) -> Load {
     return Load { links: links_in(&text.unwrap_or_default()), ..load };
 }
 
-pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-    if crate::staging_active() || current_target(false).is_none() {
-        return NSDragOperation::None;
+thread_local! {
+    static LAST_DRAG: Cell<Option<(NSInteger, bool)>> = const { Cell::new(None) };
+}
+
+/// Whether there is something to add. That does not change during a drag, and `AppKit` asks at every step of it.
+fn welcome(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    let number = info.draggingSequenceNumber();
+    if let Some((_, any)) = LAST_DRAG.get().filter(|(known, _)| *known == number) {
+        return any;
     }
     let load = read(info);
-    let welcome = |file: &String| import::accepts(Path::new(file)) || Path::new(file).is_dir();
-    let any = !load.links.is_empty() || load.files.iter().any(welcome);
-    return if any { NSDragOperation::Copy } else { NSDragOperation::None };
+    let fits = |file: &String| import::accepts(Path::new(file)) || Path::new(file).is_dir();
+    let any = !load.links.is_empty() || load.files.iter().any(fits);
+    LAST_DRAG.set(Some((number, any)));
+    return any;
+}
+
+pub fn operation(info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+    let possible = !crate::staging_active() && current_target(false).is_some();
+    return if possible && welcome(info) { NSDragOperation::Copy } else { NSDragOperation::None };
 }
 
 pub fn accept(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
@@ -310,12 +323,12 @@ impl Ui {
                 return false;
             }
             let request = Request::LibraryAdd { paths, folder: target.folder.map(|id| id.to_string()) };
-            if let Some((id, revision)) = target.playlist {
+            if let Some((id, _)) = target.playlist {
                 let echo = request.clone();
                 app.submit_with_reply(request, move |result| {
                     dispatch2::DispatchQueue::main().exec_async(move || {
                         if let proto::ResponseBody::Ok { data } = &result.body {
-                            super::playlists::append_imported(id, revision, data);
+                            super::playlists::append_imported(id, data);
                         }
                         super::reply(&echo, &result, None);
                     });

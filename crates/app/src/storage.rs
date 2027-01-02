@@ -1,7 +1,7 @@
 //! Transactional media-only migration. The fixed control-root library manifest
 //! is the only authority; a ready destination is never selected by discovery.
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
@@ -28,10 +28,16 @@ const MODE_FILE: u32 = 0o600;
 const MIB: u64 = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * MIB;
 const CHUNK: usize = 256 * 1024;
+/// The formats of a disk the library can be on. The others, and network drives, do not keep the owner, the rights and
+/// the number of a file, and a move there would fail half way.
+const FORMATS: [&[u8]; 2] = [b"apfs", b"hfs"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     InvalidTarget,
+    AlreadyThere,
+    Format,
+    ReadOnly,
     UnsafeSource,
     SourceChanged,
     TooLarge,
@@ -45,26 +51,36 @@ impl StorageError {
     pub fn response(self) -> Response {
         return match self {
             Self::InvalidTarget => {
-                Response::err(ErrorCode::Invalid, "Choose an existing folder outside LiveWall storage.")
+                Response::err(ErrorCode::Invalid, "Choose an existing folder outside the library of LiveWall.")
+            }
+            Self::AlreadyThere => Response::err(ErrorCode::Invalid, "The library is already in this folder."),
+            Self::Format => Response::err(
+                ErrorCode::Invalid,
+                "The library can only be on a disk formatted as APFS or Mac OS Extended, not on a network drive. Choose another folder.",
+            ),
+            Self::ReadOnly => {
+                Response::err(ErrorCode::Invalid, "LiveWall cannot write to this folder. Choose another one.")
             }
             Self::UnsafeSource => {
                 Response::err(ErrorCode::Invalid, "A wallpaper file is missing or cannot be moved safely.")
             }
-            Self::SourceChanged => Response::err(ErrorCode::Invalid, "Library storage changed; plan the move again."),
+            Self::SourceChanged => {
+                Response::err(ErrorCode::Invalid, "The library has changed in the meantime. Choose the folder again.")
+            }
             Self::TooLarge => Response::err(ErrorCode::Invalid, "The library is too large to be moved."),
             Self::UnsafeAccess => Response::err(
                 ErrorCode::Invalid,
                 "Other users could open this folder. Choose one that only you can use.",
             ),
             Self::NoSpace => {
-                Response::err(ErrorCode::Invalid, "Not enough free space to copy the library and retain the original.")
+                Response::err(ErrorCode::Invalid, "There is not enough free space for a copy of the library.")
             }
             Self::Cancelled => {
-                Response::err(ErrorCode::Invalid, "Storage migration cancelled. The original library remains intact.")
+                Response::err(ErrorCode::Invalid, "The move was canceled. The library stays where it was.")
             }
             Self::Io => Response::err(
                 ErrorCode::Internal,
-                "Cannot prepare or verify the new library storage. The original library remains intact.",
+                "The new folder could not be prepared or checked. The library stays where it was.",
             ),
         };
     }
@@ -493,8 +509,21 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
     return Ok(u64::from(stat.f_bavail).saturating_mul(stat.f_frsize));
 }
 
-fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+fn known_format(path: &CStr) -> io::Result<bool> {
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is a NUL-terminated string; statfs initializes output on success.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: the system ends the name with a NUL.
+    let name = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    return Ok(FORMATS.contains(&name.to_bytes()));
+}
+
+fn writable(path: &CStr) -> bool {
+    // SAFETY: path is a NUL-terminated string.
+    return unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
 }
 
 fn target_parent(paths: &Paths, parent: &Path) -> Result<(PathBuf, Identity)> {
@@ -505,8 +534,22 @@ fn target_parent(paths: &Paths, parent: &Path) -> Result<(PathBuf, Identity)> {
     let parent = parent.canonicalize().map_err(|_| StorageError::InvalidTarget)?;
     let control = paths.control_dir().canonicalize().map_err(|_| StorageError::InvalidTarget)?;
     let media = paths.media_base().canonicalize().map_err(|_| StorageError::InvalidTarget)?;
-    if overlap(&parent, &control) || overlap(&parent, &media) || marked_ancestor(&parent) || parent.to_str().is_none() {
+    if parent.starts_with(&control)
+        || parent.starts_with(&media)
+        || marked_ancestor(&parent)
+        || parent.to_str().is_none()
+    {
         return Err(StorageError::InvalidTarget);
+    }
+    if paths.media_root().is_some() && media.parent() == Some(&parent) {
+        return Err(StorageError::AlreadyThere);
+    }
+    let name = CString::new(parent.as_os_str().as_bytes()).map_err(|_| StorageError::InvalidTarget)?;
+    if !known_format(&name)? {
+        return Err(StorageError::Format);
+    }
+    if !writable(&name) {
+        return Err(StorageError::ReadOnly);
     }
     return Ok((parent, Identity::of(&meta)));
 }
@@ -1333,7 +1376,7 @@ mod tests {
         let source = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"source");
         let alias = temp.path().join("alias");
         std::os::unix::fs::symlink(&parent, &alias).unwrap();
-        for directory in [paths.control_dir(), temp.path(), alias.as_path()] {
+        for directory in [paths.control_dir(), paths.wallpapers_dir().as_path(), alias.as_path()] {
             assert!(matches!(plan(&paths, &library, directory, owner), Err(StorageError::InvalidTarget)));
         }
         let planned = plan(&paths, &library, &parent, owner).unwrap();
@@ -1343,6 +1386,25 @@ mod tests {
         assert!(matches!(run(planned), Err(StorageError::InvalidTarget)));
         assert_eq!(fs::read(target.join("keep")).unwrap(), b"unrelated");
         assert_eq!(fs::read(source).unwrap(), b"source");
+    }
+
+    #[test]
+    fn a_folder_around_the_library_is_fine_and_the_reason_of_a_refusal_is_told_before_the_move() {
+        let (temp, paths, parent, mut library, owner) = fixture();
+        let source = add(&paths, &mut library, Visibility::Public, ItemKind::Image, b"source");
+        // Like the home folder, which the library is somewhere in.
+        let staged = run(plan(&paths, &library, temp.path(), owner).unwrap()).unwrap();
+        let next = staged.apply_to(&library).unwrap();
+        assert_eq!(fs::read(&next.items[0].path).unwrap(), b"source");
+        assert_eq!(fs::read(&source).unwrap(), b"source");
+        let moved = paths.with_media_root(next.media_root.as_ref());
+        let refused = |paths: &Paths, library: &Library, folder: &Path| plan(paths, library, folder, owner).err();
+        assert_eq!(refused(&moved, &next, temp.path()), Some(StorageError::AlreadyThere));
+        assert_eq!(refused(&moved, &next, Path::new(&staged.root().path)), Some(StorageError::InvalidTarget));
+        assert!(plan(&moved, &next, &parent, owner).is_ok());
+        assert_eq!(refused(&paths, &library, Path::new("/dev")), Some(StorageError::Format));
+        fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        assert_eq!(refused(&paths, &library, &parent), Some(StorageError::ReadOnly));
     }
 
     #[test]

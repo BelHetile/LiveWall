@@ -206,6 +206,7 @@ pub(super) fn candidate(
             next.placement.default.item = Some(id);
             next.placement.default.playlist = None;
             next.placement.shortcut_back = None;
+            next.placement.shortcut_back_playlist = None;
             next.remember(None, Some(id));
             if matches!(target, LogicalTarget::ReplaceAll) {
                 for assignment in next.placement.spaces.values_mut() {

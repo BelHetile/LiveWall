@@ -27,7 +27,7 @@ use crate::engine::video::preview_asset;
 use crate::geometry::{self, Size};
 use crate::i18n::{text, tr, tr_error, trf};
 use crate::media::av::CM_TIMESCALE;
-use crate::model::{ItemId, ItemKind};
+use crate::model::{ItemId, ItemKind, SPEEDS};
 use crate::platform::{cancel_timer, schedule_block};
 use crate::ui::drop::DropView;
 use crate::ui::knobs::Knobs;
@@ -252,6 +252,7 @@ struct Controls {
     reset: Retained<NSButton>,
     recorder: Retained<RecorderView>,
     scope: Retained<NSPopUpButton>,
+    scoped: Cell<Option<ItemId>>,
 }
 
 pub struct Inspector {
@@ -794,6 +795,7 @@ impl Inspector {
             reset,
             recorder,
             scope: hotkey_scope,
+            scoped: Cell::new(None),
         });
     }
 
@@ -1069,11 +1071,15 @@ impl Inspector {
         controls.recorder.rebind_to(Bind::Item(item.id));
         controls.recorder.show(item.hotkey.as_ref());
         let tip = match &item.hotkey_problem {
-            Some(problem) => widgets::raw(&crate::i18n::trf("Not active: %@", &[text(problem.clone())])),
+            Some(problem) => widgets::raw(&trf("Not active: %@", &[text(tr(problem))])),
             None => widgets::ns(super::settings::RECORDER_HINT),
         };
         controls.recorder.setToolTip(Some(&tip));
-        controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
+        // Without a shortcut the choice is saved nowhere. It waits here for the next one.
+        let another = controls.scoped.replace(Some(item.id)) != Some(item.id);
+        if another || item.hotkey.is_some() {
+            controls.scope.selectItemAtIndex(scope_index(item.hotkey_scope));
+        }
         let available = source_matches(item);
         controls.reset.setEnabled(item.changed && available);
         controls.both.setEnabled(!crate::staging_active() && available && item.playable);
@@ -1217,7 +1223,7 @@ impl Inspector {
             host.setCornerRadius(12.0);
             host.setMasksToBounds(true);
             host.setBorderWidth(0.5);
-            host.setBorderColor(Some(&widgets::cg(mtm, &NSColor::separatorColor())));
+            widgets::border(mtm, &host, &NSColor::separatorColor());
             host.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::blackColor())));
             host.addSublayer(&view.ivars().clip);
         }
@@ -1554,8 +1560,7 @@ fn facts(item: &Item) -> (String, String) {
     if item.bytes > 0 {
         secondary.push(super::state::size_text(item.bytes));
     }
-    let added = item.added.to_zoned(jiff::tz::TimeZone::system());
-    secondary.push(trf("Added %@", &[text(added.strftime("%-d.%m.%Y").to_string())]));
+    secondary.push(trf("Added %@", &[text(crate::i18n::date(item.added))]));
     return (primary.join(" · "), secondary.join(" · "));
 }
 
@@ -1580,10 +1585,10 @@ pub fn stored(item: &Item, tag: isize, value: f64) -> f64 {
     let span = if tag == HORIZONTAL { width } else { height };
     return match tag {
         VOLUME => (value / 100.0).clamp(0.0, 1.0),
-        SPEED => value.max(0.05),
+        SPEED => value.clamp(f64::from(*SPEEDS.start()), f64::from(*SPEEDS.end())),
         HORIZONTAL | VERTICAL if span > 0.0 => (value / span).clamp(-1.0, 1.0),
         HORIZONTAL | VERTICAL => 0.0,
-        ZOOM => value.max(0.1),
+        ZOOM => value.clamp(geometry::ZOOM_MIN, geometry::ZOOM_MAX),
         _ => value.max(0.0),
     };
 }

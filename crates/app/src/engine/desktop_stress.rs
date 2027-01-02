@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::{
     Mode, Original, Target, apply_targets, capture_targets, is_owned, rekey_recorded, restore_list, root_paths,
-    surface_key, under_roots,
+    under_roots,
 };
 
 const DEFAULT_SEED: u32 = 0x7d13_04cb;
@@ -45,7 +45,11 @@ struct Identity {
 }
 
 fn identity(mode: Mode, display: u32, space: &str) -> Identity {
-    Identity { display: (mode == Mode::Screen).then_some(display), space: space.to_owned() }
+    Identity { display: (mode == Mode::Screen || space.is_empty()).then_some(display), space: space.to_owned() }
+}
+
+fn target(display_id: u32, space: &str) -> Target {
+    Target { display_id, space: space.into(), display_uuid: format!("fixture-display-{display_id}") }
 }
 
 fn target_identity(mode: Mode, target: &Target) -> Identity {
@@ -71,17 +75,17 @@ fn targets(mode: Mode, rng: &mut Rng, step: usize) -> Vec<Target> {
         // The fallback may expose the same '*' from multiple displays; these
         // are independent surfaces, never a shared record or applied still.
         for display_id in DISPLAYS.iter().copied().take(2) {
-            let target = Target { display_id, space: "*".into() };
+            let target = target(display_id, "*");
             seen.insert(target_identity(mode, &target));
             out.push(target);
         }
     }
     if step.is_multiple_of(8) {
-        let empty = Target { display_id: DISPLAYS[2], space: String::new() };
+        let empty = target(DISPLAYS[2], "");
         assert!(seen.insert(target_identity(mode, &empty)));
         out.push(empty);
         if mode == Mode::PerSpace {
-            let wildcard = Target { display_id: DISPLAYS[3], space: "*".into() };
+            let wildcard = target(DISPLAYS[3], "*");
             assert!(seen.insert(target_identity(mode, &wildcard)));
             out.push(wildcard);
         }
@@ -90,8 +94,7 @@ fn targets(mode: Mode, rng: &mut Rng, step: usize) -> Vec<Target> {
         if out.len() >= count {
             break;
         }
-        let target =
-            Target { display_id: DISPLAYS[rng.choose(DISPLAYS.len())], space: SPACES[rng.choose(SPACES.len())].into() };
+        let target = target(DISPLAYS[rng.choose(DISPLAYS.len())], SPACES[rng.choose(SPACES.len())]);
         if seen.insert(target_identity(mode, &target)) {
             out.push(target);
         }
@@ -120,7 +123,7 @@ fn make_original(target: &Target, serial: usize) -> Captured {
         original: Original {
             space: target.space.clone(),
             display_id: target.display_id,
-            display_uuid: Some(format!("fixture-display-{}", target.display_id)),
+            display_uuid: Some(target.display_uuid.clone()),
             config: Some(format!("synthetic-config-{serial}")),
             url,
             taken_at: jiff::Timestamp::UNIX_EPOCH,
@@ -190,7 +193,7 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
             let row = make_original(&target, serial);
             serial += 1;
             assert!(captured.insert(target_identity(mode, &target), row.clone()).is_none());
-            assert!(recorded.insert(surface_key(mode, target.display_id, &target.space), row.original).is_none());
+            assert!(recorded.insert(target.key(mode), row.original).is_none());
         }
         assert_recorded(mode, &recorded, &captured, seed, step);
 
@@ -205,7 +208,7 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
             }
             if rng.choose(7) == 0 {
                 expected_applied.remove(&target_identity(mode, target));
-                applied.remove(&surface_key(mode, target.display_id, &target.space));
+                applied.remove(&target.key(mode));
             }
         }
         let want_apply: Vec<_> = visible
@@ -224,7 +227,7 @@ fn exercise(mode: Mode, seed: u32, rng: &mut Rng) {
             // applied map. Old stills on other displays cannot mask retries.
             if rng.choose(5) != 0 {
                 expected_applied.insert(target_identity(mode, &target), still.clone());
-                applied.insert(surface_key(mode, target.display_id, &target.space), still);
+                applied.insert(target.key(mode), still);
             }
         }
 

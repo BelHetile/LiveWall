@@ -27,6 +27,7 @@ static PROJECT_IMPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
 /// How many files of a batch are worked on together.
 const TOGETHER: usize = 4;
+pub const FAILED: &str = "the import was interrupted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -130,7 +131,7 @@ pub async fn run(
     }
     let mut report = Report::default();
     for (index, input) in inputs.iter().enumerate() {
-        match outcomes.remove(&index).unwrap_or_else(|| Err(skipped(input, "import task failed"))) {
+        match outcomes.remove(&index).unwrap_or_else(|| Err(skipped(input, FAILED))) {
             Ok(imported) => {
                 report.results.push(imported.result.clone());
                 report.imported.push(imported);
@@ -157,13 +158,10 @@ async fn import_one(
         (task_input, project)
     })
     .await
-    .map_err(|_| skipped(&input, "import task failed"))?;
-    let project_permit = if project {
-        Some(PROJECT_IMPORT.acquire().await.map_err(|_| skipped(&input, "import task failed"))?)
-    } else {
-        None
-    };
-    let permit = limiter().acquire().await.map_err(|_| skipped(&input, "import task failed"))?;
+    .map_err(|_| skipped(&input, FAILED))?;
+    let project_permit =
+        if project { Some(PROJECT_IMPORT.acquire().await.map_err(|_| skipped(&input, FAILED))?) } else { None };
+    let permit = limiter().acquire().await.map_err(|_| skipped(&input, FAILED))?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let result = objc2::rc::autoreleasepool(|_| {
@@ -178,7 +176,7 @@ async fn import_one(
     let (prepared, _project_permit) = match task.await {
         Ok((Ok(prepared), permit)) => (prepared, permit),
         Ok((Err(rejected), _)) => return Err(rejected),
-        Err(_) => return Err(skipped(&input, "import task failed")),
+        Err(_) => return Err(skipped(&input, FAILED)),
     };
     let thumbnail =
         thumb::ensure(prepared.id, prepared.probe.kind, prepared.path.clone(), prepared.probe.duration, thumbs_dir)

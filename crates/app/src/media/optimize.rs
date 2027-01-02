@@ -16,6 +16,8 @@ use crate::media::transaction::{Intent, Staged};
 use crate::media::{TranscodeError, apple, ffmpeg};
 use crate::model::{ItemId, ItemKind};
 
+const INTERRUPTED: &str = "the conversion was interrupted";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
     Queued,
@@ -188,7 +190,7 @@ impl Queue {
         let generation = Arc::new(());
         flights.insert(item, Flight { generation: Arc::clone(&generation), started: false });
         if self.tx.send(Queued { job, generation }).is_err() {
-            self.shared.jobs.finish(&item, JobState::Failed { reason: "optimizer queue is closed".into() });
+            self.shared.jobs.finish(&item, JobState::Failed { reason: INTERRUPTED.into() });
             flights.remove(&item);
             return false;
         }
@@ -251,7 +253,7 @@ impl Worker {
             let worker = Worker { shared: Arc::clone(&self.shared) };
             if let Err(error) = tokio::spawn(async move { worker.run_job(queued.job, notify).await }).await {
                 tracing::warn!(%item, %error, "optimize job failed unexpectedly");
-                self.fail(item, format!("optimize failed: {error}"));
+                self.fail(item, INTERRUPTED.into());
             }
         }
     }
@@ -300,7 +302,7 @@ impl Worker {
         }
         let staged = tokio::task::spawn_blocking(move || stage.finish(probe::inspect))
             .await
-            .map_err(|_| TranscodeError::Failed("output probe failed".into()))?
+            .map_err(|_| TranscodeError::Failed(INTERRUPTED.into()))?
             .map_err(|error| TranscodeError::Failed(error.to_string()))?;
         if self.shared.jobs.is_cancelled(&job.item) {
             return Err(TranscodeError::Cancelled);
@@ -370,7 +372,7 @@ impl Worker {
         if cancelled {
             return Err(TranscodeError::Cancelled);
         }
-        return joined.unwrap_or_else(|error| Err(TranscodeError::Failed(format!("optimize task failed: {error}"))));
+        return joined.unwrap_or_else(|_| Err(TranscodeError::Failed(INTERRUPTED.into())));
     }
 
     async fn run_ffmpeg(
@@ -397,11 +399,15 @@ impl Worker {
         let task = tokio::task::spawn_blocking(move || probe::inspect(&input, ItemKind::Video));
         let probed = task.await.ok();
         let total = probed.as_ref().filter(|probe| probe.duration > 0.0).map_or(duration, |probe| probe.duration);
-        let source = match &probed {
-            Some(probe) if probe.decodable => Source::from(probe),
-            _ => fallback,
+        if let Some(probe) = probed.as_ref().filter(|probe| probe.decodable) {
+            return (Source::from(probe), probed, total);
+        }
+        let told = match &job.ffmpeg {
+            Some(binary) => ffmpeg::describe(binary, &job.input).await,
+            None => None,
         };
-        return (source, probed, total);
+        let (source, told) = told.unwrap_or((fallback, 0.0));
+        return (source, probed, if total > 0.0 { total } else { told });
     }
 
     fn fail(&self, item: ItemId, reason: String) {

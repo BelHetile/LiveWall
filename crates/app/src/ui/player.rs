@@ -73,8 +73,8 @@ impl ArtView {
             layer.setCornerRadius(radius);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(0.5);
-            layer.setBorderColor(Some(&widgets::cg(mtm, &NSColor::separatorColor())));
-            layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternaryLabelColor())));
+            widgets::border(mtm, &layer, &NSColor::separatorColor());
+            widgets::fill(mtm, &layer, &NSColor::quaternaryLabelColor());
             layer.addSublayer(&this.ivars().image);
         }
         this.widthAnchor().constraintEqualToConstant(size.width).setActive(true);

@@ -13,7 +13,7 @@ use crate::engine::scoped_live::LiveScope;
 use crate::model::ItemId;
 use crate::model::scoped_assignment::DisplayKey;
 use crate::platform::desktop::{self as ffi, MAC_PICTURE};
-use crate::platform::multi_display::{Capture, Whereabouts};
+use crate::platform::multi_display::{Capture, DisplayObservation, SpaceObservation, Whereabouts};
 use crate::platform::{cancel_timer, schedule_timer};
 
 const SWAP_VERSION: u32 = 1;
@@ -60,21 +60,32 @@ pub enum Mode {
 pub struct Target {
     pub space: String,
     pub display_id: u32,
+    pub display_uuid: String,
 }
 
 impl Target {
+    pub(super) fn on(display: &DisplayObservation, desktop: &SpaceObservation) -> Self {
+        Self {
+            space: desktop.raw_uuid.clone(),
+            display_id: display.display_number,
+            display_uuid: display.physical_uuid.as_str().to_owned(),
+        }
+    }
+
+    /// The name of a desktop is its own, but the empty one and the whole screen can be there on every display. What was
+    /// written down for one display must never be taken for that of another one.
     fn key(&self, mode: Mode) -> String {
-        surface_key(mode, self.display_id, &self.space)
+        match mode {
+            Mode::PerSpace if self.space.is_empty() => format!("first:{}", self.display_uuid),
+            Mode::PerSpace => self.space.clone(),
+            Mode::Screen => format!("screen:{}:{}", self.display_id, self.space),
+        }
     }
 }
 
-// The screen fallback uses the same logical Space (often `*`) on different
-// physical displays. Never let a change of primary display reuse its saved
-// original or pending takeover. Per-Space UUID keys are unchanged.
-fn surface_key(mode: Mode, display: u32, space: &str) -> String {
-    match mode {
-        Mode::PerSpace => space.to_owned(),
-        Mode::Screen => format!("screen:{display}:{space}"),
+impl From<&artifacts::LeaseTarget> for Target {
+    fn from(lease: &artifacts::LeaseTarget) -> Self {
+        Self { space: lease.space.clone(), display_id: lease.display_id, display_uuid: lease.display_uuid.clone() }
     }
 }
 
@@ -97,6 +108,17 @@ pub struct Original {
     pub taken_at: jiff::Timestamp,
 }
 
+impl Original {
+    /// 2.3.0 did not write down which display it was.
+    fn target(&self) -> Target {
+        Target {
+            space: self.space.clone(),
+            display_id: self.display_id,
+            display_uuid: self.display_uuid.clone().unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SwapState {
     v: u32,
@@ -115,8 +137,7 @@ fn rekey_recorded(mode: Mode, recorded: BTreeMap<String, Original>) -> Option<BT
     // An ambiguous legacy manifest stays byte-for-byte untouched on disk.
     let mut result = BTreeMap::new();
     for original in recorded.into_values() {
-        let key = surface_key(mode, original.display_id, &original.space);
-        if result.insert(key, original).is_some() {
+        if result.insert(original.target().key(mode), original).is_some() {
             return None;
         }
     }
@@ -254,8 +275,7 @@ enum Retry {
 
 #[derive(Clone, Debug)]
 struct Pending {
-    display_id: u32,
-    space: String,
+    target: Target,
     still: String,
     sent: Instant,
     tries: u8,
@@ -426,9 +446,7 @@ impl Desktop {
             Ok(state) => (state.filter(|state| state.v == SWAP_VERSION), None),
             Err(error) => (None, Some(error)),
         };
-        let Some((mode, recorded)) =
-            state.and_then(|state| Some((state.mode, rekey_recorded(state.mode, state.surfaces)?)))
-        else {
+        let Some(mut recorded) = state.and_then(|state| rekey_recorded(self.mode, state.surfaces)) else {
             match artifacts.set_swap_aside(error.as_ref()) {
                 Ok(copy) => tracing::warn!(?error, copy = %copy.display(), "the original desktop pictures are lost"),
                 Err(cause) => {
@@ -443,16 +461,16 @@ impl Desktop {
             return;
         };
         tracing::info!(desktops = recorded.len(), "a previous run did not give the desktop pictures back");
-        let mut recorded = recorded;
-        // LiveWall 2.3.0 also wrote down that it knew nothing about a picture.
+        // While all displays shared their desktops, 2.3.0 set only the picture of the one in front and wrote down no more
+        // than its file. It also wrote down that it knew nothing about a picture.
         let known =
             |one: &Original| one.config.as_deref().and_then(ffi::decode).is_some_and(|one| !ffi::is_empty(&one));
-        for original in recorded.values_mut().filter(|one| mode == Mode::PerSpace && !known(one)) {
-            if let Some((config, url)) = mac_picture(mode) {
+        for original in recorded.values_mut().filter(|one| self.mode == Mode::PerSpace && !known(one)) {
+            let file = original.url.take().map(|path| (ffi::encode(&ffi::still_config(&path)), Some(path)));
+            if let Some((config, url)) = file.or_else(|| mac_picture(self.mode)) {
                 (original.config, original.url) = (config, url);
             }
         }
-        self.mode = mode;
         self.leftover = !recorded.is_empty();
         self.recorded = recorded;
     }
@@ -540,8 +558,9 @@ impl Desktop {
         }
         for target in targets {
             let Some(shown) = self.picture(mtm, target.display_id, &target.space) else { continue };
-            if shown.path().is_none_or(|path| self.applied.get(&target.space).is_none_or(|still| still != path)) {
-                self.applied.remove(&target.space);
+            let surface = target.key(self.mode);
+            if shown.path().is_none_or(|path| self.applied.get(&surface).is_none_or(|still| still != path)) {
+                self.applied.remove(&surface);
             }
         }
     }
@@ -642,9 +661,8 @@ impl Desktop {
         };
         let mut held = store.held().unwrap_or_default();
         held.retain(|(target, _)| {
-            let actual = Target { display_id: target.display_id, space: target.space.clone() };
             target.mode == self.mode
-                && self.can_request(&actual)
+                && self.can_request(&target.into())
                 && self.physical_matches(target.display_id, &target.display_uuid)
         });
         if held.is_empty() || !self.fresh_native(mtm) {
@@ -846,7 +864,7 @@ impl Desktop {
             Mode::Screen => (None, Some(ffi::screen_path(mtm, target.display_id)?)),
         };
         let (config, url) = match url {
-            Some(path) if self.belongs(&path) => self.stand_in(&path, &display_uuid)?,
+            Some(path) if self.belongs(&path) => self.stand_in(&path, target, &display_uuid)?,
             url => (config, url),
         };
         Some(Original {
@@ -860,11 +878,14 @@ impl Desktop {
     }
 
     /// For a desktop with a copy of ours: what the one it was copied from gets back, or the picture every Mac comes with.
-    fn stand_in(&self, copied: &str, display_uuid: &str) -> Option<(Option<String>, Option<String>)> {
+    /// The first desktop can also have come from a display that is gone. If nothing tells where the copy is from, the
+    /// picture of the first desktop is as good as any.
+    fn stand_in(&self, copied: &str, target: &Target, display_uuid: &str) -> Option<(Option<String>, Option<String>)> {
         let known = self.recorded.iter().filter(|(_, one)| !is_owned(one, &self.owned));
         let nearest = known.min_by_key(|(surface, one)| {
             let source = self.applied.get(*surface).is_some_and(|still| still == copied);
-            (!source, one.display_uuid.as_deref() != Some(display_uuid))
+            let elsewhere = one.display_uuid.as_deref() != Some(display_uuid);
+            (!source, one.space != target.space, elsewhere, !one.space.is_empty())
         });
         nearest.map_or_else(|| mac_picture(self.mode), |(_, one)| Some((one.config.clone(), one.url.clone())))
     }
@@ -939,10 +960,7 @@ impl Desktop {
         self.given_up.remove(&surface);
         self.applied.insert(surface.clone(), still.clone());
         let tries = self.pending.get(&surface).filter(|last| last.still == still).map_or(1, |last| last.tries);
-        self.pending.insert(
-            surface,
-            Pending { display_id: target.display_id, space: target.space.clone(), still, sent: Instant::now(), tries },
-        );
+        self.pending.insert(surface, Pending { target: target.clone(), still, sent: Instant::now(), tries });
     }
 
     /// Looks at the desktops as long as something is on its way.
@@ -999,9 +1017,9 @@ impl Desktop {
         }
         self.observe_leases(mtm);
         for surface in self.pending.keys().cloned().collect::<Vec<_>>() {
-            let Some(pending) = self.pending.get_mut(&surface) else { continue };
-            let target = Target { display_id: pending.display_id, space: pending.space.clone() };
-            let (still, late, tries) = (pending.still.clone(), pending.sent.elapsed() >= RESEND, pending.tries);
+            let Some(pending) = self.pending.get(&surface) else { continue };
+            let (target, still) = (pending.target.clone(), pending.still.clone());
+            let (late, tries) = (pending.sent.elapsed() >= RESEND, pending.tries);
             let arrived = self
                 .lease_target(&target)
                 .is_some_and(|lease| self.artifacts.as_ref().is_some_and(|store| store.confirmed(&lease, &still)));
@@ -1139,7 +1157,7 @@ impl Desktop {
         // can still be the picture *before* that request lands. Without the ledger that can be so on every desktop.
         let in_flight = self.artifacts.as_ref().and_then(|store| store.held().ok()).map(|leases| {
             let asked = leases.into_iter().filter(|(_, pending)| pending.is_some());
-            asked.map(|(target, _)| surface_key(target.mode, target.display_id, &target.space)).collect::<BTreeSet<_>>()
+            asked.map(|(target, _)| Target::from(&target).key(target.mode)).collect::<BTreeSet<_>>()
         });
         let start = Instant::now();
         let mut sent = BTreeMap::<String, Instant>::new();
@@ -1214,7 +1232,7 @@ impl Desktop {
     ) {
         for display in &displays.displays {
             for desktop in display.desktops().filter(|one| self.mode == Mode::PerSpace || display.shows(one)) {
-                let target = Target { space: desktop.raw_uuid.clone(), display_id: display.display_number };
+                let target = Target::on(display, desktop);
                 let surface = target.key(self.mode);
                 if setter_space(self.mode, &target.space)
                     && !keep.contains(&surface)
@@ -1229,13 +1247,20 @@ impl Desktop {
     }
 
     fn find(&self, displays: &Capture, original: &Original) -> Whereabouts {
+        let named = names_desktop(&original.space);
         if self.mode == Mode::Screen {
             // Only the picture of the desktop in front can be set.
             let in_front = displays.displays.iter().any(|display| {
                 display.display_number == original.display_id
-                    && display.desktops().any(|desktop| desktop.raw_uuid == original.space && display.shows(desktop))
+                    && display
+                        .desktops()
+                        .any(|desktop| (!named || desktop.raw_uuid == original.space) && display.shows(desktop))
             });
             return if in_front { Whereabouts::Here(original.display_id) } else { Whereabouts::Unknown };
+        }
+        if !named && displays.complete() {
+            // It stands for no desktop any more once `add_copies` has found all that show a picture of ours.
+            return Whereabouts::Removed;
         }
         let display = original.display_uuid.as_deref().and_then(DisplayKey::parse);
         displays.whereabouts(&original.space, display.as_ref(), original.display_id)
@@ -1263,12 +1288,11 @@ impl Desktop {
             .unwrap_or_default()
             .into_iter()
             .filter(|target| {
-                let actual = Target { display_id: target.display_id, space: target.space.clone() };
                 target.mode == self.mode
-                    && self.can_request(&actual)
+                    && self.can_request(&target.into())
                     && self.physical_matches(target.display_id, &target.display_uuid)
             })
-            .map(|target| surface_key(target.mode, target.display_id, &target.space))
+            .map(|target| Target::from(&target).key(target.mode))
             .collect()
     }
 
@@ -1281,8 +1305,7 @@ impl Desktop {
         keys.into_iter()
             .filter(|key| {
                 self.recorded.get(key).is_some_and(|original| {
-                    let target = Target { display_id: original.display_id, space: original.space.clone() };
-                    self.can_request(&target)
+                    self.can_request(&original.target())
                         && original
                             .display_uuid
                             .as_deref()
@@ -1304,10 +1327,7 @@ impl Desktop {
             // Older primary displays can still be connected. Use their own
             // recorded identity for restoration/neutral fallback, never the
             // current display's public replacement.
-            let captured = self
-                .recorded
-                .get(space)
-                .map(|original| Target { space: original.space.clone(), display_id: original.display_id });
+            let captured = self.recorded.get(space).map(Original::target);
             // Never let a queued private takeover run after privacy has closed.
             if self.deferred.get(space).is_some_and(|(_, still)| Some(still.as_str()) != allowed) {
                 self.deferred.remove(space);
@@ -1414,7 +1434,7 @@ impl Desktop {
     }
 
     fn send_original(&self, mtm: MainThreadMarker, original: &Original) -> bool {
-        let target = Target { space: original.space.clone(), display_id: original.display_id };
+        let target = original.target();
         if !self.fresh_target(mtm, &target) {
             return false;
         }
@@ -1573,7 +1593,7 @@ mod tests {
     use super::*;
 
     fn target(space: &str) -> Target {
-        return Target { space: space.into(), display_id: 1 };
+        return Target { space: space.into(), display_id: 1, display_uuid: "display-one".into() };
     }
 
     fn original(space: &str) -> Original {
@@ -1598,8 +1618,7 @@ mod tests {
         desktop.pending.insert(
             "fixture".into(),
             Pending {
-                display_id: 1,
-                space: "fixture".into(),
+                target: target("fixture"),
                 still: "/synthetic/fixture.png".into(),
                 sent: Instant::now(),
                 tries: 1,
@@ -1714,8 +1733,8 @@ mod tests {
 
     #[test]
     fn fallback_screen_capture_apply_and_legacy_recovery_are_display_specific() {
-        let first = Target { space: "*".into(), display_id: 17 };
-        let second = Target { space: "*".into(), display_id: 42 };
+        let first = Target { display_id: 17, ..target("*") };
+        let second = Target { display_id: 42, ..target("*") };
         let first_original = Original { display_id: 17, url: Some("/first.jpg".into()), ..original("*") };
         let second_original = Original { display_id: 42, url: Some("/second.jpg".into()), ..original("*") };
         let mode = Mode::Screen;

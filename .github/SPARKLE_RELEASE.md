@@ -134,7 +134,7 @@ release notes; JavaScript and package installers are disabled.
   archives are separate repository source downloads, not the application bundle;
   they may include source tests and development tooling, never signing secrets.
 * 2.3.0 and earlier have no updater. They are upgraded once with the installation
-  command or from the DMG.
+  command while LiveWall is open; the DMG is for a first installation.
 
 The app requires a signed feed bound to its bundle identifier and verifies each
 archive signature **before extraction**. Signed-feed verification failures never

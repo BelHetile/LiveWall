@@ -93,6 +93,7 @@ objc2-foundation = { workspace = true, features = [
   "NSHTTPCookieStorage",
   "NSURLCache",
   "NSURLCredentialStorage",
+  "NSURLError",
   "NSUUID",
   "block2",
 ] }

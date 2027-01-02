@@ -112,27 +112,73 @@ pub fn trp(key: &str, count: i64, args: &[Arg]) -> String {
     return table(active()).plural(key, count, args);
 }
 
-/// What went wrong somewhere below the windows. A detail after a colon, for example from macOS, stays as it is.
+/// What macOS often says about a file.
+const FILE_ERRORS: [&str; 8] = [
+    "Device not configured",
+    "Input/output error",
+    "No space left on device",
+    "No such file or directory",
+    "Operation not permitted",
+    "Operation timed out",
+    "Permission denied",
+    "Read-only file system",
+];
+
+/// What went wrong somewhere below the windows. Any other detail after a colon stays as it is.
 pub fn tr_error(message: &str) -> String {
     error_text(table(active()), message)
 }
 
 fn error_text(strings: &Strings, message: &str) -> String {
-    if let Some(whole) = strings.table.get(message) {
-        return whole.clone();
+    let message = without_number(message);
+    if let Some(whole) = known_error(strings, message) {
+        return whole;
     }
     if let Some((head, detail)) = message.split_once(": ")
-        && let Some(prefix) = strings.table.get(head)
+        && let Some(prefix) = known_error(strings, head)
     {
+        let detail = if FILE_ERRORS.contains(&detail) { strings.get(detail) } else { detail.to_string() };
         return format!("{prefix}: {detail}");
     }
     message.to_string()
+}
+
+/// Rust puts the number of an error of macOS at its end: "No space left on device (os error 28)".
+fn without_number(message: &str) -> &str {
+    let Some((reason, number)) = message.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (os error ")) else {
+        return message;
+    };
+    return if number.parse::<i32>().is_ok() { reason } else { message };
+}
+
+/// A text of the table, also one with a name in it: “project.json” is missing.
+fn known_error(strings: &Strings, message: &str) -> Option<String> {
+    if let Some(whole) = strings.table.get(message) {
+        return Some(whole.clone());
+    }
+    let (before, rest) = message.split_once('“')?;
+    let (name, after) = rest.split_once('”')?;
+    let pattern = strings.table.get(&format!("{before}“%@”{after}"))?;
+    return Some(substitute(pattern, &[Arg::Text(name.to_string())]));
 }
 
 /// A number with a fraction, the way the language writes it.
 pub fn decimal(value: f64, digits: usize) -> String {
     let text = format!("{value:.digits$}");
     return if active() == Language::Ru { text.replace('.', ",") } else { text };
+}
+
+/// The day something happened, in the time zone of the Mac.
+pub fn date(stamp: jiff::Timestamp) -> String {
+    return day(stamp.to_zoned(jiff::tz::TimeZone::system()).date(), active());
+}
+
+fn day(date: jiff::civil::Date, language: Language) -> String {
+    let format = match language {
+        Language::En => "%b %-d, %Y",
+        Language::Ru => "%-d.%m.%Y",
+    };
+    return date.strftime(format).to_string();
 }
 
 pub fn text(value: impl Into<String>) -> Arg {
@@ -301,6 +347,42 @@ mod tests {
     }
 
     #[test]
+    fn errors_of_macos_lose_their_number_and_speak_the_language() {
+        let (english, russian) = (table(Language::En), table(Language::Ru));
+        let full = std::io::Error::from_raw_os_error(28).to_string();
+        assert!(full.ends_with(" (os error 28)"), "{full}");
+        assert_eq!(error_text(english, &full), "No space left on device");
+        assert_eq!(error_text(russian, &full), russian.get("No space left on device"));
+        let message = format!("cannot import file: {full}");
+        assert_eq!(error_text(english, &message), "cannot import file: No space left on device");
+        let (head, detail) = (russian.get("cannot import file"), russian.get("No space left on device"));
+        assert_eq!(error_text(russian, &message), format!("{head}: {detail}"));
+        for error in FILE_ERRORS {
+            assert_ne!(russian.get(error), error);
+        }
+        assert_eq!(error_text(english, "odd (os error x)"), "odd (os error x)");
+    }
+
+    #[test]
+    fn a_name_inside_an_error_is_kept() {
+        let russian = table(Language::Ru);
+        let missing = error_text(russian, "“scene.json” is missing");
+        assert_eq!(missing, russian.format("“%@” is missing", &[text("scene.json")]));
+        assert!(missing.contains("scene.json") && !missing.contains("missing"));
+        let damaged = error_text(russian, "“project.json” is damaged: expected value at line 1 column 1");
+        assert!(damaged.contains("project.json") && damaged.ends_with(": expected value at line 1 column 1"));
+        assert!(!damaged.contains("damaged"));
+        assert_eq!(error_text(russian, "“a” is unknown"), "“a” is unknown");
+    }
+
+    #[test]
+    fn a_date_is_written_the_way_of_the_language() {
+        let date = jiff::civil::date(2027, 1, 2);
+        assert_eq!(day(date, Language::En), "Jan 2, 2027");
+        assert_eq!(day(date, Language::Ru), "2.01.2027");
+    }
+
+    #[test]
     fn russian_plural_categories_follow_cldr() {
         let cases = [
             (0, "many"),
@@ -359,11 +441,10 @@ mod tests {
     #[test]
     fn russian_plurals_use_the_stringsdict_rules() {
         let strings = Strings::new(Language::Ru);
-        assert_eq!(strings.plural("Every %ld min", 1, &[]), "Каждую 1 мин");
-        assert_eq!(strings.plural("Every %ld min", 2, &[]), "Каждые 2 мин");
-        assert_eq!(strings.plural("Every %ld min", 5, &[]), "Каждые 5 мин");
+
         assert_eq!(strings.plural("%ld icon(s) · right-click to remove", 1, &[]), "1 иконка · удалить — правый клик");
         assert_eq!(strings.plural("%ld icon(s) · right-click to remove", 3, &[]), "3 иконки · удалить — правый клик");
+        assert_eq!(strings.plural("%ld icon(s) · right-click to remove", 5, &[]), "5 иконок · удалить — правый клик");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Selection for one active playlist assignment. No timers, `AppKit` or disk I/O.
+//! Selection for one active playlist assignment. No timers or `AppKit`.
 
 use std::collections::HashSet;
 
@@ -18,9 +18,19 @@ pub struct CivilNow {
     pub(crate) minute: u16,
 }
 
+/// Jiff keeps the time zone of the Mac for five minutes, and a schedule is planned anew the moment it changes.
+fn zone_now() -> jiff::tz::TimeZone {
+    let link = std::fs::read_link("/etc/localtime").unwrap_or_default();
+    let name = link.to_str().and_then(|path| path.split_once("zoneinfo/")).map(|(_, name)| name);
+    return name
+        .filter(|_| std::env::var_os("TZ").is_none())
+        .and_then(|name| jiff::tz::db().get(name).ok())
+        .unwrap_or_else(jiff::tz::TimeZone::system);
+}
+
 impl CivilNow {
     pub fn current() -> Self {
-        Self::at(jiff::Timestamp::now(), jiff::tz::TimeZone::system())
+        Self::at(jiff::Timestamp::now(), zone_now())
     }
 
     pub fn at(timestamp: jiff::Timestamp, zone: jiff::tz::TimeZone) -> Self {
@@ -232,6 +242,11 @@ mod tests {
 
     fn ids(count: u128) -> Vec<ItemId> {
         (1..=count).map(Uuid::from_u128).collect()
+    }
+
+    #[test]
+    fn the_time_zone_read_anew_is_that_of_the_system() {
+        assert_eq!(zone_now(), jiff::tz::TimeZone::system());
     }
 
     #[test]

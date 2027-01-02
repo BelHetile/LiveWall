@@ -19,7 +19,7 @@ static LIMITER: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Debug, thiserror::Error)]
 pub enum TranscodeError {
-    #[error("optimize cancelled")]
+    #[error("the conversion was canceled")]
     Cancelled,
     #[error("the file has no video track")]
     NoVideo,

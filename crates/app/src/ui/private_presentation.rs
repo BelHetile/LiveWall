@@ -12,13 +12,19 @@ pub(super) fn public_drag(library: &Library, id: ItemId) -> bool {
     matches.next().is_some_and(|entry| !entry.locked) && matches.next().is_none()
 }
 
-pub(super) fn protected_query<'a>(model: &str, displayed: &str, titles: impl Iterator<Item = &'a str>) -> bool {
-    let queries = [model, displayed].map(|s| s.trim().to_lowercase());
+/// Whether a search gives away the name of something private. `fold` is how the search compares names.
+pub(super) fn protected_query<'a>(
+    model: &str,
+    displayed: &str,
+    titles: impl Iterator<Item = &'a str>,
+    fold: impl Fn(&str) -> String,
+) -> bool {
+    let queries = [model, displayed].map(|s| fold(s.trim()));
     if queries.iter().all(String::is_empty) {
         return false;
     }
     titles.filter(|name| !name.is_empty()).any(|name| {
-        let title = name.to_lowercase();
+        let title = fold(name);
         queries.iter().any(|q| !q.is_empty() && (title.contains(q) || q.contains(&title)))
     })
 }
@@ -57,9 +63,9 @@ mod tests {
         let titles = || ["Тихий закат", "Second wallpaper"].into_iter();
         for (model, field) in [("ТИХИЙ", ""), ("", "закат"), ("", "Тихий закат!"), ("Second wallpaper", "public")]
         {
-            assert!(protected_query(model, field, titles()));
+            assert!(protected_query(model, field, titles(), str::to_lowercase));
         }
-        assert!(!protected_query("sea", "sea", titles()));
-        assert!(!protected_query("", " ", titles()));
+        assert!(!protected_query("sea", "sea", titles(), str::to_lowercase));
+        assert!(!protected_query("", " ", titles(), str::to_lowercase));
     }
 }
