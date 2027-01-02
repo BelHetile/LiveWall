@@ -9,9 +9,24 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::media::{limiter, probe, thumb};
-use crate::model::{Item, ItemKind};
+use crate::model::{Availability, Item, ItemKind, MediaStorage};
+
+mod asset;
+mod guarded;
+mod reference;
+pub use asset::{StagedExternalAsset, validate_external_asset};
+pub(crate) use guarded::rename_exclusive;
+pub use guarded::{ImportError, StagedDownload, StagedUserImport};
+#[cfg(test)]
+pub use reference::capture_reference;
+pub use reference::{StagedReferences, reference_matches, stage_managed_copy, validate_reference};
+
+// Project preparation and preview extraction can each open an entire Wallpaper Engine package.
+static PROJECT_IMPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 const GENERIC_NAMES: [&str; 3] = ["scene", "gifscene", "project"];
+/// How many files of a batch are worked on together.
+const TOGETHER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -66,7 +81,7 @@ pub fn kind_for(extension: &str) -> Option<ItemKind> {
     return match extension.to_ascii_lowercase().as_str() {
         "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(ItemKind::Video),
         "gif" => Some(ItemKind::Gif),
-        "png" | "jpg" | "jpeg" | "heic" | "webp" | "tiff" | "bmp" => Some(ItemKind::Image),
+        "png" | "jpg" | "jpeg" | "heic" | "webp" | "tiff" | "tif" | "bmp" => Some(ItemKind::Image),
         bundle::PACKAGE => Some(ItemKind::Scene),
         _ => None,
     };
@@ -100,27 +115,22 @@ pub async fn run(
     policy: probe::Policy,
     transfer: Transfer,
 ) -> Report {
-    let mut set = tokio::task::JoinSet::new();
-    for (index, input) in inputs.iter().enumerate() {
-        let input = input.clone();
-        let dest_dir = dest_dir.to_path_buf();
-        let thumbs_dir = thumbs_dir.to_path_buf();
-        set.spawn(async move {
-            let outcome = import_one(input, dest_dir, thumbs_dir, policy, transfer).await;
-            return (index, outcome);
-        });
-    }
-    let mut ordered: Vec<(usize, Result<ImportedItem, Box<PathResult>>)> = Vec::with_capacity(inputs.len());
-    while let Some(joined) = set.join_next().await {
-        if let Ok(entry) = joined {
-            ordered.push(entry);
+    let mut waiting = inputs.iter().cloned().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    let mut outcomes = BTreeMap::new();
+    loop {
+        while running.len() < TOGETHER
+            && let Some((index, input)) = waiting.next()
+        {
+            let (dest_dir, thumbs_dir) = (dest_dir.to_owned(), thumbs_dir.to_owned());
+            running.spawn(async move { (index, import_one(input, dest_dir, thumbs_dir, policy, transfer).await) });
         }
+        let Some(done) = running.join_next().await else { break };
+        outcomes.extend(done);
     }
-    ordered.sort_by_key(|(index, _)| *index);
-
     let mut report = Report::default();
-    for (_, outcome) in ordered {
-        match outcome {
+    for (index, input) in inputs.iter().enumerate() {
+        match outcomes.remove(&index).unwrap_or_else(|| Err(skipped(input, "import task failed"))) {
             Ok(imported) => {
                 report.results.push(imported.result.clone());
                 report.imported.push(imported);
@@ -142,18 +152,32 @@ async fn import_one(
     transfer: Transfer,
 ) -> Result<ImportedItem, Box<PathResult>> {
     let task_input = PathBuf::from(&input);
-    // Scenes are packed in memory, and a whole Workshop folder may be dropped at once.
+    let (task_input, project) = tokio::task::spawn_blocking(move || {
+        let project = bundle::accepts(&task_input);
+        (task_input, project)
+    })
+    .await
+    .map_err(|_| skipped(&input, "import task failed"))?;
+    let project_permit = if project {
+        Some(PROJECT_IMPORT.acquire().await.map_err(|_| skipped(&input, "import task failed"))?)
+    } else {
+        None
+    };
     let permit = limiter().acquire().await.map_err(|_| skipped(&input, "import task failed"))?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if bundle::accepts(&task_input) {
-            return prepare_project(&task_input, &dest_dir, policy, transfer);
-        }
-        return prepare(&task_input, &dest_dir, policy, transfer);
+        let result = objc2::rc::autoreleasepool(|_| {
+            if project {
+                prepare_project(&task_input, &dest_dir, policy, transfer)
+            } else {
+                prepare(&task_input, &dest_dir, policy, transfer)
+            }
+        });
+        (result, project_permit)
     });
-    let prepared = match task.await {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(rejected)) => return Err(rejected),
+    let (prepared, _project_permit) = match task.await {
+        Ok((Ok(prepared), permit)) => (prepared, permit),
+        Ok((Err(rejected), _)) => return Err(rejected),
         Err(_) => return Err(skipped(&input, "import task failed")),
     };
     let thumbnail =
@@ -173,6 +197,9 @@ async fn import_one(
         id: prepared.id,
         kind: prepared.probe.kind,
         path: prepared.path.to_string_lossy().into_owned(),
+        storage: MediaStorage::Managed,
+        media_revision: None,
+        availability: Availability::Available,
         title: prepared.title,
         added_at: jiff::Timestamp::now(),
         folder: None,
@@ -336,17 +363,85 @@ fn place(input: &Path, target: &Path, transfer: Transfer) -> std::io::Result<()>
             Ok(())
         }
         Transfer::Move => {
-            if !std::fs::symlink_metadata(input)?.file_type().is_file() {
-                return Err(std::io::Error::other("not a regular downloaded file"));
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(input)?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(std::io::Error::other("not an owned regular downloaded file"));
             }
-            if std::fs::rename(input, target).is_ok() {
-                Ok(())
-            } else {
-                std::fs::copy(input, target)?;
-                std::fs::remove_file(input)
+            match rename_exclusive(input, target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::EXDEV) => copy_move_exclusive(input, target),
+                Err(error) => Err(error),
             }
         }
     };
+}
+
+/// Cross-volume fallback for a generated download file only. Verify a new
+/// exclusive scratch copy before removing the known source scratch inode.
+fn copy_move_exclusive(input: &Path, target: &Path) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut source =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(input)?;
+    let before = source.metadata()?;
+    let identity = |metadata: &std::fs::Metadata| {
+        (metadata.dev(), metadata.ino(), metadata.len(), metadata.mtime(), metadata.mtime_nsec())
+    };
+    if !before.is_file() || before.nlink() != 1 {
+        return Err(io::Error::other("not an owned downloaded file"));
+    }
+    let mut destination = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(target)?;
+    let result = (|| -> io::Result<()> {
+        let mut buffer = vec![0_u8; 256 * 1024];
+        let mut bytes = 0_u64;
+        let mut digest = Sha256::new();
+        loop {
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes = bytes
+                .checked_add(count as u64)
+                .filter(|bytes| *bytes <= before.len())
+                .ok_or_else(|| io::Error::other("downloaded file changed"))?;
+            destination.write_all(&buffer[..count])?;
+            digest.update(&buffer[..count]);
+        }
+        if bytes != before.len() || identity(&source.metadata()?) != identity(&before) {
+            return Err(io::Error::other("downloaded file changed"));
+        }
+        destination.sync_all()?;
+        let expected = digest.finalize();
+        let mut verify =
+            std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(target)?;
+        let mut read = 0_u64;
+        let mut digest = Sha256::new();
+        loop {
+            let count = verify.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            read += count as u64;
+            if read > bytes {
+                return Err(io::Error::other("download copy changed"));
+            }
+            digest.update(&buffer[..count]);
+        }
+        if read != bytes
+            || digest.finalize() != expected
+            || identity(&std::fs::symlink_metadata(input)?) != identity(&before)
+        {
+            return Err(io::Error::other("download copy verification failed"));
+        }
+        return std::fs::remove_file(input);
+    })();
+    if result.is_err() {
+        drop(destination);
+        let _ = std::fs::remove_file(target);
+    }
+    return result;
 }
 
 fn extension_of(input: &Path) -> Option<String> {
@@ -375,6 +470,30 @@ mod tests {
 
     fn policy() -> probe::Policy {
         return probe::Policy { fps_limit: 30, max_pixels: 2560 };
+    }
+
+    #[tokio::test]
+    async fn independent_batches_cannot_open_two_packages_at_once() {
+        let permit = PROJECT_IMPORT.acquire().await.unwrap();
+        assert!(PROJECT_IMPORT.try_acquire().is_err());
+        drop(permit);
+    }
+
+    #[test]
+    fn cross_volume_download_fallback_verifies_bytes_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("downloaded");
+        let destination = temp.path().join("new-scratch");
+        let bytes = vec![37_u8; 600_000]; // more than one bounded copy chunk
+        std::fs::write(&source, &bytes).unwrap();
+        std::fs::write(&destination, b"existing").unwrap();
+        assert!(copy_move_exclusive(&source, &destination).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        std::fs::remove_file(&destination).unwrap();
+        copy_move_exclusive(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
     }
 
     #[test]
@@ -418,6 +537,7 @@ mod tests {
         assert_eq!(kind_for("GIF"), Some(ItemKind::Gif));
         assert_eq!(kind_for("png"), Some(ItemKind::Image));
         assert_eq!(kind_for("jpeg"), Some(ItemKind::Image));
+        assert_eq!(kind_for("TIF"), Some(ItemKind::Image));
         assert_eq!(kind_for("PKG"), Some(ItemKind::Scene));
         assert_eq!(kind_for("avi"), None);
         assert_eq!(kind_for("txt"), None);

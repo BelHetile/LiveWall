@@ -20,6 +20,7 @@ use crate::engine::catcher::on_screen;
 use crate::engine::scene::canvas::{Canvas, Drawn, Exchange, FORMAT, News};
 use crate::engine::scene::host::System;
 use crate::engine::scene::voices::Voices;
+use crate::engine::source::Source;
 use crate::model::ItemId;
 use crate::platform::pointer;
 use crate::platform::sound::Ear;
@@ -121,13 +122,17 @@ impl View {
 }
 
 impl Worker {
-    pub fn start(item: ItemId, setup: Setup) -> Self {
+    pub(super) fn start(item: ItemId, setup: Setup, source: Source) -> Self {
+        Self::spawn(item, setup, move || source.current_for_open())
+    }
+
+    fn spawn(item: ItemId, setup: Setup, valid: impl Fn() -> bool + Send + 'static) -> Self {
         let (commands, inbox) = channel();
         let exchange = Arc::new(Exchange::default());
         let shared = Arc::clone(&exchange);
         let body = move || {
             unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
-            let work = std::panic::AssertUnwindSafe(|| run(item, &setup, &inbox, &shared));
+            let work = std::panic::AssertUnwindSafe(|| run(item, &setup, &inbox, &shared, &valid));
             let result = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("the scene crashed".to_string()));
             if let Err(problem) = result {
                 shared.fail(problem);
@@ -154,8 +159,20 @@ impl Worker {
     }
 }
 
-fn run(item: ItemId, setup: &Setup, inbox: &Receiver<Command>, exchange: &Exchange) -> Result<(), String> {
+fn run(
+    item: ItemId,
+    setup: &Setup,
+    inbox: &Receiver<Command>,
+    exchange: &Exchange,
+    valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    if !valid() {
+        return Err(super::SOURCE_CHANGED.into());
+    }
     let mut stage = autoreleasepool(|_| Stage::open(setup))?;
+    if !valid() {
+        return Err(super::SOURCE_CHANGED.into());
+    }
     loop {
         let command = match stage.wait() {
             Some(wait) => inbox.recv_timeout(wait),
@@ -174,6 +191,9 @@ fn run(item: ItemId, setup: &Setup, inbox: &Receiver<Command>, exchange: &Exchan
 }
 
 pub fn open(setup: &Setup) -> Result<(Rc<Gpu>, Renderer, Vec<Property>), String> {
+    if crate::staging_active() {
+        return Err("Scene rendering is unavailable in staging.".into());
+    }
     let gpu = Rc::new(Gpu::open().map_err(|error| error.to_string())?);
     gpu.device.on_uncaptured_error(Arc::new(|error: wgpu::Error| tracing::warn!(%error, "scene drawing failed")));
     let opened = bundle::load(&setup.path, setup.engine.clone()).map_err(|error| error.to_string())?;
@@ -263,8 +283,12 @@ impl Stage {
             self.renderer.point(view.place(point), self.pressed);
         }
         if self.pace.playing && self.pace.manner.listen && self.renderer.listens() {
-            let ear = self.ear.get_or_insert_with(Ear::open);
-            self.renderer.hear(ear.levels(passed.as_secs_f32()));
+            if self.ear.is_none() {
+                self.ear = Ear::open();
+            }
+            if let Some(ear) = &mut self.ear {
+                self.renderer.hear(ear.levels(passed.as_secs_f32()));
+            }
         }
         self.renderer.advance(if self.pace.playing { passed.as_secs_f32() * self.pace.speed } else { 0.0 });
         if self.pace.playing && self.pace.volume > 0.0 {
@@ -341,12 +365,40 @@ mod tests {
     }
 
     #[test]
+    fn actual_scene_worker_rejects_replaced_managed_source_before_renderer_open() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().expect("owned root");
+        let id = ItemId::new_v4();
+        let path = paths.wallpapers_dir().join(format!("{id}.pkg"));
+        std::fs::write(&path, b"owned source").unwrap();
+        let foreign = dir.path().join("foreign.pkg");
+        std::fs::write(&foreign, b"foreign sentinel").unwrap();
+        let item: crate::model::Item = serde_json::from_value(json!({
+            "id": id, "kind": "scene", "path": path, "title": "fixture", "added_at": "1970-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let source = Source::capture(&paths, &item, crate::paths::Visibility::Public).expect("owned source");
+        let setup =
+            Setup { path: source.path.clone(), engine: Some(dir.path().to_path_buf()), properties: BTreeMap::new() };
+        let parked = dir.path().join("parked.pkg");
+        std::fs::rename(&source.path, &parked).unwrap();
+        std::os::unix::fs::symlink(&foreign, &source.path).unwrap();
+        let worker = Worker::start(id, setup, source.clone());
+        assert!(matches!(wait(&worker), News::Problem(problem) if problem == super::super::SOURCE_CHANGED));
+        std::fs::remove_file(&source.path).unwrap();
+        std::fs::rename(parked, &source.path).unwrap();
+        assert!(source.current_for_open());
+        assert_eq!(std::fs::read(foreign).unwrap(), b"foreign sentinel");
+    }
+
+    #[test]
     fn a_scene_is_drawn_on_its_own_thread() {
         if Gpu::open().is_err() {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");
-        let worker = Worker::start(ItemId::nil(), sample(dir.path()));
+        let worker = Worker::spawn(ItemId::nil(), sample(dir.path()), || true);
         let screen = CGSize::new(320.0, 180.0);
         worker.send(Command::View(View::new(rect(0.0, 0.0, 320.0, 180.0), screen, 1.0).expect("view")));
         let News::Frame(paused) = wait(&worker) else { panic!("a paused scene still shows a frame") };
@@ -357,14 +409,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(worker.news().is_none(), "a scene where nothing moves rests");
         let moving = colored(dir.path(), &json!({ "value": "1 0.5 0", "script": BLINK }));
-        let worker = Worker::start(ItemId::nil(), moving);
+        let worker = Worker::spawn(ItemId::nil(), moving, || true);
         worker.send(Command::View(View::new(rect(0.0, 0.0, 320.0, 180.0), screen, 1.0).expect("view")));
         worker.send(Command::Pace(Pace { playing: true, ..Pace::default() }));
         let shown = (0..5).filter(|_| matches!(wait(&worker), News::Frame(_))).count();
         assert_eq!(shown, 5, "one that moves keeps drawing");
         let mut broken = sample(dir.path());
         broken.path = dir.path().join("gone.pkg");
-        assert!(matches!(wait(&Worker::start(ItemId::nil(), broken)), News::Problem(_)));
+        assert!(matches!(wait(&Worker::spawn(ItemId::nil(), broken, || true)), News::Problem(_)));
     }
 
     #[test]

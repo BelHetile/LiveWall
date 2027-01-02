@@ -140,7 +140,7 @@ fn raster_source(kind: &str) -> bool {
     );
 }
 
-pub(super) fn decode(bytes: &[u8], pixels: u32) -> Option<(CFRetained<CGImage>, usize)> {
+pub(in crate::ui) fn decode(bytes: &[u8], pixels: u32) -> Option<(CFRetained<CGImage>, usize)> {
     // Disable full-image caching on the source. Only its downsampled first frame is retained.
     let keys = [unsafe { kCGImageSourceShouldCache }];
     let no = CFBoolean::new(false);
@@ -239,7 +239,28 @@ mod tests {
     }
 
     #[test]
-    fn imageio_downsamples_without_retaining_full_source() {
+    fn five_hundred_rows_decode_only_changed_visible_pictures() {
+        let catalog: Vec<_> = (0..500).map(key).collect();
+        let data = png_fixture();
+        let mut cache = Cache::new(CACHE_BYTES, CACHE_ENTRIES);
+        let mut measure = |rows: &[Key]| {
+            let visible = rows.iter().cloned().collect::<HashSet<_>>();
+            let mut decodes = 0;
+            for row in rows {
+                if cache.get(row).is_none() {
+                    let (pixels, cost) = decode(&data, 256).expect("fixture decodes");
+                    decodes += 1;
+                    assert!(cache.insert(row.clone(), pixels, cost, &visible));
+                }
+            }
+            decodes
+        };
+        assert_eq!(measure(&catalog[..8]), 8);
+        assert_eq!(measure(&catalog[..8]), 0);
+        assert_eq!(measure(&catalog[1..9]), 1);
+    }
+
+    fn png_fixture() -> Vec<u8> {
         use objc2_core_foundation::CFMutableData;
         use objc2_image_io::CGImageDestination;
         let width = 1024u32;
@@ -251,10 +272,14 @@ mod tests {
         let dest = unsafe { CGImageDestination::with_data(&data, &png, 1, None) }.expect("png");
         unsafe { dest.add_image(&source, None) };
         assert!(unsafe { dest.finalize() });
-        let bytes = unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap()) };
-        let (small, cost) = decode(bytes, 256).expect("thumbnail");
+        unsafe { std::slice::from_raw_parts(data.byte_ptr(), usize::try_from(data.length()).unwrap()) }.to_vec()
+    }
+
+    #[test]
+    fn imageio_downsamples_without_retaining_full_source() {
+        let (small, cost) = decode(&png_fixture(), 256).expect("thumbnail");
         assert_eq!((CGImage::width(Some(&small)), CGImage::height(Some(&small))), (256, 128));
-        assert!(cost < rgba.len());
+        assert!(cost < 1024 * 512 * 4);
         assert!(decode(b"invalid", 256).is_none());
     }
 }

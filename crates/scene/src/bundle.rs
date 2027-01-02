@@ -225,14 +225,12 @@ pub fn cover(path: &Path) -> Result<Cover, Error> {
 }
 
 pub fn load(path: &Path, engine: Option<PathBuf>) -> Result<Opened, Error> {
-    let package = Package::open(path)?;
-    let note = package.get(PROJECT).unwrap_or_default();
-    if note.len() > MAX_DOCUMENT_BYTES {
-        return Err(Error::Format("the scene document exceeds the 16 MiB limit"));
-    }
-    let project = Project::parse(note).unwrap_or_default();
-    let (_, document) = read(&package, &project)?;
-    return Ok(Opened { files: Files::new(package, engine), document, project });
+    let files = Files::open(path, engine)?;
+    let note = files.member(PROJECT, MAX_DOCUMENT_BYTES)?.unwrap_or_default();
+    let project = Project::parse(&note).unwrap_or_default();
+    let name = scene_name(&project, files.names(), |name| files.contains(name))?;
+    let document = Document::parse(&files.json(&name)?);
+    return Ok(Opened { files, document, project });
 }
 
 impl Opened {
@@ -246,13 +244,23 @@ impl Opened {
     }
 }
 
+fn scene_name<'a>(
+    project: &Project,
+    names: impl Iterator<Item = &'a str>,
+    known: impl Fn(&str) -> bool,
+) -> Result<String, Error> {
+    if let Some(named) = [project.file.as_str(), SCENE].into_iter().find(|name| known(name)) {
+        return Ok(named.to_string());
+    }
+    return names
+        .filter(|name| !name.contains('/') && *name != PROJECT)
+        .find(|name| Path::new(name).extension().is_some_and(|extension| extension == "json"))
+        .map(str::to_string)
+        .ok_or_else(|| Error::Missing(SCENE.to_string()));
+}
+
 fn read(package: &Package, project: &Project) -> Result<(String, Document), Error> {
-    let named = [project.file.as_str(), SCENE].into_iter().find(|name| package.get(name).is_some());
-    let alone = || {
-        let mut top = package.names().filter(|name| !name.contains('/') && *name != PROJECT);
-        return top.find(|name| Path::new(name).extension().is_some_and(|extension| extension == "json"));
-    };
-    let name = named.or_else(alone).ok_or_else(|| Error::Missing(SCENE.to_string()))?.to_string();
+    let name = scene_name(project, package.names(), |name| package.get(name).is_some())?;
     let json = Files::json_of(package.get(&name).unwrap_or_default(), &name)?;
     return Ok((name, Document::parse(&json)));
 }

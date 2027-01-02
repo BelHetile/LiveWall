@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use crate::Error;
 
+pub(super) const MAX_WORD: usize = 1024;
+
 const SYMBOLS: &[&str] = &[
     "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "^^", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
     "<<", ">>", "##", "+", "-", "*", "/", "%", "<", ">", "=", "!", "&", "|", "^", "~", "?", ":", ";", ",", ".", "(",
@@ -44,7 +46,7 @@ impl fmt::Display for Kind {
 pub struct Token {
     pub kind: Kind,
     pub place: Place,
-    pub hidden: Vec<String>,
+    pub hidden: Vec<Rc<str>>,
 }
 
 impl Token {
@@ -74,8 +76,14 @@ pub fn scan(text: &str, place: &Place) -> Result<Vec<Token>, Error> {
             continue;
         }
         let digits = byte.is_ascii_digit() || (byte == b'.' && bytes.get(at + 1).is_some_and(u8::is_ascii_digit));
+        if tokens.len() >= super::preprocess::MAX_TOKENS {
+            return Err(place.error("the shader contains too many tokens"));
+        }
         let (kind, end) = if is_word(byte) && !digits {
             let end = span(bytes, at, is_word);
+            if end - at > MAX_WORD {
+                return Err(place.error("the identifier is too long"));
+            }
             (Kind::Word(text[at..end].to_string()), end)
         } else if digits {
             number(text, at).ok_or_else(|| place.error("unreadable number"))?

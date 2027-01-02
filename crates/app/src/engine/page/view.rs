@@ -130,6 +130,9 @@ impl Listener {
 
     // Links open in the browser of the user, anything else happens in the wallpaper.
     fn leads_away(&self, action: &WKNavigationAction) -> bool {
+        if crate::staging_active() {
+            return true;
+        }
         let (frame, kind) = unsafe { (action.targetFrame(), action.navigationType()) };
         let Some(address) = unsafe { action.request() }.URL() else { return false };
         let site = address.scheme().is_some_and(|scheme| ["http", "https"].contains(&&*scheme.to_string()));
@@ -196,10 +199,17 @@ fn store_id(item: ItemId) -> Option<Retained<NSUUID>> {
 }
 
 pub fn forget(item: ItemId) {
-    try_to_forget(item, 0);
+    // WebKit's data stores are OS-owned rather than part of the isolated
+    // fixture root. A staging UUID must never delete one.
+    if !crate::staging_active() {
+        try_to_forget(item, 0);
+    }
 }
 
 fn try_to_forget(item: ItemId, turn: usize) {
+    if crate::staging_active() {
+        return;
+    }
     let Some(seconds) = FORGET_AFTER.get(turn) else { return };
     schedule_block(*seconds, false, move || {
         let (Some(mtm), Some(id)) = (MainThreadMarker::new(), store_id(item)) else { return };
@@ -221,7 +231,16 @@ fn picture(image: *mut NSImage) -> Option<CFRetained<CGImage>> {
 
 impl PageView {
     // The page is there but clear until it is worth looking at.
-    pub(super) fn open(mtm: MainThreadMarker, item: ItemId, host: &NSView, location: Location, start: &str) -> Self {
+    pub(super) fn open(
+        mtm: MainThreadMarker,
+        item: ItemId,
+        host: &NSView,
+        location: Location,
+        start: &str,
+    ) -> Option<Self> {
+        if crate::staging_active() {
+            return None;
+        }
         let (news, clicked, unanswered) = (RefCell::default(), Cell::default(), Cell::default());
         let mail = Rc::new(Mail { item, news, clicked, unanswered });
         let listener = Listener::new(mtm, Rc::clone(&mail));
@@ -253,7 +272,7 @@ impl PageView {
             web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*listener)));
             web.loadFileURL_allowingReadAccessToURL(&file, &grant);
         }
-        return Self { web, folder: location.folder, mail, _listener: listener };
+        return Some(Self { web, folder: location.folder, mail, _listener: listener });
     }
 
     pub(super) fn folder(&self) -> &Path {

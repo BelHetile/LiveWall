@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,68 @@ use tokio::task::JoinHandle;
 
 pub const ESCALATION: Duration = Duration::from_secs(3);
 const EVICT_AFTER: Duration = Duration::from_mins(10);
+
+/// Terminal reports alone do not prove a queued/cancelled worker has left
+/// its critical section. Count ownership from enqueue through actual task drop.
+#[derive(Default)]
+pub struct Flights(Arc<AtomicUsize>);
+
+pub struct Flight(Arc<AtomicUsize>);
+
+impl Flights {
+    pub fn begin(&self) -> Flight {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Flight(Arc::clone(&self.0))
+    }
+
+    pub fn idle(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A stop and the handoff from asynchronous lookup to either download queue must not pass one another.
+#[derive(Default)]
+pub struct PendingDownloads(Mutex<PendingBatch>);
+
+#[derive(Default)]
+struct PendingBatch {
+    generation: u64,
+    count: usize,
+}
+
+impl PendingDownloads {
+    pub fn begin(&self) -> u64 {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        batch.count += 1;
+        batch.generation
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).count
+    }
+
+    pub fn finish<T>(&self, generation: u64, enqueue: impl FnOnce() -> T) -> Option<T> {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Even a stopped lookup may still be using local tools. Keep it busy until it actually returns.
+        batch.count -= 1;
+        if batch.generation != generation {
+            return None;
+        }
+        Some(enqueue())
+    }
+
+    pub fn stop(&self, cancel: impl FnOnce()) {
+        let mut batch = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        batch.generation = batch.generation.wrapping_add(1);
+        cancel();
+    }
+}
 
 pub trait Lifecycle: Clone + Send + 'static {
     fn queued() -> Self;
@@ -54,6 +117,10 @@ impl<K: Ord + Clone + Send + 'static, S: Lifecycle> Registry<K, S> {
 
     pub fn status(&self, key: &K) -> Option<S> {
         return self.records.lock().ok()?.get(key).map(|record| record.state.clone());
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.records.lock().is_ok_and(|records| records.values().all(|record| record.state.is_terminal()))
     }
 
     pub fn snapshot(&self) -> Vec<(K, S)> {
@@ -223,6 +290,53 @@ mod tests {
         fn is_terminal(&self) -> bool {
             *self == Self::Cancelled
         }
+    }
+
+    #[test]
+    fn stopped_lookups_cannot_enqueue_or_consume_the_next_batch() {
+        let pending = PendingDownloads::default();
+        let link = pending.begin();
+        let workshop = pending.begin();
+        assert_eq!(pending.count(), 2);
+        pending.stop(|| assert!(pending.0.try_lock().is_err(), "queue scan must exclude admissions"));
+        pending.stop(|| {});
+        assert_eq!(pending.count(), 2, "unwinding lookups still block storage moves and updates");
+        let fresh = pending.begin();
+        for old in [link, workshop] {
+            assert_eq!(pending.finish(old, || panic!("stopped lookup enqueued")), None::<()>);
+        }
+        assert_eq!(pending.count(), 1);
+        let id = pending.finish(fresh, || {
+            assert!(pending.0.try_lock().is_err(), "admission must exclude a simultaneous stop");
+            42
+        });
+        assert_eq!(id, Some(42));
+        assert_eq!(pending.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_report_does_not_prove_queued_worker_has_exited() {
+        let jobs = Registry::<u8, State>::new(Handle::current());
+        let flights = Flights::default();
+        assert!(jobs.is_idle() && flights.idle());
+        assert!(jobs.insert(1));
+        let first = flights.begin();
+        assert!(!jobs.is_idle() && !flights.idle());
+        jobs.cancel(&1);
+        assert!(jobs.is_idle() && !flights.idle());
+        let second = flights.begin();
+        drop(first);
+        assert!(!flights.idle());
+        drop(second);
+        assert!(jobs.is_idle() && flights.idle());
+        assert!(jobs.insert(2));
+        let staged = flights.begin();
+        jobs.set_state(&2, State::Running);
+        drop(staged);
+        // Worker is done but its main-thread publication hasn't settled.
+        assert!(flights.idle() && !jobs.is_idle());
+        jobs.finish(&2, State::Cancelled);
+        assert!(flights.idle() && jobs.is_idle());
     }
 
     #[tokio::test]

@@ -12,9 +12,10 @@ use objc2_foundation::NSArray;
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspectFill};
 
 use crate::i18n::{text, tr, trf};
+use crate::ui::monitor_inventory::{Inventory, Panel};
 use crate::ui::palette::Theme;
 use crate::ui::player;
-use crate::ui::state::desktop_name;
+use crate::ui::state::{Scope, ScopeTicket, desktop_name};
 use crate::ui::view::{Library, Target};
 use crate::ui::wall::{TILE_ASPECT, duration};
 use crate::ui::widgets::{self, Weight};
@@ -24,13 +25,39 @@ const PADDING: CGFloat = 20.0;
 const GAP: CGFloat = 20.0;
 const MIN_CARD: CGFloat = 340.0;
 const MAX_CARD: CGFloat = 620.0;
-const CAPTION: CGFloat = 58.0;
-const BUTTON: CGSize = CGSize::new(118.0, 26.0);
+const CAPTION: CGFloat = 90.0;
 const SMALL: CGSize = CGSize::new(104.0, 92.0);
 const SHELF_RADIUS: CGFloat = 24.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DeskIntent {
+    Desktop(ScopeTicket),
+    LockScreen,
+}
+
+impl DeskIntent {
+    fn capture(target: Target, library: &Library) -> Option<Self> {
+        match target {
+            Target::Lock => Some(Self::LockScreen),
+            Target::All => library.scope_ticket(Scope::All).map(Self::Desktop),
+            Target::Desktop(index) => library.scope_ticket(Scope::Space(index)).map(Self::Desktop),
+        }
+    }
+
+    fn visual_target(&self, library: &Library) -> Option<Target> {
+        match self {
+            Self::LockScreen => Some(Target::Lock),
+            Self::Desktop(ticket) => match library.resolve_scope_ticket(ticket)? {
+                Scope::All => Some(Target::All),
+                Scope::Space(index) => Some(Target::Desktop(index)),
+            },
+        }
+    }
+}
+
 pub struct DeskIvars {
     target: Target,
+    intent: Option<DeskIntent>,
     large: bool,
     art: Retained<CALayer>,
     ring: Retained<CALayer>,
@@ -63,15 +90,20 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
-            let target = self.ivars().target;
-            if self.ivars().large {
-                later(move |ui, mtm| ui.choose_desk(mtm, target));
+            if self.ivars().large
+                && let Some(intent) = self.ivars().intent.clone()
+            {
+                later(move |ui, mtm| {
+                    if let Some(target) = intent.visual_target(&ui.library) {
+                        ui.choose_desk(mtm, target);
+                    }
+                });
             }
         }
 
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            let welcome = drop::carried(info).is_some();
+            let welcome = self.ivars().intent.is_some() && drop::carried(info).is_some();
             self.light(welcome);
             if welcome { NSDragOperation::Copy } else { NSDragOperation::None }
         }
@@ -93,9 +125,8 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(item) = drop::carried(info) {
-                let target = self.ivars().target;
-                later(move |ui, _| ui.put(item, target));
+            if let (Some(item), Some(intent)) = (drop::carried(info), self.ivars().intent.clone()) {
+                later(move |ui, _| ui.put(item, intent));
                 true
             } else {
                 false
@@ -106,15 +137,44 @@ define_class!(
 
 fn title(target: Target) -> String {
     return match target {
-        Target::All => tr("All Desktops"),
+        Target::All => tr("Default Wallpaper"),
         Target::Desktop(space) => desktop_name(space),
         Target::Lock => tr("Lock Screen"),
     };
 }
 
+fn lock_media(availability: crate::model::Availability, reference: bool, playable: bool) -> Option<&'static str> {
+    use crate::model::Availability::{Unavailable, Unknown};
+    if reference && availability == Unknown {
+        return Some("Checking original…");
+    }
+    if availability == Unavailable || !playable {
+        return Some("Wallpaper media is unavailable.");
+    }
+    None
+}
+
 fn note(library: &Library, target: Target) -> String {
-    let own = library.find(target).is_some();
-    let name = library.shown(target).map(|index| library.items[index].title.clone());
+    let own = if target == Target::Lock { library.lock_explicit } else { library.find(target).is_some() };
+    let item = library.shown(target).and_then(|index| library.items.get(index));
+    if target == Target::Lock
+        && own
+        && let Some(item) = item
+        && let Some(reason) = lock_media(item.availability, item.reference, item.playable)
+    {
+        return trf("%@ · %@", &[text(item.title.clone()), text(crate::i18n::tr_error(reason))]);
+    }
+    let name = item.map(|item| item.title.clone());
+    match library.effective_binding(target) {
+        super::view::PlaylistBinding::Sealed => return tr("Private Playlist Locked"),
+        super::view::PlaylistBinding::Visible(id) => {
+            if let Some(list) = library.playlist(id) {
+                let name = name.unwrap_or_else(|| tr("No wallpaper scheduled"));
+                return trf("%@ · %@", &[text(list.name.clone()), text(name)]);
+            }
+        }
+        super::view::PlaylistBinding::Unbound => {}
+    }
     let Some(name) = name else { return tr("No wallpaper") };
     return match target {
         Target::Lock if !own => tr("Same as the desktop"),
@@ -122,13 +182,20 @@ fn note(library: &Library, target: Target) -> String {
             Some(lock) => trf("%@ · frame at %@", &[text(name), text(duration(lock.time))]),
             None => name,
         },
-        Target::Desktop(_) if !own => trf("%@ · as on all desktops", &[text(name)]),
+        Target::Desktop(_) if !own => trf("%@ · default wallpaper", &[text(name)]),
         _ => name,
     };
 }
 
 impl DeskView {
-    fn new(mtm: MainThreadMarker, target: Target, large: bool, theme: &Theme, actions: &AnyObject) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        target: Target,
+        library: &Library,
+        large: bool,
+        theme: &Theme,
+        actions: &AnyObject,
+    ) -> Retained<Self> {
         let radius = if large { 16.0 } else { 9.0 };
         let art = CALayer::new();
         art.setCornerRadius(radius);
@@ -153,12 +220,12 @@ impl DeskView {
         }
         let button = |title: &str, action| {
             let button = widgets::compact(mtm, title, Some(action), Some(actions));
-            button.setTag(target.tag());
             button.setHidden(true);
             return button;
         };
         let this = Self::alloc(mtm).set_ivars(DeskIvars {
             target,
+            intent: DeskIntent::capture(target, library),
             large,
             art,
             ring,
@@ -166,7 +233,7 @@ impl DeskView {
             note,
             time,
             change: button("Change…", sel!(deskChange:)),
-            reset: button("As the Others", sel!(deskReset:)),
+            reset: button(if target == Target::Lock { "Follow Desktop" } else { "As the Others" }, sel!(deskReset:)),
             shown: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -208,17 +275,14 @@ impl DeskView {
             return;
         }
         let buttons = [&ivars.change, &ivars.reset];
-        let shown = buttons.iter().filter(|button| !button.isHidden()).count();
-        #[allow(clippy::cast_precision_loss)]
-        let taken = shown as CGFloat * (BUTTON.width + 8.0);
-        let mut right = bounds.width - inset;
+        let mut left = inset;
         for button in buttons.into_iter().filter(|button| !button.isHidden()) {
-            right -= BUTTON.width;
-            place(button, right, below + 15.0, BUTTON.width, BUTTON.height);
-            right -= 8.0;
+            let size = button.fittingSize();
+            place(button, left, below + 50.0, size.width, size.height.max(26.0));
+            left += size.width + 8.0;
         }
-        place(&ivars.name, inset + 2.0, below + 10.0, (width - taken).max(80.0), 19.0);
-        place(&ivars.note, inset + 2.0, below + 30.0, (width - taken).max(80.0), 16.0);
+        place(&ivars.name, inset + 2.0, below + 8.0, width - 2.0, 19.0);
+        place(&ivars.note, inset + 2.0, below + 29.0, width - 2.0, 16.0);
         place(&ivars.time, inset, inset + 26.0, width, 54.0);
     }
 
@@ -252,12 +316,22 @@ impl DeskView {
             let now = jiff::Zoned::now();
             ivars.time.setStringValue(&widgets::raw(&now.strftime("%H:%M").to_string()));
         }
-        let line = note(library, ivars.target);
+        let line = if ivars.intent.is_some() {
+            note(library, ivars.target)
+        } else {
+            tr("macOS does not name this desktop now. Try again later.")
+        };
         self.setToolTip(Some(&widgets::raw(&line)));
         if ivars.large {
             ivars.note.setStringValue(&widgets::raw(&line));
             ivars.change.setHidden(false);
-            ivars.reset.setHidden(library.find(ivars.target).is_none());
+            ivars.change.setEnabled(ivars.intent.is_some());
+            ivars.reset.setEnabled(ivars.intent.is_some());
+            ivars.reset.setHidden(
+                !(ivars.target == Target::Lock && library.lock_explicit)
+                    && library.find(ivars.target).is_none()
+                    && library.playlist_for(ivars.target) == super::view::PlaylistBinding::Unbound,
+            );
         }
         self.setNeedsLayout(true);
     }
@@ -276,6 +350,7 @@ pub struct GridIvars {
     scroll: Retained<NSScrollView>,
     document: Retained<widgets::Flipped>,
     cards: RefCell<Vec<Retained<DeskView>>>,
+    inventory: Panel,
     width: Cell<CGFloat>,
 }
 
@@ -296,6 +371,14 @@ define_class!(
 
 // The page with everything that is on the screens now.
 impl DeskGrid {
+    pub fn discard_projection(&self) {
+        for card in self.ivars().cards.borrow_mut().drain(..) {
+            card.removeFromSuperview();
+        }
+        self.ivars().inventory.clear();
+        self.ivars().document.setFrameSize(CGSize::ZERO);
+    }
+
     pub fn release_artwork(&self) {
         for card in self.ivars().cards.borrow().iter() {
             card.release_artwork();
@@ -310,7 +393,9 @@ impl DeskGrid {
         scroll.setAutomaticallyAdjustsContentInsets(true);
         let document = widgets::Flipped::new(mtm);
         scroll.setDocumentView(Some(&document));
-        let ivars = GridIvars { scroll, document, cards: RefCell::new(Vec::new()), width: Cell::new(0.0) };
+        let inventory = Panel::new(mtm);
+        document.addSubview(&inventory.view);
+        let ivars = GridIvars { scroll, document, cards: RefCell::new(Vec::new()), inventory, width: Cell::new(0.0) };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.addSubview(&this.ivars().scroll);
@@ -318,15 +403,34 @@ impl DeskGrid {
         return this;
     }
 
-    pub fn sync(&self, library: &Library, theme: &Theme, actions: &AnyObject) {
+    pub(super) fn intent_for(&self, sender: &NSButton, reset: bool) -> Option<DeskIntent> {
+        self.ivars().cards.borrow().iter().find_map(|card| {
+            let ivars = card.ivars();
+            let button = if reset { &ivars.reset } else { &ivars.change };
+            if std::ptr::eq(sender, &raw const **button) { ivars.intent.clone() } else { None }
+        })
+    }
+
+    pub fn sync_artwork(&self, library: &Library) {
+        for card in self.ivars().cards.borrow().iter() {
+            card.sync(library);
+        }
+    }
+
+    pub fn sync(&self, library: &Library, inventory: &Inventory, theme: &Theme, actions: &AnyObject) {
         let ivars = self.ivars();
+        let changed_inventory = ivars.inventory.sync(inventory, theme, actions);
         let wanted = targets(library, false);
-        let fits = ivars.cards.borrow().iter().map(|card| card.ivars().target).eq(wanted.iter().copied());
+        let fits = ivars.cards.borrow().len() == wanted.len()
+            && ivars.cards.borrow().iter().zip(&wanted).all(|(card, target)| {
+                card.ivars().target == *target && card.ivars().intent == DeskIntent::capture(*target, library)
+            });
         if !fits {
             for card in ivars.cards.borrow_mut().drain(..) {
                 card.removeFromSuperview();
             }
-            let cards = wanted.into_iter().map(|target| DeskView::new(self.mtm(), target, true, theme, actions));
+            let cards =
+                wanted.into_iter().map(|target| DeskView::new(self.mtm(), target, library, true, theme, actions));
             *ivars.cards.borrow_mut() = cards.collect();
             for card in ivars.cards.borrow().iter() {
                 ivars.document.addSubview(card);
@@ -336,7 +440,7 @@ impl DeskGrid {
             card.paint(theme);
             card.sync(library);
         }
-        self.arrange(!fits);
+        self.arrange(!fits || changed_inventory);
     }
 
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -348,6 +452,15 @@ impl DeskGrid {
         }
         ivars.width.set(room.width);
         let cards = ivars.cards.borrow();
+        // Match the existing minimum card/document width during transient
+        // zero-width layout; the stack's inner label width is never negative.
+        let panel_width = (room.width - PADDING * 2.0).max(MIN_CARD);
+        let panel_height = ivars.inventory.height(panel_width);
+        ivars
+            .inventory
+            .view
+            .setFrame(CGRect::new(CGPoint::new(PADDING, PADDING), CGSize::new(panel_width, panel_height)));
+        let card_top = PADDING + if panel_height > 0.0 { panel_height + GAP } else { 0.0 };
         let usable = (room.width - PADDING * 2.0).max(MIN_CARD);
         let columns = ((usable + GAP) / (MIN_CARD + GAP)).floor().clamp(1.0, 3.0);
         let width = ((usable - GAP * (columns - 1.0)) / columns).min(MAX_CARD);
@@ -356,11 +469,11 @@ impl DeskGrid {
         let columns = columns as usize;
         for (position, card) in cards.iter().enumerate() {
             let (column, row) = ((position % columns) as CGFloat, (position / columns) as CGFloat);
-            let origin = CGPoint::new(left + column * (width + GAP), PADDING + row * (height + GAP));
+            let origin = CGPoint::new(left + column * (width + GAP), card_top + row * (height + GAP));
             card.setFrame(CGRect::new(origin, CGSize::new(width, height)));
         }
         let rows = cards.len().div_ceil(columns) as CGFloat;
-        let total = PADDING + rows * (height + GAP) + player::ROOM;
+        let total = card_top + rows * (height + GAP) + player::ROOM;
         ivars.document.setFrameSize(CGSize::new(room.width, total));
     }
 }
@@ -373,9 +486,26 @@ pub struct Shelf {
 }
 
 impl Shelf {
+    pub fn discard_projection(&self) {
+        for card in self.cards.borrow_mut().drain(..) {
+            self.row.removeArrangedSubview(&card);
+            card.removeFromSuperview();
+        }
+        self.view.setHidden(true);
+        self.view.setAlphaValue(0.0);
+    }
+
     pub fn release_artwork(&self) {
         for card in self.cards.borrow().iter() {
             card.release_artwork();
+        }
+    }
+
+    pub fn sync_artwork(&self, library: &Library) {
+        if !self.view.isHidden() {
+            for card in self.cards.borrow().iter() {
+                card.sync(library);
+            }
         }
     }
 
@@ -398,11 +528,16 @@ impl Shelf {
     pub fn show(&self, on: bool, library: &Library, theme: &Theme, actions: &AnyObject) {
         if on {
             let wanted = targets(library, true);
-            let fits = self.cards.borrow().iter().map(|card| card.ivars().target).eq(wanted.iter().copied());
+            let fits = self.cards.borrow().len() == wanted.len()
+                && self.cards.borrow().iter().zip(&wanted).all(|(card, target)| {
+                    card.ivars().target == *target && card.ivars().intent == DeskIntent::capture(*target, library)
+                });
             if !fits {
                 let mtm = self.row.mtm();
-                let cards: Vec<Retained<DeskView>> =
-                    wanted.into_iter().map(|target| DeskView::new(mtm, target, false, theme, actions)).collect();
+                let cards: Vec<Retained<DeskView>> = wanted
+                    .into_iter()
+                    .map(|target| DeskView::new(mtm, target, library, false, theme, actions))
+                    .collect();
                 for card in &cards {
                     card.widthAnchor().constraintEqualToConstant(SMALL.width).setActive(true);
                     card.heightAnchor().constraintEqualToConstant(SMALL.height).setActive(true);
@@ -419,7 +554,18 @@ impl Shelf {
     }
 }
 
-pub fn summary(library: &Library) -> String {
-    let count = i64::try_from(library.desktops).unwrap_or(0);
-    return crate::i18n::trf("Desktops: %ld · Lock Screen", &[crate::i18n::Arg::Int(count)]);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Availability::{Available, Unavailable, Unknown};
+
+    #[test]
+    fn a_missing_source_of_the_lock_screen_is_told_apart_from_one_being_checked() {
+        assert_eq!(lock_media(Unknown, true, false), Some("Checking original…"));
+        assert_eq!(lock_media(Unavailable, true, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Unavailable, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Available, false, false), Some("Wallpaper media is unavailable."));
+        assert_eq!(lock_media(Available, true, true), None);
+        assert_eq!(lock_media(Unknown, false, true), None);
+    }
 }

@@ -69,6 +69,217 @@ fn search_options_reach_ipc_and_the_result_reaches_stdout() {
 }
 
 #[test]
+fn playlist_commands_reach_ipc_as_ordered_revision_checked_requests() {
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "create",
+            "Night",
+            "--item",
+            "b",
+            "--item",
+            "a",
+            "--interval-minutes",
+            "5",
+            "--shuffle",
+            "--auto-rotate",
+            "false",
+        ],
+        proto::encode(&proto::Response::ok(json!({"id":"playlist","revision":1}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-create","name":"Night","items":["b","a"],"interval-minutes":5,"shuffle":true,"auto-rotate":false})
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["revision"], 1);
+    let (out, wire) = fake_reply(
+        &["--json", "playlist", "update", "p", "--clear-items", "--shuffle", "false", "--expected-revision", "9"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Busy, "playlist revision changed")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"playlist-update","id":"p","items":[],"shuffle":false,"expected-revision":9}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("playlist revision changed"));
+    let (out, wire) = fake_reply(
+        &["--json", "playlist", "assign", "p", "--target", "space", "--target-id", "s"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "playlist unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-assign","playlist":"p","target":{"space":{"space":"s"}},"everywhere":false})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let (out, wire) =
+        fake_reply(&["--json", "playlist", "unassign", "--everywhere"], proto::encode(&proto::Response::ok(json!({}))));
+    assert_eq!(wire, json!({"v":1,"cmd":"playlist-assign","playlist":null,"target":"default","everywhere":true}));
+    assert!(out.status.success());
+}
+
+#[test]
+fn recurring_playlist_controls_reach_the_socket_and_return_real_errors() {
+    let weekly = r#"{"kind":"weekly","days":["a",null,null,null,null,null,"b"]}"#;
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "create",
+            "Week",
+            "--item",
+            "a",
+            "--item",
+            "b",
+            "--schedule",
+            weekly,
+            "--wait-video-end",
+            "true",
+            "--change-while-paused",
+            "true",
+            "--start-first",
+            "true",
+            "--hotkey",
+            "ctrl+opt+1",
+            "--transition",
+            "fade",
+        ],
+        proto::encode(&proto::Response::ok(json!({"id":"p","revision":1}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-create","name":"Week","items":["a","b"],"interval-minutes":30,"shuffle":false,"auto-rotate":true,
+        "schedule":{"kind":"weekly","days":["a",null,null,null,null,null,"b"]},"wait-video-end":true,"change-while-paused":true,
+        "start-first":true,"transition":{"kind":"fade"},"hotkey":{"key":"1","modifiers":["control","option"]}})
+    );
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "playlist",
+            "update",
+            "p",
+            "--schedule",
+            "timer",
+            "--wait-video-end",
+            "false",
+            "--change-while-paused",
+            "false",
+            "--start-first",
+            "false",
+            "--clear-hotkey",
+            "--clear-transition",
+            "--expected-revision",
+            "1",
+        ],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "playlist unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"playlist-update","id":"p","schedule":{"kind":"timer"},"wait-video-end":false,"change-while-paused":false,
+        "start-first":false,"clear-hotkey":true,"clear-transition":true,"expected-revision":1})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("playlist unavailable"));
+}
+
+#[test]
+fn storage_and_reference_commands_reach_ipc_without_implicit_consent() {
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "plan", "/Volumes/Test"],
+        proto::encode(&proto::Response::ok(json!({"id":"p","files":2,"bytes":400,"free-bytes":100_000_000}))),
+    );
+    assert!(out.status.success());
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-plan","parent":"/Volumes/Test"}));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["id"], "p");
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "migrate", "p"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::ConsentRequired, "confirmation required")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-migrate","plan":"p","consent":false}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let (out, wire) = fake_reply(
+        &["--json", "storage", "cancel", "p"],
+        proto::encode(&proto::Response::ok(json!({"cancelled":true}))),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"storage-cancel","plan":"p"}));
+    assert!(out.status.success());
+    let (out, wire) = fake_reply(
+        &["--json", "library", "make-managed", "i", "--consent"],
+        proto::encode(&proto::Response::ok(json!({"id":"i","managed":true}))),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"library-make-managed","id":"i","consent":true}));
+    assert!(out.status.success());
+    let (out, wire) = fake_reply(
+        &["--json", "library", "relink", "i", "/external/new.png"],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Invalid, "source changed")),
+    );
+    assert_eq!(wire, json!({"v":1,"cmd":"library-relink","id":"i","path":"/external/new.png"}));
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn atomic_apply_and_persistence_reach_ipc_as_single_operations() {
+    let (out, wire) = fake_reply(
+        &[
+            "--json",
+            "apply-both",
+            "i",
+            "--target",
+            "space",
+            "--target-id",
+            "s",
+            "--time",
+            "1.5",
+            "--transition",
+            "fade",
+        ],
+        proto::encode(&proto::Response::err(proto::ErrorCode::Locked, "wallpaper unavailable")),
+    );
+    assert_eq!(
+        wire,
+        json!({"v":1,"cmd":"apply-both","item":"i","target":{"space":{"space":"s"}},"everywhere":false,"time":1.5,"transition":{"kind":"fade"}})
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wallpaper unavailable"));
+    for (args, cmd) in [
+        (vec!["--json", "persistence", "status"], "persistence-get"),
+        (vec!["--json", "persistence", "retry"], "persistence-retry"),
+        (vec!["--json", "lock-follow-desktop"], "lock-follow-desktop"),
+    ] {
+        let (out, wire) = fake_reply(&args, proto::encode(&proto::Response::ok(json!({"ok":true}))));
+        assert!(out.status.success());
+        assert_eq!(wire, json!({"v":1,"cmd":cmd}));
+    }
+}
+
+#[test]
+fn privacy_recovery_uses_existing_busy_and_persistence_status_without_partial_results() {
+    let recovery = "It is not certain that the change was saved. Quit and reopen LiveWall. Your files are still there.";
+    for (args, cmd) in [
+        (vec!["--json", "status"], "status"),
+        (vec!["--json", "current"], "current"),
+        (vec!["--json", "library", "list"], "library-list"),
+        (vec!["--json", "playlist", "list"], "playlist-list"),
+        (vec!["--json", "persistence", "retry"], "persistence-retry"),
+    ] {
+        let (out, wire) = fake_reply(&args, proto::encode(&proto::Response::err(proto::ErrorCode::Busy, recovery)));
+        assert_eq!(wire, json!({"v":1,"cmd":cmd}));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty(), "recovery must not display a partial media result");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(recovery));
+    }
+    let data = json!({"library-dirty":false,"settings-dirty":false,"recovery-required":true,"error":recovery});
+    let (out, wire) =
+        fake_reply(&["--json", "persistence", "status"], proto::encode(&proto::Response::ok(data.clone())));
+    assert_eq!(wire, json!({"v":1,"cmd":"persistence-get"}));
+    assert!(out.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"], data);
+}
+
+#[test]
 fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket = dir.path().join("missing.sock");
@@ -78,6 +289,37 @@ fn invalid_filter_is_usage_error_and_offline_app_is_distinct() {
         (vec!["settings", "set", "{not-json"], 64),
         (vec!["apply", "--target", "space"], 64),
         (vec!["next", "--bezier", "bad"], 64),
+        (vec!["playlist", "create", "Rain", "--interval-minutes", "0"], 64),
+        (vec!["playlist", "update", "p", "--item", "a", "--clear-items"], 64),
+        (vec!["playlist", "update", "p"], 64),
+        (vec!["playlist", "create", "Rain", "--schedule", "unknown"], 64),
+        (
+            vec![
+                "playlist",
+                "create",
+                "Rain",
+                "--schedule",
+                r#"{"kind":"daily","slots":[{"id":"a","start-minute":1,"item":"b"}]}"#,
+            ],
+            64,
+        ),
+        (vec!["playlist", "create", "Rain", "--schedule", r#"{"kind":"weekly","days":[null]}"#], 64),
+        (vec!["playlist", "create", "Rain", "--hotkey", "ctrl+a+b"], 64),
+        (vec!["playlist", "create", "Rain", "--duration", "NaN"], 64),
+        (vec!["playlist", "update", "p", "--hotkey", "ctrl+1", "--clear-hotkey"], 64),
+        (vec!["playlist", "update", "p", "--transition", "fade", "--clear-transition"], 64),
+        (vec!["playlist", "assign", "p", "--target", "space"], 64),
+        (vec!["playlist", "assign", "p", "--target", "space", "--target-id", "s", "--everywhere"], 64),
+        (vec!["playlist", "unassign", "--target-id", "s"], 64),
+        (vec!["apply-both", "i", "--target", "space"], 64),
+        (vec!["apply-both", "i", "--target-id", "s"], 64),
+        (vec!["apply-both", "i", "--target", "space", "--target-id", "s", "--everywhere"], 64),
+        (vec!["apply-both", "i", "--time", "NaN"], 64),
+        (vec!["apply-both", "i", "--time=-1.0"], 64),
+        (vec!["apply-both", "i", "--time", "inf"], 64),
+        (vec!["set-item", "i", "--volume", "NaN"], 64),
+        (vec!["set-item", "i", "--speed", "inf"], 64),
+        (vec!["set-geometry", "i", "--mode", "custom", "--zoom", "NaN"], 64),
         (vec!["workshop", "search", "rain"], 2),
     ] {
         let out =

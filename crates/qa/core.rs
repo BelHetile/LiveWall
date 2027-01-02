@@ -10,12 +10,52 @@ pub mod i18n;
 pub mod jobs;
 #[path = "../app/src/model.rs"]
 pub mod model;
+#[path = "../app/src/opening.rs"]
+pub mod opening;
+#[path = "../app/src/playlist.rs"]
+pub mod playlist;
 #[path = "../app/src/random.rs"]
 pub mod random;
 #[path = "../app/src/rules.rs"]
 pub mod rules;
 #[path = "../app/src/store.rs"]
 pub mod store;
+#[path = "../app/src/update_plan.rs"]
+pub(crate) mod update_plan;
+
+// The production artwork planner is deliberately pure: exercise the exact
+// same bounded demand code and nested stress tests without AppKit.
+#[path = "../app/src/ui/artwork.rs"]
+mod artwork;
+mod calendar_stress;
+#[path = "../app/src/ui/inspector/input.rs"]
+mod editor_input;
+#[path = "../app/src/ui/folder_positions.rs"]
+mod folder_positions;
+mod input_budget;
+#[path = "../app/src/engine/old_stills.rs"]
+mod old_stills;
+#[path = "../app/src/ui/playlist_rows.rs"]
+mod playlist_rows;
+#[path = "../app/src/ui/private_presentation.rs"]
+mod private_presentation;
+#[path = "../app/src/ui/settings/recorder_input.rs"]
+mod recorder_input;
+mod reference_stress;
+#[path = "../app/src/engine/restore_readback.rs"]
+mod restore_readback;
+#[path = "../app/src/engine/retired_lease.rs"]
+mod retired_lease;
+#[path = "../app/src/ui/playlist_editor/schedule_input.rs"]
+mod schedule_input;
+#[path = "../app/src/ui/inspector/slider_value.rs"]
+mod slider_value;
+#[path = "../app/src/ui/tile_target.rs"]
+mod tile_target;
+#[path = "../app/src/ui/wall_layout.rs"]
+mod wall_layout;
+#[path = "../app/src/ui/weight_measure.rs"]
+mod weight_measure;
 
 use model::{Settings, WallpaperTint, apply_patch};
 use serde_json::json;
@@ -220,4 +260,32 @@ fn persistent_settings_reject_mixed_invalid_patches_without_losing_valid_state()
     assert!(settings.privacy.hide_desktop && settings.muted);
     store::save(&path, &settings).unwrap();
     assert_eq!(store::load::<Settings>(&path), (settings, None));
+}
+
+#[test]
+fn artwork_metrics_wire_contains_only_bounded_numeric_counts_and_visibility() {
+    // Keep diagnostic measurements path/UUID-free on portable CI too.
+    let metrics = artwork::Metrics {
+        visible: true,
+        tiles: 24,
+        viewport: 16,
+        demanded: 20,
+        retained: 12,
+        estimated_bytes: 4096,
+        peak_retained: 19,
+        peak_estimated_bytes: 8192,
+        evicted: 7,
+        pending: 5,
+        peak_pending: 12,
+        completed: 42,
+        cancelled: 3,
+    };
+    assert_eq!(
+        serde_json::to_value(metrics).unwrap(),
+        json!({
+            "visible":true,"tiles":24,"viewport":16,"demanded":20,"retained":12,
+            "estimated-bytes":4096,"peak-retained":19,"peak-estimated-bytes":8192,
+            "evicted":7,"pending":5,"peak-pending":12,"completed":42,"cancelled":3
+        })
+    );
 }

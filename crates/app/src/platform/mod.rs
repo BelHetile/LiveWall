@@ -1,7 +1,9 @@
 pub mod auth;
 pub mod desktop;
 pub mod detect;
+pub(crate) mod display_snapshot;
 pub mod hotkeys;
+pub(crate) mod multi_display;
 pub mod observe;
 pub mod pointer;
 pub mod power;

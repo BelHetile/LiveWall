@@ -13,6 +13,17 @@ path = "src/lib.rs"
 name = "LiveWall"
 path = "src/main.rs"
 
+[[bin]]
+name = "LiveWallStaging"
+path = "src/staging_main.rs"
+required-features = ["staging-support"]
+
+[[test]]
+name = "dialogs"
+path = "tests/dialogs.rs"
+harness = false
+required-features = ["test-support"]
+
 [[test]]
 name = "e2e_desktop"
 path = "tests/e2e_desktop.rs"
@@ -29,7 +40,9 @@ path = "tests/e2e_media.rs"
 harness = false
 
 [features]
-test-support = []
+test-support = ["objc2-core-graphics/CGDisplayConfiguration", "objc2-core-graphics/libc"]
+# Deliberately separate, non-production staging foundation.
+staging-support = ["test-support"]
 
 [lints]
 workspace = true
@@ -67,6 +80,7 @@ objc2-foundation = { workspace = true, features = [
   "NSOperation",
   "NSTimer",
   "NSDate",
+  "NSTimeZone",
   "NSRunLoop",
   "NSError",
   "NSLocale",
@@ -85,6 +99,7 @@ objc2-foundation = { workspace = true, features = [
 objc2-app-kit = { workspace = true, features = [
   "std",
   "NSApplication",
+  "NSBezierPath",
   "NSResponder",
   "NSRunningApplication",
   "NSWindow",
@@ -92,12 +107,14 @@ objc2-app-kit = { workspace = true, features = [
   "NSScreen",
   "NSColor",
   "NSWorkspace",
+  "NSAccessibility",
   "NSGraphics",
   "NSMenu",
   "NSMenuItem",
   "NSStatusBar",
   "NSStatusItem",
   "NSStatusBarButton",
+  "NSPopover",
   "NSButton",
   "NSControl",
   "NSImage",
@@ -111,6 +128,7 @@ objc2-app-kit = { workspace = true, features = [
   "NSAttributedString",
   "NSBox",
   "NSColorList",
+  "NSColorPanel",
   "NSColorWell",
   "NSDragging",
   "NSDraggingItem",
@@ -264,7 +282,7 @@ objc2-image-io = { workspace = true, features = [
   "CGImageProperties",
   "objc2-core-graphics",
 ] }
-objc2-color-sync = { workspace = true, features = ["std", "ColorSyncDevice"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "CSCommon", "SecRequirement", "SecStaticCode", "SecCode"] }
 objc2-service-management = { workspace = true, features = [
   "std",
   "SMAppService",
@@ -339,3 +357,6 @@ workshop.workspace = true
 
 [dev-dependencies]
 livewall = { path = ".", features = ["test-support"] }
+
+[build-dependencies]
+cc = "=1.8.0"

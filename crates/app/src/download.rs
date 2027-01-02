@@ -10,10 +10,9 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use crate::app::{Event, post};
-use crate::import::{self, Transfer};
-use crate::jobs::{self, ESCALATION, Lifecycle, Registry};
+use crate::import::{self, StagedDownload};
+use crate::jobs::{self, ESCALATION, Flights, Lifecycle, Registry};
 use crate::media::probe;
-use crate::model::Item;
 use crate::process::{PROGRESS_LINE_LIMIT, Process, progress_line};
 
 pub const MIN_HEIGHT: u32 = 720;
@@ -195,8 +194,8 @@ pub struct Spec {
     pub ffmpeg: PathBuf,
     pub deno: Option<PathBuf>,
     pub incoming: PathBuf,
-    pub wallpapers: PathBuf,
-    pub thumbs: PathBuf,
+    pub media_incoming: PathBuf,
+    pub thumb_incoming: PathBuf,
     pub policy: probe::Policy,
     pub height: u32,
     pub av1_hw: bool,
@@ -227,11 +226,12 @@ fn yt_args(spec: &Spec, job_dir: &Path) -> Vec<OsString> {
 pub struct Queue {
     jobs: Registry<String, JobState>,
     handle: Handle,
+    flights: Flights,
 }
 
 impl Queue {
     pub fn new(handle: Handle) -> Self {
-        return Self { jobs: Registry::new(handle.clone()), handle };
+        return Self { jobs: Registry::new(handle.clone()), handle, flights: Flights::default() };
     }
 
     pub fn enqueue(&self, spec: Spec) -> String {
@@ -239,10 +239,16 @@ impl Queue {
         self.jobs.insert(id.clone());
         let jobs = self.jobs.clone();
         let task_id = id.clone();
+        let flight = self.flights.begin();
         self.handle.spawn(async move {
+            let _flight = flight;
             run_job(task_id, spec, jobs).await;
         });
         return id;
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.flights.idle() && self.jobs.is_idle()
     }
 
     pub fn status(&self, id: &str) -> Option<JobState> {
@@ -257,8 +263,20 @@ impl Queue {
         self.jobs.finish(&id.to_string(), state);
     }
 
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        return self.jobs.is_cancelled(&id.to_string());
+    }
+
     pub fn cancel(&self, id: &str) {
         self.jobs.cancel(&id.to_string());
+    }
+
+    pub fn stop(&self) {
+        for (id, state) in self.jobs.snapshot() {
+            if !state.is_terminal() {
+                self.jobs.cancel(&id);
+            }
+        }
     }
 }
 
@@ -283,6 +301,7 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
     let mut child = match process.spawn_piped() {
         Ok(child) => child,
         Err(error) => {
+            let _ = std::fs::remove_dir(&job_dir);
             fail(&jobs, &id, format!("cannot start yt-dlp: {error}"));
             return;
         }
@@ -329,21 +348,17 @@ async fn run_job(id: String, spec: Spec, jobs: Registry<String, JobState>) {
 
     jobs.set_state(&id, JobState::Importing);
     let inputs = vec![file.to_string_lossy().into_owned()];
-    let report = import::run(&inputs, &spec.wallpapers, &spec.thumbs, spec.policy, Transfer::Move).await;
+    let staged = StagedDownload::stage(&spec.media_incoming, &spec.thumb_incoming, &inputs, spec.policy).await;
     let _ = std::fs::remove_dir_all(&job_dir);
-
-    let items: Vec<Item> = report.imported.iter().map(|imported| imported.item.clone()).collect();
-    if items.is_empty() {
-        let reason = report
-            .results
-            .into_iter()
-            .next()
-            .and_then(|result| result.reason)
-            .unwrap_or_else(|| "import failed".to_string());
-        fail(&jobs, &id, reason);
+    if jobs.is_cancelled(&id) {
+        jobs.finish(&id, JobState::Cancelled);
+        crate::ui::changed();
         return;
     }
-    post(Event::DownloadImported { job: id, items });
+    match staged {
+        Ok(staged) => post(Event::DownloadImported { job: id, staged }),
+        Err(reason) => fail(&jobs, &id, reason),
+    }
 }
 
 fn spawn_progress(
@@ -419,6 +434,44 @@ fn find_output(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_reaches_every_download_that_still_runs() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let queue = Queue::new(runtime.handle().clone());
+        for id in ["waiting", "loading", "done"] {
+            queue.jobs.insert(id.to_string());
+        }
+        queue.jobs.set_state(&"loading".to_string(), JobState::Downloading { percent: 0.4, speed: None, eta: None });
+        let done = JobState::Done { item: String::new(), path: String::new() };
+        queue.jobs.set_state(&"done".to_string(), done.clone());
+        queue.stop();
+        assert!(queue.is_cancelled("waiting") && queue.is_cancelled("loading"));
+        assert_eq!(queue.status("done"), Some(done));
+    }
+
+    #[tokio::test]
+    async fn a_missing_executable_leaves_no_download_directory() {
+        let root = tempfile::tempdir().expect("incoming folder");
+        let jobs = Registry::new(Handle::current());
+        let id = String::from("job");
+        assert!(jobs.insert(id.clone()));
+        let spec = Spec {
+            url: String::new(),
+            yt_dlp: root.path().join("missing"),
+            ffmpeg: PathBuf::new(),
+            deno: None,
+            incoming: root.path().to_owned(),
+            media_incoming: PathBuf::new(),
+            thumb_incoming: PathBuf::new(),
+            policy: probe::Policy { fps_limit: 30, max_pixels: 1080 },
+            height: 1080,
+            av1_hw: false,
+        };
+        run_job(id.clone(), spec, jobs.clone()).await;
+        assert!(matches!(jobs.status(&id), Some(JobState::Failed { .. })));
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
 
     #[test]
     fn downloaded_output_does_not_follow_links_out_of_its_job() {

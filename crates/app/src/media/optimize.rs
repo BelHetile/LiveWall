@@ -12,9 +12,9 @@ use crate::app::{Event, post};
 use crate::jobs::{Lifecycle, Registry};
 use crate::media::plan::{self, GifPlan, Route, Source, Target};
 use crate::media::probe::{self, Probe};
-use crate::media::{TranscodeError, apple, ffmpeg, thumb};
+use crate::media::transaction::{Intent, Staged};
+use crate::media::{TranscodeError, apple, ffmpeg};
 use crate::model::{ItemId, ItemKind};
-use crate::paths::CONVERTING;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {
@@ -95,7 +95,7 @@ pub struct Job {
     pub item: ItemId,
     pub kind: ItemKind,
     pub input: PathBuf,
-    pub thumbs_dir: PathBuf,
+    pub(crate) intent: Intent,
     pub ffmpeg: Option<PathBuf>,
     pub fps_limit: u32,
     pub max_pixels: u32,
@@ -195,12 +195,32 @@ impl Queue {
         true
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.shared.flights.lock().is_ok_and(|flights| flights.is_empty())
+    }
+
     pub fn busy(&self, item: ItemId) -> bool {
         return self.shared.flights.lock().map_or(true, |flights| flights.contains_key(&item));
     }
 
     pub fn reconcile(&self, item: ItemId) {
         self.shared.reconcile(item);
+    }
+
+    pub(crate) fn is_cancelled(&self, item: ItemId) -> bool {
+        self.shared.jobs.is_cancelled(&item)
+    }
+
+    pub(crate) fn publication_done(&self, item: ItemId, path: String) {
+        self.shared.jobs.finish(&item, JobState::Done { path });
+    }
+
+    pub(crate) fn publication_cancelled(&self, item: ItemId) {
+        self.shared.jobs.finish(&item, JobState::Cancelled);
+    }
+
+    pub(crate) fn publication_failed(&self, item: ItemId, reason: &str) {
+        self.shared.jobs.finish(&item, JobState::Failed { reason: reason.into() });
     }
 
     pub fn status(&self, item: ItemId) -> Option<JobState> {
@@ -253,29 +273,39 @@ impl Worker {
 
     async fn run_job(&self, job: Job, notify: Arc<Notify>) {
         let item = job.item;
-
-        let temp = temp_path(&job.input, item);
-        let _ = std::fs::remove_file(&temp);
-
-        let result = match self.transcode(&job, &temp, &notify).await {
-            Err(TranscodeError::Cancelled) => {
-                let _ = std::fs::remove_file(&temp);
-                self.shared.cancelled(item);
-                return;
+        match self.prepare(&job, &notify).await {
+            Ok(staged) => {
+                // Encoding is not a committed library mutation. Keep the
+                // flight running until the main queue commits or rejects it.
+                self.shared.set_progress(item, 1.0, None);
+                post(Event::OptimizeDone { item, result: Ok(staged) });
             }
-            Err(error) => Err(error.to_string()),
-            Ok(()) => install(&job, &temp).await,
-        };
-        match result {
-            Ok(optimized) => {
-                self.shared.jobs.finish(&item, JobState::Done { path: optimized.path.clone() });
-                post(Event::OptimizeDone { item, result: Ok(optimized) });
-            }
-            Err(reason) => {
-                let _ = std::fs::remove_file(&temp);
-                self.fail(item, reason);
-            }
+            Err(TranscodeError::Cancelled) => self.shared.cancelled(item),
+            Err(error) => self.fail(item, error.to_string()),
         }
+    }
+
+    async fn prepare(&self, job: &Job, notify: &Arc<Notify>) -> Result<Staged, TranscodeError> {
+        if job.intent.source() != job.input || self.shared.jobs.is_cancelled(&job.item) {
+            return Err(TranscodeError::Cancelled);
+        }
+        let stage = job
+            .intent
+            .clone()
+            .stage("mp4", ItemKind::Video)
+            .map_err(|error| TranscodeError::Failed(error.to_string()))?;
+        self.transcode(job, stage.output(), notify).await?;
+        if self.shared.jobs.is_cancelled(&job.item) {
+            return Err(TranscodeError::Cancelled);
+        }
+        let staged = tokio::task::spawn_blocking(move || stage.finish(probe::inspect))
+            .await
+            .map_err(|_| TranscodeError::Failed("output probe failed".into()))?
+            .map_err(|error| TranscodeError::Failed(error.to_string()))?;
+        if self.shared.jobs.is_cancelled(&job.item) {
+            return Err(TranscodeError::Cancelled);
+        }
+        Ok(staged)
     }
 
     async fn transcode(&self, job: &Job, temp: &Path, notify: &Arc<Notify>) -> Result<(), TranscodeError> {
@@ -352,7 +382,7 @@ impl Worker {
         notify: &Notify,
     ) -> Result<(), TranscodeError> {
         let Some(binary) = &job.ffmpeg else {
-            return Err(TranscodeError::Failed("ffmpeg is not installed".to_string()));
+            return Err(TranscodeError::Failed(crate::tools::FFMPEG_MISSING.to_string()));
         };
         let hevc = *self.shared.hevc.get_or_init(|| ffmpeg::supports_hevc(binary)).await;
         let target = Target { fps_limit: job.fps_limit, max_pixels: job.max_pixels, hevc };
@@ -380,83 +410,21 @@ impl Worker {
     }
 }
 
-async fn install(job: &Job, temp: &Path) -> Result<Optimized, String> {
-    let probe_path = temp.to_path_buf();
-    let probed = tokio::task::spawn_blocking(move || probe::inspect(&probe_path, ItemKind::Video))
-        .await
-        .map_err(|_| "output probe failed".to_string())?;
-    if !probed.decodable {
-        return Err("optimized output is not playable".to_string());
-    }
-    let final_path = job.input.with_extension("mp4");
-    std::fs::rename(temp, &final_path).map_err(|error| format!("cannot replace media: {error}"))?;
-    if final_path != job.input {
-        let _ = std::fs::remove_file(&job.input);
-    }
-    let _ = std::fs::remove_file(thumb::file(&job.thumbs_dir, job.item));
-    let _ = thumb::ensure(job.item, ItemKind::Video, final_path.clone(), probed.duration, job.thumbs_dir.clone()).await;
-    return Ok(Optimized { path: final_path.to_string_lossy().into_owned(), probe: probed });
-}
-
-fn temp_path(input: &Path, item: ItemId) -> PathBuf {
-    let dir = input.parent().unwrap_or_else(|| Path::new("."));
-    return dir.join(format!("{item}{CONVERTING}mp4"));
-}
-
-pub struct Optimized {
-    pub path: String,
-    pub probe: Probe,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media::plan::Audio;
-    use std::time::Duration;
     use uuid::Uuid;
 
-    fn enqueue_fixture(queue: &Queue, fixture: &Path, dir: &Path) -> ItemId {
+    fn owned_fixture(paths: &crate::paths::Paths, fixture: Option<&Path>, ext: &str) -> (ItemId, PathBuf) {
         let id = Uuid::new_v4();
-        let input = dir.join(format!("{id}.mp4"));
-        std::fs::copy(fixture, &input).expect("copy fixture");
-        let fallback = Source {
-            width: 1920,
-            height: 1080,
-            fps: 30.0,
-            bit_depth: None,
-            hdr: false,
-            transfer: None,
-            audio: Audio::Drop,
-        };
-        let job = Job {
-            item: id,
-            kind: ItemKind::Video,
-            input,
-            thumbs_dir: dir.to_path_buf(),
-            ffmpeg: None,
-            fps_limit: 30,
-            max_pixels: 2560,
-            duration: 3.0,
-            fallback,
-        };
-        assert!(queue.enqueue(job));
-        return id;
-    }
-
-    fn wait_state(runtime: &tokio::runtime::Runtime, queue: &Queue, id: ItemId) -> Option<JobState> {
-        return runtime.block_on(async {
-            for _ in 0..600 {
-                match queue.status(id) {
-                    Some(state @ (JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled)) => {
-                        return Some(state);
-                    }
-                    None => return None,
-                    _ => {}
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            return None;
-        });
+        let input = paths.wallpapers_dir().join(format!("{id}.{ext}"));
+        if let Some(fixture) = fixture {
+            std::fs::copy(fixture, &input).unwrap();
+        } else {
+            std::fs::write(&input, b"source").unwrap();
+        }
+        (id, input)
     }
 
     fn test_queue(runtime: &tokio::runtime::Runtime) -> (Queue, mpsc::UnboundedReceiver<Queued>) {
@@ -464,12 +432,14 @@ mod tests {
         (Queue { tx, shared: Arc::new(Shared::new(runtime.handle())) }, rx)
     }
 
-    fn test_job(item: ItemId, input: PathBuf, dir: &Path) -> Job {
+    fn test_job(paths: &crate::paths::Paths, item: ItemId, input: &Path) -> Job {
+        let entry:crate::model::Item=serde_json::from_value(serde_json::json!({"id":item,"kind":"video","path":input,"title":"fixture","added_at":"1970-01-01T00:00:00Z"})).unwrap();
+        let intent = Intent::capture(paths, &entry, crate::paths::Visibility::Public, None).unwrap();
         Job {
             item,
             kind: ItemKind::Video,
-            input,
-            thumbs_dir: dir.to_path_buf(),
+            input: intent.source().to_path_buf(),
+            intent,
             ffmpeg: None,
             fps_limit: 30,
             max_pixels: 2560,
@@ -487,27 +457,26 @@ mod tests {
     }
 
     #[test]
-    fn completed_optimize_blocks_privacy_relocation_until_main_thread_reconciles_new_extension() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    fn staged_optimize_blocks_privacy_relocation_until_main_thread_commit() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let (queue, mut rx) = test_queue(&runtime);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let id = uuid::Uuid::new_v4();
-        let old = dir.path().join("wallpaper.mov");
-        let new = old.with_extension("mp4");
-        std::fs::write(&old, b"source").expect("old path");
-        assert!(queue.enqueue(test_job(id, old.clone(), dir.path())));
-        let queued = rx.try_recv().expect("queued");
-        let _notify = queue.shared.claim(&queued).expect("start");
-        // The worker has replaced/renamed the media, but App has not processed OptimizeDone.
-        std::fs::rename(&old, &new).expect("install optimized output");
-        queue.shared.jobs.finish(&id, JobState::Done { path: new.to_string_lossy().into_owned() });
-        assert!(!old.exists() && new.exists());
-        assert!(matches!(queue.status(id), Some(JobState::Done { .. })));
-        assert!(queue.busy(id), "App's privacy/rotation guard must remain true even though worker is Done");
-        assert!(!queue.enqueue(test_job(id, old, dir.path())), "a stale library path cannot start another job");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
+        let (id, old) = owned_fixture(&paths, None, "mov");
+        assert!(queue.enqueue(test_job(&paths, id, &old)));
+        let queued = rx.try_recv().unwrap();
+        let _notify = queue.shared.claim(&queued).unwrap();
+        queue.shared.set_progress(id, 1.0, None);
+        assert!(matches!(queue.status(id), Some(JobState::Running { .. })));
+        assert!(queue.busy(id));
+        assert_eq!(std::fs::read(&old).unwrap(), b"source");
+        assert!(!queue.enqueue(test_job(&paths, id, &old)));
+        queue.publication_done(id, "verified committed path".into());
         queue.reconcile(id);
+        assert!(matches!(queue.status(id), Some(JobState::Done { .. })));
         assert!(!queue.busy(id));
-        assert!(queue.enqueue(test_job(id, new, dir.path())), "next request can use the reconciled path");
+        assert!(queue.enqueue(test_job(&paths, id, &old)));
     }
 
     #[test]
@@ -515,9 +484,10 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let (queue, mut rx) = test_queue(&runtime);
         let dir = tempfile::tempdir().expect("tempdir");
-        let id = uuid::Uuid::new_v4();
-        let source = dir.path().join("video.mov");
-        let job = || test_job(id, source.clone(), dir.path());
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
+        let (id, source) = owned_fixture(&paths, None, "mov");
+        let job = || test_job(&paths, id, &source);
         assert!(queue.enqueue(job()));
         queue.cancel(id);
         assert!(!queue.busy(id), "queued cancellation cannot leave lock permanently held");
@@ -547,14 +517,23 @@ mod tests {
             eprintln!("skipping queue test: fixture not found");
             return;
         }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let queue = Queue::new(runtime.handle());
-        let first = enqueue_fixture(&queue, &fixture, dir.path());
-        let first_state = wait_state(&runtime, &queue, first);
-        assert!(matches!(first_state, Some(JobState::Done { .. })), "first job: {first_state:?}");
-        let second = enqueue_fixture(&queue, &fixture, dir.path());
-        let second_state = wait_state(&runtime, &queue, second);
-        assert!(matches!(second_state, Some(JobState::Done { .. })), "second job: {second_state:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::at(dir.path().join("control"));
+        paths.ensure().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let worker = Worker { shared: Arc::new(Shared::new(runtime.handle())) };
+        for _ in 0..2 {
+            let (id, input) = owned_fixture(&paths, Some(&fixture), "mp4");
+            let bytes = std::fs::read(&input).unwrap();
+            let job = test_job(&paths, id, &input);
+            assert!(worker.shared.jobs.insert(id));
+            worker.shared.jobs.set_state(&id, JobState::Running { percent: 0.0, speed: None });
+            let staged =
+                runtime.block_on(worker.prepare(&job, &Arc::new(Notify::new()))).expect("hardware staged conversion");
+            assert!(staged.probe.decodable);
+            assert!(!staged.destination().unwrap().exists());
+            assert_eq!(std::fs::read(&input).unwrap(), bytes);
+            drop(staged);
+        }
     }
 }

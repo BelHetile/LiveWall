@@ -1,28 +1,35 @@
-use std::cell::Cell;
+mod recorder_input;
+mod rule_editor;
+
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSColorWell, NSColorWellStyle, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSLayoutAttribute, NSLayoutConstraintOrientation, NSPopUpButton, NSScrollView,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSSwitch, NSTabViewController,
-    NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView, NSViewController,
-    NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSApplication, NSBezierPath, NSColor, NSColorWell, NSColorWellStyle, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSLayoutAttribute, NSLayoutConstraintOrientation,
+    NSPopUpButton, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView,
+    NSSwitch, NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSView,
+    NSViewController, NSViewControllerTransitionOptions, NSWindow, NSWindowButton, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWindowToolbarStyle,
 };
-use objc2_core_foundation::{CGFloat, CGRect};
-use objc2_foundation::{NSArray, NSString};
-use proto::HotkeyAction;
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
+use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSString};
+use proto::{HotkeyAction, KeyCombo};
 use serde_json::{Value, json};
 
 use crate::hotkey;
-use crate::i18n::{Arg, trf};
-use crate::model::SCENE_FPS;
+use crate::i18n::{Arg, tr, trf};
+use crate::model::{ItemId, PlaylistId, SCENE_FPS};
 use crate::ui::palette::{Look, Rgb, Theme};
+use crate::ui::state::frame_rate;
 use crate::ui::view::Steam;
 use crate::ui::widgets::{self, NumberField, Units, Weight};
 
+pub(super) const RECORDER_HINT: &str = "Click or press Space to record a shortcut. Delete clears it; Escape cancels.";
 const WIDTH: CGFloat = 540.0;
+const CORNER: CGFloat = 6.0;
 const ESCAPE: u32 = 53;
 const DELETE: u32 = 51;
 const FORWARD_DELETE: u32 = 117;
@@ -62,6 +69,11 @@ const SCENE_RATE: isize = 26;
 const LISTEN: isize = 27;
 const WALLPAPER_TINT: isize = 28;
 const ADAPTIVE_FPS: isize = 29;
+const FOCUSED: isize = 30;
+const LOW_POWER: isize = 31;
+const WINDOW_TINT: isize = 32;
+const MATURE_RESULTS: isize = 33;
+const COPY_ADDED: isize = 34;
 const TINT_OPTIONS: [(&str, &str); 3] =
     [("Original Colors", "original"), ("macOS Accent", "macos-accent"), ("LiveWall Theme", "theme")];
 const RELEASES: [(&str, u32); 5] = [
@@ -71,12 +83,27 @@ const RELEASES: [(&str, u32); 5] = [
     ("After 1 Minute", 60),
     ("After 5 Minutes", 300),
 ];
-const STYLES: [(&str, &str); 4] = [("Fade", "fade"), ("Wipe", "wipe"), ("Grow", "grow"), ("Wave", "wave")];
-const INTERVALS: [(&str, u32); 5] =
-    [("5 Minutes", 5), ("15 Minutes", 15), ("1 Hour", 60), ("Daily", 1440), ("On Login", 0)];
+const STYLES: [(&str, &str); 13] = [
+    ("Fade", "fade"),
+    ("Simple Fade", "simple"),
+    ("Wipe", "wipe"),
+    ("Grow", "grow"),
+    ("Wave", "wave"),
+    ("Wipe Left", "left"),
+    ("Wipe Right", "right"),
+    ("Wipe Up", "top"),
+    ("Wipe Down", "bottom"),
+    ("Center Reveal", "center"),
+    ("Random Reveal Point", "any"),
+    ("Outer Reveal", "outer"),
+    ("Random", "random"),
+];
+const INTERVALS: [(&str, u32); 6] =
+    [("1 Minute", 1), ("5 Minutes", 5), ("15 Minutes", 15), ("30 Minutes", 30), ("1 Hour", 60), ("Daily", 1440)];
 const IDLE_MINUTES: [(&str, u32); 5] =
     [("1 Minute", 1), ("5 Minutes", 5), ("15 Minutes", 15), ("30 Minutes", 30), ("1 Hour", 60)];
-const PAUSE_KEYS: [&str; 4] = ["pause_when_fullscreen", "pause_when_maximized", "pause_when_hot", "pause_when_focused"];
+const PAUSE_KEYS: [&str; 5] =
+    ["pause_when_fullscreen", "pause_when_maximized", "pause_when_hot", "pause_when_focused", "pause_when_low_power"];
 
 type Knob = (Retained<NSSlider>, Retained<NumberField>);
 
@@ -100,6 +127,11 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         (FULLSCREEN, Input::Flag(on)) => patch(json!({ "pause_when_fullscreen": on })),
         (COVERED, Input::Flag(on)) => patch(json!({ "pause_when_maximized": on })),
         (HOT, Input::Flag(on)) => patch(json!({ "pause_when_hot": on })),
+        (FOCUSED, Input::Flag(on)) => patch(json!({ "pause_when_focused": on })),
+        (LOW_POWER, Input::Flag(on)) => patch(json!({ "pause_when_low_power": on })),
+        (WINDOW_TINT, Input::Flag(on)) => patch(json!({ "appearance": { "tint_window": on } })),
+        (MATURE_RESULTS, Input::Flag(on)) => patch(json!({ "workshop_show_mature_results": on })),
+        (COPY_ADDED, Input::Flag(on)) => patch(json!({ "copy_added_files": on })),
         (OPTIMIZE, Input::Flag(on)) => patch(json!({ "optimize_on_import": on })),
         (SOUND, Input::Flag(on)) => patch(json!({ "muted": !on })),
         (SHUFFLE, Input::Flag(on)) => patch(json!({ "shuffle": on })),
@@ -113,7 +145,11 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
         (PAUSE, Input::Flag(on)) => {
             let mut map = serde_json::Map::new();
             for key in PAUSE_KEYS {
-                map.insert(key.to_string(), json!(*on && key != "pause_when_focused"));
+                // Turning the preset on enables the recommended built-in rules.
+                // Focus is opt-in and app-specific rules are separate.
+                if !*on || key != "pause_when_focused" {
+                    map.insert(key.to_string(), json!(on));
+                }
             }
             patch(Value::Object(map))
         }
@@ -155,13 +191,16 @@ pub fn change(tag: isize, input: &Input) -> Option<Change> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bind {
     Action(HotkeyAction),
-    Item(crate::model::ItemId),
+    Item(ItemId),
+    /// Of a playlist whose dialog is open. It is kept here until everything in the dialog is saved.
+    Playlist(Option<PlaylistId>),
 }
 
 pub struct RecorderIvars {
     bind: Cell<Bind>,
     label: Retained<NSTextField>,
     recording: Cell<bool>,
+    chosen: RefCell<Option<KeyCombo>>,
 }
 
 define_class!(
@@ -173,18 +212,31 @@ define_class!(
     impl RecorderView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            true
+            !crate::staging_active()
         }
 
+        // Like the buttons around it: the Tab key only stops here for people who use the keyboard for everything.
         #[unsafe(method(canBecomeKeyView))]
         fn can_become_key_view(&self) -> bool {
-            false
+            !crate::staging_active() && NSApplication::sharedApplication(self.mtm()).isFullKeyboardAccessEnabled()
+        }
+
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_ring_mask_bounds(&self) -> CGRect {
+            self.bounds()
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            // While it records the border already tells where the keys go.
+            if !self.ivars().recording.get() {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), CORNER, CORNER).fill();
+            }
         }
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
-            self.begin();
-            true
+            !crate::staging_active()
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -195,19 +247,36 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            if let Some(window) = self.window() {
-                window.makeFirstResponder(Some(self));
+            if super::staging_denied() { return; }
+            if let Some(window) = self.window() && window.makeFirstResponder(Some(self)) {
+                self.begin();
             }
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            self.key(event);
+            use recorder_input::Key;
+            let flags = event.modifierFlags();
+            let modifiers = NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control;
+            match recorder_input::key(self.ivars().recording.get(), event.keyCode(), flags.intersects(modifiers),
+                                      flags.contains(NSEventModifierFlags::Shift)) {
+                Key::Capture => self.key(event),
+                Key::Start => self.begin(),
+                Key::Next => if let Some(window) = self.window() { window.selectNextKeyView(Some(self)); },
+                Key::Previous => if let Some(window) = self.window() { window.selectPreviousKeyView(Some(self)); },
+                Key::Forward => { let () = unsafe { msg_send![super(self), keyDown: event] }; }
+            }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             self.equivalent(event)
+        }
+
+        // The shortcut does not wait for the window to come back.
+        #[unsafe(method(windowLeft:))]
+        fn window_left(&self, _notification: &NSNotification) {
+            self.finish();
         }
     }
 );
@@ -216,12 +285,16 @@ impl RecorderView {
     pub fn new(mtm: MainThreadMarker, bind: Bind) -> Retained<Self> {
         let label = widgets::label(mtm, "", 12.0, &Weight::Medium, &NSColor::labelColor());
         label.setAlignment(NSTextAlignment::Center);
-        let this =
-            Self::alloc(mtm).set_ivars(RecorderIvars { bind: Cell::new(bind), label, recording: Cell::new(false) });
+        let this = Self::alloc(mtm).set_ivars(RecorderIvars {
+            bind: Cell::new(bind),
+            label,
+            recording: Cell::new(false),
+            chosen: RefCell::default(),
+        });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.setWantsLayer(true);
         if let Some(layer) = this.layer() {
-            layer.setCornerRadius(6.0);
+            layer.setCornerRadius(CORNER);
             layer.setBackgroundColor(Some(&widgets::cg(mtm, &NSColor::quaternarySystemFillColor())));
         }
         let label = &this.ivars().label;
@@ -230,9 +303,13 @@ impl RecorderView {
         label.leadingAnchor().constraintEqualToAnchor_constant(&this.leadingAnchor(), 6.0).setActive(true);
         label.trailingAnchor().constraintEqualToAnchor_constant(&this.trailingAnchor(), -6.0).setActive(true);
         label.centerYAnchor().constraintEqualToAnchor(&this.centerYAnchor()).setActive(true);
-        this.widthAnchor().constraintEqualToConstant(128.0).setActive(true);
+        this.widthAnchor().constraintGreaterThanOrEqualToConstant(128.0).setActive(true);
+        label.setContentCompressionResistancePriority_forOrientation(
+            750.0,
+            objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+        );
         this.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
-        this.setToolTip(Some(&widgets::ns("Click, then press a shortcut. ⌫ clears it, ⎋ cancels.")));
+        this.setToolTip(Some(&widgets::ns(RECORDER_HINT)));
         return this;
     }
 
@@ -240,7 +317,16 @@ impl RecorderView {
         self.ivars().bind.set(bind);
     }
 
-    pub fn show(&self, combo: Option<&proto::KeyCombo>) {
+    pub fn choose(&self, combo: Option<KeyCombo>) {
+        self.show(combo.as_ref());
+        *self.ivars().chosen.borrow_mut() = combo;
+    }
+
+    pub fn chosen(&self) -> Option<KeyCombo> {
+        return self.ivars().chosen.borrow().clone();
+    }
+
+    pub fn show(&self, combo: Option<&KeyCombo>) {
         if self.ivars().recording.get() {
             return;
         }
@@ -255,6 +341,7 @@ impl RecorderView {
         let label = &self.ivars().label;
         label.setStringValue(&widgets::ns(text));
         label.setTextColor(Some(color));
+        self.setToolTip(Some(&widgets::ns(RECORDER_HINT)));
         if let Some(layer) = self.layer() {
             layer.setBorderWidth(if border.is_some() { 1.5 } else { 0.0 });
             if let Some(border) = border {
@@ -263,16 +350,54 @@ impl RecorderView {
         }
     }
 
+    /// The reason is often longer than the field.
+    fn refuse(&self, reason: &str) {
+        let red = NSColor::systemRedColor();
+        self.paint(reason, &red, Some(&red));
+        self.setToolTip(Some(&widgets::ns(reason)));
+    }
+
+    fn take(&self, combo: Option<String>) -> Result<(), String> {
+        let bind = self.ivars().bind.get();
+        let Bind::Playlist(list) = bind else { return crate::ui::rebind(bind, combo) };
+        let combo = combo.map(|combo| crate::ui::playlist_shortcut(list, &combo)).transpose()?;
+        *self.ivars().chosen.borrow_mut() = combo;
+        return Ok(());
+    }
+
     fn begin(&self) {
-        self.ivars().recording.set(true);
+        if !self.ivars().recording.replace(true) {
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                    self,
+                    sel!(windowLeft:),
+                    Some(NSWindowDidResignKeyNotification),
+                    self.window().as_deref().map(AsRef::as_ref),
+                );
+            }
+        }
+        self.noteFocusRingMaskChanged();
         let accent = NSColor::controlAccentColor();
         self.paint("Type Shortcut…", &NSColor::secondaryLabelColor(), Some(&accent));
         crate::ui::recording(true);
     }
 
-    fn end(&self) {
-        self.ivars().recording.set(false);
+    /// A dialog that closes does not take the keys away from the field by itself.
+    pub fn end(&self) {
+        if !self.ivars().recording.replace(false) {
+            return;
+        }
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                self,
+                Some(NSWindowDidResignKeyNotification),
+                None,
+            );
+        }
         crate::ui::recording(false);
+        if matches!(self.ivars().bind.get(), Bind::Playlist(_)) {
+            self.show(self.chosen().as_ref());
+        }
     }
 
     fn finish(&self) {
@@ -290,18 +415,21 @@ impl RecorderView {
     }
 
     fn key(&self, event: &NSEvent) {
-        let bind = self.ivars().bind.get();
+        // Holding the key that activated the recorder must not bind its first auto-repeat.
+        if event.isARepeat() {
+            return;
+        }
         let code = u32::from(event.keyCode());
         match code {
             ESCAPE => return self.finish(),
             DELETE | FORWARD_DELETE => {
-                let _ = crate::ui::rebind(bind, None);
+                let _ = self.take(None);
                 return self.finish();
             }
             _ => {}
         }
         let Some(name) = hotkey::key_name(code) else {
-            return self.paint("Unsupported Key", &NSColor::systemRedColor(), Some(&NSColor::systemRedColor()));
+            return self.refuse("Unsupported Key");
         };
         let flags = event.modifierFlags();
         let mut parts: Vec<&str> = [
@@ -315,9 +443,9 @@ impl RecorderView {
         .map(|(_, part)| part)
         .collect();
         parts.push(name);
-        match crate::ui::rebind(bind, Some(parts.join("+"))) {
+        match self.take(Some(parts.join("+"))) {
             Ok(()) => self.finish(),
-            Err(message) => self.paint(&message, &NSColor::systemRedColor(), Some(&NSColor::systemRedColor())),
+            Err(message) => self.refuse(&message),
         }
     }
 }
@@ -357,10 +485,14 @@ pub struct Settings {
     knobs: Vec<Knob>,
     rotate: Vec<Retained<NSView>>,
     transition: Vec<Retained<NSView>>,
-    pause: Vec<Retained<NSView>>,
+    app_rules: Retained<rule_editor::Editor>,
     idle: Vec<Retained<NSView>>,
     recorders: Vec<Retained<RecorderView>>,
     steam: SteamRows,
+    updates: UpdateRows,
+    storage: super::storage_ui::Rows,
+    persistence: PersistenceRows,
+    lock_follow: LockFollowRows,
     tabs: Retained<NSTabViewController>,
     height: CGFloat,
     placed: Cell<bool>,
@@ -373,15 +505,133 @@ struct SteamRows {
     sign_out: Retained<objc2_app_kit::NSButton>,
 }
 
+struct UpdateRows {
+    check: Retained<objc2_app_kit::NSButton>,
+    automatic: Retained<NSSwitch>,
+}
+
+impl UpdateRows {
+    fn sync(&self, mtm: MainThreadMarker) {
+        let preferences = super::updates::Preferences::read(mtm);
+        // Keep the manual check reachable after a busy session finishes, without polling Sparkle.
+        // The click handler checks current availability again.
+        self.check.setEnabled(preferences.available);
+        preferences.apply(&self.automatic);
+        self.sync_offer(mtm);
+    }
+
+    fn sync_offer(&self, mtm: MainThreadMarker) {
+        self.check.setTitle(&widgets::ns(super::updates::check_title(mtm, "Check Now…")));
+    }
+}
+
+struct PersistenceRows {
+    label: Retained<NSTextField>,
+    retry: Retained<objc2_app_kit::NSButton>,
+}
+impl PersistenceRows {
+    fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
+        let label = widgets::label(mtm, "All changes saved", 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+        label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        label.setMaximumNumberOfLines(0);
+        label.setPreferredMaxLayoutWidth(330.0);
+        label.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+        let retry = widgets::compact(mtm, "Retry Save", Some(sel!(retrySave:)), Some(target));
+        retry.setEnabled(false);
+        retry.setHidden(true);
+        Self { label, retry }
+    }
+    fn row(&self, mtm: MainThreadMarker) -> Retained<NSView> {
+        let row = widgets::stack(mtm, &[&self.label, &widgets::spacer(mtm), &self.retry], false, 8.0);
+        row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
+        row.heightAnchor().constraintGreaterThanOrEqualToConstant(40.0).setActive(true);
+        keep_padding(&row);
+        widgets::view(&row)
+    }
+    fn sync(&self) {
+        let (warning, retry) = crate::app::with(|app| super::storage_ui::persistence_notice(app))
+            .unwrap_or((Some("Save status is unavailable."), false));
+        let message = warning.unwrap_or("All changes saved");
+        self.label.setStringValue(&widgets::ns(message));
+        self.label.setToolTip(Some(&widgets::ns(message)));
+        self.retry.setEnabled(retry);
+        self.retry.setHidden(!retry);
+    }
+}
+
+struct LockFollowRows {
+    label: Retained<NSTextField>,
+    action: Retained<objc2_app_kit::NSButton>,
+}
+impl LockFollowRows {
+    fn new(mtm: MainThreadMarker, target: &AnyObject) -> Self {
+        let label = widgets::label(
+            mtm,
+            "Lock Screen follows the desktop",
+            12.0,
+            &Weight::Regular,
+            &NSColor::secondaryLabelColor(),
+        );
+        let action = widgets::compact(mtm, "Use Current Wallpaper", Some(sel!(lockFollowSetting:)), Some(target));
+        action.setEnabled(false);
+        Self { label, action }
+    }
+    fn row(&self, mtm: MainThreadMarker) -> Retained<NSView> {
+        let row = widgets::stack(mtm, &[&self.label, &widgets::spacer(mtm), &self.action], false, 8.0);
+        row.setEdgeInsets(widgets::insets(8.0, 12.0, 8.0, 12.0));
+        row.heightAnchor().constraintGreaterThanOrEqualToConstant(44.0).setActive(true);
+        keep_padding(&row);
+        widgets::view(&row)
+    }
+    fn sync(&self) {
+        let info = crate::app::with(|app| {
+            let follow = app.library().lock_screen().is_none();
+            let primary = app.primary_scope_available();
+            let source = app.primary_visible_item().filter(|_| primary);
+            let pin = source.is_some_and(|id| {
+                app.source_path_available(id)
+                    && app.library().items.iter().any(|item| {
+                        item.id == id && item.is_playable() && (app.is_unlocked() || !app.library().is_private(item))
+                    })
+            });
+            (follow, pin, app.storage_busy(), primary)
+        });
+        let Some((follow, pin, busy, primary)) = info else {
+            self.action.setEnabled(false);
+            return;
+        };
+        let label = if follow { "Lock Screen follows the desktop" } else { "The Lock Screen has its own wallpaper" };
+        self.label.setStringValue(&widgets::ns(label));
+        self.label.setToolTip(Some(&widgets::ns(label)));
+        self.action.setTitle(&widgets::ns(if follow { "Use Current Wallpaper" } else { "Follow Desktop" }));
+        self.action.setTag(isize::from(follow));
+        self.action.setEnabled(!busy && (!follow || pin));
+        self.action.setToolTip(Some(&widgets::ns(if busy {
+            "Storage migration is in progress."
+        } else if follow && !primary {
+            "Waiting for a connected display"
+        } else if follow && !pin {
+            "Choose a wallpaper first."
+        } else if follow {
+            "Keep this wallpaper on the Lock Screen even when the desktop changes."
+        } else {
+            "Show the wallpaper of the desktop on the Lock Screen again."
+        })));
+    }
+}
+
 struct General {
     page: Retained<NSView>,
-    pause: Vec<Retained<NSView>>,
+    updates: UpdateRows,
+    storage: super::storage_ui::Rows,
+    persistence: PersistenceRows,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
 }
 
 struct Locking {
     page: Retained<NSView>,
+    follow: LockFollowRows,
     idle: Vec<Retained<NSView>>,
     switches: Vec<Retained<NSSwitch>>,
     popups: Vec<Retained<NSPopUpButton>>,
@@ -389,17 +639,25 @@ struct Locking {
 
 impl Settings {
     pub fn new(mtm: MainThreadMarker, look: &Look, location: &str, target: &AnyObject) -> Self {
-        let General { page: general, pause, mut switches, mut popups } = general(mtm, location, target);
-        let (scenes, steam, scene_rate, listen, adaptive) = scenes(mtm, target);
+        let General { page: general, mut switches, mut popups, updates, storage, persistence } =
+            general(mtm, location, target);
+        let (scenes, workshop, steam, scene_rate, listen, adaptive, mature) = scenes(mtm, target);
         popups.push(scene_rate);
-        switches.extend([listen, adaptive]);
-        let (playback, rotate, transition, knobs, more_switches, more_popups) = playback(mtm, &scenes, target);
+        switches.extend([listen, adaptive, mature]);
+        let (playback, rotate, transition, knobs, more_switches, more_popups) =
+            playback(mtm, &scenes, &workshop, target);
         switches.extend(more_switches);
         popups.extend(more_popups);
-        let (appearance, mode, swatches, accent, canvas, delete_style, tint) = appearance(mtm, look, target);
+        let (appearance, mode, swatches, accent, canvas, delete_style, tint, window_tint) =
+            appearance(mtm, look, target);
         popups.push(tint);
+        switches.push(window_tint);
+        let (rules, app_rules, rule_switches, release) = pause_rules(mtm, target);
+        switches.extend(rule_switches);
+        popups.push(release);
         let (shortcuts, recorders) = shortcuts(mtm, target);
-        let Locking { page: privacy, idle, switches: lock_switches, popups: lock_popups } = locking(mtm, target);
+        let Locking { page: privacy, idle, follow: lock_follow, switches: lock_switches, popups: lock_popups } =
+            locking(mtm, target);
         switches.extend(lock_switches);
         popups.extend(lock_popups);
         let tabs = NSTabViewController::new(mtm);
@@ -412,6 +670,8 @@ impl Settings {
             ("Playback", "play.rectangle", &playback),
             ("Shortcuts", "keyboard", &shortcuts),
             ("Privacy", "lock", &privacy),
+            // Append: existing settings deep links and UI test page indices remain stable.
+            ("Pause Rules", "pause.circle", &rules),
         ];
         let height = pages
             .iter()
@@ -435,6 +695,7 @@ impl Settings {
         window.setToolbarStyle(NSWindowToolbarStyle::Preference);
         unsafe { window.setReleasedWhenClosed(false) };
         window.setPreventsApplicationTerminationWhenModal(false);
+        window.setAutorecalculatesKeyViewLoop(true);
         window.setContentSize(size);
         close_on_escape(&window);
         return Self {
@@ -449,10 +710,14 @@ impl Settings {
             knobs,
             rotate,
             transition,
-            pause,
+            app_rules,
             idle,
             recorders,
             steam,
+            updates,
+            storage,
+            persistence,
+            lock_follow,
             tabs,
             height,
             placed: Cell::new(false),
@@ -460,7 +725,13 @@ impl Settings {
     }
 
     pub fn show(&self, parent: &NSWindow, tab: Option<isize>) {
-        if let Some(tab) = tab {
+        self.updates.sync(self.window.mtm());
+        self.sync_storage();
+        self.sync_runtime();
+        self.app_rules.refresh_apps();
+        if let Some(tab) = tab
+            .filter(|index| usize::try_from(*index).is_ok_and(|index| index < self.tabs.childViewControllers().count()))
+        {
             self.tabs.setSelectedTabViewItemIndex(tab);
         }
         if !self.window.isVisible() {
@@ -493,7 +764,35 @@ impl Settings {
         return self.tabs.selectedTabViewItemIndex();
     }
 
+    fn selected_scroll(&self) -> Option<Retained<NSScrollView>> {
+        let index = usize::try_from(self.tab()).ok()?;
+        let controllers = self.tabs.childViewControllers();
+        if index >= controllers.count() {
+            return None;
+        }
+        controllers.objectAtIndex(index).view().downcast::<NSScrollView>().ok()
+    }
+
+    pub fn scroll_fraction(&self) -> f64 {
+        let Some(scroll) = self.selected_scroll() else { return 0.0 };
+        let clip = scroll.contentView();
+        let extent =
+            scroll.documentView().map_or(0.0, |view| (view.frame().size.height - clip.bounds().size.height).max(0.0));
+        if extent > 0.0 { (clip.bounds().origin.y / extent).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn restore_scroll(&self, fraction: f64) {
+        let Some(scroll) = self.selected_scroll() else { return };
+        scroll.layoutSubtreeIfNeeded();
+        let clip = scroll.contentView();
+        let extent =
+            scroll.documentView().map_or(0.0, |view| (view.frame().size.height - clip.bounds().size.height).max(0.0));
+        clip.scrollToPoint(CGPoint::new(0.0, fraction.clamp(0.0, 1.0) * extent));
+        scroll.reflectScrolledClipView(&clip);
+    }
+
     pub fn close(&self) {
+        super::storage_ui::cancel_for_parent(&self.window);
         if self.window.isVisible() {
             self.window.close();
         }
@@ -508,10 +807,24 @@ impl Settings {
         let palette = look.palette();
         self.accent.setColor(&palette.accent.color(1.0));
         self.canvas.setColor(&palette.canvas.color(1.0));
-        let custom = look.theme == look.custom_index();
+        let custom = look.theme == look.custom_index() && !crate::staging_active();
         self.accent.setEnabled(custom);
         self.canvas.setEnabled(custom);
         self.delete_style.setEnabled(look.is_saved(look.theme));
+    }
+
+    pub fn sync_storage(&self) {
+        self.storage.sync();
+        let copy_enabled = crate::app::with(|app| !app.storage_busy()).unwrap_or(false);
+        if let Some(copy) = self.switches.iter().find(|control| control.tag() == COPY_ADDED) {
+            copy.setEnabled(copy_enabled);
+        }
+    }
+
+    pub fn sync_runtime(&self) {
+        self.updates.sync_offer(self.window.mtm());
+        self.persistence.sync();
+        self.lock_follow.sync();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -534,6 +847,11 @@ impl Settings {
                 FULLSCREEN => flag("pause_when_fullscreen"),
                 COVERED => flag("pause_when_maximized"),
                 HOT => flag("pause_when_hot"),
+                FOCUSED => flag("pause_when_focused"),
+                LOW_POWER => flag("pause_when_low_power"),
+                WINDOW_TINT => values.pointer("/appearance/tint_window").and_then(Value::as_bool).unwrap_or(true),
+                MATURE_RESULTS => flag("workshop_show_mature_results"),
+                COPY_ADDED => values.get("copy_added_files").and_then(Value::as_bool).unwrap_or(true),
                 OPTIMIZE => flag("optimize_on_import"),
                 SOUND => !flag("muted"),
                 TRANSITION => animate,
@@ -584,7 +902,7 @@ impl Settings {
                     popup,
                     FRAME_RATES.len(),
                     FRAME_RATES.iter().position(|value| *value == rate),
-                    &format!("{rate} fps"),
+                    &frame_rate(rate),
                 ),
                 SCENE_RATE => {
                     popup.setEnabled(!flag("adaptive_fps"));
@@ -592,7 +910,7 @@ impl Settings {
                         popup,
                         SCENE_FPS.len(),
                         SCENE_FPS.iter().position(|value| *value == scene_rate),
-                        &format!("{scene_rate} fps"),
+                        &frame_rate(scene_rate),
                     );
                 }
                 RELEASE => show_choice(
@@ -626,7 +944,7 @@ impl Settings {
             slider.setDoubleValue(value);
             field.show(value.round());
         }
-        self.toggled(PAUSE, master);
+        self.app_rules.sync(values);
         self.toggled(TRANSITION, animate);
         self.toggled(ROTATE, rotate);
         self.toggled(LOCK_IDLE, locks("lock_on_idle"));
@@ -649,7 +967,6 @@ impl Settings {
         let group = match tag {
             ROTATE => &self.rotate,
             TRANSITION => &self.transition,
-            PAUSE => &self.pause,
             LOCK_IDLE => &self.idle,
             _ => return,
         };
@@ -729,7 +1046,7 @@ fn page(mtm: MainThreadMarker, sections: &[&NSView]) -> Retained<NSView> {
 
 define_class!(
     // macOS 26 fades what scrolls away under a toolbar. A page starts below it, and still the fade covered its top.
-    #[unsafe(super(NSScrollView))]
+    #[unsafe(super(widgets::OverlayScroll, NSScrollView, NSView))]
     #[thread_kind = MainThreadOnly]
     struct PageScroll;
 
@@ -750,8 +1067,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
-    // A classic scroll bar would take its width from the fixed-width page.
-    scroll.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
+    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
     page.setTranslatesAutoresizingMaskIntoConstraints(false);
     scroll.setDocumentView(Some(page));
     let clip = scroll.contentView();
@@ -763,7 +1079,7 @@ fn scrolling(mtm: MainThreadMarker, page: &NSView) -> Retained<NSView> {
     let fill = page.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor());
     fill.setPriority(1.0);
     fill.setActive(true);
-    return Retained::into_super(Retained::into_super(scroll));
+    return Retained::into_super(Retained::into_super(Retained::into_super(scroll)));
 }
 
 fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retained<NSView> {
@@ -794,18 +1110,29 @@ fn form(mtm: MainThreadMarker, title: &str, rows: &[Retained<NSView>]) -> Retain
 
 fn line(mtm: MainThreadMarker, title: &str, note: Option<&str>, control: &NSView) -> Retained<NSView> {
     let name = widgets::label(mtm, title, 13.0, &Weight::Regular, &NSColor::labelColor());
+    name.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+    name.setMaximumNumberOfLines(0);
+    name.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+    name.setPreferredMaxLayoutWidth(260.0);
     let text: Retained<NSView> = match note {
         Some(note) => {
             let hint = widgets::label(mtm, note, 11.0, &Weight::Regular, &NSColor::secondaryLabelColor());
+            hint.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+            hint.setMaximumNumberOfLines(0);
+            hint.setContentCompressionResistancePriority_forOrientation(999.0, NSLayoutConstraintOrientation::Vertical);
+            hint.setPreferredMaxLayoutWidth(260.0);
+            hint.setToolTip(Some(&widgets::ns(note)));
             let stack = widgets::stack(mtm, &[&name, &hint], true, 2.0);
             stack.setAlignment(NSLayoutAttribute::Leading);
+            keep_padding(&stack);
             widgets::view(&stack)
         }
         None => widgets::view(&name),
     };
     let gap = widgets::spacer(mtm);
     let row = widgets::stack(mtm, &[&text, &gap, control], false, 12.0);
-    row.setEdgeInsets(widgets::insets(0.0, 12.0, 0.0, 12.0));
+    row.setEdgeInsets(widgets::insets(6.0, 12.0, 6.0, 12.0));
+    keep_padding(&row);
     row.heightAnchor().constraintGreaterThanOrEqualToConstant(if note.is_some() { 50.0 } else { 40.0 }).setActive(true);
     return widgets::view(&row);
 }
@@ -826,14 +1153,6 @@ fn switch(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retained<NSS
     return control;
 }
 
-fn fixed_switch(mtm: MainThreadMarker) -> Retained<NSSwitch> {
-    let control = NSSwitch::new(mtm);
-    control.setControlSize(NSControlSize::Small);
-    control.setState(NSControlStateValueOn);
-    control.setEnabled(false);
-    return control;
-}
-
 fn choice(mtm: MainThreadMarker, items: &[&str], tag: isize, target: &AnyObject) -> Retained<NSPopUpButton> {
     let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), CGRect::ZERO, false);
     if let Some(menu) = popup.menu() {
@@ -849,6 +1168,10 @@ fn choice(mtm: MainThreadMarker, items: &[&str], tag: isize, target: &AnyObject)
     return popup;
 }
 
+fn milliseconds(value: f64) -> String {
+    format!("{value:.0} {}", tr("ms"))
+}
+
 fn knob(mtm: MainThreadMarker, value: f64, min: f64, max: f64, tag: isize, target: &AnyObject) -> Knob {
     let action: Sel = sel!(settingSlide:);
     let slider = unsafe {
@@ -858,9 +1181,13 @@ fn knob(mtm: MainThreadMarker, value: f64, min: f64, max: f64, tag: isize, targe
     slider.setTag(tag);
     slider.widthAnchor().constraintEqualToConstant(150.0).setActive(true);
     let (step, format): (f64, fn(f64) -> String) =
-        if tag == DURATION { (50.0, |value| format!("{value:.0} ms")) } else { (5.0, |value| format!("{value:.0}%")) };
-    let field =
-        NumberField::new(mtm, Units { step, format, parse: widgets::number }, tag, 62.0, sel!(settingTyped:), target);
+        if tag == DURATION { (50.0, milliseconds) } else { (5.0, |value| format!("{value:.0}%")) };
+    let parse: fn(&str) -> Option<f64> = if tag == DURATION {
+        |s| super::inspector::input::number(s, "ms").or_else(|| super::inspector::input::number(s, &tr("ms")))
+    } else {
+        |s| super::inspector::input::number(s, "%")
+    };
+    let field = NumberField::new(mtm, Units { step, format, parse }, tag, 62.0, sel!(settingTyped:), target);
     field.show(value);
     return (slider, field);
 }
@@ -869,8 +1196,35 @@ fn pair(mtm: MainThreadMarker, knob: &Knob) -> Retained<NSView> {
     return widgets::view(&widgets::stack(mtm, &[&knob.0, &knob.1], false, 8.0));
 }
 
+fn updates_form(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, UpdateRows) {
+    let preferences = super::updates::Preferences::read(mtm);
+    let title = super::updates::check_title(mtm, "Check Now…");
+    let check = widgets::compact(mtm, title, Some(sel!(checkForUpdates:)), Some(target));
+    check.setEnabled(preferences.available);
+    let automatic = NSSwitch::new(mtm);
+    automatic.setControlSize(NSControlSize::Small);
+    automatic.setToolTip(Some(&widgets::ns("Automatically Check for Updates")));
+    unsafe {
+        automatic.setTarget(Some(target));
+        automatic.setAction(Some(sel!(automaticUpdateChecks:)));
+    }
+    preferences.apply(&automatic);
+    let note = if preferences.available {
+        "Install updates only after confirmation."
+    } else {
+        "Updates are not configured for this build."
+    };
+    let rows = [
+        line(mtm, "Check for Updates", Some(note), &check),
+        line(mtm, "Automatically Check for Updates", Some("Check in the background without installing."), &automatic),
+    ];
+    let card = form(mtm, "Software Updates", &rows);
+    return (card, UpdateRows { check, automatic });
+}
+
 fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General {
     let login = switch(mtm, LOGIN, target);
+    login.setEnabled(!crate::staging_active());
     let open_library = switch(mtm, OPEN_LIBRARY, target);
     let dock = switch(mtm, DOCK, target);
     let language = choice(mtm, &LANGUAGES.map(|(title, _)| title), LANGUAGE, target);
@@ -889,46 +1243,80 @@ fn general(mtm: MainThreadMarker, location: &str, target: &AnyObject) -> General
             line(mtm, "Language", None, &language),
         ],
     );
-    let master = switch(mtm, PAUSE, target);
-    let fullscreen = switch(mtm, FULLSCREEN, target);
-    let covered = switch(mtm, COVERED, target);
-    let hot = switch(mtm, HOT, target);
-    let release = choice(mtm, &RELEASES.map(|(title, _)| title), RELEASE, target);
-    let pause = vec![widgets::view(&fullscreen), widgets::view(&covered), widgets::view(&hot)];
-    let power = form(
-        mtm,
-        "Pause Playback",
-        &[
-            line(mtm, "Pause Automatically", None, &master),
-            line(mtm, "When an App Is Full Screen", None, &fullscreen),
-            line(mtm, "When the Desktop Is Covered", Some("Uses more battery to keep track of windows"), &covered),
-            line(mtm, "When the Mac Gets Hot", None, &hot),
-            line(mtm, "Free Memory When Paused", Some("Swaps a paused video for a still frame"), &release),
-        ],
-    );
-    let place = widgets::label(mtm, location, 12.0, &Weight::Regular, &NSColor::secondaryLabelColor());
-    let change = widgets::compact(mtm, "Change…", None, None);
-    change.setEnabled(false);
-    let library_row = widgets::stack(mtm, &[&place, &change], false, 8.0);
+    let storage = super::storage_ui::Rows::new(mtm, location, target);
+    let persistence = PersistenceRows::new(mtm, target);
+    let copy_added = switch(mtm, COPY_ADDED, target);
+    unsafe {
+        copy_added.setAction(Some(sel!(copyAddedFiles:)));
+    }
+    copy_added.setToolTip(Some(&widgets::ns(
+        "Off: new images, GIFs and videos stay where they are, and LiveWall only links to them. Turn copying on to add scenes and web pages or to use private folders. Downloads are always kept by LiveWall.",
+    )));
     let optimize = switch(mtm, OPTIMIZE, target);
-    let frame_rate =
-        choice(mtm, &FRAME_RATES.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), FRAME_RATE, target);
+    let frame_rate = choice(mtm, &FRAME_RATES.map(frame_rate).each_ref().map(String::as_str), FRAME_RATE, target);
     let library = form(
         mtm,
         "Library",
         &[
-            line(mtm, "Location", None, &library_row),
-            line(mtm, "Copy Added Files into Library", None, &fixed_switch(mtm)),
+            line(mtm, "Location", None, &storage.location_control(mtm)),
+            storage.status_view(mtm),
+            persistence.row(mtm),
+            line(
+                mtm,
+                "Copy Added Files into Library",
+                Some("Off: LiveWall links to images, GIFs and videos instead of copying them."),
+                &copy_added,
+            ),
             line(mtm, "Optimize on Import", Some("Convert videos that need it for smooth playback"), &optimize),
             line(mtm, "Frame Rate Limit", None, &frame_rate),
         ],
     );
+    let (updates_card, updates) = updates_form(mtm, target);
     return General {
-        page: page(mtm, &[&startup, &power, &library]),
-        pause,
-        switches: vec![login, open_library, dock, master, fullscreen, covered, hot, optimize],
-        popups: vec![language, release, frame_rate],
+        page: page(mtm, &[&startup, &updates_card, &library]),
+        updates,
+        storage,
+        persistence,
+        switches: vec![login, open_library, dock, optimize, copy_added],
+        popups: vec![language, frame_rate],
     };
+}
+
+type PausePage = (Retained<NSView>, Retained<rule_editor::Editor>, Vec<Retained<NSSwitch>>, Retained<NSPopUpButton>);
+
+fn pause_rules(mtm: MainThreadMarker, target: &AnyObject) -> PausePage {
+    let master = switch(mtm, PAUSE, target);
+    let fullscreen = switch(mtm, FULLSCREEN, target);
+    let covered = switch(mtm, COVERED, target);
+    let hot = switch(mtm, HOT, target);
+    let focused = switch(mtm, FOCUSED, target);
+    let low_power = switch(mtm, LOW_POWER, target);
+    focused.setToolTip(Some(&widgets::ns("When Another App Is Focused")));
+    low_power.setToolTip(Some(&widgets::ns("When Low Power Mode Is On")));
+    let release = choice(mtm, &RELEASES.map(|(title, _)| title), RELEASE, target);
+    let power = form(
+        mtm,
+        "Pause Playback",
+        &[
+            line(mtm, "Pause Automatically", Some("For all apps. Rules for single apps are below."), &master),
+            line(mtm, "When an App Is Full Screen", None, &fullscreen),
+            line(mtm, "When the Desktop Is Covered", Some("Uses more battery to keep track of windows"), &covered),
+            line(mtm, "When Another App Is Focused", Some("Except Finder and LiveWall."), &focused),
+            line(mtm, "When Low Power Mode Is On", None, &low_power),
+            line(mtm, "When the Mac Gets Hot", None, &hot),
+            line(mtm, "Free Memory When Paused", Some("Swaps a paused video for a still frame"), &release),
+        ],
+    );
+    let editor = rule_editor::Editor::new(mtm);
+    let apps = editor.section();
+    let hint = widgets::label(
+        mtm,
+        "Screen lock and display sleep still stop playback.",
+        11.0,
+        &Weight::Regular,
+        &NSColor::secondaryLabelColor(),
+    );
+    (page(mtm, &[&power, &apps, &hint]), editor, vec![master, fullscreen, covered, hot, focused, low_power], release)
 }
 
 type PlaybackPage = (
@@ -940,7 +1328,15 @@ type PlaybackPage = (
     Vec<Retained<NSPopUpButton>>,
 );
 
-type ScenesCard = (Retained<NSView>, SteamRows, Retained<NSPopUpButton>, Retained<NSSwitch>, Retained<NSSwitch>);
+type ScenesCard = (
+    Retained<NSView>,
+    Retained<NSView>,
+    SteamRows,
+    Retained<NSPopUpButton>,
+    Retained<NSSwitch>,
+    Retained<NSSwitch>,
+    Retained<NSSwitch>,
+);
 
 fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
     let status = || {
@@ -948,17 +1344,18 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
         label.widthAnchor().constraintLessThanOrEqualToConstant(160.0).setActive(true);
         return label;
     };
-    let rate =
-        choice(mtm, &SCENE_FPS.map(|rate| format!("{rate} fps")).each_ref().map(String::as_str), SCENE_RATE, target);
+    let rate = choice(mtm, &SCENE_FPS.map(frame_rate).each_ref().map(String::as_str), SCENE_RATE, target);
     let listen = switch(mtm, LISTEN, target);
     let adaptive = switch(mtm, ADAPTIVE_FPS, target);
+    let mature = switch(mtm, MATURE_RESULTS, target);
+    mature.setToolTip(Some(&widgets::ns("Show Mature Workshop Results")));
     let (files, account) = (status(), status());
     let get = widgets::compact(mtm, "Download", Some(sel!(sceneFiles:)), Some(target));
     let choose = widgets::compact(mtm, "Choose Folder…", Some(sel!(chooseSceneFiles:)), Some(target));
     let sign_out = widgets::compact(mtm, "Sign Out", Some(sel!(steamSignOut:)), Some(target));
     let files_row = widgets::stack(mtm, &[&files, &get, &choose], false, 8.0);
     let account_row = widgets::stack(mtm, &[&account, &sign_out], false, 8.0);
-    let form = form(
+    let scene_card = form(
         mtm,
         "Wallpaper Engine Scenes",
         &[
@@ -971,13 +1368,20 @@ fn scenes(mtm: MainThreadMarker, target: &AnyObject) -> ScenesCard {
             line(mtm, "Frame Rate", Some("Higher is smoother and uses more energy"), &rate),
             line(mtm, "React to Sound", Some("Visualizers move to what your Mac plays"), &listen),
             line(mtm, "Scene Files", Some("Shared shaders and textures"), &files_row),
-            line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
         ],
     );
-    return (form, SteamRows { files, get, account, sign_out }, rate, listen, adaptive);
+    let workshop = form(
+        mtm,
+        "Steam Workshop",
+        &[
+            line(mtm, "Steam Account", Some("Used to download from the Workshop"), &account_row),
+            line(mtm, "Show Mature Workshop Results", Some("Off by default. Applies to Workshop searches."), &mature),
+        ],
+    );
+    (scene_card, workshop, SteamRows { files, get, account, sign_out }, rate, listen, adaptive, mature)
 }
 
-fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> PlaybackPage {
+fn playback(mtm: MainThreadMarker, scenes: &NSView, workshop: &NSView, target: &AnyObject) -> PlaybackPage {
     let volume = knob(mtm, 100.0, 0.0, 100.0, VOLUME, target);
     let sound = switch(mtm, SOUND, target);
     let sound_card = form(
@@ -999,9 +1403,6 @@ fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> Playb
         ],
     );
     let every = choice(mtm, &INTERVALS.map(|(title, _)| title), EVERY, target);
-    if let Some(item) = every.itemAtIndex(4) {
-        item.setEnabled(false);
-    }
     let shuffle = switch(mtm, SHUFFLE, target);
     let rotate = switch(mtm, ROTATE, target);
     let rotate_group = vec![widgets::view(&every), widgets::view(&shuffle)];
@@ -1009,13 +1410,13 @@ fn playback(mtm: MainThreadMarker, scenes: &NSView, target: &AnyObject) -> Playb
         mtm,
         "Rotation",
         &[
-            line(mtm, "Change Wallpaper", Some("Goes through the whole library"), &rotate),
+            line(mtm, "Change Wallpaper", Some("For desktops without an assigned playlist"), &rotate),
             line(mtm, "Every", None, &every),
             line(mtm, "Shuffle", None, &shuffle),
         ],
     );
     return (
-        page(mtm, &[&sound_card, &transitions, &rotation, scenes]),
+        page(mtm, &[&sound_card, &transitions, &rotation, scenes, workshop]),
         rotate_group,
         transition_group,
         vec![volume, length],
@@ -1047,12 +1448,17 @@ fn shortcuts(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Ve
     let library = form(
         mtm,
         "In the Library",
-        &[line(mtm, "Set on Desktop", None, &keys("1 – 9")), line(mtm, "Set on All Desktops", None, &keys("`"))],
+        &[
+            line(mtm, "Set on Desktop", None, &keys("1 – 9")),
+            line(mtm, "Set on All Desktops of the Primary Display", None, &keys("`")),
+        ],
     );
     return (page(mtm, &[&global, &footer, &library]), recorders);
 }
 
 fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
+    let follow = LockFollowRows::new(mtm, target);
+    let lock_screen = form(mtm, "Lock Screen", &[follow.row(mtm)]);
     let screen = switch(mtm, LOCK_SCREEN, target);
     let display = switch(mtm, LOCK_DISPLAY, target);
     let idle = switch(mtm, LOCK_IDLE, target);
@@ -1074,7 +1480,9 @@ fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
         &[line(
             mtm,
             "Take Private Wallpapers off the Desktop",
-            Some("Off: the desktop and the lock screen keep showing them; the library and the menu bar hide them"),
+            Some(
+                "Off: private wallpapers can stay on the desktop. LiveWall hides them only in its library and in the menu bar.",
+            ),
             &hide,
         )],
     );
@@ -1086,7 +1494,8 @@ fn locking(mtm: MainThreadMarker, target: &AnyObject) -> Locking {
         &NSColor::secondaryLabelColor(),
     );
     return Locking {
-        page: page(mtm, &[&automatic, &desktop, &hint]),
+        page: page(mtm, &[&lock_screen, &automatic, &desktop, &hint]),
+        follow,
         idle: vec![widgets::view(&after)],
         switches: vec![screen, display, idle, hide],
         popups: vec![after],
@@ -1101,6 +1510,7 @@ type AppearancePage = (
     Retained<NSColorWell>,
     Retained<objc2_app_kit::NSButton>,
     Retained<NSPopUpButton>,
+    Retained<NSSwitch>,
 );
 
 const STYLES_PER_ROW: usize = 7;
@@ -1137,7 +1547,7 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
     if style_rows.is_empty() {
         let empty = widgets::label(
             mtm,
-            "Save the Custom colours as a style, or import a .livewall-style file.",
+            "Save the Custom colors as a style, or import a .livewall-style file.",
             11.0,
             &Weight::Regular,
             &NSColor::secondaryLabelColor(),
@@ -1171,12 +1581,20 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
     let accent = well(ACCENT);
     let canvas = well(CANVAS);
     let tint = choice(mtm, &TINT_OPTIONS.map(|(title, _)| title), WALLPAPER_TINT, target);
+    let window_tint = switch(mtm, WINDOW_TINT, target);
+    window_tint.setToolTip(Some(&widgets::ns("Tint Library Window")));
     let window = form(
         mtm,
         "Appearance",
         &[
             line(mtm, "Mode", None, &mode),
-            line(mtm, "Live Wallpaper Tint", Some("Applies to the desktop and stage preview only"), &tint),
+            line(
+                mtm,
+                "Tint Library Window",
+                Some("Uses colors of the active wallpaper behind the library."),
+                &window_tint,
+            ),
+            line(mtm, "Live Wallpaper Tint", Some("On the desktop and in the large preview"), &tint),
         ],
     );
     let theme = form(
@@ -1185,11 +1603,11 @@ fn appearance(mtm: MainThreadMarker, look: &Look, target: &AnyObject) -> Appeara
         &[
             row,
             line(mtm, "Accent", Some("Selection, buttons and sliders"), &accent),
-            line(mtm, "Canvas", Some("Tint behind the wallpaper wall"), &canvas),
+            line(mtm, "Canvas", Some("Background of the library"), &canvas),
         ],
     );
     let mine = form(mtm, "My Styles", &style_rows);
-    return (page(mtm, &[&window, &theme, &mine]), mode, swatches, accent, canvas, delete, tint);
+    return (page(mtm, &[&window, &theme, &mine]), mode, swatches, accent, canvas, delete, tint, window_tint);
 }
 
 fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Retained<SwatchView> {
@@ -1233,6 +1651,51 @@ fn swatch(mtm: MainThreadMarker, index: usize, name: &str, theme: &Theme) -> Ret
 #[cfg(test)]
 mod tint_tests {
     use super::*;
+
+    #[test]
+    fn new_controls_patch_independent_live_settings() {
+        for on in [true, false] {
+            for (tag, expected) in [
+                (FOCUSED, json!({"pause_when_focused":on})),
+                (LOW_POWER, json!({"pause_when_low_power":on})),
+                (WINDOW_TINT, json!({"appearance":{"tint_window":on}})),
+                (MATURE_RESULTS, json!({"workshop_show_mature_results":on})),
+                (COPY_ADDED, json!({"copy_added_files":on})),
+            ] {
+                let Some(Change::Patch(patch)) = change(tag, &Input::Flag(on)) else { panic!("missing setting patch") };
+                assert_eq!(patch, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn pause_preset_includes_low_power_but_focus_is_independent_on_enable() {
+        let Some(Change::Patch(on)) = change(PAUSE, &Input::Flag(true)) else { panic!("missing on patch") };
+        assert_eq!(on.get("pause_when_low_power"), Some(&json!(true)));
+        assert!(on.get("pause_when_focused").is_none());
+        assert!(on.get("app_rules").is_none());
+        let Some(Change::Patch(off)) = change(PAUSE, &Input::Flag(false)) else { panic!("missing off patch") };
+        assert!(PAUSE_KEYS.iter().all(|key| off.get(*key) == Some(&json!(false))));
+        assert!(off.get("app_rules").is_none());
+    }
+
+    #[test]
+    fn transition_picker_covers_all_supported_animated_styles() {
+        let all: Vec<_> = proto::TransitionKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| *kind != proto::TransitionKind::None)
+            .map(proto::TransitionKind::as_str)
+            .collect();
+        assert_eq!(all.len(), STYLES.len());
+        for (index, (_, key)) in STYLES.iter().enumerate() {
+            assert!(all.contains(key));
+            let Some(Change::Patch(patch)) = change(STYLE, &Input::Index(index)) else {
+                panic!("missing transition patch")
+            };
+            assert_eq!(patch, json!({"transition":{"kind":key}}));
+        }
+    }
 
     #[test]
     fn adaptive_frame_rate_toggle_patches_the_live_setting() {

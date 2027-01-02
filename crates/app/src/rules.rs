@@ -135,7 +135,7 @@ impl Config {
             screensaver: Action::Stop,
             occlusion: Action::Pause,
             thermal: toggle(settings.pause_when_hot),
-            low_power: Action::Pause,
+            low_power: toggle(settings.pause_when_low_power),
             fullscreen: toggle(settings.pause_when_fullscreen),
             coverage: toggle(settings.pause_when_maximized),
             coverage_threshold: COVERAGE_THRESHOLD,
@@ -228,10 +228,6 @@ pub fn geometry_poll_needed(any_playing: bool, verdict: &Verdict, settings: &Set
     return any_playing || geometry_paused;
 }
 
-pub fn should_rotate(auto_rotate: bool, paused: bool, verdict: &Verdict, eligible: usize) -> bool {
-    return auto_rotate && !paused && verdict.action.keeps_running() && eligible >= 2;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +313,23 @@ mod tests {
         let verdict = one(&snapshot, &base());
         assert_eq!(verdict.action, Action::Pause);
         assert_eq!(verdict.cause, Some(Cause::LowPower));
+    }
+
+    #[test]
+    fn low_power_pause_can_be_disabled_without_disabling_safety_or_adaptive_rate() {
+        let settings = Settings { pause_when_low_power: false, adaptive_fps: true, ..Settings::default() };
+        let config = Config::from_settings(&settings);
+        let low = Snapshot { low_power: true, ..make(false, 0.0) };
+        assert_eq!(one(&low, &config).action, Action::KeepRunning);
+        assert_eq!(settings.adaptive_cap(true), Some(30));
+        assert_eq!(settings.adaptive_cap(false), Some(60));
+        let hot = Snapshot { thermal_hot: true, ..low.clone() };
+        assert_eq!(one(&hot, &config).cause, Some(Cause::Thermal));
+        let locked = Snapshot { screen_locked: true, ..hot.clone() };
+        assert_eq!(one(&locked, &config).action, Action::Stop);
+        assert_eq!(one(&locked, &config).cause, Some(Cause::ScreenLocked));
+        let asleep = Snapshot { display_asleep: true, ..locked };
+        assert_eq!(one(&asleep, &config).cause, Some(Cause::DisplayAsleep));
     }
 
     #[test]
@@ -446,21 +459,6 @@ mod tests {
         assert!(!geometry_poll_needed(false, &thermal, &settings(true, true)));
         assert!(!geometry_poll_needed(false, &streaming, &settings(true, true)));
         assert!(!geometry_poll_needed(true, &paused, &settings(false, false)));
-    }
-
-    #[test]
-    fn rotation_requires_enabled_running_playback_and_two_items() {
-        let running = Verdict::default();
-        let paused = Verdict { action: Action::Pause, cause: Some(Cause::LowPower) };
-        let stopped = Verdict { action: Action::Stop, cause: Some(Cause::ScreenLocked) };
-        assert!(should_rotate(true, false, &running, 2));
-        assert!(should_rotate(true, false, &running, 10));
-        assert!(!should_rotate(false, false, &running, 2));
-        assert!(!should_rotate(true, true, &running, 2));
-        assert!(!should_rotate(true, false, &paused, 2));
-        assert!(!should_rotate(true, false, &stopped, 2));
-        assert!(!should_rotate(true, false, &running, 1));
-        assert!(!should_rotate(true, false, &running, 0));
     }
 
     #[test]

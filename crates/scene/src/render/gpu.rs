@@ -102,6 +102,7 @@ impl Gpu {
 
     pub fn target(&self, width: u32, height: u32, format: wgpu::TextureFormat) -> Picture {
         let (width, height) = (width.clamp(1, self.max_side), height.clamp(1, self.max_side));
+        meter!(allocations);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("target"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -128,6 +129,7 @@ impl Gpu {
     }
 
     pub fn film(&self, width: u32, height: u32) -> Sheet {
+        meter!(allocations);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("film"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -173,6 +175,7 @@ impl Gpu {
         let built = mipped && levels == 1 && blocks == 1;
         let all = if built { width.max(height).ilog2() + 1 } else { u32::try_from(levels).unwrap_or(1) };
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        meter!(allocations);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -266,6 +269,7 @@ impl Batch {
     }
 
     fn buffer(gpu: &Gpu, size: u64) -> wgpu::Buffer {
+        meter!(allocations);
         return gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("numbers"),
             size,
@@ -293,8 +297,10 @@ impl Batch {
 
     pub fn send(&mut self, gpu: &Gpu) {
         for (buffer, bytes) in self.full.drain(..) {
+            meter!(writes);
             gpu.queue.write_buffer(&buffer, 0, &bytes);
         }
+        meter!(writes);
         gpu.queue.write_buffer(&self.buffer, 0, &self.bytes);
         self.bytes.clear();
     }

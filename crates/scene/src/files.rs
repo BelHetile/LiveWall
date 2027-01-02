@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::Error;
-use crate::package::{MAX_PACKAGE_BYTES, Package};
+use crate::package::{MAX_PACKAGE_BYTES, OnDisk, Package};
 
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
@@ -27,26 +27,52 @@ vec3 PerformLighting_V1(vec3 place, vec3 albedo, vec3 normal, vec3 view, vec3 ti
 #endif
 ";
 
+enum Members {
+    Memory(Package),
+    Disk(OnDisk),
+}
+
 pub struct Files {
-    package: Package,
+    package: Members,
     engine: Option<PathBuf>,
 }
 
 impl Files {
     pub fn new(package: Package, engine: Option<PathBuf>) -> Self {
-        return Self { package, engine };
+        return Self { package: Members::Memory(package), engine };
     }
 
-    pub fn package(&self) -> &Package {
-        return &self.package;
+    pub(crate) fn open(path: &Path, engine: Option<PathBuf>) -> Result<Self, Error> {
+        return Ok(Self { package: Members::Disk(OnDisk::open(path)?), engine });
+    }
+
+    pub(crate) fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        return match &self.package {
+            Members::Memory(package) => Box::new(package.names()),
+            Members::Disk(package) => Box::new(package.names()),
+        };
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        return match &self.package {
+            Members::Memory(package) => package.get(name).is_some(),
+            Members::Disk(package) => package.contains(name),
+        };
+    }
+
+    pub(crate) fn member(&self, name: &str, limit: usize) -> Result<Option<Cow<'_, [u8]>>, Error> {
+        return match &self.package {
+            Members::Disk(package) => Ok(package.read(name, limit)?.map(Cow::Owned)),
+            Members::Memory(package) => match package.get(name) {
+                Some(bytes) if bytes.len() > limit => Err(Error::Format("the scene member exceeds its size limit")),
+                bytes => Ok(bytes.map(Cow::Borrowed)),
+            },
+        };
     }
 
     fn bytes_with_limit(&self, name: &str, limit: usize) -> Result<Cow<'_, [u8]>, Error> {
-        if let Some(bytes) = self.package.get(name) {
-            if bytes.len() > limit {
-                return Err(Error::Format("the scene member exceeds its size limit"));
-            }
-            return Ok(Cow::Borrowed(bytes));
+        if let Some(bytes) = self.member(name, limit)? {
+            return Ok(bytes);
         }
         let file = self
             .engine
@@ -261,6 +287,21 @@ mod tests {
         assert_eq!(files.include("gone.h"), None);
         assert_eq!(files.json("scene.json").expect("json")["a"], 1);
         assert!(matches!(files.json("gone.json"), Err(Error::Missing(_))));
+    }
+
+    #[test]
+    fn runtime_packages_load_only_the_requested_range_and_refuse_changed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assets.pkg");
+        let bytes = pack(&[("a", b"first"), ("A", b"last"), ("b", b"unused")]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let files = Files::open(&path, None).unwrap();
+        assert!(matches!(files.package, Members::Disk(_)));
+        assert_eq!(files.member("a", 4).unwrap().as_deref(), Some(&b"last"[..]));
+        assert!(files.member("b", 1).is_err());
+        assert!(files.member("missing", 4).unwrap().is_none());
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(files.member("a", 4).is_err());
     }
 
     #[test]

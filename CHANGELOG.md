@@ -4,6 +4,59 @@ All notable changes to LiveWall are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.0] - Unreleased
+
+### Added
+- **Updates in the app:** **Check for Updates…** in the LiveWall menu and in the settings. Every update is signed, and
+  LiveWall asks before it installs one. It looks for updates on its own only if you turn that on.
+- **Playlists** that change the wallpaper by a timer, the time of day, the day of the week or by hand, for all desktops
+  or single ones. Each can have its own transition and shortcut.
+- **Images and GIFs on other displays**, also a different one on every desktop: right-click a wallpaper and choose the
+  display. Videos, scenes and web wallpapers still play on the primary display only.
+- **Links instead of copies:** new images, GIFs and videos can stay where they are. Turn off **Settings → General → Copy
+  Added Files into Library**.
+- **Another folder or disk for the library:** **Settings → General → Library → Location**. The old files stay as a
+  backup.
+- **A Lock Screen tab in the inspector**, where you can now also choose the frame of a GIF, the time of a scene or
+  another image.
+- **A small window in the menu bar** with what is playing, previous and next, the volume and the playlists. The full
+  menu is one click away.
+- Downloads can be stopped in the library, and `.tif` files can be added.
+- `lwctl` has commands for playlists, linked files and moving the library, and explains every command with `--help`.
+
+### Changed
+- **Less memory:** on a MacBook Pro with two desktops, images and videos take about 25 MB instead of 75 to 95, a web
+  wallpaper 56 MB instead of 142 and a scene 380 MB instead of 450. An open library with hundreds of wallpapers takes
+  less than half of what it took.
+- **Faster with large libraries:** every change is saved several times faster, and many files are added at once.
+- LiveWall asks before it replaces a moving wallpaper of macOS with a still on the Lock Screen, because it could not
+  bring that wallpaper back.
+- Menus, settings and messages use plainer words, the Russian translation is complete, and numbers, sizes and units
+  follow the language.
+- The installation command upgrades any version from 2.0.0 on, finishes what was interrupted, and uses your own
+  Applications folder when the common one is not writable.
+
+### Fixed
+- Your own desktop pictures come back on every desktop of every display, also on desktops that were not visible, after a
+  crash, and when macOS loses the change.
+- LiveWall crashed at every start on macOS 15 once all shortcuts were cleared.
+- Some damaged scenes from the Workshop crashed or froze LiveWall.
+- Sounds a scene had ended went on, one sound that could not be played stopped the others, some music visualizers
+  stopped with an error, and web wallpapers kept every sound they had played in memory.
+- The still of a scene with a video inside needed up to 1 GB of memory.
+- A number typed in the inspector or the settings was lost after a click elsewhere, or overwritten during a download.
+- The first double-click on a wallpaper could set the one next to it.
+- Shortcuts stopped working when another app came to the front while one was being recorded.
+- Escape did not close dialogs in Russian.
+- The Dock icon and the menu bar of LiveWall disappeared while only the settings were open.
+
+### Upgrading
+- **From 2.3.0 or older** use the command in the README while LiveWall is open, and do not quit it first. These versions
+  cannot update themselves and forget your own desktop pictures when they quit; the command remembers them. The DMG is
+  for a first installation. Your library and settings stay where they are.
+- **Before you go back to 2.3.0 or older**, copy all linked files into LiveWall. Older versions do not know linked files
+  and a moved library and could change your original files.
+
 ## [2.3.0] - 2026-12-28
 
 ### Added

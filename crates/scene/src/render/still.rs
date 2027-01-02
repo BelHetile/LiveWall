@@ -16,6 +16,7 @@ fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>, Error> {
     let (width, height) = (texture.width(), texture.height());
     let line = width * PIXEL;
     let row = line.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    meter!(allocations);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("still"),
         size: u64::from(row) * u64::from(height),

@@ -16,6 +16,10 @@ const HOMEBREW_NO_AUTO_UPDATE: &str = "HOMEBREW_NO_AUTO_UPDATE";
 const HOMEBREW_NO_INSTALL_CLEANUP: &str = "HOMEBREW_NO_INSTALL_CLEANUP";
 const HOMEBREW_NO_INTERACTIVE: &str = "HOMEBREW_NO_INTERACTIVE";
 const NONINTERACTIVE: &str = "NONINTERACTIVE";
+const DAMAGED: &str = "The downloaded DepotDownloader is damaged. Try again later.";
+const BREW_MISSING: &str = "LiveWall installs download tools with Homebrew. Get it at brew.sh, then try again.";
+pub const FFMPEG_MISSING: &str =
+    "Converting this video needs ffmpeg. With Homebrew from brew.sh, run “brew install ffmpeg” in Terminal.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -82,9 +86,17 @@ fn search_dirs(tools_dir: &Path) -> [PathBuf; 2] {
     return [tools_dir.to_path_buf(), PathBuf::from(HOMEBREW_BIN)];
 }
 
+fn executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.is_file()
+        && std::ffi::CString::new(path.as_os_str().as_bytes())
+            // SAFETY: the C string lives through the access call.
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+}
+
 pub fn locate(tool: ToolKind, tools_dir: &Path) -> Option<PathBuf> {
     let candidates = |dir: PathBuf| tool.programs().iter().map(move |program| dir.join(program));
-    return search_dirs(tools_dir).into_iter().flat_map(candidates).find(|candidate| candidate.is_file());
+    return search_dirs(tools_dir).into_iter().flat_map(candidates).find(|candidate| executable_file(candidate));
 }
 
 pub fn parse_version(text: &str) -> Option<String> {
@@ -124,7 +136,7 @@ pub async fn report(tools_dir: &Path) -> ToolsReport {
     let brew = brew_path();
     return ToolsReport {
         tools_dir: tools_dir.to_string_lossy().into_owned(),
-        brew: brew.is_file().then(|| brew.to_string_lossy().into_owned()),
+        brew: executable_file(&brew).then(|| brew.to_string_lossy().into_owned()),
         tools,
     };
 }
@@ -134,7 +146,7 @@ async fn install_depot_downloader(tools_dir: &Path) -> Result<PathBuf, String> {
     let archive = http::archive().await?;
     let digest = Sha256::digest(&archive).iter().fold(String::new(), |text, byte| text + &format!("{byte:02x}"));
     if digest != depot::ARCHIVE_SHA256 {
-        return Err("the downloaded DepotDownloader does not match its checksum".to_string());
+        return Err(DAMAGED.to_string());
     }
     let dir = tempfile::tempdir_in(tools_dir).map_err(|error| error.to_string())?;
     let packed = dir.path().join("archive.zip");
@@ -148,7 +160,7 @@ async fn install_depot_downloader(tools_dir: &Path) -> Result<PathBuf, String> {
     let (program, target) = (dir.path().join(depot::PROGRAM), tools_dir.join(depot::PROGRAM));
     let metadata = std::fs::symlink_metadata(&program).map_err(|error| error.to_string())?;
     if !metadata.file_type().is_file() || metadata.len() == 0 {
-        return Err("the pinned tool archive has no regular executable".to_string());
+        return Err(DAMAGED.to_string());
     }
     let ready = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
     ready.and_then(|()| std::fs::rename(&program, &target)).map_err(|error| error.to_string())?;
@@ -160,8 +172,8 @@ pub async fn install(tool: ToolKind, tools_dir: &Path) -> Result<PathBuf, String
         return install_depot_downloader(tools_dir).await;
     }
     let brew = brew_path();
-    if !brew.is_file() {
-        return Err(format!("brew was not found at {}", brew.display()));
+    if !executable_file(&brew) {
+        return Err(BREW_MISSING.to_string());
     }
     let mut process = Process::new(brew.as_os_str().to_owned());
     process.arg("install").arg(tool.to_string());
@@ -172,9 +184,10 @@ pub async fn install(tool: ToolKind, tools_dir: &Path) -> Result<PathBuf, String
     let output = process.output().await.map_err(|error| error.to_string())?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("brew install {tool} failed: {}", message.trim()));
+        return Err(format!("Homebrew could not install what the download needs: {tool}. {}", message.trim()));
     }
-    return locate(tool, tools_dir).ok_or_else(|| format!("{tool} was not found after installation"));
+    return locate(tool, tools_dir)
+        .ok_or_else(|| format!("Homebrew has installed a tool, but LiveWall cannot find it: {tool}"));
 }
 
 #[cfg(test)]
@@ -212,6 +225,15 @@ mod tests {
     #[test]
     fn parse_version_falls_back_to_first_line() {
         assert_eq!(parse_version("unknown build\nsecond"), Some("unknown build".to_string()));
+    }
+
+    #[test]
+    fn a_non_executable_file_does_not_count_as_an_installed_tool() {
+        let dir = tempfile::tempdir().expect("tools");
+        let file = dir.path().join("ffmpeg");
+        std::fs::write(&file, b"not executable").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_ne!(locate(ToolKind::Ffmpeg, dir.path()).as_deref(), Some(file.as_path()));
     }
 
     #[test]

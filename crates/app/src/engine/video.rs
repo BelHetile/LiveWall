@@ -1,14 +1,18 @@
 use std::path::Path;
+use std::ptr::NonNull;
 use std::time::Instant;
 
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_av_foundation::{
-    AVAsynchronousKeyValueLoading, AVKeyValueStatus, AVLayerVideoGravityResize, AVPlayerItem, AVPlayerLayer,
-    AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+    AVAsynchronousKeyValueLoading, AVKeyValueStatus, AVLayerVideoGravityResize, AVPlayerItem,
+    AVPlayerItemDidPlayToEndTimeNotification, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
 };
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{NSArray, NSError, NSString};
+use objc2_foundation::{
+    NSArray, NSError, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+};
 use objc2_quartz_core::CALayer;
 
 use crate::app::{Event, post};
@@ -40,6 +44,32 @@ impl Loading {
     }
 }
 
+/// One object-scoped end notification for a particular `AVQueuePlayer` clone.
+/// Dropping the watch removes the observer; an already-enqueued event still
+/// carries its unique wait token and must be revalidated by the scheduler.
+pub struct VideoEndWatch {
+    pub item: ItemId,
+    pub token: ItemId,
+    player_generation: ItemId,
+    player_item: Retained<AVPlayerItem>,
+    center: Retained<NSNotificationCenter>,
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    pub initial_remaining: f64,
+}
+
+impl Drop for VideoEndWatch {
+    fn drop(&mut self) {
+        unsafe { self.center.removeObserver(AsRef::<AnyObject>::as_ref(&*self.observer)) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VideoEndState {
+    Pending(f64),
+    Ended,
+    Invalid,
+}
+
 pub struct VideoNode {
     pub item: ItemId,
     pub size: Size,
@@ -51,12 +81,16 @@ pub struct VideoNode {
     speed: f32,
     pending_seek: Option<f64>,
     player: Retained<AVQueuePlayer>,
+    player_generation: ItemId,
     asset: Retained<AVURLAsset>,
     looper: Option<Retained<AVPlayerLooper>>,
 }
 
 impl VideoNode {
-    pub fn new(mtm: MainThreadMarker, item: ItemId, path: &str) -> Self {
+    pub fn new(mtm: MainThreadMarker, item: ItemId, path: &str) -> Option<Self> {
+        if crate::staging_active() {
+            return None;
+        }
         let url = file_url(path);
         let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
         let player = unsafe { AVQueuePlayer::new(mtm) };
@@ -75,11 +109,12 @@ impl VideoNode {
             speed: 1.0,
             pending_seek: None,
             player,
+            player_generation: ItemId::new_v4(),
             asset,
             looper: None,
         };
         node.load();
-        return node;
+        return Some(node);
     }
 
     fn load(&self) {
@@ -137,6 +172,9 @@ impl VideoNode {
     }
 
     pub fn apply_playback(&mut self, playing: bool, muted: bool, volume: f32, speed: f32) {
+        if crate::staging_active() {
+            return;
+        }
         let paced = speed.to_bits() != std::mem::replace(&mut self.speed, speed).to_bits();
         unsafe {
             self.player.setMuted(muted);
@@ -214,6 +252,7 @@ impl VideoNode {
             unsafe { layer.setPlayer(Some(&player)) };
         }
         self.player = player;
+        self.player_generation = ItemId::new_v4();
         let player_item = unsafe { AVPlayerItem::playerItemWithAsset(&self.asset, mtm) };
         self.looper = Some(unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&self.player, &player_item) });
         unsafe {
@@ -228,6 +267,7 @@ impl VideoNode {
     // Once a paused frame covers the video, disconnect all layer and looper
     // references to the decoder before dropping the old node.
     pub(super) fn release(&mut self) {
+        self.player_generation = ItemId::new_v4();
         if let Some(looper) = self.looper.take() {
             unsafe { looper.disableLooping() };
         }
@@ -240,6 +280,73 @@ impl VideoNode {
 
     pub fn set_pending_seek(&mut self, seconds: f64) {
         self.pending_seek = Some(seconds);
+    }
+
+    fn remaining(&self, player_item: &AVPlayerItem) -> Option<f64> {
+        let duration = unsafe { player_item.duration().seconds() };
+        let time = self.current_time();
+        let rate = f64::from(self.rate());
+        if !duration.is_finite()
+            || duration <= 0.0
+            || !time.is_finite()
+            || time < 0.0
+            || !rate.is_finite()
+            || rate <= 0.0
+        {
+            return None;
+        }
+        Some((duration - time).max(0.0) / rate)
+    }
+
+    pub fn watch_end(&self, token: ItemId) -> Option<VideoEndWatch> {
+        if !self.is_ready() || !self.is_playing() {
+            return None;
+        }
+        let player_item = unsafe { self.player.currentItem() }?;
+        let initial_remaining = self.remaining(&player_item)?;
+        let center = NSNotificationCenter::defaultCenter();
+        let block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            post(Event::PlaylistVideoEnded { token });
+        });
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(AVPlayerItemDidPlayToEndTimeNotification),
+                Some(&player_item),
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+        };
+        let watch = VideoEndWatch {
+            item: self.item,
+            token,
+            player_generation: self.player_generation,
+            player_item,
+            center,
+            observer,
+            initial_remaining,
+        };
+        // AVPlayer can advance between obtaining currentItem and adding the
+        // observer. Treat that completed boundary exactly like its notification.
+        if self.end_state(&watch) == VideoEndState::Ended {
+            post(Event::PlaylistVideoEnded { token });
+        }
+        Some(watch)
+    }
+
+    pub fn end_state(&self, watch: &VideoEndWatch) -> VideoEndState {
+        if self.item != watch.item
+            || self.player_generation != watch.player_generation
+            || !self.is_ready()
+            || !self.is_playing()
+            || self.rate() <= 0.0
+        {
+            return VideoEndState::Invalid;
+        }
+        let Some(current) = (unsafe { self.player.currentItem() }) else { return VideoEndState::Invalid };
+        if Retained::as_ptr(&current) != Retained::as_ptr(&watch.player_item) {
+            return VideoEndState::Ended;
+        }
+        self.remaining(&current).map_or(VideoEndState::Invalid, VideoEndState::Pending)
     }
 
     pub fn rate(&self) -> f32 {

@@ -74,12 +74,74 @@ impl Sandbox {
         self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1")]);
     }
 
-    fn launch_with(&self, extra: &[(&str, &str)]) {
+    /// Opt in only for new no-playback conversion/bulk-move fixtures; do
+    /// not inherit startup UI, default shortcuts or automatic media work.
+    pub fn prepare_no_playback_profile(&self) {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        assert!(self.child.borrow().is_none());
         let data = self.data_dir();
-        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
+        // Settings-only state is not evidence of a fresh ordinary profile.
+        // Seed an explicit empty v1 manifest in this new disposable root.
+        let mut manifest = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(data.join("library.json"))
+            .expect("new disposable library");
+        manifest.write_all(b"{\"v\":1,\"items\":[],\"folders\":[],\"placement\":{}}\n").unwrap();
+        drop(manifest);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(data.join("settings.json"))
+            .expect("new disposable settings");
+        let value = serde_json::json!({
+            "open_library_at_launch":false,"dock_icon":false,"auto_rotate":false,"optimize_on_import":false,
+            "copy_added_files":true,"muted":true,"scenes":{"listen":false},
+            "hotkeys":{"next":null,"previous":null,"pause":null,"mute":null,"random":null,
+                       "volume_up":null,"volume_down":null,"lock":null}
+        });
+        serde_json::to_writer(&mut file, &value).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    pub fn launch_save_faults(&self) {
+        // The fault hook requires the explicit control root to be beneath
+        // this process's temporary directory. Give only this child our
+        // already-created private fixture root, never the user's TMPDIR.
+        let temp = self.path().to_str().unwrap();
+        self.launch_with(&[("LIVEWALL_TEST_SAVE_FAULTS", "1"), ("TMPDIR", temp)]);
+    }
+
+    /// Reopen only an explicitly disposable fixture with both existing
+    /// test-support hooks. Neither flag is inherited by ordinary app startup.
+    pub fn launch_unlocked_save_faults(&self) {
+        let temp = self.path().to_str().unwrap();
+        self.launch_with(&[("LIVEWALL_TEST_UNLOCKED", "1"), ("LIVEWALL_TEST_SAVE_FAULTS", "1"), ("TMPDIR", temp)]);
+    }
+
+    pub fn launch_control_alias(&self, data: &Path) {
+        // Only an already created, canonical synthetic root within this fixture.
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
+        self.launch_data_with(data, &[]);
+    }
+
+    fn launch_with(&self, extra: &[(&str, &str)]) {
+        self.launch_data_with(&self.data_dir(), extra);
+    }
+
+    fn launch_data_with(&self, data: &Path, extra: &[(&str, &str)]) {
+        std::fs::create_dir_all(data).expect("data dir");
+        assert!(data.canonicalize().unwrap().starts_with(self.path().canonicalize().unwrap()));
         let child = Command::new(env!("CARGO_BIN_EXE_LiveWall"))
-            .env("LIVEWALL_DATA_DIR", &data)
+            .env("LIVEWALL_DATA_DIR", data)
             .env("LIVEWALL_SOCKET", self.socket())
+            .env_remove("LIVEWALL_TEST_UNLOCKED")
+            .env_remove("LIVEWALL_TEST_SAVE_FAULTS")
             .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dispatch2::DispatchQueue;
@@ -11,9 +12,9 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSClipView, NSColor, NSControlSize,
     NSControlStateValueOn, NSEvent, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution, NSTextAlignment,
-    NSTextField, NSView, NSWorkspace,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSMenuItem, NSModalResponseCancel, NSPopUpButton,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSSearchField, NSStackView, NSStackViewDistribution,
+    NSTextAlignment, NSTextField, NSView, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -36,7 +37,7 @@ use crate::ui::wall::TILE_ASPECT;
 use crate::ui::widgets::{self, Weight};
 use crate::ui::{later, submit};
 
-mod preview;
+pub(super) mod preview;
 use preview::{Cache, Key};
 
 const PADDING: CGFloat = 18.0;
@@ -126,6 +127,9 @@ define_class!(
 );
 
 fn open_page(id: u64) {
+    if super::staging_denied() {
+        return;
+    }
     if let Some(url) = NSURL::URLWithString(&widgets::raw(&link::page(id))) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
@@ -224,16 +228,11 @@ pub struct Workshop {
     asked: HashSet<u64>,
 }
 
-fn size_text(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let megabytes = bytes as f64 / 1_048_576.0;
-    return if megabytes < 10.0 { format!("{megabytes:.1} MB") } else { format!("{megabytes:.0} MB") };
-}
-
 fn count_text(count: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
     return match count {
-        1_000_000.. => format!("{}.{}M", count / 1_000_000, count / 100_000 % 10),
-        10_000.. => format!("{}K", count / 1000),
+        1_000_000.. => trf("%@M", &[text(crate::i18n::decimal((count / 100_000) as f64 / 10.0, 1))]),
+        10_000.. => trf("%@K", &[text((count / 1000).to_string())]),
         _ => count.to_string(),
     };
 }
@@ -251,7 +250,7 @@ fn kind_label(kind: Kind) -> String {
 fn about(entry: &Entry) -> String {
     let mut parts = vec![kind_label(entry.kind)];
     if entry.bytes > 0 {
-        parts.push(size_text(entry.bytes));
+        parts.push(super::state::size_text(entry.bytes));
     }
     if entry.subscriptions > 0 {
         parts.push(trf("%@ subscribers", &[text(count_text(entry.subscriptions))]));
@@ -686,7 +685,7 @@ impl Workshop {
             NSButton::checkboxWithTitle_target_action(
                 &widgets::ns("Mature Content"),
                 Some(target),
-                Some(sel!(workshopSearch:)),
+                Some(sel!(workshopMature:)),
                 mtm,
             )
         };
@@ -802,7 +801,13 @@ impl Workshop {
     }
 
     pub fn restore(&mut self, snapshot: BrowseSnapshot) {
+        let mature = self.query.mature;
         self.query = snapshot.query;
+        let changed = self.query.mature != mature;
+        self.query.mature = mature;
+        if changed {
+            self.query.page = 1;
+        }
         self.search.setStringValue(&widgets::raw(&snapshot.draft));
         self.kind.selectItemAtIndex(choice_index(&KINDS, self.query.kind));
         self.category.selectItemAtIndex(
@@ -817,12 +822,50 @@ impl Workshop {
         let folder = snapshot.folder.and_then(|id| self.folders.iter().position(|(folder, _, _)| *folder == id));
         self.folder.selectItemAtIndex(folder.and_then(|index| isize::try_from(index + 1).ok()).unwrap_or(0));
         self.restore_query = snapshot.searched;
-        self.restore_scroll = Some(snapshot.scroll);
+        self.restore_scroll = (!changed).then_some(snapshot.scroll);
     }
 
     fn selected_folder(&self) -> Option<Uuid> {
         let index = usize::try_from(self.folder.indexOfSelectedItem()).ok()?.checked_sub(1)?;
         return self.folders.get(index).map(|(folder, _, _)| *folder);
+    }
+
+    // The Settings switch and this checkbox are one persisted preference.
+    // Invalidate both metadata and thumbnails before a safe requery: even a
+    // completed mature result or an open detail must disappear on opt-out.
+    pub fn sync_maturity(&mut self, mature: bool) {
+        self.mature.setState(if mature { NSControlStateValueOn } else { 0 });
+        if self.query.mature == mature {
+            return;
+        }
+        let searched = self.opened || self.restore_query || self.search_attempt.is_some();
+        self.query.mature = mature;
+        self.query.page = 1;
+        self.search_attempt = None;
+        self.restore_scroll = None;
+        self.page = Page::default();
+        self.pending_images.clear();
+        self.failed_images.clear();
+        self.desired.clear();
+        self.images.clear();
+        if let Some(mut detail) = self.detail.take() {
+            detail.reset();
+            if let Some(parent) = self.view.window()
+                && parent.attachedSheet().is_some_and(|sheet| sheet == detail.window)
+            {
+                parent.endSheet_returnCode(&detail.window, NSModalResponseCancel);
+                detail.window.orderOut(None);
+            }
+        }
+        self.browser.fill(Vec::new());
+        self.note.setStringValue(&widgets::raw(""));
+        unsafe { self.spinner.stopAnimation(None) };
+        self.show_pages();
+        self.restore_query = searched;
+        self.opened = false;
+        if searched && self.active {
+            self.open();
+        }
     }
 
     pub fn open_once(&mut self) {
@@ -881,7 +924,7 @@ impl Workshop {
             kind: choice(&KINDS, &self.kind).unwrap_or_default(),
             category: category.to_string(),
             sort: choice(&SORTS, &self.sort).unwrap_or_default(),
-            mature: self.mature.state() == NSControlStateValueOn,
+            mature: self.query.mature,
             page: 1,
         };
         self.request();
@@ -932,7 +975,7 @@ impl Workshop {
         let message = match &answer {
             Ok(page) if page.entries.is_empty() => tr("Nothing found. Try different words or filters."),
             Ok(_) => String::new(),
-            Err(error) => trf("Couldn’t load the Workshop: %@", &[text(tr(error))]),
+            Err(error) => trf("Couldn’t load the Workshop: %@", &[text(crate::i18n::tr_error(error))]),
         };
         self.note.setStringValue(&widgets::raw(&message));
         self.page = answer.unwrap_or_default();
@@ -1036,7 +1079,7 @@ impl Workshop {
         self.failed_images.insert(key);
     }
 
-    fn picture(&mut self, serial: u64, key: Key, bytes: Option<&[u8]>) {
+    fn picture(&mut self, serial: u64, key: Key, pixels: Option<super::raster::Pixels>) {
         // A cancelled or superseded request cannot resurrect hidden or changed content.
         if !self.active || !pending_matches(self.pending_images.get(&key).map(|pending| pending.serial), serial) {
             return;
@@ -1044,9 +1087,7 @@ impl Workshop {
         self.pending_images.remove(&key);
         if self.desired.contains(&key) {
             let visible: HashSet<_> = self.desired.iter().cloned().collect();
-            let saved = bytes
-                .and_then(|bytes| preview::decode(bytes, key.pixels))
-                .is_some_and(|(image, cost)| self.images.insert(key.clone(), image, cost, &visible));
+            let saved = pixels.is_some_and(|image| self.images.insert(key.clone(), image.0, image.1, &visible));
             if saved {
                 if let Some(image) = self.images.get(&key) {
                     if let Some(card) = self.browser.card(key.id) {
@@ -1083,9 +1124,10 @@ impl Workshop {
         let sheet = next_preview_serial();
         let pixels = preview::detail_pixels(DETAIL_SIZE.width, window.backingScaleFactor());
         let key = entry.preview.as_ref().map(|url| Key { id, url: url.clone(), pixels });
-        let detail = DetailPreview::new(mtm, sheet, key);
+        let detail = DetailPreview::new(mtm, sheet, key, alert.window());
         alert.setAccessoryView(Some(&detail.view));
-        alert.addButtonWithTitle(&widgets::ns("Close"));
+        let close = alert.addButtonWithTitle(&widgets::ns("Close"));
+        detail.view.addSubview(&widgets::escape_for(&close));
         let manage = alert.addButtonWithTitle(&widgets::ns("Subscribe / Unsubscribe on Steam…"));
         manage.setToolTip(Some(&widgets::ns("Opens this item in Steam Workshop. Downloads in LiveWall are separate.")));
         let done = RcBlock::new(move |response| {
@@ -1128,7 +1170,7 @@ impl Workshop {
         }
     }
 
-    fn detail_picture(&mut self, serial: u64, key: &Key, bytes: Option<&[u8]>) {
+    fn detail_picture(&mut self, serial: u64, key: &Key, pixels: Option<super::raster::Pixels>) {
         let Some(detail) = &mut self.detail else { return };
         if !self.active
             || detail.key.as_ref() != Some(key)
@@ -1138,8 +1180,8 @@ impl Workshop {
         }
         detail.pending = None;
         detail.finished = true;
-        match bytes.and_then(|bytes| preview::decode(bytes, key.pixels)) {
-            Some((image, cost)) if cost <= 8 * 1_048_576 => detail.show_image(&image),
+        match pixels {
+            Some(image) if image.1 <= 8 * 1_048_576 => detail.show_image(&image.0),
             _ => detail.failed(),
         }
     }
@@ -1183,7 +1225,7 @@ impl Workshop {
             }
             let folder = self.selected_folder().map(|folder| folder.to_string());
             // Destination belongs to this request/job, never the next item with the same Workshop ID.
-            Request::WorkshopDownload { item: id.to_string(), consent: false, folder }
+            Request::WorkshopDownload { item: id.to_string(), consent: false, again: false, folder }
         };
         self.sync(steam);
         if app::with(|app| app.submit(request)).is_none() {
@@ -1201,6 +1243,7 @@ impl Workshop {
 }
 
 struct Pending {
+    _owner: Arc<()>,
     serial: u64,
     abort: AbortHandle,
 }
@@ -1220,28 +1263,46 @@ fn pending_matches(pending: Option<u64>, returned: u64) -> bool {
 }
 
 fn fetch_preview(key: &Key, detail: bool) -> Option<Pending> {
+    if crate::staging_active() {
+        return None;
+    }
     let serial = next_preview_serial();
     let key = key.clone();
     let url = sized_preview(&key.url, key.pixels);
+    let owner = Arc::new(());
+    let ticket = Arc::downgrade(&owner);
+    let finish = move |key: Key, pixels| {
+        super::deliver(move |ui| {
+            if let Some(workshop) = &mut ui.workshop {
+                if detail {
+                    workshop.detail_picture(serial, &key, pixels);
+                } else {
+                    workshop.picture(serial, key, pixels);
+                }
+            }
+        });
+    };
     let task = app::with(|app| {
         app.fetch(url, move |bytes| {
-            later(move |ui, _| {
-                if let Some(workshop) = &mut ui.workshop {
-                    if detail {
-                        workshop.detail_picture(serial, &key, bytes.as_deref());
-                    } else {
-                        workshop.picture(serial, key, bytes.as_deref());
-                    }
-                }
-            });
+            let copy = key.clone();
+            if !super::raster::submit(&ticket, move || {
+                let pixels = bytes
+                    .as_deref()
+                    .and_then(|data| preview::decode(data, copy.pixels))
+                    .map(|(image, bytes)| super::raster::Pixels(image, bytes));
+                finish(copy, pixels);
+            }) {
+                finish(key, None);
+            }
         })
     })?;
-    return Some(Pending { serial, abort: task.abort_handle() });
+    return Some(Pending { _owner: owner, serial, abort: task.abort_handle() });
 }
 
 struct DetailPreview {
     sheet: u64,
     key: Option<Key>,
+    window: Retained<NSWindow>,
     view: Retained<NSImageView>,
     note: Retained<NSTextField>,
     has_image: bool,
@@ -1250,7 +1311,7 @@ struct DetailPreview {
 }
 
 impl DetailPreview {
-    fn new(mtm: MainThreadMarker, sheet: u64, key: Option<Key>) -> Self {
+    fn new(mtm: MainThreadMarker, sheet: u64, key: Option<Key>, window: Retained<NSWindow>) -> Self {
         let view = NSImageView::new(mtm);
         view.setFrameSize(DETAIL_SIZE);
         view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
@@ -1261,7 +1322,7 @@ impl DetailPreview {
             CGSize::new(DETAIL_SIZE.width, 18.0),
         ));
         view.addSubview(&note);
-        let mut detail = Self { sheet, key, view, note, has_image: false, finished: false, pending: None };
+        let mut detail = Self { sheet, key, window, view, note, has_image: false, finished: false, pending: None };
         detail.reset();
         return detail;
     }
@@ -1406,9 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_and_counts_are_short() {
-        assert_eq!(size_text(14_892_923), "14 MB");
-        assert_eq!(size_text(1_600_000), "1.5 MB");
+    fn counts_are_short() {
         assert_eq!(count_text(158_872), "158K");
         assert_eq!(count_text(2_340_000), "2.3M");
         assert_eq!(count_text(912), "912");
